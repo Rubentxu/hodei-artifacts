@@ -36,7 +36,7 @@
 use std::collections::HashMap;
 
 use axum::http::HeaderMap;
-use hodei_authz::VerifiedContext;
+use hodei_authz::{AuthorizationOutcome, VerifiedContext};
 use hodei_catalog::{
     CatalogError, GroupConfig, GroupError, Lookup, Node, RepositoryDescriptor, RepositoryMode,
 };
@@ -109,21 +109,24 @@ fn the_group_failure(error: GroupError) -> OciFailure {
 }
 
 /// Whether the principal can read this repository. It is the Cedar decision
-/// on its HRN, the same one its direct route applies.
+/// on its HRN, the same one its direct route applies. An indeterminate
+/// outcome fails closed instead of silently omitting the member.
 fn can_read(
     state: &AppState,
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,
 ) -> Result<bool, OciFailure> {
-    state
-        .authorize_resource
-        .execute_repository(
-            context.clone(),
-            crate::actions::download_asset(),
-            repository,
-        )
-        .map(|outcome| outcome.allows_access())
-        .map_err(|_| OciFailure::unavailable("the authorization engine is not available"))
+    match state.authorize_resource.execute_repository(
+        context.clone(),
+        crate::actions::download_asset(),
+        repository,
+    ) {
+        Ok(AuthorizationOutcome::Permit) => Ok(true),
+        Ok(AuthorizationOutcome::Deny(_)) => Ok(false),
+        Ok(AuthorizationOutcome::Indeterminate(_)) | Err(_) => Err(OciFailure::unavailable(
+            "the authorization engine is not available",
+        )),
+    }
 }
 
 /// Reads the repositories the group reaches and says which ones the

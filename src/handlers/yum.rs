@@ -177,20 +177,28 @@ pub async fn handle(
             )?)
         }
         (Route::Repomd, true, _) => {
-            let bytes = repomd_bytes(&state, &context, &repository).await?;
-            serve(
+            the_decision(
                 &state,
                 &context,
+                crate::actions::download_asset(),
                 &repository,
+            )?;
+            let bytes = repomd_bytes(&state, &context, &repository).await?;
+            serve(
                 bytes,
                 "application/xml",
                 &headers,
                 head_of(&method),
                 &correlation,
             )
-            .await
         }
         (Route::RepomdSignature, true, _) => {
+            the_decision(
+                &state,
+                &context,
+                crate::actions::download_asset(),
+                &repository,
+            )?;
             let repomd = repomd_bytes(&state, &context, &repository).await?;
             let signature = state
                 .metadata_signer
@@ -202,18 +210,20 @@ pub async fn handle(
                     )
                 })?;
             serve(
-                &state,
-                &context,
-                &repository,
                 signature,
                 "application/pgp-signature",
                 &headers,
                 head_of(&method),
                 &correlation,
             )
-            .await
         }
         (Route::Primary { checksum }, true, _) => {
+            the_decision(
+                &state,
+                &context,
+                crate::actions::download_asset(),
+                &repository,
+            )?;
             let (gz, _, _) = primary_bytes(&state, &context, &repository).await?;
             // The name is the digest of what is served: if it does not
             // match, that file does not exist in this repository.
@@ -221,16 +231,12 @@ pub async fn handle(
                 return Err(RawApiError::NotFound.into());
             }
             serve(
-                &state,
-                &context,
-                &repository,
                 gz,
                 "application/x-gzip",
                 &headers,
                 head_of(&method),
                 &correlation,
             )
-            .await
         }
         (Route::Pool { path }, true, _) => {
             let outcome = read_rpm(
@@ -267,19 +273,14 @@ fn head_of(method: &Method) -> bool {
     method == Method::HEAD
 }
 
-/// The read permission first and then the already-produced document.
-#[allow(clippy::too_many_arguments)]
-async fn serve(
-    state: &AppState,
-    context: &hodei_authz::VerifiedContext,
-    repository: &RepositoryDescriptor,
+/// Serves an already-authorized and already-produced metadata document.
+fn serve(
     bytes: Vec<u8>,
     content_type: &str,
     headers: &HeaderMap,
     head: bool,
     correlation: &str,
 ) -> Result<Response, Failure> {
-    the_decision(state, context, crate::actions::download_asset(), repository)?;
     Ok(serve_system_bytes(
         bytes,
         content_type,

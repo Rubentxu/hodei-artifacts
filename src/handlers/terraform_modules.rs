@@ -51,7 +51,7 @@ use axum::{
 };
 use base64::Engine;
 use futures_util::StreamExt as _;
-use hodei_authz::{Credentials, VerifiedContext, verify_principal};
+use hodei_authz::{AuthorizationOutcome, Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
     AssetRecord, CatalogError, PackageCoordinates, Publication, RepositoryDescriptor,
     RepositoryFormat, RepositoryMode,
@@ -219,13 +219,25 @@ pub async fn discovery(
         .repositories(context.account().as_str())
         .await
         .map_err(|error| Failure::from(the_publication_error(&error)))?;
-    let modules: Vec<&RepositoryDescriptor> = repositories
-        .iter()
-        .filter(|repository| {
-            repository.format == RepositoryFormat::Terraform
-                && repository.mode == RepositoryMode::Hosted
-        })
-        .collect();
+    // Only repositories the principal may download from are visible to
+    // discovery: a forbidden repository is neither named nor counted, and an
+    // indeterminate decision fails closed instead of answering 404.
+    let action = crate::actions::download_asset();
+    let mut modules: Vec<&RepositoryDescriptor> = Vec::new();
+    for repository in repositories.iter().filter(|repository| {
+        repository.format == RepositoryFormat::Terraform
+            && repository.mode == RepositoryMode::Hosted
+    }) {
+        match state
+            .authorize_resource
+            .execute_repository(context.clone(), action.clone(), repository)
+            .map_err(|_| RawApiError::Internal)?
+        {
+            AuthorizationOutcome::Permit => modules.push(repository),
+            AuthorizationOutcome::Deny(_) => {}
+            AuthorizationOutcome::Indeterminate(_) => return Err(RawApiError::Internal.into()),
+        }
+    }
     let base = match modules.len() {
         1 => format!("/terraform/{}/v1/modules/", modules[0].repo_key),
         0 => {

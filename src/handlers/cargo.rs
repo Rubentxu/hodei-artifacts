@@ -772,6 +772,7 @@ async fn read_proxy_index(
     head: bool,
     correlation: &str,
 ) -> Result<Response, Failure> {
+    the_decision(state, context, crate::actions::download_asset(), repository)?;
     let normalized = cargo::normalize(name)?;
     guard_against_hosted(state, context, &normalized).await?;
     let index_path = cargo::Route::index_path(&normalized)?;
@@ -794,6 +795,7 @@ async fn read_proxy_download(
     head: bool,
     correlation: &str,
 ) -> Result<Response, Failure> {
+    the_decision(state, context, crate::actions::download_asset(), repository)?;
     let normalized = cargo::normalize(name)?;
     guard_against_hosted(state, context, &normalized).await?;
     let index_path = cargo::Route::index_path(&normalized)?;
