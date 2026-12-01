@@ -850,6 +850,81 @@ async fn the_filters_of_the_search_are_the_ones_the_client_writes() {
     assert_eq!(body["results"][0]["package_version"], "1.1");
 }
 
+/// The search by digest is resolved through the index of the digest, and
+/// that index does not know of accounts.
+///
+/// Both accounts publish the same bytes, so the same digest is a row in
+/// the graph twice, once per account. The digest roots the query and the
+/// account and the repository stay as filters: the answer is the one row
+/// of the account that asks, never the row of the other one, and a digest
+/// that nobody published is an empty page.
+#[tokio::test]
+async fn the_digest_search_roots_at_the_digest_and_keeps_the_accounts_apart() {
+    let (app, store, _trust, _tmp) = app().await;
+    a_catalog(&store).await;
+
+    let digest = ContentDigest::of_bytes(b"labpkg-1.0.whl");
+    let response = app
+        .clone()
+        .oneshot(search_request(
+            "alice",
+            &format!("?digest=sha256:{}", digest.value),
+        ))
+        .await
+        .expect("the request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = the_body(response).await;
+    assert_eq!(
+        body["total"],
+        json!(1),
+        "the digest of the other account does not come out"
+    );
+    let results = body["results"].as_array().expect("the results");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0]["repository"], READABLE);
+    assert_eq!(results[0]["asset_path"], "labpkg-1.0.whl");
+
+    // The same digest with the repository named: the digest still roots
+    // the query and the repository narrows it, and the answer is the same
+    // one row.
+    let response = app
+        .clone()
+        .oneshot(search_request(
+            "alice",
+            &format!("?repository={READABLE}&digest=sha256:{}", digest.value),
+        ))
+        .await
+        .expect("the request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = the_body(response).await;
+    assert_eq!(
+        body["total"],
+        json!(1),
+        "the repository filter does not change the digest answer"
+    );
+    assert_eq!(body["results"][0]["asset_path"], "labpkg-1.0.whl");
+
+    // A digest that nobody published is an empty page, and the detail of
+    // what does not exist says that it does not exist.
+    let nowhere = ContentDigest::of_bytes(b"no-such-asset-in-any-account");
+    let response = app
+        .clone()
+        .oneshot(search_request(
+            "alice",
+            &format!("?digest=sha256:{}", nowhere.value),
+        ))
+        .await
+        .expect("the request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = the_body(response).await;
+    assert_eq!(
+        body["total"],
+        json!(0),
+        "a digest that does not exist is not a row"
+    );
+    assert!(body["results"].as_array().expect("the results").is_empty());
+}
+
 /// A repository served on the trusted channel does not show what has no
 /// grant, and its detail answers that it does not exist.
 #[tokio::test]

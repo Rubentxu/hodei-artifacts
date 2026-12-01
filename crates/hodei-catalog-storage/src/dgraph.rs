@@ -3781,25 +3781,49 @@ impl DgraphCatalogStore {
                 dql_string(version)
             ));
         }
-        if let Some(digest) = &query.digest {
+        // The digest narrows through its OWN index. Rooted at the
+        // repository, the window would walk every asset of the repository
+        // and filter each one down to the digest asked for: the cost of the
+        // answer would be the weight of the repository, not of what it
+        // says. Rooted at the digest's exact index, the graph resolves the
+        // (handful of) rows that carry the digest first and the rest of
+        // the query stays a filter: the account, the repository, the
+        // algorithm and the order of the path are all still decided by the
+        // graph, so the window says exactly what it said before, at the
+        // cost of what it answers. When a digest is NOT named, the window
+        // stays rooted at the repository, as it has always been.
+        let digest_root = match (granted, &query.digest) {
+            // The trusted channel is walked through the digests with an
+            // active grant, in bounded groups: the group is the root.
+            (Some(group), _) => {
+                filters.push(format!(
+                    "eq(hodei.catalog.asset.digest_algorithm, \"{algorithm}\")",
+                    algorithm = group.algorithm,
+                ));
+                let values = group
+                    .values
+                    .iter()
+                    .map(|value| dql_string(value))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some(format!("eq(hodei.catalog.asset.digest, [{values}])"))
+            }
+            (None, Some(digest)) => {
+                filters.push(format!(
+                    "eq(hodei.catalog.asset.digest_algorithm, \"{algorithm}\")",
+                    algorithm = digest.algorithm,
+                ));
+                Some(format!(
+                    "eq(hodei.catalog.asset.digest, {})",
+                    dql_string(&digest.value)
+                ))
+            }
+            (None, None) => None,
+        };
+        if digest_root.is_some() {
             filters.push(format!(
-                "eq(hodei.catalog.asset.digest_algorithm, \"{algorithm}\") AND \
-                 eq(hodei.catalog.asset.digest, {value})",
-                algorithm = digest.algorithm,
-                value = dql_string(&digest.value),
-            ));
-        }
-        if let Some(granted) = granted {
-            let values = granted
-                .values
-                .iter()
-                .map(|value| dql_string(value))
-                .collect::<Vec<_>>()
-                .join(", ");
-            filters.push(format!(
-                "eq(hodei.catalog.asset.digest_algorithm, \"{algorithm}\") AND \
-                 eq(hodei.catalog.asset.digest, [{values}])",
-                algorithm = granted.algorithm,
+                "eq(hodei.catalog.asset.repository, {})",
+                dql_string(repo_key)
             ));
         }
         if let Some(text) = &query.text {
@@ -3823,11 +3847,16 @@ impl DgraphCatalogStore {
                 dql_string(after)
             ));
         }
+        let root = digest_root.unwrap_or_else(|| {
+            format!(
+                "eq(hodei.catalog.asset.repository, {})",
+                dql_string(repo_key)
+            )
+        });
         let query_dql = format!(
-            "{{ q(func: eq(hodei.catalog.asset.repository, {repository}), \
+            "{{ q(func: {root}, \
              orderasc: hodei.catalog.asset.asset_path, first: {window}) \
              @filter({filters}) {{ {ASSET_FIELDS} }} }}",
-            repository = dql_string(repo_key),
             filters = filters.join(" AND "),
         );
         let response = self
