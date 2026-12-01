@@ -463,4 +463,81 @@ describe('RepositoryCreateDialog', () => {
       screen.getByText(/no signing key is configured in \[signing\]/)
     ).toBeInTheDocument();
   });
+
+  it('refuses rpm/proxy and shows the explicit reason when rpm_snapshot_store is unconfigured', async () => {
+    const user = userEvent.setup();
+    const onCreate = vi.fn();
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [
+            {
+              name: 'rpm',
+              modes: ['hosted', 'group'],
+              operations: [
+                {
+                  mode: 'hosted',
+                  dialect: 'rpm-repomd',
+                  declarable: true,
+                  served: true,
+                  accreditation: 'native_client',
+                  accredited_with_native_client: true,
+                },
+                {
+                  mode: 'proxy',
+                  dialect: 'rpm-repomd',
+                  declarable: true,
+                  served: false,
+                  accreditation: 'protocol_only',
+                  accredited_with_native_client: false,
+                  requires: ['proxy', 'rpm_snapshots'],
+                  unavailable_reason:
+                    'rpm proxy snapshot store is not configured in this deployment',
+                },
+                {
+                  mode: 'group',
+                  dialect: 'rpm-repomd',
+                  declarable: true,
+                  served: true,
+                  accreditation: 'native_client',
+                  accredited_with_native_client: true,
+                },
+              ],
+            },
+          ],
+          deployment: {
+            repository_creation: { available: true },
+            proxy: { available: true },
+            rpm_snapshots: {
+              available: false,
+              reason:
+                'rpm proxy snapshot store is not configured in this deployment',
+            },
+          },
+        })
+      ),
+      http.post('/api/v1/catalog/repositories', () => {
+        onCreate();
+        return HttpResponse.json({}, { status: 201 });
+      })
+    );
+
+    render(<RepositoryCreateDialog open onClose={() => {}} />);
+
+    await screen.findByRole('option', { name: 'RPM' });
+    await user.type(screen.getByLabelText('Name'), 'fedora-proxy');
+    await user.selectOptions(screen.getByRole('combobox'), 'rpm');
+
+    expect(screen.getAllByRole('radio')).toHaveLength(2);
+    expect(screen.getByRole('radio', { name: /Hosted/ })).toBeInTheDocument();
+    expect(screen.getByRole('radio', { name: /Group/ })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('radio', { name: /Proxy/ })
+    ).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent(
+      /proxy unavailable in this deployment: rpm proxy snapshot store is not configured in this deployment/
+    );
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
+    expect(onCreate).not.toHaveBeenCalled();
+  });
 });

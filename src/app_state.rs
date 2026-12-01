@@ -685,6 +685,12 @@ impl AppState {
         self
     }
 
+    /// Close RPM proxy snapshot storage so RPM proxy operations fail closed.
+    pub fn without_rpm_snapshot_store(mut self) -> Self {
+        self.rpm_snapshot_store = None;
+        self
+    }
+
     /// Inject the promotion service.
     pub fn with_trust_plane(mut self, plane: Arc<crate::trust::promotion::TrustPlane>) -> Self {
         self.trust_plane = Some(plane);

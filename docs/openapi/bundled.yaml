@@ -2180,6 +2180,7 @@ components:
         - catalog_search
         - proxy
         - apt_snapshots
+        - rpm_snapshots
         - trusted_channel
         - promotions
         - signed_urls
@@ -2193,6 +2194,8 @@ components:
         proxy:
           $ref: '#/components/schemas/DeploymentFeatureCapability'
         apt_snapshots:
+          $ref: '#/components/schemas/DeploymentFeatureCapability'
+        rpm_snapshots:
           $ref: '#/components/schemas/DeploymentFeatureCapability'
         trusted_channel:
           $ref: '#/components/schemas/DeploymentFeatureCapability'

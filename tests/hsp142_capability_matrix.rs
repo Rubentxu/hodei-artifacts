@@ -377,6 +377,21 @@ async fn the_capabilities_offer_exactly_what_the_release_serves() {
         .as_array()
         .expect("declared_formats array");
     assert_eq!(declared.len(), RepositoryFormat::declared().len());
+    assert_eq!(body["deployment"]["rpm_snapshots"]["available"], true);
+    let rpm_declared = declared
+        .iter()
+        .find(|entry| entry["name"] == "rpm")
+        .expect("rpm declared");
+    let rpm_proxy_declared = rpm_declared["operations"]
+        .as_array()
+        .expect("rpm declared operations")
+        .iter()
+        .find(|entry| entry["mode"] == "proxy")
+        .expect("rpm proxy declared operation");
+    assert_eq!(
+        rpm_proxy_declared["requires"],
+        json!(["proxy", "rpm_snapshots"])
+    );
 
     for cell in hodei_catalog::conformance_matrix() {
         let format_entry = declared

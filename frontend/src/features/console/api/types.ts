@@ -80,6 +80,7 @@ export interface DeploymentCapabilities {
   catalog_search?: DeploymentFeatureCapability;
   proxy?: DeploymentFeatureCapability;
   apt_snapshots?: DeploymentFeatureCapability;
+  rpm_snapshots?: DeploymentFeatureCapability;
   trusted_channel?: DeploymentFeatureCapability;
   promotions?: DeploymentFeatureCapability;
   signed_urls?: DeploymentFeatureCapability;
