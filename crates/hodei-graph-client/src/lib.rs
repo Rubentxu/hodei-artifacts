@@ -52,6 +52,7 @@ pub mod guard;
 pub mod idempotency;
 pub mod identity;
 pub mod port;
+pub mod retry;
 pub mod schema;
 
 pub use client::GraphClient;
@@ -72,6 +73,7 @@ pub use port::{
     DqlResponse, GraphHealthPort, GraphMutationBlock, GraphMutationPort, GraphQueryPort,
     GraphReadiness, GraphUpsertTransaction,
 };
+pub use retry::{code_name, grpc_code, grpc_detail, is_transient, retry_after, retry_transient};
 pub use schema::{
     BootDecision, HodeiSchema, PredicateSpec, SCHEMA_VERSION, SchemaBootError, SchemaBootReport,
     decide_boot, dql_string, ensure_ready, hodei_schema, read_stored_schema, verify_predicates,

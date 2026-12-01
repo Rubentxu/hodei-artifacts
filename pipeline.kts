@@ -190,6 +190,11 @@ pipeline {
                     "cargo test --workspace " + listOf(
                         "--test hsp189_dgraph_graph_it",
                         "--test hsp189_upsert_probe_it",
+                        // HSP-334: the guard's retry budget carries a full thundering herd
+                        // (one scope) and a wide disjoint burst (one guard each) without
+                        // shedding a writer as RetryExhausted: the 503s of publication at
+                        // scale are not the guard's exhaustion.
+                        "--test hsp334_guard_contention_it",
                         "--test hsp198_quota_dgraph_it",
                         "--test hsp199_dgraph_frontier_it",
                         "--test hsp200_dgraph_bounded_it",
