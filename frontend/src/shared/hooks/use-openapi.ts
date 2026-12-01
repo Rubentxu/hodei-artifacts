@@ -8,8 +8,9 @@ import {
   useQuery,
   useMutation,
   useQueryClient,
-  QueryClient,
+  type QueryClient,
 } from '@tanstack/react-query';
+import { queryClient } from '@/shared/lib/react-query';
 import type {
   Repository,
   PackageResult,
@@ -120,17 +121,7 @@ export interface UsePackageResult {
 }
 
 // ===== CONFIGURACIÓN DE REACT QUERY =====
-
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: API_CONSTANTS.STALE_TIME,
-      gcTime: API_CONSTANTS.CACHE_TIME,
-      retry: API_CONSTANTS.MAX_RETRIES,
-      refetchOnWindowFocus: false,
-    },
-  },
-});
+// Uses the shared singleton queryClient imported from '@/shared/lib/react-query'
 
 // ===== HOOKS DE REPOSITORIOS =====
 

@@ -238,13 +238,19 @@ export const useRevoke = () => {
 };
 
 /** A read-only investigation of an artefact. */
-export const useInvestigate = () =>
-  useMutation({
+export const useInvestigate = () => {
+  const mutation = useMutation({
     mutationFn: api.investigate,
   });
+  useSessionMutationGuard(mutation.reset);
+  return mutation;
+};
 
 /** On-demand freshness check for an existing investigation report. */
-export const useInvestigateFreshness = () =>
-  useMutation({
+export const useInvestigateFreshness = () => {
+  const mutation = useMutation({
     mutationFn: api.investigateFreshness,
   });
+  useSessionMutationGuard(mutation.reset);
+  return mutation;
+};

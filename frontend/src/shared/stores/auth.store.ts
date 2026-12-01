@@ -79,7 +79,7 @@ export const useAuthStore = create<AuthState>()(
             Boolean(user) !== Boolean(state.user);
           return {
             user,
-            isAuthenticated: user ? true : state.isAuthenticated,
+            isAuthenticated: Boolean(user ?? state.token),
             sessionEpoch: principalChanged
               ? state.sessionEpoch + 1
               : state.sessionEpoch,
@@ -90,7 +90,7 @@ export const useAuthStore = create<AuthState>()(
       setToken: token => {
         set(state => ({
           token,
-          isAuthenticated: token ? true : state.isAuthenticated,
+          isAuthenticated: Boolean(token),
           sessionEpoch:
             token !== state.token ? state.sessionEpoch + 1 : state.sessionEpoch,
         }));

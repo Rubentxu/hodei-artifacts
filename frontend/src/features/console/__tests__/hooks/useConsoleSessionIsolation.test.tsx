@@ -1,8 +1,21 @@
-import { act, cleanup, screen, waitFor } from '@testing-library/react';
+import {
+  act,
+  cleanup,
+  render as rawRender,
+  screen,
+  waitFor,
+} from '@testing-library/react';
+import { QueryClientProvider, useQuery } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import { apiService } from '@/shared/api/client';
+import { queryClient as openApiQueryClient } from '@/shared/hooks/use-openapi';
+import {
+  cacheHelpers,
+  queryClient as sharedQueryClient,
+} from '@/shared/lib/react-query';
 import { useAuthStore } from '@/shared/stores/auth.store';
 import { server } from '@/shared/test/mocks/server';
 import { render } from '@/shared/test/test-utils';
@@ -112,7 +125,10 @@ describe('Console session isolation', () => {
     server.use(
       http.get('/api/v1/catalog/repositories', async ({ request }) => {
         if (request.headers.get('authorization') !== 'Bearer token-a') {
-          return HttpResponse.json({ error: 'unauthenticated' }, { status: 401 });
+          return HttpResponse.json(
+            { error: 'unauthenticated' },
+            { status: 401 }
+          );
         }
         requestStarted = true;
         const payload = await delayedResponse.promise;
@@ -352,5 +368,116 @@ describe('Console session isolation', () => {
     expect(alert403).not.toHaveTextContent('principal-b');
     expect(alert403).not.toHaveTextContent('private-repo');
     expect(alert403).not.toHaveTextContent('Your credential is not valid');
+  });
+
+  it('shares a single QueryClient across legacy/admin routes and isolates cache on logout and principal switch', async () => {
+    expect(openApiQueryClient).toBe(sharedQueryClient);
+
+    const delayedLegacyA = createDeferred<{ items: string[] }>();
+    let legacyRequestsForA = 0;
+
+    server.use(
+      http.get(
+        'http://localhost:3000/api/admin/legacy-items',
+        async ({ request }) => {
+          const auth = request.headers.get('authorization');
+          if (auth === 'Bearer token-a') {
+            legacyRequestsForA += 1;
+            if (legacyRequestsForA === 1) {
+              return HttpResponse.json({ items: ['alpha-secret-repo'] });
+            }
+            const latePayload = await delayedLegacyA.promise;
+            return HttpResponse.json(latePayload);
+          }
+          if (auth === 'Bearer token-b') {
+            return HttpResponse.json({ items: ['beta-only-repo'] });
+          }
+          return HttpResponse.json(
+            { message: 'unauthenticated' },
+            { status: 401 }
+          );
+        }
+      )
+    );
+
+    const LegacyAdminProbe = () => {
+      const { data } = useQuery({
+        queryKey: ['repositories'],
+        queryFn: ({ signal }) =>
+          apiService.get<{ items: string[] }>('/admin/legacy-items', {
+            signal,
+          }),
+        retry: false,
+      });
+
+      return (
+        <div data-testid="legacy-admin-items">
+          {(data?.items ?? []).join(',')}
+        </div>
+      );
+    };
+
+    act(() => {
+      useAuthStore.getState().login(principalA, 'token-a');
+    });
+
+    const cancelSpy = vi.spyOn(sharedQueryClient, 'cancelQueries');
+
+    rawRender(
+      <QueryClientProvider client={sharedQueryClient}>
+        <LegacyAdminProbe />
+      </QueryClientProvider>
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('legacy-admin-items')).toHaveTextContent(
+        'alpha-secret-repo'
+      );
+    });
+    expect(
+      cacheHelpers.getData<{ items: string[] }>(['repositories'])?.items
+    ).toEqual(['alpha-secret-repo']);
+
+    // Logout must cancel and clear legacy cached data from the single QueryClient
+    // and evict it from mounted legacy views as well.
+    act(() => {
+      useAuthStore.getState().logout();
+    });
+
+    expect(cancelSpy).toHaveBeenCalled();
+    expect(cacheHelpers.getData(['repositories'])).toBeUndefined();
+    await waitFor(() => {
+      expect(screen.getByTestId('legacy-admin-items')).toBeEmptyDOMElement();
+    });
+
+    // Switch back to A (triggering an in-flight legacy query), then switch to B before A resolves.
+    act(() => {
+      useAuthStore.getState().login(principalA, 'token-a');
+    });
+
+    await waitFor(() => {
+      expect(legacyRequestsForA).toBe(2);
+    });
+
+    act(() => {
+      useAuthStore.getState().login(principalB, 'token-b');
+    });
+
+    // Resolve principal A's late response after switching to principal B.
+    await act(async () => {
+      delayedLegacyA.resolve({ items: ['alpha-stale-leak'] });
+      await Promise.resolve();
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('legacy-admin-items')).toHaveTextContent(
+        'beta-only-repo'
+      );
+    });
+    expect(
+      cacheHelpers.getData<{ items: string[] }>(['repositories'])?.items
+    ).toEqual(['beta-only-repo']);
+
+    cancelSpy.mockRestore();
   });
 });

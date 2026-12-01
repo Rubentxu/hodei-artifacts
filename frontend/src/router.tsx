@@ -24,6 +24,7 @@ import ConsoleAccountUsagePage from '@/pages/console/ConsoleAccountUsagePage';
 import ConsolePolicyStudioPage from '@/pages/console/ConsolePolicyStudioPage';
 
 import { MainLayout } from '@/components/templates/MainLayout';
+import { AuthRequired } from '@/shared/components/ProtectedRoute';
 
 export const routeConfig: RouteObject[] = [
   {
@@ -31,7 +32,11 @@ export const routeConfig: RouteObject[] = [
     element: <Login />,
   },
   {
-    element: <MainLayout />, // Layout for authenticated routes
+    element: (
+      <AuthRequired>
+        <MainLayout />
+      </AuthRequired>
+    ), // Guarded layout for all authenticated console and legacy/admin routes
     children: [
       {
         path: '/', // Overview (primary landing)

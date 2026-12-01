@@ -20,7 +20,12 @@ const Login = () => {
   const navigate = useNavigate();
   const location = useLocation();
 
-  const from = location.state?.from?.pathname || '/';
+  const fromLocation = location.state?.from as
+    | { pathname?: string; search?: string; hash?: string }
+    | undefined;
+  const from = fromLocation?.pathname
+    ? `${fromLocation.pathname}${fromLocation.search ?? ''}${fromLocation.hash ?? ''}`
+    : '/';
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();

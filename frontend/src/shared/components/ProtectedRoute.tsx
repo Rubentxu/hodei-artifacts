@@ -16,8 +16,9 @@ export const ProtectedRoute = ({
   requiredRole,
   fallback,
 }: ProtectedRouteProps) => {
-  const { isAuthenticated, isLoading, user } = useAuth();
+  const { isAuthenticated, isLoading, user, token } = useAuth();
   const location = useLocation();
+  const hasActiveSession = isAuthenticated && Boolean(token ?? user);
 
   // Show loading spinner while checking authentication
   if (isLoading) {
@@ -29,28 +30,38 @@ export const ProtectedRoute = ({
   }
 
   // Redirect to login if authentication is required but user is not authenticated
-  if (requireAuth && !isAuthenticated) {
+  if (requireAuth && !hasActiveSession) {
     return <Navigate to="/login" state={{ from: location }} replace />;
   }
 
   // Redirect away from login if user is already authenticated
-  if (!requireAuth && isAuthenticated) {
+  if (!requireAuth && hasActiveSession) {
     return <Navigate to="/" replace />;
   }
 
   // Check role-based access
-  if (requiredRole && isAuthenticated) {
+  if (requiredRole && hasActiveSession) {
     const hasRequiredRole = Array.isArray(requiredRole)
       ? requiredRole.includes(user?.role || '')
       : user?.role === requiredRole;
 
     if (!hasRequiredRole) {
-      // Show fallback or redirect to unauthorized page
+      // Show fallback or inline access-denied alert (never navigate to non-existent /unauthorized)
       if (fallback) {
         return <>{fallback}</>;
       }
 
-      return <Navigate to="/unauthorized" state={{ from: location }} replace />;
+      return (
+        <div
+          role="alert"
+          className="mx-auto my-12 max-w-md rounded-lg border border-red-200 bg-red-50 p-6 text-center text-red-900"
+        >
+          <h1 className="text-lg font-semibold">Access denied</h1>
+          <p className="mt-2 text-sm">
+            You do not have permission to view this page.
+          </p>
+        </div>
+      );
     }
   }
 

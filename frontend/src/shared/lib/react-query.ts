@@ -1,6 +1,40 @@
+import axios from 'axios';
 import { QueryClient } from '@tanstack/react-query';
+import { useAuthStore } from '@/shared/stores/auth.store';
 
-// Create a client
+const extractErrorStatus = (error: unknown): number | undefined => {
+  if (typeof error !== 'object' || error === null) {
+    return undefined;
+  }
+  const candidate = error as {
+    status?: unknown;
+    response?: { status?: unknown };
+  };
+  if (typeof candidate.status === 'number') {
+    return candidate.status;
+  }
+  if (typeof candidate.response?.status === 'number') {
+    return candidate.response.status;
+  }
+  return undefined;
+};
+
+const shouldRetryRequest = (
+  failureCount: number,
+  error: unknown,
+  maxRetries: number
+): boolean => {
+  if (axios.isCancel(error)) {
+    return false;
+  }
+  const status = extractErrorStatus(error);
+  if (status !== undefined && status >= 400 && status < 500) {
+    return false;
+  }
+  return failureCount < maxRetries;
+};
+
+// Single application-wide QueryClient instance shared by console and legacy routes
 export const queryClient = new QueryClient({
   defaultOptions: {
     queries: {
@@ -8,15 +42,9 @@ export const queryClient = new QueryClient({
       staleTime: 5 * 60 * 1000, // 5 minutes
       // Time in milliseconds that unused/inactive cache data remains in memory
       gcTime: 10 * 60 * 1000, // 10 minutes (formerly cacheTime)
-      // Retry failed requests
-      retry: (failureCount, error: any) => {
-        // Don't retry on 4xx errors (client errors)
-        if (error?.status >= 400 && error?.status < 500) {
-          return false;
-        }
-        // Retry up to 3 times for other errors
-        return failureCount < 3;
-      },
+      // Retry failed requests (never retry cancellations or 4xx errors)
+      retry: (failureCount, error) =>
+        shouldRetryRequest(failureCount, error, 3),
       // Retry delay (exponential backoff)
       retryDelay: attemptIndex => Math.min(1000 * 2 ** attemptIndex, 30000),
       // Refetch on window focus
@@ -27,13 +55,72 @@ export const queryClient = new QueryClient({
       refetchOnMount: true,
     },
     mutations: {
-      // Retry failed mutations
-      retry: 1,
+      // Retry failed mutations only on transient non-4xx, non-cancelled errors
+      retry: (failureCount, error) =>
+        shouldRetryRequest(failureCount, error, 1),
       // Retry delay for mutations
       retryDelay: 1000,
     },
   },
 });
+
+const isolatedClients = new WeakSet<QueryClient>();
+
+const clearQueryStateForSessionChange = (
+  client: QueryClient,
+  refetchActiveObservers: boolean
+): void => {
+  void client.cancelQueries();
+  client.getMutationCache().clear();
+
+  for (const query of client.getQueryCache().getAll()) {
+    if (query.getObserversCount() === 0) {
+      client.removeQueries({ queryKey: query.queryKey, exact: true });
+    } else {
+      query.setState({
+        data: undefined,
+        dataUpdatedAt: 0,
+        error: null,
+        errorUpdatedAt: 0,
+        status: 'pending',
+        fetchStatus: 'idle',
+      });
+    }
+  }
+
+  if (refetchActiveObservers) {
+    void client.resetQueries({ type: 'active' });
+  }
+};
+
+/**
+ * Cancels in-flight queries and evicts all cached query and mutation state
+ * whenever the auth session epoch advances (login, logout, or principal/token switch).
+ */
+export const attachQueryClientSessionIsolation = (
+  client: QueryClient
+): (() => void) => {
+  if (isolatedClients.has(client)) {
+    return () => {};
+  }
+  isolatedClients.add(client);
+
+  let lastEpoch = useAuthStore.getState().sessionEpoch;
+  const unsubscribe = useAuthStore.subscribe(nextState => {
+    if (nextState.sessionEpoch !== lastEpoch) {
+      lastEpoch = nextState.sessionEpoch;
+      clearQueryStateForSessionChange(client, nextState.isAuthenticated);
+    }
+  });
+
+  return () => {
+    unsubscribe();
+    isolatedClients.delete(client);
+  };
+};
+
+// Always isolate the singleton QueryClient across auth transitions
+attachQueryClientSessionIsolation(queryClient);
 
 // Query invalidation helpers
 export const invalidateQueries = {
@@ -59,8 +146,10 @@ export const invalidateQueries = {
 
 // Cache management helpers
 export const cacheHelpers = {
-  // Clear all cache
-  clear: () => queryClient.clear(),
+  // Cancel in-flight queries and clear all cache (notifying active observers)
+  clear: () => {
+    clearQueryStateForSessionChange(queryClient, false);
+  },
 
   // Remove specific queries from cache
   remove: (queryKey: any[]) => queryClient.removeQueries({ queryKey }),
