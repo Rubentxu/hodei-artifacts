@@ -92,6 +92,8 @@ pub struct DeploymentCapabilities {
     pub proxy: DeploymentFeatureCapability,
     /// Whether APT group snapshot persistence is wired (`apt_snapshot_store`).
     pub apt_snapshots: DeploymentFeatureCapability,
+    /// Whether RPM proxy snapshot persistence is wired (`rpm_snapshot_store`).
+    pub rpm_snapshots: DeploymentFeatureCapability,
     /// Whether the trusted serving channel has a backing trust ledger.
     pub trusted_channel: DeploymentFeatureCapability,
     /// Whether promotions and revocations are wired (`trust_plane` + `trust_ledger`).
@@ -179,6 +181,7 @@ pub(crate) struct DeploymentWiring {
     pub catalog_search: bool,
     pub proxy_plane: bool,
     pub apt_snapshot_store: bool,
+    pub rpm_snapshot_store: bool,
     pub trust_ledger: bool,
     pub trust_plane: bool,
     pub signed_urls: bool,
@@ -193,6 +196,7 @@ impl DeploymentWiring {
             catalog_search: state.catalog_search.is_some(),
             proxy_plane: state.proxy_plane.is_some(),
             apt_snapshot_store: state.apt_snapshot_store.is_some(),
+            rpm_snapshot_store: state.rpm_snapshot_store.is_some(),
             trust_ledger: state.trust_ledger.is_some(),
             trust_plane: state.trust_plane.is_some(),
             signed_urls: state.signed_urls.is_configured(),
@@ -220,6 +224,12 @@ pub(crate) fn unavailable_reason_for(
         && !wiring.apt_snapshot_store
     {
         return Some("apt group snapshot store is not configured in this deployment");
+    }
+    if format == RepositoryFormat::Rpm
+        && mode == RepositoryMode::Proxy
+        && !wiring.rpm_snapshot_store
+    {
+        return Some("rpm proxy snapshot store is not configured in this deployment");
     }
     None
 }
@@ -259,6 +269,9 @@ fn required_deployment_features(
     }
     if format == RepositoryFormat::Apt && mode == RepositoryMode::Group {
         requires.push("apt_snapshots");
+    }
+    if format == RepositoryFormat::Rpm && mode == RepositoryMode::Proxy {
+        requires.push("rpm_snapshots");
     }
     if format == RepositoryFormat::Terraform && mode == RepositoryMode::Proxy {
         requires.push("signed_urls");
@@ -309,6 +322,10 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
         apt_snapshots: DeploymentFeatureCapability::from_flag(
             wiring.apt_snapshot_store,
             "apt group snapshot store is not configured in this deployment",
+        ),
+        rpm_snapshots: DeploymentFeatureCapability::from_flag(
+            wiring.rpm_snapshot_store,
+            "rpm proxy snapshot store is not configured in this deployment",
         ),
         trusted_channel: DeploymentFeatureCapability::from_flag(
             wiring.trust_ledger,
@@ -428,6 +445,7 @@ mod tests {
             catalog_search: true,
             proxy_plane: true,
             apt_snapshot_store: true,
+            rpm_snapshot_store: true,
             trust_ledger: true,
             trust_plane: true,
             signed_urls: true,
@@ -528,6 +546,26 @@ mod tests {
             assert_eq!(op.accreditation, "protocol_only");
             assert!(!op.accredited_with_native_client);
         }
+
+        // RPM proxy declares its rpm_snapshots requirement alongside proxy.
+        assert!(caps.deployment.rpm_snapshots.available);
+        let rpm = caps
+            .formats
+            .iter()
+            .find(|f| f.name == "rpm")
+            .expect("rpm served");
+        let rpm_proxy = rpm
+            .operations
+            .iter()
+            .find(|op| op.mode == "proxy")
+            .expect("rpm proxy");
+        assert_eq!(rpm_proxy.requires, vec!["proxy", "rpm_snapshots"]);
+        let rpm_group = rpm
+            .operations
+            .iter()
+            .find(|op| op.mode == "group")
+            .expect("rpm group");
+        assert!(rpm_group.requires.is_empty());
     }
 
     #[test]
@@ -535,6 +573,7 @@ mod tests {
         let degraded = DeploymentWiring {
             proxy_plane: false,
             apt_snapshot_store: false,
+            rpm_snapshot_store: false,
             trust_ledger: false,
             signed_urls: false,
             ..full_wiring()
@@ -543,6 +582,7 @@ mod tests {
 
         assert!(!caps.deployment.proxy.available);
         assert!(!caps.deployment.apt_snapshots.available);
+        assert!(!caps.deployment.rpm_snapshots.available);
         assert!(!caps.deployment.trusted_channel.available);
         assert!(!caps.deployment.promotions.available);
         assert!(!caps.deployment.signed_urls.available);
@@ -578,6 +618,56 @@ mod tests {
             apt_group.unavailable_reason,
             caps.deployment.apt_snapshots.reason
         );
+
+        // Without rpm_snapshot_store (while proxy_plane is wired), only rpm/proxy
+        // is excluded and reports the exact rpm_snapshots unavailability reason;
+        // rpm/hosted, rpm/group, and other proxy formats stay served.
+        let no_rpm_snapshots = DeploymentWiring {
+            rpm_snapshot_store: false,
+            ..full_wiring()
+        };
+        let rpm_degraded_caps = capabilities_for_wiring(no_rpm_snapshots, None);
+        assert!(rpm_degraded_caps.deployment.proxy.available);
+        assert!(!rpm_degraded_caps.deployment.rpm_snapshots.available);
+        let rpm = rpm_degraded_caps
+            .formats
+            .iter()
+            .find(|f| f.name == "rpm")
+            .expect("rpm served");
+        assert_eq!(rpm.modes, vec!["hosted", "group"]);
+        let rpm_proxy = rpm
+            .operations
+            .iter()
+            .find(|op| op.mode == "proxy")
+            .expect("rpm proxy");
+        assert!(rpm_proxy.declarable);
+        assert!(!rpm_proxy.served);
+        assert_eq!(rpm_proxy.requires, vec!["proxy", "rpm_snapshots"]);
+        assert_eq!(
+            rpm_proxy.unavailable_reason,
+            unavailable_reason_for(
+                no_rpm_snapshots,
+                RepositoryFormat::Rpm,
+                RepositoryMode::Proxy
+            )
+        );
+        assert_eq!(
+            rpm_proxy.unavailable_reason,
+            rpm_degraded_caps.deployment.rpm_snapshots.reason
+        );
+        let rpm_group = rpm
+            .operations
+            .iter()
+            .find(|op| op.mode == "group")
+            .expect("rpm group");
+        assert!(rpm_group.served);
+        assert!(rpm_group.unavailable_reason.is_none());
+        let npm = rpm_degraded_caps
+            .formats
+            .iter()
+            .find(|f| f.name == "npm")
+            .expect("npm served");
+        assert!(npm.modes.contains(&"proxy"));
 
         // Without catalog_writer, no creatable formats are offered at all.
         let no_writer = DeploymentWiring {

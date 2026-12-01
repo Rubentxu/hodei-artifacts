@@ -137,6 +137,7 @@ DeploymentCapabilities:
     - catalog_search
     - proxy
     - apt_snapshots
+    - rpm_snapshots
     - trusted_channel
     - promotions
     - signed_urls
@@ -147,6 +148,7 @@ DeploymentCapabilities:
     catalog_search: { $ref: './console.yaml#/DeploymentFeatureCapability' }
     proxy: { $ref: './console.yaml#/DeploymentFeatureCapability' }
     apt_snapshots: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+    rpm_snapshots: { $ref: './console.yaml#/DeploymentFeatureCapability' }
     trusted_channel: { $ref: './console.yaml#/DeploymentFeatureCapability' }
     promotions: { $ref: './console.yaml#/DeploymentFeatureCapability' }
     signed_urls: { $ref: './console.yaml#/DeploymentFeatureCapability' }

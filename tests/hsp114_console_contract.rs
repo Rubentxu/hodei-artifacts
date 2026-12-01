@@ -659,8 +659,16 @@ async fn the_capabilities_say_what_can_be_created() {
     assert_eq!(body["deployment"]["repository_creation"]["available"], true);
     assert_eq!(body["deployment"]["proxy"]["available"], true);
     assert_eq!(body["deployment"]["apt_snapshots"]["available"], true);
+    assert_eq!(body["deployment"]["rpm_snapshots"]["available"], true);
     assert_eq!(body["deployment"]["trusted_channel"]["available"], true);
     assert_eq!(body["deployment"]["signed_urls"]["available"], false);
+    let rpm_proxy_op = of("rpm")["operations"]
+        .as_array()
+        .expect("rpm operations")
+        .iter()
+        .find(|op| op["mode"] == "proxy")
+        .expect("rpm proxy operation");
+    assert_eq!(rpm_proxy_op["requires"], json!(["proxy", "rpm_snapshots"]));
     assert!(
         body["deployment"]["signed_urls"]["reason"]
             .as_str()
@@ -856,6 +864,153 @@ async fn missing_deployment_dependencies_are_refused_coherently_between_capabili
         .await
         .expect("open create response");
     assert_eq!(ok_create.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn missing_rpm_snapshot_store_is_refused_coherently_between_capabilities_and_creation() {
+    let tmp = Workdir::new();
+    let store = Arc::new(tmp.tenant().catalog_store().await);
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = false;
+    tmp.apply(&mut config);
+
+    let state = bootstrap(
+        &config,
+        BootstrapConfig {
+            register_iam_schema: false,
+            schema_version: None,
+            validate_schemas: false,
+        },
+    )
+    .await
+    .expect("bootstrap")
+    .with_authorization(cedar())
+    .with_repository_auth(
+        Arc::new(TestAuthenticator),
+        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
+    )
+    .with_catalog(store.clone(), store.clone())
+    .with_catalog_search(store.clone())
+    .without_rpm_snapshot_store();
+    let app = build_router(state, &config);
+
+    // Capabilities report `deployment.rpm_snapshots.available == false`, drop
+    // `proxy` from `rpm.modes`, and keep `rpm/hosted`, `rpm/group`, and other
+    // proxy formats (e.g. `npm/proxy`) served.
+    let cap_response = app
+        .clone()
+        .oneshot(request("GET", "/api/v1/capabilities", "alice", None))
+        .await
+        .expect("capabilities response");
+    assert_eq!(cap_response.status(), StatusCode::OK);
+    let cap_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cap_response.into_body(), 1024 * 1024)
+            .await
+            .expect("capabilities body"),
+    )
+    .expect("json");
+    assert_eq!(cap_body["deployment"]["proxy"]["available"], true);
+    assert_eq!(cap_body["deployment"]["rpm_snapshots"]["available"], false);
+    let expected_reason = cap_body["deployment"]["rpm_snapshots"]["reason"]
+        .as_str()
+        .expect("rpm_snapshots unavailable reason");
+
+    let formats = cap_body["formats"].as_array().expect("formats");
+    let rpm = formats
+        .iter()
+        .find(|entry| entry["name"] == "rpm")
+        .expect("rpm hosted and group remain served");
+    assert_eq!(rpm["modes"], json!(["hosted", "group"]));
+    let rpm_ops = rpm["operations"].as_array().expect("rpm operations");
+    let rpm_proxy_op = rpm_ops
+        .iter()
+        .find(|op| op["mode"] == "proxy")
+        .expect("rpm proxy operation");
+    assert_eq!(rpm_proxy_op["declarable"], true);
+    assert_eq!(rpm_proxy_op["served"], false);
+    assert_eq!(rpm_proxy_op["requires"], json!(["proxy", "rpm_snapshots"]));
+    assert_eq!(rpm_proxy_op["unavailable_reason"], expected_reason);
+    let rpm_group_op = rpm_ops
+        .iter()
+        .find(|op| op["mode"] == "group")
+        .expect("rpm group operation");
+    assert_eq!(rpm_group_op["served"], true);
+    assert!(rpm_group_op.get("unavailable_reason").is_none());
+
+    let npm = formats
+        .iter()
+        .find(|entry| entry["name"] == "npm")
+        .expect("npm served");
+    assert_eq!(npm["modes"], json!(["hosted", "proxy", "group"]));
+
+    // Creating an RPM proxy repository is explicitly refused with 501 and the
+    // exact same unavailability reason advertised by `/api/v1/capabilities`.
+    let rpm_proxy_create = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            "alice",
+            Some(json!({
+                "name": "blocked-rpm-proxy",
+                "format": "rpm",
+                "mode": "proxy",
+                "settings": {
+                    "proxy": {
+                        "upstream": {
+                            "id": "fedora",
+                            "url": "https://mirror.example.org/fedora/",
+                            "scopes": ["/"]
+                        }
+                    }
+                }
+            })),
+        ))
+        .await
+        .expect("rpm proxy create response");
+    assert_eq!(rpm_proxy_create.status(), StatusCode::NOT_IMPLEMENTED);
+    let rpm_proxy_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(rpm_proxy_create.into_body(), 1024 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+    assert_eq!(rpm_proxy_body["error"], "unavailable");
+    assert_eq!(rpm_proxy_body["message"], expected_reason);
+
+    // RPM hosted and RPM group do not depend on `rpm_snapshot_store` and still succeed.
+    let rpm_hosted_create = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            "alice",
+            Some(json!({
+                "name": "ok-rpm-hosted",
+                "format": "rpm",
+                "mode": "hosted"
+            })),
+        ))
+        .await
+        .expect("rpm hosted create response");
+    assert_eq!(rpm_hosted_create.status(), StatusCode::CREATED);
+
+    let rpm_group_create = app
+        .oneshot(request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            "alice",
+            Some(json!({
+                "name": "ok-rpm-group",
+                "format": "rpm",
+                "mode": "group",
+                "settings": { "group": { "members": ["ok-rpm-hosted"] } }
+            })),
+        ))
+        .await
+        .expect("rpm group create response");
+    assert_eq!(rpm_group_create.status(), StatusCode::CREATED);
 }
 
 #[tokio::test]
