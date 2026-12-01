@@ -117,12 +117,28 @@ fn config_from_env() -> Option<GraphClientConfig> {
 
 async fn fresh_client() -> Option<Arc<GraphClient>> {
     let Some(config) = config_from_env() else {
+        assert!(
+            std::env::var("HODEI_REQUIRE_IT").as_deref() != Ok("1"),
+            "HODEI_REQUIRE_IT=1 but HODEI_GRAPH_IT_ENDPOINT is not set"
+        );
         eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set");
         return None;
     };
     let mut client = GraphClient::connect(config).await.expect("Dgraph connects");
     client.login().await.expect("Dgraph ACL login succeeds");
     Some(Arc::new(client))
+}
+
+fn current_git_sha() -> String {
+    Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|sha| !sha.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 /// The evidence directory: `target/uat/hsp195/`.
@@ -391,8 +407,9 @@ fn signed_proxy_fixture(
     let mut gzip = GzEncoder::new(Vec::new(), Compression::default());
     gzip.write_all(&packages).expect("Packages gzip input");
     let packages_gz = gzip.finish().expect("Packages gzip bytes");
+    let release_date = apt::Route::release_date(&(Utc::now() - chrono::Duration::seconds(5)));
     let release = format!(
-        "Origin: Hodei fixture\nSuite: stable\nCodename: bookworm\nDate: Tue, 24 Nov 2026 10:00:00 UTC\nArchitectures: amd64\nComponents: main\nSHA256:\n {} {} main/binary-amd64/Packages\n {} {} main/binary-amd64/Packages.gz\n",
+        "Origin: Hodei fixture\nSuite: stable\nCodename: bookworm\nDate: {release_date}\nArchitectures: amd64\nComponents: main\nSHA256:\n {} {} main/binary-amd64/Packages\n {} {} main/binary-amd64/Packages.gz\n",
         sha256_hex(&packages), packages.len(), sha256_hex(&packages_gz), packages_gz.len()
     )
     .into_bytes();
@@ -526,11 +543,13 @@ impl PrincipalAuthenticator for ContractAuthenticator {
         credentials: &Credentials,
     ) -> Result<PrincipalClaims, AuthenticationError> {
         match credentials {
-            Credentials::Bearer(token) if token == "alice" => Ok(PrincipalClaims::new(
-                PrincipalId::new(format!("hrn:hodei:iam::{}:User/alice", self.the_account))
-                    .unwrap(),
-                AccountId::new(self.the_account.clone()).unwrap(),
-            )),
+            Credentials::Bearer(token) if token == "alice" || token == "bob" => {
+                Ok(PrincipalClaims::new(
+                    PrincipalId::new(format!("hrn:hodei:iam::{}:User/{token}", self.the_account))
+                        .unwrap(),
+                    AccountId::new(self.the_account.clone()).unwrap(),
+                ))
+            }
             _ => Err(AuthenticationError::InvalidCredentials),
         }
     }
@@ -2649,4 +2668,754 @@ async fn hsp295_dgraph_apt_proxy_group_revocation_blocks_cached_package() {
     assert!(revoked.header("x-hodei-cache").is_none());
     assert_eq!(upstream.hits.load(Ordering::Relaxed), upstream_hits);
     upstream.stop();
+}
+
+/// Builds a real installable `.deb` inside the pinned Debian container using `dpkg-deb`.
+fn build_real_deb(work: &Path, package: &str, version: &str, payload_text: &str) -> Vec<u8> {
+    let pkg_dir = work.join(format!("pkg-{package}"));
+    let debian_dir = pkg_dir.join("DEBIAN");
+    let payload_dir = pkg_dir.join("usr/share").join(package);
+    std::fs::create_dir_all(&debian_dir).expect("package DEBIAN dir");
+    std::fs::create_dir_all(&payload_dir).expect("package payload dir");
+    let control = format!(
+        concat!(
+            "Package: {package}\n",
+            "Version: {version}\n",
+            "Architecture: amd64\n",
+            "Maintainer: Hodei <hodei@example.local>\n",
+            "Priority: optional\n",
+            "Section: utils\n",
+            "Description: Real package {package}\n",
+            " Built inside debian:bookworm for native apt-get accreditation.\n",
+        ),
+        package = package,
+        version = version,
+    );
+    std::fs::write(debian_dir.join("control"), control).expect("package control");
+    std::fs::write(payload_dir.join("origin.txt"), payload_text).expect("package payload");
+    container_ok(
+        work,
+        &format!(
+            "cd /work && dpkg-deb --build --root-owner-group pkg-{package} {package}.deb && chmod 644 {package}.deb"
+        ),
+    );
+    let deb = std::fs::read(work.join(format!("{package}.deb"))).expect("built deb bytes");
+    assert!(!deb.is_empty(), "dpkg-deb produced a real package");
+    deb
+}
+
+fn first_apt_version_line(output: &str) -> String {
+    output
+        .lines()
+        .find(|line| line.starts_with("apt "))
+        .unwrap_or("apt unknown")
+        .trim()
+        .to_string()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_apt_client_installs_via_direct_proxy_and_offline_cache() {
+    let Some(_client) = fresh_client().await else {
+        return;
+    };
+    require_podman();
+    let the_account = account("apt-proxy-cli");
+    let package = "hello-proxy";
+    let version = "1.2.3-1";
+    let pool_path = "pool/main/h/hello-proxy/hello-proxy_1.2.3-1_amd64.deb";
+    let payload = "served via apt direct proxy\n";
+
+    let work = next("stage-direct-proxy");
+    std::fs::create_dir_all(&work).expect("proxy scratch dir");
+    let deb = build_real_deb(&work, package, version, payload);
+    let deb_sha = sha256_hex(&deb);
+
+    let upstream_signer = hodei_artifacts_api::openpgp::MetadataSigner::generate(
+        "Upstream APT Fixture <upstream@example.local>",
+    )
+    .expect("upstream fixture signer");
+    let trusted_key_asc = upstream_signer.key_asc().expect("upstream public key");
+    std::fs::write(work.join("upstream-key.gpg"), dearmor(&trusted_key_asc))
+        .expect("upstream keyring");
+
+    let mut upstream_files =
+        signed_proxy_fixture(package, version, pool_path, &deb, &upstream_signer);
+    add_inrelease(&mut upstream_files, &upstream_signer);
+    let upstream = ProxyUpstream::start(upstream_files);
+    let upstream_port = upstream.port;
+    let vertical =
+        Vertical::mount_apt_proxy_group(&the_account, upstream_port, &trusted_key_asc).await;
+    let port = serve_over_tcp(&vertical).await;
+
+    // Client writes are refused on a proxy repository.
+    let write_refused = call(
+        port,
+        "PUT",
+        &format!("/apt/apt-proxy/{pool_path}"),
+        Some(&deb),
+    );
+    assert_eq!(
+        write_refused.status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "proxy must refuse client uploads: {}",
+        text_of(&write_refused)
+    );
+
+    // Authorization and scope enforcement on the direct proxy surface.
+    let forbidden = call_as(
+        port,
+        "GET",
+        "/apt/apt-proxy/dists/bookworm/InRelease",
+        "bob",
+        None,
+    );
+    assert_eq!(
+        forbidden.status,
+        StatusCode::FORBIDDEN,
+        "unauthorized principal must get 403: {}",
+        text_of(&forbidden)
+    );
+    let unauthorized = call_as(
+        port,
+        "GET",
+        "/apt/apt-proxy/dists/bookworm/InRelease",
+        "invalid-token",
+        None,
+    );
+    assert_eq!(
+        unauthorized.status,
+        StatusCode::UNAUTHORIZED,
+        "invalid credential must get 401: {}",
+        text_of(&unauthorized)
+    );
+    let unallowed_dist = call(port, "GET", "/apt/apt-proxy/dists/trixie/InRelease", None);
+    assert_eq!(
+        unallowed_dist.status,
+        StatusCode::NOT_FOUND,
+        "distribution outside configured proxy scope must return 404"
+    );
+    let unallowed_component = call(
+        port,
+        "GET",
+        "/apt/apt-proxy/pool/non-free/h/hello-proxy/hello-proxy_1.2.3-1_amd64.deb",
+        None,
+    );
+    assert_eq!(
+        unallowed_component.status,
+        StatusCode::NOT_FOUND,
+        "component outside configured proxy scope must return 404"
+    );
+    let proxy_key = call(port, "GET", "/apt/apt-proxy/key.asc", None);
+    assert_eq!(
+        proxy_key.status,
+        StatusCode::NOT_FOUND,
+        "direct proxy preserves upstream signing and does not serve a hub key"
+    );
+
+    // Pass 1: fresh apt-get container against direct proxy with upstream reachable.
+    let apt_script = format!(
+        concat!(
+            "set -e\n",
+            "rm -f /etc/apt/sources.list.d/debian.sources\n",
+            "apt-get --version | head -n 1\n",
+            "printf 'deb [signed-by=/work/upstream-key.gpg] http://alice:alice@127.0.0.1:{port}/apt/apt-proxy bookworm main\\n' ",
+            "> /etc/apt/sources.list.d/hodei-proxy.list\n",
+            "apt-get update -qq\n",
+            "apt-get install -y -qq {package}\n",
+            "dpkg-query -W -f='${{Status}} ${{Package}} ${{Version}} ${{Architecture}}\\n' {package}\n",
+            "cat /usr/share/{package}/origin.txt\n",
+        ),
+        port = port,
+        package = package,
+    );
+    let pass1 = container_ok(&work, &apt_script);
+    let apt_version = first_apt_version_line(&pass1);
+    assert!(
+        pass1.contains(&format!("install ok installed {package} {version} amd64")),
+        "dpkg must report package identity after direct proxy install: {pass1}"
+    );
+    assert!(
+        pass1.contains(payload.trim()),
+        "installed payload must match upstream package: {pass1}"
+    );
+
+    // Detached Release + Release.gpg also verify cleanly through the direct proxy.
+    let release = call(port, "GET", "/apt/apt-proxy/dists/bookworm/Release", None);
+    assert_eq!(release.status, StatusCode::OK, "{}", text_of(&release));
+    let release_sig = call(
+        port,
+        "GET",
+        "/apt/apt-proxy/dists/bookworm/Release.gpg",
+        None,
+    );
+    assert_eq!(
+        release_sig.status,
+        StatusCode::OK,
+        "{}",
+        text_of(&release_sig)
+    );
+    let verify_dir = next("direct-proxy-gpgv");
+    std::fs::create_dir_all(&verify_dir).expect("gpgv dir");
+    std::fs::write(verify_dir.join("Release"), &release.body).expect("write release");
+    std::fs::write(verify_dir.join("Release.gpg"), &release_sig.body).expect("write release.gpg");
+    std::fs::write(verify_dir.join("keyring.bin"), dearmor(&trusted_key_asc))
+        .expect("write upstream keyring");
+    assert!(
+        gpgv_verdict(&verify_dir, "Release.gpg", "Release"),
+        "proxied Release.gpg must open against pinned upstream key"
+    );
+
+    // Provenance receipt persisted in Dgraph for the proxied .deb.
+    let ledger = DgraphProvenanceLedger::open(fresh_client().await.expect("ledger client"))
+        .await
+        .expect("Dgraph provenance ledger opens");
+    let receipts =
+        hodei_catalog::ProvenanceLedger::receipts_of(&ledger, &the_account, "apt-proxy", pool_path)
+            .await
+            .expect("persisted Dgraph receipts are readable");
+    let receipt = receipts
+        .iter()
+        .find(|receipt| receipt.digest.value == deb_sha)
+        .expect("direct proxy receipt must persist in Dgraph");
+    assert_eq!(receipt.upstream_id, format!("apt-it-{upstream_port}"));
+
+    // Block upstream completely by shutting down its TCP listener.
+    upstream.stop();
+
+    // Pass 2: brand-new container (empty client apt cache) with upstream closed.
+    let pass2 = container_ok(&work, &apt_script);
+    assert!(
+        pass2.contains(&format!("install ok installed {package} {version} amd64")),
+        "second apt-get run with empty client cache and stopped upstream must install from proxy cache: {pass2}"
+    );
+    assert!(
+        pass2.contains(payload.trim()),
+        "offline-cache payload must match byte for byte: {pass2}"
+    );
+    let cached_inrelease = call(port, "GET", "/apt/apt-proxy/dists/bookworm/InRelease", None);
+    assert_eq!(cached_inrelease.status, StatusCode::OK);
+    assert_eq!(
+        cached_inrelease.header("x-hodei-cache").as_deref(),
+        Some("hit")
+    );
+    let cached_deb = call(port, "GET", &format!("/apt/apt-proxy/{pool_path}"), None);
+    assert_eq!(cached_deb.status, StatusCode::OK);
+    assert_eq!(cached_deb.body, deb);
+    assert_eq!(cached_deb.header("x-hodei-cache").as_deref(), Some("hit"));
+
+    let sha = current_git_sha();
+    record_evidence(
+        "the_real_apt_client_installs_via_direct_proxy_and_offline_cache",
+        &format!(
+            "status=PASS sha={sha} client=\"{apt_version}\" endpoint=/apt/apt-proxy \
+             cmd=\"apt-get update -qq && apt-get install -y -qq {package}\" \
+             pkg={package}:{version}:amd64 deb_sha256={deb_sha} \
+             pass1=upstream_ok_signed_inrelease_and_release_gpg \
+             pass2=empty_client_cache_upstream_stopped_cache_hit \
+             write_refusal=405 authz=403/401 scope=404 fixture=local_openpgp"
+        ),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_apt_client_installs_via_apt_group_with_hodei_signature() {
+    let Some(_client) = fresh_client().await else {
+        return;
+    };
+    require_podman();
+    let the_account = account("apt-group-cli");
+    let proxy_pkg = "hello-group-proxy";
+    let proxy_ver = "2.0.0-1";
+    let proxy_pool = "pool/main/h/hello-group-proxy/hello-group-proxy_2.0.0-1_amd64.deb";
+    let proxy_payload = "from upstream proxy member\n";
+
+    let hosted_pkg = "hello-group-hosted";
+    let hosted_ver = "1.5.0-1";
+    let hosted_pool = "pool/main/hello-group-hosted/hello-group-hosted_1.5.0-1_amd64.deb";
+    let hosted_payload = "from exclusive hosted member\n";
+
+    let work = next("stage-apt-group");
+    std::fs::create_dir_all(&work).expect("group scratch dir");
+    let proxy_deb = build_real_deb(&work, proxy_pkg, proxy_ver, proxy_payload);
+    let hosted_deb = build_real_deb(&work, hosted_pkg, hosted_ver, hosted_payload);
+    let proxy_sha = sha256_hex(&proxy_deb);
+    let hosted_sha = sha256_hex(&hosted_deb);
+
+    let upstream_signer = hodei_artifacts_api::openpgp::MetadataSigner::generate(
+        "Upstream Group Fixture <upstream-group@example.local>",
+    )
+    .expect("upstream group signer");
+    let trusted_key_asc = upstream_signer.key_asc().expect("upstream public key");
+    let mut upstream_files = signed_proxy_fixture(
+        proxy_pkg,
+        proxy_ver,
+        proxy_pool,
+        &proxy_deb,
+        &upstream_signer,
+    );
+    add_inrelease(&mut upstream_files, &upstream_signer);
+    let upstream = ProxyUpstream::start(upstream_files);
+    let upstream_port = upstream.port;
+    let vertical =
+        Vertical::mount_apt_proxy_group(&the_account, upstream_port, &trusted_key_asc).await;
+    let port = serve_over_tcp(&vertical).await;
+
+    // Publish the exclusive package into the hosted member of the group.
+    let published = call(
+        port,
+        "PUT",
+        &format!("/apt/apt-hosted/{hosted_pool}"),
+        Some(&hosted_deb),
+    );
+    assert_eq!(published.status, StatusCode::OK, "{}", text_of(&published));
+
+    // Client writes are refused on the group repository and unauthorized callers get 403.
+    let write_refused = call(
+        port,
+        "PUT",
+        &format!("/apt/apt-group/{hosted_pool}"),
+        Some(&hosted_deb),
+    );
+    assert_eq!(
+        write_refused.status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "group must refuse client uploads: {}",
+        text_of(&write_refused)
+    );
+    let forbidden = call_as(
+        port,
+        "GET",
+        "/apt/apt-group/dists/bookworm/InRelease",
+        "bob",
+        None,
+    );
+    assert_eq!(
+        forbidden.status,
+        StatusCode::FORBIDDEN,
+        "unauthorized principal must get 403 on group: {}",
+        text_of(&forbidden)
+    );
+
+    // Pin Hodei's OpenPGP group key (distinct from the upstream signer key).
+    let group_key = call(port, "GET", "/apt/apt-group/key.asc", None);
+    assert_eq!(group_key.status, StatusCode::OK, "{}", text_of(&group_key));
+    let group_key_asc = text_of(&group_key);
+    assert_ne!(
+        group_key_asc, trusted_key_asc,
+        "group metadata is signed by Hodei's own OpenPGP key, not the upstream key"
+    );
+    std::fs::write(work.join("group-key.gpg"), dearmor(&group_key_asc)).expect("group keyring");
+
+    // Real apt-get client consumes the composite group, verifies Hodei's InRelease,
+    // fetches Packages via Acquire-By-Hash, and installs packages from both members.
+    let group_script = format!(
+        concat!(
+            "set -e\n",
+            "rm -f /etc/apt/sources.list.d/debian.sources\n",
+            "apt-get --version | head -n 1\n",
+            "printf 'deb [signed-by=/work/group-key.gpg] http://alice:alice@127.0.0.1:{port}/apt/apt-group bookworm main\\n' ",
+            "> /etc/apt/sources.list.d/hodei-group.list\n",
+            "apt-get update -o Debug::Acquire::http=true 2>&1\n",
+            "apt-get install -y -qq {proxy_pkg} {hosted_pkg}\n",
+            "dpkg-query -W -f='${{Status}} ${{Package}} ${{Version}} ${{Architecture}}\\n' {proxy_pkg} {hosted_pkg}\n",
+            "cat /usr/share/{proxy_pkg}/origin.txt\n",
+            "cat /usr/share/{hosted_pkg}/origin.txt\n",
+        ),
+        port = port,
+        proxy_pkg = proxy_pkg,
+        hosted_pkg = hosted_pkg,
+    );
+    let output = container_ok(&work, &group_script);
+    let apt_version = first_apt_version_line(&output);
+    assert!(
+        output.contains("/apt/apt-group/dists/bookworm/InRelease"),
+        "apt-get must fetch the group InRelease signed by Hodei: {output}"
+    );
+    assert!(
+        output.contains("/apt/apt-group/dists/bookworm/main/binary-amd64/by-hash/SHA256/"),
+        "apt-get must acquire the group Packages index via by-hash: {output}"
+    );
+    assert!(
+        output.contains(&format!(
+            "install ok installed {proxy_pkg} {proxy_ver} amd64"
+        )),
+        "dpkg must install the proxy-sourced package via the group: {output}"
+    );
+    assert!(
+        output.contains(&format!(
+            "install ok installed {hosted_pkg} {hosted_ver} amd64"
+        )),
+        "dpkg must install the exclusive hosted-sourced package via the group: {output}"
+    );
+    assert!(
+        output.contains(proxy_payload.trim()) && output.contains(hosted_payload.trim()),
+        "installed payloads from both group members must match: {output}"
+    );
+
+    // Durable Dgraph snapshot preserves member provenance and by-hash addressability.
+    let key = AptSnapshotKey {
+        account: the_account.clone(),
+        group: "apt-group".into(),
+        distribution: "bookworm".into(),
+        principal_subject: format!("hrn:hodei:iam::{the_account}:User/alice"),
+    };
+    let snapshot = vertical
+        .store
+        .current_apt_snapshot(&key)
+        .await
+        .expect("group snapshot lookup")
+        .expect("durable Dgraph group snapshot exists");
+    let proxy_member = snapshot
+        .members
+        .iter()
+        .find(|member| member.package == proxy_pkg && member.version == proxy_ver)
+        .expect("snapshot records proxy member provenance");
+    assert_eq!(proxy_member.repository, "apt-proxy");
+    assert_eq!(proxy_member.content.location.digest.value, proxy_sha);
+    let hosted_member = snapshot
+        .members
+        .iter()
+        .find(|member| member.package == hosted_pkg && member.version == hosted_ver)
+        .expect("snapshot records exclusive hosted member provenance");
+    assert_eq!(hosted_member.repository, "apt-hosted");
+    assert_eq!(hosted_member.content.location.digest.value, hosted_sha);
+
+    let ledger = DgraphProvenanceLedger::open(fresh_client().await.expect("ledger client"))
+        .await
+        .expect("Dgraph provenance ledger opens");
+    let receipts = hodei_catalog::ProvenanceLedger::receipts_of(
+        &ledger,
+        &the_account,
+        "apt-proxy",
+        proxy_pool,
+    )
+    .await
+    .expect("proxy provenance receipts readable");
+    let receipt = receipts
+        .iter()
+        .find(|receipt| receipt.digest.value == proxy_sha)
+        .expect("proxy provenance receipt persists in Dgraph after group install");
+    assert_eq!(receipt.upstream_id, format!("apt-it-{upstream_port}"));
+
+    upstream.stop();
+
+    let sha = current_git_sha();
+    record_evidence(
+        "the_real_apt_client_installs_via_apt_group_with_hodei_signature",
+        &format!(
+            "status=PASS sha={sha} client=\"{apt_version}\" endpoint=/apt/apt-group \
+             cmd=\"apt-get update && apt-get install -y -qq {proxy_pkg} {hosted_pkg}\" \
+             proxy_pkg={proxy_pkg}:{proxy_ver}:amd64({proxy_sha}) \
+             hosted_pkg={hosted_pkg}:{hosted_ver}:amd64({hosted_sha}) \
+             signature=hodei_openpgp by_hash=verified provenance=persisted fixture=local_openpgp"
+        ),
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_real_apt_client_fails_closed_on_tampered_deb_and_metadata() {
+    let Some(_client) = fresh_client().await else {
+        return;
+    };
+    require_podman();
+
+    // Case A: tampered InRelease and Release metadata rejected fail-closed by proxy and group.
+    let meta_account = account("apt-tamper-meta");
+    let meta_pkg = "hello-tampered-meta";
+    let meta_ver = "1.0.0";
+    let meta_pool = "pool/main/h/hello-tampered-meta/hello-tampered-meta_1.0.0_amd64.deb";
+    let meta_work = next("stage-tamper-meta");
+    std::fs::create_dir_all(&meta_work).expect("tamper meta dir");
+    let meta_deb = build_real_deb(&meta_work, meta_pkg, meta_ver, "untouched\n");
+
+    let meta_signer = hodei_artifacts_api::openpgp::MetadataSigner::generate(
+        "Tamper Meta Signer <meta@example.local>",
+    )
+    .expect("meta signer");
+    let meta_key_asc = meta_signer.key_asc().expect("meta public key");
+    std::fs::write(meta_work.join("upstream-key.gpg"), dearmor(&meta_key_asc))
+        .expect("meta upstream keyring");
+
+    let mut tampered_meta_files =
+        signed_proxy_fixture(meta_pkg, meta_ver, meta_pool, &meta_deb, &meta_signer);
+    add_inrelease(&mut tampered_meta_files, &meta_signer);
+    // Corrupt signed bytes after signing so OpenPGP verification must fail closed.
+    let corrupted_inrelease =
+        String::from_utf8(tampered_meta_files["dists/bookworm/InRelease"].clone())
+            .expect("InRelease is UTF-8")
+            .replace("Origin: Hodei fixture", "Origin: Tampered Mirror");
+    tampered_meta_files.insert(
+        "dists/bookworm/InRelease".into(),
+        corrupted_inrelease.into_bytes(),
+    );
+    let corrupted_release =
+        String::from_utf8(tampered_meta_files["dists/bookworm/Release"].clone())
+            .expect("Release is UTF-8")
+            .replace("Origin: Hodei fixture", "Origin: Tampered Mirror");
+    tampered_meta_files.insert(
+        "dists/bookworm/Release".into(),
+        corrupted_release.into_bytes(),
+    );
+
+    let meta_upstream = ProxyUpstream::start(tampered_meta_files);
+    let meta_vertical =
+        Vertical::mount_apt_proxy_group(&meta_account, meta_upstream.port, &meta_key_asc).await;
+    let meta_port = serve_over_tcp(&meta_vertical).await;
+
+    let proxy_inrelease = call(
+        meta_port,
+        "GET",
+        "/apt/apt-proxy/dists/bookworm/InRelease",
+        None,
+    );
+    assert_eq!(
+        proxy_inrelease.status,
+        StatusCode::BAD_GATEWAY,
+        "proxy must fail closed on tampered InRelease: {}",
+        text_of(&proxy_inrelease)
+    );
+    let proxy_release = call(
+        meta_port,
+        "GET",
+        "/apt/apt-proxy/dists/bookworm/Release",
+        None,
+    );
+    assert_eq!(
+        proxy_release.status,
+        StatusCode::BAD_GATEWAY,
+        "proxy must fail closed on tampered Release: {}",
+        text_of(&proxy_release)
+    );
+    let group_inrelease = call(
+        meta_port,
+        "GET",
+        "/apt/apt-group/dists/bookworm/InRelease",
+        None,
+    );
+    assert_eq!(
+        group_inrelease.status,
+        StatusCode::BAD_GATEWAY,
+        "group must fail closed on tampered member metadata: {}",
+        text_of(&group_inrelease)
+    );
+    let meta_group_key = call(meta_port, "GET", "/apt/apt-group/key.asc", None);
+    assert_eq!(meta_group_key.status, StatusCode::OK);
+    std::fs::write(
+        meta_work.join("group-key.gpg"),
+        dearmor(&text_of(&meta_group_key)),
+    )
+    .expect("meta group keyring");
+    let meta_snapshot_key = AptSnapshotKey {
+        account: meta_account.clone(),
+        group: "apt-group".into(),
+        distribution: "bookworm".into(),
+        principal_subject: format!("hrn:hodei:iam::{meta_account}:User/alice"),
+    };
+    assert!(
+        meta_vertical
+            .store
+            .current_apt_snapshot(&meta_snapshot_key)
+            .await
+            .expect("snapshot lookup")
+            .is_none(),
+        "tampered metadata must not publish a durable group snapshot"
+    );
+
+    let meta_proxy_refusal = container(
+        &meta_work,
+        &format!(
+            concat!(
+                "rm -f /etc/apt/sources.list.d/debian.sources\n",
+                "apt-get --version | head -n 1\n",
+                "printf 'deb [signed-by=/work/upstream-key.gpg] http://alice:alice@127.0.0.1:{port}/apt/apt-proxy bookworm main\\n' ",
+                "> /etc/apt/sources.list.d/hodei.list\n",
+                "apt-get update >/tmp/update.log 2>&1 || true\n",
+                "cat /tmp/update.log\n",
+                "if apt-get install -y {pkg} >/tmp/install.log 2>&1; then echo INSTALLED; exit 1; fi\n",
+                "if dpkg-query -W {pkg} >/dev/null 2>&1; then echo PRESENT; exit 1; fi\n",
+                "cat /tmp/install.log; echo META_REFUSED\n",
+            ),
+            port = meta_port,
+            pkg = meta_pkg,
+        ),
+    );
+    let meta_proxy_stdout = String::from_utf8_lossy(&meta_proxy_refusal.stdout);
+    assert!(
+        meta_proxy_refusal.status.success()
+            && meta_proxy_stdout.contains("502")
+            && meta_proxy_stdout.contains("Failed to fetch")
+            && meta_proxy_stdout.contains("META_REFUSED")
+            && !meta_proxy_stdout.contains("INSTALLED")
+            && !meta_proxy_stdout.contains("PRESENT"),
+        "real apt-get must observe 502 and refuse installing when proxy rejects tampered metadata:\n{meta_proxy_stdout}\n{}",
+        String::from_utf8_lossy(&meta_proxy_refusal.stderr),
+    );
+    let apt_version = first_apt_version_line(&meta_proxy_stdout);
+
+    let meta_group_refusal = container(
+        &meta_work,
+        &format!(
+            concat!(
+                "rm -f /etc/apt/sources.list.d/debian.sources\n",
+                "printf 'deb [signed-by=/work/group-key.gpg] http://alice:alice@127.0.0.1:{port}/apt/apt-group bookworm main\\n' ",
+                "> /etc/apt/sources.list.d/hodei.list\n",
+                "apt-get update >/tmp/update.log 2>&1 || true\n",
+                "cat /tmp/update.log\n",
+                "if apt-get install -y {pkg} >/tmp/install.log 2>&1; then echo INSTALLED; exit 1; fi\n",
+                "if dpkg-query -W {pkg} >/dev/null 2>&1; then echo PRESENT; exit 1; fi\n",
+                "cat /tmp/install.log; echo META_REFUSED\n",
+            ),
+            port = meta_port,
+            pkg = meta_pkg,
+        ),
+    );
+    let meta_group_stdout = String::from_utf8_lossy(&meta_group_refusal.stdout);
+    assert!(
+        meta_group_refusal.status.success()
+            && meta_group_stdout.contains("502")
+            && meta_group_stdout.contains("Failed to fetch")
+            && meta_group_stdout.contains("META_REFUSED")
+            && !meta_group_stdout.contains("INSTALLED")
+            && !meta_group_stdout.contains("PRESENT"),
+        "real apt-get must observe 502 and refuse installing when group rejects tampered metadata:\n{meta_group_stdout}\n{}",
+        String::from_utf8_lossy(&meta_group_refusal.stderr),
+    );
+    meta_upstream.stop();
+
+    // Case B: validly signed InRelease/Packages, but tampered .deb bytes at the pool path.
+    let deb_account = account("apt-tamper-deb");
+    let deb_pkg = "hello-tampered-deb";
+    let deb_ver = "1.0.0";
+    let deb_pool = "pool/main/h/hello-tampered-deb/hello-tampered-deb_1.0.0_amd64.deb";
+    let deb_work = next("stage-tamper-deb");
+    std::fs::create_dir_all(&deb_work).expect("tamper deb dir");
+    let legit_deb = build_real_deb(&deb_work, deb_pkg, deb_ver, "legitimate payload\n");
+    let mut tampered_deb = legit_deb.clone();
+    let last_idx = tampered_deb.len() - 1;
+    tampered_deb[last_idx] ^= 0xff;
+    assert_ne!(sha256_hex(&legit_deb), sha256_hex(&tampered_deb));
+
+    let deb_signer = hodei_artifacts_api::openpgp::MetadataSigner::generate(
+        "Tamper Deb Signer <deb@example.local>",
+    )
+    .expect("deb signer");
+    let deb_key_asc = deb_signer.key_asc().expect("deb public key");
+    std::fs::write(deb_work.join("upstream-key.gpg"), dearmor(&deb_key_asc))
+        .expect("deb upstream keyring");
+
+    let mut tampered_deb_files =
+        signed_proxy_fixture(deb_pkg, deb_ver, deb_pool, &legit_deb, &deb_signer);
+    add_inrelease(&mut tampered_deb_files, &deb_signer);
+    // Replace the pool payload with tampered bytes whose digest disagrees with the signed index.
+    tampered_deb_files.insert(deb_pool.into(), tampered_deb);
+
+    let deb_upstream = ProxyUpstream::start(tampered_deb_files);
+    let deb_vertical =
+        Vertical::mount_apt_proxy_group(&deb_account, deb_upstream.port, &deb_key_asc).await;
+    let deb_port = serve_over_tcp(&deb_vertical).await;
+
+    let deb_group_key = call(deb_port, "GET", "/apt/apt-group/key.asc", None);
+    assert_eq!(deb_group_key.status, StatusCode::OK);
+    std::fs::write(
+        deb_work.join("group-key.gpg"),
+        dearmor(&text_of(&deb_group_key)),
+    )
+    .expect("deb group keyring");
+
+    let proxy_install_refused = container(
+        &deb_work,
+        &format!(
+            concat!(
+                "set -e\n",
+                "rm -f /etc/apt/sources.list.d/debian.sources\n",
+                "printf 'deb [signed-by=/work/upstream-key.gpg] http://alice:alice@127.0.0.1:{port}/apt/apt-proxy bookworm main\\n' ",
+                "> /etc/apt/sources.list.d/hodei.list\n",
+                "apt-get update -qq\n",
+                "if apt-get install -y {pkg} >/tmp/install.log 2>&1; then echo INSTALLED; exit 1; fi\n",
+                "if dpkg-query -W {pkg} >/dev/null 2>&1; then echo PRESENT; exit 1; fi\n",
+                "cat /tmp/install.log; echo REFUSED_CLOSED\n",
+            ),
+            port = deb_port,
+            pkg = deb_pkg,
+        ),
+    );
+    let proxy_install_stdout = String::from_utf8_lossy(&proxy_install_refused.stdout);
+    assert!(
+        proxy_install_refused.status.success()
+            && proxy_install_stdout.contains("REFUSED_CLOSED")
+            && !proxy_install_stdout.contains("INSTALLED")
+            && !proxy_install_stdout.contains("PRESENT"),
+        "direct proxy must reject tampered .deb so apt-get fails closed without installing:\n{proxy_install_stdout}\n{}",
+        String::from_utf8_lossy(&proxy_install_refused.stderr),
+    );
+    assert!(
+        deb_vertical
+            .store
+            .asset(&deb_account, "apt-proxy", deb_pool)
+            .await
+            .is_err(),
+        "tampered .deb must never be cataloged as an active proxy asset"
+    );
+
+    let group_install_refused = container(
+        &deb_work,
+        &format!(
+            concat!(
+                "set -e\n",
+                "rm -f /etc/apt/sources.list.d/debian.sources\n",
+                "printf 'deb [signed-by=/work/group-key.gpg] http://alice:alice@127.0.0.1:{port}/apt/apt-group bookworm main\\n' ",
+                "> /etc/apt/sources.list.d/hodei.list\n",
+                "apt-get update -qq\n",
+                "if apt-get install -y {pkg} >/tmp/install.log 2>&1; then echo INSTALLED; exit 1; fi\n",
+                "if dpkg-query -W {pkg} >/dev/null 2>&1; then echo PRESENT; exit 1; fi\n",
+                "cat /tmp/install.log; echo REFUSED_CLOSED\n",
+            ),
+            port = deb_port,
+            pkg = deb_pkg,
+        ),
+    );
+    let group_install_stdout = String::from_utf8_lossy(&group_install_refused.stdout);
+    assert!(
+        group_install_refused.status.success()
+            && group_install_stdout.contains("REFUSED_CLOSED")
+            && !group_install_stdout.contains("INSTALLED")
+            && !group_install_stdout.contains("PRESENT"),
+        "group must reject tampered .deb so apt-get fails closed without installing:\n{group_install_stdout}\n{}",
+        String::from_utf8_lossy(&group_install_refused.stderr),
+    );
+
+    // Case C: unauthorized principal receives native apt-get 403 Forbidden failure.
+    let authz_refused = container(
+        &deb_work,
+        &format!(
+            concat!(
+                "rm -f /etc/apt/sources.list.d/debian.sources\n",
+                "printf 'deb [signed-by=/work/upstream-key.gpg] http://bob:bob@127.0.0.1:{port}/apt/apt-proxy bookworm main\\n' ",
+                "> /etc/apt/sources.list.d/hodei.list\n",
+                "apt-get update\n",
+            ),
+            port = deb_port,
+        ),
+    );
+    let authz_combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&authz_refused.stdout),
+        String::from_utf8_lossy(&authz_refused.stderr)
+    );
+    assert!(
+        !authz_refused.status.success() && authz_combined.contains("403"),
+        "unauthorized apt-get update must fail natively with 403:\n{authz_combined}"
+    );
+    deb_upstream.stop();
+
+    let sha = current_git_sha();
+    record_evidence(
+        "the_real_apt_client_fails_closed_on_tampered_deb_and_metadata",
+        &format!(
+            "status=PASS sha={sha} client=\"{apt_version}\" endpoints=/apt/apt-proxy,/apt/apt-group \
+             tampered_metadata=502_and_apt_update_failed \
+             tampered_deb=502_quarantined_and_apt_install_failed_without_install \
+             unauthorized_bob=403_native_apt_failure fixture=local_openpgp"
+        ),
+    );
 }

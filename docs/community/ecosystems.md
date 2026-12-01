@@ -32,7 +32,7 @@ expone en tiempo de ejecución en `GET /api/v1/capabilities`:
 | `cargo` | Sí | No | No | `/cargo/{repo}/...` | Sparse registry (`config.json`); `proxy`/`group` rechazados |
 | `go` | Sí | Sí | Sí | `/go/{repo}/...` | Grupo resuelve versión completa desde un único miembro |
 | `nuget` | Sí | Sí | No | `/nuget/{repo}/...` | NuGet v3; `group` rechazado en dialecto NuGet |
-| `apt` | Sí | No | No | `/apt/{repo}/...` | Índice `Packages`/`Release` + `Release.gpg` + clave pública |
+| `apt` | Sí | Sí | Sí | `/apt/{repo}/...` | `InRelease`/`Release` + `Release.gpg` + `by-hash` y `/key.asc` (`hosted`/`group`); proxy verificado con clave OpenPGP anclada |
 | `rpm` | Sí | Sí | Sí | `/yum/{repo}/...` | Repodata `repomd.xml` + `repomd.xml.asc` + `/key.asc` |
 | `terraform` | Sí | Sí | No | `/terraform/{repo}/...` | Network mirror de providers (proxy) y registry privado de módulos (hosted); el mirror solo habla con upstreams que sirvan ese protocolo, y para que `terraform init` instale providers necesita una clave en `[signing]` (URLs de zip firmadas; ver [`configuration.md`](configuration.md) §5.9) |
 | `conan` | Sí | No | No | `/conan/{repo}/...` | Conan 2: recipes y binarios por package id (solo hosted) |
@@ -339,17 +339,22 @@ GOPROXY="http://127.0.0.1:${PORT}/go/doc-go" GOSUMDB=off \
 
 ### APT (`apt`)
 
-- **Estado:** `NOT_RUN` (acreditado en workspace por `hsp122_apt_e2e` y `hsp122_apt_client`)
-- **Versión de cliente:** `apt` `2.7+` (Debian/Ubuntu)
-- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`RepositoryFormat::Apt` solo sirve `hosted` en esta versión)
+- **Estado:** `VERIFIED` con cliente `apt-get` real (`apt 2.6.2 (amd64)` en `docker.io/library/debian:bookworm`) sobre Dgraph real con ACL en `tests/hsp195_apt_dgraph_it.rs` (`hosted`, `proxy` directo con caché offline tras cerrar el upstream, `group` compuesto con firma OpenPGP de Hodei y `by-hash`, y rechazo fail-closed ante `.deb` o `InRelease`/`Release` manipulados) y en `tests/hsp122_apt_e2e.rs` / `tests/hsp122_apt_client.rs`.
+- **Límite de acreditación:** los recorridos de `proxy` directo y `group` están acreditados frente a una fixture HTTP local controlada con firmas OpenPGP reales (`MetadataSigner`) y paquetes `.deb` construidos con `dpkg-deb`; no declara acreditación contra un mirror público real como `deb.debian.org`.
+- **Versión de cliente:** `apt` `2.6.2` (`debian:bookworm`, `dpkg 1.21.23`, `gpgv 2.2.40`)
+- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream`; APT sirve `hosted`, `proxy` y `group`. En `proxy`, configura `settings.apt.trusted_key_asc` (clave pública del upstream anclada por el operador) y opcionalmente `distributions`, `components` y `architectures`; el proxy aplica verificación OpenPGP y protección anti-rollback/freeze (ver [`mirror-metadata.md`](../security/mirror-metadata.md)) y rechaza escrituras cliente (`PUT` responde `405`). En `group`, `settings.group.members` compone miembros `proxy` y `hosted` bajo la firma OpenPGP propia de Hodei con `Acquire-By-Hash: yes` y snapshots duraderos en Dgraph (también solo lectura: `PUT` responde `405`).
 - **Rutas reales:**
   - `hosted`: `PUT /apt/{repo}/pool/.../*.deb`, `GET /apt/{repo}/dists/{suite}/binary-{arch}/Packages`, `GET /apt/{repo}/dists/{suite}/Release`, `GET /apt/{repo}/dists/{suite}/Release.gpg`, `GET /apt/{repo}/key.asc`
-  - Límite de carga: `max_body_size` + `256 KiB`
+  - `proxy`: `GET /apt/{repo}/dists/{dist}/InRelease`, `GET /apt/{repo}/dists/{dist}/Release`, `GET /apt/{repo}/dists/{dist}/Release.gpg`, `GET /apt/{repo}/dists/{dist}/{component}/binary-{arch}/Packages[.gz|.xz]`, `GET /apt/{repo}/dists/{dist}/{component}/binary-{arch}/by-hash/SHA256/{hash}`, `GET /apt/{repo}/pool/.../*.deb` (no expone `/key.asc`: el cliente fija la clave pública del upstream en `signed-by`)
+  - `group`: `GET /apt/{repo}/key.asc`, `GET /apt/{repo}/dists/{dist}/InRelease`, `GET /apt/{repo}/dists/{dist}/Release`, `GET /apt/{repo}/dists/{dist}/Release.gpg`, `GET /apt/{repo}/dists/{dist}/main/binary-{arch}/Packages`, `GET /apt/{repo}/dists/{dist}/main/binary-{arch}/by-hash/SHA256/{hash}`, `GET /apt/{repo}/pool/.../*.deb`
+  - Límite de carga: `max_body_size` + `256 KiB` (publicación `hosted`)
+- **Integridad y caché:** el proxy verifica la firma de `InRelease`/`Release.gpg` contra `trusted_key_asc` y los SHA-256/tamaños de `Packages` y `.deb` antes de servir o publicar en catálogo; si el upstream altera metadatos o un `.deb`, el servicio falla cerrado (`502`) sin catalogar contenido manipulado. Con el upstream no disponible, las entradas ya cacheadas y verificadas siguen sirviéndose desde la caché del proxy.
 - **Credenciales seguras y firma:** instala la clave pública de `/apt/{repo}/key.asc` en `/etc/apt/keyrings/` (`signed-by=...`); **nunca** uses `[trusted=yes]` en producción. Usa `/etc/apt/auth.conf.d/` (permisos `600`) para credenciales.
 
 **Ejemplo offline (laboratorio local `127.0.0.1`):**
 
 ```bash
+# Repositorio APT hosted y clave pública de Hodei (para hosted o group)
 curl -sS -X POST "http://127.0.0.1:${PORT}/api/v1/catalog/repositories" \
   -H "Authorization: Bearer ${HODEI_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -357,6 +362,10 @@ curl -sS -X POST "http://127.0.0.1:${PORT}/api/v1/catalog/repositories" \
 
 curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
   "http://127.0.0.1:${PORT}/apt/doc-apt/key.asc" -o hodei-apt.asc
+
+# Conexión de cliente apt-get con signed-by (proxy directo: fija la clave del upstream;
+# group/hosted: fija hodei-apt.asc dearmored en /etc/apt/keyrings/)
+# deb [signed-by=/etc/apt/keyrings/hodei-apt.gpg] http://127.0.0.1:${PORT}/apt/doc-apt-group bookworm main
 ```
 
 ---
