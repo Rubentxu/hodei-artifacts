@@ -645,6 +645,17 @@ pipeline {
                 sh(
                     "cargo test --workspace --test hsp331_gc_two_nodes_dgraph_it -- --test-threads=1"
                 )
+                // El perfil HA minimo (HSP-145 AC1/AC4): DOS procesos reales
+                // del binario detras de un balanceador minimo (round-robin
+                // TCP) sobre la misma autoridad Dgraph y el mismo CAS. Sin
+                // HODEI_GRAPH_IT_ENDPOINT se salta (y con HODEI_REQUIRE_IT=1
+                // FALLA: higiene HSP-332); con el alpha real publica por
+                // ambos caminos, mata un nodo con SIGKILL a mitad de commit
+                // y mide RPO/RTO como JSON en target/uat/hsp145/. Un solo
+                // hilo: comparten autoridad y directorio de contenido.
+                sh(
+                    "cargo test --workspace --test hsp145_ha_failover_dgraph_it -- --test-threads=1"
+                )
                 // El humo del perfil productivo sobre la autoridad unica
                 // (HSP-209): sin HODEI_GRAPH_IT_ENDPOINT se salta; con el
                 // alpha real arranca el binario con RUN_MODE=dgraph

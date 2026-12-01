@@ -70,9 +70,15 @@ fn config_from_env() -> Option<GraphClientConfig> {
     Some(GraphClientConfig::from_toml_str(&text).expect("the IT configuration validates"))
 }
 
-/// A new authenticated connection. `None` without environment: the IT is gated.
+/// A new authenticated connection. `None` without environment: the IT is
+/// gated, and with `HODEI_REQUIRE_IT=1` the missing harness FAILS instead
+/// of skipping (HSP-332: a green without execution is a false green).
 async fn fresh_client() -> Option<Arc<GraphClient>> {
     let Some(config) = config_from_env() else {
+        assert!(
+            std::env::var("HODEI_REQUIRE_IT").as_deref() != Ok("1"),
+            "HODEI_REQUIRE_IT=1 but HODEI_GRAPH_IT_ENDPOINT is not set: a skipped IT is a false green"
+        );
         eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set");
         return None;
     };
