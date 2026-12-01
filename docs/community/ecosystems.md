@@ -312,9 +312,11 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### Go (`go`)
 
-- **Estado:** `NOT_RUN` (acreditado en workspace por `hsp121_go_e2e`, `hsp121_go_client`, `hsp232_go_group`)
-- **Versión de cliente:** `go` `1.22+` (`GOPROXY`)
+- **Estado:** `VERIFIED` con el cliente real para `hosted` y para `proxy` directo, con fixture local (`tests/hsp121_go_e2e.rs`, `tests/hsp121_go_client.rs`, `tests/hsp232_go_group.rs`; upstream público real solo vía `group`, en `tests/hsp300_go_sumdb.rs`)
+- **Versión de cliente:** `go` `1.27.4` (la acreditación del proxy directo con caché y upstream apagado se ejecutó con esa versión; requisito mínimo `1.22+`)
 - **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream`
+- **Límite de acreditación:** la evidencia del proxy directo usa un upstream GOPROXY de laboratorio en `127.0.0.1` (fixture local): no se declara `proxy.golang.org` como upstream acreditado del modo `proxy`; el upstream público real solo está acreditado detrás de un `group` (`hsp300_go_sumdb`). Versiones con letras mayúsculas en prerelease (codificación `!` del propio número de versión) no están ejercitadas por la acreditación.
+- **Recorrido acreditado (cliente real):** `go mod download` con `GOPROXY` exclusivo del hub, credencial en `.netrc` `600`, `GOMODCACHE`/`GOCACHE` aisladas y `GOSUMDB=off` con `go.sum` fijado como referencia de integridad (la verificación no se debilita: un zip manipulado en el upstream produce el `SECURITY ERROR` nativo y no deja el módulo poblado). Segunda descarga con la caché del cliente vacía y el upstream apagado (puerto cerrado): la sirve la caché del proxy, con los mismos bytes. El cliente envía las mayúsculas del módulo codificadas en la URL (`%21burnt%21sushi`): la superficie despliega esos escapes y conserva la identidad `!x` del protocolo.
 - **Rutas reales:**
   - `hosted`: `PUT /go/{repo}/{module}/@v/{version}.{info|mod|zip}`, `GET /go/{repo}/{module}/@v/list`, `GET /go/{repo}/{module}/@latest`
   - `proxy`: `GET /go/{repo}/{module}/@v/...`

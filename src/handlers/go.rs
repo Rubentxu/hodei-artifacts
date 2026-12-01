@@ -96,8 +96,51 @@ impl IntoResponse for Failure {
     }
 }
 
-/// The rest of the path of `/go/{repository}/{rest}`, undecoded: the
-/// `go` tool escapes names by itself, and a `%2f` must not open paths.
+/// The path as the grammar speaks it: `go` writes the protocol's escaped
+/// dialect (`!x` for a capital) and percent-encodes the `!` when it builds
+/// the URL (`%21`). The escapes the grammar can accept are unfolded before
+/// parsing -- and only those: an escape that unfolds to a structural
+/// character (`/`, `@`), to `%` itself or to a byte outside the text stays
+/// as it came and is rejected as it came. A `%2f` never opens a path.
+fn the_grammar_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let hex = |digit: u8| (digit as char).to_digit(16).map(|value| value as u8);
+    let mut unfolded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let escape = if bytes[index] == b'%' {
+            bytes
+                .get(index + 1)
+                .and_then(|digit| hex(*digit))
+                .zip(bytes.get(index + 2).and_then(|digit| hex(*digit)))
+                .map(|(high, low)| high * 16 + low)
+        } else {
+            None
+        };
+        match escape {
+            // Structural, control or non-text bytes stay encoded: the
+            // grammar keeps the veto.
+            Some(byte)
+                if byte != b'/'
+                    && byte != b'@'
+                    && byte != b'%'
+                    && (0x21..=0x7e).contains(&byte) =>
+            {
+                unfolded.push(byte);
+                index += 3;
+            }
+            _ => {
+                unfolded.push(bytes[index]);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(unfolded).unwrap_or_else(|_| path.to_string())
+}
+
+/// The rest of the path of `/go/{repository}/{rest}`, with only the
+/// percent-escapes of the grammar's own alphabet unfolded: `go` sends
+/// `%21` where the protocol writes `!`, and a `%2f` must not open paths.
 fn the_split(uri: &OriginalUri) -> Result<(String, String), Failure> {
     let rest = uri
         .path()
@@ -107,7 +150,7 @@ fn the_split(uri: &OriginalUri) -> Result<(String, String), Failure> {
     if !crate::raw::path::valid_repository_name(repository) || rest.is_empty() {
         return Err(RawApiError::NotFound.into());
     }
-    Ok((repository.to_string(), rest.to_string()))
+    Ok((repository.to_string(), the_grammar_path(rest)))
 }
 
 /// The `go` client authenticates with Basic from its `.netrc`, and the credential

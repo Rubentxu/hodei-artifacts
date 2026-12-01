@@ -17,10 +17,13 @@
 
 mod support;
 
+use std::collections::HashMap;
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -181,6 +184,12 @@ impl Bridge {
 /// `{module}@{version}/` and with the same go.mod the `.mod` serves. Not
 /// just any zip will do: `go` validates the shape before swallowing it.
 fn module_zip(module: &str, version: &str, go_mod: &str) -> Vec<u8> {
+    module_zip_with(module, version, go_mod, "package hello\n")
+}
+
+/// The same zip with a chosen source body: the negative test needs a second
+/// zip with the same coordinates and other bytes, not a broken archive.
+fn module_zip_with(module: &str, version: &str, go_mod: &str, hello: &str) -> Vec<u8> {
     use std::io::Write;
     let prefix = format!("{module}@{version}");
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
@@ -188,7 +197,7 @@ fn module_zip(module: &str, version: &str, go_mod: &str) -> Vec<u8> {
         zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
     for (name, body) in [
         ("go.mod", go_mod.to_string()),
-        ("hello.go", "package hello\n".to_string()),
+        ("hello.go", hello.to_string()),
     ] {
         writer
             .start_file(format!("{prefix}/{name}"), options)
@@ -338,4 +347,519 @@ fn the_real_go_client_downloads_the_published_module_with_the_digest_preserved()
         .expect("the main is written");
     let output = client(&["build", "-o", "probe"]);
     check("go build", &output);
+}
+
+// ---------------------------------------------------------------------------
+// The proxy, with the real client
+// ---------------------------------------------------------------------------
+
+/// A fake-for-real GOPROXY upstream that can be **switched off**: the
+/// listener is closed and the port stays closed, like a machine that was
+/// powered down. It counts every request it served while it was alive.
+struct Upstream {
+    /// The port it listened on.
+    port: u16,
+    /// How many requests it served, per path.
+    asked: Arc<Mutex<HashMap<String, usize>>>,
+    /// The switch: flipped to shut the server down.
+    stop: Arc<AtomicBool>,
+    /// The accept loop's thread; joining it is what closes the port.
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Upstream {
+    fn asked_for(&self, path: &str) -> usize {
+        self.asked
+            .lock()
+            .expect("the counter of the upstream")
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn total(&self) -> usize {
+        self.asked.lock().expect("the counter").values().sum()
+    }
+
+    /// Powers the upstream off: the port is closed and stays closed, so a
+    /// hub that still goes out to it fails to connect.
+    fn power_off(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            thread.join().expect("the accept loop ends");
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if TcpStream::connect(("127.0.0.1", self.port)).is_err() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("the upstream port never closed");
+    }
+}
+
+/// Starts a GOPROXY upstream that serves one module's three artifacts (the
+/// module named in the paths is the **escaped** form the protocol carries)
+/// and counts what it served.
+fn start_upstream(escaped: &str, module: &str, version: &str, zip: Vec<u8>) -> Upstream {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the upstream binds");
+    listener
+        .set_nonblocking(true)
+        .expect("the accept loop polls");
+    let port = listener.local_addr().expect("the address").port();
+    let asked: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+    pages.insert(
+        format!("/{escaped}/@v/list"),
+        format!("{version}\n").into_bytes(),
+    );
+    pages.insert(
+        format!("/{escaped}/@v/{version}.info"),
+        json!({ "Version": version, "Time": "2026-11-17T12:00:00Z" })
+            .to_string()
+            .into_bytes(),
+    );
+    pages.insert(
+        format!("/{escaped}/@v/{version}.mod"),
+        format!("module {module}\n\ngo 1.22\n").into_bytes(),
+    );
+    pages.insert(format!("/{escaped}/@v/{version}.zip"), zip);
+    pages.insert(
+        format!("/{escaped}/@latest"),
+        json!({ "Version": version, "Time": "2026-11-17T12:00:00Z" })
+            .to_string()
+            .into_bytes(),
+    );
+    let pages = Arc::new(pages);
+    let stop = Arc::new(AtomicBool::new(false));
+    let thread_stop = Arc::clone(&stop);
+    let thread_pages = Arc::clone(&pages);
+    let thread_asked = Arc::clone(&asked);
+    let thread = std::thread::spawn(move || {
+        loop {
+            if thread_stop.load(Ordering::Relaxed) {
+                return;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let pages = Arc::clone(&thread_pages);
+                    let asked = Arc::clone(&thread_asked);
+                    std::thread::spawn(move || {
+                        let mut buffer = [0u8; 8192];
+                        let mut read = String::new();
+                        loop {
+                            match stream.read(&mut buffer) {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    read.push_str(String::from_utf8_lossy(&buffer[..n]).as_ref());
+                                    if read.contains("\r\n\r\n") {
+                                        break;
+                                    }
+                                }
+                                Err(_) => return,
+                            }
+                        }
+                        let Some(first) = read
+                            .lines()
+                            .next()
+                            .and_then(|line| line.split_whitespace().nth(1))
+                        else {
+                            return;
+                        };
+                        let path = first.to_string();
+                        *asked
+                            .lock()
+                            .expect("the counter")
+                            .entry(path.clone())
+                            .or_default() += 1;
+                        let answer = match pages.get(&path) {
+                        Some(body) => format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        )
+                        .into_bytes()
+                        .into_iter()
+                        .chain(body.clone())
+                        .collect::<Vec<u8>>(),
+                        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+                    };
+                        let _ = stream.write_all(&answer);
+                        let _ = stream.flush();
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    });
+    Upstream {
+        port,
+        asked,
+        stop,
+        thread: Some(thread),
+    }
+}
+
+/// The client's home for a hub on `hub`: isolated caches and work directory,
+/// a `.netrc` with 0600 (the credential never travels in argv nor in a log)
+/// and the TLS bridge `go` demands before it sends the credential.
+fn client_home(root: &Path, hub: u16, token: &str) -> (Bridge, PathBuf, PathBuf) {
+    let work = root.join("work");
+    std::fs::create_dir_all(&work).expect("the work directory");
+    let tunnel = bridge(root, hub);
+    std::fs::write(
+        root.join(".netrc"),
+        format!(
+            "machine 127.0.0.1:{} login alice password {token}\n",
+            tunnel.port
+        ),
+    )
+    .expect("the netrc");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(root.join(".netrc"), std::fs::Permissions::from_mode(0o600))
+            .expect("the netrc is private");
+    }
+    (tunnel, work, root.join("modcache"))
+}
+
+/// One `go` invocation: caches and HOME of its own, the proxy as the only
+/// network door, the toolchain pinned to the local one and the sum database
+/// off (the integrity is what the pinned `go.sum` guarantees: the negative
+/// test below is the proof it has teeth).
+fn the_client(
+    home: &Path,
+    work: &Path,
+    certificate: &Path,
+    proxy: &str,
+    args: &[&str],
+) -> std::process::Output {
+    Command::new("go")
+        .current_dir(work)
+        .env("HOME", home)
+        .env("GOPATH", home.join("gopath"))
+        .env("GOMODCACHE", home.join("modcache"))
+        .env("GOCACHE", home.join("buildcache"))
+        .env("SSL_CERT_FILE", certificate)
+        .env("GOFLAGS", "-mod=mod")
+        .env("GOTOOLCHAIN", "local")
+        .env("GOPROXY", proxy)
+        .env("GOSUMDB", "off")
+        .args(args)
+        .output()
+        .expect("go runs")
+}
+
+fn check(label: &str, output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{label}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Empties a module cache without leaving a trace of it.
+///
+/// `go` marks what it stored read-only -- that is its protection against
+/// accidental mutation -- so the protection comes off before the removal.
+fn wipe(cache: &Path) {
+    make_writable(cache);
+    std::fs::remove_dir_all(cache).expect("the module cache is emptied");
+    std::fs::create_dir_all(cache).expect("the module cache is empty again");
+}
+
+#[cfg(unix)]
+fn make_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let Ok(entries) = std::fs::read_dir(path) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let child = entry.path();
+        if child.is_dir() {
+            make_writable(&child);
+        }
+        let mode = if child.is_dir() { 0o755 } else { 0o644 };
+        let _ = std::fs::set_permissions(&child, std::fs::Permissions::from_mode(mode));
+    }
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+}
+
+#[cfg(not(unix))]
+fn make_writable(_path: &Path) {}
+
+/// The download cache path of a version artifact (`zip`, `ziphash`, ...):
+/// the module goes escaped, because that is the dialect the cache speaks.
+fn cached(modcache: &Path, escaped: &str, version: &str, extension: &str) -> PathBuf {
+    modcache
+        .join("cache/download")
+        .join(escaped)
+        .join("@v")
+        .join(format!("{version}.{extension}"))
+}
+
+/// The download cache path of a version's zip.
+fn cached_zip(modcache: &Path, escaped: &str, version: &str) -> PathBuf {
+    cached(modcache, escaped, version, "zip")
+}
+
+/// The extracted module: what `go mod download` leaves after accepting a
+/// version as good.
+fn extracted(cache: &Path, module: &str, version: &str) -> PathBuf {
+    cache.join(format!("{module}@{version}"))
+}
+
+/// The direct **proxy** is accredited with the real client: `go mod download`
+/// through `GOPROXY` aimed at a proxy repository, twice, with the upstream
+/// switched off and an empty client cache the second time -- the proxy's
+/// cache is what answers. The module carries an uppercase letter, so the
+/// client speaks the escaped (`!burnt!sushi`) dialect and the hub must
+/// answer in it without rewriting a byte.
+#[test]
+fn the_real_go_client_downloads_through_the_proxy_and_again_from_its_cache_without_upstream() {
+    require_go();
+    require_socat();
+    let module = "example.com/BurntSushi/toml";
+    let escaped = "example.com/!burnt!sushi/toml";
+    let version = "v1.0.0";
+    let go_mod = format!("module {module}\n\ngo 1.22\n");
+    let zip = module_zip(module, version, &go_mod);
+    let mut upstream = start_upstream(escaped, module, version, zip.clone());
+
+    let deployment = Deployment::new();
+    deployment.seed_go_proxies(&[(
+        "go-proxy-cli",
+        json!({
+            "upstream": {
+                "id": "lab",
+                "url": format!("http://127.0.0.1:{}/", upstream.port),
+                "scopes": ["/"],
+                "max_bytes": 65536,
+            },
+        }),
+    )]);
+    let token = support::token(support::FIRST_ACCOUNT, "alice");
+    let allowed = format!("127.0.0.1:{};private;http", upstream.port);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    let home = deployment.directory.path().join("gocli");
+    std::fs::create_dir_all(&home).expect("the client home");
+    let (tunnel, work, modcache) = client_home(&home, port, &token);
+    let proxy = format!("https://127.0.0.1:{}/go/go-proxy-cli", tunnel.port);
+
+    check(
+        "go mod init",
+        &the_client(
+            &home,
+            &work,
+            &tunnel.certificate,
+            &proxy,
+            &["mod", "init", "probe"],
+        ),
+    );
+    check(
+        "go mod edit",
+        &the_client(
+            &home,
+            &work,
+            &tunnel.certificate,
+            &proxy,
+            &["mod", "edit", "-require", &format!("{module}@{version}")],
+        ),
+    );
+
+    // First download: the proxy fetches it from the upstream (miss) and the
+    // client keeps the exact published bytes.
+    check(
+        "go mod download",
+        &the_client(
+            &home,
+            &work,
+            &tunnel.certificate,
+            &proxy,
+            &["mod", "download", module],
+        ),
+    );
+    let stored = std::fs::read(cached_zip(&modcache, escaped, version))
+        .expect("the go client cached no zip through the proxy");
+    assert_eq!(
+        sha256_of(&stored),
+        sha256_of(&zip),
+        "the zip the client stored through the proxy is not the published zip"
+    );
+    assert!(
+        cached(&modcache, escaped, version, "ziphash").exists(),
+        "go did not record the integrity of the proxied download"
+    );
+    let upstream_zip = format!("/{escaped}/@v/{version}.zip");
+    assert_eq!(
+        upstream.asked_for(&upstream_zip),
+        1,
+        "the proxy did not fetch the zip from its upstream exactly once"
+    );
+
+    // Second download: upstream powered off (its port closed) and the
+    // client's module cache emptied. The proxy's cache is what answers, and
+    // the bytes are the same.
+    upstream.power_off();
+    let served_while_open = upstream.total();
+    wipe(&modcache);
+    let output = the_client(
+        &home,
+        &work,
+        &tunnel.certificate,
+        &proxy,
+        &["mod", "download", module],
+    );
+    check("go mod download with the upstream off", &output);
+    let stored = std::fs::read(cached_zip(&modcache, escaped, version))
+        .expect("the proxy cache did not repopulate the client cache");
+    assert_eq!(
+        sha256_of(&stored),
+        sha256_of(&zip),
+        "the cache-served zip is not the one the upstream delivered"
+    );
+    assert_eq!(
+        upstream.total(),
+        served_while_open,
+        "the second download reached the powered-off upstream"
+    );
+
+    // And the cached module compiles: `go build` consumes what the proxy
+    // served.
+    std::fs::write(work.join("main.go"), "package main\n\nfunc main() {}\n")
+        .expect("the main is written");
+    check(
+        "go build",
+        &the_client(
+            &home,
+            &work,
+            &tunnel.certificate,
+            &proxy,
+            &["build", "-o", "probe"],
+        ),
+    );
+    support::stop(&mut service);
+}
+
+/// The decisive negative: a zip tampered at the upstream, aimed at a client
+/// whose `go.sum` was pinned by an honest download, fails **closed** -- the
+/// client answers with its native security error and populates no module.
+/// `GOSUMDB` stays off: the pin is `go.sum`, and that is exactly the
+/// guarantee an operator of a private module has.
+#[test]
+fn a_tampered_zip_through_the_proxy_fails_closed_and_populates_no_module() {
+    require_go();
+    require_socat();
+    let module = "example.com/hello";
+    let version = "v1.0.0";
+    let go_mod = format!("module {module}\n\ngo 1.22\n");
+    let good_zip = module_zip(module, version, &go_mod);
+    // One source line changed: same coordinates, other bytes, other digest,
+    // still a perfectly shaped archive.
+    let tampered_zip = module_zip_with(module, version, &go_mod, "package hello // other\n");
+
+    let good = start_upstream(module, module, version, good_zip.clone());
+    let evil = start_upstream(module, module, version, tampered_zip);
+
+    let deployment = Deployment::new();
+    let proxy_settings = |port: u16| {
+        json!({
+            "upstream": {
+                "id": "lab",
+                "url": format!("http://127.0.0.1:{port}/"),
+                "scopes": ["/"],
+                "max_bytes": 65536,
+            },
+        })
+    };
+    deployment.seed_go_proxies(&[
+        ("go-good", proxy_settings(good.port)),
+        ("go-evil", proxy_settings(evil.port)),
+    ]);
+    let token = support::token(support::FIRST_ACCOUNT, "alice");
+    let allowed = format!(
+        "127.0.0.1:{};private;http,127.0.0.1:{};private;http",
+        good.port, evil.port
+    );
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    let home = deployment.directory.path().join("gocli");
+    std::fs::create_dir_all(&home).expect("the client home");
+    let (tunnel, work, modcache) = client_home(&home, port, &token);
+    let honest = format!("https://127.0.0.1:{}/go/go-good", tunnel.port);
+    let tampering = format!("https://127.0.0.1:{}/go/go-evil", tunnel.port);
+    let run =
+        |proxy: &str, args: &[&str]| the_client(&home, &work, &tunnel.certificate, proxy, args);
+
+    // The honest pin: a first download through the honest proxy leaves the
+    // `go.sum` the client will hold the tampering proxy to.
+    check("go mod init", &run(&honest, &["mod", "init", "probe"]));
+    check(
+        "go mod edit",
+        &run(
+            &honest,
+            &["mod", "edit", "-require", &format!("{module}@{version}")],
+        ),
+    );
+    check(
+        "go mod download",
+        &run(&honest, &["mod", "download", module]),
+    );
+    let pinned = std::fs::read_to_string(work.join("go.sum")).expect("the pinned go.sum");
+    assert!(
+        pinned.contains(&format!("{module} {version} ")),
+        "the pin does not name the version: {pinned}"
+    );
+
+    // The same coordinates through the tampering proxy, with an empty module
+    // cache: the client must reject the zip with its native security error.
+    wipe(&modcache);
+    let output = run(&tampering, &["mod", "download", module]);
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert!(
+        !output.status.success(),
+        "the tampered zip was accepted: {stderr}"
+    );
+    assert!(
+        stderr.contains("SECURITY ERROR") || stderr.contains("checksum mismatch"),
+        "the client did not answer with its native checksum error: {stderr}"
+    );
+    assert!(
+        !extracted(&modcache, module, version).exists(),
+        "the client populated the module with tampered bytes"
+    );
+    // The tampered bytes did flow through the proxy: what the client refused
+    // is what the upstream offered.
+    assert_eq!(
+        evil.asked_for(&format!("/{module}/@v/{version}.zip")),
+        1,
+        "the tampering proxy never fetched the tampered zip"
+    );
+
+    // And the module is not silently usable either: a build that needs the
+    // zip again hits the same closed door -- there is no cached copy to
+    // fall back to.
+    std::fs::write(
+        work.join("main.go"),
+        format!("package main\n\nimport _ \"{module}\"\n\nfunc main() {{}}\n"),
+    )
+    .expect("the main is written");
+    let output = run(&tampering, &["build", "-o", "probe"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "the module built after the rejection: {stderr}"
+    );
+    assert!(
+        stderr.contains("SECURITY ERROR") || stderr.contains("checksum mismatch"),
+        "the build failed for a reason other than the tampering: {stderr}"
+    );
+    support::stop(&mut service);
 }
