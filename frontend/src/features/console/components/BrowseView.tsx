@@ -35,6 +35,24 @@ import { formatLabel } from './formatLabels';
 /** How many results the page brings. */
 const PAGE_SIZE = 20;
 
+/**
+ * Minimum number of Unicode characters required for `search_text` by
+ * `GET /api/v1/search` (aligned with backend `MIN_TEXT_LEN = 3`).
+ */
+const MIN_SEARCH_TEXT_LEN = 3;
+
+/** DOM id linking the text search input to its accessible validation alert. */
+const TEXT_ERROR_ID = 'browse-text-error';
+
+/**
+ * Returns true when a trimmed text query is non-empty but shorter than
+ * `MIN_SEARCH_TEXT_LEN` Unicode scalar values.
+ */
+const isSearchTextTooShort = (raw: string): boolean => {
+  const trimmed = raw.trim();
+  return trimmed.length > 0 && Array.from(trimmed).length < MIN_SEARCH_TEXT_LEN;
+};
+
 /** The label of a trust state. */
 const TRUST_LABELS: Record<TrustState, string> = {
   quarantined: 'Quarantined',
@@ -88,6 +106,8 @@ export const BrowseView = ({
       : '');
   const text =
     params.get('text') ?? params.get('q') ?? params.get('query') ?? '';
+  const trimmedUrlText = text.trim();
+  const urlTextTooShort = isSearchTextTooShort(text);
   const offset = parseOffset(params.get('offset'));
 
   const [draft, setDraft] = useState({
@@ -99,6 +119,8 @@ export const BrowseView = ({
     format,
     text,
   });
+  const [textValidationShown, setTextValidationShown] =
+    useState(urlTextTooShort);
 
   // Keep form inputs synchronized with URL search params on back/forward navigation.
   useEffect(() => {
@@ -111,6 +133,7 @@ export const BrowseView = ({
       format,
       text,
     });
+    setTextValidationShown(isSearchTextTooShort(text));
   }, [effectiveRepository, packageName, version, digest, tag, format, text]);
 
   const attribute = format
@@ -127,7 +150,7 @@ export const BrowseView = ({
       digest: digest || undefined,
       tag: tag || undefined,
       attribute,
-      text: text || undefined,
+      text: trimmedUrlText || undefined,
       limit: PAGE_SIZE,
       offset,
     }),
@@ -138,7 +161,7 @@ export const BrowseView = ({
       digest,
       tag,
       attribute,
-      text,
+      trimmedUrlText,
       offset,
     ]
   );
@@ -162,10 +185,20 @@ export const BrowseView = ({
     return options;
   }, [capabilities.data, draft.format]);
 
-  const search = useSearch(query);
+  const search = useSearch(query, !urlTextTooShort);
+
+  const textError =
+    textValidationShown && isSearchTextTooShort(draft.text)
+      ? `Text search requires at least ${MIN_SEARCH_TEXT_LEN} characters.`
+      : undefined;
 
   const submit = (event: FormEvent) => {
     event.preventDefault();
+    if (isSearchTextTooShort(draft.text)) {
+      setTextValidationShown(true);
+      return;
+    }
+    setTextValidationShown(false);
     const next = new URLSearchParams();
     const repoValue = lockedRepository ? '' : draft.repository.trim();
     if (repoValue) next.set('repository', repoValue);
@@ -191,6 +224,7 @@ export const BrowseView = ({
       format: '',
       text: '',
     });
+    setTextValidationShown(false);
     setParams(new URLSearchParams());
   };
 
@@ -244,12 +278,32 @@ export const BrowseView = ({
             }
             placeholder="2.32.3"
           />
-          <Input
-            label="Text"
-            value={draft.text}
-            onChange={event => setDraft({ ...draft, text: event.target.value })}
-            placeholder="anything in the asset"
-          />
+          <div className="w-full">
+            <Input
+              label="Text"
+              value={draft.text}
+              variant={textError ? 'error' : 'default'}
+              aria-invalid={textError ? 'true' : undefined}
+              aria-describedby={textError ? TEXT_ERROR_ID : undefined}
+              onChange={event => {
+                const nextText = event.target.value;
+                setDraft({ ...draft, text: nextText });
+                if (textValidationShown && !isSearchTextTooShort(nextText)) {
+                  setTextValidationShown(false);
+                }
+              }}
+              placeholder="anything in the asset (min 3 chars)"
+            />
+            {textError && (
+              <p
+                id={TEXT_ERROR_ID}
+                role="alert"
+                className="mt-1 text-xs text-red-600"
+              >
+                {textError}
+              </p>
+            )}
+          </div>
         </div>
         <div className="grid gap-3 md:grid-cols-3">
           <div className="w-full">
