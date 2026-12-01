@@ -119,15 +119,16 @@ cmp demo-1.0.0.jar "${HOME}/.m2/repository/com/acme/demo/1.0.0/demo-1.0.0.jar"
 
 ### npm (`npm`)
 
-- **Estado:** `VERIFIED` (ejercitado por `tests/hsp243_user_guides.rs`, `tests/hsp111_npm_e2e.rs` y, con el cliente real, `tests/hsp288_native_guides.rs`)
-- **Versión de cliente:** `npm` `10+` (verificado con `npm` 11.12.1, HSP-288)
+- **Estado:** `VERIFIED` (ejercitado por `tests/hsp243_user_guides.rs`, `tests/hsp111_npm_e2e.rs` y, con el cliente real, `tests/hsp288_native_guides.rs`; el **proxy directo** con `npm` real está acreditado en HSP-361 por `tests/hsp111_npm_cli.rs`)
+- **Versión de cliente:** `npm` `10+` (verificado con `npm` 11.12.1, HSP-288; acreditación del proxy directo con `npm` 11.12.1, HSP-361)
 - **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`id`, `url`, `scopes`, `require_checksum`)
 - **Rutas reales:**
   - `hosted`: `PUT /npm/{repo}/{package}` (con `@scope%2fpkg` para paquetes con scope), `GET /npm/{repo}/{package}`, `GET /npm/{repo}/{package}/-/{tarball}`
-  - `proxy`: `GET /npm/{repo}/...`
+  - `proxy`: `GET /npm/{repo}/{package}` y `GET /npm/{repo}/{package}/-/{tarball}` (instalación con `npm install`, HSP-361)
   - `group`: `GET /npm/{repo}/...`
   - Creación: `POST /api/v1/catalog/repositories` con `{"name": "doc-npm", "format": "npm", "mode": "hosted"}`
-- **Credenciales seguras:** en `.npmrc` usa `//artifacts.example.com/npm/doc-npm/:_authToken=${HODEI_TOKEN}` (mantén TLS activo en producción; no uses `strict-ssl=false`).
+- **Credenciales seguras:** en `.npmrc` usa `//artifacts.example.com/npm/doc-npm/:_authToken=${HODEI_TOKEN}` con permisos `600` (mantén TLS activo en producción; no uses `strict-ssl=false`).
+- **Límite de la acreditación del proxy (HSP-361):** el recorrido `npm install` contra el proxy directo (`/npm/{repo}/`) se ejecutó contra un **upstream local de laboratorio** (fixture controlada con paquete scoped `@acme/proxy-widget@1.0.0`), no contra `registry.npmjs.org`: identidad de paquete/versión y `dist.integrity`/`dist.shasum` conservados, autorización y reserva de namespace aplicadas, escrituras cliente rechazadas (`405`), segunda instalación con caché cliente vacía y upstream bloqueado servida desde la caché del proxy, y fallo cerrado (`502`) cuando el tarball del upstream no coincide con el `integrity`/`shasum` declarado en el packument. No se declara conformidad con el upstream público real.
 
 **Ejemplo offline (laboratorio local `127.0.0.1`):**
 
