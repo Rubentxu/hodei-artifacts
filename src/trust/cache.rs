@@ -70,7 +70,7 @@ use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering, fence};
-use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -818,6 +818,23 @@ impl CachedTrustLedger {
         }
     }
 
+    /// Acquires the watermark signal mutex, resetting fail-closed on poison so
+    /// a panicking path can never leave a trusted lease standing.
+    fn lock_signal(&self) -> MutexGuard<'_, SignalState> {
+        match self.signal.lock() {
+            Ok(guard) => guard,
+            Err(poison) => {
+                let mut state = poison.into_inner();
+                state.checked = None;
+                state.mark = Signal::Lost;
+                state.epoch = state.epoch.wrapping_add(1);
+                self.lease.clear();
+                self.signal.clear_poison();
+                state
+            }
+        }
+    }
+
     /// The watermark to stamp the next authoritative read with.
     ///
     /// With the lease standing the confirmed mark is reused; with the lease
@@ -832,18 +849,16 @@ impl CachedTrustLedger {
     /// revocation and finishes after a later probe already settled the
     /// moved mark must NOT roll the mark back, or an entry stamped with the
     /// old mark would match again and be served for another lease. A probe
-    /// that lost that race is discarded and the newer state is used (or, if
-    /// that state has no standing lease, the probe is simply repeated).
+    /// that lost that race is discarded and the newer state is used only if
+    /// its lease still stands (otherwise, including under `verify == 0`, the
+    /// probe is repeated).
     async fn consult(&self) -> Signal {
         if let Some(mark) = self.lease.load_if_valid(Instant::now()) {
             return mark;
         }
         loop {
             let started_at_epoch = {
-                let state = self
-                    .signal
-                    .lock()
-                    .unwrap_or_else(|poison| poison.into_inner());
+                let state = self.lock_signal();
                 if let Some(checked) = state.checked
                     && Instant::now().duration_since(checked) < self.verify
                 {
@@ -857,20 +872,21 @@ impl CachedTrustLedger {
                 // order of arrival: the closed side never loses to a race.
                 self.write_store().clear();
             }
-            let mut state = self
-                .signal
-                .lock()
-                .unwrap_or_else(|poison| poison.into_inner());
+            let mut state = self.lock_signal();
             let lost = probed.is_err();
             if state.epoch != started_at_epoch && !lost {
                 // Another settlement or a local write happened while this
-                // probe was in flight: its reading may predate them.
-                if state.checked.is_some() {
+                // probe was in flight: its reading may predate them. Reuse
+                // the newer settled mark only while its lease is still valid;
+                // under `verify == 0` or an expired lease, re-probe.
+                if let Some(checked) = state.checked
+                    && Instant::now().duration_since(checked) < self.verify
+                {
                     return state.mark;
                 }
                 continue;
             }
-            state.epoch += 1;
+            state.epoch = state.epoch.wrapping_add(1);
             let (mark, checked) = match probed {
                 Ok(Some(mark)) => (Signal::Current(mark), Some(Instant::now())),
                 // A ledger without watermark never will have one: renew
@@ -892,24 +908,21 @@ impl CachedTrustLedger {
     /// also bumps the epoch so a probe already in flight, which may have
     /// read the watermark before the write, cannot renew the lease.
     fn forget_signal(&self) {
-        let mut state = self
-            .signal
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let mut state = self.lock_signal();
         state.checked = None;
-        state.epoch += 1;
+        state.epoch = state.epoch.wrapping_add(1);
         self.lease.clear();
     }
 
     /// Whether the confirmed mark is still the one the snapshot was stamped
-    /// with: if a concurrent request re-probed while the ledger answered
-    /// and the world moved, the snapshot predates a foreign revocation and
-    /// is not inserted.
+    /// with: if a local write forgot the lease or a concurrent request
+    /// re-probed while the ledger answered and the world moved, the snapshot
+    /// predates a revocation and is not inserted.
     fn mark_holds(&self, expected: Signal) -> bool {
-        let state = self
-            .signal
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
+        let state = self.lock_signal();
+        if state.checked.is_none() {
+            return false;
+        }
         match (state.mark, expected) {
             (Signal::Current(now), Signal::Current(then)) => now == then,
             (Signal::Silent, Signal::Silent) => true,
@@ -921,9 +934,10 @@ impl CachedTrustLedger {
 #[async_trait]
 impl TrustLedger for CachedTrustLedger {
     async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
-        // Generation first, then the ledger: a read that started
-        // before this point will no longer be able to insert its old snapshot when
-        // the ledger answers it.
+        // Bump generation before the ledger write so reads already in flight
+        // cannot insert stale snapshots, and again under the store write lock
+        // after the ledger commits so reads started mid-write cannot resurrect
+        // pre-write state.
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.inner.grant(grants).await?;
         // The new grant --or the new decision that re-grants something
@@ -933,6 +947,7 @@ impl TrustLedger for CachedTrustLedger {
         for grant in grants {
             store.remove_by_ref(&grant.account, &grant.repository, &grant.digest);
         }
+        self.generation.fetch_add(1, Ordering::SeqCst);
         drop(store);
         self.forget_signal();
         Ok(())
@@ -953,11 +968,14 @@ impl TrustLedger for CachedTrustLedger {
             .revoke_decision(account, repository, decision_id, actor, reason, at)
             .await?;
         let now = Instant::now();
-        self.write_store().retain(now, |key, entry| {
+        let mut store = self.write_store();
+        store.retain(now, |key, entry| {
             !(key.account() == account
                 && key.repository() == repository
                 && entry.grant.decision_id == decision_id)
         });
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        drop(store);
         self.forget_signal();
         Ok(revoked)
     }
@@ -976,9 +994,12 @@ impl TrustLedger for CachedTrustLedger {
             .revoke_decision_for_account(account, decision_id, actor, reason, at)
             .await?;
         let now = Instant::now();
-        self.write_store().retain(now, |key, entry| {
+        let mut store = self.write_store();
+        store.retain(now, |key, entry| {
             !(key.account() == account && entry.grant.decision_id == decision_id)
         });
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        drop(store);
         self.forget_signal();
         Ok(revoked)
     }
@@ -997,8 +1018,10 @@ impl TrustLedger for CachedTrustLedger {
             .inner
             .revoke_digest(account, repository, digest, actor, reason, at)
             .await?;
-        self.write_store()
-            .remove_by_ref(account, repository, digest);
+        let mut store = self.write_store();
+        store.remove_by_ref(account, repository, digest);
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        drop(store);
         self.forget_signal();
         Ok(revoked)
     }
@@ -1066,14 +1089,17 @@ impl TrustLedger for CachedTrustLedger {
             // not inserted. It costs at most one extra read of the ledger,
             // never a stale permit.
             let mut store = self.write_store();
-            if gen_before == self.generation.load(Ordering::SeqCst) && self.mark_holds(signal) {
-                let now = Instant::now();
+            let now = Instant::now();
+            if gen_before == self.generation.load(Ordering::SeqCst)
+                && self.mark_holds(signal)
+                && let Some(expires_at) = now.checked_add(self.ttl)
+            {
                 let used = self.clock.fetch_add(1, Ordering::Relaxed);
                 store.insert(
                     SharedKey::new(account, repository, digest),
                     Entry {
                         grant: Arc::new(active.clone()),
-                        expires_at: now + self.ttl,
+                        expires_at,
                         stamp,
                         used: AtomicU64::new(used),
                     },
@@ -2489,6 +2515,558 @@ mod tests {
         }
         assert!(cached.len() <= 16);
         cached.admitted.read().unwrap().assert_invariants();
+    }
+
+    /// Ledger with independent barriers for an in-flight `revoke_digest` and
+    /// an in-flight `active_grant` started after the revoke's first generation
+    /// bump but before the ledger commits the revocation.
+    struct MidWriteRaceLedger {
+        grants: tokio::sync::Mutex<Vec<TrustGrant>>,
+        revoke_entered: Arc<tokio::sync::Notify>,
+        revoke_release: Arc<tokio::sync::Notify>,
+        read_entered: Arc<tokio::sync::Notify>,
+        read_release: Arc<tokio::sync::Notify>,
+        arm_read: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl TrustLedger for MidWriteRaceLedger {
+        async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
+            self.grants.lock().await.extend_from_slice(grants);
+            Ok(())
+        }
+
+        async fn revoke_decision(
+            &self,
+            _account: &str,
+            _repository: &str,
+            _decision_id: &str,
+            _actor: &str,
+            _reason: &str,
+            _at: DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            Ok(0)
+        }
+
+        async fn revoke_decision_for_account(
+            &self,
+            _account: &str,
+            _decision_id: &str,
+            _actor: &str,
+            _reason: &str,
+            _at: DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            Ok(0)
+        }
+
+        async fn revoke_digest(
+            &self,
+            _account: &str,
+            _repository: &str,
+            digest: &ContentDigest,
+            _actor: &str,
+            _reason: &str,
+            at: DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            self.revoke_entered.notify_one();
+            self.revoke_release.notified().await;
+            let mut grants = self.grants.lock().await;
+            let mut revoked = 0;
+            for grant in grants.iter_mut() {
+                if &grant.digest == digest && grant.revoked_at.is_none() {
+                    grant.revoked_at = Some(at);
+                    revoked += 1;
+                }
+            }
+            Ok(revoked)
+        }
+
+        async fn active_grant(
+            &self,
+            _account: &str,
+            _repository: &str,
+            digest: &ContentDigest,
+            at: DateTime<Utc>,
+        ) -> Result<Option<TrustGrant>, CatalogError> {
+            let snapshot = {
+                let grants = self.grants.lock().await;
+                grants
+                    .iter()
+                    .find(|grant| &grant.digest == digest && grant.is_active_at(at))
+                    .cloned()
+            };
+            if self.arm_read.swap(false, Ordering::SeqCst) {
+                self.read_entered.notify_one();
+                self.read_release.notified().await;
+            }
+            Ok(snapshot)
+        }
+
+        async fn grants_of(
+            &self,
+            _account: &str,
+            _repository: &str,
+        ) -> Result<Vec<TrustGrant>, CatalogError> {
+            Ok(self.grants.lock().await.clone())
+        }
+    }
+
+    /// Regression test for mid-write resurrection: a reader that starts AFTER
+    /// `revoke_digest`'s pre-write generation bump and reads the still-active
+    /// grant before the ledger commits must NEVER cache that revoked grant
+    /// once `revoke_digest` completes.
+    #[tokio::test]
+    async fn a_read_started_mid_revoke_never_resurrects_the_revoked_grant() {
+        use tokio::sync::Notify;
+
+        let digest = the_digest_of("mid-write-resurrection");
+        let revoke_entered = Arc::new(Notify::new());
+        let revoke_release = Arc::new(Notify::new());
+        let read_entered = Arc::new(Notify::new());
+        let read_release = Arc::new(Notify::new());
+        let ledger = Arc::new(MidWriteRaceLedger {
+            grants: tokio::sync::Mutex::new(vec![a_grant(&digest)]),
+            revoke_entered: revoke_entered.clone(),
+            revoke_release: revoke_release.clone(),
+            read_entered: read_entered.clone(),
+            read_release: read_release.clone(),
+            arm_read: std::sync::atomic::AtomicBool::new(true),
+        });
+        let cached = Arc::new(CachedTrustLedger::new(
+            ledger.clone(),
+            Duration::from_secs(60),
+        ));
+
+        // 1. Start revoke_digest: it bumps generation (0 -> 1) and pauses
+        //    inside `inner.revoke_digest` before committing.
+        let revoker = {
+            let cached = cached.clone();
+            let digest = digest.clone();
+            tokio::spawn(async move {
+                cached
+                    .revoke_digest(
+                        "acme",
+                        "trusted-repo",
+                        &digest,
+                        "gatekeeper",
+                        "cve",
+                        Utc::now(),
+                    )
+                    .await
+            })
+        };
+        revoke_entered.notified().await;
+
+        // 2. Start reader while revoke is in flight: it sees gen_before == 1,
+        //    reads the still-active snapshot from the ledger and pauses.
+        let reader = {
+            let cached = cached.clone();
+            let digest = digest.clone();
+            tokio::spawn(async move {
+                cached
+                    .active_grant("acme", "trusted-repo", &digest, Utc::now())
+                    .await
+            })
+        };
+        read_entered.notified().await;
+
+        // 3. Let revoke commit, invalidate the (empty) store, bump generation
+        //    again under `write_store()` (1 -> 2), forget signal, and return.
+        revoke_release.notify_one();
+        assert_eq!(
+            revoker
+                .await
+                .expect("revoker task finishes")
+                .expect("revoke succeeds"),
+            1
+        );
+
+        // 4. Release the mid-write reader: its in-flight call answers with its
+        //    pre-revocation snapshot, but it must NOT insert into the cache.
+        read_release.notify_one();
+        assert!(
+            reader
+                .await
+                .expect("reader task finishes")
+                .expect("in-flight read succeeds")
+                .is_some()
+        );
+        assert_eq!(
+            cached.len(),
+            0,
+            "mid-revoke snapshot must not be cached after revoke committed"
+        );
+        assert!(
+            cached
+                .active_grant("acme", "trusted-repo", &digest, Utc::now())
+                .await
+                .expect("post-revoke read succeeds")
+                .is_none(),
+            "revoked grant must never be resurrected from cache"
+        );
+    }
+
+    struct ScriptedProbe {
+        entered: Option<Arc<tokio::sync::Notify>>,
+        release: Option<Arc<tokio::sync::Notify>>,
+        result: Result<Option<u64>, CatalogError>,
+    }
+
+    struct ScriptedWatermarkLedger {
+        grants: tokio::sync::Mutex<Vec<TrustGrant>>,
+        probes: std::sync::Mutex<std::collections::VecDeque<ScriptedProbe>>,
+        probe_count: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl TrustLedger for ScriptedWatermarkLedger {
+        async fn grant(&self, grants: &[TrustGrant]) -> Result<(), CatalogError> {
+            self.grants.lock().await.extend_from_slice(grants);
+            Ok(())
+        }
+
+        async fn revoke_decision(
+            &self,
+            _account: &str,
+            _repository: &str,
+            _decision_id: &str,
+            _actor: &str,
+            _reason: &str,
+            _at: DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            Ok(0)
+        }
+
+        async fn revoke_decision_for_account(
+            &self,
+            _account: &str,
+            _decision_id: &str,
+            _actor: &str,
+            _reason: &str,
+            _at: DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            Ok(0)
+        }
+
+        async fn revoke_digest(
+            &self,
+            _account: &str,
+            _repository: &str,
+            digest: &ContentDigest,
+            _actor: &str,
+            _reason: &str,
+            at: DateTime<Utc>,
+        ) -> Result<u64, CatalogError> {
+            let mut grants = self.grants.lock().await;
+            let mut revoked = 0;
+            for grant in grants.iter_mut() {
+                if &grant.digest == digest && grant.revoked_at.is_none() {
+                    grant.revoked_at = Some(at);
+                    revoked += 1;
+                }
+            }
+            Ok(revoked)
+        }
+
+        async fn active_grant(
+            &self,
+            _account: &str,
+            _repository: &str,
+            digest: &ContentDigest,
+            at: DateTime<Utc>,
+        ) -> Result<Option<TrustGrant>, CatalogError> {
+            Ok(self
+                .grants
+                .lock()
+                .await
+                .iter()
+                .find(|grant| &grant.digest == digest && grant.is_active_at(at))
+                .cloned())
+        }
+
+        async fn grants_of(
+            &self,
+            _account: &str,
+            _repository: &str,
+        ) -> Result<Vec<TrustGrant>, CatalogError> {
+            Ok(self.grants.lock().await.clone())
+        }
+
+        async fn revocation_watermark(&self) -> Result<Option<u64>, CatalogError> {
+            self.probe_count.fetch_add(1, Ordering::SeqCst);
+            let step = self
+                .probes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("scripted probe available");
+            if let Some(entered) = step.entered {
+                entered.notify_one();
+            }
+            if let Some(release) = step.release {
+                release.notified().await;
+            }
+            step.result
+        }
+    }
+
+    /// Regression test for `consult()` epoch race under strict profile
+    /// (`verify = Duration::ZERO`): when probe 2 settles `Current(1)` while
+    /// probe 1 is in flight and receives `Current(2)`, probe 1 must NOT reuse
+    /// the stale `Current(1)` settlement; it must re-probe and observe `2`.
+    #[tokio::test]
+    async fn strict_consult_reprobes_instead_of_returning_stale_mark_after_epoch_race() {
+        use std::collections::VecDeque;
+        use tokio::sync::Notify;
+
+        let digest = the_digest_of("strict-epoch-race");
+        let p1_entered = Arc::new(Notify::new());
+        let p1_release = Arc::new(Notify::new());
+        let probes = VecDeque::from([
+            // Seed read stamps the cached entry with watermark 1.
+            ScriptedProbe {
+                entered: None,
+                release: None,
+                result: Ok(Some(1)),
+            },
+            // Probe 1 (P1): pauses while P2 settles watermark 1, then receives 2.
+            ScriptedProbe {
+                entered: Some(p1_entered.clone()),
+                release: Some(p1_release.clone()),
+                result: Ok(Some(2)),
+            },
+            // Probe 2 (P2): finishes first with watermark 1 and advances epoch.
+            ScriptedProbe {
+                entered: None,
+                release: None,
+                result: Ok(Some(1)),
+            },
+            // Probe 3 (P1 retry after seeing epoch mismatch under verify=0): returns 2.
+            ScriptedProbe {
+                entered: None,
+                release: None,
+                result: Ok(Some(2)),
+            },
+        ]);
+        let ledger = Arc::new(ScriptedWatermarkLedger {
+            grants: tokio::sync::Mutex::new(vec![a_grant(&digest)]),
+            probes: std::sync::Mutex::new(probes),
+            probe_count: AtomicUsize::new(0),
+        });
+        let cached = Arc::new(
+            CachedTrustLedger::new(ledger.clone(), Duration::from_secs(60))
+                .with_verify(Duration::ZERO),
+        );
+
+        // Seed cache with stamp Some(1).
+        assert!(
+            cached
+                .active_grant("acme", "trusted-repo", &digest, Utc::now())
+                .await
+                .expect("seed read succeeds")
+                .is_some()
+        );
+
+        // Start P1; it enters Probe 1 and pauses.
+        let p1 = {
+            let cached = cached.clone();
+            let digest = digest.clone();
+            tokio::spawn(async move {
+                cached
+                    .active_grant("acme", "trusted-repo", &digest, Utc::now())
+                    .await
+            })
+        };
+        p1_entered.notified().await;
+
+        // P2 settles Current(1), bumping epoch while P1 is in flight.
+        assert!(matches!(cached.consult().await, Signal::Current(1)));
+
+        // Foreign revocation happens in the ledger (watermark is now 2).
+        ledger
+            .revoke_digest("acme", "trusted-repo", &digest, "other", "cve", Utc::now())
+            .await
+            .expect("foreign revoke");
+
+        // Release P1: it must NOT reuse P2's Current(1) under verify=0; it must
+        // re-probe (Probe 3 -> Current(2)) and deny the revoked grant.
+        p1_release.notify_one();
+        let outcome = p1
+            .await
+            .expect("P1 task finishes")
+            .expect("P1 read succeeds");
+        assert!(
+            outcome.is_none(),
+            "strict profile must never reuse stale Current(1) after an epoch race"
+        );
+        assert_eq!(
+            ledger.probe_count.load(Ordering::SeqCst),
+            4,
+            "P1 re-probed after losing the epoch race under verify=0"
+        );
+    }
+
+    /// Regression test for `consult()` epoch race with a non-zero lease that
+    /// already expired while probe 1 was stalled: probe 1 must re-probe rather
+    /// than returning the expired settlement.
+    #[tokio::test]
+    async fn expired_lease_after_epoch_race_reprobes_instead_of_returning_stale_mark() {
+        use std::collections::VecDeque;
+        use tokio::sync::Notify;
+
+        let digest = the_digest_of("expired-lease-epoch-race");
+        let p1_entered = Arc::new(Notify::new());
+        let p1_release = Arc::new(Notify::new());
+        let lease = Duration::from_millis(30);
+        let probes = VecDeque::from([
+            ScriptedProbe {
+                entered: None,
+                release: None,
+                result: Ok(Some(1)),
+            },
+            ScriptedProbe {
+                entered: Some(p1_entered.clone()),
+                release: Some(p1_release.clone()),
+                result: Ok(Some(2)),
+            },
+            ScriptedProbe {
+                entered: None,
+                release: None,
+                result: Ok(Some(1)),
+            },
+            ScriptedProbe {
+                entered: None,
+                release: None,
+                result: Ok(Some(2)),
+            },
+        ]);
+        let ledger = Arc::new(ScriptedWatermarkLedger {
+            grants: tokio::sync::Mutex::new(vec![a_grant(&digest)]),
+            probes: std::sync::Mutex::new(probes),
+            probe_count: AtomicUsize::new(0),
+        });
+        let cached = Arc::new(
+            CachedTrustLedger::new(ledger.clone(), Duration::from_secs(60)).with_verify(lease),
+        );
+
+        assert!(
+            cached
+                .active_grant("acme", "trusted-repo", &digest, Utc::now())
+                .await
+                .expect("seed read succeeds")
+                .is_some()
+        );
+        // Wait for the seed lease to expire so P1 and P2 both probe.
+        tokio::time::sleep(lease + Duration::from_millis(15)).await;
+
+        let p1 = {
+            let cached = cached.clone();
+            let digest = digest.clone();
+            tokio::spawn(async move {
+                cached
+                    .active_grant("acme", "trusted-repo", &digest, Utc::now())
+                    .await
+            })
+        };
+        p1_entered.notified().await;
+
+        assert!(matches!(cached.consult().await, Signal::Current(1)));
+        ledger
+            .revoke_digest("acme", "trusted-repo", &digest, "other", "cve", Utc::now())
+            .await
+            .expect("foreign revoke");
+        // Let P2's lease expire before releasing P1.
+        tokio::time::sleep(lease + Duration::from_millis(15)).await;
+
+        p1_release.notify_one();
+        let outcome = p1
+            .await
+            .expect("P1 task finishes")
+            .expect("P1 read succeeds");
+        assert!(
+            outcome.is_none(),
+            "expired settlement must not be reused after an epoch race"
+        );
+        assert_eq!(ledger.probe_count.load(Ordering::SeqCst), 4);
+    }
+
+    /// Fail-closed recovery when `self.signal` mutex is poisoned: the standing
+    /// lease is invalidated, the authority is re-probed and normal operation
+    /// resumes cleanly.
+    #[tokio::test]
+    async fn poisoned_signal_mutex_fails_closed_and_recovers_cleanly() {
+        let digest = the_digest_of("poisoned-signal");
+        let fake = Arc::new(FakeLedger::new(vec![a_grant(&digest)]));
+        fake.set_mark(1);
+        let cached = Arc::new(
+            CachedTrustLedger::new(fake.clone(), Duration::from_secs(60))
+                .with_verify(Duration::from_secs(60)),
+        );
+
+        assert!(
+            cached
+                .active_grant("acme", "trusted-repo", &digest, Utc::now())
+                .await
+                .expect("initial populate")
+                .is_some()
+        );
+        assert_eq!(fake.the_reads(), 1);
+
+        // Poison the signal mutex and revoke behind the cache's back.
+        let poisoned = cached.clone();
+        let join = std::thread::spawn(move || {
+            let _guard = poisoned.signal.lock().unwrap();
+            panic!("simulated panic holding signal mutex");
+        });
+        assert!(join.join().is_err());
+
+        fake.revoke_digest("acme", "trusted-repo", &digest, "other", "cve", Utc::now())
+            .await
+            .expect("foreign revoke");
+        fake.set_mark(2);
+
+        // Calling `mark_holds` while `signal` is poisoned must fail closed,
+        // clear the lock-free lease and clear mutex poison so the next read
+        // re-probes the authority instead of trusting the pre-panic lease.
+        assert!(
+            !cached.mark_holds(Signal::Current(1)),
+            "poisoned signal mutex must reject mark_holds (fail closed)"
+        );
+        assert!(
+            cached.lease.load_if_valid(Instant::now()).is_none(),
+            "poison recovery cleared the lock-free lease"
+        );
+        assert!(
+            cached.signal.lock().is_ok(),
+            "signal mutex poison was cleared on recovery"
+        );
+        assert!(
+            cached
+                .active_grant("acme", "trusted-repo", &digest, Utc::now())
+                .await
+                .expect("recovers fail-closed")
+                .is_none(),
+            "poisoned signal mutex must re-probe and honor the moved watermark"
+        );
+    }
+
+    /// An overflowing `ttl` (`Duration::MAX`) fails closed without panicking
+    /// and skips inserting an invalid expiration timestamp.
+    #[tokio::test]
+    async fn overflowing_ttl_fails_closed_without_panicking() {
+        let digest = the_digest_of("huge-ttl");
+        let fake = Arc::new(FakeLedger::new(vec![a_grant(&digest)]));
+        let cached = CachedTrustLedger::new(fake.clone(), Duration::MAX);
+
+        assert!(
+            cached
+                .active_grant("acme", "trusted-repo", &digest, Utc::now())
+                .await
+                .expect("does not panic on overflowing ttl")
+                .is_some()
+        );
+        assert_eq!(cached.len(), 0, "overflowing ttl skips caching");
+        assert_eq!(fake.the_reads(), 1);
     }
 
     // ---- Microbenchmark (ignored in normal CI; run in --release) ----
