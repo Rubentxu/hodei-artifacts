@@ -213,3 +213,34 @@ fn a_malformed_signing_ring_names_the_section_and_never_prints_the_secret() {
         "{text}"
     );
 }
+
+#[test]
+fn a_short_hs256_jwt_secret_refuses_boot_and_never_prints_the_secret() {
+    let tmp = a_fresh_directory_with_config(&the_shipped_config());
+    let short_secret = "weak-hs256-secret-31-bytes-1234";
+    assert_eq!(short_secret.len(), 31);
+    let output = the_graph_command(tmp.path())
+        .env("HODEI_CONTENT__CAS_PATH", tmp.path().join("cas"))
+        .env("HODEI_SECURITY__AUTH_JWT_SECRET", short_secret)
+        .env("HODEI_SECURITY__AUTH_ISSUER", "https://issuer.example")
+        .env("HODEI_SECURITY__AUTH_AUDIENCE", "hodei-artifacts")
+        .env(
+            "HODEI_SECURITY__AUTHORIZATION_POLICY_PATH",
+            "config/examples/policies.cedar",
+        )
+        .env(
+            "HODEI_SECURITY__AUTHORIZATION_SCHEMA_PATH",
+            "config/examples/schema.json",
+        )
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(text.contains("at least 32 bytes"), "{text}");
+    assert!(text.contains("HODEI_SECURITY__AUTH_JWT_SECRET"), "{text}");
+    assert!(!text.contains(short_secret), "secret leaked: {text}");
+}

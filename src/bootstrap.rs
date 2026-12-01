@@ -642,14 +642,26 @@ fn configure_production_security(
     .map_err(|error| BootstrapError::Security(format!("invalid Cedar policy bundle: {error}")))?;
 
     let authenticator: Arc<dyn hodei_authz::PrincipalAuthenticator> = match (secret, jwks_path) {
-        (Some(secret), None) => Arc::new(JwtAuthenticator::new(secret, issuer, audience)),
+        (Some(secret), None) => Arc::new(
+            JwtAuthenticator::new(secret, issuer, audience)
+                .map_err(|error| BootstrapError::Security(error.to_string()))?,
+        ),
         (None, Some(jwks_path)) => {
             let text = fs::read_to_string(&jwks_path).map_err(|error| {
                 BootstrapError::Security(format!("cannot read JWKS {jwks_path}: {error}"))
             })?;
             let jwks: jsonwebtoken::jwk::JwkSet = serde_json::from_str(&text)
                 .map_err(|error| BootstrapError::Security(format!("invalid JWKS: {error}")))?;
-            Arc::new(JwtAuthenticator::from_jwks(jwks, issuer, audience))
+            let jwks_policy = crate::auth::JwksPolicy {
+                allow_single_key_fallback_without_kid: security
+                    .auth_jwks_allow_single_key_without_kid,
+            };
+            Arc::new(JwtAuthenticator::from_jwks_with_policy(
+                jwks,
+                issuer,
+                audience,
+                jwks_policy,
+            ))
         }
         _ => {
             return Err(BootstrapError::Security(

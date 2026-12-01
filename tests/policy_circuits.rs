@@ -267,7 +267,7 @@ async fn app_with_version(policy: &str, version: Option<&str>) -> (axum::Router,
     let tmp = Workdir::new();
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = true;
-    config.security.auth_jwt_secret = Some("hsp-28-matrix-secret".to_string());
+    config.security.auth_jwt_secret = Some("hsp-28-matrix-secret-0123456789ab".to_string());
     config.security.auth_issuer = Some("https://issuer.example".to_string());
     config.security.auth_audience = Some("hodei-artifacts".to_string());
     tmp.apply(&mut config);
@@ -590,7 +590,7 @@ async fn a_bundle_that_disagrees_with_the_service_does_not_start() {
     let tmp = Workdir::new();
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = true;
-    config.security.auth_jwt_secret = Some("hsp-28-mismatch-secret".to_string());
+    config.security.auth_jwt_secret = Some("hsp-28-mismatch-secret-0123456789".to_string());
     config.security.auth_issuer = Some("https://issuer.example".to_string());
     config.security.auth_audience = Some("hodei-artifacts".to_string());
     tmp.apply(&mut config);
