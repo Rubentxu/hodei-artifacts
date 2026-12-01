@@ -16,7 +16,12 @@
 //!   `repomd` does not declare;
 //! - a path outside the upstream's scopes does not exist for that proxy;
 //! - without network, the cache serves what was already downloaded and does not invent the rest;
-//! - the trust gate is also applied to the proxy path.
+//! - the trust gate is also applied to the proxy path;
+//! - a **real `dnf` client** installs a **real** package through the direct proxy,
+//!   installs it again with an empty client cache and a blocked upstream (served
+//!   from the committed snapshot), and fails closed on tampered package content.
+//!   The client is the `dnf5` of a Fedora container and the package is built with
+//!   `rpmbuild` inside it; the upstream stays a local, controlled fixture (HSP-360).
 //!
 //! The upstream is a local server that this file controls: the
 //! `repomd` it signs, the primary it declares and the corrupt metadata that
@@ -25,6 +30,9 @@
 mod support;
 
 use std::io::Write as _;
+use std::path::Path;
+use std::process::Command;
+use std::sync::OnceLock;
 
 use hodei_artifacts_api::openpgp::MetadataSigner;
 use hodei_catalog::yum;
@@ -105,6 +113,14 @@ const CASE_TRUST: &str = "ac3-the-trust-gate-applies-to-the-proxy-content";
 const TITLE_TRUST: &str = "un proxy en el canal trusted no sirve lo que no tiene concesion";
 const CASE_PERMISSION: &str = "ac3-cedar-denial-stops-the-rpm-proxy-before-fetch";
 const TITLE_PERMISSION: &str = "Cedar deniega la descarga RPM antes de consultar el upstream";
+const CASE_DNF_INSTALL: &str = "ac1-a-real-dnf-client-installs-through-the-direct-proxy";
+const TITLE_DNF_INSTALL: &str = "un cliente dnf real instala un rpm por el proxy directo";
+const CASE_DNF_OFFLINE: &str = "ac1-a-fresh-dnf-client-installs-offline-from-the-proxy-cache";
+const TITLE_DNF_OFFLINE: &str =
+    "un dnf con cache vacia y upstream bloqueado instala desde la cache del proxy";
+const CASE_DNF_TAMPER: &str = "ac2-tampered-package-content-fails-closed-for-a-real-dnf-client";
+const TITLE_DNF_TAMPER: &str =
+    "contenido de paquete manipulado: dnf falla cerrado y no instala nada";
 
 /// The cases a complete run has to execute.
 ///
@@ -131,6 +147,9 @@ const THE_CASES: &[(&str, &str)] = &[
     (CASE_OFFLINE, TITLE_OFFLINE),
     (CASE_TRUST, TITLE_TRUST),
     (CASE_PERMISSION, TITLE_PERMISSION),
+    (CASE_DNF_INSTALL, TITLE_DNF_INSTALL),
+    (CASE_DNF_OFFLINE, TITLE_DNF_OFFLINE),
+    (CASE_DNF_TAMPER, TITLE_DNF_TAMPER),
 ];
 
 /// Runs a lab case.
@@ -144,9 +163,9 @@ fn a_case(
     describe_registry_lab(
         "Laboratorio del proxy rpm — informe",
         &[
-            "- **Un upstream, no una red.** El upstream de distribucion es el servidor local del laboratorio: lo que se mide es el camino del proxy rpm con su checksum y su generacion, no la red de una distribucion real.",
-            "- **El paquete es sintetico.** Los bytes del `.rpm` no son un paquete instalable: lo que se mide en este incremento es el camino HTTP, el checksum y la coherencia de la generacion. El checksum del **paquete** es cosa del incremento siguiente.",
-            "- **El cliente real `dnf` no participa.** No hay `createrepo_c` en la maquina, asi que el `repomd` lo fabrica el propio laboratorio con los constructores del repo. El cliente `dnf` de verdad es cosa del incremento siguiente.",
+            "- **Un upstream, no una red.** El upstream de distribucion es el servidor local del laboratorio: lo que se mide es el camino del proxy rpm con su checksum y su generacion, no la red de una distribucion real. Ni siquiera los casos con cliente real alcanzan un upstream publico.",
+            "- **El paquete base es sintetico.** En los casos sin cliente, los bytes del `.rpm` no son un paquete instalable: lo que se mide es el camino HTTP, el checksum y la coherencia de la generacion.",
+            "- **El cliente real `dnf` acredita el camino directo.** Los casos `dnf` ejecutan el `dnf5` real de un contenedor Fedora con un rpm real construido con `rpmbuild` dentro de el: instala por el proxy directo, reinstala offline desde el snapshot comprometido y falla cerrado ante contenido manipulado. Su limite: la familia Fedora completa y un upstream publico no estan acreditados aqui.",
         ],
     );
     run_registry_lab_case(THE_CASES, id, title, scope, expectation, body);
@@ -1428,6 +1447,508 @@ fn cedar_denial_stops_the_rpm_proxy_before_fetching_upstream() {
             }
             LabCase::new(CASE_PERMISSION, TITLE_PERMISSION)
                 .refused("Cedar denied the request before any upstream access")
+        },
+    );
+
+    support::stop(&mut service);
+}
+
+// ---------------------------------------------------------------------------
+// HSP-360: the accreditation with the real `dnf` client
+// ---------------------------------------------------------------------------
+
+/// The repository the dnf cases run against: a direct proxy over the lab's
+/// upstream, on the open channel.
+const DNF_LAB: &str = "rpm-dnf";
+
+/// The Fedora image the real client runs in: its own `dnf5` is the client.
+const FEDORA_IMAGE: &str = "quay.io/fedora/fedora:latest";
+
+/// The NEVRA the client must report after the install: the identity is
+/// conserved end to end.
+const DNF_NEVRA: &str = "hello-hodei-1.0.0-1.x86_64";
+
+/// What the installed package writes: the content that proves the install.
+const DNF_GREETING: &str = "accredited through the direct rpm proxy";
+
+/// The real package the dnf cases install, built once.
+struct RealRpm {
+    /// The package's bytes: a real, installable `.rpm`.
+    bytes: Vec<u8>,
+    /// The path the upstream publishes it at (and the primary declares).
+    path: String,
+    /// The first line of the client's `dnf --version`.
+    dnf_version: String,
+}
+
+static REAL_RPM: OnceLock<Option<RealRpm>> = OnceLock::new();
+
+/// The real client: the `dnf5` of a Fedora container and a real package
+/// built with `rpmbuild` inside it.
+///
+/// Without podman, without the image, or without a build that succeeds,
+/// there is **no client**: the cases stay `NOT_RUN` in the report and
+/// nothing is accredited.
+fn the_real_rpm() -> Option<&'static RealRpm> {
+    REAL_RPM
+        .get_or_init(|| match build_the_real_rpm() {
+            Ok(rpm) => Some(rpm),
+            Err(error) => {
+                eprintln!("NOT_RUN: no real dnf client: {error}");
+                None
+            }
+        })
+        .as_ref()
+}
+
+/// Builds the real package and records the client's version.
+fn build_the_real_rpm() -> Result<RealRpm, String> {
+    let podman_works = Command::new("podman")
+        .args(["--version"])
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    if !podman_works {
+        return Err("podman is not installed".to_string());
+    }
+    let image_present = Command::new("podman")
+        .args(["image", "exists", FEDORA_IMAGE])
+        .status()
+        .map(|status| status.success())
+        .unwrap_or(false);
+    if !image_present {
+        return Err(format!(
+            "the image {FEDORA_IMAGE} is not local: pull it before accrediting"
+        ));
+    }
+
+    let work = tempfile::tempdir().map_err(|error| format!("a temp dir: {error}"))?;
+    std::fs::write(
+        work.path().join("hello-hodei.spec"),
+        build_real_rpm_spec("hello-hodei", "1.0.0", "1", DNF_GREETING),
+    )
+    .map_err(|error| format!("the spec: {error}"))?;
+    let output = dnf_container_run(
+        work.path(),
+        concat!(
+            "set -euo pipefail\n",
+            // The version is recorded, never measured: a dead pipe here must
+            // not fail a build that has nothing to do with it.
+            "dnf --version > /tmp/dnf-version.log 2>&1 || true\n",
+            "head -n 1 /tmp/dnf-version.log\n",
+            "rpm -q rpm-build >/dev/null 2>&1 || dnf -y -q install rpm-build\n",
+            "mkdir -p /root/rpmbuild/SPECS /root/rpmbuild/RPMS\n",
+            "rpmbuild -bb /work/hello-hodei.spec >/dev/null\n",
+            "cp /root/rpmbuild/RPMS/*/*.rpm /work/\n",
+        ),
+    );
+    if !output.status.success() {
+        return Err(format!(
+            "the rpm build failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let dnf_version = stdout
+        .lines()
+        .next()
+        .unwrap_or("unknown")
+        .trim()
+        .to_string();
+    let bytes = std::fs::read(work.path().join(format!("{DNF_NEVRA}.rpm")))
+        .map_err(|error| format!("the built rpm: {error}"))?;
+    Ok(RealRpm {
+        bytes,
+        path: format!("Packages/{DNF_NEVRA}.rpm"),
+        dnf_version,
+    })
+}
+
+/// The spec of the real package: `rpmbuild` requires it well formed.
+fn build_real_rpm_spec(name: &str, version: &str, release: &str, greeting: &str) -> String {
+    format!(
+        concat!(
+            "Name: {name}\n",
+            "Version: {version}\n",
+            "Release: {release}\n",
+            "Summary: Real test RPM {name}\n",
+            "License: MIT\n",
+            "BuildRoot: %{{_tmppath}}/{name}-root\n",
+            "%description\n",
+            "Installed through the real dnf client against Hodei RPM proxy.\n",
+            "%install\n",
+            "mkdir -p %{{buildroot}}/usr/share/{name}\n",
+            "printf '%s\\n' '{greeting}' > %{{buildroot}}/usr/share/{name}/greeting.txt\n",
+            "%files\n",
+            "/usr/share/{name}/greeting.txt\n",
+        ),
+        name = name,
+        version = version,
+        release = release,
+        greeting = greeting,
+    )
+}
+
+/// Runs one Fedora container that talks to the lab over the host network.
+/// `--rm` destroys it when the script ends: the lab leaves nothing behind.
+fn dnf_container_run(work: &Path, script: &str) -> std::process::Output {
+    Command::new("podman")
+        .arg("run")
+        .arg("--rm")
+        .arg("--network=host")
+        .arg("-v")
+        .arg(format!("{}:/work:z", work.display()))
+        .arg(FEDORA_IMAGE)
+        .arg("bash")
+        .arg("-c")
+        .arg(script)
+        .output()
+        .expect("the container runs")
+}
+
+/// The lab of the dnf cases: the shape of `the_lab`, with a **real**
+/// package where the synthetic bytes stand. `published_package` is what the
+/// upstream answers at the package's path: the real bytes, or tampered ones
+/// for the case that has to fail closed.
+struct DnfLab {
+    deployment: Deployment,
+    upstream: support::lab::Upstream,
+    hub_armor: String,
+    /// The sha256 the committed primary declares for the package.
+    package_sha: String,
+}
+
+/// The dnf lab, over one upstream generation signed by the upstream's key.
+fn the_dnf_lab(rpm: &'static RealRpm, published_package: &[u8]) -> DnfLab {
+    let upstream = support::lab::Upstream::start();
+    let upstream_signer =
+        MetadataSigner::generate("Upstream <upstream@example.local>").expect("the upstream key");
+    let upstream_key = upstream_signer.key_asc().expect("the upstream public key");
+    let hub_signer = MetadataSigner::generate("Hub <hub@example.local>").expect("the hub key");
+    let hub_armor = hub_signer.to_armor().expect("the armored hub key");
+
+    // The metadata declares the **real** package, whatever the upstream
+    // answers with at its path.
+    let package_sha = sha256_of(&rpm.bytes);
+    let metadata = yum::parse_rpm(&rpm.bytes).expect("the real rpm parses");
+    let record = yum::package_record(&metadata, &rpm.path, rpm.bytes.len() as u64, &package_sha);
+    let primary_xml = yum::primary_document(&[&record]);
+    let primary_gz = gzip(primary_xml.as_bytes());
+    let primary_sha = sha256_of(&primary_gz);
+    let location = yum::primary_location(&primary_sha);
+    let entry = yum::RepodataEntry {
+        kind: "primary",
+        location: &location,
+        checksum: &primary_sha,
+        size: primary_gz.len() as u64,
+        open_checksum: &sha256_of(primary_xml.as_bytes()),
+        open_size: primary_xml.len() as u64,
+        timestamp: REVISION,
+    };
+    let repomd = yum::repomd_document(REVISION, &[entry]).into_bytes();
+    let signature = upstream_signer
+        .sign_detached(&repomd)
+        .expect("the upstream signs its repomd");
+
+    upstream.put("repodata/repomd.xml", &repomd, None);
+    upstream.put("repodata/repomd.xml.asc", &signature, None);
+    upstream.put(&location, &primary_gz, None);
+    upstream.put(&rpm.path, published_package, None);
+
+    let deployment = Deployment::new();
+    let proxy = proxy_of(&upstream, &upstream_key);
+    deployment.seed_yum_proxies(&[], &[(DNF_LAB, proxy)]);
+    DnfLab {
+        deployment,
+        upstream,
+        hub_armor,
+        package_sha,
+    }
+}
+
+/// The service's environment for the dnf lab: the lab's upstream is the only
+/// network, and the hub boots with a key the lab knows.
+fn the_dnf_environment(lab: &DnfLab) -> Vec<(&'static str, String)> {
+    vec![
+        (
+            "HODEI_PROXY__ALLOWED_HOSTS",
+            format!("127.0.0.1:{};private;http", lab.upstream.port()),
+        ),
+        ("HODEI_METADATA_SIGNER_ARMOR", lab.hub_armor.clone()),
+    ]
+}
+
+/// Starts the service with the dnf lab's environment.
+fn start_dnf(lab: &DnfLab, extra: &[(&str, &str)]) -> support::Service {
+    let environment = the_dnf_environment(lab);
+    let mut pairs: Vec<(&str, &str)> = environment
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    for (key, value) in extra {
+        pairs.push((*key, *value));
+    }
+    lab.deployment.start(&pairs)
+}
+
+/// Restarts the service on the same port, with the dnf lab's environment.
+fn restart_dnf(lab: &DnfLab, port: u16, extra: &[(&str, &str)]) -> support::Service {
+    let environment = the_dnf_environment(lab);
+    let mut pairs: Vec<(&str, &str)> = environment
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    pairs.extend(extra.iter().copied());
+    lab.deployment.start_on(port, &pairs)
+}
+
+/// The `.repo` the client uses: the **direct** proxy, with the upstream's
+/// signature checked against the key the proxy itself serves (`key.asc`).
+fn dnf_repo_file(port: u16) -> String {
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    format!(
+        concat!(
+            "[hodei-proxy]\n",
+            "name=Hodei rpm proxy lab\n",
+            "baseurl=http://alice:{token}@127.0.0.1:{port}/yum/{repository}/\n",
+            "enabled=1\n",
+            "gpgcheck=0\n",
+            "repo_gpgcheck=1\n",
+            "gpgkey=http://alice:{token}@127.0.0.1:{port}/yum/{repository}/key.asc\n",
+        ),
+        token = token,
+        port = port,
+        repository = DNF_LAB,
+    )
+}
+
+/// One install pass of the real client: a fresh container is an empty client
+/// cache, and the script says so before it uses the repo. `-x` leaves in the
+/// stderr the trace of the command that failed, if one fails.
+fn dnf_install_script(repo: &str) -> String {
+    format!(
+        concat!(
+            "set -euxo pipefail\n",
+            // The version is recorded, never measured: a dead pipe here must
+            // not fail a pass that has nothing to do with it.
+            "dnf --version > /tmp/dnf-version.log 2>&1 || true\n",
+            "head -n 1 /tmp/dnf-version.log\n",
+            // The container is already empty; the cleanup says it out loud.
+            // It is client hygiene, not the measured operation.
+            "dnf clean all >/dev/null 2>&1 || true\n",
+            "rm -rf /var/cache/libdnf5 /var/cache/dnf\n",
+            "cat > /etc/yum.repos.d/hodei-proxy.repo <<'REPOEOF'\n",
+            "{repo}",
+            "REPOEOF\n",
+            "dnf -y --disablerepo='*' --enablerepo='hodei-proxy' makecache\n",
+            "dnf -y --disablerepo='*' --enablerepo='hodei-proxy' install hello-hodei\n",
+            "rpm -q hello-hodei\n",
+            "cat /usr/share/hello-hodei/greeting.txt\n",
+        ),
+        repo = repo,
+    )
+}
+
+/// The command the report records for an install pass: what ran, with the
+/// client's version and the container it ran in.
+fn dnf_command_of(rpm: &RealRpm) -> String {
+    format!(
+        "bash -c 'dnf --version; dnf clean all; dnf -y --disablerepo=* --enablerepo=hodei-proxy makecache; \
+         dnf -y --disablerepo=* --enablerepo=hodei-proxy install hello-hodei; rpm -q hello-hodei' \
+         ({} in {})",
+        rpm.dnf_version, FEDORA_IMAGE
+    )
+}
+
+/// Whether one install pass did what it had to do: the container succeeded,
+/// the NEVRA is the one the metadata declared, and the greeting is the
+/// package's content.
+fn dnf_install_holds(output: &std::process::Output) -> Result<(), String> {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success() {
+        return Err(format!(
+            "the client did not install:\n{}\n{}",
+            stdout,
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    if !stdout.contains(DNF_NEVRA) {
+        return Err(format!(
+            "`rpm -q` did not report the package identity: {}",
+            stdout.trim()
+        ));
+    }
+    if !stdout.contains(DNF_GREETING) {
+        return Err(format!(
+            "the installed package does not carry its content: {}",
+            stdout.trim()
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_real_dnf_client_installs_through_the_direct_proxy_and_again_offline() {
+    let Some(rpm) = the_real_rpm() else {
+        return;
+    };
+    let lab = the_dnf_lab(rpm, &rpm.bytes);
+    let mut service = start_dnf(&lab, &[]);
+    let port = service.port;
+    let repo = dnf_repo_file(port);
+
+    a_case(
+        CASE_DNF_INSTALL,
+        TITLE_DNF_INSTALL,
+        Scope::Product,
+        Expectation::Succeeds,
+        || {
+            let scratch = tempfile::tempdir().expect("a scratch dir");
+            let output = dnf_container_run(scratch.path(), &dnf_install_script(&repo));
+            if let Err(cause) = dnf_install_holds(&output) {
+                return LabCase::new(CASE_DNF_INSTALL, TITLE_DNF_INSTALL)
+                    .command(&dnf_command_of(rpm))
+                    .origin(&format!("http://127.0.0.1:{port}/yum/{DNF_LAB}/"))
+                    .sha256(&lab.package_sha)
+                    .failed(cause);
+            }
+            // The install is real: the proxy fetched the package from its
+            // upstream and served it with the checksum the primary declares.
+            if lab.upstream.hits(&rpm.path) == 0 {
+                return LabCase::new(CASE_DNF_INSTALL, TITLE_DNF_INSTALL)
+                    .command(&dnf_command_of(rpm))
+                    .origin(&format!("http://127.0.0.1:{port}/yum/{DNF_LAB}/"))
+                    .sha256(&lab.package_sha)
+                    .failed("the upstream was never asked for the package");
+            }
+            LabCase::new(CASE_DNF_INSTALL, TITLE_DNF_INSTALL)
+                .command(&dnf_command_of(rpm))
+                .origin(&format!("http://127.0.0.1:{port}/yum/{DNF_LAB}/"))
+                .sha256(&lab.package_sha)
+                .passed()
+        },
+    );
+
+    // The second pass: the client's cache starts empty, the upstream is
+    // blocked, and the whole install comes from the proxy's committed
+    // snapshot. Any contact with the upstream would fail the pass.
+    support::stop(&mut service);
+    let before = lab.upstream.total();
+    lab.upstream.fail(true);
+    let mut offline = restart_dnf(&lab, port, &[("HODEI_PROXY__OFFLINE", "true")]);
+
+    a_case(
+        CASE_DNF_OFFLINE,
+        TITLE_DNF_OFFLINE,
+        Scope::Product,
+        Expectation::Succeeds,
+        || {
+            let untouched = lab.upstream.total() == before;
+            let scratch = tempfile::tempdir().expect("a scratch dir");
+            let output = dnf_container_run(scratch.path(), &dnf_install_script(&repo));
+            let touched = lab.upstream.total() != before;
+            if let Err(cause) = dnf_install_holds(&output) {
+                return LabCase::new(CASE_DNF_OFFLINE, TITLE_DNF_OFFLINE)
+                    .command(&dnf_command_of(rpm))
+                    .origin(&format!("http://127.0.0.1:{port}/yum/{DNF_LAB}/"))
+                    .sha256(&lab.package_sha)
+                    .failed(cause);
+            }
+            if !untouched || touched {
+                return LabCase::new(CASE_DNF_OFFLINE, TITLE_DNF_OFFLINE)
+                    .command(&dnf_command_of(rpm))
+                    .origin(&format!("http://127.0.0.1:{port}/yum/{DNF_LAB}/"))
+                    .sha256(&lab.package_sha)
+                    .failed("the blocked upstream was contacted during the offline install");
+            }
+            LabCase::new(CASE_DNF_OFFLINE, TITLE_DNF_OFFLINE)
+                .command(&dnf_command_of(rpm))
+                .origin(&format!("http://127.0.0.1:{port}/yum/{DNF_LAB}/"))
+                .sha256(&lab.package_sha)
+                .passed()
+        },
+    );
+
+    support::stop(&mut offline);
+}
+
+#[test]
+fn tampered_package_content_fails_closed_for_a_real_dnf_client() {
+    let Some(rpm) = the_real_rpm() else {
+        return;
+    };
+    // The metadata is valid and signed; what the upstream answers at the
+    // package's path is not the package the primary declares.
+    let tampered: &[u8] =
+        b"a tampered rpm: these bytes do not meet the checksum the primary declares";
+    let lab = the_dnf_lab(rpm, tampered);
+    let mut service = start_dnf(&lab, &[]);
+    let port = service.port;
+    let repo = dnf_repo_file(port);
+
+    a_case(
+        CASE_DNF_TAMPER,
+        TITLE_DNF_TAMPER,
+        Scope::Product,
+        Expectation::Refused,
+        || {
+            let script = format!(
+                concat!(
+                    "set -euo pipefail\n",
+                    "cat > /etc/yum.repos.d/hodei-proxy.repo <<'REPOEOF'\n",
+                    "{repo}",
+                    "REPOEOF\n",
+                    "dnf -y --disablerepo='*' --enablerepo='hodei-proxy' makecache\n",
+                    "if dnf -y --disablerepo='*' --enablerepo='hodei-proxy' install hello-hodei ",
+                    ">/tmp/dnf-install.log 2>&1; then echo TAMPERED_INSTALL_ACCEPTED; exit 42; fi\n",
+                    "cat /tmp/dnf-install.log\n",
+                    "if rpm -q hello-hodei >/dev/null 2>&1; then echo TAMPERED_INSTALLED_ANYWAY; exit 43; fi\n",
+                    "echo TAMPERED_INSTALL_REFUSED\n",
+                ),
+                repo = repo,
+            );
+            let output =
+                dnf_container_run(tempfile::tempdir().expect("a scratch dir").path(), &script);
+            let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+            let evidence = |result: LabCase| {
+                result
+                    .command(&format!(
+                        "bash -c 'dnf -y --disablerepo=* --enablerepo=hodei-proxy install hello-hodei' \
+                         ({} in {})",
+                        rpm.dnf_version, FEDORA_IMAGE
+                    ))
+                    .origin(&format!("http://127.0.0.1:{port}/yum/{DNF_LAB}/"))
+                    .sha256(&lab.package_sha)
+            };
+            if !output.status.success() {
+                return evidence(
+                    LabCase::new(CASE_DNF_TAMPER, TITLE_DNF_TAMPER).failed(format!(
+                        "the container did not finish the refusal script:\n{stdout}\n{}",
+                        String::from_utf8_lossy(&output.stderr)
+                    )),
+                );
+            }
+            if !stdout.contains("TAMPERED_INSTALL_REFUSED") {
+                return evidence(
+                    LabCase::new(CASE_DNF_TAMPER, TITLE_DNF_TAMPER)
+                        .failed(format!("the client did not fail closed: {}", stdout.trim())),
+                );
+            }
+            // The refusal is at the content: the proxy fetched what the
+            // upstream answered, measured it against the committed primary
+            // and refused it. Nothing reached the client to install.
+            if lab.upstream.hits(&rpm.path) == 0 {
+                return evidence(
+                    LabCase::new(CASE_DNF_TAMPER, TITLE_DNF_TAMPER).failed(
+                        "the tampered bytes were never fetched, so no refusal was measured",
+                    ),
+                );
+            }
+            evidence(
+                LabCase::new(CASE_DNF_TAMPER, TITLE_DNF_TAMPER)
+                    .refused("the tampered package was refused and the client installed nothing"),
+            )
         },
     );
 

@@ -51,9 +51,15 @@ rechazo.
 
 ## Límites declarados
 
-- **AC1 no está demostrado:** no se ha ejecutado `dnf` real contra un upstream real ni con un RPM firmado
-  instalable; los paquetes del laboratorio son sintéticos. Las pruebas usan un upstream local controlado y
-  firmas OpenPGP reales.
+- **Acreditado con cliente real sobre fixture local (HSP-360):** el `dnf5` real de un contenedor Fedora
+  instala un RPM real (construido con `rpmbuild` en el propio contenedor) a través del **proxy directo**,
+  con `repo_gpgcheck=1` verificado contra la clave del upstream que el propio proxy sirve en `key.asc`,
+  checksum del metadata según el `repomd` firmado y checksum del paquete según el primary comprometido.
+  El mismo `dnf`, con caché de cliente vacía y upstream bloqueado, instala otra vez y todo sale del
+  snapshot comprometido sin una sola petición al upstream; ante contenido del paquete manipulado,
+  **falla cerrado** y no instala nada. **Límite de la acreditación:** el upstream es un fixture local
+  controlado y firmas OpenPGP reales; no se ha acreditado ningún upstream público real ni la familia
+  Fedora completa (una sola versión del cliente `dnf5`).
 - **Solo se verifica la firma del `repomd`** (`repo_gpgcheck`). La firma de cada `.rpm` (`gpgcheck`) la
   sigue verificando el cliente, con la clave que sirve `key.asc`.
 - **Sin re-baseline de operador:** a diferencia de apt (`ManageMirrorMetadata`), no hay superficie para
@@ -78,6 +84,11 @@ rechazo.
 `tests/hsp235_rpm_proxy.rs` (router y binario reales, Dgraph real, upstream local mutable, OpenPGP real):
 rollback tras reinicio, equivocación, descarga parcial, firma inválida/manipulada (sin snapshot y con
 snapshot previo), metadata declarado fuera de scope, segunda descarga y offline sin red, caída del upstream,
-aislamiento por repositorio y cuenta, denegación Cedar antes del fetch y compuerta de confianza.
+aislamiento por repositorio y cuenta, denegación Cedar antes del fetch y compuerta de confianza. Con el
+**cliente real `dnf5`** de un contenedor Fedora (HSP-360): instalación de un RPM real por el proxy directo
+con `repo_gpgcheck=1`, reinstalación con caché de cliente vacía y upstream bloqueado servida desde el
+snapshot, y rechazo cerrado de contenido de paquete manipulado sin instalar nada. El registro de la
+ejecución (`target/uat/hsp235-rpm-proxy.json`) deja comando, versión del cliente, SHA, estado y endpoint
+de cada caso; sin cliente disponible los casos quedan `NOT_RUN`, nunca verdes.
 Unitarias: `judge_revision` (`src/handlers/yum.rs`), `repomd_revision`, `decode_primary` y checksum de
 paquete (`hodei-catalog::yum`), y ida y vuelta/colisión de namespaces (`hodei-catalog-storage`).
