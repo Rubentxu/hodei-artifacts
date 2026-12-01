@@ -1637,8 +1637,9 @@ fn impact_root_query(
     let proj_lit = dql_string(projection);
     let status_lit = dql_string(STATUS_ASSERTED);
     let key_lit = dql_string(vuln_key);
-    let node_filter =
-        format!("eq(hodei.graph.node.tenant, {tenant_lit}) AND eq(hodei.graph.projection, {proj_lit})");
+    let node_filter = format!(
+        "eq(hodei.graph.node.tenant, {tenant_lit}) AND eq(hodei.graph.projection, {proj_lit})"
+    );
     let aff_filter = format!(
         "eq(hodei.graph.rel.type, {aff}) AND eq(hodei.graph.rel.status, {status_lit}) AND eq(hodei.graph.rel.tenant, {tenant_lit})",
         aff = dql_string(RelationType::AffectedBy.as_str()),
@@ -1700,8 +1701,9 @@ fn impact_level_query(
         .map(|key| dql_string(key))
         .collect::<Vec<_>>()
         .join(", ");
-    let node_filter =
-        format!("eq(hodei.graph.node.tenant, {tenant_lit}) AND eq(hodei.graph.projection, {proj_lit})");
+    let node_filter = format!(
+        "eq(hodei.graph.node.tenant, {tenant_lit}) AND eq(hodei.graph.projection, {proj_lit})"
+    );
     let up_filter = format!(
         "eq(hodei.graph.rel.type, [{contains}, {depends}]) AND eq(hodei.graph.rel.status, {status_lit}) AND eq(hodei.graph.rel.tenant, {tenant_lit})",
         contains = dql_string(RelationType::Contains.as_str()),
