@@ -48,6 +48,40 @@ export type AccreditationStatus =
   | 'protocol_only'
   | 'not_supported';
 
+/**
+ * The observed conformance verdict for one declared case, as the
+ * deployment reports it (`conformance.cases[]` of a cell).
+ */
+export interface CaseConformance {
+  suite: string;
+  case: string;
+  client: string;
+  modality: string;
+  status: string;
+  reason?: string;
+  client_version?: string;
+  route?: string;
+}
+
+/**
+ * What the deployment knows about the observed conformance of one
+ * `(format, mode)` cell (`conformance` of a mode capability).
+ *
+ * A deployment that declares neither a build commit nor a conformance
+ * report omits the whole block: the absence of the field is the absence
+ * of an observation, and it is never shown as a verification.
+ */
+export interface CellConformance {
+  /** The build of this deployment the verification was asked about. */
+  deployment_commit?: string;
+  /** Whether every declared case has a recorded `PASS` on this build. */
+  verified: boolean;
+  status: string;
+  /** Why the cell is not verified, when it is not. */
+  reason?: string;
+  cases: CaseConformance[];
+}
+
 /** Operational details of one `(format, mode)` cell in this deployment. */
 export interface ModeCapability {
   mode: string;
@@ -59,6 +93,8 @@ export interface ModeCapability {
   requires?: string[];
   unavailable_reason?: string;
   note?: string;
+  /** Observed conformance of this cell, when the deployment reports one. */
+  conformance?: CellConformance;
 }
 
 /** What a format admits. */
