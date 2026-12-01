@@ -30,7 +30,7 @@
 
 use std::collections::HashMap;
 
-use hodei_authz::VerifiedContext;
+use hodei_authz::{AuthorizationOutcome, VerifiedContext};
 use hodei_catalog::{
     AssetRecord, CatalogError, GroupConfig, GroupError, Lookup, Node, RepositoryDescriptor,
     RepositoryMode,
@@ -141,21 +141,22 @@ fn the_failure(error: GroupError) -> RawApiError {
 }
 
 /// Whether the principal can read this repository. It is Cedar's decision
-/// on its HRN, the same one its direct path applies.
+/// on its HRN, the same one its direct path applies. An indeterminate
+/// outcome fails closed instead of silently omitting the member.
 fn can_read(
     state: &AppState,
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,
 ) -> Result<bool, RawApiError> {
-    state
-        .authorize_resource
-        .execute_repository(
-            context.clone(),
-            crate::actions::download_asset(),
-            repository,
-        )
-        .map(|outcome| outcome.allows_access())
-        .map_err(|_| RawApiError::Internal)
+    match state.authorize_resource.execute_repository(
+        context.clone(),
+        crate::actions::download_asset(),
+        repository,
+    ) {
+        Ok(AuthorizationOutcome::Permit) => Ok(true),
+        Ok(AuthorizationOutcome::Deny(_)) => Ok(false),
+        Ok(AuthorizationOutcome::Indeterminate(_)) | Err(_) => Err(RawApiError::Internal),
+    }
 }
 
 /// Reads the repositories the group reaches and says which ones the

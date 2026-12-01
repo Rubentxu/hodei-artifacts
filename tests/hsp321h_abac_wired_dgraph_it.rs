@@ -28,7 +28,8 @@ use axum::{
 };
 use cedar_policy::Entities;
 use chrono::Utc;
-use hodei_artifacts_api::authorization::{AuthorizerPort, SharedAuthorizer};
+use hodei_artifacts_api::audit::{AuditResult, InMemoryAuditSink};
+use hodei_artifacts_api::authorization::{AuthorizerPort, CachedAuthorizer, SharedAuthorizer};
 use hodei_artifacts_api::{AppConfig, BootstrapConfig, bootstrap, router::build_router};
 use hodei_authz::cedar::CedarAuthorizer;
 use hodei_authz::hrn_mapper::HrnCedarMapper;
@@ -168,11 +169,16 @@ permit(principal == Iam::User::"hrn:hodei:iam::{a}:User/manager",
 struct Vertical {
     app: Router,
     store: Arc<DgraphCatalogStore>,
+    audit: Arc<InMemoryAuditSink>,
     #[allow(dead_code)]
     tmp: TempDir,
 }
 
 async fn mount(account_a: &str, account_b: &str) -> Option<Vertical> {
+    mount_with_authorizer(cedar(&policy(account_a, account_b))).await
+}
+
+async fn mount_with_authorizer(authorizer: Arc<dyn AuthorizerPort>) -> Option<Vertical> {
     let store = open_store().await?;
     let tmp = tempfile::tempdir().expect("temp dir");
     let mut config = AppConfig::default();
@@ -198,14 +204,18 @@ async fn mount(account_a: &str, account_b: &str) -> Option<Vertical> {
     let writer: Arc<dyn CatalogWriter> = store.clone();
     let content: Arc<dyn hodei_hub::blob::BlobStore> =
         Arc::new(FileBlobStore::new(tmp.path().join("cas")).expect("the CAS"));
+    let audit = Arc::new(InMemoryAuditSink::new());
     let state = state
         .with_catalog(reader, writer)
+        .with_catalog_search(store.clone())
         .with_content_store(content)
+        .with_audit_sink(audit.clone())
         .with_authenticator(Arc::new(TokenAuthenticator))
-        .with_authorization(cedar(&policy(account_a, account_b)));
+        .with_authorization(authorizer);
     Some(Vertical {
         app: build_router(state, &config),
         store,
+        audit,
         tmp,
     })
 }
@@ -221,6 +231,25 @@ async fn seed_as(
     settings: Value,
     format: RepositoryFormat,
 ) {
+    seed_with_mode(
+        store,
+        account,
+        key,
+        settings,
+        format,
+        RepositoryMode::Hosted,
+    )
+    .await;
+}
+
+async fn seed_with_mode(
+    store: &DgraphCatalogStore,
+    account: &str,
+    key: &str,
+    settings: Value,
+    format: RepositoryFormat,
+    mode: RepositoryMode,
+) {
     let mut config = RepositoryConfig::new(DigestScope::Global);
     config.config_settings = settings;
     store
@@ -231,7 +260,7 @@ async fn seed_as(
                 account: account.to_string(),
                 repo_key: key.to_string(),
                 format,
-                mode: RepositoryMode::Hosted,
+                mode,
                 config,
                 created_at: Utc::now(),
                 updated_at: Utc::now(),
@@ -239,6 +268,19 @@ async fn seed_as(
         )
         .await
         .expect("the repository is seeded");
+}
+
+async fn update_settings(store: &DgraphCatalogStore, account: &str, key: &str, settings: Value) {
+    let existing = store
+        .repository(account, key)
+        .await
+        .expect("the repository exists");
+    let mut config = existing.config;
+    config.config_settings = settings;
+    store
+        .update_config(account, key, config)
+        .await
+        .expect("the repository config updates");
 }
 
 async fn send(
@@ -509,4 +551,708 @@ async fn a_forbid_by_tag_cuts_every_wired_decision_point() {
             .0,
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+async fn cargo_proxy_reads_enforce_abac_tags_and_forbid_before_upstream() {
+    let (a, b) = (
+        format!("h{}a", &nonce()[8..]),
+        format!("h{}b", &nonce()[8..]),
+    );
+    let cached = Arc::new(CachedAuthorizer::new(cedar(&policy(&a, &b)), 64));
+    let Some(v) = mount_with_authorizer(cached.clone()).await else {
+        return;
+    };
+    let proxy_settings = |tags: Value| {
+        json!({
+            "tags": tags,
+            "proxy": {
+                "upstream": {
+                    "id": "lab",
+                    "url": "http://127.0.0.1:1/",
+                    "scopes": ["/"],
+                    "max_bytes": 1_048_576,
+                }
+            }
+        })
+    };
+    seed_with_mode(
+        &v.store,
+        &a,
+        "frozen-cargo",
+        proxy_settings(json!(["frozen"])),
+        RepositoryFormat::Cargo,
+        RepositoryMode::Proxy,
+    )
+    .await;
+    seed_with_mode(
+        &v.store,
+        &a,
+        "open-cargo",
+        proxy_settings(json!(["prod"])),
+        RepositoryFormat::Cargo,
+        RepositoryMode::Proxy,
+    )
+    .await;
+    let zoe = format!("zoe@{a}");
+
+    // Account-wide permit + tag forbid: both Cargo proxy index and download
+    // are denied with 403 before reaching guard_against_hosted or upstream.
+    for path in [
+        "/cargo/frozen-cargo/ho/de/hodei-pkg",
+        "/cargo/frozen-cargo/api/v1/crates/hodei-pkg/1.0.0/download",
+    ] {
+        assert_eq!(
+            send(&v.app, Method::GET, path, &zoe, Vec::new()).await.0,
+            StatusCode::FORBIDDEN,
+            "cargo proxy must enforce ABAC on {path}"
+        );
+    }
+
+    // Without the forbid tag, zoe passes the authorization gate (fails later
+    // in the proxy layer because no proxy plane/upstream is wired, never 403).
+    for path in [
+        "/cargo/open-cargo/ho/de/hodei-pkg",
+        "/cargo/open-cargo/api/v1/crates/hodei-pkg/1.0.0/download",
+    ] {
+        let status = send(&v.app, Method::GET, path, &zoe, Vec::new()).await.0;
+        assert_ne!(
+            status,
+            StatusCode::FORBIDDEN,
+            "open cargo proxy must pass ABAC on {path}"
+        );
+    }
+    assert!(
+        cached.cached_decisions() > 0,
+        "decisions must be cached before tag revocation"
+    );
+
+    // Tag revocation: adding `frozen` changes the resource attribute
+    // fingerprint, so CachedAuthorizer immediately recomputes and denies.
+    update_settings(
+        &v.store,
+        &a,
+        "open-cargo",
+        proxy_settings(json!(["prod", "frozen"])),
+    )
+    .await;
+    for path in [
+        "/cargo/open-cargo/ho/de/hodei-pkg",
+        "/cargo/open-cargo/api/v1/crates/hodei-pkg/1.0.0/download",
+    ] {
+        assert_eq!(
+            send(&v.app, Method::GET, path, &zoe, Vec::new()).await.0,
+            StatusCode::FORBIDDEN,
+            "revoked cargo proxy must not serve a stale cached permit on {path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn terraform_discovery_filters_by_abac_and_fails_closed_on_corrupt_tags() {
+    let (a, b) = (
+        format!("h{}a", &nonce()[8..]),
+        format!("h{}b", &nonce()[8..]),
+    );
+    let cached = Arc::new(CachedAuthorizer::new(cedar(&policy(&a, &b)), 64));
+    let Some(v) = mount_with_authorizer(cached.clone()).await else {
+        return;
+    };
+    seed_as(
+        &v.store,
+        &a,
+        "tf-open",
+        json!({"tags": ["prod"]}),
+        RepositoryFormat::Terraform,
+    )
+    .await;
+    seed_as(
+        &v.store,
+        &a,
+        "tf-frozen",
+        json!({"tags": ["frozen"]}),
+        RepositoryFormat::Terraform,
+    )
+    .await;
+    let zoe = format!("zoe@{a}");
+    let frank = format!("frank@{a}");
+
+    // zoe is forbidden on tf-frozen by tag: discovery sees only tf-open (200),
+    // never 409 and never leaking tf-frozen.
+    let (status, body) = send(
+        &v.app,
+        Method::GET,
+        "/.well-known/terraform.json",
+        &zoe,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let doc: Value = serde_json::from_slice(&body).expect("discovery JSON");
+    assert_eq!(doc["modules.v1"], "/terraform/tf-open/v1/modules/");
+    assert!(
+        cached.cached_decisions() > 0,
+        "decisions must be cached before tag revocation"
+    );
+
+    // Revocation via tag update: freezing tf-open immediately hides it (404),
+    // with no stale cached permit reused.
+    update_settings(&v.store, &a, "tf-open", json!({"tags": ["prod", "frozen"]})).await;
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/.well-known/terraform.json",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+
+    // Without a tag limit on two repositories: discovery keeps its 409 behavior.
+    update_settings(&v.store, &a, "tf-open", json!({})).await;
+    update_settings(&v.store, &a, "tf-frozen", json!({})).await;
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/.well-known/terraform.json",
+            &frank,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+
+    // Malformed stored tag -> Indeterminate fails closed (500), never 404.
+    update_settings(&v.store, &a, "tf-frozen", json!({"tags": ["Bad Tag!"]})).await;
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/.well-known/terraform.json",
+            &frank,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+}
+
+#[tokio::test]
+async fn yum_hosted_metadata_enforces_abac_before_primary_checksum_lookup() {
+    let (a, b) = (
+        format!("h{}a", &nonce()[8..]),
+        format!("h{}b", &nonce()[8..]),
+    );
+    let cached = Arc::new(CachedAuthorizer::new(cedar(&policy(&a, &b)), 64));
+    let Some(v) = mount_with_authorizer(cached.clone()).await else {
+        return;
+    };
+    seed_as(
+        &v.store,
+        &a,
+        "yum-frozen",
+        json!({"tags": ["frozen"]}),
+        RepositoryFormat::Rpm,
+    )
+    .await;
+    seed_as(
+        &v.store,
+        &a,
+        "yum-open",
+        json!({"tags": ["prod"]}),
+        RepositoryFormat::Rpm,
+    )
+    .await;
+    let zoe = format!("zoe@{a}");
+    let wrong_primary = format!("/yum/yum-frozen/repodata/{}-primary.xml.gz", "0".repeat(64));
+
+    // Every hosted yum metadata route must deny with 403 before computing
+    // repodata or comparing the primary checksum (no 404 checksum oracle).
+    for path in [
+        "/yum/yum-frozen/repodata/repomd.xml",
+        "/yum/yum-frozen/repodata/repomd.xml.asc",
+        wrong_primary.as_str(),
+    ] {
+        assert_eq!(
+            send(&v.app, Method::GET, path, &zoe, Vec::new()).await.0,
+            StatusCode::FORBIDDEN,
+            "yum hosted metadata must return 403 before checksum/catalog lookup on {path}"
+        );
+    }
+
+    // Without the forbid tag, repomd serves 200 and a wrong primary checksum
+    // answers 404 (previous behavior intact).
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/yum/yum-open/repodata/repomd.xml",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    let open_wrong_primary = format!("/yum/yum-open/repodata/{}-primary.xml.gz", "0".repeat(64));
+    assert_eq!(
+        send(&v.app, Method::GET, &open_wrong_primary, &zoe, Vec::new())
+            .await
+            .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(
+        cached.cached_decisions() > 0,
+        "decisions must be cached before tag revocation"
+    );
+
+    // Revocation via tag update immediately turns yum-open into 403.
+    update_settings(
+        &v.store,
+        &a,
+        "yum-open",
+        json!({"tags": ["prod", "frozen"]}),
+    )
+    .await;
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/yum/yum-open/repodata/repomd.xml",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&v.app, Method::GET, &open_wrong_primary, &zoe, Vec::new())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[tokio::test]
+async fn nuget_authenticated_service_index_enforces_abac_while_anonymous_stays_open() {
+    let (a, b) = (
+        format!("h{}a", &nonce()[8..]),
+        format!("h{}b", &nonce()[8..]),
+    );
+    let cached = Arc::new(CachedAuthorizer::new(cedar(&policy(&a, &b)), 64));
+    let Some(v) = mount_with_authorizer(cached.clone()).await else {
+        return;
+    };
+    seed_as(
+        &v.store,
+        &a,
+        "nuget-frozen",
+        json!({"tags": ["frozen"]}),
+        RepositoryFormat::NuGet,
+    )
+    .await;
+    seed_as(
+        &v.store,
+        &a,
+        "nuget-open",
+        json!({"tags": ["prod"]}),
+        RepositoryFormat::NuGet,
+    )
+    .await;
+    let zoe = format!("zoe@{a}");
+
+    // Authenticated service index obeys ABAC tag forbid and audits the denial.
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/nuget/nuget-frozen/v3/index.json",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        v.audit.events().iter().any(|event| {
+            event.resource == "nuget-frozen/index"
+                && event.result == AuditResult::Denied
+                && event.actor() == format!("hrn:hodei:iam::{a}:User/zoe")
+        }),
+        "denied authenticated NuGet ServiceIndex must emit an AuditResult::Denied event"
+    );
+    let (open_status, open_body) = send(
+        &v.app,
+        Method::GET,
+        "/nuget/nuget-open/v3/index.json",
+        &zoe,
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(open_status, StatusCode::OK);
+    let index_doc: Value = serde_json::from_slice(&open_body).expect("service index JSON");
+    assert_eq!(index_doc["version"], "3.0.0");
+
+    // Anonymous service index (dotnet nuget push contract) does not touch the
+    // catalog and keeps returning 200.
+    let anonymous = v
+        .app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/nuget/nuget-frozen/v3/index.json")
+                .header(header::HOST, "127.0.0.1")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("a response");
+    assert_eq!(anonymous.status(), StatusCode::OK);
+    assert!(
+        cached.cached_decisions() > 0,
+        "decisions must be cached before tag revocation"
+    );
+
+    // Revocation via tag update immediately denies authenticated reads and
+    // records the denial in the audit trail.
+    update_settings(
+        &v.store,
+        &a,
+        "nuget-open",
+        json!({"tags": ["prod", "frozen"]}),
+    )
+    .await;
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/nuget/nuget-open/v3/index.json",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        v.audit.events().iter().any(|event| {
+            event.resource == "nuget-open/index" && event.result == AuditResult::Denied
+        }),
+        "revoked authenticated NuGet ServiceIndex must emit an AuditResult::Denied event"
+    );
+}
+
+#[tokio::test]
+async fn group_members_fail_closed_on_indeterminate_scope_and_skip_denied_members() {
+    let (a, b) = (
+        format!("h{}a", &nonce()[8..]),
+        format!("h{}b", &nonce()[8..]),
+    );
+    let Some(v) = mount(&a, &b).await else { return };
+    seed(&v.store, &a, "m-frozen", json!({"tags": ["frozen"]})).await;
+    seed(&v.store, &a, "m-open", json!({"tags": ["prod"]})).await;
+    seed(&v.store, &a, "m-broken", json!({"tags": ["Bad Tag!"]})).await;
+    seed_with_mode(
+        &v.store,
+        &a,
+        "grp-skip",
+        json!({"group": {"members": ["m-frozen", "m-open"]}}),
+        RepositoryFormat::Raw,
+        RepositoryMode::Group,
+    )
+    .await;
+    seed_with_mode(
+        &v.store,
+        &a,
+        "grp-broken",
+        json!({"group": {"members": ["m-broken", "m-open"]}}),
+        RepositoryFormat::Raw,
+        RepositoryMode::Group,
+    )
+    .await;
+    seed_as(
+        &v.store,
+        &a,
+        "oci-broken",
+        json!({"tags": ["Bad Tag!"]}),
+        RepositoryFormat::Oci,
+    )
+    .await;
+    seed_with_mode(
+        &v.store,
+        &a,
+        "oci-grp-broken",
+        json!({"group": {"members": ["oci-broken"]}}),
+        RepositoryFormat::Oci,
+        RepositoryMode::Group,
+    )
+    .await;
+
+    let zoe = format!("zoe@{a}");
+    let frank = format!("frank@{a}");
+
+    // Publish into m-open so grp-skip has content after skipping m-frozen.
+    assert!(put(&v.app, "m-open", &zoe).await.is_success());
+    let (status, body) = get(&v.app, "grp-skip", &zoe).await;
+    assert_eq!(
+        (status, body.as_slice()),
+        (StatusCode::OK, b"payload".as_slice())
+    );
+
+    // A member with a corrupt ABAC tag (Indeterminate) must fail closed
+    // instead of silently skipping to the next member.
+    assert_eq!(
+        get(&v.app, "grp-broken", &frank).await.0,
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/v2/oci-grp-broken/tags/list",
+            &frank,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+}
+
+struct SwappableAuthorizer {
+    inner: std::sync::RwLock<Arc<dyn AuthorizerPort>>,
+}
+
+impl SwappableAuthorizer {
+    fn new(inner: Arc<dyn AuthorizerPort>) -> Self {
+        Self {
+            inner: std::sync::RwLock::new(inner),
+        }
+    }
+
+    fn swap(&self, next: Arc<dyn AuthorizerPort>) {
+        *self
+            .inner
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+    }
+}
+
+impl AuthorizerPort for SwappableAuthorizer {
+    fn authorize(
+        &self,
+        request: &hodei_authz::AuthorizationRequest,
+    ) -> hodei_authz::AuthorizationOutcome {
+        self.inner
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .authorize(request)
+    }
+}
+
+#[tokio::test]
+async fn policy_revocation_invalidates_cached_decisions_on_closed_surface_gaps() {
+    let (a, b) = (
+        format!("h{}a", &nonce()[8..]),
+        format!("h{}b", &nonce()[8..]),
+    );
+    let swappable = Arc::new(SwappableAuthorizer::new(cedar(&policy(&a, &b))));
+    let cached = Arc::new(CachedAuthorizer::new(swappable.clone(), 64));
+    let Some(v) = mount_with_authorizer(cached.clone()).await else {
+        return;
+    };
+    seed_as(
+        &v.store,
+        &a,
+        "rev-tf",
+        json!({"tags": ["prod"]}),
+        RepositoryFormat::Terraform,
+    )
+    .await;
+    seed_as(
+        &v.store,
+        &a,
+        "rev-yum",
+        json!({"tags": ["prod"]}),
+        RepositoryFormat::Rpm,
+    )
+    .await;
+    seed_as(
+        &v.store,
+        &a,
+        "rev-nuget",
+        json!({"tags": ["prod"]}),
+        RepositoryFormat::NuGet,
+    )
+    .await;
+    seed_with_mode(
+        &v.store,
+        &a,
+        "rev-cargo",
+        json!({
+            "tags": ["prod"],
+            "proxy": {
+                "upstream": {
+                    "id": "lab",
+                    "url": "http://127.0.0.1:1/",
+                    "scopes": ["/"],
+                    "max_bytes": 1_048_576,
+                }
+            }
+        }),
+        RepositoryFormat::Cargo,
+        RepositoryMode::Proxy,
+    )
+    .await;
+    seed(&v.store, &a, "rev-member", json!({"tags": ["prod"]})).await;
+    seed_with_mode(
+        &v.store,
+        &a,
+        "rev-grp",
+        json!({"group": {"members": ["rev-member"]}}),
+        RepositoryFormat::Raw,
+        RepositoryMode::Group,
+    )
+    .await;
+    let zoe = format!("zoe@{a}");
+
+    // Warm the decision cache with permitted reads across the closed surfaces.
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/.well-known/terraform.json",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/yum/rev-yum/repodata/repomd.xml",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/nuget/rev-nuget/v3/index.json",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_ne!(
+        send(
+            &v.app,
+            Method::GET,
+            "/cargo/rev-cargo/ho/de/hodei-pkg",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(put(&v.app, "rev-member", &zoe).await.is_success());
+    assert_eq!(get(&v.app, "rev-grp", &zoe).await.0, StatusCode::OK);
+    assert!(cached.cached_decisions() >= 6);
+
+    // Revoke zoe's access by swapping the policy bundle with a tag forbid on
+    // `prod` and invalidating through replace_policies: no stale permit may
+    // survive on any route.
+    let revoked_policy = format!(
+        r#"
+permit(principal == Iam::User::"hrn:hodei:iam::{a}:User/zoe",
+       action in [Artifacts::Action::"UploadAsset", Artifacts::Action::"DownloadAsset"],
+       resource);
+forbid(principal, action, resource)
+       when {{ resource has tags && resource.tags.contains("prod") }};
+"#
+    );
+    cached.replace_policies(|| swappable.swap(cedar(&revoked_policy)));
+
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/.well-known/terraform.json",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/yum/rev-yum/repodata/repomd.xml",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/nuget/rev-nuget/v3/index.json",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/cargo/rev-cargo/ho/de/hodei-pkg",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(
+            &v.app,
+            Method::GET,
+            "/cargo/rev-cargo/api/v1/crates/hodei-pkg/1.0.0/download",
+            &zoe,
+            Vec::new(),
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    // Group itself has no `prod` tag (permitted), while its member `rev-member`
+    // is now forbidden by tag and must not be served from a stale cached permit.
+    assert_eq!(get(&v.app, "rev-grp", &zoe).await.0, StatusCode::NOT_FOUND);
 }
