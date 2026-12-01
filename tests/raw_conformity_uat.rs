@@ -877,39 +877,63 @@ fn trust_policy_file(deployment: &Deployment, requirements: Vec<Requirement>) ->
     path.to_string_lossy().into_owned()
 }
 
-/// Where `mise` is.
+/// Where `mise` is, as an **absolute** path.
 ///
-/// It is not always on the `PATH` of whoever launches the tests: like
-/// `oras` and the rest of the real clients, the place is stated or looked
-/// for in the usual place of a user install.
-fn the_mise() -> String {
-    if let Some(binary) = std::env::var_os("HODEI_MISE_BIN") {
-        return binary.to_string_lossy().into_owned();
-    }
+/// The consumer runs `mise` in an environment of its own, whose `PATH`
+/// holds only the system directories: a bare `mise` found through the
+/// `PATH` of whoever launched the tests would not be found **there**,
+/// and the run would die looking for a command that its own harness
+/// named. That is why this lookup never returns a name: it returns the
+/// first absolute path that exists and answers `--version` — the one
+/// stated in `HODEI_MISE_BIN` (resolved through the `PATH` when it is a
+/// name), the one found in the `PATH`, or the usual place of a user
+/// install. If none of them answers, the bare name travels, and
+/// [`require_mise`] is the one that says it clearly.
+fn the_mise() -> PathBuf {
     THE_MISE
         .get_or_init(|| {
-            for candidate in [
-                "mise".to_string(),
-                format!(
-                    "{}/.local/bin/mise",
-                    std::env::var("HOME").unwrap_or_default()
-                ),
-            ] {
-                if Command::new(&candidate)
-                    .arg("--version")
-                    .output()
-                    .is_ok_and(|output| output.status.success())
-                {
-                    return candidate;
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(stated) = std::env::var_os("HODEI_MISE_BIN") {
+                let stated = PathBuf::from(stated);
+                if stated.is_absolute() {
+                    candidates.push(stated);
+                } else {
+                    // A name, not a path: the `PATH` of this process
+                    // decides where it is.
+                    candidates.extend(in_the_path(&stated.to_string_lossy()));
                 }
             }
-            "mise".to_string()
+            candidates.extend(in_the_path("mise"));
+            if let Some(home) = std::env::var_os("HOME") {
+                candidates.push(PathBuf::from(home).join(".local/bin/mise"));
+            }
+            candidates
+                .into_iter()
+                .find(|candidate| {
+                    candidate.is_file()
+                        && Command::new(candidate)
+                            .arg("--version")
+                            .output()
+                            .is_ok_and(|output| output.status.success())
+                })
+                .unwrap_or_else(|| PathBuf::from("mise"))
         })
         .clone()
 }
 
+/// The absolute paths where `name` lives in the `PATH` of this process.
+fn in_the_path(name: &str) -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths)
+                .map(|directory| directory.join(name))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Where `mise` is: it is looked up **once**.
-static THE_MISE: OnceLock<String> = OnceLock::new();
+static THE_MISE: OnceLock<PathBuf> = OnceLock::new();
 
 /// Requires the command-line `mise`.
 fn require_mise() {

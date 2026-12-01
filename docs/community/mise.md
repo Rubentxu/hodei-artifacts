@@ -194,7 +194,8 @@ instalable por quien la tenga bloqueada.
 | Credencial inválida | El registro responde `401`; `mise` falla sin instalar. |
 | Usuario del mismo recurso sin permiso `DownloadAsset` | Cedar responde `403`; `mise` falla sin instalar. |
 | Cuenta ajena al repositorio | `404` — la respuesta que no revela si el repositorio existe; `mise` falla sin instalar. |
-| Release publicada en un repositorio de canal *trusted* sin promocionar | La versión no aparece en `versions.txt` y la descarga es `404`; tras promocionar (`POST /api/v1/promotions`) se instala; tras revocar, vuelve a desaparecer. |
+| Release publicada en un repositorio de canal *trusted* sin promocionar | La versión no aparece en `versions.txt` y la descarga es `404`; tras promocionar (`POST /api/v1/promotions`) se instala. |
+| Release con un digest **revocado** | La descarga de ese fichero vuelve a ser `404` y `mise` falla sin instalar. La versión, sin embargo, **sigue listada** en `versions.txt` mientras quede promovido cualquier **otro** digest de la misma release (p. ej. el sidecar `.sha256`): la lista nombra versiones, no digests. Para retirar la versión de `versions.txt`, revoca **todos** los digests de esa release. |
 | Reescribir la ruta de una release con otro contenido | `409` del registro: la dirección publica una vez. |
 | Publicar un asset en la ruta `versions.txt` | Se sirve **ese** asset y deja de derivarse la lista: el publicador tiene la última palabra. |
 

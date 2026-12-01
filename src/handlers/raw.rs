@@ -85,12 +85,14 @@ fn the_compatible_headers(headers: &HeaderMap) -> HeaderMap {
     else {
         return headers.clone();
     };
-    let Some(encoded) = value
-        .strip_prefix("Basic ")
-        .or_else(|| value.strip_prefix("basic "))
-    else {
+    // The scheme is case-insensitive (RFC 7235): the bearer side of this
+    // same header takes it that way, and so does this one.
+    let Some((scheme, encoded)) = value.split_once(' ') else {
         return headers.clone();
     };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return headers.clone();
+    }
     use base64::Engine as _;
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(encoded.trim())
@@ -1327,4 +1329,198 @@ pub(super) async fn publish_system_asset(
 /// epoch so that the document is deterministic.
 pub(super) fn epoch_moment() -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp(0, 0).expect("the epoch is a valid moment")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    /// The `Authorization` header of a header map, if there is one.
+    fn the_authorization(headers: &HeaderMap) -> Option<String> {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    }
+
+    /// The `Basic` encoding of a credential.
+    fn basic(login: &str, password: &str) -> String {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{login}:{password}"))
+        )
+    }
+
+    #[test]
+    fn a_basic_credential_travels_as_the_bearer_token_it_carries() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&basic("hodei", "the-token")).expect("a header"),
+        );
+        headers.insert(header::IF_MATCH, HeaderValue::from_static("\"etag\""));
+
+        let compatible = the_compatible_headers(&headers);
+
+        assert_eq!(
+            the_authorization(&compatible),
+            Some("Bearer the-token".to_string()),
+            "the Basic password becomes the bearer token it carries"
+        );
+        // The rest of the headers travel untouched: only the credential
+        // changes its transport.
+        assert_eq!(compatible.get(header::IF_MATCH).unwrap(), "\"etag\"");
+    }
+
+    #[test]
+    fn the_basic_scheme_is_case_insensitive() {
+        for scheme in ["basic", "BASIC", "BaSiC"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&basic("hodei", "the-token").replacen("Basic", scheme, 1))
+                    .expect("a header"),
+            );
+            assert_eq!(
+                the_authorization(&the_compatible_headers(&headers)),
+                Some("Bearer the-token".to_string()),
+                "the scheme {scheme} is the same scheme"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bearer_header_is_not_touched() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str("Bearer the-token").expect("a header"),
+        );
+        assert_eq!(
+            the_authorization(&the_compatible_headers(&headers)),
+            Some("Bearer the-token".to_string()),
+            "a bearer credential is exactly what the translation would say"
+        );
+    }
+
+    #[test]
+    fn a_scheme_that_is_not_basic_travels_untouched() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "Digest {}",
+                base64::engine::general_purpose::STANDARD.encode("hodei:the-token")
+            ))
+            .expect("a header"),
+        );
+        assert_eq!(
+            the_authorization(&the_compatible_headers(&headers)),
+            Some(
+                headers
+                    .get(header::AUTHORIZATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            ),
+            "another scheme is not this surface's business"
+        );
+    }
+
+    #[test]
+    fn a_basic_credential_that_cannot_be_decoded_travels_untouched() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic not-base64!!"),
+        );
+        assert_eq!(
+            the_authorization(&the_compatible_headers(&headers)),
+            Some("Basic not-base64!!".to_string()),
+            "a broken credential is not made absent: the authenticator answers it"
+        );
+    }
+
+    #[test]
+    fn a_basic_credential_without_a_colon_travels_untouched() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode("no-colon-here")
+            ))
+            .expect("a header"),
+        );
+        assert_eq!(
+            the_authorization(&the_compatible_headers(&headers)),
+            Some(
+                headers
+                    .get(header::AUTHORIZATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            ),
+            "a credential without the separator is not a credential of this kind"
+        );
+    }
+
+    #[test]
+    fn a_basic_credential_with_an_empty_password_travels_untouched() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&basic("hodei", "")).expect("a header"),
+        );
+        assert_eq!(
+            the_authorization(&the_compatible_headers(&headers)),
+            Some(basic("hodei", "")),
+            "an empty password is not a token, and nothing turns it into one"
+        );
+    }
+
+    #[test]
+    fn without_an_authorization_header_nothing_changes() {
+        let headers = HeaderMap::new();
+        assert_eq!(the_compatible_headers(&headers), headers);
+    }
+
+    #[test]
+    fn the_version_segment_is_the_directory_a_file_lives_in() {
+        let tool = "mise/hodei-hello";
+        assert_eq!(
+            the_version_segment(
+                tool,
+                "mise/hodei-hello/1.0.0/hodei-hello-1.0.0-linux-x64.tar.gz"
+            ),
+            Some("1.0.0".to_string()),
+        );
+        // Deeper files live in the same version directory.
+        assert_eq!(
+            the_version_segment(tool, "mise/hodei-hello/1.1.0-rc.1/sub/dir/file.zip"),
+            Some("1.1.0-rc.1".to_string()),
+        );
+    }
+
+    #[test]
+    fn an_asset_that_names_no_version_names_no_version() {
+        let tool = "mise/hodei-hello";
+        // At the tool level, without a version directory.
+        assert_eq!(
+            the_version_segment(tool, "mise/hodei-hello/versions.txt"),
+            None
+        );
+        assert_eq!(the_version_segment(tool, "mise/hodei-hello/README"), None);
+        // Outside the tool directory.
+        assert_eq!(the_version_segment(tool, "other-tool/1.0.0/file.bin"), None);
+        assert_eq!(
+            the_version_segment(tool, "mise/other-tool/1.0.0/file.bin"),
+            None
+        );
+        // At the repository root.
+        assert_eq!(the_version_segment(tool, "file.bin"), None);
+    }
 }
