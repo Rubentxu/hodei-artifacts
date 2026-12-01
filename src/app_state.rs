@@ -248,9 +248,9 @@ pub struct AppState {
     pub(crate) signed_urls: crate::signed_url::SignedUrls,
     /// What this deployment knows about **observed** conformance results:
     /// the build it runs and, when it carries one, the report of the cases
-    /// a run observed. Silent by default: a deployment that declares
-    /// neither says nothing about execution, and the capabilities answer
-    /// verifies nothing.
+    /// a run observed. Silent until the composition root fills it in: a
+    /// deployment that declares neither says nothing about execution, and
+    /// the capabilities answer verifies nothing.
     pub(crate) conformance_evidence: crate::handlers::capabilities::ConformanceEvidence,
     /// The registry of the upload sessions.
     ///
@@ -430,8 +430,11 @@ impl AppState {
             investigation_limits: crate::config::InvestigationConfig::default(),
             public_url: crate::public_url::PublicUrl::default(),
             signed_urls: crate::signed_url::SignedUrls::unconfigured(),
-            conformance_evidence:
-                crate::handlers::capabilities::ConformanceEvidence::from_environment(),
+            // Silent until the composition root reads the environment:
+            // a state built by hand (a test, a binary that composes its
+            // own) says nothing about execution, and the capabilities
+            // answer verifies nothing.
+            conformance_evidence: crate::handlers::capabilities::ConformanceEvidence::default(),
         }
     }
 
@@ -523,8 +526,11 @@ impl AppState {
             investigation_limits: crate::config::InvestigationConfig::default(),
             public_url: crate::public_url::PublicUrl::default(),
             signed_urls: crate::signed_url::SignedUrls::unconfigured(),
-            conformance_evidence:
-                crate::handlers::capabilities::ConformanceEvidence::from_environment(),
+            // Silent until the composition root reads the environment:
+            // a state built by hand (a test, a binary that composes its
+            // own) says nothing about execution, and the capabilities
+            // answer verifies nothing.
+            conformance_evidence: crate::handlers::capabilities::ConformanceEvidence::default(),
         }
     }
 
@@ -598,10 +604,10 @@ impl AppState {
 
     /// Set what this deployment knows about observed conformance results.
     ///
-    /// The boot reads the environment on its own
-    /// (`HODEI_DEPLOYMENT_COMMIT`, `HODEI_CONFORMANCE_REPORT`); this
-    /// builder replaces what it read, which is how a test pins the
-    /// evidence instead of exporting variables.
+    /// The production composition root reads the environment
+    /// (`HODEI_DEPLOYMENT_COMMIT`, `HODEI_CONFORMANCE_REPORT`) and wires
+    /// what it read through this builder; a test pins the evidence here
+    /// too, instead of exporting variables.
     pub fn with_conformance_evidence(
         mut self,
         evidence: crate::handlers::capabilities::ConformanceEvidence,

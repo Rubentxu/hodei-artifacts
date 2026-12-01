@@ -274,9 +274,12 @@ fn cell_conformance(
         (Some(_), false) => {
             "no conformance execution report is recorded in this deployment: the cases are declared, not observed here"
         }
-        (Some(_), true) => unreachable!(
-            "the verdict of a declared commit and a carried report comes from verify_cell"
-        ),
+        // A declared commit with a carried report is decided by
+        // `verify_cell` above; this arm only exists so the match is total,
+        // and it answers with what it would say about nothing to verify.
+        (Some(_), true) => {
+            "the observed results could not be attributed to this deployment: nothing is verified here"
+        }
     };
     let verdict = match (deployment_commit.as_deref(), evidence.report.is_some()) {
         (Some(commit), true) => verify_cell(cell, observations, commit),
@@ -290,12 +293,10 @@ fn cell_conformance(
             None => Verification::Unverified {
                 reason: the_reason_of(evidence).to_string(),
             },
-            Some(commit) => {
-                let found = observations.iter().find(|observation| {
-                    observation.suite == case.suite && observation.case == case.case
-                });
-                verify_observation(case, found, commit)
-            }
+            // The slice goes in whole: `verify_observation` fails closed
+            // on an empty build, an absent result, and a reference the
+            // report observes more than once.
+            Some(commit) => verify_observation(case, observations, commit),
         };
         cases.push(CaseConformance {
             suite: case.suite,

@@ -72,9 +72,9 @@ pub mod yum;
 
 pub use conformance::{
     Accreditation, AuditFailure, CaseObservation, ConformanceCase, ConformanceCell,
-    EvidenceMismatch, ObservationReport, Outcome, PROFILE_VERSION, Verification, accredits, audit,
-    cell as conformance_cell, matrix as conformance_matrix, parse_observation_report, refuses,
-    served_pairs, verify_case, verify_cell, verify_observation,
+    EvidenceMismatch, ObservationReport, Outcome, PROFILE_VERSION, ReportError, Verification,
+    accredits, audit, cell as conformance_cell, matrix as conformance_matrix,
+    parse_observation_report, refuses, served_pairs, verify_case, verify_cell, verify_observation,
 };
 pub use error::CatalogError;
 pub use gc::{

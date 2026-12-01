@@ -1382,6 +1382,142 @@ fn matching_brace(content: &str, open: usize) -> Option<usize> {
     None
 }
 
+/// The quoted string literal that starts at `chars[0]`, whole: a `\\`
+/// hides the next character, and the literal ends at the first `"` the
+/// escapes do not hide. A literal that never closes ends where the text
+/// does.
+fn quoted_literal_len(chars: &[char]) -> usize {
+    let mut index = 1;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => index += 2,
+            '"' => return index + 1,
+            _ => index += 1,
+        }
+    }
+    chars.len()
+}
+
+/// The raw string literal that starts at `chars[0]` (`r"..."`, `r#"..."#`,
+/// `r##"..."##`), whole: it ends at the `"` followed by as many `#` as it
+/// opened with. A malformed opening is one character, the `r`.
+fn raw_literal_len(chars: &[char]) -> usize {
+    let hashes = chars[1..]
+        .iter()
+        .take_while(|character| **character == '#')
+        .count();
+    if chars.get(1 + hashes) != Some(&'"') {
+        return 1;
+    }
+    let mut closer = vec!['"'];
+    closer.resize(1 + hashes, '#');
+    let mut index = 2 + hashes;
+    while index <= chars.len() {
+        if chars[index..].starts_with(&closer[..]) {
+            return index + closer.len();
+        }
+        index += 1;
+    }
+    chars.len()
+}
+
+/// The length of the character literal that starts at `chars[0]`, when it
+/// is one: `'a'`, `'\\n'`, `'\\u{7f}'`. A lifetime (`'static`) is not a
+/// literal, and says so with `None`.
+fn char_literal_len(chars: &[char]) -> Option<usize> {
+    if chars.get(1) == Some(&'\\') {
+        let mut index = 2;
+        while index < chars.len() {
+            if chars[index] == '\'' {
+                return Some(index + 1);
+            }
+            index += 1;
+        }
+        return None;
+    }
+    if chars.get(2) == Some(&'\'') {
+        return Some(3);
+    }
+    None
+}
+
+/// The text with its comments taken out — the line ones (`// ...`) and the
+/// block ones (`/* ... */`, nested as far as Rust allows them) — with the
+/// string, byte-string, raw-string and character literals respected: a
+/// `//` inside `"..."` or `r#"..."#` is the text of a URL, not the start
+/// of a remark.
+///
+/// What is left is what runs. A body that only speaks of its client
+/// inside a comment speaks of nothing: comments are what the author set
+/// aside from the code, and the code is the only thing that executes.
+fn without_comments(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut index = 0;
+    let mut block_depth = 0usize;
+    while index < chars.len() {
+        let character = chars[index];
+        let rest = &chars[index..];
+        if block_depth > 0 {
+            if rest.starts_with(&['/', '*']) {
+                block_depth += 1;
+                index += 2;
+            } else if rest.starts_with(&['*', '/']) {
+                block_depth -= 1;
+                index += 2;
+            } else {
+                index += 1;
+            }
+            continue;
+        }
+        if rest.starts_with(&['/', '/']) {
+            while index < chars.len() && chars[index] != '\n' {
+                index += 1;
+            }
+            continue;
+        }
+        if rest.starts_with(&['/', '*']) {
+            block_depth = 1;
+            index += 2;
+            continue;
+        }
+        if character == '"' {
+            let length = quoted_literal_len(rest);
+            out.extend(&chars[index..index + length]);
+            index += length;
+            continue;
+        }
+        if character == 'r' && matches!(chars.get(index + 1), Some('"') | Some('#')) {
+            let length = raw_literal_len(rest);
+            out.extend(&chars[index..index + length]);
+            index += length;
+            continue;
+        }
+        if character == 'b' && chars.get(index + 1) == Some(&'"') {
+            let length = 1 + quoted_literal_len(&chars[index + 1..]);
+            out.extend(&chars[index..index + length]);
+            index += length;
+            continue;
+        }
+        if character == 'b' && chars.get(index + 1) == Some(&'r') {
+            let length = 1 + raw_literal_len(&chars[index + 1..]);
+            out.extend(&chars[index..index + length]);
+            index += length;
+            continue;
+        }
+        if character == '\'' {
+            if let Some(length) = char_literal_len(rest) {
+                out.extend(&chars[index..index + length]);
+                index += length;
+                continue;
+            }
+        }
+        out.push(character);
+        index += 1;
+    }
+    out
+}
+
 /// The body of a function of the file named `name`, when there is one.
 ///
 /// The cases drive their clients through helpers — a `container_run`, a
@@ -1438,6 +1574,11 @@ fn called_names(body: &str) -> impl Iterator<Item = &str> {
 /// calls (`container_run`, a client struct's `run`, a `require_*` gate,
 /// and what those call in turn), with a bounded walk so a chain of
 /// helpers cannot pull the whole file in.
+///
+/// Both inputs are already comment-free: the names the body calls and the
+/// helpers the file holds are read out of [`without_comments`] text, so a
+/// `fn run(` written inside a remark never resolves to a helper, and a
+/// remark can never name a call.
 fn the_case_and_its_helpers<'a>(body: &'a str, content: &'a str) -> Vec<&'a str> {
     let mut texts = vec![body];
     let mut seen = BTreeSet::new();
@@ -1509,7 +1650,12 @@ fn names_the_client(texts: &[&str], client: &str) -> Result<(), EvidenceMismatch
 /// 3. the file speaks of the format — and of the modality, when it is a
 ///    composed one;
 /// 4. when the case declares a native client, the body — or the helpers
-///    it calls — spawns the client process and names the client binary.
+///    it calls — spawns the client process and names the client binary,
+///    all read out of the code alone: the comments (`// ...`, `/* ... */`,
+///    nested) come out before anything is searched, so a client that only
+///    exists in a remark is a client that does not exist. String literals
+///    stay: a command line built with `format!("apt-get update")` is
+///    code, and it is where the client is named.
 ///
 /// The modality a case exercises is decided by the declaration, not by
 /// the words of its body: a body that names `proxy` in a comment is not
@@ -1563,7 +1709,12 @@ pub fn verify_case(
         ),
     })?;
     if case.is_native_for(cell.format) {
-        let texts = the_case_and_its_helpers(body, content);
+        // The body and its helpers are judged as code, not as text: the
+        // comments come out first, so a client mentioned only inside
+        // `// ...` or `/* ... */` is a client that is never invoked.
+        let stripped_body = without_comments(&body);
+        let stripped_content = without_comments(content);
+        let texts = the_case_and_its_helpers(&stripped_body, &stripped_content);
         invokes_the_client(&texts, case.client)?;
         names_the_client(&texts, case.client)?;
     }
@@ -1628,10 +1779,58 @@ pub struct ObservationReport {
 
 /// Read an [`ObservationReport`] from its JSON text.
 ///
+/// What can fail when a report is read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReportError {
+    /// The text is not a report this registry can read.
+    Invalid {
+        /// What the reader stumbled on.
+        detail: String,
+    },
+    /// The report carries two entries for the same case: one case, one
+    /// run. A `PASS` and a `FAIL` for the same reference contradict each
+    /// other, and a report that contradicts itself verifies nothing.
+    DuplicatedCase {
+        /// The reference observed more than once.
+        reference: String,
+    },
+}
+
+impl std::fmt::Display for ReportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ReportError::Invalid { detail } => {
+                write!(f, "the observation report cannot be read: {detail}")
+            }
+            ReportError::DuplicatedCase { reference } => write!(
+                f,
+                "the observation report carries more than one result for `{reference}`: one case, one run"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ReportError {}
+
 /// A report that cannot be read is no report: the caller answers
-/// "nothing is verified here" instead of inventing one.
-pub fn parse_observation_report(json: &str) -> Result<ObservationReport, serde_json::Error> {
-    serde_json::from_str(json)
+/// "nothing is verified here" instead of inventing one. A report that
+/// observes the same case twice is no report either: whichever entry
+/// won, the other was a fact about the same case and the same build, and
+/// a contradiction is never a verification.
+pub fn parse_observation_report(json: &str) -> Result<ObservationReport, ReportError> {
+    let report: ObservationReport =
+        serde_json::from_str(json).map_err(|error| ReportError::Invalid {
+            detail: error.to_string(),
+        })?;
+    let mut seen = BTreeSet::new();
+    for observation in &report.observations {
+        if !seen.insert((observation.suite.as_str(), observation.case.as_str())) {
+            return Err(ReportError::DuplicatedCase {
+                reference: format!("{}::{}", observation.suite, observation.case),
+            });
+        }
+    }
+    Ok(report)
 }
 
 /// The verdict on one declared case for one deployment build.
@@ -1689,22 +1888,41 @@ impl Verification {
     }
 }
 
-/// Whether the observation of one declared case verifies it for the build
-/// `deployment_commit`.
+/// Whether the declared case is verified by the observations for the
+/// build `deployment_commit`.
 ///
-/// The rule is strict on purpose: a missing result, a result of another
-/// case, a result recorded for another build, a `NOT_RUN` and a `FAIL`
-/// all verify nothing, and each says which rule it failed. Only a `PASS`
-/// stamped with the very SHA the deployment runs is a verification.
+/// The rule is strict on purpose: an empty build, a missing result, a
+/// result recorded for another build, a `NOT_RUN`, a `FAIL`, and **more
+/// than one result for the same reference** all verify nothing, and each
+/// says which rule it failed. Only a `PASS` stamped with the very SHA the
+/// deployment runs, and carried exactly once, is a verification.
 pub fn verify_observation(
     case: &ConformanceCase,
-    observation: Option<&CaseObservation>,
+    observations: &[CaseObservation],
     deployment_commit: &str,
 ) -> Verification {
     let reference = case.reference();
-    let Some(observation) = observation else {
+    if deployment_commit.trim().is_empty() {
         return Verification::Unverified {
-            reason: format!("no execution result is recorded for `{reference}` in this deployment"),
+            reason: "the deployment declares an empty build: no result can be attributed to it"
+                .to_string(),
+        };
+    }
+    let observed: Vec<&CaseObservation> = observations
+        .iter()
+        .filter(|observation| observation.suite == case.suite && observation.case == case.case)
+        .collect();
+    let [observation] = observed[..] else {
+        return Verification::Unverified {
+            reason: if observed.is_empty() {
+                format!("no execution result is recorded for `{reference}` in this deployment")
+            } else {
+                format!(
+                    "the report carries {} results for `{reference}`: one case, one run, and a \
+                     contradictory report verifies nothing",
+                    observed.len()
+                )
+            },
         };
     };
     if observation.suite != case.suite || observation.case != case.case {
@@ -1745,16 +1963,6 @@ pub fn verify_observation(
     }
 }
 
-/// The observation recorded for one declared case, if the report holds one.
-fn the_observation_of<'a>(
-    case: &ConformanceCase,
-    observations: &'a [CaseObservation],
-) -> Option<&'a CaseObservation> {
-    observations
-        .iter()
-        .find(|observation| observation.suite == case.suite && observation.case == case.case)
-}
-
 /// Whether the declared evidence of one cell is verified for the build
 /// `deployment_commit`.
 ///
@@ -1786,11 +1994,7 @@ pub fn verify_cell(
         };
     }
     for case in cell.cases {
-        let verdict = verify_observation(
-            case,
-            the_observation_of(case, observations),
-            deployment_commit,
-        );
+        let verdict = verify_observation(case, observations, deployment_commit);
         if !verdict.is_verified() {
             return verdict;
         }
@@ -2185,7 +2389,7 @@ mod tests {
             .expect("cargo proxy declares a concrete case");
 
         // No result at all.
-        let verdict = verify_observation(case, None, "b1");
+        let verdict = verify_observation(case, &[], "b1");
         assert!(!verdict.is_verified());
         assert!(
             verdict
@@ -2203,7 +2407,7 @@ mod tests {
             client_version: Some("cargo 1.0".to_string()),
             route: Some("/cargo/proxy/...".to_string()),
         };
-        let verdict = verify_observation(case, Some(&foreign), "b1");
+        let verdict = verify_observation(case, std::slice::from_ref(&foreign), "b1");
         assert!(!verdict.is_verified());
         assert!(
             verdict
@@ -2218,7 +2422,7 @@ mod tests {
             commit: "b1".to_string(),
             ..foreign.clone()
         };
-        let verdict = verify_observation(case, Some(&not_run), "b1");
+        let verdict = verify_observation(case, std::slice::from_ref(&not_run), "b1");
         assert!(!verdict.is_verified());
         assert!(
             verdict
@@ -2232,7 +2436,26 @@ mod tests {
             outcome: Outcome::Fail,
             ..not_run.clone()
         };
-        assert!(!verify_observation(case, Some(&failed), "b1").is_verified());
+        assert!(!verify_observation(case, std::slice::from_ref(&failed), "b1").is_verified());
+
+        // An empty build declares nothing: no result can be attributed to
+        // it, whatever the report carries.
+        let passed = CaseObservation {
+            suite: case.suite.to_string(),
+            case: case.case.to_string(),
+            outcome: Outcome::Pass,
+            commit: "b1".to_string(),
+            client_version: None,
+            route: None,
+        };
+        let verdict = verify_observation(case, std::slice::from_ref(&passed), "   ");
+        assert!(!verdict.is_verified());
+        assert!(
+            verdict
+                .reason()
+                .is_some_and(|reason| reason.contains("empty build")),
+            "the empty build is refused: {verdict:?}"
+        );
 
         // And the whole cell: one not-run among the cases, and the cell is
         // not verified.
@@ -2255,7 +2478,7 @@ mod tests {
             client_version: Some("cargo 1.75.0".to_string()),
             route: Some("/cargo/proxy/remote/crates.io".to_string()),
         };
-        let verdict = verify_observation(case, Some(&run), "b1");
+        let verdict = verify_observation(case, std::slice::from_ref(&run), "b1");
         assert!(verdict.is_verified());
         assert_eq!(verdict.commit(), Some("b1"));
         let Verification::Verified {
@@ -2300,5 +2523,102 @@ mod tests {
             failure.detail.contains("no test function"),
             "the explanation says the attribute is missing: {failure}"
         );
+    }
+
+    /// The control the adversarial review of this registry demonstrated:
+    /// a test whose body only speaks of its client inside comments — a
+    /// `// TODO` with `Command::new("cargo")` in it, and a nested block
+    /// comment with the client in it — is an empty test. The comments are
+    /// prose, not code, and a client that is never invoked proves
+    /// nothing: the case fails, and it is told that the client never ran.
+    #[test]
+    fn a_client_that_only_exists_in_comments_is_not_a_client() {
+        let cargo_hosted = cell(RepositoryFormat::Cargo, RepositoryMode::Hosted);
+        let forged = ConformanceCase {
+            suite: "hsp119_cargo_cli",
+            case: "a_body_that_only_comments_the_client",
+            client: "cargo",
+            modality: "hosted",
+        };
+        let forged_cell = ConformanceCell {
+            evidence: &["hsp119_cargo_cli"],
+            cases: Box::leak(vec![forged].into_boxed_slice()),
+            ..cargo_hosted
+        };
+        let content = concat!(
+            "#[test]\n",
+            "fn a_body_that_only_comments_the_client() {\n",
+            "    let the_suite = \"cargo\"; // the format is named, for the file-level rule\n",
+            "    // TODO: Command::new(\"cargo\") publish the crate\n",
+            "    /* planned: cargo build against the registry,\n",
+            "       and a /* nested */ remark with Command::new(\"cargo\") in it */\n",
+            "}\n",
+        );
+        let failure = verify_case(&forged_cell, &forged, content)
+            .expect_err("a client that only exists in comments proves nothing");
+        assert!(
+            failure.detail.contains("drives no client process"),
+            "the explanation says the client never runs: {failure}"
+        );
+    }
+
+    /// A report that observes the same case twice — a `PASS` and a `FAIL`
+    /// for one reference, say — contradicts itself, and a contradiction is
+    /// never a verification: the report is refused when it is read, and a
+    /// contradictory set of results that reaches the verdict anyway fails
+    /// closed.
+    #[test]
+    fn a_report_that_reports_the_same_case_twice_verifies_nothing() {
+        let cargo_proxy = cell(RepositoryFormat::Cargo, RepositoryMode::Proxy);
+        let case = cargo_proxy.cases.first().expect("a declared case");
+        let the_entry = |outcome: &str| {
+            serde_json::json!({
+                "suite": case.suite,
+                "case": case.case,
+                "outcome": outcome,
+                "commit": "b1",
+            })
+        };
+        let contradictory = serde_json::json!({
+            "commit": "b1",
+            "observations": [the_entry("pass"), the_entry("fail")],
+        });
+        let failure = parse_observation_report(&contradictory.to_string())
+            .expect_err("a contradictory report is refused when it is read");
+        assert!(
+            failure.to_string().contains("one case, one run"),
+            "the explanation names the contradiction: {failure}"
+        );
+
+        // And the verdict itself is fail-closed: even a set of results
+        // that was built by hand and never went through the gate verifies
+        // nothing when one reference is observed twice.
+        let the_observation = |outcome: Outcome| CaseObservation {
+            suite: case.suite.to_string(),
+            case: case.case.to_string(),
+            outcome,
+            commit: "b1".to_string(),
+            client_version: None,
+            route: None,
+        };
+        let verdict = verify_observation(
+            case,
+            &[
+                the_observation(Outcome::Pass),
+                the_observation(Outcome::Fail),
+            ],
+            "b1",
+        );
+        assert!(!verdict.is_verified());
+        assert!(
+            verdict
+                .reason()
+                .is_some_and(|reason| reason.contains("one case, one run")),
+            "the verdict says why the two results verify nothing: {verdict:?}"
+        );
+
+        // One honest result on this build still verifies, duplicated-free.
+        let verdict = verify_observation(case, &[the_observation(Outcome::Pass)], "b1");
+        assert!(verdict.is_verified());
     }
 }

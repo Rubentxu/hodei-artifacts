@@ -1008,7 +1008,7 @@ fn the_declaration_and_the_observation_are_two_voices() {
 
     // A pass on this very build verifies, with the route and the client
     // version the run recorded.
-    let verdict = verify_observation(case, Some(&parsed.observations[0]), "b1");
+    let verdict = verify_observation(case, &parsed.observations, "b1");
     assert!(verdict.is_verified());
     let Verification::Verified {
         client_version,
@@ -1031,7 +1031,7 @@ fn the_declaration_and_the_observation_are_two_voices() {
         client_version: None,
         route: None,
     };
-    let verdict = verify_observation(case, Some(&foreign), "b1");
+    let verdict = verify_observation(case, std::slice::from_ref(&foreign), "b1");
     assert!(
         !verdict.is_verified()
             && verdict
@@ -1044,7 +1044,7 @@ fn the_declaration_and_the_observation_are_two_voices() {
         commit: "b1".to_string(),
         ..foreign
     };
-    let verdict = verify_observation(case, Some(&not_run), "b1");
+    let verdict = verify_observation(case, std::slice::from_ref(&not_run), "b1");
     assert!(
         !verdict.is_verified()
             && verdict
