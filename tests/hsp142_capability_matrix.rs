@@ -48,8 +48,8 @@ use hodei_authz::{
     PrincipalId,
 };
 use hodei_catalog::conformance::{
-    Accreditation, AuditFailure, ConformanceCell, PROFILE_VERSION, accredits, audit, refuses,
-    served_pairs,
+    Accreditation, AuditFailure, ConformanceCell, PROFILE_VERSION, accredits,
+    accredits_native_client, audit, refuses, served_pairs,
 };
 use hodei_catalog::{RepositoryFormat, RepositoryMode};
 use serde_json::{Value, json};
@@ -271,15 +271,23 @@ fn the_report(cells: &[ConformanceCell], commit: &str) -> String {
          ejecución de cada suite es su propia evidencia.\n\n",
     );
     report.push_str(
-        "| Formato | Modalidad | Estado | Suites que acreditan | Suites que prueban el rechazo | Nota |\n",
+        "| Formato | Modalidad | Dialecto | Declarable | Servida | Acreditación | Suites cliente nativo | Suites totales | Suites que prueban el rechazo | Nota |\n",
     );
-    report.push_str("|---|---|---|---|---|---|\n");
+    report.push_str("|---|---|---|---|---|---|---|---|---|---|\n");
     for cell in cells {
         report.push_str(&format!(
-            "| {} | {} | {} | {} | {} | {} |\n",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |\n",
             cell.format.as_str(),
             cell.mode.as_str(),
+            cell.dialect,
+            if cell.declarable { "sí" } else { "no" },
+            if cell.served { "sí" } else { "no" },
             cell.status.as_str(),
+            if cell.native_client_evidence.is_empty() {
+                "—".to_string()
+            } else {
+                cell.native_client_evidence.join(", ")
+            },
             if cell.evidence.is_empty() {
                 "—".to_string()
             } else {
@@ -337,7 +345,9 @@ fn the_servable() -> BTreeMap<String, Vec<String>> {
 
 /// What the capabilities endpoint offers is exactly what the registry
 /// serves: nothing offered that cannot be served, nothing served that is
-/// not offered, and no format declared but unserved on the wire.
+/// not offered, no format declared but unserved on the wire, and every cell
+/// in `declared_formats` distinguishes declarable, served, dialect, and
+/// native-client accreditation coherently with the common catalog registry.
 #[tokio::test]
 async fn the_capabilities_offer_exactly_what_the_release_serves() {
     let (app, _tmp) = app().await;
@@ -354,6 +364,63 @@ async fn the_capabilities_offer_exactly_what_the_release_serves() {
                 format.as_str()
             );
         }
+    }
+
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/api/v1/capabilities", "alice", None))
+        .await
+        .expect("the response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = the_body(response).await;
+    let declared = body["declared_formats"]
+        .as_array()
+        .expect("declared_formats array");
+    assert_eq!(declared.len(), RepositoryFormat::declared().len());
+
+    for cell in hodei_catalog::conformance_matrix() {
+        let format_entry = declared
+            .iter()
+            .find(|entry| entry["name"] == cell.format.as_str())
+            .unwrap_or_else(|| panic!("declared_formats missing format {}", cell.format.as_str()));
+        let op = format_entry["operations"]
+            .as_array()
+            .expect("operations array")
+            .iter()
+            .find(|entry| entry["mode"] == cell.mode.as_str())
+            .unwrap_or_else(|| {
+                panic!(
+                    "declared_formats missing operation {}/{}",
+                    cell.format.as_str(),
+                    cell.mode.as_str()
+                )
+            });
+        assert_eq!(op["dialect"], cell.dialect);
+        assert_eq!(op["declarable"], cell.declarable);
+        assert_eq!(op["served"], cell.served);
+        assert_eq!(op["accreditation"], cell.status.wire_str());
+        assert_eq!(
+            op["accredited_with_native_client"],
+            cell.status.is_native_client_accredited()
+        );
+    }
+
+    // Protocol-only cells must never be offered as native-client accredited.
+    for (format, mode) in [
+        (RepositoryFormat::PyPi, RepositoryMode::Proxy),
+        (RepositoryFormat::NuGet, RepositoryMode::Proxy),
+        (RepositoryFormat::Go, RepositoryMode::Proxy),
+        (RepositoryFormat::Rpm, RepositoryMode::Proxy),
+    ] {
+        let cell = hodei_catalog::conformance_cell(format, mode);
+        assert_eq!(
+            cell.status,
+            Accreditation::ProtocolOnly,
+            "{}/{} must stay protocol_only until accredited with a standalone native client",
+            format.as_str(),
+            mode.as_str()
+        );
+        assert!(!cell.status.is_native_client_accredited());
     }
 }
 
@@ -488,7 +555,7 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
             let content =
                 fs::read_to_string(path).unwrap_or_else(|error| panic!("read {path:?}: {error}"));
             let answer = match cell.status {
-                Accreditation::Accredited => {
+                Accreditation::NativeClient | Accreditation::ProtocolOnly => {
                     accredits(cell, stem, &content).map_err(|failure| failure.detail)
                 }
                 Accreditation::NotSupported => {
@@ -500,6 +567,17 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
                     "the cell {}/{} names `{stem}` and the suite does not speak of it: {detail}",
                     cell.format.as_str(),
                     cell.mode.as_str()
+                ));
+            }
+            if cell.status == Accreditation::NativeClient
+                && cell.native_client_evidence.contains(&stem)
+                && let Err(mismatch) = accredits_native_client(cell, stem, &content)
+            {
+                failures.push(format!(
+                    "the cell {}/{} claims native-client accreditation via `{stem}` without real client proof: {}",
+                    cell.format.as_str(),
+                    cell.mode.as_str(),
+                    mismatch.detail
                 ));
             }
         }
@@ -545,8 +623,11 @@ fn a_fraudulent_declaration_fails_the_client() {
     let mut matrix = hodei_catalog::conformance_matrix();
     for cell in matrix.iter_mut() {
         if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Group {
-            cell.status = Accreditation::Accredited;
+            cell.declarable = true;
+            cell.served = true;
+            cell.status = Accreditation::NativeClient;
             cell.evidence = &["hsp106_proxy_e2e"];
+            cell.native_client_evidence = &["hsp106_proxy_e2e"];
             cell.note = "";
         }
     }
@@ -611,7 +692,7 @@ fn a_fraudulent_declaration_fails_the_client() {
 
     // And the honest cell passes the same rule with the same content
     // rule applied where it belongs: the npm proxy suite speaks of npm
-    // and of the proxy it exercises.
+    // and of the proxy it exercises, and invokes the real npm binary.
     let npm_proxy = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Proxy);
     let stem = "hsp111_npm_cli";
     let path = targets
@@ -620,4 +701,26 @@ fn a_fraudulent_declaration_fails_the_client() {
     let content = fs::read_to_string(path).expect("the content of the suite");
     accredits(&npm_proxy, stem, &content)
         .expect("the npm proxy suite accredits the npm proxy cell");
+    accredits_native_client(&npm_proxy, stem, &content)
+        .expect("the npm proxy suite accredits npm proxy with a real native client");
+
+    // Promoting a protocol-only cell (`rpm/proxy`, whose real suite
+    // `hsp235_rpm_proxy` only speaks HTTP via curl) to `NativeClient` must fail
+    // against the real file on disk.
+    let stem = "hsp235_rpm_proxy";
+    let path = targets
+        .get(stem)
+        .unwrap_or_else(|| panic!("the suite {stem} exists in this workspace"));
+    let content = fs::read_to_string(path).expect("the content of the suite");
+    let fraudulent_native = ConformanceCell {
+        status: Accreditation::NativeClient,
+        native_client_evidence: &["hsp235_rpm_proxy"],
+        ..hodei_catalog::conformance_cell(RepositoryFormat::Rpm, RepositoryMode::Proxy)
+    };
+    let mismatch = accredits_native_client(&fraudulent_native, stem, &content)
+        .expect_err("protocol-only rpm proxy suite cannot accredit native client");
+    assert!(
+        mismatch.detail.contains("Command::new"),
+        "the explanation states that no native client process is invoked: {mismatch}"
+    );
 }

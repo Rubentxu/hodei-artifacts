@@ -72,7 +72,8 @@ pub mod yum;
 
 pub use conformance::{
     Accreditation, AuditFailure, ConformanceCell, EvidenceMismatch, PROFILE_VERSION, accredits,
-    audit, cell as conformance_cell, matrix as conformance_matrix, refuses, served_pairs,
+    accredits_native_client, audit, cell as conformance_cell, matrix as conformance_matrix,
+    refuses, served_pairs,
 };
 pub use error::CatalogError;
 pub use gc::{

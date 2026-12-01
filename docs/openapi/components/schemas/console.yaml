@@ -14,8 +14,9 @@ CatalogRepository:
       maxLength: 128
     format:
       type: string
-      description: El formato del contenido que guarda.
-      enum: [raw, oci, maven2, npm, pypi]
+      description: >
+        El formato del contenido que guarda. La lista activa de formatos
+        servidos se consulta en `GET /api/v1/capabilities`.
     mode:
       type: string
       description: Cómo se comporta.
@@ -45,10 +46,10 @@ CreateCatalogRepositoryRequest:
     format:
       type: string
       description: >
-        El formato del contenido que guarda. Un formato que este despliegue
-        no sirve se rechaza con un 400: el servicio no publicaría lo que
-        se le pidiera guardar.
-      enum: [raw, oci, maven2, npm, pypi]
+        El formato del contenido que guarda. Debe ser uno de los formatos
+        declarables y servidos por este despliegue según `GET /api/v1/capabilities`:
+        un formato o modalidad no soportados se rechazan con 400, y una
+        dependencia no configurada en el despliegue se rechaza con 501.
     mode:
       type: string
       enum: [hosted, proxy, group]
@@ -59,27 +60,118 @@ CreateCatalogRepositoryRequest:
       description: 'Los ajustes de la modalidad: el upstream de un proxy, los miembros de un grupo.'
       additionalProperties: true
 
+ModeCapability:
+  type: object
+  required: [mode, dialect, declarable, served, accreditation, accredited_with_native_client]
+  properties:
+    mode:
+      type: string
+      description: La modalidad del repositorio.
+      enum: [hosted, proxy, group]
+    dialect:
+      type: string
+      description: >
+        El dialecto de protocolo servido para esta combinación de formato y
+        modalidad (por ejemplo, `terraform-module-registry` frente a
+        `terraform-provider-network-mirror`).
+    declarable:
+      type: boolean
+      description: Si esta versión permite declarar esta combinación al crear repositorios.
+    served:
+      type: boolean
+      description: >
+        Si este despliegue sirve actualmente esta combinación teniendo en
+        cuenta sus dependencias configuradas.
+    accreditation:
+      type: string
+      description: Nivel de acreditación de conformidad de la combinación.
+      enum: [native_client, protocol_only, not_supported]
+    accredited_with_native_client:
+      type: boolean
+      description: Si existe al menos una suite de conformidad con cliente nativo real.
+    requires:
+      type: array
+      description: Capacidades de despliegue de las que depende esta operación.
+      items:
+        type: string
+    unavailable_reason:
+      type: string
+      description: Motivo explícito cuando una modalidad declarable no está disponible en este despliegue.
+    note:
+      type: string
+      description: Nota operativa o límite registrado en el catálogo.
+
 FormatCapability:
   type: object
-  required: [name, modes]
+  required: [name, modes, operations]
   properties:
     name:
       type: string
-      enum: [raw, oci, maven2, npm, pypi]
+      description: Nombre canónico del formato en el cable.
     modes:
       type: array
-      description: Las modalidades que el formato sirve.
+      description: Las modalidades que este despliegue sirve y permite crear.
       items:
         type: string
         enum: [hosted, proxy, group]
+    operations:
+      type: array
+      description: Detalle operativo por modalidad (dialecto, declarable, servida y acreditación).
+      items: { $ref: './console.yaml#/ModeCapability' }
+
+DeploymentFeatureCapability:
+  type: object
+  required: [available]
+  properties:
+    available:
+      type: boolean
+      description: Si la capacidad está configurada y disponible en este despliegue.
+    reason:
+      type: string
+      description: Motivo explícito cuando `available` es `false`.
+
+DeploymentCapabilities:
+  type: object
+  required:
+    - repository_creation
+    - catalog_search
+    - proxy
+    - apt_snapshots
+    - trusted_channel
+    - promotions
+    - signed_urls
+    - trusted_publishers
+    - investigations
+  properties:
+    repository_creation: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+    catalog_search: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+    proxy: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+    apt_snapshots: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+    trusted_channel: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+    promotions: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+    signed_urls: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+    trusted_publishers: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+    investigations: { $ref: './console.yaml#/DeploymentFeatureCapability' }
 
 Capabilities:
   type: object
-  required: [formats]
+  required: [formats, declared_formats, deployment]
   properties:
     formats:
       type: array
+      description: Formatos y modalidades actualmente servidos y creables en este despliegue.
       items: { $ref: './console.yaml#/FormatCapability' }
+    declared_formats:
+      type: array
+      description: >
+        Matriz completa del vocabulario del catálogo, incluidos los formatos no
+        servidos (`helm`, `hf`), con su estado explícito declarable, servido y
+        de acreditación.
+      items: { $ref: './console.yaml#/FormatCapability' }
+    deployment: { $ref: './console.yaml#/DeploymentCapabilities' }
+    public_base_url:
+      type: string
+      description: URL base pública canónica declarada por el despliegue, cuando está configurada.
 
 QuotaLimits:
   type: object
@@ -157,7 +249,7 @@ CatalogSearchHit:
       type: string
     format:
       type: string
-      enum: [raw, oci, maven2, npm, pypi]
+      description: El formato del repositorio al que pertenece el activo.
     asset_path:
       type: string
     package_name:

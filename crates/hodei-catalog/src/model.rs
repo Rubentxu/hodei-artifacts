@@ -25,16 +25,20 @@ use serde_json::Value;
 
 /// The format of the content that a repository stores.
 ///
-/// The catalog knows all of them because it must be able to describe a
-/// repository before the adapter that serves it exists. A format
-/// that is not served yet is not an error: it is a repository that is declared and
-/// waits for its turn.
+/// The catalog vocabulary ([`RepositoryFormat::declared`]) names every format
+/// that can parse on the wire or in storage. A format being in the vocabulary
+/// does **not** mean a repository of that format can be created: only the
+/// `(format, mode)` pairs listed by [`RepositoryFormat::served`] and
+/// [`RepositoryFormat::serves_modes`] are declarable and served in this
+/// release. Formats without a served repository modality (`helm` classic chart
+/// indexes and `hf` read-only seeded hubs) are refused on creation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RepositoryFormat {
     /// Opaque content, served as is. It is the Raw 1.0 format.
     Raw,
-    /// OCI images, with manifests and tags.
+    /// OCI images and OCI artifacts (including Helm charts via `helm-oci`),
+    /// with manifests, indexes and tags.
     Oci,
     /// Maven2, with `maven-metadata.xml` and group layouts.
     Maven2,
@@ -48,45 +52,53 @@ pub enum RepositoryFormat {
     NuGet,
     /// Go Modules, with the GOPROXY protocol.
     Go,
-    /// Helm, with charts and index repository.
+    /// Helm classic chart index repository (`index.yaml`), declared in the
+    /// catalog vocabulary only and **not served** by this release.
+    ///
+    /// Helm charts are served over the OCI distribution surface (`oci`,
+    /// `helm push` / `helm pull`), not as a classic Helm chart repository.
     Helm,
     /// APT, with indexes and signatures.
     Apt,
-    /// RPM, with repository creation.
+    /// RPM, with repodata indexes and GPG signatures.
     Rpm,
-    /// Terraform/OpenTofu, as a provider **network mirror**.
+    /// Terraform/OpenTofu, speaking two distinct dialects by modality:
     ///
-    /// The served modality is the mirror one: it serves the protocol documents
-    /// (`index.json`, the provider index, the version
-    /// document and the zips) brought from the upstream and stored as is. It is not
-    /// an origin registry or a module registry: nothing is published to it.
+    /// - **`proxy`** (`terraform-provider-network-mirror`): provider **network
+    ///   mirror** that caches upstream provider documents (`index.json`,
+    ///   version JSON and archives) and serves archives via short-lived signed
+    ///   URLs when `[signing]` is configured.
+    /// - **`hosted`** (`terraform-module-registry`): private **module
+    ///   registry** that stores immutable, versioned module tarballs.
+    ///
+    /// It is **not** a provider origin registry: providers cannot be published
+    /// to it, and `group` is not served.
     Terraform,
     /// Conan 2, with recipes and binaries identified by recipe revision,
     /// `package_id` and package revision.
     ///
     /// The served modality is the hosted one: a Conan 2 client publishes with
     /// `conan upload` and resolves with `conan install` against the Hodei
-    /// remote. The proxy needs the upstream dialect validated with a
-    /// real client before it can be declared.
+    /// remote. Neither proxy nor group is served until validated with a real
+    /// client.
     Conan,
     /// Ansible Galaxy, collections via API v3.
     ///
     /// The served modality is the hosted one: an `ansible-galaxy` client
     /// publishes with `collection publish` and resolves with `collection
-    /// install`/`verify` against Hodei's v3 surface. The proxy is not
-    /// declared: the real upstream delivers through signed redirects and there is no
-    /// client verified against it.
+    /// install`/`verify` against Hodei's v3 surface. Neither proxy nor group
+    /// is served: the upstream delivers through signed redirects and has not
+    /// been proven with a real client.
     Galaxy,
-    /// Hugging Face, models via the hub's read dialect.
+    /// Hugging Face, models via the hub's read-only dialect for seeded content.
     ///
-    /// It is a **read surface for seeded content**, not a
-    /// served modality: an `hf` client (`huggingface_hub`) resolves with
+    /// It is a **read surface for operator-seeded content**, not a declarable
+    /// repository modality: an `hf` client (`huggingface_hub`) resolves with
     /// `hf download` against Hodei's hub surface (JSON revision and
     /// resolve with relative redirects to the CAS), but the release has no
-    /// API ingestion --the handler only admits GET/HEAD and the
-    /// content enters through the operator's seeding--. For that reason `serves_modes`
-    /// is empty, it is not offered when creating repositories and the conformance
-    /// matrix marks it as unsupported in all three modalities.
+    /// API ingestion (`GET`/`HEAD` only). Therefore neither `hosted`, `proxy`
+    /// nor `group` is served (`serves_modes` is empty) and repository creation
+    /// is refused in all modalities.
     Hf,
 }
 
@@ -141,31 +153,28 @@ impl RepositoryFormat {
 
     /// The modalities that this format serves in this release.
     ///
-    /// A format is a way of storing content; whether the release knows to
+    /// A format is a way of storing content; whether the release knows how to
     /// serve it in a given modality is a fact of the release, and it is
     /// written here, in one place, so that nobody has to answer the
     /// question twice and answer it differently.
     ///
-    /// The raw surface, and the npm and PyPI ones that ride on it, serve
-    /// the three modalities: what a client publishes, what a proxy brings
-    /// from its upstream, and what a group composes of its members. The
-    /// OCI surface serves the hosted one, the proxy one and the group one:
-    /// an OCI group resolves the reference among its members with the
-    /// precedence declared by its configuration. The cargo one serves the hosted
-    /// one and the proxy one —its sparse index upstream was verified with
-    /// the real client— but not the group: composing an index by package
-    /// across members has not been proven with a client. The go surface serves the
-    /// hosted one, the proxy one and the group one: a go group assembles
-    /// the union of the versions of its members and resolves a version
-    /// from a single member, so the `go.sum` of the client always
-    /// describes one and the same version. The NuGet surface serves the
-    /// hosted and proxy modalities, plus groups that combine version indexes
-    /// across members while resolving each package version from one owner.
+    /// - `raw`, `maven2`, `npm`, `pypi`, `oci`, `go`, `nuget`, `apt`, and `rpm`
+    ///   serve `hosted`, `proxy`, and `group`.
+    /// - `cargo` serves `hosted` and `proxy`; `group` is refused until sparse
+    ///   index composition across members is verified with a real client.
+    /// - `terraform` serves `proxy` (provider network mirror; not a provider
+    ///   origin) and `hosted` (private module registry); `group` is refused.
+    /// - `conan` and `galaxy` serve `hosted` only; `proxy` and `group` are
+    ///   refused until proven with real clients.
+    /// - `helm` (classic chart index) and `hf` (operator-seeded read-only hub)
+    ///   serve no creatable repository modality (`&[]`) and are refused on
+    ///   creation. Helm charts are served over `oci` (`helm-oci`).
     ///
-    /// The formats that are declared but not served yet —helm— have no
-    /// modality at all: a repository of one of them can be declared, and
-    /// it waits for its turn. Apt serves hosted, proxy and group (signed distro
-    /// mirror snapshots); rpm serves hosted.
+    /// Note that whether a served modality is accredited with a real native
+    /// client or only by protocol-level suites is tracked separately in
+    /// [`crate::conformance`], and deployment-specific prerequisites (such as
+    /// proxy egress, APT snapshot storage, or signing keys) are evaluated by
+    /// the deployment capabilities contract.
     pub fn serves_modes(&self) -> &'static [RepositoryMode] {
         match self {
             RepositoryFormat::Raw
@@ -235,6 +244,47 @@ impl RepositoryFormat {
     /// cannot be declared in it.
     pub fn supports(&self, mode: &RepositoryMode) -> bool {
         self.serves_modes().contains(mode)
+    }
+
+    /// The protocol dialect that this `(format, mode)` combination speaks in
+    /// this release.
+    ///
+    /// Keeping the dialect separate from `format` and `mode` avoids confusing
+    /// storage formats with wire protocols or repository modalities — for
+    /// example, Terraform `hosted` speaks the private module registry dialect
+    /// (`terraform-module-registry`) while Terraform `proxy` speaks the
+    /// provider network mirror dialect (`terraform-provider-network-mirror`),
+    /// neither of which is a provider origin registry; classic Helm indexes
+    /// (`helm`) are explicitly unsupported because Helm charts ride on
+    /// `oci-distribution`; and `hf` is a read-only seeded hub dialect rather
+    /// than a hosted or proxy repository modality.
+    pub fn dialect_for(&self, mode: RepositoryMode) -> &'static str {
+        if !self.supports(&mode) {
+            return match self {
+                RepositoryFormat::Helm => "helm-classic-unsupported",
+                RepositoryFormat::Hf => "hf-hub-seeded-readonly",
+                _ => "unsupported",
+            };
+        }
+        match (self, mode) {
+            (RepositoryFormat::Raw, _) => "raw-http",
+            (RepositoryFormat::Oci, _) => "oci-distribution",
+            (RepositoryFormat::Maven2, _) => "maven2-http",
+            (RepositoryFormat::Npm, _) => "npm-registry",
+            (RepositoryFormat::PyPi, _) => "pypi-simple",
+            (RepositoryFormat::Cargo, _) => "cargo-sparse-index",
+            (RepositoryFormat::NuGet, _) => "nuget-v3",
+            (RepositoryFormat::Go, _) => "goproxy",
+            (RepositoryFormat::Apt, _) => "debian-apt",
+            (RepositoryFormat::Rpm, _) => "rpm-repomd",
+            (RepositoryFormat::Terraform, RepositoryMode::Hosted) => "terraform-module-registry",
+            (RepositoryFormat::Terraform, RepositoryMode::Proxy) => {
+                "terraform-provider-network-mirror"
+            }
+            (RepositoryFormat::Conan, RepositoryMode::Hosted) => "conan-v2",
+            (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => "ansible-galaxy-v3",
+            _ => "unsupported",
+        }
     }
 
     /// The formats that this release serves, in the order they are named.
@@ -309,6 +359,15 @@ impl std::fmt::Display for RepositoryMode {
 }
 
 impl RepositoryMode {
+    /// Every repository modality in canonical order.
+    pub fn all() -> &'static [RepositoryMode] {
+        &[
+            RepositoryMode::Hosted,
+            RepositoryMode::Proxy,
+            RepositoryMode::Group,
+        ]
+    }
+
     /// The canonical name of the mode, the one that goes to the wire and to the database.
     pub fn as_str(&self) -> &'static str {
         match self {
@@ -946,5 +1005,45 @@ mod tests {
         }
         assert_eq!(RepositoryMode::parse("mirror"), None);
         assert_eq!(RepositoryMode::parse("Hosted"), None);
+    }
+
+    #[test]
+    fn dialects_separate_formats_protocols_and_modalities() {
+        assert_eq!(
+            RepositoryFormat::Terraform.dialect_for(RepositoryMode::Hosted),
+            "terraform-module-registry"
+        );
+        assert_eq!(
+            RepositoryFormat::Terraform.dialect_for(RepositoryMode::Proxy),
+            "terraform-provider-network-mirror"
+        );
+        assert_eq!(
+            RepositoryFormat::Terraform.dialect_for(RepositoryMode::Group),
+            "unsupported"
+        );
+        for &mode in RepositoryMode::all() {
+            assert_eq!(
+                RepositoryFormat::Helm.dialect_for(mode),
+                "helm-classic-unsupported"
+            );
+            assert!(!RepositoryFormat::Helm.supports(&mode));
+            assert_eq!(
+                RepositoryFormat::Hf.dialect_for(mode),
+                "hf-hub-seeded-readonly"
+            );
+            assert!(!RepositoryFormat::Hf.supports(&mode));
+        }
+        for &format in RepositoryFormat::served() {
+            for &mode in format.serves_modes() {
+                let dialect = format.dialect_for(mode);
+                assert_ne!(
+                    dialect,
+                    "unsupported",
+                    "served cell {}/{} must name a real protocol dialect",
+                    format.as_str(),
+                    mode.as_str()
+                );
+            }
+        }
     }
 }

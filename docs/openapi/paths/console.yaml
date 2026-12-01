@@ -86,6 +86,11 @@ catalogRepositories:
         content:
           application/json:
             schema: { $ref: '../components/schemas/console.yaml#/CatalogError' }
+      '501':
+        description: Una dependencia o capacidad requerida por el repositorio no está configurada en este despliegue.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/console.yaml#/CatalogError' }
       '503':
         description: El catálogo no está disponible.
         content:
@@ -95,11 +100,12 @@ catalogRepositories:
 capabilities:
   get:
     tags: [catalog]
-    summary: Saber qué se puede crear
+    summary: Saber qué se puede crear y operar en este despliegue
     description: >
-      Los formatos que el servicio sirve y las modalidades que cada uno
-      sirve. Un cliente que ofrece lo que hay aquí no ofrece un
-      repositorio que no puede funcionar.
+      Devuelve los formatos y modalidades servidos por este despliegue, el
+      detalle operativo por dialecto y nivel de acreditación (declarable,
+      servida y acreditada con cliente nativo), la matriz completa del
+      vocabulario y las capacidades de despliegue configuradas.
     operationId: getCapabilities
     responses:
       '200':

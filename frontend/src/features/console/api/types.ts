@@ -42,15 +42,56 @@ export interface RepositoryList {
   repositories: RepositorySummary[];
 }
 
+/** Conformance accreditation level reported by `/api/v1/capabilities`. */
+export type AccreditationStatus =
+  | 'native_client'
+  | 'protocol_only'
+  | 'not_supported';
+
+/** Operational details of one `(format, mode)` cell in this deployment. */
+export interface ModeCapability {
+  mode: string;
+  dialect: string;
+  declarable: boolean;
+  served: boolean;
+  accreditation: AccreditationStatus;
+  accredited_with_native_client: boolean;
+  requires?: string[];
+  unavailable_reason?: string;
+  note?: string;
+}
+
 /** What a format admits. */
 export interface FormatCapability {
   name: RepositoryFormat;
   modes: string[];
+  operations?: ModeCapability[];
 }
 
-/** What can be created. */
+/** Availability of one deployment-level feature or dependency. */
+export interface DeploymentFeatureCapability {
+  available: boolean;
+  reason?: string;
+}
+
+/** Deployment-level capabilities reported by `/api/v1/capabilities`. */
+export interface DeploymentCapabilities {
+  repository_creation?: DeploymentFeatureCapability;
+  catalog_search?: DeploymentFeatureCapability;
+  proxy?: DeploymentFeatureCapability;
+  apt_snapshots?: DeploymentFeatureCapability;
+  trusted_channel?: DeploymentFeatureCapability;
+  promotions?: DeploymentFeatureCapability;
+  signed_urls?: DeploymentFeatureCapability;
+  trusted_publishers?: DeploymentFeatureCapability;
+  investigations?: DeploymentFeatureCapability;
+}
+
+/** What can be created and operated in this deployment. */
 export interface Capabilities {
   formats: FormatCapability[];
+  declared_formats?: FormatCapability[];
+  deployment?: DeploymentCapabilities;
   public_base_url?: string;
 }
 

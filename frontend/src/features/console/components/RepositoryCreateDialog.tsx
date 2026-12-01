@@ -30,6 +30,10 @@ import {
 import { Spinner } from '@/components/ui/Spinner';
 
 import { failureOf } from '../api/errors';
+import type {
+  DeploymentFeatureCapability,
+  ModeCapability,
+} from '../api/types';
 import { useCapabilities, useCreateRepository } from '../hooks/useConsole';
 import { FailureNotice } from './FailureNotice';
 import { formatLabel } from './formatLabels';
@@ -76,6 +80,12 @@ export const RepositoryCreateDialog = ({
   const [members, setMembers] = useState('');
   const [trusted, setTrusted] = useState(false);
 
+  const deployment = capabilities.data?.deployment;
+  const creationFeature = deployment?.repository_creation;
+  const creationBlocked = creationFeature?.available === false;
+  const trustedChannelFeature = deployment?.trusted_channel;
+  const trustedChannelAvailable = trustedChannelFeature?.available !== false;
+
   const formats = useMemo(
     () => capabilities.data?.formats ?? [],
     [capabilities.data]
@@ -84,11 +94,58 @@ export const RepositoryCreateDialog = ({
     () => formats.find(candidate => candidate.name === format),
     [formats, format]
   );
-  const modes = useMemo(() => theFormat?.modes ?? [], [theFormat]);
+  const operations = useMemo<ModeCapability[]>(
+    () => theFormat?.operations ?? [],
+    [theFormat]
+  );
+  const modes = useMemo(() => {
+    if (!theFormat) return [];
+    if (operations.length > 0) {
+      return operations
+        .filter(operation => operation.declarable && operation.served)
+        .map(operation => operation.mode);
+    }
+    return theFormat.modes;
+  }, [theFormat, operations]);
+  const unavailableOperations = useMemo(
+    () =>
+      operations.filter(
+        operation => operation.declarable && !operation.served
+      ),
+    [operations]
+  );
+  const operationByMode = useMemo(() => {
+    const map = new Map<string, ModeCapability>();
+    for (const operation of operations) {
+      map.set(operation.mode, operation);
+    }
+    return map;
+  }, [operations]);
   const selectedMode = modes.includes(mode) ? mode : '';
+  const selectedOperation = selectedMode
+    ? operationByMode.get(selectedMode)
+    : undefined;
+  const missingRequirements = useMemo(() => {
+    if (!selectedOperation?.requires || !deployment) return [];
+    const lookup = deployment as Record<
+      string,
+      DeploymentFeatureCapability | undefined
+    >;
+    return selectedOperation.requires
+      .map(key => ({ key, feature: lookup[key] }))
+      .filter(
+        (
+          entry
+        ): entry is { key: string; feature: DeploymentFeatureCapability } =>
+          entry.feature?.available === false
+      );
+  }, [selectedOperation, deployment]);
 
   const capabilitiesReady =
-    !capabilities.isLoading && !capabilities.error && formats.length > 0;
+    !capabilities.isLoading &&
+    !capabilities.error &&
+    !creationBlocked &&
+    formats.length > 0;
   const canSubmit =
     capabilitiesReady &&
     name.trim().length > 0 &&
@@ -130,7 +187,7 @@ export const RepositoryCreateDialog = ({
           .filter(member => member.length > 0),
       };
     }
-    if (selectedMode === 'hosted' && trusted) {
+    if (selectedMode === 'hosted' && trusted && trustedChannelAvailable) {
       settings.trust = { serve: 'trusted' };
     }
     try {
@@ -177,6 +234,14 @@ export const RepositoryCreateDialog = ({
                 can be loaded.
               </p>
             </div>
+          ) : creationBlocked ? (
+            <div
+              role="alert"
+              className="rounded-md border border-amber-200 bg-amber-50 p-4 text-sm text-amber-800"
+            >
+              Repository creation is unavailable in this deployment
+              {creationFeature?.reason ? `: ${creationFeature.reason}` : '.'}
+            </div>
           ) : formats.length === 0 ? (
             <div
               role="alert"
@@ -220,24 +285,68 @@ export const RepositoryCreateDialog = ({
                       This format has no available modalities.
                     </p>
                   ) : (
-                    modes.map(candidate => (
-                      <label
-                        key={candidate}
-                        className="flex items-start gap-2 text-sm"
-                      >
-                        <input
-                          type="radio"
-                          name="mode"
-                          value={candidate}
-                          checked={selectedMode === candidate}
-                          onChange={() => setMode(candidate)}
-                          className="mt-1"
-                        />
-                        <span>{MODE_LABELS[candidate] ?? candidate}</span>
-                      </label>
-                    ))
+                    modes.map(candidate => {
+                      const detail = operationByMode.get(candidate);
+                      return (
+                        <label
+                          key={candidate}
+                          className="flex items-start gap-2 text-sm"
+                        >
+                          <input
+                            type="radio"
+                            name="mode"
+                            value={candidate}
+                            checked={selectedMode === candidate}
+                            onChange={() => setMode(candidate)}
+                            className="mt-1"
+                          />
+                          <span className="flex flex-col">
+                            <span>{MODE_LABELS[candidate] ?? candidate}</span>
+                            {detail && (
+                              <span className="text-xs text-gray-500">
+                                {detail.dialect}
+                                {detail.accreditation === 'protocol_only'
+                                  ? ' · Protocol verified (not native-client accredited)'
+                                  : ''}
+                              </span>
+                            )}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )}
+                  {unavailableOperations.length > 0 && (
+                    <div
+                      role="status"
+                      className="rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900"
+                    >
+                      {unavailableOperations.map(operation => (
+                        <p key={operation.mode}>
+                          <strong>{operation.mode}</strong> unavailable in this
+                          deployment
+                          {operation.unavailable_reason
+                            ? `: ${operation.unavailable_reason}`
+                            : '.'}
+                        </p>
+                      ))}
+                    </div>
                   )}
                 </fieldset>
+              )}
+
+              {missingRequirements.length > 0 && (
+                <div
+                  role="status"
+                  className="rounded-md border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900"
+                >
+                  {missingRequirements.map(({ key, feature }) => (
+                    <p key={key}>
+                      Deployment prerequisite <code>{key}</code> is not
+                      configured
+                      {feature.reason ? `: ${feature.reason}` : '.'}
+                    </p>
+                  ))}
+                </div>
               )}
 
               {selectedMode === 'proxy' && (
@@ -270,14 +379,22 @@ export const RepositoryCreateDialog = ({
               )}
 
               {selectedMode === 'hosted' && (
-                <label className="flex items-center gap-2 text-sm">
-                  <input
-                    type="checkbox"
-                    checked={trusted}
-                    onChange={event => setTrusted(event.target.checked)}
-                  />
-                  Serve only what has a live concession
-                </label>
+                <div className="flex flex-col gap-1">
+                  <label className="flex items-center gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      checked={trusted && trustedChannelAvailable}
+                      disabled={!trustedChannelAvailable}
+                      onChange={event => setTrusted(event.target.checked)}
+                    />
+                    Serve only what has a live concession
+                  </label>
+                  {!trustedChannelAvailable && trustedChannelFeature?.reason && (
+                    <p className="text-xs text-amber-800">
+                      Trusted channel unavailable: {trustedChannelFeature.reason}
+                    </p>
+                  )}
+                </div>
               )}
 
               {create.error && (

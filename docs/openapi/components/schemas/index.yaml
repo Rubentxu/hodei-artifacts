@@ -25,7 +25,10 @@ CreatePolicyResponse: { $ref: './policies.yaml#/CreatePolicyResponse' }
 CatalogRepository: { $ref: './console.yaml#/CatalogRepository' }
 CatalogRepositoryList: { $ref: './console.yaml#/CatalogRepositoryList' }
 CreateCatalogRepositoryRequest: { $ref: './console.yaml#/CreateCatalogRepositoryRequest' }
+ModeCapability: { $ref: './console.yaml#/ModeCapability' }
 FormatCapability: { $ref: './console.yaml#/FormatCapability' }
+DeploymentFeatureCapability: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+DeploymentCapabilities: { $ref: './console.yaml#/DeploymentCapabilities' }
 Capabilities: { $ref: './console.yaml#/Capabilities' }
 CatalogDigest: { $ref: './console.yaml#/CatalogDigest' }
 CatalogSearchHit: { $ref: './console.yaml#/CatalogSearchHit' }

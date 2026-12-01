@@ -658,6 +658,12 @@ impl AppState {
         self
     }
 
+    /// Close APT group snapshot storage so APT group operations fail closed.
+    pub fn without_apt_snapshot_store(mut self) -> Self {
+        self.apt_snapshot_store = None;
+        self
+    }
+
     /// Inject the promotion service.
     pub fn with_trust_plane(mut self, plane: Arc<crate::trust::promotion::TrustPlane>) -> Self {
         self.trust_plane = Some(plane);
@@ -697,9 +703,21 @@ impl AppState {
         self
     }
 
+    /// Close the trust grant ledger so trusted-channel operations fail closed.
+    pub fn without_trust_ledger(mut self) -> Self {
+        self.trust_ledger = None;
+        self
+    }
+
     /// Inject the egress and provenance ledger of the remote proxy.
     pub fn with_proxy_plane(mut self, plane: Arc<crate::proxy::ProxyPlane>) -> Self {
         self.proxy_plane = Some(plane);
+        self
+    }
+
+    /// Close the proxy plane so proxy operations fail closed.
+    pub fn without_proxy_plane(mut self) -> Self {
+        self.proxy_plane = None;
         self
     }
 

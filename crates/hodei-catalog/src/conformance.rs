@@ -43,11 +43,18 @@ use crate::model::{RepositoryFormat, RepositoryMode};
 pub const PROFILE_VERSION: &str = concat!("hodei-catalog ", env!("CARGO_PKG_VERSION"));
 
 /// What the registry declares about one cell of the matrix.
+///
+/// Serving a modality and accrediting it with a real native CLI client are two
+/// distinct facts: a modality proven only by protocol/HTTP integration suites
+/// is [`Accreditation::ProtocolOnly`], never [`Accreditation::NativeClient`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accreditation {
-    /// The release serves the modality and the suites named in the cell
-    /// accredit it.
-    Accredited,
+    /// The release serves the modality and at least one real native client
+    /// suite in [`ConformanceCell::native_client_evidence`] accredits it.
+    NativeClient,
+    /// The release serves the modality and protocol/HTTP integration suites
+    /// verify it, but no standalone native CLI client suite accredits it yet.
+    ProtocolOnly,
     /// The release refuses the modality for the format: the creation of
     /// such a repository is rejected with a dialect error, and no suite
     /// can accredit what is not served.
@@ -58,23 +65,60 @@ impl Accreditation {
     /// The name of the status, the one that goes to the report.
     pub fn as_str(&self) -> &'static str {
         match self {
-            Accreditation::Accredited => "ACCREDITED",
+            Accreditation::NativeClient => "NATIVE_CLIENT",
+            Accreditation::ProtocolOnly => "PROTOCOL_ONLY",
             Accreditation::NotSupported => "NOT_SUPPORTED",
         }
     }
+
+    /// The canonical snake_case name used on the HTTP wire.
+    pub fn wire_str(&self) -> &'static str {
+        match self {
+            Accreditation::NativeClient => "native_client",
+            Accreditation::ProtocolOnly => "protocol_only",
+            Accreditation::NotSupported => "not_supported",
+        }
+    }
+
+    /// Whether the release serves this cell.
+    pub fn is_served(&self) -> bool {
+        matches!(
+            self,
+            Accreditation::NativeClient | Accreditation::ProtocolOnly
+        )
+    }
+
+    /// Whether this cell is accredited with at least one real native client.
+    pub fn is_native_client_accredited(&self) -> bool {
+        matches!(self, Accreditation::NativeClient)
+    }
 }
 
-/// One cell of the matrix: a format in a modality, and what accredits it.
+/// One cell of the matrix: a format in a modality, its dialect, its
+/// declarable/served flags, and what accredits it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConformanceCell {
     /// The format of the cell.
     pub format: RepositoryFormat,
     /// The modality of the cell.
     pub mode: RepositoryMode,
+    /// The protocol dialect spoken by this cell (never conflated with format
+    /// or modality).
+    pub dialect: &'static str,
+    /// Whether this `(format, mode)` combination can be declared when creating
+    /// a repository in this release.
+    pub declarable: bool,
+    /// Whether this release serves this `(format, mode)` combination.
+    pub served: bool,
     /// What the registry declares about the cell.
     pub status: Accreditation,
-    /// The suites that accredit the cell. Empty when the cell is refused.
+    /// All suites that verify the cell (protocol and native client together).
+    /// Empty when the cell is refused.
     pub evidence: &'static [&'static str],
+    /// The subset of [`ConformanceCell::evidence`] that executes a real native
+    /// client binary against the service. Non-empty if and only if
+    /// [`ConformanceCell::status`] is [`Accreditation::NativeClient`].
+    pub native_client_evidence: &'static [&'static str],
     /// The suites that prove the refusal of the cell in its own dialect,
     /// when a client-facing surface exists to be refused. The refusal of
     /// the configuration is proven by the meta-conformance client itself,
@@ -96,7 +140,7 @@ impl ConformanceCell {
     }
 }
 
-/// The suites that accredit a served cell.
+/// The suites that verify a served cell (protocol and native client suites).
 ///
 /// Every served modality carries its suites here: a modality that is
 /// served and names no suite cannot pass [`audit`], so serving a modality
@@ -120,6 +164,7 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
             "oci_pull_contract",
             "oci_index_contract",
             "oci_e2e_contract",
+            "hsp121_helm_oci",
         ],
         (RepositoryFormat::Oci, RepositoryMode::Proxy) => &["hsp228_oci_proxy"],
         (RepositoryFormat::Oci, RepositoryMode::Group) => &["hsp229_oci_group"],
@@ -129,13 +174,17 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Maven2, RepositoryMode::Proxy) => {
             &["hsp110_maven_remote_e2e", "hsp110_maven_cli"]
         }
-        (RepositoryFormat::Maven2, RepositoryMode::Group) => &["hsp110_maven_remote_e2e"],
+        (RepositoryFormat::Maven2, RepositoryMode::Group) => {
+            &["hsp110_maven_remote_e2e", "hsp110_maven_cli"]
+        }
         (RepositoryFormat::Npm, RepositoryMode::Hosted) => &["hsp111_npm_e2e", "hsp111_npm_cli"],
         (RepositoryFormat::Npm, RepositoryMode::Proxy) => &["hsp111_npm_cli"],
         (RepositoryFormat::Npm, RepositoryMode::Group) => &["hsp111_npm_cli", "hsp111_npm_e2e"],
         (RepositoryFormat::PyPi, RepositoryMode::Hosted) => &["hsp112_pypi_e2e", "hsp112_pypi_cli"],
         (RepositoryFormat::PyPi, RepositoryMode::Proxy) => &["hsp112_pypi_e2e"],
-        (RepositoryFormat::PyPi, RepositoryMode::Group) => &["hsp112_pypi_e2e"],
+        (RepositoryFormat::PyPi, RepositoryMode::Group) => {
+            &["hsp112_pypi_e2e", "hsp226_pypi_registry_real"]
+        }
         (RepositoryFormat::Cargo, RepositoryMode::Hosted) => {
             &["hsp119_cargo_e2e", "hsp119_cargo_cli"]
         }
@@ -148,7 +197,7 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::NuGet, RepositoryMode::Proxy) => &["hsp120_nuget_e2e"],
         (RepositoryFormat::NuGet, RepositoryMode::Group) => &["hsp231_nuget_group"],
         (RepositoryFormat::Go, RepositoryMode::Hosted) => &["hsp121_go_e2e", "hsp121_go_client"],
-        (RepositoryFormat::Go, RepositoryMode::Proxy) => &["hsp121_go_e2e", "hsp121_go_client"],
+        (RepositoryFormat::Go, RepositoryMode::Proxy) => &["hsp121_go_e2e"],
         (RepositoryFormat::Go, RepositoryMode::Group) => &["hsp232_go_group"],
         (RepositoryFormat::Apt, RepositoryMode::Hosted) => &["hsp122_apt_e2e", "hsp122_apt_client"],
         // The signed mirror snapshots and the group over them are exercised
@@ -164,7 +213,63 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
         }
-        (RepositoryFormat::Terraform, RepositoryMode::Proxy) => &["hsp157_terraform_mirror"],
+        (RepositoryFormat::Terraform, RepositoryMode::Proxy) => {
+            &["hsp157_terraform_mirror", "hsp304_terraform_init"]
+        }
+        _ => &[],
+    }
+}
+
+/// The subset of suites that exercise a real native client binary for a cell.
+///
+/// Cells verified only at HTTP/protocol level return `&[]` so they are
+/// honestly classified as [`Accreditation::ProtocolOnly`] rather than falsely
+/// offered as native-client accredited.
+fn native_client_evidence_of(
+    format: RepositoryFormat,
+    mode: RepositoryMode,
+) -> &'static [&'static str] {
+    match (format, mode) {
+        (RepositoryFormat::Raw, RepositoryMode::Hosted) => &["raw_conformity_uat"],
+        (RepositoryFormat::Raw, RepositoryMode::Proxy) => &["hsp106_proxy_e2e"],
+        (RepositoryFormat::Raw, RepositoryMode::Group) => &["hsp108_group_e2e"],
+        (RepositoryFormat::Oci, RepositoryMode::Hosted) => &[
+            "oci_push_contract",
+            "oci_index_contract",
+            "oci_e2e_contract",
+            "hsp121_helm_oci",
+        ],
+        (RepositoryFormat::Oci, RepositoryMode::Proxy) => &["hsp228_oci_proxy"],
+        (RepositoryFormat::Oci, RepositoryMode::Group) => &["hsp229_oci_group"],
+        (RepositoryFormat::Maven2, RepositoryMode::Hosted) => &["hsp109_maven_cli"],
+        (RepositoryFormat::Maven2, RepositoryMode::Proxy) => &["hsp110_maven_cli"],
+        (RepositoryFormat::Maven2, RepositoryMode::Group) => &["hsp110_maven_cli"],
+        (RepositoryFormat::Npm, RepositoryMode::Hosted) => &["hsp111_npm_cli"],
+        (RepositoryFormat::Npm, RepositoryMode::Proxy) => &["hsp111_npm_cli"],
+        (RepositoryFormat::Npm, RepositoryMode::Group) => &["hsp111_npm_cli"],
+        (RepositoryFormat::PyPi, RepositoryMode::Hosted) => &["hsp112_pypi_cli"],
+        (RepositoryFormat::PyPi, RepositoryMode::Group) => &["hsp226_pypi_registry_real"],
+        (RepositoryFormat::Cargo, RepositoryMode::Hosted) => &["hsp119_cargo_cli"],
+        (RepositoryFormat::Cargo, RepositoryMode::Proxy) => &["hsp156_cargo_proxy_cli"],
+        (RepositoryFormat::NuGet, RepositoryMode::Hosted) => &["hsp120_dotnet_client"],
+        (RepositoryFormat::NuGet, RepositoryMode::Group) => &["hsp231_nuget_group"],
+        (RepositoryFormat::Go, RepositoryMode::Hosted) => &["hsp121_go_client"],
+        (RepositoryFormat::Go, RepositoryMode::Group) => &["hsp232_go_group"],
+        (RepositoryFormat::Apt, RepositoryMode::Hosted) => &["hsp122_apt_client"],
+        (RepositoryFormat::Apt, RepositoryMode::Proxy | RepositoryMode::Group) => {
+            &["hsp195_apt_dgraph_it"]
+        }
+        (RepositoryFormat::Rpm, RepositoryMode::Hosted) => &["hsp122_yum_client"],
+        (RepositoryFormat::Rpm, RepositoryMode::Group) => &["hsp236_rpm_group"],
+        (RepositoryFormat::Conan, RepositoryMode::Hosted) => &["hsp159_conan_client"],
+        (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
+        (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
+            &["hsp158_terraform_modules_client"]
+        }
+        (RepositoryFormat::Terraform, RepositoryMode::Proxy) => &["hsp304_terraform_init"],
+        // PyPi/Proxy, NuGet/Proxy, Go/Proxy, and Rpm/Proxy are protocol-verified
+        // only (no standalone native client suite yet). Unsupported cells have no
+        // evidence at all.
         _ => &[],
     }
 }
@@ -185,12 +290,24 @@ fn refusal_evidence_of(
     &[]
 }
 
-/// The limit a cell carries, when the refusal is a decision.
+/// The limit or operational note a cell carries.
 fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
     match (format, mode) {
+        (RepositoryFormat::Oci, RepositoryMode::Hosted) => {
+            "serves OCI images, indexes, and Helm OCI charts (hsp121_helm_oci); classic Helm index repositories are not served"
+        }
         (RepositoryFormat::Cargo, RepositoryMode::Group) => {
             "cargo has no group: composing a sparse index by package across members has not been \
              proven with the real client (HSP-156)"
+        }
+        (RepositoryFormat::PyPi, RepositoryMode::Proxy) => {
+            "protocol-verified only (hsp112_pypi_e2e); standalone pip proxy accreditation is not declared yet (group pip download is accredited in hsp226_pypi_registry_real)"
+        }
+        (RepositoryFormat::NuGet, RepositoryMode::Proxy) => {
+            "protocol-verified only (hsp120_nuget_e2e); standalone dotnet proxy accreditation is not declared yet (group dotnet restore is accredited in hsp231_nuget_group)"
+        }
+        (RepositoryFormat::Go, RepositoryMode::Proxy) => {
+            "protocol-verified only (hsp121_go_e2e); standalone go proxy accreditation is not declared yet (hsp121_go_client tests hosted only)"
         }
         (RepositoryFormat::Go, RepositoryMode::Group) => {
             "a go group resolves a version from a single member: its .info, .mod and .zip never come from two members, so the go.sum of the client describes one version"
@@ -198,18 +315,29 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         (RepositoryFormat::NuGet, RepositoryMode::Group) => {
             "a nuget group composes versions across members and resolves each id/version from a single member in configured precedence order, never mixing metadata and bytes from different origins"
         }
+        (RepositoryFormat::Rpm, RepositoryMode::Proxy) => {
+            "protocol-verified only (hsp235_rpm_proxy); standalone dnf proxy accreditation is not declared yet (group dnf install is accredited in hsp236_rpm_group)"
+        }
+        (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
+            "private module registry (terraform-module-registry), not a provider origin registry"
+        }
         (RepositoryFormat::Terraform, RepositoryMode::Proxy) => {
-            "accredited by protocol evidence, not by a native client: hsp157_terraform_mirror \
-             speaks the network mirror protocol with curl against a fake upstream; the terraform \
-             CLI is only exercised on the hosted registry (hsp158_terraform_modules_client)"
+            "provider network mirror (terraform-provider-network-mirror), not a provider origin registry; archive URLs require [signing] keys in the deployment"
+        }
+        (RepositoryFormat::Terraform, RepositoryMode::Group) => {
+            "terraform has no group modality: modules are hosted and providers are mirrored via proxy"
+        }
+        (RepositoryFormat::Conan, RepositoryMode::Proxy | RepositoryMode::Group) => {
+            "conan serves hosted only; proxy and group wait for real-client validation"
+        }
+        (RepositoryFormat::Galaxy, RepositoryMode::Proxy | RepositoryMode::Group) => {
+            "galaxy serves hosted only; upstream signed-redirect proxy and group wait for real-client validation"
         }
         (RepositoryFormat::Hf, _) => {
-            "hf is read-only seeded content, not a served modality: there is no ingestion by API, \
-             so no repository can be created; the read dialect is proven with the real client by \
-             hsp218_hf_client"
+            "hf is read-only seeded content, not a declarable repository modality: there is no API ingestion (neither hosted nor proxy); seeded downloads are verified with hf in hsp218_hf_client"
         }
         (RepositoryFormat::Helm, _) => {
-            "no helm repository is served: charts ride on the OCI surface (hsp121_helm_oci)"
+            "classic helm chart index repositories are not served: charts ride on the OCI surface (oci / hsp121_helm_oci)"
         }
         _ => "",
     }
@@ -217,22 +345,32 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
 
 /// The cell the registry declares for a format in a modality.
 ///
-/// The status is derived, not written: a cell is accredited when suites
-/// name it, and refused when they do not. Deriving it is what keeps one
-/// truth —to serve a modality is to name the suites that prove it— and
-/// what [`audit`] enforces on any declaration it is handed.
+/// The status is derived, not written by hand: a cell with native client
+/// suites is [`Accreditation::NativeClient`], a cell with only protocol suites
+/// is [`Accreditation::ProtocolOnly`], and a cell with no suites is
+/// [`Accreditation::NotSupported`]. Deriving it keeps one truth and lets
+/// [`audit`] enforce coherence on any declaration it is handed.
 pub fn cell(format: RepositoryFormat, mode: RepositoryMode) -> ConformanceCell {
+    let declarable = format.supports(&mode);
+    let served = declarable;
     let evidence = evidence_of(format, mode);
+    let native_client_evidence = native_client_evidence_of(format, mode);
     let status = if evidence.is_empty() {
         Accreditation::NotSupported
+    } else if !native_client_evidence.is_empty() {
+        Accreditation::NativeClient
     } else {
-        Accreditation::Accredited
+        Accreditation::ProtocolOnly
     };
     ConformanceCell {
         format,
         mode,
+        dialect: format.dialect_for(mode),
+        declarable,
+        served,
         status,
         evidence,
+        native_client_evidence,
         refusal_evidence: refusal_evidence_of(format, mode),
         note: note_of(format, mode),
     }
@@ -240,14 +378,13 @@ pub fn cell(format: RepositoryFormat, mode: RepositoryMode) -> ConformanceCell {
 
 /// Every cell of the matrix: each declared format in each modality.
 pub fn matrix() -> Vec<ConformanceCell> {
-    let modes = [
-        RepositoryMode::Hosted,
-        RepositoryMode::Proxy,
-        RepositoryMode::Group,
-    ];
     RepositoryFormat::declared()
         .iter()
-        .flat_map(|format| modes.iter().map(move |mode| cell(*format, *mode)))
+        .flat_map(|format| {
+            RepositoryMode::all()
+                .iter()
+                .map(move |mode| cell(*format, *mode))
+        })
         .collect()
 }
 
@@ -304,6 +441,41 @@ pub enum AuditFailure {
         /// The modality of the cell.
         mode: &'static str,
     },
+    /// A cell claims native client accreditation without naming a single
+    /// native client suite.
+    NativeClientWithoutClientEvidence {
+        /// The format of the cell.
+        format: &'static str,
+        /// The modality of the cell.
+        mode: &'static str,
+    },
+    /// A cell names a native client suite that is not listed in its evidence.
+    UnknownNativeClientEvidence {
+        /// The format of the cell.
+        format: &'static str,
+        /// The modality of the cell.
+        mode: &'static str,
+        /// The suite stem missing from `evidence`.
+        stem: String,
+    },
+    /// A protocol-only cell carries native client suites: its status does not
+    /// match its evidence.
+    ProtocolOnlyWithNativeClientEvidence {
+        /// The format of the cell.
+        format: &'static str,
+        /// The modality of the cell.
+        mode: &'static str,
+    },
+    /// A cell's `declarable` or `served` flags disagree with the declared
+    /// service or its accreditation status.
+    StateMismatch {
+        /// The format of the cell.
+        format: &'static str,
+        /// The modality of the cell.
+        mode: &'static str,
+        /// What disagreed.
+        detail: &'static str,
+    },
     /// A refused cell carries accreditation suites: a refusal that
     /// pretends to be served.
     NotSupportedWithEvidence {
@@ -345,6 +517,34 @@ impl std::fmt::Display for AuditFailure {
                 write!(
                     f,
                     "the cell {format}/{mode} is accredited without a single suite: an accreditation without proof"
+                )
+            }
+            AuditFailure::NativeClientWithoutClientEvidence { format, mode } => {
+                write!(
+                    f,
+                    "the cell {format}/{mode} claims native client accreditation without a single native client suite"
+                )
+            }
+            AuditFailure::UnknownNativeClientEvidence { format, mode, stem } => {
+                write!(
+                    f,
+                    "the cell {format}/{mode} names native client suite `{stem}` that is not listed in its evidence"
+                )
+            }
+            AuditFailure::ProtocolOnlyWithNativeClientEvidence { format, mode } => {
+                write!(
+                    f,
+                    "the cell {format}/{mode} is marked protocol-only while carrying native client suites"
+                )
+            }
+            AuditFailure::StateMismatch {
+                format,
+                mode,
+                detail,
+            } => {
+                write!(
+                    f,
+                    "the cell {format}/{mode} has inconsistent declarable/served flags: {detail}"
                 )
             }
             AuditFailure::NotSupportedWithEvidence { format, mode } => {
@@ -433,9 +633,16 @@ pub fn audit(
         let (format, mode) = coordinates;
         let is_served = served_names.contains(&coordinates);
         match cell.status {
-            Accreditation::Accredited => {
+            Accreditation::NativeClient | Accreditation::ProtocolOnly => {
                 if !is_served {
                     return Err(AuditFailure::AccreditedButNotServed { format, mode });
+                }
+                if !cell.declarable || !cell.served {
+                    return Err(AuditFailure::StateMismatch {
+                        format,
+                        mode,
+                        detail: "an accredited or protocol-verified cell must be declarable and served",
+                    });
                 }
                 if cell.evidence.is_empty() {
                     return Err(AuditFailure::AccreditedWithoutEvidence { format, mode });
@@ -449,12 +656,48 @@ pub fn audit(
                         });
                     }
                 }
+                if cell.status == Accreditation::NativeClient {
+                    if cell.native_client_evidence.is_empty() {
+                        return Err(AuditFailure::NativeClientWithoutClientEvidence {
+                            format,
+                            mode,
+                        });
+                    }
+                    for stem in cell.native_client_evidence {
+                        if !plausible_suite(stem) {
+                            return Err(AuditFailure::UnknownEvidence {
+                                format,
+                                mode,
+                                stem: (*stem).to_string(),
+                            });
+                        }
+                        if !cell.evidence.contains(stem) {
+                            return Err(AuditFailure::UnknownNativeClientEvidence {
+                                format,
+                                mode,
+                                stem: (*stem).to_string(),
+                            });
+                        }
+                    }
+                } else if !cell.native_client_evidence.is_empty() {
+                    return Err(AuditFailure::ProtocolOnlyWithNativeClientEvidence {
+                        format,
+                        mode,
+                    });
+                }
             }
             Accreditation::NotSupported => {
                 if is_served && cell.evidence.is_empty() {
                     return Err(AuditFailure::ServedWithoutAccreditation { format, mode });
                 }
-                if !cell.evidence.is_empty() {
+                if cell.declarable || cell.served {
+                    return Err(AuditFailure::StateMismatch {
+                        format,
+                        mode,
+                        detail: "an unsupported cell cannot be marked declarable or served",
+                    });
+                }
+                if !cell.evidence.is_empty() || !cell.native_client_evidence.is_empty() {
                     return Err(AuditFailure::NotSupportedWithEvidence { format, mode });
                 }
                 for stem in cell.suites() {
@@ -478,9 +721,9 @@ pub fn audit(
         });
     }
     for (format, mode) in served {
-        let accredited = matrix.iter().any(|cell| {
-            cell.format == *format && cell.mode == *mode && cell.status == Accreditation::Accredited
-        });
+        let accredited = matrix
+            .iter()
+            .any(|cell| cell.format == *format && cell.mode == *mode && cell.status.is_served());
         if !accredited {
             return Err(AuditFailure::ServedWithoutAccreditation {
                 format: format.as_str(),
@@ -546,6 +789,28 @@ impl std::fmt::Display for EvidenceMismatch {
     }
 }
 
+/// Native CLI client tool names expected in a suite claiming
+/// [`Accreditation::NativeClient`] for a format.
+fn native_client_tools_of(format: RepositoryFormat) -> &'static [&'static str] {
+    match format {
+        RepositoryFormat::Raw => &["curl"],
+        RepositoryFormat::Oci => &["skopeo", "oras", "podman", "docker", "helm"],
+        RepositoryFormat::Maven2 => &["mvn"],
+        RepositoryFormat::Npm => &["npm"],
+        RepositoryFormat::PyPi => &["pip", "twine"],
+        RepositoryFormat::Cargo => &["cargo"],
+        RepositoryFormat::NuGet => &["dotnet"],
+        RepositoryFormat::Go => &["go"],
+        RepositoryFormat::Helm => &["helm"],
+        RepositoryFormat::Apt => &["apt", "podman"],
+        RepositoryFormat::Rpm => &["dnf", "yum", "podman"],
+        RepositoryFormat::Terraform => &["terraform", "tofu"],
+        RepositoryFormat::Conan => &["conan"],
+        RepositoryFormat::Galaxy => &["ansible"],
+        RepositoryFormat::Hf => &["hf", "huggingface"],
+    }
+}
+
 /// Whether `content` is the text of a suite that the cell declares and
 /// that speaks of the format and the modality of the cell.
 ///
@@ -560,7 +825,7 @@ pub fn accredits(
     stem: &str,
     content: &str,
 ) -> Result<(), EvidenceMismatch> {
-    if cell.status != Accreditation::Accredited {
+    if !cell.status.is_served() {
         return Err(EvidenceMismatch {
             detail: format!(
                 "the cell {}/{} is refused: nothing accredits what is not served",
@@ -570,6 +835,59 @@ pub fn accredits(
         });
     }
     names_the_cell(cell, stem, content, cell.evidence)
+}
+
+/// Whether `content` is the text of a native-client suite that actually invokes
+/// a real client process for the format and modality of the cell.
+///
+/// A protocol-only HTTP suite (one that does not spawn a native client process
+/// via `Command::new`, or `Curl::` for `raw`) fails this check so a modality
+/// cannot be falsely promoted to [`Accreditation::NativeClient`].
+pub fn accredits_native_client(
+    cell: &ConformanceCell,
+    stem: &str,
+    content: &str,
+) -> Result<(), EvidenceMismatch> {
+    let (format, mode) = (cell.format.as_str(), cell.mode.as_str());
+    if cell.status != Accreditation::NativeClient {
+        return Err(EvidenceMismatch {
+            detail: format!(
+                "the cell {format}/{mode} is not marked native-client accredited (status={})",
+                cell.status.as_str()
+            ),
+        });
+    }
+    if !cell.native_client_evidence.contains(&stem) {
+        return Err(EvidenceMismatch {
+            detail: format!(
+                "the suite `{stem}` is not listed in native_client_evidence for {format}/{mode}"
+            ),
+        });
+    }
+    names_the_cell(cell, stem, content, cell.evidence)?;
+    let invokes_client = if cell.format == RepositoryFormat::Raw {
+        content.contains("Command::new") || content.contains("Curl::")
+    } else {
+        content.contains("Command::new")
+    };
+    if !invokes_client {
+        return Err(EvidenceMismatch {
+            detail: format!(
+                "the suite `{stem}` does not invoke a native client process (`Command::new`) for {format}/{mode}: it is protocol-only evidence"
+            ),
+        });
+    }
+    let words = words_of(content);
+    let tools = native_client_tools_of(cell.format);
+    if !tools.iter().any(|tool| words.contains(*tool)) {
+        return Err(EvidenceMismatch {
+            detail: format!(
+                "the suite `{stem}` does not name a native client tool ({}) for {format}/{mode}",
+                tools.join("/")
+            ),
+        });
+    }
+    Ok(())
 }
 
 /// Whether `content` is the text of a suite that proves the refusal the
@@ -673,8 +991,11 @@ mod tests {
         let mut matrix = matrix();
         for cell in matrix.iter_mut() {
             if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Group {
-                cell.status = Accreditation::Accredited;
+                cell.declarable = true;
+                cell.served = true;
+                cell.status = Accreditation::NativeClient;
                 cell.evidence = &["hsp106_proxy_e2e"];
+                cell.native_client_evidence = &["hsp106_proxy_e2e"];
                 cell.note = "";
             }
         }
@@ -683,6 +1004,44 @@ mod tests {
         assert!(
             failure.to_string().contains("cargo") && failure.to_string().contains("group"),
             "the explanation names the cell: {failure}"
+        );
+    }
+
+    /// Marking a protocol-only cell as native-client accredited without real
+    /// native-client evidence or with an HTTP-only suite must fail.
+    #[test]
+    fn protocol_only_modality_cannot_claim_native_client_accreditation() {
+        let rpm_proxy = cell(RepositoryFormat::Rpm, RepositoryMode::Proxy);
+        assert_eq!(rpm_proxy.status, Accreditation::ProtocolOnly);
+        assert!(rpm_proxy.native_client_evidence.is_empty());
+
+        let mut matrix = matrix();
+        for cell in matrix.iter_mut() {
+            if cell.format == RepositoryFormat::Rpm && cell.mode == RepositoryMode::Proxy {
+                cell.status = Accreditation::NativeClient;
+            }
+        }
+        let failure = audit(&matrix, RepositoryFormat::declared(), &served_pairs())
+            .expect_err("native client status without native_client_evidence is a fraud");
+        assert_eq!(
+            failure,
+            AuditFailure::NativeClientWithoutClientEvidence {
+                format: "rpm",
+                mode: "proxy",
+            }
+        );
+
+        let fraudulent = ConformanceCell {
+            status: Accreditation::NativeClient,
+            native_client_evidence: &["hsp235_rpm_proxy"],
+            ..rpm_proxy
+        };
+        let http_only_content = "rpm proxy test using Curl::call against upstream repodata";
+        let mismatch = accredits_native_client(&fraudulent, "hsp235_rpm_proxy", http_only_content)
+            .expect_err("an HTTP-only suite without Command::new cannot accredit native client");
+        assert!(
+            mismatch.detail.contains("Command::new"),
+            "explanation cites missing native client invocation: {mismatch}"
         );
     }
 
