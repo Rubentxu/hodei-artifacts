@@ -132,6 +132,7 @@ pub fn catalog_schema_dql() -> String {
             "string",
             "@index(exact)",
         ),
+        ("hodei.catalog.asset.package_key", "string", "@index(exact)"),
         (
             "hodei.catalog.asset.package_version",
             "string",
@@ -159,6 +160,11 @@ pub fn catalog_schema_dql() -> String {
         ),
         (
             "hodei.catalog.version.package_name",
+            "string",
+            "@index(exact)",
+        ),
+        (
+            "hodei.catalog.version.package_key",
             "string",
             "@index(exact)",
         ),
@@ -339,13 +345,13 @@ pub fn catalog_schema_dql() -> String {
         (
             ASSET_TYPE,
             "asset",
-            "key account repository asset_path package_name package_version \
+            "key account repository asset_path package_name package_key package_version \
              digest_algorithm digest size_bytes subject updated_at",
         ),
         (
             VERSION_TYPE,
             "version",
-            "key account repository package_name package_version digest_algorithm \
+            "key account repository package_name package_key package_version digest_algorithm \
              digest size_bytes published_at",
         ),
         (
@@ -414,6 +420,19 @@ pub fn asset_key(account: &str, repository: &str, asset_path: &str) -> String {
         key_part(account),
         key_part(repository),
         key_part(asset_path)
+    )
+}
+
+/// The composite key of a package within a repository.
+///
+/// Used as an exact-indexed root predicate on assets and versions so package
+/// operations resolve in O(package) instead of scanning the whole repository.
+pub fn package_key(account: &str, repository: &str, package_name: &str) -> String {
+    format!(
+        "{}|{}|p|{}",
+        key_part(account),
+        key_part(repository),
+        key_part(package_name)
     )
 }
 
@@ -1477,6 +1496,7 @@ fn asset_create_nquads(account: &str, publication: &Publication, now: &str) -> S
          _:an <hodei.catalog.asset.repository> {repository} .\n\
          _:an <hodei.catalog.asset.asset_path> {path} .\n\
          _:an <hodei.catalog.asset.package_name> {name} .\n\
+         _:an <hodei.catalog.asset.package_key> {pkg_key} .\n\
          _:an <hodei.catalog.asset.package_version> {version} .\n\
          _:an <hodei.catalog.asset.digest_algorithm> \"{algorithm}\" .\n\
          _:an <hodei.catalog.asset.digest> {digest} .\n\
@@ -1492,6 +1512,11 @@ fn asset_create_nquads(account: &str, publication: &Publication, now: &str) -> S
         repository = dql_string(&publication.repository),
         path = dql_string(&publication.asset_path),
         name = dql_string(&publication.coordinates.package_name),
+        pkg_key = dql_string(&package_key(
+            account,
+            &publication.repository,
+            &publication.coordinates.package_name,
+        )),
         version = dql_string(&publication.coordinates.package_version),
         algorithm = publication.digest.algorithm,
         digest = dql_string(&publication.digest.value),
@@ -1507,6 +1532,7 @@ fn version_create_nquads(account: &str, publication: &Publication, now: &str) ->
          _:vn <hodei.catalog.version.account> {account} .\n\
          _:vn <hodei.catalog.version.repository> {repository} .\n\
          _:vn <hodei.catalog.version.package_name> {name} .\n\
+         _:vn <hodei.catalog.version.package_key> {pkg_key} .\n\
          _:vn <hodei.catalog.version.package_version> {version} .\n\
          _:vn <hodei.catalog.version.digest_algorithm> \"{algorithm}\" .\n\
          _:vn <hodei.catalog.version.digest> {digest} .\n\
@@ -1521,6 +1547,11 @@ fn version_create_nquads(account: &str, publication: &Publication, now: &str) ->
         account = dql_string(account),
         repository = dql_string(&publication.repository),
         name = dql_string(&publication.coordinates.package_name),
+        pkg_key = dql_string(&package_key(
+            account,
+            &publication.repository,
+            &publication.coordinates.package_name,
+        )),
         version = dql_string(&publication.coordinates.package_version),
         algorithm = publication.digest.algorithm,
         digest = dql_string(&publication.digest.value),
@@ -1729,7 +1760,7 @@ fn the_effect_query_lines(
 
 /// The move of the asset's row: the pointer now points to the
 /// new content, through the uid that the query's filter bound.
-fn asset_move_nquads(publication: &Publication, now: &str) -> String {
+fn asset_move_nquads(account: &str, publication: &Publication, now: &str) -> String {
     let subject = publication
         .subject
         .as_ref()
@@ -1745,6 +1776,7 @@ fn asset_move_nquads(publication: &Publication, now: &str) -> String {
          uid(am) <hodei.catalog.asset.digest> {digest} .\n\
          uid(am) <hodei.catalog.asset.size_bytes> \"{size}\" .\n\
          uid(am) <hodei.catalog.asset.package_name> {name} .\n\
+         uid(am) <hodei.catalog.asset.package_key> {pkg_key} .\n\
          uid(am) <hodei.catalog.asset.package_version> {version} .\n\
          uid(am) <hodei.catalog.asset.updated_at> \"{now}\" .\n\
          {subject}",
@@ -1752,6 +1784,11 @@ fn asset_move_nquads(publication: &Publication, now: &str) -> String {
         digest = dql_string(&publication.digest.value),
         size = publication.size_bytes,
         name = dql_string(&publication.coordinates.package_name),
+        pkg_key = dql_string(&package_key(
+            account,
+            &publication.repository,
+            &publication.coordinates.package_name,
+        )),
         version = dql_string(&publication.coordinates.package_version),
     )
 }
@@ -1825,7 +1862,7 @@ fn the_blocks(
             }
             blocks.push(GraphMutationBlock::set_if(
                 format!("{parent} AND eq(len(am), 1){ev_gate}"),
-                asset_move_nquads(publication, now),
+                asset_move_nquads(account, publication, now),
             ));
             blocks.push(GraphMutationBlock::set_if(
                 format!("{parent} AND eq(len(am), 1) AND eq(len(v), 0){ev_gate}"),
@@ -1892,25 +1929,14 @@ fn deletion_query_lines(
     event_id: Option<&str>,
 ) -> Vec<String> {
     let key = dql_string(&asset_key(account, repository, asset_path));
+    let pkg_key = dql_string(&package_key(account, repository, package));
     let mut lines = vec![
         format!("a as var(func: eq(hodei.catalog.asset.key, {key}))"),
         format!("rf as var(func: eq(hodei.catalog.reference.key, {key}))"),
+        format!("vs as var(func: eq(hodei.catalog.version.package_key, {pkg_key}), first: {cap})"),
         format!(
-            "vs as var(func: eq(hodei.catalog.version.repository, {repository}), first: {cap}) \
-             @filter(eq(hodei.catalog.version.account, {account}) AND \
-             eq(hodei.catalog.version.package_name, {package}))",
-            repository = dql_string(repository),
-            account = dql_string(account),
-            package = dql_string(package),
-        ),
-        format!(
-            "ot as var(func: eq(hodei.catalog.asset.repository, {repository})) \
-             @filter(eq(hodei.catalog.asset.account, {account}) AND \
-             eq(hodei.catalog.asset.package_name, {package}) AND \
-             NOT eq(hodei.catalog.asset.key, {key}))",
-            repository = dql_string(repository),
-            account = dql_string(account),
-            package = dql_string(package),
+            "ot as var(func: eq(hodei.catalog.asset.package_key, {pkg_key})) \
+             @filter(NOT eq(hodei.catalog.asset.key, {key}))"
         ),
     ];
     if let Some(event_id) = event_id {
@@ -3653,13 +3679,10 @@ impl DgraphCatalogStore {
         package: &str,
         limit: usize,
     ) -> Result<Vec<VersionRow>, CatalogError> {
+        let pkg_key = dql_string(&package_key(account, repository, package));
         let query = format!(
-            "{{ q(func: eq(hodei.catalog.version.repository, {repository}), first: {limit}) \
-             @filter(eq(hodei.catalog.version.account, {account}) AND \
-             eq(hodei.catalog.version.package_name, {package})) {{ {VERSION_FIELDS} }} }}",
-            repository = dql_string(repository),
-            account = dql_string(account),
-            package = dql_string(package),
+            "{{ q(func: eq(hodei.catalog.version.package_key, {pkg_key}), first: {limit}) \
+             {{ {VERSION_FIELDS} }} }}"
         );
         let response = self
             .client
@@ -3682,14 +3705,12 @@ impl DgraphCatalogStore {
         asset_path: &str,
         package: &str,
     ) -> Result<bool, CatalogError> {
+        // `first: 2` guarantees we never miss a sibling asset if the first UID
+        // returned by the exact index happens to be `key` itself (which is unique).
+        let pkg_key = dql_string(&package_key(account, repository, package));
         let query = format!(
-            "{{ q(func: eq(hodei.catalog.asset.repository, {repository}), first: 1) \
-             @filter(eq(hodei.catalog.asset.account, {account}) AND \
-             eq(hodei.catalog.asset.package_name, {package}) AND \
-             NOT eq(hodei.catalog.asset.key, {key})) {{ uid }} }}",
-            repository = dql_string(repository),
-            account = dql_string(account),
-            package = dql_string(package),
+            "{{ q(func: eq(hodei.catalog.asset.package_key, {pkg_key}), first: 2) \
+             @filter(NOT eq(hodei.catalog.asset.key, {key})) {{ uid }} }}",
             key = dql_string(&asset_key(account, repository, asset_path)),
         );
         let response = self
@@ -3899,10 +3920,21 @@ impl DgraphCatalogStore {
             ));
         }
         let root = digest_root.unwrap_or_else(|| {
-            format!(
-                "eq(hodei.catalog.asset.repository, {})",
-                dql_string(repo_key)
-            )
+            if let Some(pkg_name) = query
+                .package_name
+                .as_deref()
+                .or_else(|| target.map(|t| t.package_name.as_str()))
+            {
+                format!(
+                    "eq(hodei.catalog.asset.package_key, {})",
+                    dql_string(&package_key(principal_account, repo_key, pkg_name))
+                )
+            } else {
+                format!(
+                    "eq(hodei.catalog.asset.repository, {})",
+                    dql_string(repo_key)
+                )
+            }
         });
         let query_dql = format!(
             "{{ q(func: {root}, \
@@ -5310,5 +5342,53 @@ mod tests {
             "pool/main/h/hello_1.0.0~rc1+deb12_amd64.deb",
         );
         assert!(key.contains("hello_1.0.0~rc1+deb12_amd64.deb"));
+    }
+
+    #[test]
+    fn package_key_is_injective_and_collision_free() {
+        // Delimiters inside account, repository or package_name cannot collide
+        // with different splits, nor with scoped npm names (`@scope/pkg`).
+        assert_ne!(
+            package_key("a|b", "c", "pkg"),
+            package_key("a", "b|c", "pkg")
+        );
+        assert_ne!(package_key("a", "b|p|c", "d"), package_key("a", "b", "c|d"));
+        assert_ne!(
+            package_key("acme", "npm", "@scope/pkg"),
+            package_key("acme", "npm", "%40scope/pkg")
+        );
+        assert_eq!(
+            package_key("acme", "npm", "@scope/pkg"),
+            "acme|npm|p|%40scope/pkg"
+        );
+    }
+
+    #[test]
+    fn catalog_schema_declares_exact_package_key_indexes() {
+        let ddl = catalog_schema_dql();
+        assert!(ddl.contains("hodei.catalog.asset.package_key: string @index(exact) ."));
+        assert!(ddl.contains("hodei.catalog.version.package_key: string @index(exact) ."));
+    }
+
+    #[test]
+    fn deletion_query_roots_on_package_key_not_repository() {
+        let lines = deletion_query_lines("acme", "raw-hosted", "pkg/a.bin", "pkg", 64, None);
+        let joined = lines.join("\n");
+        assert!(
+            joined.contains("func: eq(hodei.catalog.version.package_key,"),
+            "version query must root on package_key: {joined}"
+        );
+        assert!(
+            joined.contains("func: eq(hodei.catalog.asset.package_key,"),
+            "sibling asset query must root on package_key: {joined}"
+        );
+        assert!(
+            !joined.contains("func: eq(hodei.catalog.version.repository,"),
+            "version query must not scan by repository: {joined}"
+        );
+        assert!(
+            !joined.contains("func: eq(hodei.catalog.asset.repository,"),
+            "sibling asset query must not scan by repository: {joined}"
+        );
     }
 }
