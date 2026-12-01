@@ -1,0 +1,285 @@
+import axios, { AxiosError, type InternalAxiosRequestConfig } from 'axios';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  apiClient,
+  apiService,
+  setApiRedirectHandler,
+} from '@/shared/api/client';
+import { cacheHelpers, queryClient } from '@/shared/lib/react-query';
+import { useAuthStore } from '@/shared/stores/auth.store';
+import type { ApiError, User } from '@/shared/types';
+
+const principalA: User = {
+  id: 'principal-a',
+  email: 'alice@example.org',
+  name: 'Alice',
+  role: 'admin',
+  createdAt: '2026-01-01T00:00:00Z',
+};
+
+const principalB: User = {
+  id: 'principal-b',
+  email: 'bob@example.org',
+  name: 'Bob',
+  role: 'user',
+  createdAt: '2026-01-01T00:00:00Z',
+};
+
+const createDeferred = <T>() => {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+};
+
+const makeHttpError = (
+  config: InternalAxiosRequestConfig,
+  status: number,
+  data: Record<string, unknown>
+): AxiosError =>
+  new AxiosError(
+    `Request failed with status code ${status}`,
+    AxiosError.ERR_BAD_REQUEST,
+    config,
+    undefined,
+    {
+      status,
+      statusText: String(status),
+      headers: {},
+      config,
+      data,
+    }
+  );
+
+describe('shared api client session isolation & error handling', () => {
+  const redirectSpy = vi.fn<(path: string) => void>();
+
+  beforeEach(() => {
+    redirectSpy.mockReset();
+    setApiRedirectHandler(redirectSpy);
+    useAuthStore.getState().logout();
+    queryClient.clear();
+  });
+
+  afterEach(() => {
+    setApiRedirectHandler(undefined);
+    useAuthStore.getState().logout();
+    queryClient.clear();
+  });
+
+  it('does NOT evict active session B when a late 401 arrives from session A', async () => {
+    const adapterStarted = createDeferred<void>();
+    const lateErrorA = createDeferred<never>();
+    let capturedAuthHeader: string | undefined;
+
+    useAuthStore.getState().login(principalA, 'token-a');
+
+    // Use a per-request adapter that delivers a late 401 even after the
+    // session switches to B, verifying the response-interceptor epoch guard.
+    const requestA = apiClient.get('/repositories', {
+      adapter: config => {
+        capturedAuthHeader = String(config.headers?.Authorization ?? '');
+        adapterStarted.resolve();
+        return lateErrorA.promise.catch(() => {
+          throw makeHttpError(config, 401, { message: 'token-a expired' });
+        });
+      },
+    });
+
+    // Wait until session A's request has actually been stamped and dispatched.
+    await adapterStarted.promise;
+
+    // Switch to principal B while session A's request is still in flight.
+    useAuthStore.getState().login(principalB, 'token-b');
+
+    // Deliver the late 401 from session A after session B is already active.
+    lateErrorA.reject(new Error('deliver-late-401'));
+
+    let caughtError: unknown;
+    try {
+      await requestA;
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(capturedAuthHeader).toBe('Bearer token-a');
+    expect(axios.isCancel(caughtError)).toBe(true);
+
+    // Session B must remain authenticated and no redirect to /login may happen.
+    const state = useAuthStore.getState();
+    expect(state.isAuthenticated).toBe(true);
+    expect(state.user?.id).toBe('principal-b');
+    expect(state.token).toBe('token-b');
+    expect(redirectSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects a late 200 response from session A after switching to session B', async () => {
+    const adapterStarted = createDeferred<void>();
+    const lateResponseA = createDeferred<void>();
+
+    useAuthStore.getState().login(principalA, 'token-a');
+
+    const requestA = apiClient.get('/repositories', {
+      adapter: async config => {
+        adapterStarted.resolve();
+        await lateResponseA.promise;
+        return {
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          config,
+          data: { items: ['alpha-only'] },
+        };
+      },
+    });
+
+    await adapterStarted.promise;
+
+    useAuthStore.getState().login(principalB, 'token-b');
+    lateResponseA.resolve();
+
+    let caughtError: unknown;
+    try {
+      await requestA;
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(axios.isCancel(caughtError)).toBe(true);
+    expect(useAuthStore.getState().user?.id).toBe('principal-b');
+    expect(redirectSpy).not.toHaveBeenCalled();
+  });
+
+  it('logs out, clears the shared QueryClient, and redirects once on a current-session 401', async () => {
+    useAuthStore.getState().login(principalA, 'token-a');
+    cacheHelpers.setData(['repositories'], { items: ['alpha-cached'] });
+
+    const first401 = createDeferred<void>();
+    const second401 = createDeferred<void>();
+
+    const req1 = apiClient.get('/repositories', {
+      adapter: async config => {
+        await first401.promise;
+        throw makeHttpError(config, 401, { message: 'Session expired' });
+      },
+    });
+    const req2 = apiClient.get('/users', {
+      adapter: async config => {
+        await second401.promise;
+        throw makeHttpError(config, 401, { message: 'Session expired' });
+      },
+    });
+
+    first401.resolve();
+    const firstResult = await req1.catch(err => err);
+    second401.resolve();
+    const secondResult = await req2.catch(err => err);
+
+    expect(firstResult).toMatchObject<ApiError>({
+      status: 401,
+      code: 'UNAUTHORIZED',
+      message: 'Session expired',
+    });
+    expect(axios.isCancel(secondResult)).toBe(true);
+
+    expect(useAuthStore.getState().isAuthenticated).toBe(false);
+    expect(useAuthStore.getState().token).toBeNull();
+    expect(cacheHelpers.getData(['repositories'])).toBeUndefined();
+    expect(redirectSpy).toHaveBeenCalledTimes(1);
+    expect(redirectSpy).toHaveBeenCalledWith('/login');
+  });
+
+  it('does not trigger a login redirect loop when an unauthenticated request returns 401', async () => {
+    let caughtError: unknown;
+    try {
+      await apiService.post(
+        '/auth/login',
+        { email: 'a@b.com', password: 'bad' },
+        {
+          adapter: config =>
+            Promise.reject(
+              makeHttpError(config, 401, {
+                code: 'INVALID_CREDENTIALS',
+                message: 'Invalid email or password',
+              })
+            ),
+        }
+      );
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toMatchObject<ApiError>({
+      status: 401,
+      code: 'INVALID_CREDENTIALS',
+      message: 'Invalid email or password',
+    });
+    expect(redirectSpy).not.toHaveBeenCalled();
+  });
+
+  it('rejects HTTP 403 with a typed ApiError without navigating to /unauthorized', async () => {
+    useAuthStore.getState().login(principalB, 'token-b');
+
+    let caughtError: unknown;
+    try {
+      await apiService.get('/admin/policies', {
+        adapter: config =>
+          Promise.reject(
+            makeHttpError(config, 403, {
+              code: 'CEDAR_DENIED',
+              message: 'Cedar policy denied action',
+            })
+          ),
+      });
+    } catch (error) {
+      caughtError = error;
+    }
+
+    expect(caughtError).toMatchObject<ApiError>({
+      status: 403,
+      code: 'CEDAR_DENIED',
+      message: 'Cedar policy denied action',
+    });
+    expect(redirectSpy).not.toHaveBeenCalled();
+    expect(window.location.pathname).not.toBe('/unauthorized');
+    expect(useAuthStore.getState().isAuthenticated).toBe(true);
+    expect(useAuthStore.getState().user?.id).toBe('principal-b');
+  });
+
+  it('rejects HTTP 404 and 500 with structured ApiError without navigating to non-existent routes', async () => {
+    useAuthStore.getState().login(principalB, 'token-b');
+
+    await expect(
+      apiService.get('/repositories/missing', {
+        adapter: config =>
+          Promise.reject(
+            makeHttpError(config, 404, { message: 'Repository not found' })
+          ),
+      })
+    ).rejects.toMatchObject({
+      status: 404,
+      code: 'NOT_FOUND',
+      message: 'Repository not found',
+    } satisfies ApiError);
+
+    await expect(
+      apiService.get('/repositories/boom', {
+        adapter: config =>
+          Promise.reject(
+            makeHttpError(config, 500, { message: 'Internal failure' })
+          ),
+      })
+    ).rejects.toMatchObject({
+      status: 500,
+      code: 'SERVER_ERROR',
+      message: 'Internal failure',
+    } satisfies ApiError);
+
+    expect(redirectSpy).not.toHaveBeenCalled();
+    expect(window.location.pathname).not.toBe('/not-found');
+    expect(window.location.pathname).not.toBe('/server-error');
+  });
+});

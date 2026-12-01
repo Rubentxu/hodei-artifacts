@@ -1,8 +1,18 @@
-import { describe, expect, it, vi } from 'vitest';
-import { render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { MemoryRouter, useLocation, useRoutes } from 'react-router-dom';
 import { routeConfig } from '@/router';
+import { useAuthStore } from '@/shared/stores/auth.store';
+import type { User } from '@/shared/types';
+
+const authenticatedUser: User = {
+  id: 'principal-router-test',
+  email: 'router@example.org',
+  name: 'Router User',
+  role: 'admin',
+  createdAt: '2026-01-01T00:00:00Z',
+};
 
 vi.mock('@/pages/Dashboard', () => ({
   Dashboard: () => <div data-testid="overview-page">Overview Page</div>,
@@ -28,7 +38,14 @@ vi.mock('@/pages/Repositories', () => ({
 
 const LocationDisplay = () => {
   const location = useLocation();
-  return <div data-testid="current-pathname">{location.pathname}</div>;
+  const fromPath = (location.state as { from?: { pathname?: string } } | null)
+    ?.from?.pathname;
+  return (
+    <>
+      <div data-testid="current-pathname">{location.pathname}</div>
+      <div data-testid="redirect-from">{fromPath ?? ''}</div>
+    </>
+  );
 };
 
 const TestRoutes = () => {
@@ -56,6 +73,18 @@ function renderRoute(initialEntry: string) {
 }
 
 describe('Canonical product routing & legacy aliases', () => {
+  beforeEach(() => {
+    act(() => {
+      useAuthStore.getState().login(authenticatedUser, 'token-router');
+    });
+  });
+
+  afterEach(() => {
+    act(() => {
+      useAuthStore.getState().logout();
+    });
+  });
+
   it('preserves legacy aliases via redirects', async () => {
     const dashboardView = renderRoute('/dashboard');
     expect(await screen.findByTestId('overview-page')).toBeInTheDocument();
@@ -169,5 +198,74 @@ describe('Canonical product routing & legacy aliases', () => {
     const main = screen.getByRole('main');
     expect(main).toHaveAttribute('id', 'main-content');
     expect(main).toHaveAttribute('tabindex', '-1');
+  });
+});
+
+describe('Route authentication guard', () => {
+  beforeEach(() => {
+    act(() => {
+      useAuthStore.getState().logout();
+    });
+  });
+
+  afterEach(() => {
+    act(() => {
+      useAuthStore.getState().logout();
+    });
+  });
+
+  it.each([
+    '/',
+    '/console/repositories',
+    '/console/browse',
+    '/console/usage',
+    '/console/policy-studio',
+    '/admin',
+    '/repositories',
+    '/repositories/repo-1',
+    '/artifacts',
+    '/admin/users',
+    '/settings/tokens',
+    '/settings/policies',
+    '/profile',
+  ])(
+    'redirects anonymous access on private route %s to /login preserving destination',
+    async privatePath => {
+      const view = renderRoute(privatePath);
+
+      expect(
+        await screen.findByRole('heading', {
+          name: /Sign in to Hodei Artifacts/i,
+        })
+      ).toBeInTheDocument();
+      expect(screen.getByTestId('current-pathname')).toHaveTextContent(
+        '/login'
+      );
+      expect(screen.getByTestId('redirect-from')).toHaveTextContent(
+        privatePath
+      );
+
+      view.unmount();
+    }
+  );
+
+  it('keeps /login accessible without a session and preserves public 404 catch-all', async () => {
+    const loginView = renderRoute('/login');
+    expect(
+      await screen.findByRole('heading', {
+        name: /Sign in to Hodei Artifacts/i,
+      })
+    ).toBeInTheDocument();
+    expect(screen.getByTestId('current-pathname')).toHaveTextContent('/login');
+    loginView.unmount();
+
+    const notFoundView = renderRoute('/non-existent-route');
+    expect(screen.getByTestId('current-pathname')).toHaveTextContent(
+      '/non-existent-route'
+    );
+    expect(
+      screen.queryByRole('heading', { name: /Sign in to Hodei Artifacts/i })
+    ).not.toBeInTheDocument();
+    notFoundView.unmount();
   });
 });

@@ -1,8 +1,24 @@
+import { useEffect } from 'react';
 import { Outlet } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { Header } from '@/components/layout/Header';
 import { NotificationProvider } from '@/components/providers/NotificationProvider';
+import { attachQueryClientSessionIsolation } from '@/shared/lib/react-query';
+import {
+  selectPrincipalSessionKey,
+  useAuthStore,
+} from '@/shared/stores/auth.store';
 
 const MainLayout = () => {
+  const queryClient = useQueryClient();
+  const session = useAuthStore(selectPrincipalSessionKey);
+
+  // Ensure whatever QueryClient is mounted (singleton in app or custom client
+  // in tests) clears and cancels queries on auth session epoch changes.
+  useEffect(() => {
+    return attachQueryClientSessionIsolation(queryClient);
+  }, [queryClient]);
+
   return (
     <div className="min-h-screen bg-[var(--hodei-canvas)] text-[var(--hodei-text)] transition-colors">
       <a
@@ -17,7 +33,7 @@ const MainLayout = () => {
         tabIndex={-1}
         className="container mx-auto px-4 py-6 sm:px-6 focus:outline-none"
       >
-        <Outlet />
+        <Outlet key={session} />
       </main>
       <NotificationProvider />
     </div>

@@ -2,6 +2,7 @@ import type {
   AxiosInstance,
   AxiosRequestConfig,
   AxiosResponse,
+  GenericAbortSignal,
   InternalAxiosRequestConfig,
 } from 'axios';
 import axios from 'axios';
@@ -12,6 +13,81 @@ import type { ApiError } from '@/shared/types';
 const BASE_URL =
   import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api';
 
+type SessionStampedRequestConfig = InternalAxiosRequestConfig & {
+  _sessionEpoch?: number;
+  _hadAuthToken?: boolean;
+};
+
+type RedirectHandler = (path: string) => void;
+
+const defaultRedirectHandler: RedirectHandler = path => {
+  if (typeof window !== 'undefined' && window.location.pathname !== path) {
+    window.location.assign(path);
+  }
+};
+
+let redirectHandler: RedirectHandler = defaultRedirectHandler;
+
+/**
+ * Overrides the navigation callback triggered when an active session receives
+ * an HTTP 401. Intended for tests that verify redirects without triggering
+ * jsdom navigation warnings.
+ */
+export const setApiRedirectHandler = (handler?: RedirectHandler): void => {
+  redirectHandler = handler ?? defaultRedirectHandler;
+};
+
+let activeSessionEpoch = useAuthStore.getState().sessionEpoch;
+let activeSessionController = new AbortController();
+let lastHandledUnauthorizedEpoch: number | null = null;
+
+useAuthStore.subscribe(nextState => {
+  if (nextState.sessionEpoch !== activeSessionEpoch) {
+    const previousController = activeSessionController;
+    activeSessionEpoch = nextState.sessionEpoch;
+    activeSessionController = new AbortController();
+    previousController.abort(
+      new axios.CanceledError('Session changed while request was in flight')
+    );
+  }
+});
+
+const mergeAbortSignals = (
+  sessionSignal: AbortSignal,
+  callerSignal?: GenericAbortSignal
+): AbortSignal => {
+  if (!callerSignal) {
+    return sessionSignal;
+  }
+
+  if (
+    callerSignal instanceof AbortSignal &&
+    typeof AbortSignal !== 'undefined' &&
+    typeof AbortSignal.any === 'function'
+  ) {
+    return AbortSignal.any([sessionSignal, callerSignal]);
+  }
+
+  const combined = new AbortController();
+  const forwardAbort = () => {
+    if (!combined.signal.aborted) {
+      combined.abort();
+    }
+  };
+
+  if (sessionSignal.aborted || callerSignal.aborted) {
+    forwardAbort();
+    return combined.signal;
+  }
+
+  sessionSignal.addEventListener('abort', forwardAbort, { once: true });
+  if (typeof callerSignal.addEventListener === 'function') {
+    callerSignal.addEventListener('abort', forwardAbort);
+  }
+
+  return combined.signal;
+};
+
 // Create axios instance
 const apiClient: AxiosInstance = axios.create({
   baseURL: BASE_URL,
@@ -21,30 +97,65 @@ const apiClient: AxiosInstance = axios.create({
   },
 });
 
-// Request interceptor to add auth token
+// Request interceptor to add auth token and stamp the active session epoch
 apiClient.interceptors.request.use(
   (config: InternalAxiosRequestConfig): InternalAxiosRequestConfig => {
-    const { token } = useAuthStore.getState();
+    const stamped = config as SessionStampedRequestConfig;
+    const { token, sessionEpoch } = useAuthStore.getState();
+
+    stamped._sessionEpoch = sessionEpoch;
+    stamped._hadAuthToken = Boolean(token);
+    stamped.signal = mergeAbortSignals(
+      activeSessionController.signal,
+      stamped.signal
+    );
 
     if (token) {
-      config.headers.Authorization = `Bearer ${token}`;
+      stamped.headers.Authorization = `Bearer ${token}`;
     }
 
-    return config;
+    return stamped;
   },
   error => {
     return Promise.reject(error);
   }
 );
 
-// Response interceptor for error handling
+// Response interceptor for session isolation and structured error handling
 apiClient.interceptors.response.use(
   (response: AxiosResponse) => {
+    const startEpoch = (response.config as SessionStampedRequestConfig)
+      ._sessionEpoch;
+    if (
+      startEpoch !== undefined &&
+      startEpoch !== useAuthStore.getState().sessionEpoch
+    ) {
+      return Promise.reject(
+        new axios.CanceledError('Session changed while request was in flight')
+      );
+    }
     return response;
   },
   error => {
+    const config = (error as { config?: SessionStampedRequestConfig } | null)
+      ?.config;
+    const startEpoch = config?._sessionEpoch;
+    const currentState = useAuthStore.getState();
+
+    // Ignore late responses/errors from a previous session so a stale 401
+    // from session A can never evict session B.
+    if (startEpoch !== undefined && startEpoch !== currentState.sessionEpoch) {
+      return Promise.reject(
+        new axios.CanceledError('Session changed while request was in flight')
+      );
+    }
+
+    if (axios.isCancel(error)) {
+      return Promise.reject(error);
+    }
+
     // Handle network errors
-    if (!error.response) {
+    if (!error?.response) {
       const networkError: ApiError = {
         message: 'Network error. Please check your connection.',
         code: 'NETWORK_ERROR',
@@ -56,48 +167,85 @@ apiClient.interceptors.response.use(
 
     // Handle specific HTTP status codes
     switch (status) {
-      case 401:
-        // Unauthorized - clear auth and redirect to login
-        useAuthStore.getState().logout();
-        window.location.href = '/login';
-        break;
+      case 401: {
+        const hadAuthenticatedSession =
+          currentState.isAuthenticated || Boolean(config?._hadAuthToken);
+        const epochToHandle = startEpoch ?? currentState.sessionEpoch;
 
-      case 403:
-        // Forbidden - redirect to unauthorized page
-        window.location.href = '/unauthorized';
-        return Promise.reject(error);
+        if (
+          hadAuthenticatedSession &&
+          lastHandledUnauthorizedEpoch !== epochToHandle
+        ) {
+          lastHandledUnauthorizedEpoch = epochToHandle;
+          useAuthStore.getState().logout();
+          redirectHandler('/login');
+        }
 
-      case 404:
-        // Not found - redirect to not-found page
-        window.location.href = '/not-found';
-        return Promise.reject(error);
+        const unauthorizedError: ApiError = {
+          status: 401,
+          message: data?.message ?? 'Authentication required.',
+          code: data?.code ?? 'UNAUTHORIZED',
+          details: data?.details,
+        };
+        return Promise.reject(unauthorizedError);
+      }
 
-      case 429:
-        // Rate limited
-        const rateLimitError: ApiError = {
+      case 403: {
+        // Reject with a typed ApiError; never navigate to a non-existent /unauthorized route
+        const forbiddenError: ApiError = {
+          status: 403,
           message:
-            data?.message || 'Too many requests. Please try again later.',
+            data?.message ??
+            'You do not have permission to perform this action.',
+          code: data?.code ?? 'FORBIDDEN',
+          details: data?.details,
+        };
+        return Promise.reject(forbiddenError);
+      }
+
+      case 404: {
+        const notFoundError: ApiError = {
+          status: 404,
+          message: data?.message ?? 'The requested resource was not found.',
+          code: data?.code ?? 'NOT_FOUND',
+          details: data?.details,
+        };
+        return Promise.reject(notFoundError);
+      }
+
+      case 429: {
+        const rateLimitError: ApiError = {
+          status: 429,
+          message:
+            data?.message ?? 'Too many requests. Please try again later.',
           code: 'RATE_LIMITED',
           details: data?.details,
         };
         return Promise.reject(rateLimitError);
+      }
 
-      case 500:
-        // Server error - redirect to server-error page
-        window.location.href = '/server-error';
-        return Promise.reject(error);
+      default: {
+        if (typeof status === 'number' && status >= 500) {
+          const serverError: ApiError = {
+            status,
+            message:
+              data?.message ??
+              'A server error occurred. Please try again later.',
+            code: data?.code ?? 'SERVER_ERROR',
+            details: data?.details,
+          };
+          return Promise.reject(serverError);
+        }
 
-      default:
-        // Generic error
         const genericError: ApiError = {
-          message: data?.message || 'An unexpected error occurred.',
-          code: data?.code || 'UNKNOWN_ERROR',
+          status,
+          message: data?.message ?? 'An unexpected error occurred.',
+          code: data?.code ?? 'UNKNOWN_ERROR',
           details: data?.details,
         };
         return Promise.reject(genericError);
+      }
     }
-
-    return Promise.reject(error);
   }
 );
 
