@@ -217,6 +217,16 @@ impl GraphClient {
 
     /// Runs one DQL query and returns its JSON answer.
     pub async fn execute_dql(&self, query: &str) -> Result<DqlResponse, GraphClientError> {
+        let json = self.execute_dql_typed::<serde_json::Value>(query).await?;
+        Ok(DqlResponse { json })
+    }
+
+    /// Runs one read-only DQL query and deserializes the JSON payload directly
+    /// into `T`, avoiding an intermediate `serde_json::Value` tree allocation.
+    pub async fn execute_dql_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        query: &str,
+    ) -> Result<T, GraphClientError> {
         let request = api::Request {
             query: query.to_owned(),
             read_only: true,
@@ -234,13 +244,10 @@ impl GraphClient {
                 source: status,
             })?;
         let inner = response.into_inner();
-        let json = serde_json::from_slice::<serde_json::Value>(&inner.json).map_err(|error| {
-            GraphClientError::Request {
-                phase: "query-json",
-                source: tonic::Status::internal(error.to_string()),
-            }
-        })?;
-        Ok(DqlResponse { json })
+        serde_json::from_slice::<T>(&inner.json).map_err(|error| GraphClientError::Request {
+            phase: "query-json",
+            source: tonic::Status::internal(error.to_string()),
+        })
     }
 
     /// Reports the version tag of the server.

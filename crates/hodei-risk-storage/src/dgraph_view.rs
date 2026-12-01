@@ -364,32 +364,167 @@ pub async fn walk_impact_dgraph(
 /// counterpart of [`crate::blast_radius`], with the same shape and the
 /// same semantics.
 ///
-/// It reads through [`walk_impact_dgraph`], so the walk is the bounded
-/// one: every hop is expanded at the server with the account and the
-/// asserted status as filters, and it accounts itself against `limits`.
-/// The difference with the reference is the fail-closed contract of the
-/// native engine: a walk that hit a bound is NOT a blast radius, and it
-/// is refused with an error instead of being returned as complete.
+/// Uses a fused DQL root query (`AffectedBy`, level-0 `Contains`/`DependsOn`,
+/// and nested `DeployedAs`) followed by a bounded BFS fallback over
+/// `DependsOn` levels when transitive components exist. Every stage accounts
+/// its edges and far nodes separately in [`WalkBudget`] and refuses
+/// fail-closed if any bound is hit.
 pub async fn blast_radius_dgraph(
     graph: &DgraphGraphStore,
     tenant: &Hrn,
     vulnerability: &Hrn,
     limits: &GraphReadLimits,
 ) -> Result<hodei_risk::case::BlastRadius, RiskError> {
+    use hodei_evidence_storage::dgraph::graph::ImpactEdge;
     use hodei_risk::case::{BlastRadius, SubjectDepth};
 
-    let walk = walk_impact_dgraph(graph, tenant, vulnerability, limits).await?;
-    if walk.trace.incomplete {
+    let mut budget = WalkBudget::new(*limits);
+    budget.round_trip();
+    let include_level0 = limits.max_depth > 0 && !budget.stopped();
+    let first = budget.edges_remaining() + 1;
+    let root = graph
+        .expand_impact_root(tenant, vulnerability, include_level0, first)
+        .await
+        .map_err(|error| RiskError::Unavailable(error.to_string()))?;
+
+    budget.admit_edges(root.affected_edges.len());
+    budget.admit_nodes(root.affected_far_nodes);
+
+    let mut affected: Vec<String> = Vec::with_capacity(root.affected_edges.len());
+    let mut affected_components: BTreeSet<String> = BTreeSet::new();
+    for edge in &root.affected_edges {
+        if Hrn::from_string(&edge.from).is_some() {
+            affected.push(edge.from.clone());
+        }
+        affected_components.insert(edge.from.clone());
+    }
+
+    let mut containers: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut levels: BTreeMap<String, usize> = BTreeMap::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut deployment_edges: BTreeMap<(String, String), ImpactEdge> = BTreeMap::new();
+    let mut deployment_far_keys: BTreeSet<String> = BTreeSet::new();
+
+    for component in &affected {
+        levels.insert(component.clone(), 0);
+    }
+
+    let mut level: Vec<String> = affected;
+    let mut depth = 0usize;
+    let mut prefetched_level0 = include_level0.then_some((
+        root.level0_edges,
+        root.level0_far_nodes,
+        root.deployment_edges,
+        root.deployment_far_keys,
+    ));
+
+    while !level.is_empty() {
+        if !budget.may_expand() {
+            budget.leave_frontier(level.len());
+            break;
+        }
+        budget.hop();
+
+        let (edges, far_nodes, lvl_dep_edges, lvl_dep_keys) =
+            if let Some(prefetched) = prefetched_level0.take() {
+                prefetched
+            } else {
+                budget.round_trip();
+                let first = budget.edges_remaining() + 1;
+                let expanded = graph
+                    .expand_impact_level(tenant, &level, first)
+                    .await
+                    .map_err(|error| RiskError::Unavailable(error.to_string()))?;
+                (
+                    expanded.edges,
+                    expanded.far_nodes,
+                    expanded.deployment_edges,
+                    expanded.deployment_far_keys,
+                )
+            };
+
+        budget.admit_edges(edges.len());
+        budget.admit_nodes(far_nodes);
+
+        for dep_edge in lvl_dep_edges {
+            deployment_edges
+                .entry((dep_edge.from.clone(), dep_edge.to.clone()))
+                .or_insert(dep_edge);
+        }
+        for key in lvl_dep_keys {
+            deployment_far_keys.insert(key);
+        }
+
+        let mut containers_of: Vec<String> = Vec::new();
+        let mut next_level: Vec<String> = Vec::new();
+        for edge in &edges {
+            if edge.relation == RelationType::Contains {
+                containers_of.push(edge.from.clone());
+            }
+        }
+        for edge in &edges {
+            if edge.relation == RelationType::DependsOn && seen.insert(edge.from.clone()) {
+                levels.insert(edge.from.clone(), depth + 1);
+                next_level.push(edge.from.clone());
+            }
+        }
+        for node in &level {
+            for container in &containers_of {
+                if container == node {
+                    continue;
+                }
+                containers
+                    .entry(node.clone())
+                    .or_default()
+                    .push(container.clone());
+            }
+        }
+
+        level = next_level;
+        depth += 1;
+    }
+
+    let mut artefact_ids: BTreeSet<String> = BTreeSet::new();
+    for artefact in containers.values().flatten() {
+        artefact_ids.insert(artefact.clone());
+    }
+    let mut artifacts: BTreeMap<String, usize> = BTreeMap::new();
+    for artefact in &artefact_ids {
+        artifacts.insert(artefact.clone(), usize::MAX);
+    }
+    for (component, owners) in &containers {
+        let component_level = levels.get(component).copied().unwrap_or(0);
+        for owner in owners {
+            if let Some(entry) = artifacts.get_mut(owner) {
+                *entry = (*entry).min(component_level + 1);
+            }
+        }
+    }
+
+    let mut deployments: BTreeSet<String> = BTreeSet::new();
+    if !artefact_ids.is_empty() {
+        let kept_dep_edges: Vec<&ImpactEdge> = deployment_edges
+            .values()
+            .filter(|edge| artefact_ids.contains(&edge.from))
+            .collect();
+        budget.admit_edges(kept_dep_edges.len());
+        budget.admit_nodes(deployment_far_keys.len());
+        for edge in kept_dep_edges {
+            deployments.insert(edge.to.clone());
+        }
+    }
+
+    let trace = budget.trace();
+    if trace.incomplete {
         return Err(RiskError::Unavailable(format!(
             "the blast radius walk hit its bounds ({:?}): a partial radius is not an answer",
-            walk.trace.reasons
+            trace.reasons
         )));
     }
 
-    let affected_deployments: Vec<String> = walk.deployments.iter().cloned().collect();
+    let affected_deployments: Vec<String> = deployments.into_iter().collect();
     // The artifacts come out of the map already sorted by subject.
-    let depths: Vec<SubjectDepth> = walk
-        .artifacts
+    let depths: Vec<SubjectDepth> = artifacts
         .iter()
         .map(|(subject, depth)| SubjectDepth {
             subject: subject.clone(),
@@ -399,9 +534,9 @@ pub async fn blast_radius_dgraph(
         .collect();
 
     Ok(BlastRadius {
-        affected_subjects: walk.artifacts.keys().cloned().collect(),
+        affected_subjects: artifacts.keys().cloned().collect(),
         affected_deployments,
-        affected_components: walk.affected_components.iter().cloned().collect(),
+        affected_components: affected_components.into_iter().collect(),
         depths,
     })
 }

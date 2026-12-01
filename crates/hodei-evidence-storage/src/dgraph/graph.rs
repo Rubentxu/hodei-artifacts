@@ -54,7 +54,7 @@
 //! emitted in one branch per combination of the ends' presence. The
 //! branch the server picks is always the one whose references bind.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -71,6 +71,7 @@ use hodei_graph_client::{
     GraphClient, GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction, dql_string,
 };
 use kernel::Hrn;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 /// The Dgraph type of graph node records.
@@ -1497,6 +1498,374 @@ fn frontier_expansion_query(
     )
 }
 
+/// Minimal edge projection returned by fused blast-radius queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImpactEdge {
+    pub relation: RelationType,
+    pub from: String,
+    pub to: String,
+}
+
+/// Result of a fused root blast-radius expansion (`AffectedBy` + optional
+/// level-0 `Contains`/`DependsOn` + nested `DeployedAs`), keeping per-stage
+/// edge and far-node counts separate for `WalkBudget` accounting.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ImpactRootExpansion {
+    pub affected_edges: Vec<ImpactEdge>,
+    pub affected_far_nodes: usize,
+    pub level0_edges: Vec<ImpactEdge>,
+    pub level0_far_nodes: usize,
+    pub deployment_edges: Vec<ImpactEdge>,
+    pub deployment_far_keys: Vec<String>,
+}
+
+/// Result of a fused multi-level BFS hop (`Contains`/`DependsOn` + nested
+/// `DeployedAs`) for one `DependsOn` frontier.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ImpactLevelExpansion {
+    pub edges: Vec<ImpactEdge>,
+    pub far_nodes: usize,
+    pub deployment_edges: Vec<ImpactEdge>,
+    pub deployment_far_keys: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum OneOrMany<T> {
+    One(T),
+    Many(Vec<T>),
+}
+
+impl<T> OneOrMany<T> {
+    fn into_vec(self) -> Vec<T> {
+        match self {
+            Self::One(item) => vec![item],
+            Self::Many(items) => items,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImpactUidNode {
+    #[serde(default)]
+    uid: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImpactDeploymentEdgeWire {
+    #[serde(rename = "hodei.graph.rel.to_hrn", default)]
+    to_hrn: Option<String>,
+    #[serde(default)]
+    target: Option<OneOrMany<ImpactUidNode>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImpactSourceNodeWire {
+    #[serde(default)]
+    uid: Option<String>,
+    #[serde(default)]
+    dep: Vec<ImpactDeploymentEdgeWire>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImpactUpEdgeWire {
+    #[serde(rename = "hodei.graph.rel.type", default)]
+    rel_type: Option<String>,
+    #[serde(rename = "hodei.graph.rel.from_hrn", default)]
+    from_hrn: Option<String>,
+    #[serde(default)]
+    src: Vec<ImpactSourceNodeWire>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImpactComponentNodeWire {
+    #[serde(default)]
+    uid: Option<String>,
+    #[serde(default)]
+    up: Vec<ImpactUpEdgeWire>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImpactAffectedEdgeWire {
+    #[serde(rename = "hodei.graph.rel.from_hrn", default)]
+    from_hrn: Option<String>,
+    #[serde(default)]
+    comp: Vec<ImpactComponentNodeWire>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImpactRootRowWire {
+    #[serde(default)]
+    aff: Vec<ImpactAffectedEdgeWire>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImpactRootWire {
+    #[serde(default)]
+    q: Vec<ImpactRootRowWire>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImpactLevelRowWire {
+    #[serde(rename = "hodei.graph.node.key", default)]
+    key: Option<String>,
+    #[serde(default)]
+    up: Vec<ImpactUpEdgeWire>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ImpactLevelWire {
+    #[serde(default)]
+    q: Vec<ImpactLevelRowWire>,
+}
+
+/// Builds the fused DQL query for the blast-radius root hop.
+///
+/// The type filter is placed first inside each relation `@filter` so Dgraph
+/// short-circuits non-matching edges (for instance `contains` edges on
+/// artifacts when probing `deployed_as`) without scanning status or tenant
+/// predicates on discarded edges. Far nodes project only `uid` (already held
+/// in memory by Dgraph after `@filter`) instead of full node predicates.
+fn impact_root_query(
+    tenant: &str,
+    projection: &str,
+    vuln_key: &str,
+    include_level0: bool,
+    first_per_node: usize,
+) -> String {
+    let tenant_lit = dql_string(tenant);
+    let proj_lit = dql_string(projection);
+    let status_lit = dql_string(STATUS_ASSERTED);
+    let key_lit = dql_string(vuln_key);
+    let node_filter =
+        format!("eq(hodei.graph.node.tenant, {tenant_lit}) AND eq(hodei.graph.projection, {proj_lit})");
+    let aff_filter = format!(
+        "eq(hodei.graph.rel.type, {aff}) AND eq(hodei.graph.rel.status, {status_lit}) AND eq(hodei.graph.rel.tenant, {tenant_lit})",
+        aff = dql_string(RelationType::AffectedBy.as_str()),
+    );
+    if !include_level0 {
+        return format!(
+            "{{ q(func: eq(hodei.graph.node.key, [{key_lit}])) @filter({node_filter}) {{\n\
+               aff: ~hodei.graph.to (first: {first_per_node}) @filter({aff_filter}) {{\n\
+                 hodei.graph.rel.from_hrn\n\
+                 comp: ~hodei.graph.out @filter({node_filter}) {{ uid }}\n\
+               }}\n\
+            }} }}"
+        );
+    }
+    let up_filter = format!(
+        "eq(hodei.graph.rel.type, [{contains}, {depends}]) AND eq(hodei.graph.rel.status, {status_lit}) AND eq(hodei.graph.rel.tenant, {tenant_lit})",
+        contains = dql_string(RelationType::Contains.as_str()),
+        depends = dql_string(RelationType::DependsOn.as_str()),
+    );
+    let dep_filter = format!(
+        "eq(hodei.graph.rel.type, {deployed}) AND eq(hodei.graph.rel.status, {status_lit}) AND eq(hodei.graph.rel.tenant, {tenant_lit})",
+        deployed = dql_string(RelationType::DeployedAs.as_str()),
+    );
+    format!(
+        "{{ q(func: eq(hodei.graph.node.key, [{key_lit}])) @filter({node_filter}) {{\n\
+           aff: ~hodei.graph.to (first: {first_per_node}) @filter({aff_filter}) {{\n\
+             hodei.graph.rel.from_hrn\n\
+             comp: ~hodei.graph.out @filter({node_filter}) {{\n\
+               uid\n\
+               up: ~hodei.graph.to (first: {first_per_node}) @filter({up_filter}) {{\n\
+                 hodei.graph.rel.type\n\
+                 hodei.graph.rel.from_hrn\n\
+                 src: ~hodei.graph.out @filter({node_filter}) {{\n\
+                   uid\n\
+                   dep: hodei.graph.out (first: {first_per_node}) @filter({dep_filter}) {{\n\
+                     hodei.graph.rel.to_hrn\n\
+                     target: hodei.graph.to @filter({node_filter}) {{ uid }}\n\
+                   }}\n\
+                 }}\n\
+               }}\n\
+             }}\n\
+           }}\n\
+        }} }}"
+    )
+}
+
+/// Builds the fused DQL query for a subsequent BFS `DependsOn` level.
+fn impact_level_query(
+    tenant: &str,
+    projection: &str,
+    frontier_keys: &[String],
+    first_per_node: usize,
+) -> String {
+    let tenant_lit = dql_string(tenant);
+    let proj_lit = dql_string(projection);
+    let status_lit = dql_string(STATUS_ASSERTED);
+    let keys_lit = frontier_keys
+        .iter()
+        .map(|key| dql_string(key))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let node_filter =
+        format!("eq(hodei.graph.node.tenant, {tenant_lit}) AND eq(hodei.graph.projection, {proj_lit})");
+    let up_filter = format!(
+        "eq(hodei.graph.rel.type, [{contains}, {depends}]) AND eq(hodei.graph.rel.status, {status_lit}) AND eq(hodei.graph.rel.tenant, {tenant_lit})",
+        contains = dql_string(RelationType::Contains.as_str()),
+        depends = dql_string(RelationType::DependsOn.as_str()),
+    );
+    let dep_filter = format!(
+        "eq(hodei.graph.rel.type, {deployed}) AND eq(hodei.graph.rel.status, {status_lit}) AND eq(hodei.graph.rel.tenant, {tenant_lit})",
+        deployed = dql_string(RelationType::DeployedAs.as_str()),
+    );
+    format!(
+        "{{ q(func: eq(hodei.graph.node.key, [{keys_lit}])) @filter({node_filter}) {{\n\
+           hodei.graph.node.key\n\
+           up: ~hodei.graph.to (first: {first_per_node}) @filter({up_filter}) {{\n\
+             hodei.graph.rel.type\n\
+             hodei.graph.rel.from_hrn\n\
+             src: ~hodei.graph.out @filter({node_filter}) {{\n\
+               uid\n\
+               dep: hodei.graph.out (first: {first_per_node}) @filter({dep_filter}) {{\n\
+                 hodei.graph.rel.to_hrn\n\
+                 target: hodei.graph.to @filter({node_filter}) {{ uid }}\n\
+               }}\n\
+             }}\n\
+           }}\n\
+        }} }}"
+    )
+}
+
+fn collect_up_edges(
+    parent_hrn: &str,
+    up_rows: Vec<ImpactUpEdgeWire>,
+    edges: &mut BTreeMap<(String, String, String), ImpactEdge>,
+    far_uids: &mut BTreeSet<String>,
+    deployment_edges: &mut BTreeMap<(String, String), ImpactEdge>,
+    deployment_far_uids: &mut BTreeSet<String>,
+) {
+    for up in up_rows {
+        let parsed = up
+            .rel_type
+            .as_deref()
+            .and_then(RelationType::parse)
+            .zip(up.from_hrn);
+        let container_from = if let Some((relation, from)) = parsed {
+            let is_container = relation == RelationType::Contains && from != parent_hrn;
+            let container = is_container.then(|| from.clone());
+            let key = (
+                relation.as_str().to_owned(),
+                from.clone(),
+                parent_hrn.to_owned(),
+            );
+            edges.entry(key).or_insert(ImpactEdge {
+                relation,
+                from,
+                to: parent_hrn.to_owned(),
+            });
+            container
+        } else {
+            None
+        };
+        for src in up.src {
+            if let Some(uid) = src.uid.filter(|u| !u.is_empty()) {
+                far_uids.insert(uid);
+            }
+            if let Some(ref artifact_hrn) = container_from {
+                for dep in src.dep {
+                    if let Some(to) = dep.to_hrn {
+                        deployment_edges
+                            .entry((artifact_hrn.clone(), to.clone()))
+                            .or_insert(ImpactEdge {
+                                relation: RelationType::DeployedAs,
+                                from: artifact_hrn.clone(),
+                                to,
+                            });
+                    }
+                    if let Some(targets) = dep.target {
+                        for target in targets.into_vec() {
+                            if let Some(uid) = target.uid.filter(|u| !u.is_empty()) {
+                                deployment_far_uids.insert(uid);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn decode_impact_root(vulnerability_hrn: &str, wire: ImpactRootWire) -> ImpactRootExpansion {
+    let mut affected_edges: BTreeMap<(String, String), ImpactEdge> = BTreeMap::new();
+    let mut affected_far_uids: BTreeSet<String> = BTreeSet::new();
+    let mut level0_edges: BTreeMap<(String, String, String), ImpactEdge> = BTreeMap::new();
+    let mut level0_far_uids: BTreeSet<String> = BTreeSet::new();
+    let mut deployment_edges: BTreeMap<(String, String), ImpactEdge> = BTreeMap::new();
+    let mut deployment_far_uids: BTreeSet<String> = BTreeSet::new();
+
+    for root in wire.q {
+        for aff in root.aff {
+            let Some(component_hrn) = aff.from_hrn else {
+                continue;
+            };
+            affected_edges
+                .entry((component_hrn.clone(), vulnerability_hrn.to_owned()))
+                .or_insert(ImpactEdge {
+                    relation: RelationType::AffectedBy,
+                    from: component_hrn.clone(),
+                    to: vulnerability_hrn.to_owned(),
+                });
+            for comp in aff.comp {
+                if let Some(uid) = comp.uid.filter(|u| !u.is_empty()) {
+                    affected_far_uids.insert(uid);
+                }
+                collect_up_edges(
+                    &component_hrn,
+                    comp.up,
+                    &mut level0_edges,
+                    &mut level0_far_uids,
+                    &mut deployment_edges,
+                    &mut deployment_far_uids,
+                );
+            }
+        }
+    }
+
+    ImpactRootExpansion {
+        affected_edges: affected_edges.into_values().collect(),
+        affected_far_nodes: affected_far_uids.len(),
+        level0_edges: level0_edges.into_values().collect(),
+        level0_far_nodes: level0_far_uids.len(),
+        deployment_edges: deployment_edges.into_values().collect(),
+        deployment_far_keys: deployment_far_uids.into_iter().collect(),
+    }
+}
+
+fn decode_impact_level(wire: ImpactLevelWire) -> ImpactLevelExpansion {
+    let mut edges: BTreeMap<(String, String, String), ImpactEdge> = BTreeMap::new();
+    let mut far_uids: BTreeSet<String> = BTreeSet::new();
+    let mut deployment_edges: BTreeMap<(String, String), ImpactEdge> = BTreeMap::new();
+    let mut deployment_far_uids: BTreeSet<String> = BTreeSet::new();
+
+    for row in wire.q {
+        let Some(parent_hrn) = row
+            .key
+            .as_deref()
+            .and_then(|k| k.rsplit_once('|').map(|(_, hrn)| hrn))
+        else {
+            continue;
+        };
+        collect_up_edges(
+            parent_hrn,
+            row.up,
+            &mut edges,
+            &mut far_uids,
+            &mut deployment_edges,
+            &mut deployment_far_uids,
+        );
+    }
+
+    ImpactLevelExpansion {
+        edges: edges.into_values().collect(),
+        far_nodes: far_uids.len(),
+        deployment_edges: deployment_edges.into_values().collect(),
+        deployment_far_keys: deployment_far_uids.into_iter().collect(),
+    }
+}
+
 impl DgraphGraphStore {
     /// One hop of a bounded walk, expanded at the server.
     ///
@@ -1582,6 +1951,69 @@ impl DgraphGraphStore {
             relations.into_values().collect(),
             far.into_values().collect(),
         ))
+    }
+
+    /// Fused root expansion for the direct blast-radius walk: resolves
+    /// `AffectedBy` components, and when `include_level0` is true also expands
+    /// level-0 `Contains`/`DependsOn` and nested `DeployedAs` in one DQL round
+    /// trip with minimal predicate projection.
+    pub async fn expand_impact_root(
+        &self,
+        tenant: &Hrn,
+        vulnerability: &Hrn,
+        include_level0: bool,
+        first_per_node: usize,
+    ) -> Result<ImpactRootExpansion, GraphError> {
+        if first_per_node == 0 {
+            return Ok(ImpactRootExpansion::default());
+        }
+        let tenant_text = tenant.to_string();
+        let vulnerability_text = vulnerability.to_string();
+        let vuln_key = self.node_key_scoped(&tenant_text, &vulnerability_text);
+        let query = impact_root_query(
+            &tenant_text,
+            &self.projection,
+            &vuln_key,
+            include_level0,
+            first_per_node,
+        );
+        let wire: ImpactRootWire = self
+            .client
+            .execute_dql_typed(&query)
+            .await
+            .map_err(|error| GraphError::Unavailable(error.to_string()))?;
+        Ok(decode_impact_root(&vulnerability_text, wire))
+    }
+
+    /// Fused BFS level expansion for multi-level `DependsOn` hops: resolves
+    /// `Contains`/`DependsOn` for all frontier node HRNs plus nested
+    /// `DeployedAs` on discovered containing artifacts in one DQL round trip.
+    pub async fn expand_impact_level(
+        &self,
+        tenant: &Hrn,
+        frontier_hrns: &[String],
+        first_per_node: usize,
+    ) -> Result<ImpactLevelExpansion, GraphError> {
+        if frontier_hrns.is_empty() || first_per_node == 0 {
+            return Ok(ImpactLevelExpansion::default());
+        }
+        let tenant_text = tenant.to_string();
+        let frontier_keys: Vec<String> = frontier_hrns
+            .iter()
+            .map(|hrn| self.node_key_scoped(&tenant_text, hrn))
+            .collect();
+        let query = impact_level_query(
+            &tenant_text,
+            &self.projection,
+            &frontier_keys,
+            first_per_node,
+        );
+        let wire: ImpactLevelWire = self
+            .client
+            .execute_dql_typed(&query)
+            .await
+            .map_err(|error| GraphError::Unavailable(error.to_string()))?;
+        Ok(decode_impact_level(wire))
     }
 
     /// A node of this projection by its identity, whatever kind it is.
@@ -2236,5 +2668,79 @@ mod tests {
             blocks.contains("uid(n0) <hodei.graph.out> _:r0 ."),
             "a pre-existing source is linked by uid to the co-created relation: {blocks}"
         );
+    }
+
+    #[test]
+    fn impact_root_query_omits_level0_when_disabled_and_includes_filters_when_enabled() {
+        let shallow = impact_root_query("t1", ACTIVE_PROJECTION, "t1|v1", false, 5);
+        assert!(shallow.contains("aff: ~hodei.graph.to (first: 5)"));
+        assert!(!shallow.contains("up: ~hodei.graph.to"));
+        assert!(shallow.contains("eq(hodei.graph.node.tenant, \"t1\")"));
+        assert!(shallow.contains("eq(hodei.graph.projection, \"graph\")"));
+        assert!(shallow.contains("eq(hodei.graph.rel.status, \"asserted\")"));
+
+        let fused = impact_root_query("t1", ACTIVE_PROJECTION, "t1|v1", true, 522);
+        assert!(fused.contains("aff: ~hodei.graph.to (first: 522)"));
+        assert!(fused.contains("up: ~hodei.graph.to (first: 522)"));
+        assert!(fused.contains("dep: hodei.graph.out (first: 522)"));
+        assert!(!fused.contains("hodei.graph.node.attributes"));
+        assert!(!fused.contains("hodei.graph.rel.observed_at"));
+    }
+
+    #[test]
+    fn decode_impact_root_deduplicates_edges_and_accepts_scalar_or_array_targets() {
+        let json = r#"{
+          "q": [{
+            "aff": [{
+              "hodei.graph.rel.from_hrn": "c0",
+              "comp": [{
+                "uid": "0x10",
+                "up": [
+                  {
+                    "hodei.graph.rel.type": "contains",
+                    "hodei.graph.rel.from_hrn": "a0",
+                    "src": [{
+                      "uid": "0x20",
+                      "dep": [{
+                        "hodei.graph.rel.to_hrn": "d0",
+                        "target": { "uid": "0x30" }
+                      }]
+                    }]
+                  },
+                  {
+                    "hodei.graph.rel.type": "contains",
+                    "hodei.graph.rel.from_hrn": "a1",
+                    "src": [{
+                      "uid": "0x21",
+                      "dep": [{
+                        "hodei.graph.rel.to_hrn": "d0",
+                        "target": [{ "uid": "0x30" }]
+                      }]
+                    }]
+                  },
+                  {
+                    "hodei.graph.rel.type": "depends_on",
+                    "hodei.graph.rel.from_hrn": "c1",
+                    "src": [{
+                      "uid": "0x22",
+                      "dep": [{
+                        "hodei.graph.rel.to_hrn": "ignored-dep",
+                        "target": { "uid": "0x31" }
+                      }]
+                    }]
+                  }
+                ]
+              }]
+            }]
+          }]
+        }"#;
+        let wire: ImpactRootWire = serde_json::from_str(json).expect("wire parses");
+        let decoded = decode_impact_root("v0", wire);
+        assert_eq!(decoded.affected_edges.len(), 1);
+        assert_eq!(decoded.affected_far_nodes, 1);
+        assert_eq!(decoded.level0_edges.len(), 3);
+        assert_eq!(decoded.level0_far_nodes, 3);
+        assert_eq!(decoded.deployment_edges.len(), 2);
+        assert_eq!(decoded.deployment_far_keys, vec!["0x30".to_owned()]);
     }
 }
