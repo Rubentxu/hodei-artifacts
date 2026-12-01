@@ -1170,6 +1170,124 @@ fn a_signed_upload_is_not_taken_for_two_distributions() {
     assert_eq!(json_of(&page)["versions"], json!(["1.0"]));
 }
 
+/// HSP-338: metadata budget is enforced separately from payload bytes, and an
+/// aborted mid-flight upload leaves no orphan staging file or partial entry.
+#[test]
+fn upload_budget_separates_metadata_from_payload_and_cleans_aborted_staging() {
+    let deployment = Deployment::new();
+    deployment.seed_pypi(&[("pypi-hosted", Value::Null)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let service = deployment.start(&[
+        ("HODEI_SERVER__MAX_BODY_SIZE", "65536"),
+        ("HODEI_UPLOAD_BUDGET__MAX_METADATA_BYTES", "4096"),
+    ]);
+    let port = service.port;
+    let dir = deployment.directory.path();
+
+    // 1. Small wheel with an 8 KiB metadata field exceeds the 4 KiB metadata
+    // budget even though total size is well below the 64 KiB payload cap -> 413.
+    let wheel = support::a_wheel("metapkg", "1.0", None);
+    let hash = the_sha256(&wheel);
+    let mut big_meta = format!(
+        "--{BOUNDARY}\r\n\
+         Content-Disposition: form-data; name=\"description\"\r\n\r\n{}\r\n",
+        "m".repeat(8192)
+    )
+    .into_bytes();
+    big_meta.extend_from_slice(&the_upload(
+        "metapkg",
+        "1.0",
+        "metapkg-1.0-py3-none-any.whl",
+        &wheel,
+        &hash,
+    ));
+    let refused = upload(dir, port, "pypi-hosted", &token, big_meta);
+    assert_eq!(refused.status, 413, "{}", text_of(&refused));
+
+    // 2. Mid-flight client disconnect after streaming 16 KiB of a wheel:
+    // staging must be cleaned up automatically and no partial package published.
+    let declared_len = 48 * 1024usize;
+    let partial_prefix = format!(
+        "--{BOUNDARY}\r\n\
+         Content-Disposition: form-data; name=\":action\"\r\n\r\nfile_upload\r\n\
+         --{BOUNDARY}\r\n\
+         Content-Disposition: form-data; name=\"protocol_version\"\r\n\r\n1\r\n\
+         --{BOUNDARY}\r\n\
+         Content-Disposition: form-data; name=\"name\"\r\n\r\nabortpkg\r\n\
+         --{BOUNDARY}\r\n\
+         Content-Disposition: form-data; name=\"version\"\r\n\r\n1.0\r\n\
+         --{BOUNDARY}\r\n\
+         Content-Disposition: form-data; name=\"content\"; filename=\"abortpkg-1.0-py3-none-any.whl\"\r\n\
+         Content-Type: application/octet-stream\r\n\r\n"
+    );
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("tcp connect");
+    let headers = format!(
+        "POST /pypi/pypi-hosted/ HTTP/1.1\r\n\
+         Host: 127.0.0.1:{port}\r\n\
+         Authorization: Bearer {token}\r\n\
+         Content-Type: multipart/form-data; boundary={BOUNDARY}\r\n\
+         Content-Length: {declared_len}\r\n\r\n"
+    );
+    stream.write_all(headers.as_bytes()).unwrap();
+    stream.write_all(partial_prefix.as_bytes()).unwrap();
+    stream.write_all(&vec![0x5Au8; 16 * 1024]).unwrap();
+    stream.flush().unwrap();
+    // Wait briefly so the server opens the staging file and writes chunks, then drop socket.
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let _ = stream.shutdown(Shutdown::Both);
+    drop(stream);
+
+    // Wait briefly for server connection teardown and RAII drop cleanup.
+    let mut cleaned = false;
+    for _ in 0..40 {
+        let count = std::fs::read_dir(&deployment.staging)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        if count == 0 {
+            cleaned = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        cleaned,
+        "aborted PyPI upload left orphan files in {}",
+        deployment.staging.display()
+    );
+
+    // Neither rejected nor aborted project was published.
+    let index = call(
+        dir,
+        port,
+        "GET",
+        "/pypi/pypi-hosted/simple/",
+        &token,
+        &[],
+        None,
+    );
+    assert_eq!(index.status, 200);
+    assert!(!text_of(&index).contains("metapkg"), "{}", text_of(&index));
+    assert!(!text_of(&index).contains("abortpkg"), "{}", text_of(&index));
+
+    // A subsequent valid wheel (24 KiB) still succeeds cleanly.
+    let ok_wheel = support::a_big_wheel("okpkg", "1.0", None, 24 * 1024);
+    let ok_hash = the_sha256(&ok_wheel);
+    let ok = upload(
+        dir,
+        port,
+        "pypi-hosted",
+        &token,
+        the_upload(
+            "okpkg",
+            "1.0",
+            "okpkg-1.0-py3-none-any.whl",
+            &ok_wheel,
+            &ok_hash,
+        ),
+    );
+    assert_eq!(ok.status, 200, "{}", text_of(&ok));
+}
+
 /// The pages of an upstream: the JSON one and the HTML one.
 type Pages = HashMap<String, (Vec<u8>, Vec<u8>)>;
 

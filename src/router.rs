@@ -440,7 +440,9 @@ fn raw_routes(app_state: AppState) -> Router {
         )
         // The npm registry surface. It is read raw as well: the name of a
         // scoped package arrives as `@scope%2fname` and only the protocol
-        // grammar may decode it.
+        // grammar may decode it. Body limits (payload, metadata, and global
+        // in-flight memory/concurrency) are enforced directly by the handler
+        // through `app_state.upload_budget`.
         .route(
             "/npm/{*target}",
             axum::routing::get(crate::handlers::npm::handle)
@@ -461,16 +463,13 @@ fn raw_routes(app_state: AppState) -> Router {
                 // Any other method gets the same error as the rest.
                 .fallback(crate::handlers::pypi::handle)
                 // The default limit of `axum` is 2 MiB, and a distribution
-                // does not fit in 2 MiB. The limit that applies is the
-                // configured one, and it is enforced in two layers: the
-                // transport caps the whole body --the `multipart` envelope
-                // included-- and the handler caps the bytes of the file.
-                // Without the transport cap, an envelope with gigantic
-                // headers would pile up in memory with no limit.
+                // does not fit in 2 MiB. The transport caps the whole
+                // multipart envelope (`max_payload_bytes + max_metadata_bytes +
+                // envelope slack`), while the handler enforces payload and
+                // metadata caps separately and streams the distribution file
+                // directly into CAS staging.
                 .layer(axum::extract::DefaultBodyLimit::max(
-                    app_state
-                        .max_body_size
-                        .saturating_add(MULTIPART_ENVELOPE_SLACK),
+                    app_state.upload_budget.pypi_transport_limit(),
                 )),
         )
         // The Cargo sparse registry: `GET config.json`, the deterministic

@@ -273,6 +273,9 @@ pub struct AppState {
     /// service that accepts a body of any size is a service whose memory
     /// use depends on who is calling.
     pub(crate) max_body_size: usize,
+    /// Per-request and global memory/concurrency budget for npm and PyPI
+    /// package uploads (HSP-338).
+    pub(crate) upload_budget: Arc<crate::upload_budget::UploadBudget>,
     /// The clock and the identifier generator the security trail uses.
     ///
     /// They are seams: the production wiring reads the machine, and a test
@@ -406,6 +409,9 @@ impl AppState {
                 std::collections::HashMap::new(),
             )),
             max_body_size: 10 * 1024 * 1024,
+            upload_budget: Arc::new(crate::upload_budget::UploadBudget::for_body_limit(
+                10 * 1024 * 1024,
+            )),
             identity,
             admin_authenticator_configured: true,
             admin_authorizer_configured: true,
@@ -493,6 +499,9 @@ impl AppState {
                 std::collections::HashMap::new(),
             )),
             max_body_size: 10 * 1024 * 1024,
+            upload_budget: Arc::new(crate::upload_budget::UploadBudget::for_body_limit(
+                10 * 1024 * 1024,
+            )),
             identity: Identity::system(),
             admin_authenticator_configured: false,
             admin_authorizer_configured: false,
@@ -804,6 +813,13 @@ impl AppState {
     /// The largest content this service accepts.
     pub fn with_body_limit(mut self, limit: usize) -> Self {
         self.max_body_size = limit;
+        self.upload_budget = Arc::new(self.upload_budget.with_payload_limit(limit));
+        self
+    }
+
+    /// Set the package upload memory and concurrency budget (HSP-338).
+    pub fn with_upload_budget(mut self, budget: crate::upload_budget::UploadBudget) -> Self {
+        self.upload_budget = Arc::new(budget);
         self
     }
 

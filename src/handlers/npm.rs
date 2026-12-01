@@ -37,6 +37,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine as _;
+use futures_util::StreamExt;
 use hodei_authz::VerifiedContext;
 use hodei_catalog::{
     CatalogError, PackageCoordinates, Precondition, Publication, RepositoryDescriptor,
@@ -44,7 +45,8 @@ use hodei_catalog::{
     npm::{self, NpmConfig, NpmError, PackageName, Route},
 };
 use hodei_evidence::domain::content::ContentDigest;
-use serde_json::{Map, Value, json};
+use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde_json::{Map, Number, Value, json};
 use sha2::{Digest, Sha512};
 
 use crate::app_state::AppState;
@@ -58,6 +60,7 @@ use crate::resolution::{
     the_blob_error, the_catalog, the_content_store, the_context, the_current_asset, the_decision,
     the_publication_error, the_repository_in, write_content,
 };
+use crate::upload_budget::{UploadBudget, UploadBudgetRefusal, UploadLease};
 
 /// How many times a packument write that loses the race to another
 /// is retried.
@@ -75,6 +78,8 @@ pub enum Failure {
     Raw(RawApiError),
     /// An error from the npm protocol.
     Npm(NpmError),
+    /// Refusal from the global upload memory/concurrency budget.
+    Budget(UploadBudgetRefusal),
     /// A status and a reason.
     Plain(StatusCode, String),
 }
@@ -88,6 +93,12 @@ impl From<RawApiError> for Failure {
 impl From<NpmError> for Failure {
     fn from(error: NpmError) -> Self {
         Self::Npm(error)
+    }
+}
+
+impl From<UploadBudgetRefusal> for Failure {
+    fn from(error: UploadBudgetRefusal) -> Self {
+        Self::Budget(error)
     }
 }
 
@@ -159,7 +170,25 @@ impl Failure {
                 };
                 (status, error.message())
             }
+            Self::Budget(refusal) => match refusal {
+                UploadBudgetRefusal::ExceedsBudget => {
+                    (StatusCode::PAYLOAD_TOO_LARGE, refusal.to_string())
+                }
+                UploadBudgetRefusal::Saturated { .. } => {
+                    (StatusCode::SERVICE_UNAVAILABLE, refusal.to_string())
+                }
+            },
             Self::Plain(status, message) => (*status, message.clone()),
+        }
+    }
+
+    fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::Raw(error) => error.the_retry_after(),
+            Self::Budget(UploadBudgetRefusal::Saturated { retry_after_secs }) => {
+                Some(*retry_after_secs)
+            }
+            _ => None,
         }
     }
 }
@@ -171,8 +200,7 @@ impl IntoResponse for Failure {
         // The advice on when to come back travels with the refusal for
         // saturation, in this surface as well: the verdict is a single
         // one, and the header is not a detail of the raw transport.
-        if let Self::Raw(error) = &self
-            && let Some(seconds) = error.the_retry_after()
+        if let Some(seconds) = self.retry_after_secs()
             && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
         {
             response.headers_mut().insert(header::RETRY_AFTER, value);
@@ -644,15 +672,760 @@ fn written_response(name: &PackageName, written: &Written, correlation: &str) ->
     )
 }
 
-/// The body of a write, with a cap.
+fn declared_content_length(headers: &HeaderMap) -> Option<usize> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<usize>().ok())
+}
+
+/// Reads an npm write request body under both per-request wire limits and the
+/// global [`UploadBudget`].
 ///
-/// An `npm publish` carries the tarball in base64 inside the JSON: the cap is that
-/// of the content plus the 4/3 of the base64 and a margin for the `package.json`.
-async fn read_body(state: &AppState, request: Request<Body>) -> Result<bytes::Bytes, Failure> {
-    let limit = state.max_body_size / 3 * 4 + 1024 * 1024 + 1024;
-    axum::body::to_bytes(request.into_body(), limit)
-        .await
-        .map_err(|_| RawApiError::PayloadTooLarge.into())
+/// Permits are acquired once up front (deadlock-free single-phase reservation):
+/// - When `Content-Length` is known, the exact peak memory estimate is reserved.
+/// - When `Content-Length` is absent (chunked transfer), a bounded conservative
+///   reservation is acquired up front and shrunk back to actual usage at EOF.
+///
+/// Dropping the returned [`UploadLease`] on error or cancellation releases every
+/// permit immediately.
+async fn read_budgeted_body(
+    budget: &UploadBudget,
+    request: Request<Body>,
+    wire_limit: usize,
+    include_decode_headroom: bool,
+) -> Result<(Vec<u8>, UploadLease), Failure> {
+    let content_length = declared_content_length(request.headers());
+    if let Some(length) = content_length
+        && length > wire_limit
+    {
+        return Err(RawApiError::PayloadTooLarge.into());
+    }
+
+    let needed = match content_length {
+        Some(length) if include_decode_headroom => budget.npm_peak_memory_estimate(length),
+        Some(length) => length,
+        None if include_decode_headroom => budget
+            .npm_peak_memory_estimate(wire_limit)
+            .min(budget.max_in_flight_bytes()),
+        None => wire_limit.min(budget.max_in_flight_bytes()),
+    };
+    let mut lease = budget.acquire(needed).await?;
+
+    let mut body = Vec::with_capacity(content_length.unwrap_or(0).min(wire_limit));
+    let mut stream = request.into_body().into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| RawApiError::BadRequest("the body could not be read"))?;
+        let next_len = body.len().saturating_add(chunk.len());
+        if next_len > wire_limit {
+            return Err(RawApiError::PayloadTooLarge.into());
+        }
+        if content_length.is_none() {
+            let required = if include_decode_headroom {
+                budget.npm_peak_memory_estimate(next_len)
+            } else {
+                next_len
+            };
+            if required > lease.reserved_bytes() {
+                return Err(UploadBudgetRefusal::ExceedsBudget.into());
+            }
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    if content_length.is_none() {
+        let actual_need = if include_decode_headroom {
+            budget.npm_peak_memory_estimate(body.len())
+        } else {
+            body.len()
+        };
+        let excess = lease.reserved_bytes().saturating_sub(actual_need);
+        lease.release_bytes(excess);
+    }
+
+    Ok((body, lease))
+}
+
+/// Decoded attachment payload extracted zero-copy from `_attachments.<file>.data`.
+enum DecodedAttachmentData {
+    Missing,
+    TooLarge,
+    InvalidBase64 { encoded_len: usize },
+    Valid { bytes: Vec<u8>, encoded_len: usize },
+}
+
+struct ParsedAttachment {
+    file: String,
+    data: DecodedAttachmentData,
+    length: Option<u64>,
+}
+
+enum ParsedAttachments {
+    Absent,
+    One(ParsedAttachment),
+    TooMany,
+}
+
+struct MetadataBudget {
+    used: usize,
+    limit: usize,
+    overflowed: bool,
+}
+
+impl MetadataBudget {
+    fn charge(&mut self, bytes: usize) -> bool {
+        self.used = self.used.saturating_add(bytes);
+        if self.used > self.limit {
+            self.overflowed = true;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+struct BoundedValueSeed<'a> {
+    budget: &'a mut MetadataBudget,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedValueSeed<'_> {
+    type Value = Value;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for BoundedValueSeed<'_> {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a JSON value within the metadata budget")
+    }
+
+    fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+        if !self.budget.charge(5) {
+            return Err(E::custom("metadata budget exceeded"));
+        }
+        Ok(Value::Bool(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        if !self.budget.charge(8) {
+            return Err(E::custom("metadata budget exceeded"));
+        }
+        Ok(Value::Number(Number::from(value)))
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        if !self.budget.charge(8) {
+            return Err(E::custom("metadata budget exceeded"));
+        }
+        Ok(Value::Number(Number::from(value)))
+    }
+
+    fn visit_f64<E: de::Error>(self, value: f64) -> Result<Self::Value, E> {
+        if !self.budget.charge(8) {
+            return Err(E::custom("metadata budget exceeded"));
+        }
+        Ok(Number::from_f64(value)
+            .map(Value::Number)
+            .unwrap_or(Value::Null))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        if !self.budget.charge(value.len().saturating_add(2)) {
+            return Err(E::custom("metadata budget exceeded"));
+        }
+        Ok(Value::String(value.to_string()))
+    }
+
+    fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+        if !self.budget.charge(value.len().saturating_add(2)) {
+            return Err(E::custom("metadata budget exceeded"));
+        }
+        Ok(Value::String(value))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        if !self.budget.charge(4) {
+            return Err(E::custom("metadata budget exceeded"));
+        }
+        Ok(Value::Null)
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.visit_unit()
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element_seed(BoundedValueSeed {
+            budget: self.budget,
+        })? {
+            if !self.budget.charge(1) {
+                return Err(de::Error::custom("metadata budget exceeded"));
+            }
+            items.push(item);
+        }
+        Ok(Value::Array(items))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut object = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if !self.budget.charge(key.len().saturating_add(3)) {
+                return Err(de::Error::custom("metadata budget exceeded"));
+            }
+            let value = map.next_value_seed(BoundedValueSeed {
+                budget: self.budget,
+            })?;
+            object.insert(key, value);
+        }
+        Ok(Value::Object(object))
+    }
+}
+
+struct Base64DataSeed {
+    max_payload_bytes: usize,
+    max_base64_len: usize,
+}
+
+impl Base64DataSeed {
+    fn decode_slice(&self, encoded: &str) -> DecodedAttachmentData {
+        let encoded_len = encoded.len();
+        if encoded_len > self.max_base64_len {
+            return DecodedAttachmentData::TooLarge;
+        }
+        match base64::engine::general_purpose::STANDARD.decode(encoded) {
+            Ok(bytes) if bytes.len() > self.max_payload_bytes => DecodedAttachmentData::TooLarge,
+            Ok(bytes) => DecodedAttachmentData::Valid { bytes, encoded_len },
+            Err(_) => DecodedAttachmentData::InvalidBase64 { encoded_len },
+        }
+    }
+}
+
+impl<'de> DeserializeSeed<'de> for Base64DataSeed {
+    type Value = DecodedAttachmentData;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for Base64DataSeed {
+    type Value = DecodedAttachmentData;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a base64 string attachment payload")
+    }
+
+    /// Zero-copy hot path: decodes directly from the raw HTTP buffer without
+    /// allocating an intermediate base64 `String`.
+    fn visit_borrowed_str<E: de::Error>(self, value: &'de str) -> Result<Self::Value, E> {
+        Ok(self.decode_slice(value))
+    }
+
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(self.decode_slice(value))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(DecodedAttachmentData::Missing)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(DecodedAttachmentData::Missing)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(DecodedAttachmentData::Missing)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(DecodedAttachmentData::Missing)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(DecodedAttachmentData::Missing)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(DecodedAttachmentData::Missing)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(DecodedAttachmentData::Missing)
+    }
+}
+
+struct OptionalU64Seed;
+
+impl<'de> DeserializeSeed<'de> for OptionalU64Seed {
+    type Value = Option<u64>;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for OptionalU64Seed {
+    type Value = Option<u64>;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an optional u64 length")
+    }
+
+    fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(Some(value))
+    }
+
+    fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(u64::try_from(value).ok())
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(None)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        Ok(None)
+    }
+}
+
+struct AttachmentEntrySeed {
+    max_payload_bytes: usize,
+    max_base64_len: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for AttachmentEntrySeed {
+    type Value = (DecodedAttachmentData, Option<u64>);
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for AttachmentEntrySeed {
+    type Value = (DecodedAttachmentData, Option<u64>);
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("an npm attachment object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut data = DecodedAttachmentData::Missing;
+        let mut length = None;
+        while let Some(key) = map.next_key::<String>()? {
+            match key.as_str() {
+                "data" => {
+                    data = map.next_value_seed(Base64DataSeed {
+                        max_payload_bytes: self.max_payload_bytes,
+                        max_base64_len: self.max_base64_len,
+                    })?;
+                }
+                "length" => {
+                    length = map.next_value_seed(OptionalU64Seed)?;
+                }
+                _ => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                }
+            }
+        }
+        Ok((data, length))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok((DecodedAttachmentData::Missing, None))
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok((DecodedAttachmentData::Missing, None))
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok((DecodedAttachmentData::Missing, None))
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok((DecodedAttachmentData::Missing, None))
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok((DecodedAttachmentData::Missing, None))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok((DecodedAttachmentData::Missing, None))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok((DecodedAttachmentData::Missing, None))
+    }
+}
+
+struct AttachmentsSeed<'a> {
+    budget: &'a mut MetadataBudget,
+    max_payload_bytes: usize,
+    max_base64_len: usize,
+}
+
+impl<'de> DeserializeSeed<'de> for AttachmentsSeed<'_> {
+    type Value = ParsedAttachments;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for AttachmentsSeed<'_> {
+    type Value = ParsedAttachments;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the npm _attachments map")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut parsed = ParsedAttachments::Absent;
+        while let Some(file) = map.next_key::<String>()? {
+            if !self.budget.charge(file.len().saturating_add(4)) {
+                return Err(de::Error::custom("metadata budget exceeded"));
+            }
+            match parsed {
+                ParsedAttachments::Absent => {
+                    let (data, length) = map.next_value_seed(AttachmentEntrySeed {
+                        max_payload_bytes: self.max_payload_bytes,
+                        max_base64_len: self.max_base64_len,
+                    })?;
+                    parsed = ParsedAttachments::One(ParsedAttachment { file, data, length });
+                }
+                ParsedAttachments::One(_) | ParsedAttachments::TooMany => {
+                    let _ = map.next_value::<IgnoredAny>()?;
+                    parsed = ParsedAttachments::TooMany;
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        Ok(ParsedAttachments::Absent)
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        Ok(ParsedAttachments::Absent)
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        Ok(ParsedAttachments::Absent)
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        Ok(ParsedAttachments::Absent)
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        Ok(ParsedAttachments::Absent)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        Ok(ParsedAttachments::Absent)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        Ok(ParsedAttachments::Absent)
+    }
+}
+
+struct TopLevelSeed<'a> {
+    budget: &'a mut MetadataBudget,
+    max_payload_bytes: usize,
+    max_base64_len: usize,
+    not_an_object: &'a mut bool,
+}
+
+impl<'de> DeserializeSeed<'de> for TopLevelSeed<'_> {
+    type Value = (Map<String, Value>, ParsedAttachments);
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for TopLevelSeed<'_> {
+    type Value = (Map<String, Value>, ParsedAttachments);
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("a top-level npm JSON object")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let mut object = Map::new();
+        let mut attachments = ParsedAttachments::Absent;
+        while let Some(key) = map.next_key::<String>()? {
+            if !self.budget.charge(key.len().saturating_add(3)) {
+                return Err(de::Error::custom("metadata budget exceeded"));
+            }
+            if key == "_attachments" {
+                attachments = map.next_value_seed(AttachmentsSeed {
+                    budget: self.budget,
+                    max_payload_bytes: self.max_payload_bytes,
+                    max_base64_len: self.max_base64_len,
+                })?;
+            } else {
+                let value = map.next_value_seed(BoundedValueSeed {
+                    budget: self.budget,
+                })?;
+                object.insert(key, value);
+            }
+        }
+        Ok((object, attachments))
+    }
+
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<Self::Value, E> {
+        *self.not_an_object = true;
+        Err(E::custom("not an object"))
+    }
+
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<Self::Value, E> {
+        *self.not_an_object = true;
+        Err(E::custom("not an object"))
+    }
+
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<Self::Value, E> {
+        *self.not_an_object = true;
+        Err(E::custom("not an object"))
+    }
+
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<Self::Value, E> {
+        *self.not_an_object = true;
+        Err(E::custom("not an object"))
+    }
+
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<Self::Value, E> {
+        *self.not_an_object = true;
+        Err(E::custom("not an object"))
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        *self.not_an_object = true;
+        Err(E::custom("not an object"))
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        while seq.next_element::<IgnoredAny>()?.is_some() {}
+        *self.not_an_object = true;
+        Err(de::Error::custom("not an object"))
+    }
+}
+
+/// Parses an npm `PUT /{name}` body while separating metadata bytes from decoded
+/// tarball bytes and decoding `_attachments.<file>.data` zero-copy from `&[u8]`.
+fn parse_npm_update(
+    expected: &PackageName,
+    body: &[u8],
+    budget: &UploadBudget,
+) -> Result<npm::Update, Failure> {
+    let max_metadata_bytes = budget.max_metadata_bytes();
+    let max_payload_bytes = budget.max_payload_bytes();
+    let max_base64_len = budget.npm_max_base64_len();
+
+    let mut metadata_budget = MetadataBudget {
+        used: 0,
+        limit: max_metadata_bytes,
+        overflowed: false,
+    };
+    let mut not_an_object = false;
+    let mut deserializer = serde_json::Deserializer::from_slice(body);
+    let parsed = TopLevelSeed {
+        budget: &mut metadata_budget,
+        max_payload_bytes,
+        max_base64_len,
+        not_an_object: &mut not_an_object,
+    }
+    .deserialize(&mut deserializer);
+
+    let (object, attachments) = match parsed {
+        Ok(pair) => {
+            if deserializer.end().is_err() {
+                return Err(NpmError::InvalidDocument("the body is not a JSON document").into());
+            }
+            pair
+        }
+        Err(_) if metadata_budget.overflowed => return Err(RawApiError::PayloadTooLarge.into()),
+        Err(_) if not_an_object => {
+            return Err(NpmError::InvalidDocument("the body is not a JSON object").into());
+        }
+        Err(_) => return Err(NpmError::InvalidDocument("the body is not a JSON document").into()),
+    };
+
+    let declared = object
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(NpmError::InvalidDocument("the document has no name"))?;
+    if declared != expected.full() {
+        return Err(
+            NpmError::InvalidDocument("the document is for another package than the path").into(),
+        );
+    }
+
+    let document = npm::Document {
+        name: expected.clone(),
+        value: object,
+    };
+
+    let attachment = match attachments {
+        ParsedAttachments::Absent => {
+            if body.len() > max_metadata_bytes {
+                return Err(RawApiError::PayloadTooLarge.into());
+            }
+            return Ok(npm::Update::Metadata(Box::new(document)));
+        }
+        ParsedAttachments::TooMany => {
+            return Err(
+                NpmError::InvalidDocument("a publication carries exactly one tarball").into(),
+            );
+        }
+        ParsedAttachments::One(attachment) => attachment,
+    };
+
+    let versions = document
+        .value
+        .get("versions")
+        .and_then(Value::as_object)
+        .ok_or(NpmError::InvalidDocument("the document has no versions"))?;
+    if versions.len() != 1 {
+        return Err(NpmError::InvalidDocument("a publication carries exactly one version").into());
+    }
+    let (version, manifest) = versions.iter().next().expect("one version");
+    npm::valid_version(version)?;
+    let Value::Object(manifest) = manifest else {
+        return Err(NpmError::InvalidDocument("the version is not an object").into());
+    };
+    if manifest.get("name").and_then(Value::as_str) != Some(expected.full())
+        || manifest.get("version").and_then(Value::as_str) != Some(version.as_str())
+    {
+        return Err(NpmError::InvalidDocument(
+            "the version does not say the name and version it is published under",
+        )
+        .into());
+    }
+
+    // `libnpmpublish` calls the attachment `{full name}-{version}.tgz`
+    // (`@acme/widget-1.0.0.tgz` if scoped); the registry stores it as
+    // `{base}-{version}.tgz`. Both forms are accepted and the second is stored.
+    let basename = expected.tarball_file(version);
+    if attachment.file != basename
+        && attachment.file != format!("{}-{version}.tgz", expected.full())
+    {
+        return Err(
+            NpmError::InvalidDocument("the tarball is not called {name}-{version}.tgz").into(),
+        );
+    }
+
+    let (bytes, encoded_len) = match attachment.data {
+        DecodedAttachmentData::Missing => {
+            return Err(NpmError::InvalidDocument("the tarball has no data").into());
+        }
+        DecodedAttachmentData::TooLarge => return Err(RawApiError::PayloadTooLarge.into()),
+        DecodedAttachmentData::InvalidBase64 { encoded_len } => {
+            if body.len().saturating_sub(encoded_len) > max_metadata_bytes {
+                return Err(RawApiError::PayloadTooLarge.into());
+            }
+            return Err(NpmError::InvalidDocument("the tarball is not base64").into());
+        }
+        DecodedAttachmentData::Valid { bytes, encoded_len } => (bytes, encoded_len),
+    };
+
+    // Enforce the metadata ceiling on the wire bytes outside the base64
+    // attachment payload too (catches whitespace/formatting bloat).
+    if body.len().saturating_sub(encoded_len) > max_metadata_bytes {
+        return Err(RawApiError::PayloadTooLarge.into());
+    }
+    if bytes.is_empty() {
+        return Err(NpmError::InvalidDocument("the tarball is empty").into());
+    }
+    if let Some(length) = attachment.length
+        && length != bytes.len() as u64
+    {
+        return Err(NpmError::InvalidDocument("the tarball is not as long as it says").into());
+    }
+
+    let tags = match document.value.get("dist-tags").and_then(Value::as_object) {
+        Some(tags) => {
+            let mut chosen = Vec::new();
+            for (tag, target) in tags {
+                npm::valid_tag(tag)?;
+                if target.as_str() != Some(version.as_str()) {
+                    return Err(NpmError::InvalidTag(
+                        "a publication only tags the version it publishes",
+                    )
+                    .into());
+                }
+                chosen.push(tag.clone());
+            }
+            if chosen.is_empty() {
+                vec![npm::LATEST.to_string()]
+            } else {
+                chosen
+            }
+        }
+        None => vec![npm::LATEST.to_string()],
+    };
+
+    let version = version.clone();
+    let manifest = manifest.clone();
+    Ok(npm::Update::Publish(Box::new(npm::NewVersion {
+        name: expected.clone(),
+        version,
+        manifest,
+        tags,
+        attachment: npm::Attachment {
+            file: basename,
+            bytes,
+        },
+        document,
+    })))
 }
 
 /// The repository's scope policy: applies to every write of a
@@ -687,17 +1460,26 @@ async fn put_packument(
     // Publishing requires the strict rules for new names.
     let name = PackageName::parse(route_name.full(), true)?;
     the_scope_gate(repository, &name)?;
-    let body = read_body(state, request).await?;
-    let update = npm::parse_update(&name, &body, &|encoded| {
-        base64::engine::general_purpose::STANDARD
-            .decode(encoded)
-            .ok()
-    })?;
+    let (body, mut lease) = read_budgeted_body(
+        &state.upload_budget,
+        request,
+        state.upload_budget.npm_wire_limit(),
+        true,
+    )
+    .await?;
+    let wire_len = body.len();
+    let update = parse_npm_update(&name, &body, &state.upload_budget)?;
+    // Free the raw JSON+base64 wire buffer immediately after parsing and return
+    // its permits to waiting uploads.
+    drop(body);
+    lease.release_bytes(wire_len);
+
     match update {
         npm::Update::Publish(new) => {
-            publish_version(state, context, repository, &name, &new, correlation).await
+            publish_version(state, context, repository, &name, *new, lease, correlation).await
         }
         npm::Update::Metadata(document) => {
+            lease.release_bytes(usize::MAX);
             the_freeze_gate(state, context, repository, &name, true, correlation)?;
             let outcome = update_packument(
                 state,
@@ -731,17 +1513,19 @@ async fn publish_version(
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,
     name: &PackageName,
-    new: &npm::NewVersion,
+    mut new: npm::NewVersion,
+    mut lease: UploadLease,
     correlation: &str,
 ) -> Result<Response, Failure> {
-    let bytes = &new.attachment.bytes;
+    let bytes = std::mem::take(&mut new.attachment.bytes);
+    let decoded_len = bytes.len();
     // What the service knows about the tarball is what it computes, not what the
     // client says: if the client declares otherwise, it is rejected.
     let facts = npm::TarballFacts {
-        shasum: hex_of(&sha1::Sha1::digest(bytes)),
+        shasum: hex_of(&sha1::Sha1::digest(&bytes)),
         integrity: format!(
             "sha512-{}",
-            base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes))
+            base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&bytes))
         ),
     };
     npm::check_declared_dist(&new.manifest, &facts)?;
@@ -782,15 +1566,18 @@ async fn publish_version(
         }
     }
 
-    // 1. The tarball, as immutable content at its own path.
+    // 1. The tarball, as immutable content at its own path. Move the decoded
+    // bytes directly without cloning, then release the remaining byte permits
+    // as soon as the CAS write drops the buffer.
     let WrittenContent { digest, length } = write_content(
         state,
         context.account().as_str(),
-        Body::from(bytes.clone()),
+        Body::from(bytes),
         None,
         None,
     )
     .await?;
+    lease.release_bytes(decoded_len);
     let (_, writer) = the_catalog(state)?;
     let publication = Publication {
         repository: repository.repo_key.clone(),
@@ -835,7 +1622,7 @@ async fn publish_version(
                 at: now.to_string(),
                 correlation: correlation.to_string(),
             };
-            npm::add_version(packument, new, &facts, &origin)?;
+            npm::add_version(packument, &new, &facts, &origin)?;
             Ok(true)
         },
     )
@@ -856,7 +1643,13 @@ async fn put_dist_tag(
     the_write_gate(state, context, repository)?;
     the_scope_gate(repository, name)?;
     the_freeze_gate(state, context, repository, name, true, correlation)?;
-    let body = read_body(state, request).await?;
+    let (body, _lease) = read_budgeted_body(
+        &state.upload_budget,
+        request,
+        state.upload_budget.max_metadata_bytes(),
+        false,
+    )
+    .await?;
     // npm sends the version as a JSON string.
     let version: String = serde_json::from_slice(&body).map_err(|_| {
         NpmError::InvalidDocument("the body has to be a JSON string with a version")
@@ -936,4 +1729,374 @@ fn audit_unpublish(
         AuditResult::Denied,
         correlation,
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::body::{Body, to_bytes};
+    use axum::http::{Method, Request, StatusCode, header};
+    use base64::Engine as _;
+    use bytes::Bytes;
+    use futures_util::stream;
+    use hodei_catalog::RepositoryFormat;
+    use serde_json::{Value, json};
+    use tower::ServiceExt;
+
+    use crate::quota::QuotaLimits;
+    use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+
+    fn publish_doc(name: &str, version: &str, tarball: &[u8]) -> Value {
+        json!({
+            "_id": name,
+            "name": name,
+            "dist-tags": { "latest": version },
+            "versions": {
+                version: {
+                    "name": name,
+                    "version": version,
+                    "_id": format!("{name}@{version}")
+                }
+            },
+            "_attachments": {
+                format!("{name}-{version}.tgz"): {
+                    "content_type": "application/octet-stream",
+                    "data": base64::engine::general_purpose::STANDARD.encode(tarball),
+                    "length": tarball.len()
+                }
+            }
+        })
+    }
+
+    fn npm_put(uri: &str, body: Body, content_length: Option<usize>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(Method::PUT)
+            .uri(uri)
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(len) = content_length {
+            builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+        }
+        builder.body(body).expect("request")
+    }
+
+    #[tokio::test]
+    async fn npm_separates_metadata_limit_from_payload_limit_and_caps_dist_tags() {
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::Npm,
+            "npm-hosted",
+            json!({}),
+            UploadBudgetLimits {
+                max_metadata_bytes: 2 * 1024,
+                max_payload_bytes: 32 * 1024,
+                max_in_flight_bytes: 128 * 1024,
+                max_concurrent_uploads: 4,
+                acquire_timeout: Duration::from_secs(1),
+                retry_after_secs: 2,
+            },
+            QuotaLimits::default(),
+        );
+
+        // 1. Valid 16 KiB tarball with normal metadata -> 201 Created.
+        let tarball = vec![0x4Au8; 16 * 1024];
+        let body = serde_json::to_vec(&publish_doc("widget", "1.0.0", &tarball)).unwrap();
+        let len = body.len();
+        let ok = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/widget",
+                Body::from(body),
+                Some(len),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(ok.status(), StatusCode::CREATED);
+
+        // 2. Small 128 B tarball with 4 KiB metadata (> 2 KiB max_metadata_bytes) -> 413 JSON.
+        let mut big_meta = publish_doc("bigmeta", "1.0.0", &[1u8; 128]);
+        big_meta["description"] = json!("d".repeat(4 * 1024));
+        let body = serde_json::to_vec(&big_meta).unwrap();
+        let len = body.len();
+        let refused = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/bigmeta",
+                Body::from(body),
+                Some(len),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let err_json: Value =
+            serde_json::from_slice(&to_bytes(refused.into_body(), 4096).await.unwrap()).unwrap();
+        assert!(err_json["error"].is_string());
+
+        // 3. Metadata-only update (deprecate) > 2 KiB -> 413 JSON.
+        let big_deprecate = json!({
+            "name": "widget",
+            "versions": { "1.0.0": { "name": "widget", "version": "1.0.0", "deprecated": "x".repeat(4 * 1024) } }
+        });
+        let body = serde_json::to_vec(&big_deprecate).unwrap();
+        let len = body.len();
+        let refused = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/widget",
+                Body::from(body),
+                Some(len),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 4. Dist-tag body > 2 KiB -> 413 JSON (no longer allowed to use payload limit).
+        let big_tag = serde_json::to_vec(&json!("v".repeat(4 * 1024))).unwrap();
+        let len = big_tag.len();
+        let refused = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/-/package/widget/dist-tags/beta",
+                Body::from(big_tag),
+                Some(len),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // 5. Decoded tarball > 32 KiB max_payload_bytes -> 413 JSON.
+        let too_big = vec![0x99u8; 36 * 1024];
+        let body = serde_json::to_vec(&publish_doc("toobig", "1.0.0", &too_big)).unwrap();
+        let len = body.len();
+        let refused = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/toobig",
+                Body::from(body),
+                Some(len),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+        // Budget fully restored.
+        assert_eq!(harness.state.upload_budget.available_slots(), 4);
+        assert_eq!(harness.state.upload_budget.available_bytes(), 128 * 1024);
+    }
+
+    #[tokio::test]
+    async fn npm_global_memory_budget_saturation_exceeds_and_cancellation_release() {
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::Npm,
+            "npm-hosted",
+            json!({}),
+            UploadBudgetLimits {
+                max_metadata_bytes: 4 * 1024,
+                max_payload_bytes: 64 * 1024,
+                max_in_flight_bytes: 40 * 1024,
+                max_concurrent_uploads: 4,
+                acquire_timeout: Duration::ZERO,
+                retry_after_secs: 3,
+            },
+            QuotaLimits::default(),
+        );
+
+        // 1. Single upload whose peak memory exceeds entire 40 KiB global budget -> 413 immediately.
+        let huge_for_global = vec![0x12u8; 25 * 1024]; // ~33 KiB base64 + 25 KiB decoded > 40 KiB
+        let body = serde_json::to_vec(&publish_doc("exceeds", "1.0.0", &huge_for_global)).unwrap();
+        let len = body.len();
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/exceeds",
+                Body::from(body),
+                Some(len),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(harness.state.upload_budget.available_bytes(), 40 * 1024);
+
+        // 2. Start a streaming npm upload reserving ~30 KiB and pause mid-body.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let paused_body = Body::from_stream(stream::poll_fn(move |cx| rx.poll_recv(cx)));
+        let declared_wire = 16 * 1024; // peak estimate ~28 KiB <= 40 KiB
+        let router1 = harness.router.clone();
+        let in_flight = tokio::spawn(async move {
+            router1
+                .oneshot(npm_put(
+                    "/npm/npm-hosted/inflight",
+                    paused_body,
+                    Some(declared_wire),
+                ))
+                .await
+        });
+
+        tx.send(Ok(Bytes::from_static(b"{\"name\":\"inflight\"")))
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if harness.state.upload_budget.available_bytes() < 40 * 1024 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(harness.state.upload_budget.available_bytes() < 20 * 1024);
+
+        // 3. Concurrent upload needing ~24 KiB fails closed with 503 + Retry-After: 3.
+        let second = vec![0x34u8; 10 * 1024];
+        let body2 = serde_json::to_vec(&publish_doc("second", "1.0.0", &second)).unwrap();
+        let len2 = body2.len();
+        let saturated = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/second",
+                Body::from(body2),
+                Some(len2),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(saturated.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            saturated
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("3")
+        );
+
+        // 4. Cancel in-flight upload -> all byte permits and slot released immediately.
+        in_flight.abort();
+        let _ = in_flight.await;
+        drop(tx);
+        assert_eq!(harness.state.upload_budget.available_bytes(), 40 * 1024);
+        assert_eq!(harness.state.upload_budget.available_slots(), 4);
+        assert_eq!(harness.catalog.asset_count(), 0);
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+
+        // 5. Chunked upload (no Content-Length) succeeds and releases full budget.
+        let chunked_bytes = serde_json::to_vec(&publish_doc("chunked", "1.0.0", &second)).unwrap();
+        let ok = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/chunked",
+                Body::from(chunked_bytes),
+                None,
+            ))
+            .await
+            .expect("response");
+        assert_eq!(ok.status(), StatusCode::CREATED);
+        assert_eq!(harness.state.upload_budget.available_bytes(), 40 * 1024);
+        assert_eq!(harness.state.upload_budget.available_slots(), 4);
+    }
+
+    #[tokio::test]
+    async fn npm_preserves_scope_digest_freeze_and_immutability_gates() {
+        // Scope gate + digest mismatch + immutability.
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::Npm,
+            "npm-scoped",
+            json!({ "npm": { "scopes": ["@acme"] } }),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        );
+        let tarball = b"hello npm tarball".to_vec();
+
+        // Scope refused -> 403.
+        let bad_scope = serde_json::to_vec(&publish_doc("@other/pkg", "1.0.0", &tarball)).unwrap();
+        let len = bad_scope.len();
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-scoped/@other%2fpkg",
+                Body::from(bad_scope),
+                Some(len),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(harness.catalog.asset_count(), 0);
+
+        // Bad declared integrity -> 400.
+        let mut bad_dist = publish_doc("@acme/pkg", "1.0.0", &tarball);
+        bad_dist["versions"]["1.0.0"]["dist"] = json!({ "integrity": "sha512-AAAA" });
+        let body = serde_json::to_vec(&bad_dist).unwrap();
+        let len = body.len();
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-scoped/@acme%2fpkg",
+                Body::from(body),
+                Some(len),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(harness.catalog.asset_count(), 0);
+
+        // Valid publish -> 201, duplicate version -> 403.
+        let valid = serde_json::to_vec(&publish_doc("@acme/pkg", "1.0.0", &tarball)).unwrap();
+        let len = valid.len();
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-scoped/@acme%2fpkg",
+                Body::from(valid.clone()),
+                Some(len),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let dup = harness
+            .router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-scoped/@acme%2fpkg",
+                Body::from(valid),
+                Some(len),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(dup.status(), StatusCode::FORBIDDEN);
+
+        // Freeze gate on frozen repository -> 409 Conflict, nothing written.
+        let frozen_harness = UploadTestHarness::new(
+            RepositoryFormat::Npm,
+            "npm-frozen",
+            json!({
+                "freeze": {
+                    "scope": "all",
+                    "reason": "incident"
+                }
+            }),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        );
+        let body = serde_json::to_vec(&publish_doc("pkg", "1.0.0", &tarball)).unwrap();
+        let len = body.len();
+        let frozen = frozen_harness
+            .router
+            .clone()
+            .oneshot(npm_put("/npm/npm-frozen/pkg", Body::from(body), Some(len)))
+            .await
+            .expect("response");
+        assert_eq!(frozen.status(), StatusCode::CONFLICT);
+        assert_eq!(frozen_harness.catalog.asset_count(), 0);
+        assert_eq!(
+            frozen_harness.state.upload_budget.available_bytes(),
+            frozen_harness.state.upload_budget.max_in_flight_bytes()
+        );
+    }
 }

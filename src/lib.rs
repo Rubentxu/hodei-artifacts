@@ -59,6 +59,7 @@ pub mod tiering;
 pub mod time_machine;
 pub mod trust;
 pub mod typosquat;
+pub mod upload_budget;
 
 pub use app_state::AppState;
 pub use bootstrap::{BootstrapConfig, bootstrap};
