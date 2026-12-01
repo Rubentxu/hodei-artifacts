@@ -443,4 +443,234 @@ describe('BrowseView', () => {
       screen.queryByRole('option', { name: 'Helm' })
     ).not.toBeInTheDocument();
   });
+
+  it('allows empty and whitespace-only text to list assets without validation error', async () => {
+    const user = userEvent.setup();
+    const capturedParams: Array<Record<string, string>> = [];
+    server.use(
+      http.get('/api/v1/search', ({ request }) => {
+        const url = new URL(request.url);
+        capturedParams.push(Object.fromEntries(url.searchParams.entries()));
+        return HttpResponse.json({
+          total: 1,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [theHit],
+        });
+      })
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/console/browse?text=%20%20']}>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('requests')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(capturedParams[0]).toEqual({ limit: '20', offset: '0' });
+    expect(capturedParams[0]).not.toHaveProperty('text');
+
+    const textInput = screen.getByLabelText('Text');
+    await user.clear(textInput);
+    await user.type(textInput, '   ');
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(textInput).not.toHaveAttribute('aria-invalid', 'true');
+  });
+
+  it('blocks form submission for 1-2 character text, shows an accessible alert, and clears it when edited', async () => {
+    const user = userEvent.setup();
+    const capturedParams: Array<Record<string, string>> = [];
+    server.use(
+      http.get('/api/v1/search', ({ request }) => {
+        const url = new URL(request.url);
+        capturedParams.push(Object.fromEntries(url.searchParams.entries()));
+        return HttpResponse.json({
+          total: 1,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [theHit],
+        });
+      })
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/console/browse']}>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('requests')).toBeInTheDocument();
+    expect(capturedParams).toHaveLength(1);
+
+    const textInput = screen.getByLabelText('Text');
+    await user.type(textInput, 'ab');
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(/at least 3 characters/i);
+    expect(textInput).toHaveAttribute('aria-invalid', 'true');
+    expect(textInput).toHaveAttribute('aria-describedby', alert.id);
+    expect(capturedParams).toHaveLength(1);
+
+    // Reaching 3 characters clears the validation alert immediately.
+    await user.type(textInput, 'c');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(textInput).not.toHaveAttribute('aria-invalid', 'true');
+
+    // Dropping back to 1 character and submitting blocks again, then clearing removes the alert.
+    await user.clear(textInput);
+    await user.type(textInput, 'a');
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /at least 3 characters/i
+    );
+    expect(capturedParams).toHaveLength(1);
+
+    await user.clear(textInput);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('skips API request on incoming URL with 1-2 char text/q param, shows alert, and keeps input editable', async () => {
+    const user = userEvent.setup();
+    const capturedParams: Array<Record<string, string>> = [];
+    server.use(
+      http.get('/api/v1/search', ({ request }) => {
+        const url = new URL(request.url);
+        capturedParams.push(Object.fromEntries(url.searchParams.entries()));
+        return HttpResponse.json({
+          total: 1,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [theHit],
+        });
+      })
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/search?q=ab']}>
+        <SearchPage />
+      </MemoryRouter>
+    );
+
+    const textInput = screen.getByLabelText('Text');
+    const alert = screen.getByRole('alert');
+    expect(textInput).toHaveValue('ab');
+    expect(textInput).not.toBeDisabled();
+    expect(textInput).toHaveAttribute('aria-invalid', 'true');
+    expect(textInput).toHaveAttribute('aria-describedby', alert.id);
+    expect(alert).toHaveTextContent(/at least 3 characters/i);
+
+    // Confirm no invalid /api/v1/search request was fired.
+    await waitFor(() => {
+      expect(capturedParams).toHaveLength(0);
+    });
+
+    // Completing to 3 characters clears the alert and submits successfully.
+    await user.type(textInput, 'c');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+
+    expect(await screen.findByText('requests')).toBeInTheDocument();
+    expect(capturedParams).toEqual([{ text: 'abc', limit: '20', offset: '0' }]);
+  });
+
+  it('counts Unicode code points rather than UTF-16 code units for the 3-character minimum', async () => {
+    const user = userEvent.setup();
+    const capturedParams: Array<Record<string, string>> = [];
+    server.use(
+      http.get('/api/v1/search', ({ request }) => {
+        const url = new URL(request.url);
+        capturedParams.push(Object.fromEntries(url.searchParams.entries()));
+        return HttpResponse.json({
+          total: 1,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [theHit],
+        });
+      })
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/console/browse']}>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('requests')).toBeInTheDocument();
+    expect(capturedParams).toHaveLength(1);
+
+    // 2 emojis = 4 UTF-16 code units, but only 2 Unicode scalar values -> must be rejected.
+    const textInput = screen.getByLabelText('Text');
+    await user.type(textInput, '😀😁');
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+
+    expect(screen.getByRole('alert')).toHaveTextContent(
+      /at least 3 characters/i
+    );
+    expect(capturedParams).toHaveLength(1);
+
+    // 3 emojis = 3 Unicode scalar values -> must be accepted.
+    await user.type(textInput, '😂');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+
+    await waitFor(() => {
+      expect(capturedParams).toHaveLength(2);
+    });
+    expect(capturedParams[1]).toEqual({
+      text: '😀😁😂',
+      limit: '20',
+      offset: '0',
+    });
+  });
+
+  it('keeps repository, package, and digest filters working when text is empty', async () => {
+    const user = userEvent.setup();
+    const capturedParams: Array<Record<string, string>> = [];
+    server.use(
+      http.get('/api/v1/search', ({ request }) => {
+        const url = new URL(request.url);
+        capturedParams.push(Object.fromEntries(url.searchParams.entries()));
+        return HttpResponse.json({
+          total: 1,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [theHit],
+        });
+      })
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/console/browse']}>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    expect(await screen.findByText('requests')).toBeInTheDocument();
+
+    await user.type(screen.getByLabelText('Repository'), 'libs');
+    await user.type(screen.getByLabelText('Package'), 'requests');
+    await user.type(screen.getByLabelText('Digest'), 'sha256:deadbeef');
+    await user.click(screen.getByRole('button', { name: 'Search' }));
+
+    await waitFor(() => {
+      expect(capturedParams).toHaveLength(2);
+    });
+    expect(capturedParams[1]).toEqual({
+      repository: 'libs',
+      package: 'requests',
+      digest: 'sha256:deadbeef',
+      limit: '20',
+      offset: '0',
+    });
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
 });
