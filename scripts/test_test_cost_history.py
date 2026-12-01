@@ -663,5 +663,305 @@ class RealScriptTests(unittest.TestCase):
         self.assertNotIn("|| true", tail)
 
 
+class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):
+    def _cli(self, args, cwd):
+        return subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), *args],
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+        )
+
+    def test_measure_separates_compile_and_execution_with_cpu_rss_and_skip_as_not_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reports = root / "target" / "reports"
+            reports.mkdir(parents=True)
+
+            self.assertEqual(
+                self._cli(["pipeline-start", "--out-dir", str(reports), "--now-ms", "1000000"], root).returncode,
+                0,
+            )
+
+            # 1) Compile/build phase (build alias normalizes to compile)
+            comp = self._cli(
+                [
+                    "measure",
+                    "--out-dir",
+                    str(reports),
+                    "--stage",
+                    "validate:compile-tests",
+                    "--phase",
+                    "build",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "x = bytearray(8 * 1024 * 1024); print('compiled')",
+                ],
+                root,
+            )
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+
+            # 2) Execution phase with real cargo test summary (including 2 ignored)
+            exe = self._cli(
+                [
+                    "measure",
+                    "--out-dir",
+                    str(reports),
+                    "--stage",
+                    "fast (unit and contract)",
+                    "--phase",
+                    "execution",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "print('test result: ok. 7 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out')",
+                ],
+                root,
+            )
+            self.assertEqual(exe.returncode, 0, exe.stderr)
+
+            # 3) Skipped Dgraph stage via status file (exits 0, MUST be NOT_RUN, never PASSED)
+            skip_file = root / "dgraph-status.txt"
+            skip_file.write_text("NOT_RUN: HODEI_GRAPH_IT_ENDPOINT is not set.\n", encoding="utf-8")
+            skipped_by_file = self._cli(
+                [
+                    "measure",
+                    "--out-dir",
+                    str(reports),
+                    "--stage",
+                    "integration (dgraph):core",
+                    "--phase",
+                    "execution",
+                    "--skip-status-file",
+                    str(skip_file),
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')",
+                ],
+                root,
+            )
+            self.assertEqual(skipped_by_file.returncode, 0, skipped_by_file.stderr)
+
+            # 4) Ignored-only cargo test (0 passed, 3 ignored, exits 0 -> MUST be NOT_RUN)
+            ignored_only = self._cli(
+                [
+                    "measure",
+                    "--out-dir",
+                    str(reports),
+                    "--stage",
+                    "ignored-only-suite",
+                    "--phase",
+                    "execution",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "print('test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out')",
+                ],
+                root,
+            )
+            self.assertEqual(ignored_only.returncode, 0, ignored_only.stderr)
+
+            # 5) Explicit exit 77 skip -> recorded as NOT_RUN
+            exit_77 = self._cli(
+                [
+                    "measure",
+                    "--out-dir",
+                    str(reports),
+                    "--stage",
+                    "compose-smoke",
+                    "--phase",
+                    "execution",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "import sys; print('NOT_RUN: podman missing'); sys.exit(77)",
+                ],
+                root,
+            )
+            self.assertEqual(exit_77.returncode, 77)
+
+            rec = self._cli(
+                [
+                    "record",
+                    "--source-type",
+                    "pipeline",
+                    "--stage",
+                    "pipeline",
+                    "--phase",
+                    "execution",
+                    "--status",
+                    "auto",
+                    "--started-at-file",
+                    str(reports / ".pipeline-start.json"),
+                    "--phases-file",
+                    str(reports / ".pipeline-phases.jsonl"),
+                    "--suite",
+                    "pipeline:full",
+                    "--out-dir",
+                    str(reports),
+                    "--now-ms",
+                    "1005000",
+                    "--recorded-at",
+                    "2026-12-01T10:00:00Z",
+                    "--render",
+                ],
+                root,
+            )
+            self.assertEqual(rec.returncode, 0, rec.stderr)
+
+            run_file = next((reports / "runs").glob("*.json"))
+            run = json.loads(run_file.read_text(encoding="utf-8"))
+            self.assertEqual(tch.validate_run(run), [])
+
+            by_stage = {p["stage"]: p for p in run["phases"]}
+            self.assertEqual(by_stage["validate:compile-tests"]["name"], "compile")
+            self.assertEqual(by_stage["validate:compile-tests"]["status"], "PASSED")
+            self.assertEqual(by_stage["fast (unit and contract)"]["name"], "execution")
+            self.assertEqual(by_stage["fast (unit and contract)"]["status"], "PASSED")
+            self.assertEqual(by_stage["integration (dgraph):core"]["status"], "NOT_RUN")
+            self.assertEqual(by_stage["ignored-only-suite"]["status"], "NOT_RUN")
+            self.assertEqual(by_stage["compose-smoke"]["status"], "NOT_RUN")
+
+            # Skips are counted as NOT_RUN, never silently folded into PASSED.
+            self.assertEqual(run["test_counts"], {"PASSED": 2, "FAILED": 0, "NOT_RUN": 3})
+            self.assertEqual(run["phase_summary"]["not_run_phases"], 3)
+            self.assertIsInstance(by_stage["validate:compile-tests"]["max_rss_kib"], int)
+            self.assertGreater(by_stage["validate:compile-tests"]["max_rss_kib"], 0)
+            self.assertIsInstance(by_stage["validate:compile-tests"]["cpu_user_ms"], int)
+            self.assertFalse((reports / ".pipeline-phases.jsonl").exists())
+
+            # Summary subcommand outputs p50/p95 and CPU/RSS per phase.
+            summary_proc = self._cli(["summary", "--out-dir", str(reports)], root)
+            self.assertEqual(summary_proc.returncode, 0, summary_proc.stderr)
+            summary = json.loads(summary_proc.stdout)
+            self.assertEqual(summary["runs"], 1)
+            self.assertEqual(summary["phase_metrics"]["compile"]["samples"], 1)
+            self.assertEqual(summary["phase_metrics"]["execution"]["samples"], 1)
+            self.assertEqual(summary["phase_metrics"]["execution"]["not_run"], 3)
+            self.assertIsNotNone(summary["phase_metrics"]["compile"]["p50_ms"])
+            self.assertIsNotNone(summary["phase_metrics"]["compile"]["p95_ms"])
+
+            html_text = (reports / "index.html").read_text(encoding="utf-8")
+            self.assertIn("Phase Metrics (p50 / p95", html_text)
+            self.assertIsNone(re.search(r"https?://", html_text))
+
+    def test_p50_p95_percentiles_and_cpu_rss_aggregation_exclude_not_run(self):
+        runs = []
+        compile_durations = [100, 200, 300, 400, 1000]
+        exec_durations = [50, 60, 70, 80, 500]
+        for idx, (c_ms, e_ms) in enumerate(zip(compile_durations, exec_durations)):
+            phases = [
+                tch._make_phase("compile", "build", c_ms, "PASSED", cpu_user_ms=c_ms * 2, cpu_sys_ms=10, max_rss_kib=10000 + idx * 1000),
+                tch._make_phase("execution", "fast", e_ms, "PASSED", cpu_user_ms=e_ms, cpu_sys_ms=5, max_rss_kib=5000 + idx * 500),
+                tch._make_phase("execution", "dgraph", 0, "NOT_RUN"),
+            ]
+            runs.append(
+                {
+                    "schema": tch.SCHEMA,
+                    "run_id": f"run-{idx}",
+                    "recorded_at": f"2026-12-01T10:0{idx}:00Z",
+                    "mode": "pipeline",
+                    "commit": {"sha": f"abc000{idx}", "short": f"abc000{idx}", "branch": "main", "base_commit": ""},
+                    "selected_suite": "pipeline:full",
+                    "phases": phases,
+                    "total_duration_ms": c_ms + e_ms,
+                    "counts_unit": "stages",
+                    "test_counts": {"PASSED": 2, "FAILED": 0, "NOT_RUN": 1},
+                    "initial_resources": {"cpu_cores": 8, "mem_total_kib": 16000000, "limits": "bounded"},
+                    "failures": [],
+                }
+            )
+
+        metrics = tch.summarize_phases(runs)
+        self.assertEqual(metrics["compile"]["samples"], 5)
+        self.assertEqual(metrics["compile"]["not_run"], 0)
+        self.assertEqual(metrics["compile"]["p50_ms"], 300.0)
+        self.assertEqual(metrics["compile"]["p95_ms"], 880.0)
+        self.assertEqual(metrics["compile"]["cpu_user_p50_ms"], 600.0)
+        self.assertEqual(metrics["compile"]["max_rss_p50_kib"], 12000.0)
+        self.assertEqual(metrics["compile"]["max_rss_max_kib"], 14000)
+
+        self.assertEqual(metrics["execution"]["samples"], 5)
+        self.assertEqual(metrics["execution"]["not_run"], 5)
+        self.assertEqual(metrics["execution"]["p50_ms"], 70.0)
+        self.assertEqual(metrics["execution"]["p95_ms"], 416.0)
+
+    def test_test_affected_skip_only_log_is_downgraded_from_pass_to_not_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "test_dgraph-only.log").write_text(
+                "NOT_RUN: HODEI_GRAPH_IT_ENDPOINT is not set.\n"
+                "test result: ok. 0 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out\n",
+                encoding="utf-8",
+            )
+            rpt = root / "report.json"
+            rpt.write_text(
+                json.dumps(
+                    {
+                        "schema": "hodei.test-affected/v1",
+                        "mode": "run",
+                        "result": "PASS",
+                        "duration_ms": 100,
+                        "limits": "bounded",
+                        "repository": {"commit": "1234567", "branch": "feat", "base": {"commit": "0000000"}},
+                        "affected_crates": [{"name": "dgraph-only"}],
+                        "gates": [
+                            {
+                                "gate": "test:dgraph-only",
+                                "kind": "test",
+                                "status": "PASS",
+                                "duration_ms": 100,
+                                "exit_code": 0,
+                                "phases": [
+                                    {"phase": "compile", "status": "PASS", "duration_ms": 40, "cpu_user_ms": 30, "cpu_sys_ms": 5, "max_rss_kib": 4096},
+                                    {"phase": "execution", "status": "PASS", "duration_ms": 60, "cpu_user_ms": 10, "cpu_sys_ms": 2, "max_rss_kib": 2048},
+                                ],
+                            }
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            run = tch.build_run_from_test_affected(rpt, logs_dir=logs, recorded_at="2026-12-01T11:00:00Z")
+            self.assertEqual(run["gate_counts"], {"PASSED": 0, "FAILED": 0, "NOT_RUN": 1})
+            self.assertEqual(run["test_counts"]["PASSED"], 0)
+            self.assertGreaterEqual(run["test_counts"]["NOT_RUN"], 4)
+            exec_phase = next(p for p in run["phases"] if p["name"] == "execution")
+            self.assertEqual(exec_phase["status"], "NOT_RUN")
+
+    def test_pipeline_kts_separates_compile_and_execution_and_preserves_serialization(self):
+        text = (Path(__file__).resolve().parent.parent / "pipeline.kts").read_text(encoding="utf-8")
+        # Compile-once test prebuild in validate
+        self.assertIn("cargo test --no-run --workspace", text)
+        self.assertIn("HODEI_PIPELINE_MODE", text)
+        self.assertIn("selective (affected blast radius)", text)
+        # Parallel only on isolated checks inside fast stage
+        fast_stage = text[text.index('stage("fast (unit and contract)")'):text.index('stage("fast doctests")')]
+        self.assertIn("parallel {", fast_stage)
+        self.assertIn('branch("rust-fast-unit-and-contract")', fast_stage)
+        self.assertIn('branch("contract (openapi)")', fast_stage)
+        self.assertIn('branch("scripts (python contracts)")', fast_stage)
+        # Exclusive stages MUST NOT use parallel and MUST preserve locks and --test-threads=1
+        dgraph_stage = text[text.index('stage("integration (dgraph)")'):text.index('stage("infrastructure (boot and processes)")')]
+        self.assertNotIn("parallel {", dgraph_stage)
+        self.assertIn('resource = "dgraph-alpha"', dgraph_stage)
+        self.assertIn("--test-threads=1", dgraph_stage)
+        self.assertIn('skipStatusFile = "target/uat/dgraph-it-status.txt"', dgraph_stage)
+
+        infra_stage = text[text.index('stage("infrastructure (boot and processes)")'):text.index('stage("e2e (real clients and conformance)")')]
+        self.assertNotIn("parallel {", infra_stage)
+        self.assertIn('resource = "podman-and-dgraph"', infra_stage)
+        self.assertIn("--test-threads=1", infra_stage)
+
+        e2e_stage = text[text.index('stage("e2e (real clients and conformance)")'):text.index('stage("frontend (components)")')]
+        self.assertNotIn("parallel {", e2e_stage)
+        self.assertIn('resource = "podman-runtime"', e2e_stage)
+        self.assertIn("--test-threads=1", e2e_stage)
+
+
 if __name__ == "__main__":
     unittest.main()

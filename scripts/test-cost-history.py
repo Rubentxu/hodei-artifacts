@@ -18,17 +18,33 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 SCHEMA = "hodei.test-cost-history/v1"
 UNKNOWN = "UNKNOWN"
 VALID_PHASES = ("setup", "compile", "link", "execution")
+PHASE_ALIASES = {
+    "setup": "setup",
+    "compile": "compile",
+    "build": "compile",
+    "link": "link",
+    "execution": "execution",
+    "exec": "execution",
+    "test": "execution",
+}
 VALID_STATUSES = ("PASSED", "FAILED", "NOT_RUN")
 # The unit `test_counts` is expressed in. Mixing units in one run made the
 # counters meaningless, so each source states its own and never mixes them.
 VALID_COUNT_UNITS = ("tests", "stages", "replicas")
 # Every input and output of the recorder lives under `<repo>/target/reports`.
 REPORTS_ROOT_PARTS = ("target", "reports")
+PHASES_LOG_NAME = ".pipeline-phases.jsonl"
 
 FORBIDDEN_KEYS = frozenset({
     "root",
@@ -77,6 +93,10 @@ REDACTION_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
 
 CARGO_TEST_SUMMARY_RE = re.compile(
     r"test result:\s+(?:ok|FAILED)\.\s+(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;"
+)
+EXPLICIT_SKIP_LINE_RE = re.compile(
+    r"^\s*(?:NOT_RUN:|SKIPPED(?::|\s|$)|SKIP:)",
+    re.IGNORECASE,
 )
 
 
@@ -166,6 +186,10 @@ def collect_initial_resources(
     }
 
 
+def _normalize_phase(raw_phase: str) -> str:
+    return PHASE_ALIASES.get(str(raw_phase or "").strip().lower(), "execution")
+
+
 def _normalize_status(raw_status: str) -> str:
     upper = raw_status.strip().upper()
     if upper in ("PASS", "PASSED", "OK", "SUCCESS"):
@@ -218,7 +242,7 @@ def _make_phase(
         # CPU time over wall time of the same step: above 100 means parallel cores.
         cpu_pct_value = round((cpu_user + cpu_sys) * 100.0 / duration, 1)
     return {
-        "name": name if name in VALID_PHASES else "execution",
+        "name": _normalize_phase(name),
         "stage": redact_text(stage),
         "duration_ms": duration,
         "duration_measured": bool(duration_measured),
@@ -229,6 +253,114 @@ def _make_phase(
         "cpu_pct": cpu_pct_value,
         "max_rss_kib": _resource_or_unknown(max_rss_kib, int),
     }
+
+
+def compute_percentile(values: list[int | float], percentile: float) -> float | None:
+    """Compute a deterministic linear-interpolated percentile (e.g. p50, p95)."""
+    if not values:
+        return None
+    ordered = sorted(float(v) for v in values)
+    if len(ordered) == 1:
+        return round(ordered[0], 1)
+    rank = (len(ordered) - 1) * (percentile / 100.0)
+    low = int(rank)
+    high = min(low + 1, len(ordered) - 1)
+    frac = rank - low
+    interpolated = ordered[low] + (ordered[high] - ordered[low]) * frac
+    return round(interpolated, 1)
+
+
+def summarize_run_phases(phases: list[dict[str, Any]]) -> dict[str, Any]:
+    """Summarize compile vs execution durations, CPU/RSS, and NOT_RUN phase count for one run."""
+    by_phase: dict[str, int] = {name: 0 for name in VALID_PHASES}
+    not_run_phases = 0
+    cpu_user_vals: list[int] = []
+    cpu_sys_vals: list[int] = []
+    rss_vals: list[int] = []
+
+    for phase in phases:
+        name = _normalize_phase(str(phase.get("name", "execution")))
+        status = _normalize_status(str(phase.get("status", "NOT_RUN")))
+        if status == "NOT_RUN":
+            not_run_phases += 1
+        if phase.get("counted_in_total", True):
+            by_phase[name] += max(0, int(phase.get("duration_ms") or 0))
+        if status != "NOT_RUN":
+            if isinstance(phase.get("cpu_user_ms"), (int, float)):
+                cpu_user_vals.append(int(phase["cpu_user_ms"]))
+            if isinstance(phase.get("cpu_sys_ms"), (int, float)):
+                cpu_sys_vals.append(int(phase["cpu_sys_ms"]))
+            if isinstance(phase.get("max_rss_kib"), (int, float)):
+                rss_vals.append(int(phase["max_rss_kib"]))
+
+    return {
+        "setup_ms": by_phase["setup"],
+        "compile_ms": by_phase["compile"],
+        "link_ms": by_phase["link"],
+        "compile_and_link_ms": by_phase["compile"] + by_phase["link"],
+        "execution_ms": by_phase["execution"],
+        "not_run_phases": not_run_phases,
+        "cpu_user_ms": sum(cpu_user_vals) if cpu_user_vals else UNKNOWN,
+        "cpu_sys_ms": sum(cpu_sys_vals) if cpu_sys_vals else UNKNOWN,
+        "max_rss_kib": max(rss_vals) if rss_vals else UNKNOWN,
+    }
+
+
+def summarize_phases(runs: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Aggregate per-phase p50/p95 wall times and CPU/RSS across runs, separating NOT_RUN."""
+    buckets: dict[str, dict[str, Any]] = {
+        name: {
+            "durations": [],
+            "cpu_user": [],
+            "cpu_sys": [],
+            "max_rss": [],
+            "not_run": 0,
+        }
+        for name in VALID_PHASES
+    }
+
+    for run in runs:
+        for phase in run.get("phases", []):
+            name = _normalize_phase(str(phase.get("name", "execution")))
+            bucket = buckets[name]
+            status = _normalize_status(str(phase.get("status", "NOT_RUN")))
+            if status == "NOT_RUN":
+                bucket["not_run"] += 1
+                continue
+            if not phase.get("duration_measured", True):
+                continue
+            if not phase.get("counted_in_total", True):
+                continue
+            bucket["durations"].append(max(0, int(phase.get("duration_ms") or 0)))
+            if isinstance(phase.get("cpu_user_ms"), (int, float)):
+                bucket["cpu_user"].append(int(phase["cpu_user_ms"]))
+            if isinstance(phase.get("cpu_sys_ms"), (int, float)):
+                bucket["cpu_sys"].append(int(phase["cpu_sys_ms"]))
+            if isinstance(phase.get("max_rss_kib"), (int, float)):
+                bucket["max_rss"].append(int(phase["max_rss_kib"]))
+
+    summary: dict[str, dict[str, Any]] = {}
+    for name in VALID_PHASES:
+        bucket = buckets[name]
+        durations = bucket["durations"]
+        cpu_user = bucket["cpu_user"]
+        cpu_sys = bucket["cpu_sys"]
+        max_rss = bucket["max_rss"]
+        summary[name] = {
+            "samples": len(durations),
+            "not_run": bucket["not_run"],
+            "total_ms": sum(durations),
+            "p50_ms": compute_percentile(durations, 50.0),
+            "p95_ms": compute_percentile(durations, 95.0),
+            "cpu_user_p50_ms": compute_percentile(cpu_user, 50.0) if cpu_user else UNKNOWN,
+            "cpu_user_p95_ms": compute_percentile(cpu_user, 95.0) if cpu_user else UNKNOWN,
+            "cpu_sys_p50_ms": compute_percentile(cpu_sys, 50.0) if cpu_sys else UNKNOWN,
+            "cpu_sys_p95_ms": compute_percentile(cpu_sys, 95.0) if cpu_sys else UNKNOWN,
+            "max_rss_p50_kib": compute_percentile(max_rss, 50.0) if max_rss else UNKNOWN,
+            "max_rss_p95_kib": compute_percentile(max_rss, 95.0) if max_rss else UNKNOWN,
+            "max_rss_max_kib": max(max_rss) if max_rss else UNKNOWN,
+        }
+    return summary
 
 
 def comparable_total_ms(phases: list[dict[str, Any]]) -> int:
@@ -259,14 +391,8 @@ def _git_info_from_cwd() -> dict[str, str]:
     }
 
 
-def _parse_cargo_log_counts(log_path: Path) -> tuple[int, int, int, list[str]]:
-    if not log_path.is_file():
-        return (0, 0, 0, [])
-    try:
-        text = log_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return (0, 0, 0, [])
-
+def _parse_output_counts(text: str) -> tuple[int, int, int, int, list[str]]:
+    """Extract (passed, failed, ignored, explicit_skips, failure_lines) from command output."""
     passed = 0
     failed = 0
     ignored = 0
@@ -275,12 +401,27 @@ def _parse_cargo_log_counts(log_path: Path) -> tuple[int, int, int, list[str]]:
         failed += int(match.group(2))
         ignored += int(match.group(3))
 
+    explicit_skips = sum(1 for line in text.splitlines() if EXPLICIT_SKIP_LINE_RE.match(line))
+
     failure_lines = [
         redact_text(line.strip())
         for line in text.splitlines()
         if line.strip().startswith("error") or "FAILED" in line or "panicked at" in line
     ][:10]
-    return (passed, failed, ignored, failure_lines)
+    return (passed, failed, ignored, explicit_skips, failure_lines)
+
+
+def _parse_cargo_log_counts(log_path: Path) -> tuple[int, int, int, list[str]]:
+    if not log_path.is_file():
+        return (0, 0, 0, [])
+    try:
+        text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return (0, 0, 0, [])
+
+    passed, failed, ignored, explicit_skips, failure_lines = _parse_output_counts(text)
+    not_run = ignored + explicit_skips
+    return (passed, failed, not_run, failure_lines)
 
 
 def build_run_from_test_affected(
@@ -310,24 +451,44 @@ def build_run_from_test_affected(
         gate_name = str(gate.get("gate", "unknown"))
         kind = str(gate.get("kind", "execution"))
         status = _normalize_status(str(gate.get("status", "NOT_RUN")))
+
+        log_failures: list[str] = []
+        log_passed = 0
+        log_failed = 0
+        log_not_run = 0
+        if logs_dir is not None:
+            safe_gate = gate_name.replace(":", "_")
+            log_file = logs_dir / f"{safe_gate}.log"
+            log_passed, log_failed, log_not_run, log_failures = _parse_cargo_log_counts(log_file)
+            total_passed += log_passed
+            total_failed += log_failed
+            total_ignored += log_not_run
+            # A skip-only exit-0 run must never be counted as a silent PASS.
+            if status == "PASSED" and log_passed == 0 and log_failed == 0 and log_not_run > 0:
+                status = "NOT_RUN"
+
         gate_counts[status] += 1
 
         measured = gate.get("phases")
         if isinstance(measured, list) and measured:
             # Real per-phase measurements: compile, link and execution apart.
             for item in measured:
+                item_phase = _normalize_phase(str(item.get("phase", "execution")))
+                item_status = _normalize_status(str(item.get("status", "NOT_RUN")))
+                if item_phase == "execution" and status == "NOT_RUN" and item_status == "PASSED":
+                    item_status = "NOT_RUN"
                 phases.append(
                     _make_phase(
-                        name=str(item.get("phase", "execution")),
+                        name=item_phase,
                         stage=gate_name,
                         duration_ms=int(item.get("duration_ms") or 0),
-                        status=str(item.get("status", "NOT_RUN")),
+                        status=item_status,
                         cpu_user_ms=item.get("cpu_user_ms", UNKNOWN),
                         cpu_sys_ms=item.get("cpu_sys_ms", UNKNOWN),
                         max_rss_kib=item.get("max_rss_kib", UNKNOWN),
                     )
                 )
-            phase_name = str(measured[-1].get("phase", "execution"))
+            phase_name = _normalize_phase(str(measured[-1].get("phase", "execution")))
         else:
             # No phase breakdown in the report: one phase by kind, resources UNKNOWN
             # unless the gate carries them.
@@ -344,15 +505,6 @@ def build_run_from_test_affected(
                     max_rss_kib=gate.get("max_rss_kib", UNKNOWN),
                 )
             )
-
-        log_failures: list[str] = []
-        if logs_dir is not None:
-            safe_gate = gate_name.replace(":", "_")
-            log_file = logs_dir / f"{safe_gate}.log"
-            log_passed, log_failed, log_ignored, log_failures = _parse_cargo_log_counts(log_file)
-            total_passed += log_passed
-            total_failed += log_failed
-            total_ignored += log_ignored
 
         if status == "FAILED":
             summary = "; ".join(log_failures) if log_failures else str(gate.get("note", "gate failed"))
@@ -383,6 +535,7 @@ def build_run_from_test_affected(
             },
             "selected_suite": selected_suite,
             "phases": phases,
+            "phase_summary": summarize_run_phases(phases),
             "total_duration_ms": comparable_total_ms(phases),
             "counts_unit": "tests",
             "test_counts": {
@@ -492,6 +645,7 @@ def build_run_from_perf_lab(
             },
             "selected_suite": f"perf-lab:{profile}",
             "phases": phases,
+            "phase_summary": summarize_run_phases(phases),
             # Seeding is setup, not workload: it never enters the comparable total.
             "total_duration_ms": comparable_total_ms(phases),
             "counts_unit": "replicas",
@@ -542,17 +696,142 @@ def _iso_from_ms(value: int) -> str:
     return datetime.fromtimestamp(value / 1000.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _read_recorded_phases(path: Path | None) -> list[dict[str, Any]]:
+    if path is None or not path.is_file():
+        return []
+    records: list[dict[str, Any]] = []
+    try:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            if isinstance(item, dict):
+                records.append(item)
+    except (OSError, ValueError):
+        return records
+    return records
+
+
+def _append_recorded_phase(path: Path, record: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(sanitize_value(record), ensure_ascii=False) + "\n"
+    with open(path, "a", encoding="utf-8") as handle:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            handle.write(payload)
+            handle.flush()
+        finally:
+            if fcntl is not None:
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+
+
+def _skip_status_file_is_not_run(path: Path | None) -> bool:
+    if path is None or not path.is_file():
+        return False
+    try:
+        content = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return any(EXPLICIT_SKIP_LINE_RE.match(line) for line in content.splitlines())
+
+
+def measure_command(
+    command: list[str],
+    stage: str,
+    phase: str,
+    skip_status_file: Path | None = None,
+    cwd: Path | None = None,
+    stream_output: bool = True,
+) -> tuple[int, dict[str, Any]]:
+    """Run a command, measure wall time + CPU/RSS via wait4, and classify skips as NOT_RUN."""
+    start = time.monotonic()
+    proc = subprocess.Popen(
+        command,
+        cwd=str(cwd) if cwd is not None else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    chunks: list[str] = []
+    if proc.stdout is not None:
+        for line in proc.stdout:
+            chunks.append(line)
+            if stream_output:
+                sys.stdout.write(line)
+                sys.stdout.flush()
+        proc.stdout.close()
+
+    cpu_user_ms: int | str = UNKNOWN
+    cpu_sys_ms: int | str = UNKNOWN
+    max_rss_kib: int | str = UNKNOWN
+    try:
+        _, wait_status, rusage = os.wait4(proc.pid, 0)
+        exit_code = os.waitstatus_to_exitcode(wait_status)
+        proc.returncode = exit_code
+        cpu_user_ms = int(round(rusage.ru_utime * 1000.0))
+        cpu_sys_ms = int(round(rusage.ru_stime * 1000.0))
+        # On Linux ru_maxrss is in KiB; on macOS it is in bytes.
+        max_rss_kib = int(rusage.ru_maxrss // 1024) if sys.platform == "darwin" else int(rusage.ru_maxrss)
+    except (AttributeError, ChildProcessError, OSError):
+        exit_code = proc.wait()
+
+    duration_ms = max(0, int(round((time.monotonic() - start) * 1000.0)))
+    combined = "".join(chunks)
+    passed, failed, ignored, explicit_skips, failure_lines = _parse_output_counts(combined)
+    skip_from_file = _skip_status_file_is_not_run(skip_status_file)
+    not_run_count = ignored + explicit_skips
+
+    if exit_code == 77:
+        status = "NOT_RUN"
+        not_run_count = max(1, not_run_count)
+    elif exit_code != 0:
+        status = "FAILED"
+    elif skip_from_file or ((ignored > 0 or explicit_skips > 0) and passed == 0 and failed == 0):
+        status = "NOT_RUN"
+        not_run_count = max(1, not_run_count)
+    else:
+        status = "PASSED"
+
+    phase_entry = _make_phase(
+        name=_normalize_phase(phase),
+        stage=stage,
+        duration_ms=duration_ms,
+        status=status,
+        cpu_user_ms=cpu_user_ms,
+        cpu_sys_ms=cpu_sys_ms,
+        max_rss_kib=max_rss_kib,
+        duration_measured=True,
+    )
+    record: dict[str, Any] = {
+        **phase_entry,
+        "exit_code": exit_code,
+        "counts": {
+            "PASSED": passed,
+            "FAILED": failed,
+            "NOT_RUN": not_run_count,
+        },
+        "failure_summary": "; ".join(failure_lines) if status == "FAILED" and failure_lines else "",
+    }
+    return exit_code, sanitize_value(record)
+
+
 def build_run_from_pipeline_args(
     args: argparse.Namespace,
     stamp: dict[str, Any] | None = None,
+    recorded_phases: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Build a run record from a pipeline stage.
+    """Build a run record from a pipeline stage or accumulated per-phase measurements.
 
-    Duration and status are REAL: the duration is the wall time since the start
-    stamp (not an argument typed into the pipeline), and `--status auto` means
-    "this stage was reached", which a pipeline only does when every earlier
-    stage passed. A run with no readable stamp has an unmeasured duration and
-    is never reported as PASSED.
+    Duration and status are REAL: when per-phase measurements exist (from `measure`),
+    compile/build, setup, link, and execution phases are kept separate with their real
+    wall time, CPU/RSS, and NOT_RUN status for skipped stages. Otherwise, the duration
+    is the wall time since the start stamp, and `--status auto` means "this stage was
+    reached", which a pipeline only does when every earlier stage passed. A run with no
+    readable stamp and no measured phases has an unmeasured duration and is never
+    reported as PASSED.
     """
     git_info = _git_info_from_cwd()
     sha = args.commit or (stamp or {}).get("sha") or git_info["sha"]
@@ -560,72 +839,120 @@ def build_run_from_pipeline_args(
     now_ms = _now_ms(args)
     ts = args.recorded_at or _iso_from_ms(now_ms)
 
-    measured = stamp is not None
-    if measured:
-        duration_ms = max(0, now_ms - int(stamp["started_at_ms"]))
-    else:
-        duration_ms = max(0, int(args.duration_ms or 0))
-        measured = bool(args.duration_ms)
-
-    raw_status = str(args.status)
-    if raw_status.lower() == "auto":
-        status = "PASSED" if stamp is not None else "NOT_RUN"
-    else:
-        status = _normalize_status(raw_status)
-
-    phase = _make_phase(
-        name=args.phase,
-        stage=args.stage,
-        duration_ms=duration_ms,
-        status=status,
-        cpu_user_ms=args.cpu_user_ms,
-        cpu_sys_ms=args.cpu_sys_ms,
-        cpu_pct=args.cpu_pct,
-        max_rss_kib=args.max_rss_kib,
-        duration_measured=measured,
-    )
-
+    phases: list[dict[str, Any]] = []
     failures: list[dict[str, Any]] = []
-    if status == "FAILED":
-        failures.append(
-            {
-                "stage": redact_text(args.stage),
-                "phase": phase["name"],
-                "exit_code": args.exit_code,
-                "summary": redact_text(args.failure_summary or "stage failed"),
-            }
-        )
+    observed_tests = {"PASSED": 0, "FAILED": 0, "NOT_RUN": 0}
+    wall_duration_ms: int | None = None
+    if stamp is not None:
+        wall_duration_ms = max(0, now_ms - int(stamp["started_at_ms"]))
 
-    passed = args.passed if args.passed is not None else (1 if status == "PASSED" else 0)
-    failed = args.failed if args.failed is not None else (1 if status == "FAILED" else 0)
-    not_run = args.not_run if args.not_run is not None else (1 if status == "NOT_RUN" else 0)
+    if recorded_phases:
+        for item in recorded_phases:
+            phase_obj = _make_phase(
+                name=str(item.get("name") or item.get("phase") or "execution"),
+                stage=str(item.get("stage") or args.stage),
+                duration_ms=int(item.get("duration_ms") or 0),
+                status=str(item.get("status") or "NOT_RUN"),
+                cpu_user_ms=item.get("cpu_user_ms", UNKNOWN),
+                cpu_sys_ms=item.get("cpu_sys_ms", UNKNOWN),
+                cpu_pct=item.get("cpu_pct", UNKNOWN),
+                max_rss_kib=item.get("max_rss_kib", UNKNOWN),
+                counted_in_total=bool(item.get("counted_in_total", True)),
+                duration_measured=bool(item.get("duration_measured", True)),
+            )
+            phases.append(phase_obj)
+            item_counts = item.get("counts")
+            if isinstance(item_counts, dict):
+                for key in VALID_STATUSES:
+                    observed_tests[key] += max(0, int(item_counts.get(key) or 0))
+            if phase_obj["status"] == "FAILED":
+                failures.append(
+                    {
+                        "stage": phase_obj["stage"],
+                        "phase": phase_obj["name"],
+                        "exit_code": item.get("exit_code"),
+                        "summary": redact_text(str(item.get("failure_summary") or "stage failed")),
+                    }
+                )
+
+        passed = args.passed if args.passed is not None else sum(1 for p in phases if p["status"] == "PASSED")
+        failed = args.failed if args.failed is not None else sum(1 for p in phases if p["status"] == "FAILED")
+        not_run = args.not_run if args.not_run is not None else sum(1 for p in phases if p["status"] == "NOT_RUN")
+    else:
+        measured = stamp is not None
+        if measured:
+            duration_ms = wall_duration_ms or 0
+        else:
+            duration_ms = max(0, int(args.duration_ms or 0))
+            measured = bool(args.duration_ms)
+
+        raw_status = str(args.status)
+        if raw_status.lower() == "auto":
+            status = "PASSED" if stamp is not None else "NOT_RUN"
+        else:
+            status = _normalize_status(raw_status)
+
+        skip_file_arg = getattr(args, "skip_status_file", "")
+        if skip_file_arg and status == "PASSED" and _skip_status_file_is_not_run(Path(skip_file_arg)):
+            status = "NOT_RUN"
+
+        phase = _make_phase(
+            name=_normalize_phase(args.phase),
+            stage=args.stage,
+            duration_ms=duration_ms,
+            status=status,
+            cpu_user_ms=args.cpu_user_ms,
+            cpu_sys_ms=args.cpu_sys_ms,
+            cpu_pct=args.cpu_pct,
+            max_rss_kib=args.max_rss_kib,
+            duration_measured=measured,
+        )
+        phases = [phase]
+
+        if status == "FAILED":
+            failures.append(
+                {
+                    "stage": redact_text(args.stage),
+                    "phase": phase["name"],
+                    "exit_code": args.exit_code,
+                    "summary": redact_text(args.failure_summary or "stage failed"),
+                }
+            )
+
+        passed = args.passed if args.passed is not None else (1 if status == "PASSED" else 0)
+        failed = args.failed if args.failed is not None else (1 if status == "FAILED" else 0)
+        not_run = args.not_run if args.not_run is not None else (1 if status == "NOT_RUN" else 0)
 
     run_id = f"{ts.replace(':', '').replace('-', '')}-{sha[:7]}"
-    return sanitize_value(
-        {
-            "schema": SCHEMA,
-            "run_id": run_id,
-            "recorded_at": ts,
-            "mode": "pipeline",
-            "commit": {
-                "sha": sha,
-                "short": sha[:7],
-                "branch": branch,
-                "base_commit": "",
-            },
-            "selected_suite": args.suite or f"pipeline:{args.stage}",
-            "phases": [phase],
-            "total_duration_ms": comparable_total_ms([phase]),
-            "counts_unit": "stages",
-            "test_counts": {
-                "PASSED": passed,
-                "FAILED": failed,
-                "NOT_RUN": not_run,
-            },
-            "initial_resources": collect_initial_resources(limits=args.limits),
-            "failures": failures,
-        }
-    )
+    payload: dict[str, Any] = {
+        "schema": SCHEMA,
+        "run_id": run_id,
+        "recorded_at": ts,
+        "mode": "pipeline",
+        "commit": {
+            "sha": sha,
+            "short": sha[:7],
+            "branch": branch,
+            "base_commit": "",
+        },
+        "selected_suite": args.suite or f"pipeline:{args.stage}",
+        "phases": phases,
+        "phase_summary": summarize_run_phases(phases),
+        "total_duration_ms": comparable_total_ms(phases),
+        "counts_unit": "stages",
+        "test_counts": {
+            "PASSED": passed,
+            "FAILED": failed,
+            "NOT_RUN": not_run,
+        },
+        "initial_resources": collect_initial_resources(limits=args.limits),
+        "failures": failures,
+    }
+    if wall_duration_ms is not None:
+        payload["wall_duration_ms"] = wall_duration_ms
+    if any(observed_tests.values()):
+        payload["observed_test_counts"] = observed_tests
+    return sanitize_value(payload)
 
 
 def validate_run(run: dict[str, Any]) -> list[str]:
@@ -788,6 +1115,7 @@ def compute_trends(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
             if first_reason is not None:
                 comparison = _no_baseline(first_reason)
 
+        item["phase_summary"] = summarize_run_phases(item.get("phases", []))
         item["baseline_comparison"] = comparison
         enriched.append(item)
 
@@ -797,7 +1125,29 @@ def compute_trends(runs: list[dict[str, Any]]) -> list[dict[str, Any]]:
 def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
     """Render a 100% offline static HTML trend report from local `target/reports` runs."""
     enriched = compute_trends(runs)
+    phase_metrics = summarize_phases(enriched)
     safe_json = json.dumps(enriched, indent=2, ensure_ascii=False).replace("</", "<\\/")
+
+    phase_rows_html = []
+    for phase_name in VALID_PHASES:
+        metrics = phase_metrics[phase_name]
+        p50 = f"{metrics['p50_ms']} ms" if metrics["p50_ms"] is not None else "N/A"
+        p95 = f"{metrics['p95_ms']} ms" if metrics["p95_ms"] is not None else "N/A"
+        cpu_p50 = f"{metrics['cpu_user_p50_ms']} ms" if metrics["cpu_user_p50_ms"] != UNKNOWN else UNKNOWN
+        cpu_p95 = f"{metrics['cpu_user_p95_ms']} ms" if metrics["cpu_user_p95_ms"] != UNKNOWN else UNKNOWN
+        rss_p95 = f"{metrics['max_rss_p95_kib']} KiB" if metrics["max_rss_p95_kib"] != UNKNOWN else UNKNOWN
+        phase_rows_html.append(
+            "<tr>"
+            f"<td><code>{html.escape(phase_name)}</code></td>"
+            f"<td>{metrics['samples']}</td>"
+            f"<td><span class=\"badge badge-not-run\">{metrics['not_run']}</span></td>"
+            f"<td>{html.escape(p50)}</td>"
+            f"<td>{html.escape(p95)}</td>"
+            f"<td>{html.escape(cpu_p50)} / {html.escape(cpu_p95)}</td>"
+            f"<td>{html.escape(rss_p95)}</td>"
+            "</tr>"
+        )
+    phase_metrics_tbody = "\n        ".join(phase_rows_html)
 
     total_runs = len(enriched)
     latest = enriched[-1] if enriched else None
@@ -902,6 +1252,26 @@ def render_html(runs: list[dict[str, Any]], out_html: Path) -> Path:
   <div class="panel">
     <h2>Duration Trend</h2>
     <svg id="trend-svg" width="100%" height="140" viewBox="0 0 800 140" preserveAspectRatio="none"></svg>
+  </div>
+
+  <div class="panel">
+    <h2>Phase Metrics (p50 / p95 &amp; CPU / RSS)</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>Phase</th>
+          <th>Measured Samples</th>
+          <th>NOT_RUN</th>
+          <th>Wall p50</th>
+          <th>Wall p95</th>
+          <th>CPU User p50 / p95</th>
+          <th>Max RSS p95</th>
+        </tr>
+      </thead>
+      <tbody>
+        {phase_metrics_tbody}
+      </tbody>
+    </table>
   </div>
 
   <div class="panel">
@@ -1118,6 +1488,8 @@ def cmd_record(args: argparse.Namespace) -> int:
         root = reports_root(args.out_dir)
         out_dir = root
         stamp_path = confine(args.started_at_file, root, "--started-at-file") if args.started_at_file else None
+        phases_file_arg = getattr(args, "phases_file", "")
+        phases_path = confine(phases_file_arg, root, "--phases-file") if phases_file_arg else (root / PHASES_LOG_NAME)
         if args.source_type == "test-affected":
             input_path = confine(args.input, root, "--input")
             logs_dir = confine(args.logs_dir, root, "--logs-dir") if args.logs_dir else None
@@ -1126,14 +1498,76 @@ def cmd_record(args: argparse.Namespace) -> int:
             run = build_run_from_perf_lab(confine(args.input, root, "--input"), recorded_at=args.recorded_at)
         else:
             stamp = _read_stamp(stamp_path) if stamp_path else None
-            run = build_run_from_pipeline_args(args, stamp=stamp)
+            recorded_phases = _read_recorded_phases(phases_path) if phases_path.exists() else []
+            run = build_run_from_pipeline_args(args, stamp=stamp, recorded_phases=recorded_phases)
             if stamp_path is not None and stamp is not None:
                 # The stamp belongs to this run: finalize it so the next run starts clean.
                 stamp_path.unlink(missing_ok=True)
+            if recorded_phases:
+                phases_path.unlink(missing_ok=True)
     except ConfinementError as error:
         print(f"refused: {error}", file=sys.stderr)
         return 2
     return _write_run(run, out_dir, root, args.render)
+
+
+def cmd_measure(args: argparse.Namespace) -> int:
+    """Execute one pipeline command, record phase wall/CPU/RSS metrics, and preserve exit code."""
+    try:
+        root = reports_root(args.out_dir)
+        phases_path = (
+            confine(args.phases_file, root, "--phases-file")
+            if args.phases_file
+            else (root / PHASES_LOG_NAME)
+        )
+    except ConfinementError as error:
+        print(f"refused: {error}", file=sys.stderr)
+        return 2
+
+    if args.shell:
+        command = ["bash", "-c", args.shell]
+    else:
+        cmd = list(args.cmd or [])
+        if cmd and cmd[0] == "--":
+            cmd = cmd[1:]
+        if not cmd:
+            print("measure requires either --shell or a command after --", file=sys.stderr)
+            return 2
+        command = cmd
+
+    skip_file = Path(args.skip_status_file) if args.skip_status_file else None
+    exit_code, record = measure_command(
+        command=command,
+        stage=args.stage,
+        phase=args.phase,
+        skip_status_file=skip_file,
+        stream_output=True,
+    )
+    _append_recorded_phase(phases_path, record)
+    if args.allow_not_run_exit and exit_code == 77:
+        return 0
+    return exit_code
+
+
+def cmd_summary(args: argparse.Namespace) -> int:
+    """Print phase-level p50/p95 and CPU/RSS metrics across recorded runs as JSON."""
+    try:
+        root = reports_root(args.out_dir)
+        runs_dir = confine(args.runs_dir, root, "--runs-dir") if args.runs_dir else root / "runs"
+        runs = load_runs_from_dir(runs_dir, root)
+    except ConfinementError as error:
+        print(f"refused: {error}", file=sys.stderr)
+        return 2
+    if args.suite:
+        runs = [r for r in runs if r.get("selected_suite") == args.suite]
+    enriched = compute_trends(runs)
+    payload = {
+        "schema": SCHEMA,
+        "runs": len(enriched),
+        "phase_metrics": summarize_phases(enriched),
+    }
+    print(json.dumps(sanitize_value(payload), indent=2, ensure_ascii=False))
+    return 0
 
 
 def cmd_pipeline_start(args: argparse.Namespace) -> int:
@@ -1145,9 +1579,11 @@ def cmd_pipeline_start(args: argparse.Namespace) -> int:
         return 2
     root.mkdir(parents=True, exist_ok=True)
     stamp_path = root / STAMP_NAME
+    phases_path = root / PHASES_LOG_NAME
 
     previous = _read_stamp(stamp_path) if stamp_path.exists() else None
     if previous is not None:
+        prior_phases = _read_recorded_phases(phases_path) if phases_path.exists() else []
         abandoned = argparse.Namespace(**vars(args))
         abandoned.commit = str(previous.get("sha") or "")
         abandoned.branch = str(previous.get("branch") or "")
@@ -1163,12 +1599,28 @@ def cmd_pipeline_start(args: argparse.Namespace) -> int:
             "its duration is not measured"
         )
         abandoned.passed = abandoned.failed = abandoned.not_run = None
-        run = build_run_from_pipeline_args(abandoned, stamp=None)
-        run["phases"][0]["duration_measured"] = False
+        if prior_phases:
+            prior_phases.append(
+                {
+                    "name": "execution",
+                    "stage": "pipeline",
+                    "duration_ms": 0,
+                    "duration_measured": False,
+                    "counted_in_total": True,
+                    "status": "FAILED",
+                    "exit_code": None,
+                    "failure_summary": abandoned.failure_summary,
+                }
+            )
+            run = build_run_from_pipeline_args(abandoned, stamp=None, recorded_phases=prior_phases)
+        else:
+            run = build_run_from_pipeline_args(abandoned, stamp=None)
+            run["phases"][0]["duration_measured"] = False
         rc = _write_run(run, root, root, render=False)
         if rc != 0:
             return rc
 
+    phases_path.unlink(missing_ok=True)
     git_info = _git_info_from_cwd()
     stamp_path.write_text(
         json.dumps({"started_at_ms": _now_ms(args), "sha": git_info["sha"], "branch": git_info["branch"]}) + "\n",
@@ -1213,12 +1665,14 @@ def main() -> int:
     rec.add_argument("--input", default="", help="path to source JSON report")
     rec.add_argument("--logs-dir", default="", help="optional logs dir for cargo test counts")
     rec.add_argument("--started-at-file", default="", help="start stamp written by pipeline-start")
+    rec.add_argument("--phases-file", default="", help="JSONL phase measurements file inside target/reports")
+    rec.add_argument("--skip-status-file", default="", help="optional status file whose NOT_RUN marker downgrades PASS to NOT_RUN")
     rec.add_argument("--now-ms", type=int, default=None, help=argparse.SUPPRESS)
     rec.add_argument("--out-dir", default="target/reports", help="reports output directory")
     rec.add_argument("--recorded-at", default=None, help="override ISO-8601 UTC timestamp")
     rec.add_argument("--render", action="store_true", help="also render index.html")
     rec.add_argument("--stage", default="pipeline")
-    rec.add_argument("--phase", default="execution", choices=VALID_PHASES)
+    rec.add_argument("--phase", default="execution", choices=(*VALID_PHASES, "build"))
     rec.add_argument("--status", default="PASSED", help="PASSED, FAILED, NOT_RUN or auto (stage reached)")
     rec.add_argument("--suite", default="")
     rec.add_argument("--commit", default="")
@@ -1255,6 +1709,23 @@ def main() -> int:
     val = subparsers.add_parser("validate", help="validate run JSON files")
     val.add_argument("files", nargs="+")
     val.set_defaults(handler=cmd_validate)
+
+    meas = subparsers.add_parser("measure", help="run a command and record wall/CPU/RSS phase metrics")
+    meas.add_argument("--out-dir", default="target/reports")
+    meas.add_argument("--phases-file", default="")
+    meas.add_argument("--stage", required=True)
+    meas.add_argument("--phase", required=True, choices=(*VALID_PHASES, "build"))
+    meas.add_argument("--skip-status-file", default="")
+    meas.add_argument("--allow-not-run-exit", action="store_true", help="exit 0 when child exits 77 (still recorded as NOT_RUN)")
+    meas.add_argument("--shell", default="", help="shell command string executed via bash -c")
+    meas.add_argument("cmd", nargs=argparse.REMAINDER)
+    meas.set_defaults(handler=cmd_measure)
+
+    summ = subparsers.add_parser("summary", help="print per-phase p50/p95 and CPU/RSS JSON summary")
+    summ.add_argument("--out-dir", default="target/reports")
+    summ.add_argument("--runs-dir", default="")
+    summ.add_argument("--suite", default="")
+    summ.set_defaults(handler=cmd_summary)
 
     args = parser.parse_args()
     return args.handler(args)
