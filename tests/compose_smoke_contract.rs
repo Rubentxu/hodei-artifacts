@@ -10,10 +10,17 @@
 //!    a backend the API does not support, using the real messages of the API;
 //! 3. the smoke script actually uses both helpers.
 
+mod support;
+
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use support::graph_lab::{
+    Lab, current_process_start_ticks, is_valid_run_id, parse_immutable_container_id,
+    parse_proc_stat_start_ticks, resolve_run_id,
+};
 
 const COMPOSE_FILES: &[&str] = &[
     "compose.yaml",
@@ -213,4 +220,144 @@ fn the_smoke_generates_an_ephemeral_signing_key() {
             && script.contains("openssl rand -hex 32"),
         "the smoke must generate its own key, not ship one"
     );
+}
+
+#[test]
+fn graph_lab_validates_run_id_and_immutable_container_ids() {
+    assert!(is_valid_run_id("run-a"));
+    assert!(is_valid_run_id("hsp347:ci_1.0-alpha"));
+    assert!(!is_valid_run_id(""));
+    assert!(!is_valid_run_id("run a"));
+    assert!(!is_valid_run_id("run*"));
+    assert!(!is_valid_run_id("../escape"));
+
+    assert_eq!(
+        resolve_run_id("hsp237", Some("run-a")).expect("valid override"),
+        "run-a"
+    );
+    assert!(resolve_run_id("hsp237", Some("bad id")).is_err());
+
+    let generated_a = resolve_run_id("hsp237", None).expect("generated run_id a");
+    let generated_b = resolve_run_id("hsp237", None).expect("generated run_id b");
+    assert!(is_valid_run_id(&generated_a));
+    assert!(is_valid_run_id(&generated_b));
+    assert_ne!(generated_a, generated_b);
+
+    let full_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        parse_immutable_container_id(&format!("Trying to pull image...\n  {full_id}\n"))
+            .expect("parses last hex line"),
+        full_id
+    );
+    assert_eq!(
+        parse_immutable_container_id("ABCDEF012345").expect("accepts 12-hex ID"),
+        "abcdef012345"
+    );
+    assert!(parse_immutable_container_id("hsp237-alpha-12345").is_err());
+    assert!(parse_immutable_container_id("deadbeef").is_err());
+    assert!(parse_immutable_container_id("   \n  ").is_err());
+
+    let fake_stat = "4321 (my (lab) proc) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 987654321 0 0\n";
+    assert_eq!(parse_proc_stat_start_ticks(fake_stat), Some(987_654_321));
+    #[cfg(target_os = "linux")]
+    assert!(current_process_start_ticks().is_some_and(|ticks| ticks > 0));
+}
+
+#[test]
+fn graph_lab_emits_lab_doctor_manifest_and_cleans_temp_manifest_on_drop() {
+    let cid_zero = "000000000000000000000000000000000000000000000000000000000000a001";
+    let cid_alpha = "000000000000000000000000000000000000000000000000000000000000a002";
+
+    // Managed temporary manifest is written and removed on Drop.
+    let managed_path = {
+        let mut lab = Lab::with_ownership("hsp347-test", "run-a".to_string(), None);
+        assert_eq!(lab.run_id_label_arg(), "hodei.run_id=run-a");
+        lab.record_container_id(cid_zero.to_string());
+        lab.record_container_id(cid_alpha.to_string());
+        let manifest_text =
+            fs::read_to_string(&lab.manifest_path).expect("managed manifest is readable");
+        assert!(manifest_text.contains("run_id=run-a\n"));
+        assert!(
+            manifest_text.contains(&format!("pid={} start_ticks=", std::process::id())),
+            "expected pid + start_ticks line in manifest:\n{manifest_text}"
+        );
+        assert!(manifest_text.contains(&format!("container_id={cid_zero}\n")));
+        assert!(manifest_text.contains(&format!("container_id={cid_alpha}\n")));
+        // Clear containers before Drop so Drop does not invoke podman on synthetic IDs.
+        lab.containers.clear();
+        lab.manifest_path.clone()
+    };
+    assert!(
+        !managed_path.exists(),
+        "managed temporary manifest must be removed on Drop"
+    );
+
+    // Caller-provided manifest path is preserved on Drop.
+    let external_dir = tempfile::tempdir().expect("temp dir");
+    let external_manifest = external_dir.path().join("external-manifest.txt");
+    {
+        let mut lab = Lab::with_ownership(
+            "hsp347-ext",
+            "run-ab".to_string(),
+            Some(external_manifest.clone()),
+        );
+        lab.record_container_id(cid_zero.to_string());
+        lab.containers.clear();
+    }
+    let ext_text =
+        fs::read_to_string(&external_manifest).expect("external manifest remains after Drop");
+    assert!(ext_text.contains("run_id=run-ab\n"));
+    assert!(ext_text.contains(&format!("container_id={cid_zero}\n")));
+}
+
+#[test]
+fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract() {
+    let script = root().join("scripts/dgraph-it-gate.sh");
+
+    // NOT_RUN case: HODEI_GRAPH_IT_ENDPOINT unset
+    let dir_not_run = tempfile::tempdir().expect("temp dir");
+    let out_not_run = Command::new("bash")
+        .arg(&script)
+        .current_dir(dir_not_run.path())
+        .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+        .env("HODEI_LAB_RUN_ID", "run-a")
+        .env("HODEI_LAB_MANIFEST_PATH", "/tmp/hodei-run-a.manifest")
+        .output()
+        .expect("dgraph-it-gate runs");
+    assert!(out_not_run.status.success());
+    let status_not_run =
+        fs::read_to_string(dir_not_run.path().join("target/uat/dgraph-it-status.txt"))
+            .expect("status file written");
+    assert!(status_not_run.starts_with("NOT_RUN: HODEI_GRAPH_IT_ENDPOINT is not set."));
+    assert!(status_not_run.contains("HODEI_LAB_RUN_ID=run-a\n"));
+    assert!(status_not_run.contains("HODEI_LAB_MANIFEST_PATH=/tmp/hodei-run-a.manifest\n"));
+
+    // RUN case: HODEI_GRAPH_IT_ENDPOINT set
+    let dir_run = tempfile::tempdir().expect("temp dir");
+    let out_run = Command::new("bash")
+        .arg(&script)
+        .current_dir(dir_run.path())
+        .env("HODEI_GRAPH_IT_ENDPOINT", "127.0.0.1:9080")
+        .env("HODEI_LAB_RUN_ID", "run-ab")
+        .env("HODEI_LAB_MANIFEST_PATH", "/tmp/hodei-run-ab.manifest")
+        .output()
+        .expect("dgraph-it-gate runs");
+    assert!(out_run.status.success());
+    let status_run = fs::read_to_string(dir_run.path().join("target/uat/dgraph-it-status.txt"))
+        .expect("status file written");
+    assert!(status_run.starts_with("RUN: the *_it targets run against 127.0.0.1:9080"));
+    assert!(!status_run.contains("NOT_RUN:"));
+    assert!(status_run.contains("HODEI_LAB_RUN_ID=run-ab\n"));
+    assert!(status_run.contains("HODEI_LAB_MANIFEST_PATH=/tmp/hodei-run-ab.manifest\n"));
+
+    // Invalid HODEI_LAB_RUN_ID fails closed (exit 2)
+    let dir_bad = tempfile::tempdir().expect("temp dir");
+    let out_bad = Command::new("bash")
+        .arg(&script)
+        .current_dir(dir_bad.path())
+        .env("HODEI_GRAPH_IT_ENDPOINT", "127.0.0.1:9080")
+        .env("HODEI_LAB_RUN_ID", "bad run id")
+        .output()
+        .expect("dgraph-it-gate runs");
+    assert_eq!(out_bad.status.code(), Some(2));
 }
