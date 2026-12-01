@@ -139,6 +139,97 @@ pub async fn resolve(
     resolve_url(fetcher, store, ledger, request, known, url).await
 }
 
+/// Content verified and stored by digest, but not yet published to a route.
+#[derive(Debug, Clone)]
+pub struct StagedContent {
+    pub digest: ContentDigest,
+    pub size_bytes: u64,
+    pub checksum: ChecksumEvidence,
+    pub source_url: String,
+    pub redirects: u8,
+}
+
+/// Fetches and verifies an object into CAS without publishing a route mapping or receipt.
+///
+/// The fetch preserves all `ProxyFetcher` rules (scopes, egress, redirects,
+/// limits, and configured authentication); the blob is only referenced once the
+/// caller commits its atomic snapshot.
+pub(crate) async fn stage_asset(
+    fetcher: &ProxyFetcher,
+    store: &dyn BlobStore,
+    upstream: &UpstreamConfig,
+    asset_path: &str,
+    accept: Option<&str>,
+) -> Result<StagedContent, ResolveError> {
+    if upstream.cache.offline {
+        return Err(FetchError::Offline.into());
+    }
+    let url = upstream.target(asset_path).ok_or(FetchError::OutOfScope)?;
+    let mut opened = match fetcher
+        .open_conditional_with_token(upstream, url, accept, None, None)
+        .await?
+    {
+        Fetched::Content(opened) => *opened,
+        Fetched::Unauthorized { challenge } => {
+            return Err(FetchError::Unauthorized(challenge.unwrap_or_default()).into());
+        }
+        Fetched::NotModified(_) => return Err(FetchError::Status(304).into()),
+    };
+    let source_url = opened.source_url();
+    let redirects = opened.redirects();
+    // RPM metadata is authenticated by the signed repomd and its declared
+    // checksums, not by optional HTTP checksum headers.
+    let mut guard = opened.guard(false);
+    let mut session = store.begin().await?;
+    loop {
+        match opened.chunk().await {
+            Ok(Some(chunk)) => {
+                if let Err(error) = guard.push(chunk.len()) {
+                    let _ = session.abort().await;
+                    return Err(error.into());
+                }
+                if let Err(error) = session.append(&chunk).await {
+                    let _ = session.abort().await;
+                    return Err(error.into());
+                }
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let _ = session.abort().await;
+                return Err(error.into());
+            }
+        }
+    }
+    let digest = session.the_digest();
+    let verified = match guard.finish(&digest.value) {
+        Ok(verified) => verified,
+        Err(error) => {
+            let _ = session.abort().await;
+            return Err(error.into());
+        }
+    };
+    let digest = match session
+        .commit(CommitExpectation {
+            digest,
+            length: verified.size_bytes,
+        })
+        .await
+    {
+        Ok(digest) => digest,
+        Err(error) => {
+            let _ = session.abort().await;
+            return Err(error.into());
+        }
+    };
+    Ok(StagedContent {
+        digest,
+        size_bytes: verified.size_bytes,
+        checksum: verified.evidence,
+        source_url,
+        redirects,
+    })
+}
+
 /// Like [`resolve`], but with the exact URL the content is fetched from.
 ///
 /// Used by the PyPI surface: a project's page and each distribution

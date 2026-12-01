@@ -17,6 +17,147 @@ use crate::model::{
 };
 use crate::search::{SearchPage, SearchQuery};
 
+/// Durable identity of an RPM repository snapshot namespace.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RpmSnapshotKey {
+    /// Owning account, used as the tenant boundary.
+    pub account: String,
+    /// Repository key.
+    pub repository: String,
+    /// Stable upstream repository identifier.
+    pub upstream_id: String,
+}
+
+/// A verified RPM repository metadata object in CAS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmCasReference {
+    /// CAS location, including tenant, scope, and digest.
+    pub location: BlobLocation,
+    /// Verified object length.
+    pub size_bytes: u64,
+}
+
+/// Checksum declaration extracted from the committed repomd document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmRepomdChecksum {
+    /// Repomd data type (for example `primary`).
+    pub data_type: String,
+    /// Upstream-relative path declared by repomd.
+    pub location: String,
+    /// Digest declared by repomd for the referenced metadata.
+    pub checksum: ContentDigest,
+    /// Referenced metadata object in CAS.
+    pub content: RpmCasReference,
+}
+
+/// Immutable RPM metadata snapshot with verified repomd, signature, and primary metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RpmRepositorySnapshot {
+    /// Locally committed generation, independent of upstream revision.
+    pub generation: u64,
+    /// Decimal-u64 monotonic revision asserted by the signed upstream repomd.
+    pub upstream_revision: u64,
+    /// Stable digest of the committed repomd bytes.
+    pub repomd_digest: ContentDigest,
+    /// Verified repomd document in CAS.
+    pub repomd: RpmCasReference,
+    /// Verified detached signature for repomd.
+    pub signature: RpmCasReference,
+    /// Verified primary metadata in CAS.
+    pub primary: RpmCasReference,
+    /// Metadata checksum declarations committed by repomd.
+    pub checksums: Vec<RpmRepomdChecksum>,
+}
+
+/// Result of checking a candidate against the current upstream revision and digest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RpmSnapshotComparisonError {
+    /// Candidate would roll back the signed upstream revision.
+    UpstreamRollback,
+    /// The upstream reused its revision for different repomd content.
+    RevisionCollision,
+}
+
+impl RpmRepositorySnapshot {
+    /// Validate monotonic upstream revision and idempotence against a current snapshot.
+    pub fn compare_upstream(&self, current: &Self) -> Result<(), RpmSnapshotComparisonError> {
+        if self.upstream_revision < current.upstream_revision {
+            Err(RpmSnapshotComparisonError::UpstreamRollback)
+        } else if self.upstream_revision == current.upstream_revision {
+            if self.repomd_digest == current.repomd_digest {
+                Ok(())
+            } else {
+                Err(RpmSnapshotComparisonError::RevisionCollision)
+            }
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Durable storage contract for immutable RPM repository generations.
+#[async_trait]
+pub trait RpmSnapshotStore: Send + Sync {
+    /// Read the current committed generation, if one exists.
+    async fn current_rpm_snapshot(
+        &self,
+        key: &RpmSnapshotKey,
+    ) -> Result<Option<RpmRepositorySnapshot>, CatalogError>;
+
+    /// Publish metadata iff the current local generation equals `expected_generation`.
+    ///
+    /// Verified CAS bytes may exist before publication. Comparison of the expected generation,
+    /// metadata commit, pointer movement, and generation assignment are atomic. A mismatch fails
+    /// closed with `CatalogError::PreconditionFailed`.
+    async fn publish_rpm_snapshot(
+        &self,
+        key: &RpmSnapshotKey,
+        expected_generation: Option<u64>,
+        snapshot: RpmRepositorySnapshot,
+    ) -> Result<(), CatalogError>;
+}
+
+#[cfg(test)]
+mod rpm_snapshot_tests {
+    use super::*;
+
+    fn snapshot(revision: u64, digest: &str) -> RpmRepositorySnapshot {
+        let digest = ContentDigest::sha256(digest.repeat(32));
+        let reference = RpmCasReference {
+            location: BlobLocation::new(
+                "account",
+                crate::model::DigestScope::AccountPartitioned,
+                digest.clone(),
+            ),
+            size_bytes: 1,
+        };
+        RpmRepositorySnapshot {
+            generation: 1,
+            upstream_revision: revision,
+            repomd_digest: digest,
+            repomd: reference.clone(),
+            signature: reference.clone(),
+            primary: reference,
+            checksums: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn upstream_revision_comparison_is_monotonic_and_idempotent() {
+        let current = snapshot(4, "a");
+        assert_eq!(snapshot(5, "b").compare_upstream(&current), Ok(()));
+        assert_eq!(
+            snapshot(3, "b").compare_upstream(&current),
+            Err(RpmSnapshotComparisonError::UpstreamRollback)
+        );
+        assert_eq!(snapshot(4, "a").compare_upstream(&current), Ok(()));
+        assert_eq!(
+            snapshot(4, "b").compare_upstream(&current),
+            Err(RpmSnapshotComparisonError::RevisionCollision)
+        );
+    }
+}
+
 /// Durable identity of an APT group snapshot namespace.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct AptSnapshotKey {

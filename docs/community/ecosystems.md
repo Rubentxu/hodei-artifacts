@@ -33,7 +33,7 @@ expone en tiempo de ejecución en `GET /api/v1/capabilities`:
 | `go` | Sí | Sí | Sí | `/go/{repo}/...` | Grupo resuelve versión completa desde un único miembro |
 | `nuget` | Sí | Sí | No | `/nuget/{repo}/...` | NuGet v3; `group` rechazado en dialecto NuGet |
 | `apt` | Sí | No | No | `/apt/{repo}/...` | Índice `Packages`/`Release` + `Release.gpg` + clave pública |
-| `rpm` | Sí | No | No | `/yum/{repo}/...` | Repodata `repomd.xml` + `repomd.xml.asc` + `/key.asc` |
+| `rpm` | Sí | Sí | Sí | `/yum/{repo}/...` | Repodata `repomd.xml` + `repomd.xml.asc` + `/key.asc` |
 | `terraform` | Sí | Sí | No | `/terraform/{repo}/...` | Network mirror de providers (proxy) y registry privado de módulos (hosted); el mirror solo habla con upstreams que sirvan ese protocolo, y para que `terraform init` instale providers necesita una clave en `[signing]` (URLs de zip firmadas; ver [`configuration.md`](configuration.md) §5.9) |
 | `conan` | Sí | No | No | `/conan/{repo}/...` | Conan 2: recipes y binarios por package id (solo hosted) |
 | `galaxy` | Sí | No | No | `/galaxy/{repo}/...` | Colecciones de Ansible Galaxy por API v3 (solo hosted) |
@@ -363,15 +363,17 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### RPM / Yum (`rpm`)
 
-- **Estado:** `NOT_RUN` (acreditado en workspace por `hsp122_yum_e2e` y `hsp122_yum_client`)
-- **Versión de cliente:** `dnf` `4.14+` / `rpm` `4.18+`
-- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`RepositoryFormat::Rpm` solo sirve `hosted` en esta versión)
+- **Estado:** `NOT_RUN` para el cliente real: el contrato del proxy y sus snapshots se ejercitan en `hsp235_rpm_proxy`, pero falta ejecutar DNF5 contra un upstream compatible y un RPM instalable firmado (AC1).
+- **Versión de cliente:** DNF5: sin versión mínima validada por una instalación real.
+- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream`; RPM publica `hosted`, `proxy` y `group`. El proxy requiere `gpg_key_armor` con la clave pública del upstream para verificar y servir la firma de `repomd.xml`.
 - **Rutas reales:**
   - `hosted`: `PUT /yum/{repo}/pool/{pkg}.rpm`, `GET /yum/{repo}/repodata/repomd.xml`, `GET /yum/{repo}/repodata/repomd.xml.asc`, `GET /yum/{repo}/key.asc`
-  - Límite de carga: `max_body_size` + `256 KiB`
+  - `proxy`: `GET /yum/{repo}/repodata/repomd.xml`, `GET /yum/{repo}/repodata/repomd.xml.asc`, `GET /yum/{repo}/key.asc`; metadata y paquetes solo desde las rutas declaradas y tras verificar sus checksums.
+  - Límite de carga: `max_body_size` + `256 KiB` (publicación hosted).
+- **Integridad y caché:** el servicio verifica la firma upstream y los checksums de metadata y paquetes antes de publicar el snapshot; offline solo sirve bytes ya almacenados, sin fallback directo.
 - **Credenciales seguras y firma:** configura `gpgcheck=1` y `repo_gpgcheck=1` con `gpgkey=https://artifacts.example.com/yum/doc-rpm/key.asc`; **nunca** uses `gpgcheck=0` ni `sslverify=0` en producción.
 
-**Ejemplo offline (laboratorio local `127.0.0.1`):**
+**Ejemplo offline de repositorio hosted (laboratorio local `127.0.0.1`):**
 
 ```bash
 curl -sS -X POST "http://127.0.0.1:${PORT}/api/v1/catalog/repositories" \

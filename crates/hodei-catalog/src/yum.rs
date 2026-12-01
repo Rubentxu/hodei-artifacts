@@ -501,10 +501,12 @@ impl UpstreamRoute {
             _ => {}
         }
         // The upstream decides the layout: its `repodata` may have more
-        // indexes than the `primary`, and its pool may be `Packages/`.
+        // indexes than the `primary`, and packages may live under `Packages/`,
+        // `pool/`, or directly in the repository root.
         let known = rest.starts_with("repodata/")
             || rest.starts_with("Packages/")
-            || (rest.starts_with("pool/") && rest.ends_with(".rpm"));
+            || (rest.starts_with("pool/") && rest.ends_with(".rpm"))
+            || (rest.ends_with(".rpm") && !rest.contains('/'));
         if !known || !is_safe_upstream_path(rest) {
             return Err(YumError::BadIdentity(rest.to_string()));
         }
@@ -651,6 +653,74 @@ impl GroupRoute {
     }
 }
 
+/// Parse the mandatory decimal monotonic revision from a `repomd.xml` document.
+///
+/// Only a unique, plain-text `revision` element is accepted. Comments, CDATA and
+/// similarly prefixed tag names cannot supply the revision. Missing, malformed,
+/// or ambiguous revisions fail closed.
+pub fn repomd_revision(repomd: &str) -> Option<u64> {
+    let mut cursor = 0usize;
+    let mut revision = None;
+    let mut revision_content = None;
+    while let Some(offset) = repomd[cursor..].find('<') {
+        let start = cursor + offset;
+        if repomd[start..].starts_with("<!--") {
+            cursor = start + 4 + repomd[start + 4..].find("-->")? + 3;
+            continue;
+        }
+        if repomd[start..].starts_with("<![CDATA[") {
+            cursor = start + 9 + repomd[start + 9..].find("]]>")? + 3;
+            continue;
+        }
+        if repomd[start..].starts_with("<?") {
+            cursor = start + 2 + repomd[start + 2..].find("?>")? + 2;
+            continue;
+        }
+        if repomd[start..].starts_with("<!") {
+            cursor = start + 2 + repomd[start + 2..].find('>')? + 1;
+            continue;
+        }
+
+        let head_end = repomd[start..].find('>')? + start;
+        let token = repomd[start + 1..head_end].trim();
+        let (closing, name_and_tail) = token
+            .strip_prefix('/')
+            .map_or((false, token), |name| (true, name.trim()));
+        let name_end = name_and_tail
+            .find(|character: char| character.is_whitespace() || character == '/')
+            .unwrap_or(name_and_tail.len());
+        let exact_revision = &name_and_tail[..name_end] == "revision";
+        if exact_revision {
+            if !name_and_tail[name_end..].trim().is_empty() {
+                return None;
+            }
+            if closing {
+                let content_start = revision_content.take()?;
+                if revision.is_some() {
+                    return None;
+                }
+                let value = repomd[content_start..start].trim();
+                if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+                    return None;
+                }
+                revision = Some(value.parse::<u64>().ok()?);
+            } else {
+                if revision.is_some() || revision_content.is_some() {
+                    return None;
+                }
+                revision_content = Some(head_end + 1);
+            }
+        } else if revision_content.is_some() {
+            return None;
+        }
+        cursor = head_end + 1;
+    }
+    if revision_content.is_some() {
+        return None;
+    }
+    revision
+}
+
 /// Primary metadata entry extracted from a `repomd.xml` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredPrimary {
@@ -785,6 +855,73 @@ pub fn parse_package_entries(primary_xml: &str) -> Result<Vec<PackageEntry>, Yum
         });
     }
     Ok(out)
+}
+
+/// Decode a primary metadata asset under a caller-supplied decompressed-size limit.
+///
+/// Only plain XML, gzip, and xz inputs are accepted. Unsupported formats and
+/// malformed or oversized streams fail closed.
+pub fn decode_primary(
+    location: &str,
+    bytes: &[u8],
+    max_uncompressed_bytes: usize,
+) -> Result<String, YumError> {
+    use std::io::Read;
+
+    let reader: Box<dyn Read + '_> = if location.ends_with(".xml.gz") {
+        Box::new(flate2::read::GzDecoder::new(bytes))
+    } else if location.ends_with(".xml.xz") {
+        Box::new(xz2::read::XzDecoder::new(bytes))
+    } else if location.ends_with(".xml") {
+        Box::new(bytes)
+    } else {
+        return Err(YumError::BadContainer("unsupported primary compression"));
+    };
+    let limit = max_uncompressed_bytes.saturating_add(1) as u64;
+    let mut decoded = Vec::new();
+    reader
+        .take(limit)
+        .read_to_end(&mut decoded)
+        .map_err(|_| YumError::BadContainer("primary metadata decompression failed"))?;
+    if decoded.len() > max_uncompressed_bytes {
+        return Err(YumError::BadContainer(
+            "primary metadata exceeds its size limit",
+        ));
+    }
+    String::from_utf8(decoded).map_err(|_| YumError::BadContainer("primary metadata is not UTF-8"))
+}
+
+/// Return the SHA-256 declared for one package path in `primary.xml`.
+///
+/// A missing package returns `None`; malformed, unsupported, or ambiguous
+/// checksum declarations are errors so callers can reject the package fetch.
+pub fn declared_package_checksum(
+    primary_xml: &str,
+    location: &str,
+) -> Result<Option<String>, YumError> {
+    let packages = parse_package_entries(primary_xml)?;
+    let mut expected = None;
+    for package in packages
+        .iter()
+        .filter(|package| package.location == location)
+    {
+        if expected.is_some() {
+            return Err(YumError::BadContainer("package location is ambiguous"));
+        }
+        let (head, checksum) =
+            element_of(&package.xml, "checksum").ok_or(YumError::MissingField("CHECKSUM"))?;
+        if attribute_of(&head, "type").as_deref() != Some("sha256")
+            || attribute_of(&head, "pkgid").as_deref() != Some("YES")
+            || checksum.len() != SHA256_HEX_LENGTH
+            || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(YumError::BadContainer(
+                "package SHA-256 checksum is invalid",
+            ));
+        }
+        expected = Some(checksum.to_ascii_lowercase());
+    }
+    Ok(expected)
 }
 
 /// Merges package entries from group members in precedence order (index 0 wins).
@@ -935,6 +1072,52 @@ pub(crate) fn rpm_fields<'a>(
 mod tests {
     use super::*;
 
+    #[test]
+    fn repomd_revision_requires_one_exact_decimal_u64_element() {
+        assert_eq!(
+            repomd_revision("<repomd><revision>42</revision></repomd>"),
+            Some(42)
+        );
+        assert_eq!(
+            repomd_revision("<repomd><revision>18446744073709551615</revision></repomd>"),
+            Some(u64::MAX)
+        );
+        assert_eq!(repomd_revision("<repomd></repomd>"), None);
+        assert_eq!(
+            repomd_revision("<repomd><revision>-1</revision></repomd>"),
+            None
+        );
+        assert_eq!(
+            repomd_revision("<repomd><revision>18446744073709551616</revision></repomd>"),
+            None
+        );
+        assert_eq!(
+            repomd_revision("<repomd><revision>1</revision><revision>2</revision></repomd>"),
+            None
+        );
+        assert_eq!(
+            repomd_revision("<repomd><revisionX>42</revision></repomd>"),
+            None
+        );
+        assert_eq!(
+            repomd_revision("<repomd><!-- <revision>42</revision> --></repomd>"),
+            None
+        );
+        assert_eq!(
+            repomd_revision("<repomd><![CDATA[<revision>42</revision>]]></repomd>"),
+            None
+        );
+        assert_eq!(
+            repomd_revision("<repomd><revision source=\"upstream\">42</revision></repomd>"),
+            None
+        );
+        assert_eq!(
+            repomd_revision("<repomd><revision><value>42</value></revision></repomd>"),
+            None
+        );
+        assert_eq!(repomd_revision("<repomd><revision>42</repomd>"), None);
+    }
+
     fn hello_rpm() -> Vec<u8> {
         build_test_rpm(&rpm_fields("hello-hodei", "1.0.0", "1.fc40", "x86_64"))
     }
@@ -1025,6 +1208,47 @@ mod tests {
         let document = primary_document(&["<package type=\"rpm\">\n</package>\n", "otra"]);
         assert!(document.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<metadata xmlns=\"http://linux.duke.edu/metadata/common\" xmlns:rpm=\"http://linux.duke.edu/metadata/rpm\" packages=\"2\">"));
         assert!(document.ends_with("otra</metadata>\n"));
+    }
+
+    #[test]
+    fn primary_package_checksum_is_selected_by_exact_location() {
+        let checksum = "AB".repeat(32);
+        let primary = format!(
+            "<metadata><package type=\"rpm\"><name>hello</name><arch>x86_64</arch><version ver=\"1\" rel=\"1\"/><checksum type=\"sha256\" pkgid=\"YES\">{checksum}</checksum><location href=\"Packages/hello.rpm\"/></package></metadata>"
+        );
+        assert_eq!(
+            declared_package_checksum(&primary, "Packages/hello.rpm").unwrap(),
+            Some(checksum.to_ascii_lowercase())
+        );
+        assert_eq!(
+            declared_package_checksum(&primary, "Packages/other.rpm").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn primary_checksum_and_decompression_fail_closed() {
+        let primary = "<metadata><package type=\"rpm\"><name>hello</name><arch>x86_64</arch><version ver=\"1\" rel=\"1\"/><checksum type=\"sha1\" pkgid=\"YES\">abc</checksum><location href=\"Packages/hello.rpm\"/></package></metadata>";
+        assert!(declared_package_checksum(primary, "Packages/hello.rpm").is_err());
+
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder.write_all(b"<metadata/>").unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert_eq!(
+            decode_primary("repodata/primary.xml.gz", &compressed, 32).unwrap(),
+            "<metadata/>"
+        );
+        assert!(decode_primary("repodata/primary.xml.gz", &compressed, 4).is_err());
+
+        let mut encoder = xz2::write::XzEncoder::new(Vec::new(), 6);
+        encoder.write_all(b"<metadata/>").unwrap();
+        let compressed = encoder.finish().unwrap();
+        assert_eq!(
+            decode_primary("repodata/primary.xml.xz", &compressed, 32).unwrap(),
+            "<metadata/>"
+        );
+        assert!(decode_primary("repodata/primary.xml.zck", &compressed, 32).is_err());
     }
 
     #[test]
@@ -1158,6 +1382,7 @@ mod tests {
             "repodata/primary.xml.gz".to_string(),
             "Packages/hello-1.0-1.x86_64.rpm".to_string(),
             "pool/hello-1.0-1.x86_64.rpm".to_string(),
+            "terraform-1.17.2-1.x86_64.rpm".to_string(),
         ] {
             assert_eq!(
                 UpstreamRoute::parse(&path).unwrap(),
@@ -1175,6 +1400,7 @@ mod tests {
             "/repodata/repomd.xml",
             "Packages/",
             "pool/hello.txt",
+            "top-level/subdir.rpm",
             "otra/cosa",
             "index.html",
         ] {

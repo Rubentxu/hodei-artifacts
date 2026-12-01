@@ -49,7 +49,9 @@ use hodei_catalog::{
     CatalogAuthorizer, CatalogError, CatalogReader, CatalogResource, CatalogSearch, CatalogWriter,
     DigestScope, MutableTag, PackageCoordinates, PackageVersion, Precondition, Publication,
     PublishOutcome, ReferrerRecord, RepositoryConfig, RepositoryDescriptor, RepositoryFormat,
-    RepositoryMode, ServeChannel, TrustLedger, TrustState,
+    RepositoryMode, RpmCasReference, RpmRepomdChecksum, RpmRepositorySnapshot,
+    RpmSnapshotComparisonError, RpmSnapshotKey, RpmSnapshotStore, ServeChannel, TrustLedger,
+    TrustState,
 };
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use hodei_graph_client::guard::{GuardKind, GuardScope, GuardedEffect};
@@ -259,6 +261,65 @@ pub fn catalog_schema_dql() -> String {
         ),
         ("hodei.catalog.apt_pointer.revision", "int", ""),
         (
+            "hodei.catalog.rpm_snapshot.key",
+            "string",
+            "@index(exact) @upsert",
+        ),
+        (
+            "hodei.catalog.rpm_snapshot.namespace",
+            "string",
+            "@index(exact)",
+        ),
+        (
+            "hodei.catalog.rpm_snapshot.generation",
+            "int",
+            "@index(int)",
+        ),
+        (
+            "hodei.catalog.rpm_snapshot.upstream_revision",
+            "string",
+            "@index(exact)",
+        ),
+        (
+            "hodei.catalog.rpm_snapshot.repomd_digest",
+            "string",
+            "@index(exact)",
+        ),
+        ("hodei.catalog.rpm_snapshot.payload", "string", ""),
+        (
+            "hodei.catalog.rpm_pointer.key",
+            "string",
+            "@index(exact) @upsert",
+        ),
+        ("hodei.catalog.rpm_pointer.generation", "int", ""),
+        (
+            "hodei.catalog.rpm_snapshot_root.key",
+            "string",
+            "@index(exact) @upsert",
+        ),
+        (
+            "hodei.catalog.rpm_snapshot_root.account",
+            "string",
+            "@index(exact)",
+        ),
+        (
+            "hodei.catalog.rpm_snapshot_root.repository",
+            "string",
+            "@index(exact)",
+        ),
+        ("hodei.catalog.rpm_snapshot_root.subject", "string", ""),
+        (
+            "hodei.catalog.rpm_snapshot_root.digest_algorithm",
+            "string",
+            "@index(exact)",
+        ),
+        (
+            "hodei.catalog.rpm_snapshot_root.digest",
+            "string",
+            "@index(exact)",
+        ),
+        ("hodei.catalog.rpm_snapshot_root.size_bytes", "int", ""),
+        (
             "hodei.catalog.apt_packages_hash.key",
             "string",
             "@index(exact) @upsert",
@@ -382,6 +443,17 @@ pub fn catalog_schema_dql() -> String {
             "key account repository subject digest_algorithm digest size_bytes",
         ),
         ("CatalogAptPointer", "apt_pointer", "key revision"),
+        (
+            "CatalogRpmSnapshot",
+            "rpm_snapshot",
+            "key namespace generation upstream_revision repomd_digest payload",
+        ),
+        ("CatalogRpmPointer", "rpm_pointer", "key generation"),
+        (
+            "CatalogRpmSnapshotRoot",
+            "rpm_snapshot_root",
+            "key account repository subject digest_algorithm digest size_bytes",
+        ),
         (
             "CatalogAptPackagesHash",
             "apt_packages_hash",
@@ -5242,6 +5314,418 @@ impl AptSnapshotStore for DgraphCatalogStore {
     }
 }
 
+const RPM_SNAPSHOT_MAX_PAYLOAD: usize = 900_000;
+
+fn rpm_namespace(key: &RpmSnapshotKey) -> String {
+    format!(
+        "{}|{}|{}",
+        key_part(&key.account),
+        key_part(&key.repository),
+        key_part(&key.upstream_id)
+    )
+}
+
+fn rpm_generation_key(namespace: &str, generation: u64) -> String {
+    format!("{namespace}|{generation}")
+}
+
+fn rpm_digest_text(digest: &ContentDigest) -> String {
+    format!("{}:{}", digest.algorithm, digest.value)
+}
+
+fn rpm_parse_digest(value: &str, field: &'static str) -> Result<ContentDigest, CatalogError> {
+    let (algorithm, value) = value
+        .split_once(':')
+        .ok_or_else(|| CatalogError::corrupt("RPM snapshot", field, "invalid"))?;
+    let algorithm = match algorithm {
+        "sha256" => DigestAlgorithm::Sha256,
+        "sha512" => DigestAlgorithm::Sha512,
+        _ => return Err(CatalogError::corrupt("RPM snapshot", field, "algorithm")),
+    };
+    Ok(ContentDigest {
+        algorithm,
+        value: value.to_owned(),
+    })
+}
+
+fn rpm_cas_value(reference: &RpmCasReference) -> serde_json::Value {
+    serde_json::json!({
+        "account": reference.location.account,
+        "scope": match reference.location.scope {
+            DigestScope::Global => "global",
+            DigestScope::AccountPartitioned => "account_partitioned",
+        },
+        "digest": rpm_digest_text(&reference.location.digest),
+        "size_bytes": reference.size_bytes,
+    })
+}
+
+fn rpm_cas_from_value(value: &serde_json::Value) -> Result<RpmCasReference, CatalogError> {
+    let account = value["account"]
+        .as_str()
+        .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "CAS account", "missing"))?;
+    let scope = match value["scope"].as_str() {
+        Some("global") => DigestScope::Global,
+        Some("account_partitioned") => DigestScope::AccountPartitioned,
+        _ => {
+            return Err(CatalogError::corrupt(
+                "RPM snapshot",
+                "CAS scope",
+                "invalid",
+            ));
+        }
+    };
+    let digest = rpm_parse_digest(
+        value["digest"]
+            .as_str()
+            .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "CAS digest", "missing"))?,
+        "CAS digest",
+    )?;
+    let size_bytes = value["size_bytes"]
+        .as_u64()
+        .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "CAS size", "invalid"))?;
+    Ok(RpmCasReference {
+        location: BlobLocation::new(account, scope, digest),
+        size_bytes,
+    })
+}
+
+fn rpm_snapshot_payload(snapshot: &RpmRepositorySnapshot) -> serde_json::Value {
+    serde_json::json!({
+        "generation": snapshot.generation,
+        "upstream_revision": snapshot.upstream_revision,
+        "repomd_digest": rpm_digest_text(&snapshot.repomd_digest),
+        "repomd": rpm_cas_value(&snapshot.repomd),
+        "signature": rpm_cas_value(&snapshot.signature),
+        "primary": rpm_cas_value(&snapshot.primary),
+        "checksums": snapshot.checksums.iter().map(|entry| serde_json::json!({
+            "data_type": entry.data_type,
+            "location": entry.location,
+            "checksum": rpm_digest_text(&entry.checksum),
+            "content": rpm_cas_value(&entry.content),
+        })).collect::<Vec<_>>(),
+    })
+}
+
+fn rpm_snapshot_from_row(row: &serde_json::Value) -> Result<RpmRepositorySnapshot, CatalogError> {
+    let payload: serde_json::Value = serde_json::from_str(
+        row["hodei.catalog.rpm_snapshot.payload"]
+            .as_str()
+            .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "payload", "missing"))?,
+    )
+    .map_err(|error| CatalogError::corrupt("RPM snapshot", "payload", error.to_string()))?;
+    let generation = row["hodei.catalog.rpm_snapshot.generation"]
+        .as_u64()
+        .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "generation", "invalid"))?;
+    let upstream_revision = row["hodei.catalog.rpm_snapshot.upstream_revision"]
+        .as_str()
+        .and_then(|value| value.parse::<u64>().ok())
+        .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "upstream revision", "invalid"))?;
+    let repomd_digest = rpm_parse_digest(
+        row["hodei.catalog.rpm_snapshot.repomd_digest"]
+            .as_str()
+            .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "repomd digest", "missing"))?,
+        "repomd digest",
+    )?;
+    let embedded_generation = payload["generation"]
+        .as_u64()
+        .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "payload generation", "invalid"))?;
+    let embedded_upstream_revision = payload["upstream_revision"].as_u64().ok_or_else(|| {
+        CatalogError::corrupt("RPM snapshot", "payload upstream revision", "invalid")
+    })?;
+    let embedded_digest = rpm_parse_digest(
+        payload["repomd_digest"]
+            .as_str()
+            .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "payload digest", "missing"))?,
+        "payload digest",
+    )?;
+    if generation != embedded_generation
+        || upstream_revision != embedded_upstream_revision
+        || repomd_digest != embedded_digest
+    {
+        return Err(CatalogError::corrupt(
+            "RPM snapshot",
+            "payload",
+            "row metadata does not match payload",
+        ));
+    }
+    let checksums = payload["checksums"]
+        .as_array()
+        .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "checksums", "invalid"))?
+        .iter()
+        .map(|entry| {
+            Ok(RpmRepomdChecksum {
+                data_type: entry["data_type"]
+                    .as_str()
+                    .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "data type", "missing"))?
+                    .to_owned(),
+                location: entry["location"]
+                    .as_str()
+                    .ok_or_else(|| CatalogError::corrupt("RPM snapshot", "location", "missing"))?
+                    .to_owned(),
+                checksum: rpm_parse_digest(
+                    entry["checksum"].as_str().ok_or_else(|| {
+                        CatalogError::corrupt("RPM snapshot", "checksum", "missing")
+                    })?,
+                    "checksum",
+                )?,
+                content: rpm_cas_from_value(&entry["content"])?,
+            })
+        })
+        .collect::<Result<Vec<_>, CatalogError>>()?;
+    Ok(RpmRepositorySnapshot {
+        generation,
+        upstream_revision,
+        repomd_digest,
+        repomd: rpm_cas_from_value(&payload["repomd"])?,
+        signature: rpm_cas_from_value(&payload["signature"])?,
+        primary: rpm_cas_from_value(&payload["primary"])?,
+        checksums,
+    })
+}
+
+impl DgraphCatalogStore {
+    async fn rpm_snapshot_by_generation(
+        &self,
+        key: &RpmSnapshotKey,
+        generation: u64,
+    ) -> Result<Option<RpmRepositorySnapshot>, CatalogError> {
+        let namespace = rpm_namespace(key);
+        let snapshot_key = rpm_generation_key(&namespace, generation);
+        let query = format!(
+            "{{ s(func:eq(hodei.catalog.rpm_snapshot.key,{})) {{ hodei.catalog.rpm_snapshot.namespace hodei.catalog.rpm_snapshot.generation hodei.catalog.rpm_snapshot.upstream_revision hodei.catalog.rpm_snapshot.repomd_digest hodei.catalog.rpm_snapshot.payload }} }}",
+            dql_string(&snapshot_key)
+        );
+        let response = self
+            .client
+            .execute_dql(&query)
+            .await
+            .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        let Some(row) = response.json["s"].as_array().and_then(|rows| rows.first()) else {
+            return Ok(None);
+        };
+        if row["hodei.catalog.rpm_snapshot.namespace"].as_str() != Some(namespace.as_str()) {
+            return Ok(None);
+        }
+        Ok(Some(rpm_snapshot_from_row(row)?))
+    }
+}
+
+#[async_trait]
+impl RpmSnapshotStore for DgraphCatalogStore {
+    async fn current_rpm_snapshot(
+        &self,
+        key: &RpmSnapshotKey,
+    ) -> Result<Option<RpmRepositorySnapshot>, CatalogError> {
+        let namespace = rpm_namespace(key);
+        let query = format!(
+            "{{ p(func:eq(hodei.catalog.rpm_pointer.key,{})) {{ hodei.catalog.rpm_pointer.generation }} }}",
+            dql_string(&namespace)
+        );
+        let response = self
+            .client
+            .execute_dql(&query)
+            .await
+            .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        let Some(pointer) = response.json["p"].as_array().and_then(|rows| rows.first()) else {
+            return Ok(None);
+        };
+        let generation = pointer["hodei.catalog.rpm_pointer.generation"]
+            .as_u64()
+            .ok_or_else(|| {
+                CatalogError::corrupt("RPM snapshot pointer", "generation", "invalid")
+            })?;
+        self.rpm_snapshot_by_generation(key, generation)
+            .await?
+            .map(Some)
+            .ok_or_else(|| {
+                CatalogError::corrupt(
+                    "RPM snapshot pointer",
+                    "generation",
+                    "target row is missing",
+                )
+            })
+    }
+
+    async fn publish_rpm_snapshot(
+        &self,
+        key: &RpmSnapshotKey,
+        expected_generation: Option<u64>,
+        snapshot: RpmRepositorySnapshot,
+    ) -> Result<(), CatalogError> {
+        use std::collections::BTreeSet;
+
+        let namespace = rpm_namespace(key);
+        let precondition = |detail: String| CatalogError::PreconditionFailed {
+            kind: "RPM snapshot",
+            key: namespace.clone(),
+            detail,
+        };
+        if key.account.is_empty() || key.repository.is_empty() || key.upstream_id.is_empty() {
+            return Err(CatalogError::invalid("RPM snapshot key is incomplete"));
+        }
+        let expected_next = expected_generation
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| CatalogError::invalid("RPM snapshot generation overflow"))?;
+        if snapshot.generation != expected_next || snapshot.generation > i64::MAX as u64 {
+            return Err(precondition(
+                "generation must be the next local generation".into(),
+            ));
+        }
+        if snapshot.repomd_digest != snapshot.repomd.location.digest {
+            return Err(CatalogError::invalid(
+                "RPM snapshot repomd digest does not match its CAS reference",
+            ));
+        }
+        let mut locations = BTreeSet::new();
+        if snapshot.checksums.len() > 512
+            || snapshot.checksums.iter().any(|entry| {
+                entry.location.is_empty()
+                    || entry.data_type.is_empty()
+                    || entry.checksum != entry.content.location.digest
+                    || !locations.insert(entry.location.as_str())
+            })
+        {
+            return Err(CatalogError::invalid(
+                "RPM snapshot metadata declarations are invalid or exceed limits",
+            ));
+        }
+        let primary_entries: Vec<_> = snapshot
+            .checksums
+            .iter()
+            .filter(|entry| entry.data_type == "primary")
+            .collect();
+        if primary_entries.len() != 1 || primary_entries[0].content != snapshot.primary {
+            return Err(CatalogError::invalid(
+                "RPM snapshot must contain exactly one matching primary metadata reference",
+            ));
+        }
+        let references = std::iter::once(&snapshot.repomd)
+            .chain(std::iter::once(&snapshot.signature))
+            .chain(std::iter::once(&snapshot.primary))
+            .chain(snapshot.checksums.iter().map(|entry| &entry.content));
+        if references.into_iter().any(|reference| {
+            reference.location.account != key.account || reference.size_bytes > i64::MAX as u64
+        }) {
+            return Err(CatalogError::invalid(
+                "RPM snapshot CAS reference is outside its account or size range",
+            ));
+        }
+        let current = self.current_rpm_snapshot(key).await?;
+        if current.as_ref().map(|value| value.generation) != expected_generation {
+            return Err(precondition(
+                "expected generation does not match current".into(),
+            ));
+        }
+        if let Some(current) = &current {
+            match snapshot.compare_upstream(current) {
+                Err(RpmSnapshotComparisonError::UpstreamRollback) => {
+                    return Err(precondition("signed upstream revision rollback".into()));
+                }
+                Err(RpmSnapshotComparisonError::RevisionCollision) => {
+                    return Err(precondition(
+                        "signed upstream revision was reused for different repomd".into(),
+                    ));
+                }
+                Ok(())
+                    if snapshot.upstream_revision == current.upstream_revision
+                        && snapshot.repomd_digest == current.repomd_digest =>
+                {
+                    return Ok(());
+                }
+                Ok(()) => {}
+            }
+        }
+        let payload = rpm_snapshot_payload(&snapshot).to_string();
+        if payload.len() > RPM_SNAPSHOT_MAX_PAYLOAD {
+            return Err(CatalogError::invalid(
+                "RPM snapshot payload exceeds 900000 bytes",
+            ));
+        }
+        let generation_key = rpm_generation_key(&namespace, snapshot.generation);
+        let namespace_q = dql_string(&namespace);
+        let generation_key_q = dql_string(&generation_key);
+        let mut set = format!(
+            "_:s <dgraph.type> \"CatalogRpmSnapshot\" .\n_:s <hodei.catalog.rpm_snapshot.key> {generation_key_q} .\n_:s <hodei.catalog.rpm_snapshot.namespace> {namespace_q} .\n_:s <hodei.catalog.rpm_snapshot.generation> \"{}\" .\n_:s <hodei.catalog.rpm_snapshot.upstream_revision> {} .\n_:s <hodei.catalog.rpm_snapshot.repomd_digest> {} .\n_:s <hodei.catalog.rpm_snapshot.payload> {} .\n",
+            snapshot.generation,
+            dql_string(&snapshot.upstream_revision.to_string()),
+            dql_string(&rpm_digest_text(&snapshot.repomd_digest)),
+            dql_string(&payload),
+        );
+        if expected_generation.is_some() {
+            set.push_str(&format!(
+                "uid(p) <hodei.catalog.rpm_pointer.generation> \"{}\" .\n",
+                snapshot.generation
+            ));
+        } else {
+            set.push_str(&format!(
+                "_:p <dgraph.type> \"CatalogRpmPointer\" .\n_:p <hodei.catalog.rpm_pointer.key> {namespace_q} .\n_:p <hodei.catalog.rpm_pointer.generation> \"{}\" .\n",
+                snapshot.generation
+            ));
+        }
+        let mut roots = vec![
+            ("repomd".to_owned(), &snapshot.repomd),
+            ("signature".to_owned(), &snapshot.signature),
+            ("primary".to_owned(), &snapshot.primary),
+        ];
+        roots.extend(
+            snapshot
+                .checksums
+                .iter()
+                .map(|entry| (format!("metadata/{}", entry.location), &entry.content)),
+        );
+        for (index, (subject, reference)) in roots.iter().enumerate() {
+            let root_key = format!("{namespace}|{}|{}", snapshot.generation, key_part(subject));
+            set.push_str(&format!(
+                "_:r{index} <dgraph.type> \"CatalogRpmSnapshotRoot\" .\n_:r{index} <hodei.catalog.rpm_snapshot_root.key> {} .\n_:r{index} <hodei.catalog.rpm_snapshot_root.account> {} .\n_:r{index} <hodei.catalog.rpm_snapshot_root.repository> {} .\n_:r{index} <hodei.catalog.rpm_snapshot_root.subject> {} .\n_:r{index} <hodei.catalog.rpm_snapshot_root.digest_algorithm> {} .\n_:r{index} <hodei.catalog.rpm_snapshot_root.digest> {} .\n_:r{index} <hodei.catalog.rpm_snapshot_root.size_bytes> \"{}\" .\n",
+                dql_string(&root_key),
+                dql_string(&key.account),
+                dql_string(&key.repository),
+                dql_string(subject),
+                dql_string(&reference.location.digest.algorithm.to_string()),
+                dql_string(&reference.location.digest.value),
+                reference.size_bytes,
+            ));
+        }
+        let pointer_condition = match expected_generation {
+            None => "eq(len(p),0)".to_owned(),
+            Some(_) => "eq(len(p),1)".to_owned(),
+        };
+        let query = if let Some(expected) = expected_generation {
+            format!(
+                "{{ p as var(func:eq(hodei.catalog.rpm_pointer.key,{namespace_q})) @filter(eq(hodei.catalog.rpm_pointer.generation,{expected})) s as var(func:eq(hodei.catalog.rpm_snapshot.key,{generation_key_q})) }}"
+            )
+        } else {
+            format!(
+                "{{ p as var(func:eq(hodei.catalog.rpm_pointer.key,{namespace_q})) s as var(func:eq(hodei.catalog.rpm_snapshot.key,{generation_key_q})) }}"
+            )
+        };
+        let transaction = GraphUpsertTransaction {
+            query,
+            blocks: vec![GraphMutationBlock::set_if(
+                format!("{pointer_condition} AND eq(len(s),0)"),
+                set,
+            )],
+            commit_now: true,
+        };
+        match self.client.upsert(transaction).await {
+            Ok(_) => {}
+            Err(GraphClientError::UpsertConflict { .. }) => {
+                return Err(precondition(
+                    "expected generation mismatch or immutable key already exists".into(),
+                ));
+            }
+            Err(error) => return Err(CatalogError::unavailable(error.to_string())),
+        }
+        let saved = self.current_rpm_snapshot(key).await?;
+        if saved.as_ref() != Some(&snapshot) {
+            return Err(precondition("generation row was not committed".into()));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5392,3 +5876,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "dgraph/rpm_snapshot_tests.rs"]
+mod rpm_snapshot_tests;
