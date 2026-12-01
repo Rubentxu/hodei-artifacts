@@ -259,18 +259,22 @@ pub async fn handle(
     let writing = method == Method::PUT;
     let outcome = match (&route, reading, writing) {
         (NuGetRoute::ServiceIndex, true, _) => {
-            the_decision(
+            match the_decision(
                 &state,
                 &context,
                 crate::actions::download_asset(),
                 &repository,
-            )?;
-            Ok(json_response(
-                StatusCode::OK,
-                &nuget::service_index(&the_base(&origin, &repository_key)?),
-                None,
-                &correlation,
-            ))
+            ) {
+                Ok(()) => the_base(&origin, &repository_key).map(|base| {
+                    json_response(
+                        StatusCode::OK,
+                        &nuget::service_index(&base),
+                        None,
+                        &correlation,
+                    )
+                }),
+                Err(error) => Err(error.into()),
+            }
         }
         (_, true, _) => {
             read(
