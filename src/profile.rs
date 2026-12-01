@@ -229,9 +229,11 @@ pub async fn assemble_graph_profile(
         .as_ref()
         .map_or_else(|| content.clone(), |(_, _, served)| served.clone());
 
-    // 3. The catalog over the graph. The authorizer is the pass-through one: the
-    //    real decision is taken at the edge with Cedar, as in the embedded
-    //    profile; the integrity probe comes from the CAS opened earlier.
+    // 3. The catalog over the graph. The authorizer is the pass-through one:
+    //    real policy decisions happen at the application boundary with Cedar
+    //    (`crate::resolution::authorize_repository` for reads and
+    //    `crate::publication::authorize_write` -> `AuthorizedWrite` for writes);
+    //    the integrity probe comes from the CAS opened earlier.
     let catalog = Arc::new(
         hodei_catalog_storage::DgraphCatalogStore::open(
             client.clone(),
