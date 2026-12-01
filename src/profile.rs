@@ -392,6 +392,7 @@ pub async fn assemble_graph_profile(
         .with_catalog(reader, writer)
         .with_catalog_search(searcher)
         .with_apt_snapshot_store(catalog.clone())
+        .with_rpm_snapshot_store(catalog.clone())
         .with_trust_ledger(trust_ledger)
         .with_proxy_plane(proxy_plane)
         .with_mirror_metadata(mirror_metadata)

@@ -305,6 +305,7 @@ enum Family {
     Version,
     Reference,
     AptSnapshot,
+    RpmSnapshot,
 }
 
 impl Family {
@@ -314,6 +315,7 @@ impl Family {
             Self::Version => "hodei.catalog.version",
             Self::Reference => "hodei.catalog.reference",
             Self::AptSnapshot => "hodei.catalog.apt_snapshot_root",
+            Self::RpmSnapshot => "hodei.catalog.rpm_snapshot_root",
         }
     }
 
@@ -325,12 +327,13 @@ impl Family {
             }
             Self::Reference => "hodei.catalog.reference.asset_path",
             Self::AptSnapshot => "hodei.catalog.apt_snapshot_root.subject",
+            Self::RpmSnapshot => "hodei.catalog.rpm_snapshot_root.subject",
         }
     }
 
     fn kind(self) -> RootKind {
         match self {
-            Self::Asset | Self::AptSnapshot => RootKind::Asset,
+            Self::Asset | Self::AptSnapshot | Self::RpmSnapshot => RootKind::Asset,
             Self::Version => RootKind::Version,
             Self::Reference => RootKind::Reference,
         }
@@ -363,6 +366,7 @@ impl CensusRow {
             ),
             Family::Reference => node_text(node, "hodei.catalog.reference.asset_path")?,
             Family::AptSnapshot => node_text(node, "hodei.catalog.apt_snapshot_root.subject")?,
+            Family::RpmSnapshot => node_text(node, "hodei.catalog.rpm_snapshot_root.subject")?,
         };
         let row_key = node_text(node, &format!("{prefix}.key"))?;
         Ok(Self {
@@ -808,8 +812,8 @@ impl DgraphCatalogStore {
     }
 
     /// The accounts whose rows keep a digest alive: the union of the distinct
-    /// accounts of the four root families (asset, version, reference, apt
-    /// snapshot) and of the repositories.
+    /// accounts of the five root families (asset, version, reference, apt
+    /// and RPM snapshots) and of the repositories.
     ///
     /// The census pages each family by its OWN account column, so the
     /// accounts must come from those same columns: an account with roots
@@ -826,6 +830,7 @@ impl DgraphCatalogStore {
             format!("{}.account", Family::Version.prefix()),
             format!("{}.account", Family::Reference.prefix()),
             format!("{}.account", Family::AptSnapshot.prefix()),
+            format!("{}.account", Family::RpmSnapshot.prefix()),
         ] {
             let query =
                 format!("{{ q(func: has({predicate})) @groupby({predicate}) {{ count(uid) }} }}");
@@ -1129,6 +1134,7 @@ impl DgraphCatalogStore {
             Family::Version,
             Family::Reference,
             Family::AptSnapshot,
+            Family::RpmSnapshot,
         ] {
             fetched.extend(
                 self.census_window(&account, family, cursor.as_ref(), limit + 1)
@@ -1161,6 +1167,7 @@ impl DgraphCatalogStore {
             Family::Version,
             Family::Reference,
             Family::AptSnapshot,
+            Family::RpmSnapshot,
         ] {
             for row in self.census_equal(&account, family, &boundary).await? {
                 if !fetched.iter().any(|seen| seen.row_key == row.row_key) {
@@ -1182,6 +1189,7 @@ impl DgraphCatalogStore {
             Family::Version,
             Family::Reference,
             Family::AptSnapshot,
+            Family::RpmSnapshot,
         ] {
             if self.census_any_gt(&account, family, &boundary).await? {
                 has_more = true;
@@ -1304,6 +1312,7 @@ impl DgraphCatalogStore {
             Family::Version,
             Family::Reference,
             Family::AptSnapshot,
+            Family::RpmSnapshot,
         ] {
             total += self
                 .all_nodes(
@@ -1336,6 +1345,7 @@ impl DgraphCatalogStore {
             Family::Version,
             Family::Reference,
             Family::AptSnapshot,
+            Family::RpmSnapshot,
         ] {
             let prefix = family.prefix();
             let nodes = self
@@ -1438,6 +1448,7 @@ fn reference_guard_lines(digest: &ContentDigest) -> String {
         Family::Version,
         Family::Reference,
         Family::AptSnapshot,
+        Family::RpmSnapshot,
     ]
     .iter()
     .enumerate()
@@ -1455,7 +1466,7 @@ fn reference_guard_lines(digest: &ContentDigest) -> String {
 
 /// The guard condition: no row names the digest.
 fn no_live_reference() -> String {
-    "eq(len(rv0), 0) AND eq(len(rv1), 0) AND eq(len(rv2), 0) AND eq(len(rv3), 0)".to_owned()
+    "eq(len(rv0), 0) AND eq(len(rv1), 0) AND eq(len(rv2), 0) AND eq(len(rv3), 0) AND eq(len(rv4), 0)".to_owned()
 }
 
 /// The n-quads of a pass's mark: the run, its candidates and the
@@ -2149,10 +2160,11 @@ mod reference_guard_tests {
         let guards = reference_guard_lines(&digest);
         let condition = no_live_reference();
 
-        for index in 0..4 {
+        for index in 0..5 {
             assert!(guards.contains(&format!("rv{index} as var(")));
             assert!(condition.contains(&format!("eq(len(rv{index}), 0)")));
         }
         assert!(guards.contains("hodei.catalog.apt_snapshot_root.digest"));
+        assert!(guards.contains("hodei.catalog.rpm_snapshot_root.digest"));
     }
 }

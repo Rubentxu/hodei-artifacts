@@ -29,9 +29,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use hodei_catalog::{
-    PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode, UpstreamConfig,
+    BlobLocation, PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
+    RpmCasReference, RpmRepomdChecksum, RpmRepositorySnapshot, RpmSnapshotKey, RpmSnapshotStore,
+    UpstreamConfig,
     yum::{self, GroupRoute, PackageEntry, Route, UpstreamRoute, YumError},
 };
+use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use serde_json::json;
 use sha2::Digest as _;
 
@@ -344,10 +347,13 @@ async fn proxy(
                 state,
                 context,
                 repository,
-                rest,
-                "application/xml",
-                head,
-                correlation,
+                ProxyAssetRequest {
+                    asset_path: rest,
+                    content_type: "application/xml",
+                    head,
+                    headers,
+                    correlation,
+                },
             )
             .await
         }
@@ -356,10 +362,13 @@ async fn proxy(
                 state,
                 context,
                 repository,
-                rest,
-                "application/pgp-signature",
-                head,
-                correlation,
+                ProxyAssetRequest {
+                    asset_path: rest,
+                    content_type: "application/pgp-signature",
+                    head,
+                    headers,
+                    correlation,
+                },
             )
             .await
         }
@@ -368,10 +377,13 @@ async fn proxy(
                 state,
                 context,
                 repository,
-                &path,
-                content_type_of(&path),
-                head,
-                correlation,
+                ProxyAssetRequest {
+                    asset_path: &path,
+                    content_type: content_type_of(&path),
+                    head,
+                    headers,
+                    correlation,
+                },
             )
             .await
         }
@@ -409,6 +421,14 @@ fn content_type_of(path: &str) -> &'static str {
     }
 }
 
+struct ProxyAssetRequest<'a> {
+    asset_path: &'a str,
+    content_type: &'a str,
+    head: bool,
+    headers: &'a HeaderMap,
+    correlation: &'a str,
+}
+
 /// The upstream content served as is, with its provenance.
 ///
 /// The checksum is verified **before** serving: a metadata file that does not
@@ -419,28 +439,61 @@ async fn proxy_asset(
     state: &AppState,
     context: &hodei_authz::VerifiedContext,
     repository: &RepositoryDescriptor,
-    asset_path: &str,
-    content_type: &str,
-    head: bool,
-    correlation: &str,
+    request: ProxyAssetRequest<'_>,
 ) -> Result<Response, Failure> {
+    let ProxyAssetRequest {
+        asset_path,
+        content_type,
+        head,
+        headers,
+        correlation,
+    } = request;
     the_decision(state, context, crate::actions::download_asset(), repository)?;
     let upstream = the_upstream(repository)?;
     // A path outside the upstream's scopes does not exist for this
     // proxy: it is not asked for and not served.
     let url = upstream.target(asset_path).ok_or(RawApiError::NotFound)?;
+    if asset_path.starts_with("repodata/") {
+        return serve_rpm_snapshot_asset(
+            state,
+            context,
+            repository,
+            ProxyAssetRequest {
+                asset_path,
+                content_type,
+                head,
+                headers,
+                correlation,
+            },
+            asset_path == "repodata/repomd.xml",
+        )
+        .await;
+    }
     let expected =
         the_expected_checksum(state, context, repository, asset_path, correlation).await?;
-    let served = super::raw::the_proxy_asset_at(
-        state,
-        context,
-        repository,
-        asset_path,
-        Some(url),
-        Some(content_type),
-        correlation,
-    )
-    .await?;
+    let served = if let Some(expected) = expected.as_deref() {
+        super::raw::the_proxy_asset_verified(
+            state,
+            context,
+            repository,
+            asset_path,
+            Some(expected),
+            false,
+            correlation,
+        )
+        .await?
+    } else {
+        super::raw::the_proxy_asset_at(
+            state,
+            context,
+            repository,
+            asset_path,
+            Some(url),
+            Some(content_type),
+            correlation,
+        )
+        .await?
+    };
     // The trust gate: a proxy is also a repository, and its
     // channel decides whether that digest may be served. Without this question, a
     // proxy on the trusted channel would serve content without a grant.
@@ -480,16 +533,495 @@ async fn proxy_asset(
     Ok(response)
 }
 
+/// Returns the durable RPM snapshot store or fails closed.
+fn rpm_snapshots(state: &AppState) -> Result<&dyn RpmSnapshotStore, Failure> {
+    state.rpm_snapshot_store.as_deref().ok_or_else(|| {
+        Failure::plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "durable RPM snapshots are not configured",
+        )
+    })
+}
+
+fn rpm_snapshot_key(
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    upstream: &UpstreamConfig,
+) -> RpmSnapshotKey {
+    RpmSnapshotKey {
+        account: context.account().as_str().to_owned(),
+        repository: repository.repo_key.clone(),
+        upstream_id: upstream.id.clone(),
+    }
+}
+
+async fn serve_rpm_snapshot_asset(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    request: ProxyAssetRequest<'_>,
+    refresh: bool,
+) -> Result<Response, Failure> {
+    let ProxyAssetRequest {
+        asset_path,
+        content_type,
+        head,
+        headers,
+        correlation,
+    } = request;
+    let upstream = the_upstream(repository)?;
+    let store = rpm_snapshots(state)?;
+    let key = rpm_snapshot_key(context, repository, &upstream);
+    let mut snapshot = store.current_rpm_snapshot(&key).await.map_err(|_| {
+        Failure::plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the RPM snapshot store is unavailable",
+        )
+    })?;
+    let plane = state.proxy_plane.as_ref().ok_or_else(|| {
+        Failure::plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the proxy fetcher is unavailable",
+        )
+    })?;
+    let offline = upstream.cache.offline || plane.is_offline();
+    if snapshot.is_none() || (refresh && !offline) {
+        if offline {
+            return Err(Failure::plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "no committed RPM snapshot is available offline",
+            ));
+        }
+        snapshot = Some(
+            refresh_rpm_snapshot(state, context, repository, &upstream, &key, correlation).await?,
+        );
+    }
+    let snapshot = snapshot.ok_or_else(|| {
+        Failure::plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no committed RPM snapshot is available",
+        )
+    })?;
+    let reference = if asset_path == "repodata/repomd.xml" {
+        Some(&snapshot.repomd)
+    } else if asset_path == "repodata/repomd.xml.asc" {
+        Some(&snapshot.signature)
+    } else {
+        snapshot
+            .checksums
+            .iter()
+            .find(|entry| entry.location == asset_path)
+            .map(|entry| &entry.content)
+    };
+    // Only what the committed, signed repomd declares is served. A metadata
+    // path nobody declared does not exist for this proxy, and the upstream is
+    // not asked for it.
+    let Some(reference) = reference else {
+        return Err(RawApiError::NotFound.into());
+    };
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &reference.location.digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
+    let bytes = the_content_store(state)?
+        .get(&reference.location.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    let mut response =
+        serve_system_bytes(bytes.to_vec(), content_type, headers, head, correlation)?;
+    crate::resolution::apply_cache_headers(
+        &mut response,
+        &Some((
+            if offline {
+                crate::resolution::CacheStatus::Offline
+            } else {
+                crate::resolution::CacheStatus::Hit
+            },
+            None,
+        )),
+    );
+    Ok(response)
+}
+
+async fn stage_rpm_metadata(
+    state: &AppState,
+    upstream: &UpstreamConfig,
+    path: &str,
+    accept: &str,
+) -> Result<crate::proxy::resolution::StagedContent, Failure> {
+    let plane = state.proxy_plane.as_ref().ok_or_else(|| {
+        Failure::plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the proxy fetcher is unavailable",
+        )
+    })?;
+    let blobs = the_content_store(state)?;
+    crate::proxy::resolution::stage_asset(
+        &plane.fetcher,
+        blobs.as_ref(),
+        upstream,
+        path,
+        Some(accept),
+    )
+    .await
+    .map_err(|_| Failure::plain(StatusCode::BAD_GATEWAY, "upstream metadata fetch failed"))
+}
+
+/// Why a refresh of the signed RPM metadata was refused.
+///
+/// Every refusal is audited, logged with a stable code and answered `502` with
+/// a diagnostic: the client never receives a half-refreshed or unverified
+/// generation, and the committed snapshot is left as it was.
+fn refuse_rpm_snapshot(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    correlation: &str,
+    code: &'static str,
+    detail: &str,
+) -> Failure {
+    tracing::warn!(
+        target: "hodei_artifacts::proxy",
+        repository = %repository.repo_key,
+        code,
+        "the signed RPM metadata was refused"
+    );
+    record_audit(
+        state,
+        context.principal().subject().as_str(),
+        context.account().as_str(),
+        "artifacts:VerifyMirrorMetadata",
+        &format!("{}/repodata", repository.repo_key),
+        AuditResult::Denied,
+        correlation,
+    );
+    Failure::plain(StatusCode::BAD_GATEWAY, &format!("{code}: {detail}"))
+}
+
+/// The pure verdict of a signed revision against the committed snapshot.
+#[derive(Debug, PartialEq, Eq)]
+enum RevisionVerdict {
+    /// Nothing committed yet, or a strictly higher revision: it may advance.
+    Advance,
+    /// The very generation that is committed.
+    Unchanged,
+    /// A lower revision than the committed one.
+    Rollback,
+    /// The committed revision with different repomd bytes.
+    Equivocation,
+}
+
+fn judge_revision(
+    current: Option<&RpmRepositorySnapshot>,
+    revision: u64,
+    repomd_digest: &ContentDigest,
+) -> RevisionVerdict {
+    match current {
+        None => RevisionVerdict::Advance,
+        Some(current) if revision < current.upstream_revision => RevisionVerdict::Rollback,
+        Some(current) if revision == current.upstream_revision => {
+            if &current.repomd_digest == repomd_digest {
+                RevisionVerdict::Unchanged
+            } else {
+                RevisionVerdict::Equivocation
+            }
+        }
+        Some(_) => RevisionVerdict::Advance,
+    }
+}
+
+/// Fetches a whole signed generation into staging and commits it atomically.
+///
+/// Order matters: the repomd and its signature are staged first and verified
+/// against the key pinned in the repository configuration; the signed
+/// `revision` is judged against the committed snapshot (rollback and
+/// equivocation are refused **before** any other metadata is fetched); every
+/// metadata file the signed repomd declares is staged and checked against the
+/// declared checksum; only then does one compare-and-swap move the pointer.
+/// Any failure leaves the previous snapshot untouched.
+async fn refresh_rpm_snapshot(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    upstream: &UpstreamConfig,
+    key: &RpmSnapshotKey,
+    correlation: &str,
+) -> Result<RpmRepositorySnapshot, Failure> {
+    use std::collections::HashSet;
+
+    let refuse = |code: &'static str, detail: &str| {
+        refuse_rpm_snapshot(state, context, repository, correlation, code, detail)
+    };
+    let unavailable = |_| {
+        Failure::plain(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the RPM snapshot store is unavailable",
+        )
+    };
+    let store = rpm_snapshots(state)?;
+    let blobs = the_content_store(state)?;
+    let repomd = stage_rpm_metadata(state, upstream, "repodata/repomd.xml", "application/xml")
+        .await
+        .map_err(|_| refuse("E_RPM_FETCH", "the upstream repomd could not be fetched"))?;
+    let signature = stage_rpm_metadata(
+        state,
+        upstream,
+        "repodata/repomd.xml.asc",
+        "application/pgp-signature",
+    )
+    .await
+    .map_err(|_| {
+        refuse(
+            "E_RPM_FETCH",
+            "the upstream repomd signature could not be fetched",
+        )
+    })?;
+    let repomd_bytes = blobs
+        .get(&repomd.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    let signature_bytes = blobs
+        .get(&signature.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    let key_armor = upstream.gpg_key_armor.as_deref().ok_or_else(|| {
+        refuse(
+            "E_RPM_SIGNATURE",
+            "the upstream signing key is not configured",
+        )
+    })?;
+    crate::openpgp::MetadataSigner::verify_detached(&repomd_bytes, &signature_bytes, key_armor)
+        .map_err(|_| {
+            refuse(
+                "E_RPM_SIGNATURE",
+                "the upstream repomd signature is invalid for the pinned key",
+            )
+        })?;
+    let repomd_text = std::str::from_utf8(&repomd_bytes)
+        .map_err(|_| refuse("E_RPM_REPOMD", "the signed repomd is not valid UTF-8"))?;
+    let revision = yum::repomd_revision(repomd_text).ok_or_else(|| {
+        refuse(
+            "E_RPM_NO_REVISION",
+            "the signed repomd revision is missing or not a decimal u64",
+        )
+    })?;
+
+    let current = store.current_rpm_snapshot(key).await.map_err(unavailable)?;
+    match judge_revision(current.as_ref(), revision, &repomd.digest) {
+        RevisionVerdict::Unchanged => {
+            // The same signed generation again: nothing to fetch, nothing to
+            // commit. The committed snapshot is the answer.
+            return current.ok_or_else(|| {
+                Failure::plain(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the committed RPM snapshot is missing",
+                )
+            });
+        }
+        RevisionVerdict::Rollback => {
+            let accepted = current.map_or(0, |snapshot| snapshot.upstream_revision);
+            return Err(refuse(
+                "E_RPM_ROLLBACK",
+                &format!(
+                    "the signed repomd revision {revision} is older than the committed {accepted}: rollback refused"
+                ),
+            ));
+        }
+        RevisionVerdict::Equivocation => {
+            return Err(refuse(
+                "E_RPM_EQUIVOCATION",
+                &format!(
+                    "the upstream signed two different repomd documents with revision {revision}"
+                ),
+            ));
+        }
+        RevisionVerdict::Advance => {}
+    }
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &repomd.digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &signature.digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
+
+    let declared = yum::declared_metadata(repomd_text);
+    let primary = yum::declared_primary(repomd_text).ok_or_else(|| {
+        refuse(
+            "E_RPM_REPOMD",
+            "the signed repomd declares no primary metadata",
+        )
+    })?;
+    if declared.is_empty() || declared.len() > 512 {
+        return Err(refuse(
+            "E_RPM_REPOMD",
+            "the signed repomd metadata declaration count is invalid",
+        ));
+    }
+    let mut seen = HashSet::new();
+    let mut checksums = Vec::with_capacity(declared.len());
+    let mut primary_ref = None;
+    for entry in declared {
+        if !entry.location.starts_with("repodata/") || !seen.insert(entry.location.clone()) {
+            return Err(refuse(
+                "E_RPM_REPOMD",
+                "the signed repomd contains an invalid or duplicate metadata path",
+            ));
+        }
+        let staged = stage_rpm_metadata(
+            state,
+            upstream,
+            &entry.location,
+            content_type_of(&entry.location),
+        )
+        .await
+        .map_err(|_| {
+            refuse(
+                "E_RPM_FETCH",
+                &format!(
+                    "the metadata {} declared by the signed repomd could not be fetched completely",
+                    entry.location
+                ),
+            )
+        })?;
+        let expected = ContentDigest {
+            algorithm: DigestAlgorithm::Sha256,
+            value: entry.checksum.to_ascii_lowercase(),
+        };
+        if staged.digest != expected {
+            return Err(refuse(
+                "E_RPM_CHECKSUM",
+                &format!(
+                    "the upstream metadata {} does not match the signed repomd checksum",
+                    entry.location
+                ),
+            ));
+        }
+        crate::trust::admit(
+            state,
+            context.account().as_str(),
+            repository,
+            &staged.digest,
+        )
+        .await
+        .map_err(the_admission_error)?;
+        let content = RpmCasReference {
+            location: BlobLocation::new(
+                context.account().as_str(),
+                repository.config.digest_scope,
+                staged.digest.clone(),
+            ),
+            size_bytes: staged.size_bytes,
+        };
+        let is_primary = entry.location == primary.location;
+        if is_primary {
+            if entry.checksum != primary.checksum || primary_ref.is_some() {
+                return Err(refuse(
+                    "E_RPM_REPOMD",
+                    "the signed repomd primary declaration is ambiguous",
+                ));
+            }
+            primary_ref = Some(content.clone());
+        }
+        checksums.push(RpmRepomdChecksum {
+            data_type: if is_primary { "primary" } else { "metadata" }.to_owned(),
+            location: entry.location,
+            checksum: expected,
+            content,
+        });
+    }
+    let primary_ref =
+        primary_ref.ok_or_else(|| refuse("E_RPM_REPOMD", "the primary metadata was not staged"))?;
+    let reference = |digest: ContentDigest, size_bytes: u64| RpmCasReference {
+        location: BlobLocation::new(
+            context.account().as_str(),
+            repository.config.digest_scope,
+            digest,
+        ),
+        size_bytes,
+    };
+    let repomd_ref = reference(repomd.digest.clone(), repomd.size_bytes);
+    let generation = current
+        .as_ref()
+        .map_or(0, |snapshot| snapshot.generation)
+        .checked_add(1)
+        .ok_or_else(|| {
+            Failure::plain(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the RPM generation overflowed",
+            )
+        })?;
+    let snapshot = RpmRepositorySnapshot {
+        generation,
+        upstream_revision: revision,
+        repomd_digest: repomd.digest.clone(),
+        repomd: repomd_ref,
+        signature: reference(signature.digest, signature.size_bytes),
+        primary: primary_ref,
+        checksums,
+    };
+    let expected_generation = current.as_ref().map(|snapshot| snapshot.generation);
+    if store
+        .publish_rpm_snapshot(key, expected_generation, snapshot.clone())
+        .await
+        .is_err()
+    {
+        // Losing the compare-and-swap to a concurrent refresh of the same
+        // signed generation is not a failure; anything else is refused and
+        // the committed snapshot stays as it was.
+        let winner = store.current_rpm_snapshot(key).await.map_err(unavailable)?;
+        return match winner {
+            Some(winner)
+                if winner.upstream_revision == revision
+                    && winner.repomd_digest == snapshot.repomd_digest =>
+            {
+                Ok(winner)
+            }
+            _ => Err(refuse(
+                "E_RPM_COMMIT",
+                "the durable store refused the signed generation; the committed snapshot is unchanged",
+            )),
+        };
+    }
+    let committed = store
+        .current_rpm_snapshot(key)
+        .await
+        .map_err(unavailable)?
+        .ok_or_else(|| {
+            Failure::plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the committed RPM snapshot is missing",
+            )
+        })?;
+    if committed.upstream_revision != revision || committed.repomd_digest != snapshot.repomd_digest
+    {
+        return Err(refuse(
+            "E_RPM_COMMIT",
+            "the committed snapshot does not match the fetched generation",
+        ));
+    }
+    Ok(committed)
+}
+
 /// The checksum the bytes of a path must meet.
 ///
-/// `None` means "this path is not metadata": there is nothing to check. The
-/// name of a `createrepo` metadata file is its own SHA256, and that
-/// name is a promise: a proxy that serves bytes that do not
-/// meet it is serving corrupt metadata as if it were good.
-///
-/// Metadata whose name does not verify itself is only served if the
-/// `repomd.xml` the service has cached declares it. Metadata that
-/// nobody has declared is not served, and the upstream is not even asked for it.
+/// RPM packages are checked against the committed primary metadata. Metadata
+/// with a content-addressed name is checked against that name; other metadata
+/// is served only when the committed `repomd.xml` declares it. Undeclared
+/// packages and metadata are not fetched from the upstream.
 async fn the_expected_checksum(
     state: &AppState,
     context: &hodei_authz::VerifiedContext,
@@ -501,6 +1033,9 @@ async fn the_expected_checksum(
     // with the upstream's key.
     if asset_path == "repodata/repomd.xml" || asset_path == "repodata/repomd.xml.asc" {
         return Ok(None);
+    }
+    if asset_path.ends_with(".rpm") {
+        return the_expected_package_checksum(state, context, repository, asset_path).await;
     }
     if !asset_path.starts_with("repodata/") {
         return Ok(None);
@@ -518,6 +1053,67 @@ async fn the_expected_checksum(
     }
 }
 
+async fn the_expected_package_checksum(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    asset_path: &str,
+) -> Result<Option<String>, Failure> {
+    let upstream = the_upstream(repository)?;
+    let key = rpm_snapshot_key(context, repository, &upstream);
+    let snapshot = rpm_snapshots(state)?
+        .current_rpm_snapshot(&key)
+        .await
+        .map_err(|_| {
+            Failure::plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the RPM snapshot store is unavailable",
+            )
+        })?
+        .ok_or_else(|| {
+            Failure::plain(
+                StatusCode::BAD_GATEWAY,
+                "a committed RPM snapshot is required to verify package bytes",
+            )
+        })?;
+    let primary_location = snapshot
+        .checksums
+        .iter()
+        .find(|entry| entry.data_type == "primary")
+        .map(|entry| entry.location.as_str())
+        .ok_or_else(|| {
+            Failure::plain(
+                StatusCode::BAD_GATEWAY,
+                "the committed RPM snapshot has no primary metadata location",
+            )
+        })?;
+    let compressed = the_content_store(state)?
+        .get(&snapshot.primary.location.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    let primary_xml = yum::decode_primary(primary_location, &compressed, state.max_body_size)
+        .map_err(|_| {
+            Failure::plain(
+                StatusCode::BAD_GATEWAY,
+                "the committed primary metadata cannot be decoded safely",
+            )
+        })?;
+    yum::declared_package_checksum(&primary_xml, asset_path)
+        .map_err(|_| {
+            Failure::plain(
+                StatusCode::BAD_GATEWAY,
+                "the committed primary package checksum is invalid",
+            )
+        })?
+        .map(Some)
+        .ok_or_else(|| {
+            Failure::plain(
+                StatusCode::NOT_FOUND,
+                "the package is not declared by the committed primary metadata",
+            )
+        })
+}
+
 /// The `repomd.xml` the service has, with what it declares.
 ///
 /// The document comes from an upstream: it is read from the content store, by
@@ -528,32 +1124,24 @@ async fn the_cached_repomd(
     state: &AppState,
     context: &hodei_authz::VerifiedContext,
     repository: &RepositoryDescriptor,
-    correlation: &str,
+    _correlation: &str,
 ) -> Result<Option<String>, Failure> {
-    const REPOMD: &str = "repodata/repomd.xml";
-    let cached = the_current_asset(state, context, &repository.repo_key, REPOMD).await?;
-    let digest = match cached {
-        Some(asset) => asset.digest,
-        None => {
-            let upstream = the_upstream(repository)?;
-            let Some(url) = upstream.target(REPOMD) else {
-                return Ok(None);
-            };
-            let served = super::raw::the_proxy_asset_at(
-                state,
-                context,
-                repository,
-                REPOMD,
-                Some(url),
-                Some("application/xml"),
-                correlation,
+    let upstream = the_upstream(repository)?;
+    let key = rpm_snapshot_key(context, repository, &upstream);
+    let Some(snapshot) = rpm_snapshots(state)?
+        .current_rpm_snapshot(&key)
+        .await
+        .map_err(|_| {
+            Failure::plain(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the RPM snapshot store is unavailable",
             )
-            .await?;
-            served.asset.digest
-        }
+        })?
+    else {
+        return Ok(None);
     };
     let bytes = the_content_store(state)?
-        .get(&digest)
+        .get(&snapshot.repomd.location.digest)
         .await
         .map_err(|error| the_blob_error(&error))?;
     Ok(String::from_utf8(bytes.to_vec()).ok())
@@ -1389,4 +1977,58 @@ async fn upload(
     }
 
     Ok(axum::Json(json!({ "ok": true })).into_response())
+}
+
+#[cfg(test)]
+mod rpm_snapshot_judgement_tests {
+    use super::*;
+    use hodei_catalog::DigestScope;
+
+    fn digest(seed: &str) -> ContentDigest {
+        ContentDigest {
+            algorithm: DigestAlgorithm::Sha256,
+            value: seed.repeat(64)[..64].to_owned(),
+        }
+    }
+
+    fn committed(revision: u64, seed: &str) -> RpmRepositorySnapshot {
+        let reference = RpmCasReference {
+            location: BlobLocation::new("a", DigestScope::AccountPartitioned, digest(seed)),
+            size_bytes: 1,
+        };
+        RpmRepositorySnapshot {
+            generation: 1,
+            upstream_revision: revision,
+            repomd_digest: digest(seed),
+            repomd: reference.clone(),
+            signature: reference.clone(),
+            primary: reference,
+            checksums: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_signed_revision_is_judged_against_the_committed_snapshot() {
+        let current = committed(10, "a");
+        assert_eq!(
+            judge_revision(None, 1, &digest("a")),
+            RevisionVerdict::Advance
+        );
+        assert_eq!(
+            judge_revision(Some(&current), 11, &digest("b")),
+            RevisionVerdict::Advance
+        );
+        assert_eq!(
+            judge_revision(Some(&current), 10, &digest("a")),
+            RevisionVerdict::Unchanged
+        );
+        assert_eq!(
+            judge_revision(Some(&current), 10, &digest("b")),
+            RevisionVerdict::Equivocation
+        );
+        assert_eq!(
+            judge_revision(Some(&current), 9, &digest("b")),
+            RevisionVerdict::Rollback
+        );
+    }
 }

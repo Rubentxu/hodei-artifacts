@@ -19,7 +19,9 @@ use crate::repository::{
     DenyAllAuthenticator, InMemoryRepositoryStore, RepositoryReader, RepositoryWriter,
 };
 use hodei_authz::PrincipalAuthenticator;
-use hodei_catalog::{AptSnapshotStore, CatalogReader, CatalogSearch, CatalogWriter};
+use hodei_catalog::{
+    AptSnapshotStore, CatalogReader, CatalogSearch, CatalogWriter, RpmSnapshotStore,
+};
 use hodei_hub::blob::BlobStore;
 use hodei_iam::register_iam_schema::ports::RegisterIamSchemaPort;
 use hodei_policies::build_schema::ports::BuildSchemaPort;
@@ -140,6 +142,8 @@ pub struct AppState {
     /// Group metadata and its current pointer are unavailable when this port
     /// is not wired; handlers must fail closed rather than recomputing a view.
     pub(crate) apt_snapshot_store: Option<Arc<dyn AptSnapshotStore>>,
+    /// Durable storage for verified RPM proxy generations.
+    pub(crate) rpm_snapshot_store: Option<Arc<dyn RpmSnapshotStore>>,
     /// The store of content by digest.
     ///
     /// Optional for the same reason the catalog is: without it there are no
@@ -383,6 +387,7 @@ impl AppState {
             catalog_writer: None,
             catalog_search: None,
             apt_snapshot_store: None,
+            rpm_snapshot_store: None,
             content_store: None,
             readiness: Arc::new(crate::readiness::NothingRequired),
             gc: None,
@@ -473,6 +478,7 @@ impl AppState {
             catalog_writer: None,
             catalog_search: None,
             apt_snapshot_store: None,
+            rpm_snapshot_store: None,
             content_store: None,
             readiness: Arc::new(crate::readiness::NothingRequired),
             gc: None,
@@ -670,6 +676,12 @@ impl AppState {
     /// Close APT group snapshot storage so APT group operations fail closed.
     pub fn without_apt_snapshot_store(mut self) -> Self {
         self.apt_snapshot_store = None;
+        self
+    }
+
+    /// Inject durable storage for verified RPM proxy generations.
+    pub fn with_rpm_snapshot_store(mut self, store: Arc<dyn RpmSnapshotStore>) -> Self {
+        self.rpm_snapshot_store = Some(store);
         self
     }
 
