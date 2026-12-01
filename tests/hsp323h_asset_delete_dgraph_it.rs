@@ -1696,3 +1696,187 @@ async fn hsp345_backfill_and_open_fail_closed_on_corrupt_legacy_node() {
         "expected Corrupt error diagnosing blank version account, got {err_v:?}"
     );
 }
+
+#[tokio::test]
+async fn backfill_conditional_blocks_prevent_ghost_uids_and_overwrites_on_concurrent_changes() {
+    use hodei_graph_client::{GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction};
+
+    if !harness_available() {
+        return;
+    }
+    let tenant = GraphTenant::create();
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let cas = FileBlobStore::new(tmp.path().join("cas")).expect("CAS");
+    let store = tenant.catalog_store().await;
+    let client = tenant.client().await;
+
+    store
+        .create_repository(
+            ACCOUNT,
+            RepositoryDescriptor {
+                hrn: repository_hrn("hodei", "artifacts", "eu", ACCOUNT, "reg"),
+                account: ACCOUNT.to_string(),
+                repo_key: "reg".to_string(),
+                format: RepositoryFormat::Raw,
+                mode: RepositoryMode::Hosted,
+                config: RepositoryConfig::new(DigestScope::Global),
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .expect("seed repository");
+
+    for pkg in ["pkg-deleted", "pkg-modified", "pkg-survivor"] {
+        let path = format!("{pkg}/1.0.0.bin");
+        let payload = format!("payload-{pkg}").into_bytes();
+        publish_package_asset(
+            &store,
+            &cas,
+            &path,
+            PackageCoordinates {
+                package_name: pkg.into(),
+                package_version: "1.0.0".into(),
+            },
+            &payload,
+            &format!("corr-{pkg}"),
+        )
+        .await;
+    }
+
+    strip_package_keys_for_packages(
+        &client,
+        ACCOUNT,
+        "reg",
+        &["pkg-deleted", "pkg-modified", "pkg-survivor"],
+    )
+    .await;
+    assert_eq!(count_legacy_without_package_key(&client).await, (3, 3));
+
+    // Between the legacy page read and the batch upsert commit:
+    // 1. Delete `pkg-deleted` (both CatalogAsset and CatalogVersion) concurrently.
+    // 2. Populate `pkg-modified` concurrently with a sentinel package_key value.
+    // 3. Leave `pkg-survivor` as a legacy node so it must be migrated in the same batch.
+    let sentinel_key = "acme|reg|p|concurrent-newer-state";
+    let hook_client = client.clone();
+    let report = store
+        .backfill_package_keys_with_before_commit_hook(16, None, move |batch_idx| {
+            let hook_client = hook_client.clone();
+            async move {
+                if batch_idx != 0 {
+                    return;
+                }
+                hook_client
+                    .upsert(GraphUpsertTransaction {
+                        query: "{ \
+                            del_a as var(func: eq(hodei.catalog.asset.package_name, \"pkg-deleted\")) \
+                            del_v as var(func: eq(hodei.catalog.version.package_name, \"pkg-deleted\")) \
+                            mod_a as var(func: eq(hodei.catalog.asset.package_name, \"pkg-modified\")) \
+                            mod_v as var(func: eq(hodei.catalog.version.package_name, \"pkg-modified\")) \
+                            q(func: uid(del_a, del_v, mod_a, mod_v)) { uid } \
+                        }"
+                        .into(),
+                        blocks: vec![
+                            GraphMutationBlock {
+                                cond: None,
+                                set_nquads: String::new(),
+                                delete_nquads: "uid(del_a) * * .\nuid(del_v) * * .\n".into(),
+                            },
+                            GraphMutationBlock::set(format!(
+                                "uid(mod_a) <hodei.catalog.asset.package_key> \"{sentinel_key}\" .\n\
+                                 uid(mod_v) <hodei.catalog.version.package_key> \"{sentinel_key}\" .\n"
+                            )),
+                        ],
+                        commit_now: true,
+                    })
+                    .await
+                    .expect("concurrent delete and update before backfill commit must succeed");
+            }
+        })
+        .await
+        .expect("backfill with concurrent modifications must succeed");
+
+    assert_eq!(
+        report,
+        hodei_catalog_storage::PackageKeyBackfillReport {
+            assets_updated: 1,
+            versions_updated: 1,
+            batches: 1,
+            more_remaining: false,
+        },
+        "only the surviving legacy asset and version may be counted as updated"
+    );
+    assert_eq!(count_legacy_without_package_key(&client).await, (0, 0));
+
+    let verify = client
+        .execute_dql(
+            "{ \
+                ghost_assets(func: has(hodei.catalog.asset.package_key)) @filter(NOT type(CatalogAsset)) { uid } \
+                ghost_versions(func: has(hodei.catalog.version.package_key)) @filter(NOT type(CatalogVersion)) { uid } \
+                deleted_assets(func: eq(hodei.catalog.asset.package_key, \"acme|reg|p|pkg-deleted\")) { uid } \
+                deleted_versions(func: eq(hodei.catalog.version.package_key, \"acme|reg|p|pkg-deleted\")) { uid } \
+                modified_assets(func: eq(hodei.catalog.asset.package_name, \"pkg-modified\")) { hodei.catalog.asset.package_key } \
+                modified_versions(func: eq(hodei.catalog.version.package_name, \"pkg-modified\")) { hodei.catalog.version.package_key } \
+                survivor_assets(func: eq(hodei.catalog.asset.package_key, \"acme|reg|p|pkg-survivor\")) @filter(type(CatalogAsset)) { uid } \
+                survivor_versions(func: eq(hodei.catalog.version.package_key, \"acme|reg|p|pkg-survivor\")) @filter(type(CatalogVersion)) { uid } \
+            }",
+        )
+        .await
+        .expect("post-backfill verification DQL must succeed");
+
+    let count = |key: &str| {
+        verify
+            .json
+            .get(key)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len)
+    };
+    assert_eq!(
+        count("ghost_assets"),
+        0,
+        "deleted legacy asset must not produce a ghost UID without dgraph.type"
+    );
+    assert_eq!(
+        count("ghost_versions"),
+        0,
+        "deleted legacy version must not produce a ghost UID without dgraph.type"
+    );
+    assert_eq!(
+        count("deleted_assets"),
+        0,
+        "deleted legacy asset must not be resurrected with package_key"
+    );
+    assert_eq!(
+        count("deleted_versions"),
+        0,
+        "deleted legacy version must not be resurrected with package_key"
+    );
+    assert_eq!(
+        verify.json["modified_assets"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|n| n.get("hodei.catalog.asset.package_key"))
+            .and_then(Value::as_str),
+        Some(sentinel_key),
+        "concurrently updated asset package_key must not be overwritten"
+    );
+    assert_eq!(
+        verify.json["modified_versions"]
+            .as_array()
+            .and_then(|arr| arr.first())
+            .and_then(|n| n.get("hodei.catalog.version.package_key"))
+            .and_then(Value::as_str),
+        Some(sentinel_key),
+        "concurrently updated version package_key must not be overwritten"
+    );
+    assert_eq!(
+        count("survivor_assets"),
+        1,
+        "surviving legacy asset in the same batch must be migrated"
+    );
+    assert_eq!(
+        count("survivor_versions"),
+        1,
+        "surviving legacy version in the same batch must be migrated"
+    );
+}
