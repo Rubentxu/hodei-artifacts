@@ -1396,12 +1396,17 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub cors_allowed_origins: Vec<String>,
 
-    /// HS256 secret or a JWKS file for production JWTs (exactly one).
+    /// HS256 secret (at least 32 bytes) or a JWKS file for production JWTs (exactly one).
     #[serde(default, skip_serializing)]
     pub auth_jwt_secret: Option<String>,
-    /// Local JWKS used for RS256/ES256 tokens. Never logged or serialized.
+    /// Local JWKS used for asymmetric tokens (RS256/384/512, ES256/384, PS256/384/512). Never logged or serialized.
     #[serde(default, skip_serializing)]
     pub auth_jwks_path: Option<String>,
+    /// Explicit opt-in allowing a JWT without a `kid` header to verify against a
+    /// single-key JWKS. Default: `false` (fail-closed). Unknown `kid` values are
+    /// always rejected regardless of this setting.
+    #[serde(default)]
+    pub auth_jwks_allow_single_key_without_kid: bool,
     /// Expected JWT issuer.
     #[serde(default)]
     pub auth_issuer: Option<String>,
@@ -1440,6 +1445,7 @@ impl Default for SecurityConfig {
             cors_allowed_origins: Vec::new(),
             auth_jwt_secret: None,
             auth_jwks_path: None,
+            auth_jwks_allow_single_key_without_kid: false,
             auth_issuer: None,
             auth_audience: None,
             authorization_policy_path: None,
@@ -1460,6 +1466,10 @@ impl std::fmt::Debug for SecurityConfig {
                 &self.auth_jwt_secret.as_ref().map(|_| "<redacted>"),
             )
             .field("auth_jwks_path", &self.auth_jwks_path)
+            .field(
+                "auth_jwks_allow_single_key_without_kid",
+                &self.auth_jwks_allow_single_key_without_kid,
+            )
             .field("auth_issuer", &self.auth_issuer)
             .field("auth_audience", &self.auth_audience)
             .field("authorization_policy_path", &self.authorization_policy_path)
@@ -1503,13 +1513,26 @@ impl SecurityConfig {
         }
         if self.auth_issuer.as_deref().is_some_and(str::is_empty)
             || self.auth_audience.as_deref().is_some_and(str::is_empty)
-            || self.auth_jwt_secret.as_deref().is_some_and(str::is_empty)
+            || self
+                .auth_jwt_secret
+                .as_deref()
+                .is_some_and(|secret| secret.trim().is_empty())
             || self.auth_jwks_path.as_deref().is_some_and(str::is_empty)
         {
             return Err(ConfigError::Message(
                 "Production auth issuer, audience, JWT secret and JWKS path cannot be empty. Give HODEI_SECURITY__AUTH_ISSUER, HODEI_SECURITY__AUTH_AUDIENCE, HODEI_SECURITY__AUTH_JWT_SECRET and HODEI_SECURITY__AUTH_JWKS_PATH a value, or unset the ones you do not use"
                     .to_string(),
             ));
+        }
+        if let Some(secret) = self.auth_jwt_secret.as_deref()
+            && secret.len() < crate::auth::MIN_HS256_SECRET_BYTES
+        {
+            return Err(ConfigError::Message(format!(
+                "Production auth JWT secret must be at least {} bytes for HS256 (got {} bytes). Set HODEI_SECURITY__AUTH_JWT_SECRET to a high-entropy secret of at least {} bytes (for example `openssl rand -hex 32`), or switch to HODEI_SECURITY__AUTH_JWKS_PATH",
+                crate::auth::MIN_HS256_SECRET_BYTES,
+                secret.len(),
+                crate::auth::MIN_HS256_SECRET_BYTES,
+            )));
         }
         Ok(())
     }
@@ -2183,6 +2206,48 @@ mod tests {
         };
         let text = empty.validate_production_auth().unwrap_err().to_string();
         assert!(text.contains("HODEI_SECURITY__AUTH_ISSUER"), "{text}");
+    }
+
+    #[test]
+    fn production_auth_rejects_hs256_secret_shorter_than_32_bytes_and_whitespace() {
+        let short_secret = "too-short-secret-31-bytes-12345";
+        assert_eq!(short_secret.len(), 31);
+        let short = SecurityConfig {
+            auth_jwt_secret: Some(short_secret.into()),
+            auth_issuer: Some("https://issuer.example".into()),
+            auth_audience: Some("hodei-artifacts".into()),
+            authorization_policy_path: Some("policies.cedar".into()),
+            authorization_schema_path: Some("schema.json".into()),
+            ..SecurityConfig::default()
+        };
+        let err = short.validate_production_auth().unwrap_err().to_string();
+        assert!(err.contains("at least 32 bytes"), "{err}");
+        assert!(err.contains("HODEI_SECURITY__AUTH_JWT_SECRET"), "{err}");
+        assert!(!err.contains(short_secret), "secret leaked: {err}");
+
+        let whitespace = SecurityConfig {
+            auth_jwt_secret: Some(" ".repeat(32)),
+            auth_issuer: Some("https://issuer.example".into()),
+            auth_audience: Some("hodei-artifacts".into()),
+            authorization_policy_path: Some("policies.cedar".into()),
+            authorization_schema_path: Some("schema.json".into()),
+            ..SecurityConfig::default()
+        };
+        assert!(whitespace.validate_production_auth().is_err());
+
+        let valid_32 = SecurityConfig {
+            auth_jwt_secret: Some("0123456789abcdef0123456789abcdef".into()),
+            auth_issuer: Some("https://issuer.example".into()),
+            auth_audience: Some("hodei-artifacts".into()),
+            authorization_policy_path: Some("policies.cedar".into()),
+            authorization_schema_path: Some("schema.json".into()),
+            ..SecurityConfig::default()
+        };
+        assert!(valid_32.validate_production_auth().is_ok());
+        assert!(
+            !SecurityConfig::default().auth_jwks_allow_single_key_without_kid,
+            "JWKS missing-kid fallback must default to fail-closed"
+        );
     }
 
     #[test]

@@ -729,7 +729,8 @@ async fn the_real_user_authenticator_rejects_a_publisher_credential() {
         SECRET.to_string(),
         "hodei-publishers".to_string(),
         "hodei-artifacts".to_string(),
-    );
+    )
+    .expect("valid test HS256 secret");
     assert!(
         user.authenticate(&Credentials::bearer(&credential))
             .await

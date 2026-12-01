@@ -463,3 +463,89 @@ async fn iam_creation_uses_the_same_production_schema() {
         "schema must reject: {body:?}"
     );
 }
+
+#[tokio::test]
+async fn short_hs256_secret_fails_bootstrap() {
+    let tmp = Workdir::new();
+    let policy_path = tmp.path().join("policies.cedar");
+    let schema_path = tmp.path().join("schema.json");
+    std::fs::write(&policy_path, POLICY).unwrap();
+    std::fs::write(&schema_path, SCHEMA).unwrap();
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    config.security.auth_jwt_secret = Some("too-short-hs256-secret-31-bytes".to_string());
+    config.security.auth_issuer = Some(ISSUER.to_string());
+    config.security.auth_audience = Some(AUDIENCE.to_string());
+    config.security.authorization_policy_path = Some(policy_path.to_string_lossy().into_owned());
+    config.security.authorization_schema_path = Some(schema_path.to_string_lossy().into_owned());
+    tmp.apply(&mut config);
+
+    let err = bootstrap(
+        &config,
+        BootstrapConfig {
+            register_iam_schema: false,
+            schema_version: None,
+            validate_schemas: false,
+        },
+    )
+    .await
+    .err()
+    .expect("short HS256 secret must fail bootstrap");
+    assert!(
+        err.to_string().contains("32 bytes"),
+        "unexpected error: {err}"
+    );
+}
+
+#[tokio::test]
+async fn jwks_rejects_unknown_and_missing_kid_over_http() {
+    let (app, _tmp) = production_jwks_app().await;
+
+    let mut unknown_kid_header = Header::new(Algorithm::RS256);
+    unknown_kid_header.kid = Some("nonexistent-kid".to_string());
+    let unknown_kid_token = encode(
+        &unknown_kid_header,
+        &Claims {
+            sub: "hrn:hodei:iam::acme:User/alice".to_string(),
+            account: "acme".to_string(),
+            exp: 4_000_000_000,
+            iss: ISSUER.to_string(),
+            aud: AUDIENCE.to_string(),
+        },
+        &EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_KEY.as_bytes()).expect("rsa key"),
+    )
+    .expect("token");
+    let (status, _) = request(
+        &app,
+        "GET",
+        "/api/v1/schemas/load",
+        Some(&unknown_kid_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let missing_kid_header = Header::new(Algorithm::RS256);
+    let missing_kid_token = encode(
+        &missing_kid_header,
+        &Claims {
+            sub: "hrn:hodei:iam::acme:User/alice".to_string(),
+            account: "acme".to_string(),
+            exp: 4_000_000_000,
+            iss: ISSUER.to_string(),
+            aud: AUDIENCE.to_string(),
+        },
+        &EncodingKey::from_rsa_pem(TEST_RSA_PRIVATE_KEY.as_bytes()).expect("rsa key"),
+    )
+    .expect("token");
+    let (status, _) = request(
+        &app,
+        "GET",
+        "/api/v1/schemas/load",
+        Some(&missing_kid_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}

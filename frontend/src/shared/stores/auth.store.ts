@@ -1,5 +1,4 @@
 import { create } from 'zustand';
-import { persist } from 'zustand/middleware';
 import { STORAGE_KEYS } from '@/shared/constants';
 import type { User } from '@/shared/types';
 
@@ -28,6 +27,28 @@ export interface AuthState {
 }
 
 /**
+ * Purges any legacy persisted auth payload from `localStorage`.
+ *
+ * Identity storage contract (HSP-337): bearer tokens and session credentials
+ * are kept strictly in memory by default so long-lived credentials are never
+ * persisted in `localStorage`. Calling this on store initialization, login,
+ * and logout removes stale entries written by earlier builds.
+ */
+export const purgeLegacyPersistedAuthStorage = (): void => {
+  try {
+    if (
+      typeof globalThis !== 'undefined' &&
+      typeof globalThis.localStorage !== 'undefined' &&
+      typeof globalThis.localStorage.removeItem === 'function'
+    ) {
+      globalThis.localStorage.removeItem(STORAGE_KEYS.AUTH_TOKEN);
+    }
+  } catch {
+    // Ignore storage access errors in restricted/private browser contexts.
+  }
+};
+
+/**
  * Derives a cache-safe session identifier without exposing raw credentials.
  */
 export const selectPrincipalSessionKey = (
@@ -38,80 +59,79 @@ export const selectPrincipalSessionKey = (
   return `${principal}:${state.sessionEpoch}`;
 };
 
-export const useAuthStore = create<AuthState>()(
-  persist(
-    set => ({
-      // Initial state
-      user: null,
-      token: null,
-      isAuthenticated: false,
-      sessionEpoch: 0,
-      isLoading: false,
-      error: null,
+/**
+ * Creates a strictly in-memory auth store (no `localStorage` persistence).
+ */
+export const createAuthStore = () => {
+  purgeLegacyPersistedAuthStorage();
 
-      // Actions
-      login: (user, token) => {
-        set(state => ({
+  return create<AuthState>()(set => ({
+    // Initial state — strictly in memory, never hydrated from localStorage.
+    user: null,
+    token: null,
+    isAuthenticated: false,
+    sessionEpoch: 0,
+    isLoading: false,
+    error: null,
+
+    // Actions
+    login: (user, token) => {
+      purgeLegacyPersistedAuthStorage();
+      set(state => ({
+        user,
+        token,
+        isAuthenticated: true,
+        sessionEpoch: state.sessionEpoch + 1,
+        error: null,
+        isLoading: false,
+      }));
+    },
+
+    logout: () => {
+      purgeLegacyPersistedAuthStorage();
+      set(state => ({
+        user: null,
+        token: null,
+        isAuthenticated: false,
+        sessionEpoch: state.sessionEpoch + 1,
+        error: null,
+        isLoading: false,
+      }));
+    },
+
+    setUser: user => {
+      set(state => {
+        const principalChanged =
+          user?.id !== state.user?.id ||
+          Boolean(user) !== Boolean(state.user);
+        return {
           user,
-          token,
-          isAuthenticated: true,
-          sessionEpoch: state.sessionEpoch + 1,
-          error: null,
-          isLoading: false,
-        }));
-      },
+          isAuthenticated: Boolean(user ?? state.token),
+          sessionEpoch: principalChanged
+            ? state.sessionEpoch + 1
+            : state.sessionEpoch,
+        };
+      });
+    },
 
-      logout: () => {
-        set(state => ({
-          user: null,
-          token: null,
-          isAuthenticated: false,
-          sessionEpoch: state.sessionEpoch + 1,
-          error: null,
-          isLoading: false,
-        }));
-      },
+    setToken: token => {
+      set(state => ({
+        token,
+        isAuthenticated: Boolean(token),
+        sessionEpoch:
+          token !== state.token ? state.sessionEpoch + 1 : state.sessionEpoch,
+      }));
+    },
 
-      setUser: user => {
-        set(state => {
-          const principalChanged =
-            user?.id !== state.user?.id ||
-            Boolean(user) !== Boolean(state.user);
-          return {
-            user,
-            isAuthenticated: Boolean(user ?? state.token),
-            sessionEpoch: principalChanged
-              ? state.sessionEpoch + 1
-              : state.sessionEpoch,
-          };
-        });
-      },
+    setIsLoading: isLoading => set({ isLoading }),
 
-      setToken: token => {
-        set(state => ({
-          token,
-          isAuthenticated: Boolean(token),
-          sessionEpoch:
-            token !== state.token ? state.sessionEpoch + 1 : state.sessionEpoch,
-        }));
-      },
+    setError: error => set({ error }),
 
-      setIsLoading: isLoading => set({ isLoading }),
+    clearError: () => set({ error: null }),
+  }));
+};
 
-      setError: error => set({ error }),
-
-      clearError: () => set({ error: null }),
-    }),
-    {
-      name: STORAGE_KEYS.AUTH_TOKEN,
-      partialize: state => ({
-        user: state.user,
-        token: state.token,
-        isAuthenticated: state.isAuthenticated,
-      }),
-    }
-  )
-);
+export const useAuthStore = createAuthStore();
 
 // Convenience hooks for specific auth actions
 export const useAuth = () => {
