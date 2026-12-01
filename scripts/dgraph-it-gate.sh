@@ -4,7 +4,23 @@
 # (exit 0) cuando HODEI_GRAPH_IT_ENDPOINT no esta definido; sin este
 # aviso ese salto se leeria como un verde. Escribe el estado en
 # target/uat/dgraph-it-status.txt para que quede como evidencia y registra
-# HODEI_LAB_RUN_ID / HODEI_LAB_MANIFEST_PATH para trazabilidad con lab-doctor.sh.
+# HODEI_LAB_RUN_ID / HODEI_LAB_MANIFEST_DIR / HODEI_LAB_MANIFEST_PATH para
+# trazabilidad con lab-doctor.sh.
+#
+# Contrato de identidad raiz/hijo:
+#   - Si HODEI_LAB_RUN_ID viene definido se valida ([A-Za-z0-9._:-]+) y se
+#     exporta tal cual; es la identidad RAIZ de la ejecucion.
+#   - Si no viene definido, el gate genera una identidad raiz unica
+#     (hodei-gate-<pid>-<timestamp>-<rand>), la valida y la exporta, de modo
+#     que cada ejecucion del gate tenga ownership propio y verificable.
+#   - Si HODEI_LAB_MANIFEST_DIR no viene definido, se crea y exporta
+#     ${TMPDIR:-/tmp}/hodei-lab-manifests/<HODEI_LAB_RUN_ID>: un directorio
+#     EXCLUSIVO por ejecucion raiz (nunca bajo target/uat, que es evidencia
+#     permanente que lab-doctor.sh no borra). Cada laboratorio hijo escribe
+#     su manifiesto propio <dir>/<child_run_id>.manifest dentro.
+#   - HODEI_LAB_MANIFEST_PATH se mantiene como passthrough si ya viene
+#     definido (tests/support/graph_lab.rs deriva de el una ruta exclusiva
+#     por instancia).
 set -euo pipefail
 
 if [ -n "${HODEI_LAB_RUN_ID:-}" ]; then
@@ -13,7 +29,26 @@ if [ -n "${HODEI_LAB_RUN_ID:-}" ]; then
         exit 2
     fi
     export HODEI_LAB_RUN_ID
+else
+    # Generate and export a unique, validated root identity for this run.
+    gate_ts="$(date +%s%N 2>/dev/null || date +%s)"
+    gate_rand="${RANDOM:-0}${RANDOM:-0}${RANDOM:-0}"
+    candidate_run_id="hodei-gate-$$-${gate_ts}-${gate_rand}"
+    if ! [[ "${candidate_run_id}" =~ ^[A-Za-z0-9._:-]+$ ]]; then
+        echo "ERROR: generated HODEI_LAB_RUN_ID has invalid format: ${candidate_run_id}" >&2
+        exit 2
+    fi
+    HODEI_LAB_RUN_ID="${candidate_run_id}"
+    export HODEI_LAB_RUN_ID
 fi
+
+if [ -n "${HODEI_LAB_MANIFEST_DIR:-}" ]; then
+    export HODEI_LAB_MANIFEST_DIR
+else
+    HODEI_LAB_MANIFEST_DIR="${TMPDIR:-/tmp}/hodei-lab-manifests/${HODEI_LAB_RUN_ID}"
+    export HODEI_LAB_MANIFEST_DIR
+fi
+mkdir -p "${HODEI_LAB_MANIFEST_DIR}"
 
 if [ -n "${HODEI_LAB_MANIFEST_PATH:-}" ]; then
     export HODEI_LAB_MANIFEST_PATH
@@ -23,9 +58,8 @@ mkdir -p target/uat
 status=target/uat/dgraph-it-status.txt
 
 emit_lab_ownership_metadata() {
-    if [ -n "${HODEI_LAB_RUN_ID:-}" ]; then
-        echo "HODEI_LAB_RUN_ID=${HODEI_LAB_RUN_ID}"
-    fi
+    echo "HODEI_LAB_RUN_ID=${HODEI_LAB_RUN_ID}"
+    echo "HODEI_LAB_MANIFEST_DIR=${HODEI_LAB_MANIFEST_DIR}"
     if [ -n "${HODEI_LAB_MANIFEST_PATH:-}" ]; then
         echo "HODEI_LAB_MANIFEST_PATH=${HODEI_LAB_MANIFEST_PATH}"
     fi
