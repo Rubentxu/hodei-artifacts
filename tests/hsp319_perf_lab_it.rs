@@ -69,6 +69,20 @@
 //! - `--inject-delay-ms N`: adds N ms to every measured request. It exists to
 //!   prove that `--compare` fails when it must (mutation check); never record
 //!   a baseline with it.
+//! - `--inject-permission-probe-status-zero-after WORKLOAD`: at that
+//!   workload's end-of-load probe the permission probe is sent to a rejected
+//!   local port, so it fails with transport status 0 exactly like a replica
+//!   that stopped answering authenticated requests (the liveness probe stays
+//!   healthy). The run must end fail-closed and the lab verifies the oracle
+//!   itself before exiting: `INVALID_PERMISSION_PROBE` at that scenario,
+//!   `scales` empty (the aggregate was never called), `--record`/`--compare`
+//!   refused and the record file absent.
+//! - `--hot-predicates-samples N` (default 20, 0 disables): after the timed
+//!   loads the lab replays the product's DQL shapes directly against the
+//!   alpha (`/query` of the deployment's own namespace) and reports which
+//!   predicates dominate the round trips (`extensions.metrics.num_uids`) and
+//!   the answer bytes, per workload. The probes are observability, never part
+//!   of the timed loads.
 //!
 //! Without `HODEI_GRAPH_IT_ENDPOINT` the target skips itself (exit 0), like the
 //! other `*_it` targets, and says so.
@@ -86,7 +100,7 @@ use sha2::{Digest as _, Sha256};
 use support::{Deployment, FIRST_ACCOUNT, Service};
 
 /// The schema version of the result file; bump it when the shape changes.
-const SCHEMA_VERSION: u64 = 2;
+const SCHEMA_VERSION: u64 = 3;
 /// How many samples make a p99 worth printing.
 const P99_MIN_SAMPLES: usize = 1000;
 /// The repository every scale publishes into.
@@ -106,6 +120,13 @@ struct Options {
     zipf_s: f64,
     seed: u64,
     inject_kill: Option<String>,
+    /// At this workload's end-of-load probe the permission probe is sent to a
+    /// rejected local port: a deterministic status 0 of the authenticated
+    /// probe (HSP-173 AC2). The run must end fail-closed and the oracle is
+    /// verified before the exit.
+    inject_probe_fault: Option<String>,
+    /// How many DQL probes per workload feed the hot-predicate section.
+    hot_predicate_samples: usize,
     out: PathBuf,
     record: Option<PathBuf>,
     compare: Option<PathBuf>,
@@ -133,6 +154,8 @@ impl Options {
             zipf_s: 1.0,
             seed: 319,
             inject_kill: None,
+            inject_probe_fault: None,
+            hot_predicate_samples: 20,
             out: PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/perf-lab/last.json"),
             record: None,
             compare: None,
@@ -203,6 +226,16 @@ impl Options {
                         return Err(format!("`{workload}` is not a workload"));
                     }
                     options.inject_kill = Some(workload);
+                }
+                "--inject-permission-probe-status-zero-after" => {
+                    let workload = value("--inject-permission-probe-status-zero-after")?;
+                    if !WORKLOADS.contains(&workload.as_str()) {
+                        return Err(format!("`{workload}` is not a workload"));
+                    }
+                    options.inject_probe_fault = Some(workload);
+                }
+                "--hot-predicates-samples" => {
+                    options.hot_predicate_samples = number(&value("--hot-predicates-samples")?)?;
                 }
                 "--out" => options.out = PathBuf::from(value("--out")?),
                 "--record" => options.record = Some(PathBuf::from(value("--record")?)),
@@ -974,11 +1007,18 @@ impl Fault {
 
 /// The probes between loads: the service is alive (HSP-173 AC1) and an
 /// authorised request is still answered (AC2). A failure is `(verdict, detail)`.
+///
+/// `probe_transport_fault` turns the permission probe towards a rejected
+/// local port, so its `send()` fails with transport status 0 exactly as when
+/// a replica stops answering authenticated requests: the deterministic
+/// injection of that fault (`--inject-permission-probe-status-zero-after`).
+/// The liveness probe keeps pointing at the real service, which stays alive.
 async fn check_replica(
     service: &mut Service,
     client: &reqwest::Client,
     base: &str,
     token: &str,
+    probe_transport_fault: bool,
 ) -> Result<(), (&'static str, String)> {
     const DIED: &str = "INVALID_SERVICE_DIED";
     if let Ok(Some(status)) = service.child.try_wait() {
@@ -996,8 +1036,15 @@ async fn check_replica(
         }
         Err(error) => return Err((DIED, format!("liveness probe failed: {error}"))),
     }
+    // The fault port: nothing listens there, the connection is refused at
+    // once and the probe reports status 0 (no response).
+    let probe_base = if probe_transport_fault {
+        "http://127.0.0.1:1"
+    } else {
+        base
+    };
     match client
-        .get(format!("{base}/api/v1/catalog/repositories"))
+        .get(format!("{probe_base}/api/v1/catalog/repositories"))
         .bearer_auth(token)
         .timeout(Duration::from_secs(10))
         .send()
@@ -1073,14 +1120,16 @@ async fn run_scale(
     let mut last_good = format!("setup(assets={scale},payload={size})");
     let mut partial = serde_json::Map::new();
     // Records what a load measured, then probes the replica: a dead replica
-    // aborts at once, naming the scenario and the last good one.
+    // aborts at once, naming the scenario and the last good one. The
+    // deterministic status-0 injection fires at the probe of its workload.
     macro_rules! checkpoint {
         ($name:expr, $outcome:expr, $resources:expr) => {{
             let mut summary = summarize(&$outcome);
             summary["resources"] = $resources;
             partial.insert($name.to_string(), summary);
+            let probe_fault = options.inject_probe_fault.as_deref() == Some($name);
             if let Err((verdict, detail)) =
-                check_replica(&mut service, &client, &base, &token).await
+                check_replica(&mut service, &client, &base, &token, probe_fault).await
             {
                 return Err(Box::new(Fault {
                     verdict,
@@ -1097,7 +1146,8 @@ async fn run_scale(
         }};
     }
     // The replica must be healthy before the first load.
-    if let Err((verdict, detail)) = check_replica(&mut service, &client, &base, &token).await {
+    if let Err((verdict, detail)) = check_replica(&mut service, &client, &base, &token, false).await
+    {
         let mut fault = setup_fault(detail);
         fault.verdict = verdict;
         return Err(fault);
@@ -1197,11 +1247,404 @@ async fn run_scale(
     .await;
     checkpoint!("search_digest", search_digest, search_digest_resources);
 
-    Ok(json!({
+    let mut row = json!({
         "assets": scale,
         "payload_bytes": size,
         "access": plan.report(options),
         "workloads": partial,
+    });
+    row["hot_predicates"] = sample_hot_predicates(
+        options,
+        deployment.graph.as_ref(),
+        &client,
+        FIRST_ACCOUNT,
+        scale,
+        size,
+    )
+    .await;
+    Ok(row)
+}
+
+// ---------------------------------------------------------------------------
+// Hot predicates (HSP-215 AC2: which predicates dominate the round trips)
+// ---------------------------------------------------------------------------
+
+/// The fields the probe DQL reads: the mirror of the read fields of the
+/// catalog adapter (`crates/hodei-catalog-storage/src/dgraph.rs`,
+/// `REPOSITORY_FIELDS`..`OUTBOX_FIELDS`). If the adapter grows a field the
+/// probes keep measuring the predicates they name; the shares stay honest.
+const PROBE_REPOSITORY_FIELDS: &str = "hodei.catalog.repository.key hodei.catalog.repository.account hodei.catalog.repository.repo_key hodei.catalog.repository.hrn hodei.catalog.repository.format hodei.catalog.repository.mode hodei.catalog.repository.config_version hodei.catalog.repository.config_scope hodei.catalog.repository.config_settings hodei.catalog.repository.created_at hodei.catalog.repository.updated_at";
+const PROBE_VERSION_FIELDS: &str = "hodei.catalog.version.key hodei.catalog.version.account hodei.catalog.version.repository hodei.catalog.version.package_name hodei.catalog.version.package_version hodei.catalog.version.digest_algorithm hodei.catalog.version.digest hodei.catalog.version.size_bytes hodei.catalog.version.published_at";
+const PROBE_ASSET_FIELDS: &str = "hodei.catalog.asset.key hodei.catalog.asset.account hodei.catalog.asset.repository hodei.catalog.asset.asset_path hodei.catalog.asset.package_name hodei.catalog.asset.package_version hodei.catalog.asset.digest_algorithm hodei.catalog.asset.digest hodei.catalog.asset.size_bytes hodei.catalog.asset.subject hodei.catalog.asset.updated_at";
+const PROBE_REFERENCE_FIELDS: &str = "hodei.catalog.reference.key hodei.catalog.reference.account hodei.catalog.reference.repository hodei.catalog.reference.asset_path hodei.catalog.reference.digest_algorithm hodei.catalog.reference.digest hodei.catalog.reference.scope hodei.catalog.reference.size_bytes hodei.catalog.reference.trust_state hodei.catalog.reference.updated_at";
+const PROBE_OUTBOX_FIELDS: &str = "hodei.catalog.outbox.key hodei.catalog.outbox.tenant hodei.catalog.outbox.actor hodei.catalog.outbox.correlation_id hodei.catalog.outbox.action hodei.catalog.outbox.resource hodei.catalog.outbox.digest hodei.catalog.outbox.result hodei.catalog.outbox.occurred_at hodei.catalog.outbox.state hodei.catalog.outbox.attempts hodei.catalog.outbox.lease_owner hodei.catalog.outbox.lease_until hodei.catalog.outbox.last_error hodei.catalog.outbox.delivered_at";
+
+/// The composite keys of the catalog adapter, mirrored here for the probes
+/// (`asset_key`, `repository_key`, `version_key` of dgraph.rs): the same
+/// parts with the same escaping (`%`, `|`, `@`).
+fn probe_key_part(value: &str) -> String {
+    value
+        .replace('%', "%25")
+        .replace('|', "%7C")
+        .replace('@', "%40")
+}
+
+fn probe_asset_key(account: &str, repository: &str, path: &str) -> String {
+    format!(
+        "{}|{}|{}",
+        probe_key_part(account),
+        probe_key_part(repository),
+        probe_key_part(path)
+    )
+}
+
+fn probe_repository_key(account: &str, repository: &str) -> String {
+    format!("{}|{}", probe_key_part(account), probe_key_part(repository))
+}
+
+fn probe_version_key(
+    account: &str,
+    repository: &str,
+    package_name: &str,
+    package_version: &str,
+) -> String {
+    format!(
+        "{}|{}|v|{}@{}",
+        probe_key_part(account),
+        probe_key_part(repository),
+        probe_key_part(package_name),
+        probe_key_part(package_version)
+    )
+}
+
+/// The coordinates the probes reuse, read from one real asset of the
+/// namespace instead of guessed: how the product keys its rows is the
+/// adapter's business, the probes only have to agree with it.
+struct ProbeCoords {
+    repository: String,
+    package_name: String,
+    package_version: String,
+}
+
+/// The regexp pattern of a text search, the way the search path builds it
+/// (`the_text_pattern`): a case-insensitive literal.
+fn probe_pattern(text: &str) -> String {
+    let mut pattern = String::with_capacity(text.len() + 4);
+    pattern.push('/');
+    for character in text.chars() {
+        if matches!(
+            character,
+            '\\' | '/' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}'
+        ) {
+            pattern.push('\\');
+        }
+        pattern.push(character);
+    }
+    pattern.push_str("/i");
+    pattern
+}
+
+/// The DQL probe of one workload: the shape the product sends for that
+/// operation, with the coordinates of the asset the probe names.
+/// - `read`: the fused five-root row fetch of the read path.
+/// - `publish`: the existence variables of the publish upsert guard (the
+///   read half of the publish round trip; the mutation writes the same
+///   predicates it probes).
+/// - `search_text` / `search_digest`: the ordered window of the search path.
+fn probe_dql(
+    workload: &str,
+    coords: &ProbeCoords,
+    account: &str,
+    size: usize,
+    index: usize,
+) -> String {
+    use hodei_graph_client::schema::dql_string;
+    let path = asset_path(index);
+    let asset = dql_string(&probe_asset_key(account, &coords.repository, &path));
+    let repo = dql_string(&probe_repository_key(account, &coords.repository));
+    let version = dql_string(&probe_version_key(
+        account,
+        &coords.repository,
+        &coords.package_name,
+        &coords.package_version,
+    ));
+    match workload {
+        "read" => format!(
+            "{{ r(func: eq(hodei.catalog.repository.key, {repo})) {{ {PROBE_REPOSITORY_FIELDS} }} \
+             v(func: eq(hodei.catalog.version.key, {version})) {{ {PROBE_VERSION_FIELDS} }} \
+             a(func: eq(hodei.catalog.asset.key, {asset})) {{ {PROBE_ASSET_FIELDS} }} \
+             rf(func: eq(hodei.catalog.reference.key, {asset})) {{ {PROBE_REFERENCE_FIELDS} }} \
+             ev(func: eq(hodei.catalog.outbox.key, {asset})) {{ {PROBE_OUTBOX_FIELDS} }} }}"
+        ),
+        "publish" => {
+            let digest = dql_string(&digest_of(&payload(index, size)));
+            // Every variable takes part in the gate: DQL rejects defined and
+            // unused variables (the same rule the publish guard honours).
+            format!(
+                "{{ v as var(func: eq(hodei.catalog.version.key, {version})) \
+                 a as var(func: eq(hodei.catalog.asset.key, {asset})) \
+                 rf as var(func: eq(hodei.catalog.reference.key, {asset})) \
+                 am as var(func: eq(hodei.catalog.asset.key, {asset})) @filter(eq(hodei.catalog.asset.digest, {digest})) \
+                 ev as var(func: eq(hodei.catalog.outbox.key, {asset})) \
+                 q(func: eq(hodei.catalog.repository.key, {repo})) \
+                 @filter(eq(len(a), 1) AND eq(len(rf), 1) AND eq(len(am), 1) \
+                 AND eq(len(v), 0) AND eq(len(ev), 0)) }}"
+            )
+        }
+        "search_text" | "search_digest" => {
+            let filter = if workload == "search_text" {
+                let pattern = probe_pattern(&format!("asset-{index:08}"));
+                format!(
+                    "(regexp(hodei.catalog.asset.package_name, {pattern}) OR \
+                     regexp(hodei.catalog.asset.asset_path, {pattern}))"
+                )
+            } else {
+                format!(
+                    "eq(hodei.catalog.asset.digest_algorithm, \"sha256\") AND \
+                     eq(hodei.catalog.asset.digest, {})",
+                    dql_string(&digest_of(&payload(index, size))),
+                )
+            };
+            format!(
+                "{{ q(func: eq(hodei.catalog.asset.repository, {}), \
+                 orderasc: hodei.catalog.asset.asset_path, first: 20) \
+                 @filter(eq(hodei.catalog.asset.account, {}) AND {filter}) \
+                 {{ {PROBE_ASSET_FIELDS} }} }}",
+                dql_string(&coords.repository),
+                dql_string(account),
+            )
+        }
+        other => unreachable!("the workloads are fixed and every one probes: {other}"),
+    }
+}
+
+/// The URL the alpha answers `/admin` and `/query` on (the same convention
+/// as the harness, with the scheme the HTTP client needs).
+fn probe_admin_address() -> String {
+    let endpoint = std::env::var("HODEI_GRAPH_IT_ENDPOINT").unwrap_or_default();
+    let authority = std::env::var("HODEI_GRAPH_IT_ADMIN").unwrap_or_else(|_| {
+        let host = endpoint
+            .rsplit_once(':')
+            .map(|(host, _)| host)
+            .unwrap_or(&endpoint);
+        format!("{host}:8080")
+    });
+    format!("http://{authority}")
+}
+
+/// An access token of the deployment's own namespace, the identity the
+/// product itself talks to the alpha with.
+async fn probe_tenant_token(
+    client: &reqwest::Client,
+    admin: &str,
+    namespace: u64,
+    password: &str,
+) -> Result<String, String> {
+    let escape = |text: &str| text.replace('\\', "\\\\").replace('"', "\\\"");
+    let query = format!(
+        "mutation {{ login(userId: \"groot\", password: \"{}\", namespace: {namespace}) {{ response {{ accessJWT }} }} }}",
+        escape(password),
+    );
+    let response = client
+        .post(format!("{admin}/admin"))
+        .json(&json!({ "query": query }))
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|error| format!("the namespace login failed: {error}"))?;
+    let answer: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("the namespace login is not JSON: {error}"))?;
+    answer
+        .pointer("/data/login/response/accessJWT")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("the namespace login yielded no token: {answer}"))
+}
+
+/// One DQL probe over the alpha HTTP `/query`, which reports
+/// `extensions.metrics.num_uids` per predicate (what the gRPC client of the
+/// product drops).
+async fn probe_query(
+    client: &reqwest::Client,
+    admin: &str,
+    token: &str,
+    dql: &str,
+) -> Result<Value, String> {
+    let response = client
+        .post(format!("{admin}/query"))
+        .header("X-Dgraph-AccessToken", token)
+        .header("Content-Type", "application/dql")
+        .body(dql.to_string())
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|error| format!("the probe query failed: {error}"))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("the probe query answered {status}"));
+    }
+    let answer: Value = response
+        .json()
+        .await
+        .map_err(|error| format!("the probe answer is not JSON: {error}"))?;
+    // DQL mistakes come back with HTTP 200 and an `errors` array: a probe
+    // that measured nothing must say so, never pass as an empty result.
+    if let Some(errors) = answer.get("errors")
+        && !errors.is_null()
+        && errors.as_array().is_some_and(|list| !list.is_empty())
+    {
+        return Err(format!("the probe query was rejected: {errors}"));
+    }
+    Ok(answer)
+}
+
+/// Samples the hot predicates of one scale: after the timed loads, replays
+/// the product's DQL shapes against the alpha and ranks the predicates the
+/// round trips touch (`num_uids`) with the bytes of the answers. The probes
+/// are observability and never feed the latency numbers; a probe failure
+/// degrades the report (`sampled: false`), never the run.
+async fn sample_hot_predicates(
+    options: &Options,
+    tenant: Option<&support::graph_profile::GraphTenant>,
+    client: &reqwest::Client,
+    account: &str,
+    scale: usize,
+    size: usize,
+) -> Value {
+    let Some(tenant) = tenant else {
+        return json!({"sampled": false, "reason": "not the graph profile"});
+    };
+    if options.hot_predicate_samples == 0 {
+        return json!({
+            "sampled": false,
+            "reason": "disabled (--hot-predicates-samples 0)",
+        });
+    }
+    match run_hot_predicate_probes(options, client, tenant, account, scale, size).await {
+        Ok(report) => report,
+        Err(reason) => {
+            eprintln!("[perf-lab] hot_predicates: not sampled ({reason})");
+            json!({"sampled": false, "reason": reason})
+        }
+    }
+}
+
+/// The report label of a predicate bucket: Dgraph names the uid postings of
+/// filters and orders with the empty string.
+fn label(predicate: &str) -> String {
+    if predicate.is_empty() {
+        "(uid postings of filters and orders)".to_string()
+    } else {
+        predicate.to_string()
+    }
+}
+
+/// The fallible half of the sampling: every failure says why it happened and
+/// never invalidates the run (the probes are observability).
+async fn run_hot_predicate_probes(
+    options: &Options,
+    client: &reqwest::Client,
+    tenant: &support::graph_profile::GraphTenant,
+    account: &str,
+    scale: usize,
+    size: usize,
+) -> Result<Value, String> {
+    let admin = probe_admin_address();
+    let token = probe_tenant_token(client, &admin, tenant.namespace, &tenant.password).await?;
+    // One real asset names the coordinates every probe reuses.
+    let discovery = probe_query(
+        client,
+        &admin,
+        &token,
+        "{ d(func: has(hodei.catalog.asset.key), first: 1) { \
+             hodei.catalog.asset.repository hodei.catalog.asset.package_name \
+             hodei.catalog.asset.package_version } }",
+    )
+    .await?;
+    let node = discovery
+        .pointer("/data/d/0")
+        .ok_or_else(|| "the discovery probe found no published asset".to_string())?;
+    let field = |name: &str| {
+        node.get(name)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    let coords = ProbeCoords {
+        repository: field("hodei.catalog.asset.repository"),
+        package_name: field("hodei.catalog.asset.package_name"),
+        package_version: field("hodei.catalog.asset.package_version"),
+    };
+    let mut workloads = serde_json::Map::new();
+    for workload in WORKLOADS {
+        let mut uids = std::collections::BTreeMap::<String, u64>::new();
+        let mut total_uids = 0u64;
+        let mut bytes_total = 0u64;
+        for n in 0..options.hot_predicate_samples {
+            let index = sample_index(n, scale);
+            let answer = probe_query(
+                client,
+                &admin,
+                &token,
+                &probe_dql(workload, &coords, account, size, index),
+            )
+            .await?;
+            bytes_total += serde_json::to_vec(&answer["data"])
+                .map(|bytes| bytes.len() as u64)
+                .unwrap_or(0);
+            if let Some(map) = answer
+                .pointer("/extensions/metrics/num_uids")
+                .and_then(Value::as_object)
+            {
+                // `_total` is Dgraph's aggregate over every predicate of
+                // one answer: counting it would double the shares.
+                for (predicate, count) in map {
+                    if predicate == "_total" {
+                        continue;
+                    }
+                    let count = count.as_u64().unwrap_or(0);
+                    *uids.entry(predicate.clone()).or_default() += count;
+                    total_uids += count;
+                }
+            }
+        }
+        let mut ranked: Vec<(String, u64)> = uids.into_iter().collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        let share = |count: u64| {
+            if total_uids > 0 {
+                round3(count as f64 / total_uids as f64)
+            } else {
+                0.0
+            }
+        };
+        workloads.insert(
+            workload.to_string(),
+            json!({
+                "probes": options.hot_predicate_samples,
+                "uids_total": total_uids,
+                "bytes_total": bytes_total,
+                "top1": ranked.first().map(|(predicate, count)| {
+                    json!({"predicate": label(predicate), "share": share(*count)})
+                }),
+                "predicates": ranked.iter().take(8)
+                    .map(|(predicate, count)| json!({
+                        "predicate": label(predicate), "uids": count, "share": share(*count),
+                    }))
+                    .collect::<Vec<_>>(),
+            }),
+        );
+    }
+    Ok(json!({
+        "sampled": true,
+        "method": "post-load DQL probes over the alpha /query with the product's query shapes; never part of the timed loads",
+        "coordinates": {
+            "repository": coords.repository,
+            "package_name": coords.package_name,
+            "package_version": coords.package_version,
+        },
+        "workloads": workloads,
     }))
 }
 
@@ -1465,6 +1908,11 @@ fn main() {
             "build": if cfg!(debug_assertions) { "debug (unoptimized service binary)" } else { "release" },
             "inject_delay_ms": options.inject_delay_ms,
             "inject_kill": options.inject_kill,
+            "inject_permission_probe_status_zero_after": options.inject_probe_fault,
+            "hot_predicates": {
+                "probes_per_workload": options.hot_predicate_samples,
+                "method": "post-load DQL probes over the alpha /query; never part of the timed loads",
+            },
             "repeat": options.repeat,
             "dgraph_container": options.dgraph.describe(),
             "resource_sampling": {
@@ -1497,6 +1945,50 @@ fn main() {
         if options.record.is_some() || options.compare.is_some() {
             eprintln!(
                 "perf-lab: --record/--compare refused: an invalid replica never feeds an aggregate"
+            );
+        }
+        // The deterministic status-0 injection proves the whole fail-closed
+        // oracle of an invalid permission probe, and the lab verifies every
+        // clause of it before it exits:
+        // - the verdict and the scenario are the injected ones;
+        // - `scales` is empty (only `aggregate(&runs)` ever fills it: the
+        //   empty array is the observable of the aggregate not being called);
+        // - `--record`/`--compare` were refused (the exit above happens
+        //   before either can write) and the record file is absent.
+        if let Some(expected) = options.inject_probe_fault.as_deref() {
+            let mut oracle = Vec::new();
+            if fault.verdict != "INVALID_PERMISSION_PROBE" {
+                oracle.push(format!(
+                    "the verdict is {}, not INVALID_PERMISSION_PROBE",
+                    fault.verdict
+                ));
+            }
+            if !fault.scenario.starts_with(expected) {
+                oracle.push(format!(
+                    "the fault was seen at `{}`, not at `{expected}`",
+                    fault.scenario
+                ));
+            }
+            if !document["scales"]
+                .as_array()
+                .is_some_and(|runs| runs.is_empty())
+            {
+                oracle.push("the report carries aggregate rows".to_string());
+            }
+            if let Some(record) = &options.record
+                && record.exists()
+            {
+                oracle.push(format!("the record file {} exists", record.display()));
+            }
+            if !oracle.is_empty() {
+                for failure in &oracle {
+                    eprintln!("perf-lab: ORACLE FAIL {failure}");
+                }
+                std::process::exit(3);
+            }
+            eprintln!(
+                "[perf-lab] fault oracle verified: INVALID_PERMISSION_PROBE at `{expected}`, \
+                 scales=[], aggregate not called, --record/--compare refused, no record file"
             );
         }
         std::process::exit(1);
