@@ -173,15 +173,16 @@ test -f consumer/node_modules/@acme/demo/package.json
 
 ### PyPI (`pypi`)
 
-- **Estado:** `VERIFIED` (ejercitado por `tests/hsp243_user_guides.rs`, `tests/hsp112_pypi_e2e.rs` y, con los clientes reales, `tests/hsp288_native_guides.rs`)
-- **Versión de cliente:** `pip` `24+` / `twine` `5+` (verificado con `pip` 26.1.2 y `twine` 7.0.0, HSP-288)
+- **Estado:** `VERIFIED` (ejercitado por `tests/hsp243_user_guides.rs`, `tests/hsp112_pypi_e2e.rs` y, con los clientes reales, `tests/hsp288_native_guides.rs`; el **proxy directo** con `pip` real está acreditado en HSP-357 por `tests/hsp112_pypi_e2e.rs`)
+- **Versión de cliente:** `pip` `24+` / `twine` `5+` (verificado con `pip` 26.1.2 y `twine` 7.0.0, HSP-288; acreditación del proxy directo con `pip` 26.1.2, HSP-357)
 - **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`id`, `url`, `scopes`, `require_checksum`)
 - **Rutas reales:**
   - `hosted`: `POST /pypi/{repo}/` (multipart `:action=file_upload`, `sha256_digest`, `content`), `GET /pypi/{repo}/simple/{project}/`, `GET /pypi/{repo}/files/{project}/{filename}`
-  - `proxy`: `GET /pypi/{repo}/simple/...`
+  - `proxy`: `GET /pypi/{repo}/simple/...` y `GET /pypi/{repo}/files/{project}/{filename}` (descarga con `pip download`, HSP-357)
   - `group`: `GET /pypi/{repo}/simple/...`
   - Límite de carga: `max_body_size` (10 MiB) + `256 KiB` de margen multipart.
 - **Credenciales seguras:** en `~/.pypirc` o variables de entorno `TWINE_USERNAME=__token__` y `TWINE_PASSWORD=${HODEI_TOKEN}` con URL `https://` en producción.
+- **Límite de la acreditación del proxy (HSP-357):** el recorrido `pip download` contra la Simple API del proxy directo se ejecutó contra un **upstream local de laboratorio** (fixture controlada), no contra `pypi.org`: hash del índice verificado por `pip`, `requires-python` y `yanked` respetados, segunda descarga con caché de cliente vacía y upstream caído servida desde la caché del proxy, y fallo cerrado cuando el upstream entrega bytes distintos de los que su índice anuncia. No se declara conformidad con el upstream público real.
 
 **Ejemplo offline (laboratorio local `127.0.0.1`):**
 
