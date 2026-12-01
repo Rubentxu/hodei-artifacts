@@ -54,8 +54,9 @@ use hodei_catalog::{
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use hodei_graph_client::guard::{GuardKind, GuardScope, GuardedEffect};
 use hodei_graph_client::{
-    GraphClient, GraphClientError, GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction,
-    GuardStore, OperationId, RevisionDemand, Tenant, dql_string,
+    DqlResponse, GraphClient, GraphClientError, GraphMutationBlock, GraphMutationPort,
+    GraphUpsertTransaction, GuardStore, OperationId, RevisionDemand, Tenant, code_name, dql_string,
+    grpc_code, grpc_detail, retry_transient,
 };
 use kernel::application::ports::clock::Identity;
 use sha2::{Digest as _, Sha256};
@@ -1100,6 +1101,22 @@ struct PublicationState {
     event: Option<OutboxRow>,
 }
 
+/// One read of the publication path (HSP-334) under the transient
+/// retry policy: the objectively transient gRPC failures
+/// (`Unavailable`, `ResourceExhausted`, transport) retry a bounded
+/// number of times with a short exponential backoff; every other
+/// failure — `Aborted`, which the guard owns, `Forbidden`, `NotFound`,
+/// `InvalidArgument`, the domain errors — surfaces immediately, and a
+/// spent budget surfaces the same error a single trip would have. The
+/// reads here are by exact key and idempotent by construction, so a
+/// retry cannot change what the operation means; the guarded WRITE is
+/// NOT one of them (its upsert keeps its own conflict budget).
+async fn the_path_read(client: &GraphClient, query: &str) -> Result<DqlResponse, CatalogError> {
+    retry_transient(|| client.execute_dql(query))
+        .await
+        .map_err(the_read_boundary_error)
+}
+
 /// Reads the state of a publication in a single question: repository,
 /// version, asset, reference and the row of the event the publication is going
 /// to say. The event is read here so that a row already said with other
@@ -1132,10 +1149,7 @@ async fn read_publication_state(
         dql_string(&asset),
         dql_string(event_id),
     );
-    let response = client
-        .execute_dql(&query)
-        .await
-        .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+    let response = the_path_read(client, &query).await?;
     let node_of = |root: &str| -> Result<Option<serde_json::Value>, CatalogError> {
         let nodes = response
             .json
@@ -1969,7 +1983,35 @@ impl std::fmt::Debug for DgraphCatalogStore {
 
 /// The decision of a typed guard error of the client, said as a
 /// catalog error. Nothing is silenced: each class is said as it is.
+/// The classes that surface as `unavailable` (the generic 503 of the
+/// boundary) leave the gRPC evidence in the log first (HSP-334): the
+/// code and the server's message, without secrets and without payload
+/// bodies, so a load run can be diagnosed from the service's logs
+/// alone. `CasRejected` is a normal arbitration outcome and is not
+/// logged; the corruption and scope classes are said by their own
+/// catalog error.
 fn the_guard_error(error: hodei_graph_client::GuardError) -> CatalogError {
+    match &error {
+        hodei_graph_client::GuardError::Graph(inner) => tracing::warn!(
+            grpc_code = grpc_code(inner).map(code_name).unwrap_or("transport"),
+            detail = grpc_detail(inner),
+            "the guarded write failed on a graph error: not a conflict, the failure surfaces"
+        ),
+        hodei_graph_client::GuardError::Operation(_)
+        | hodei_graph_client::GuardError::Schema(_) => tracing::warn!(
+            grpc_code = "none",
+            detail = %error,
+            "the guarded write failed before the graph"
+        ),
+        hodei_graph_client::GuardError::RetryExhausted { .. } => tracing::warn!(
+            grpc_code = "none",
+            detail = %error,
+            "the guarded write lost every attempt of its conflict budget"
+        ),
+        hodei_graph_client::GuardError::InvalidScope { .. }
+        | hodei_graph_client::GuardError::CasRejected { .. }
+        | hodei_graph_client::GuardError::CorruptState { .. } => {}
+    }
     match error {
         hodei_graph_client::GuardError::InvalidScope { scope, reason } => {
             CatalogError::invalid(format!("the scope '{scope}' is not valid: {reason}"))
@@ -1987,6 +2029,23 @@ fn the_guard_error(error: hodei_graph_client::GuardError) -> CatalogError {
         }
         _ => CatalogError::unavailable(error.to_string()),
     }
+}
+
+/// The boundary of a publication-path read the transient retry budget
+/// could not save (HSP-334): the HTTP answer stays the same generic
+/// `unavailable` it always was, and the log now records the gRPC code
+/// and the underlying message — the evidence the 1M run could not
+/// produce because the 503 body was generic and nothing logged the
+/// detail. No secrets and no query bodies take part: the detail is the
+/// server's own status text, which the client crate keeps
+/// credential-free by contract.
+fn the_read_boundary_error(error: GraphClientError) -> CatalogError {
+    tracing::warn!(
+        grpc_code = grpc_code(&error).map(code_name).unwrap_or("transport"),
+        detail = grpc_detail(&error),
+        "the publication read failed and the transient retry budget was spent"
+    );
+    CatalogError::unavailable(error.to_string())
 }
 
 impl DgraphCatalogStore {
@@ -2091,11 +2150,7 @@ impl DgraphCatalogStore {
             "{{ q(func: eq(hodei.catalog.repository.key, {})) {{ {REPOSITORY_FIELDS} }} }}",
             dql_string(&repository_key(account, repo_key)),
         );
-        let response = self
-            .client
-            .execute_dql(&query)
-            .await
-            .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        let response = the_path_read(&self.client, &query).await?;
         single_row(
             response.json.get("q"),
             "repository",
@@ -2178,11 +2233,7 @@ impl DgraphCatalogStore {
             "{{ a(func: eq(hodei.catalog.asset.key, {key})) {{ {ASSET_FIELDS} }} \
              r(func: eq(hodei.catalog.reference.key, {key})) {{ {REFERENCE_FIELDS} }} }}"
         );
-        let response = self
-            .client
-            .execute_dql(&query)
-            .await
-            .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        let response = the_path_read(&self.client, &query).await?;
         let name = format!("{repository}/{asset_path}");
         let asset = single_row(response.json.get("a"), "asset", name.clone())?
             .map(|node| AssetRow::from_node(&node))
