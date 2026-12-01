@@ -1039,3 +1039,361 @@ async fn an_authorizer_that_cannot_decide_is_not_an_empty_page() {
         "and so does the detail"
     );
 }
+
+/// Free-text search requires at least 3 trimmed characters (HSP-335):
+/// shorter inputs are rejected with 400 Bad Request before reaching Dgraph.
+#[tokio::test]
+async fn a_short_text_filter_is_rejected_with_400() {
+    let (app, store, _trust, _tmp) = app().await;
+    a_catalog(&store).await;
+
+    for query in ["?text=", "?text=%20%20"] {
+        let response = app
+            .clone()
+            .oneshot(search_request("alice", query))
+            .await
+            .expect("the request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+    }
+
+    for query in ["?text=a", "?text=ab", "?text=%20a%20", "?text=%20ab%20"] {
+        let response = app
+            .clone()
+            .oneshot(search_request("alice", query))
+            .await
+            .expect("the request");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{query}");
+        let body = the_body(response).await;
+        let text = serde_json::to_string(&body).expect("json");
+        assert!(
+            text.contains("at least 3 characters"),
+            "400 body must explain minimum length for {query}: {text}"
+        );
+    }
+
+    // Exactly 3 characters succeeds and resolves through the trigram index.
+    let response = app
+        .clone()
+        .oneshot(search_request("alice", "?text=lab"))
+        .await
+        .expect("the request");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = the_body(response).await;
+    assert_eq!(body["total"], json!(2));
+}
+
+/// HSP-335 AC2: free-text search over 10,000+ assets over HTTP stays fast
+/// (no deadline timeout) and Dgraph `/query?debug=true` confirms `num_uids`
+/// scales with matches rather than repository size.
+#[tokio::test]
+async fn the_text_search_handles_ten_thousand_assets_without_scanning_the_repository() {
+    use hodei_graph_client::{
+        GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction, dql_string,
+    };
+    use std::time::{Duration, Instant};
+
+    let (app, store, _trust, tmp) = app().await;
+    a_catalog(&store).await;
+
+    // Seed 10,000 distractor CatalogAsset rows directly into Dgraph in chunks
+    // of 1,000 so the trigram and exact indexes hold a genuine 10k+ corpus.
+    let client = tmp.tenant().client().await;
+    let total_distractors: usize = 10_000;
+    let chunk_size: usize = 1_000;
+    let now = "2026-12-01T00:00:00.000Z";
+    let digest_hex = "a".repeat(64);
+    for chunk_start in (0..total_distractors).step_by(chunk_size) {
+        let mut nquads = String::with_capacity(chunk_size * 512);
+        for index in chunk_start..(chunk_start + chunk_size) {
+            let pkg = format!("bulkpkg-{index:05}");
+            let path = format!("bulk/pkg-{index:05}/artifact-{index:05}.whl");
+            let key = format!("{ACCOUNT}|{READABLE}|{path}");
+            let pkg_key = format!("{ACCOUNT}|{READABLE}|p|{pkg}");
+            let node = format!("_:a{index}");
+            nquads.push_str(&format!(
+                "{node} <dgraph.type> \"CatalogAsset\" .\n\
+                 {node} <hodei.catalog.asset.key> {key} .\n\
+                 {node} <hodei.catalog.asset.account> {account} .\n\
+                 {node} <hodei.catalog.asset.repository> {repo} .\n\
+                 {node} <hodei.catalog.asset.asset_path> {path} .\n\
+                 {node} <hodei.catalog.asset.package_name> {pkg} .\n\
+                 {node} <hodei.catalog.asset.package_key> {pkg_key} .\n\
+                 {node} <hodei.catalog.asset.package_version> \"1.0.0\" .\n\
+                 {node} <hodei.catalog.asset.digest_algorithm> \"sha256\" .\n\
+                 {node} <hodei.catalog.asset.digest> \"{digest_hex}\" .\n\
+                 {node} <hodei.catalog.asset.size_bytes> \"64\" .\n\
+                 {node} <hodei.catalog.asset.updated_at> \"{now}\" .\n",
+                key = dql_string(&key),
+                account = dql_string(ACCOUNT),
+                repo = dql_string(READABLE),
+                path = dql_string(&path),
+                pkg = dql_string(&pkg),
+                pkg_key = dql_string(&pkg_key),
+            ));
+        }
+        client
+            .upsert(GraphUpsertTransaction {
+                query: "{ q(func: uid(0x0)) { uid } }".to_string(),
+                blocks: vec![GraphMutationBlock::set(nquads)],
+                commit_now: true,
+            })
+            .await
+            .expect("bulk seed chunk commits");
+    }
+
+    // Publish needles through the real CatalogWriter: one matches only
+    // package_name, one matches only asset_path, one matches both (must be
+    // deduplicated by uid(by_pkg, by_path)), plus needles in an unreadable
+    // repository and another account that must remain invisible.
+    publish(
+        &store,
+        ACCOUNT,
+        READABLE,
+        "needle-hsp335-pkg",
+        "1.0",
+        "z-matches/01-by-pkg.whl",
+        None,
+    )
+    .await;
+    publish(
+        &store,
+        ACCOUNT,
+        READABLE,
+        "unrelated-pkg",
+        "1.0",
+        "z-matches/02-needle-hsp335-path.whl",
+        None,
+    )
+    .await;
+    publish(
+        &store,
+        ACCOUNT,
+        READABLE,
+        "needle-hsp335-both",
+        "2.0",
+        "z-matches/03-needle-hsp335-both.whl",
+        None,
+    )
+    .await;
+    publish(
+        &store,
+        ACCOUNT,
+        UNREADABLE,
+        "needle-hsp335-hidden",
+        "1.0",
+        "needle-hsp335-hidden.whl",
+        None,
+    )
+    .await;
+    publish(
+        &store,
+        OTHER,
+        THEIRS,
+        "needle-hsp335-foreign",
+        "1.0",
+        "needle-hsp335-foreign.whl",
+        None,
+    )
+    .await;
+
+    // Confirm the repository genuinely holds 10,000+ assets.
+    let count_resp = client
+        .execute_dql(&format!(
+            "{{ c(func: eq(hodei.catalog.asset.repository, {})) {{ total: count(uid) }} }}",
+            dql_string(READABLE)
+        ))
+        .await
+        .expect("count query succeeds");
+    let repo_assets = count_resp.json["c"][0]["total"]
+        .as_u64()
+        .expect("numeric asset count");
+    assert!(
+        repo_assets >= 10_005,
+        "expected 10,000+ assets in {READABLE}, found {repo_assets}"
+    );
+
+    // HTTP search by text across the 10k+ repository must answer quickly and
+    // return the exact 3 deduplicated matches in asset_path order.
+    let started = Instant::now();
+    let response = app
+        .clone()
+        .oneshot(search_request(
+            "alice",
+            &format!("?repository={READABLE}&text=NEEDLE-HSP335&limit=20"),
+        ))
+        .await
+        .expect("the request");
+    let elapsed = started.elapsed();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "trigram HTTP search over {repo_assets} assets took {elapsed:?}"
+    );
+    let body = the_body(response).await;
+    assert_eq!(body["total"], json!(3));
+    assert_eq!(body["more"], json!(false));
+    assert_eq!(
+        the_paths(&body),
+        vec![
+            "z-matches/01-by-pkg.whl",
+            "z-matches/02-needle-hsp335-path.whl",
+            "z-matches/03-needle-hsp335-both.whl",
+        ]
+    );
+
+    // Cursor pagination over the trigram search walks without skips or duplicates.
+    let page1 = app
+        .clone()
+        .oneshot(search_request("alice", "?text=needle-hsp335&limit=2"))
+        .await
+        .expect("page 1");
+    assert_eq!(page1.status(), StatusCode::OK);
+    let body1 = the_body(page1).await;
+    assert_eq!(body1["total"], json!(3));
+    assert_eq!(body1["more"], json!(true));
+    assert_eq!(
+        the_paths(&body1),
+        vec![
+            "z-matches/01-by-pkg.whl",
+            "z-matches/02-needle-hsp335-path.whl",
+        ]
+    );
+    let cursor = body1["next_cursor"]
+        .as_str()
+        .expect("page 1 emits next_cursor");
+    let page2 = app
+        .clone()
+        .oneshot(search_request(
+            "alice",
+            &format!(
+                "?text=needle-hsp335&limit=2&cursor={}",
+                cursor.replace('|', "%7C")
+            ),
+        ))
+        .await
+        .expect("page 2");
+    assert_eq!(page2.status(), StatusCode::OK);
+    let body2 = the_body(page2).await;
+    assert_eq!(body2["more"], json!(false));
+    assert_eq!(
+        the_paths(&body2),
+        vec!["z-matches/03-needle-hsp335-both.whl"]
+    );
+
+    // Empty trigram union (neither package_name nor asset_path matches) answers 200 empty.
+    let empty = app
+        .clone()
+        .oneshot(search_request("alice", "?text=zzz-no-trigram-match"))
+        .await
+        .expect("empty search");
+    assert_eq!(empty.status(), StatusCode::OK);
+    let empty_body = the_body(empty).await;
+    assert_eq!(empty_body["total"], json!(0));
+    assert!(
+        empty_body["results"]
+            .as_array()
+            .expect("results")
+            .is_empty()
+    );
+
+    // Verify directly via Dgraph `/query?debug=true` that the trigram-rooted
+    // query's `num_uids` scales with matches (NOT the 10k repository), whereas
+    // the legacy repository-rooted query scans >= 10,000 UIDs.
+    let endpoint = std::env::var("HODEI_GRAPH_IT_ENDPOINT").expect("endpoint");
+    let admin = std::env::var("HODEI_GRAPH_IT_ADMIN").unwrap_or_else(|_| {
+        let host = endpoint
+            .rsplit_once(':')
+            .map_or(endpoint.as_str(), |(h, _)| h);
+        format!("{host}:8080")
+    });
+    let http = reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .build()
+        .expect("http client");
+    let tenant = tmp.tenant();
+    let login_query = format!(
+        "mutation {{ login(userId: \"groot\", password: \"{}\", namespace: {}) {{ response {{ accessJWT }} }} }}",
+        tenant.password, tenant.namespace
+    );
+    let login_resp: serde_json::Value = http
+        .post(format!("http://{admin}/admin"))
+        .json(&json!({ "query": login_query }))
+        .send()
+        .await
+        .expect("admin login")
+        .json()
+        .await
+        .expect("login json");
+    let jwt = login_resp
+        .pointer("/data/login/response/accessJWT")
+        .and_then(serde_json::Value::as_str)
+        .expect("tenant accessJWT");
+
+    let trigram_dql = format!(
+        "{{ by_pkg as var(func: regexp(hodei.catalog.asset.package_name, /needle-hsp335/i)) \
+          @filter(eq(hodei.catalog.asset.repository, {repo}) AND eq(hodei.catalog.asset.account, {account})) \
+          by_path as var(func: regexp(hodei.catalog.asset.asset_path, /needle-hsp335/i)) \
+          @filter(eq(hodei.catalog.asset.repository, {repo}) AND eq(hodei.catalog.asset.account, {account})) \
+          q(func: uid(by_pkg, by_path), orderasc: hodei.catalog.asset.asset_path, first: 21) \
+          {{ hodei.catalog.asset.key hodei.catalog.asset.asset_path hodei.catalog.asset.package_name }} }}",
+        repo = dql_string(READABLE),
+        account = dql_string(ACCOUNT),
+    );
+    let trigram_resp: serde_json::Value = http
+        .post(format!("http://{admin}/query?debug=true"))
+        .header("X-Dgraph-AccessToken", jwt)
+        .header("Content-Type", "application/dql")
+        .body(trigram_dql)
+        .send()
+        .await
+        .expect("trigram debug query")
+        .json()
+        .await
+        .expect("trigram debug json");
+    assert!(
+        trigram_resp.get("errors").is_none(),
+        "trigram query returned errors: {trigram_resp}"
+    );
+    let trigram_uids = trigram_resp
+        .pointer("/extensions/metrics/num_uids/_total")
+        .and_then(serde_json::Value::as_u64)
+        .expect("trigram num_uids._total");
+
+    let legacy_dql = format!(
+        "{{ q(func: eq(hodei.catalog.asset.repository, {repo}), orderasc: hodei.catalog.asset.asset_path, first: 21) \
+          @filter(eq(hodei.catalog.asset.account, {account}) AND \
+          (regexp(hodei.catalog.asset.package_name, /needle-hsp335/i) OR \
+           regexp(hodei.catalog.asset.asset_path, /needle-hsp335/i))) \
+          {{ hodei.catalog.asset.key hodei.catalog.asset.asset_path hodei.catalog.asset.package_name }} }}",
+        repo = dql_string(READABLE),
+        account = dql_string(ACCOUNT),
+    );
+    let legacy_resp: serde_json::Value = http
+        .post(format!("http://{admin}/query?debug=true"))
+        .header("X-Dgraph-AccessToken", jwt)
+        .header("Content-Type", "application/dql")
+        .body(legacy_dql)
+        .send()
+        .await
+        .expect("legacy debug query")
+        .json()
+        .await
+        .expect("legacy debug json");
+    let legacy_uids = legacy_resp
+        .pointer("/extensions/metrics/num_uids/_total")
+        .and_then(serde_json::Value::as_u64)
+        .expect("legacy num_uids._total");
+
+    eprintln!(
+        "[hsp335-debug] repo_assets={repo_assets} trigram_num_uids_total={trigram_uids} legacy_num_uids_total={legacy_uids} http_elapsed_ms={}",
+        elapsed.as_millis()
+    );
+    assert!(
+        trigram_uids < 200,
+        "trigram search must scale with matches, not repository size (got {trigram_uids} vs {repo_assets} assets)"
+    );
+    assert!(
+        legacy_uids >= 10_000,
+        "legacy repository-rooted query should scan >= 10,000 UIDs (got {legacy_uids})"
+    );
+}

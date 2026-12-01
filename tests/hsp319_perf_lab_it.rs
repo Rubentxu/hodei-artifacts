@@ -1391,44 +1391,43 @@ fn probe_dql(
                  AND eq(len(v), 0) AND eq(len(ev), 0)) }}"
             )
         }
-        "search_text" | "search_digest" => {
+        "search_text" => {
+            // The text window is rooted at the native trigram indexes of
+            // package_name and asset_path (HSP-335): two var blocks resolve
+            // matching rows first and uid(by_pkg, by_path) merges them in
+            // path order.
+            let pattern = probe_pattern(&format!("asset-{index:08}"));
+            let repo_q = dql_string(&coords.repository);
+            let account_q = dql_string(account);
+            format!(
+                "{{ by_pkg as var(func: regexp(hodei.catalog.asset.package_name, {pattern})) \
+                 @filter(eq(hodei.catalog.asset.repository, {repo_q}) AND eq(hodei.catalog.asset.account, {account_q})) \
+                 by_path as var(func: regexp(hodei.catalog.asset.asset_path, {pattern})) \
+                 @filter(eq(hodei.catalog.asset.repository, {repo_q}) AND eq(hodei.catalog.asset.account, {account_q})) \
+                 q(func: uid(by_pkg, by_path), orderasc: hodei.catalog.asset.asset_path, first: 20) \
+                 {{ {PROBE_ASSET_FIELDS} }} }}"
+            )
+        }
+        "search_digest" => {
             // The digest window is rooted at the exact index of the
             // digest (HSP-333): the digest resolves the rows first and
             // the account, the repository and the algorithm stay as
-            // filters. The text window keeps the repository as its root:
-            // the walk is its own path.
-            let (root, filter) = if workload == "search_text" {
-                let pattern = probe_pattern(&format!("asset-{index:08}"));
-                (
-                    format!(
-                        "eq(hodei.catalog.asset.repository, {})",
-                        dql_string(&coords.repository)
-                    ),
-                    format!(
-                        "(regexp(hodei.catalog.asset.package_name, {pattern}) OR \
-                         regexp(hodei.catalog.asset.asset_path, {pattern}))"
-                    ),
-                )
-            } else {
-                (
-                    format!(
-                        "eq(hodei.catalog.asset.digest, {})",
-                        dql_string(&digest_of(&payload(index, size))),
-                    ),
-                    format!(
-                        "eq(hodei.catalog.asset.repository, {}) AND \
-                         eq(hodei.catalog.asset.digest_algorithm, \"sha256\")",
-                        dql_string(&coords.repository),
-                    ),
-                )
-            };
+            // filters.
+            let root = format!(
+                "eq(hodei.catalog.asset.digest, {})",
+                dql_string(&digest_of(&payload(index, size))),
+            );
+            let filter = format!(
+                "eq(hodei.catalog.asset.repository, {}) AND \
+                 eq(hodei.catalog.asset.digest_algorithm, \"sha256\")",
+                dql_string(&coords.repository),
+            );
             format!(
                 "{{ q(func: {root}, \
                  orderasc: hodei.catalog.asset.asset_path, first: 20) \
                  @filter(eq(hodei.catalog.asset.account, {}) AND {filter}) \
                  {{ {PROBE_ASSET_FIELDS} }} }}",
                 dql_string(account),
-                root = root,
             )
         }
         other => unreachable!("the workloads are fixed and every one probes: {other}"),

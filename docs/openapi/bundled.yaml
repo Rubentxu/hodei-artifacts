@@ -1027,7 +1027,8 @@ paths:
           in: query
           schema:
             type: string
-          description: Texto libre dentro del activo.
+            minLength: 3
+          description: Texto libre dentro del activo (mínimo 3 caracteres).
         - name: limit
           in: query
           schema:

@@ -560,3 +560,242 @@ async fn the_ledger_answers_the_active_subset_of_a_page() {
         .expect("the answer");
     assert_eq!(active, vec![never]);
 }
+
+/// HSP-335: text queries shorter than 3 trimmed characters are rejected with
+/// `CatalogError::InvalidRequest`.
+#[tokio::test]
+async fn short_search_text_is_rejected_by_catalog_search() {
+    let fixture = fixture().await;
+    let repositories = fixture.store.repositories(ACCOUNT).await.expect("repos");
+
+    for short in ["", "   ", "a", "ab", "  a  ", " ab ", "ñá"] {
+        let outcome = fixture
+            .store
+            .search(ACCOUNT, &repositories, &SearchQuery::new().with_text(short))
+            .await;
+        assert!(
+            matches!(outcome, Err(CatalogError::InvalidRequest { .. })),
+            "expected InvalidRequest for {short:?}, got {outcome:?}"
+        );
+    }
+}
+
+/// HSP-335: trigram-rooted text search supports cursor pagination, version
+/// filtering, deduplication when both package_name and asset_path match,
+/// selective root combinations (digest/package_name + text), and empty unions.
+#[tokio::test]
+async fn trigram_text_search_supports_cursor_version_and_empty_union() {
+    let fixture = fixture().await;
+    let d1 = publish(&fixture.store, ACCOUNT, OPEN, "tri-alpha", "dir/01-one.bin").await;
+    publish(
+        &fixture.store,
+        ACCOUNT,
+        OPEN,
+        "other-pkg",
+        "dir/02-tri-beta.bin",
+    )
+    .await;
+    publish(
+        &fixture.store,
+        ACCOUNT,
+        OPEN,
+        "tri-both",
+        "dir/03-tri-both.bin",
+    )
+    .await;
+    publish(
+        &fixture.store,
+        OTHER,
+        OPEN,
+        "tri-foreign",
+        "dir/00-tri-foreign.bin",
+    )
+    .await;
+
+    // Empty union: neither by_pkg nor by_path finds anything.
+    let empty = search(&fixture, ACCOUNT, &SearchQuery::new().with_text("zzz-nope")).await;
+    assert!(empty.results.is_empty());
+    assert_eq!(empty.total, Some(0));
+
+    // Only by_pkg matches.
+    let by_pkg = search(&fixture, ACCOUNT, &SearchQuery::new().with_text("alpha")).await;
+    assert_eq!(paths(&by_pkg), vec!["dir/01-one.bin"]);
+    assert_eq!(by_pkg.total, Some(1));
+
+    // Only by_path matches.
+    let by_path = search(&fixture, ACCOUNT, &SearchQuery::new().with_text("beta")).await;
+    assert_eq!(paths(&by_path), vec!["dir/02-tri-beta.bin"]);
+    assert_eq!(by_path.total, Some(1));
+
+    // Union of by_pkg + by_path with deduplication of dir/03-tri-both.bin and
+    // multi-account isolation (OTHER's tri-foreign stays hidden).
+    let all_tri = search(&fixture, ACCOUNT, &SearchQuery::new().with_text("tri-")).await;
+    assert_eq!(
+        paths(&all_tri),
+        vec![
+            "dir/01-one.bin",
+            "dir/02-tri-beta.bin",
+            "dir/03-tri-both.bin"
+        ]
+    );
+    assert_eq!(all_tri.total, Some(3));
+
+    // Cursor pagination over the trigram query.
+    let page1 = search(
+        &fixture,
+        ACCOUNT,
+        &SearchQuery::new().with_text("tri-").with_limit(2),
+    )
+    .await;
+    assert_eq!(paths(&page1), vec!["dir/01-one.bin", "dir/02-tri-beta.bin"]);
+    assert!(page1.more);
+    let last = page1.results.last().expect("last hit");
+    let page2 = search(
+        &fixture,
+        ACCOUNT,
+        &SearchQuery::new()
+            .with_text("tri-")
+            .with_limit(2)
+            .with_cursor(search_cursor(&last.repository, &last.asset_path)),
+    )
+    .await;
+    assert_eq!(paths(&page2), vec!["dir/03-tri-both.bin"]);
+    assert!(!page2.more);
+
+    // Combined with package_version (stays on trigram root + @filter on q).
+    let with_ver = search(
+        &fixture,
+        ACCOUNT,
+        &SearchQuery::new()
+            .with_text("tri-")
+            .with_package_version("1.0"),
+    )
+    .await;
+    assert_eq!(with_ver.total, Some(3));
+    let wrong_ver = search(
+        &fixture,
+        ACCOUNT,
+        &SearchQuery::new()
+            .with_text("tri-")
+            .with_package_version("9.9"),
+    )
+    .await;
+    assert!(wrong_ver.results.is_empty());
+
+    // Combined with digest or package_name preserves selective root precedence.
+    let with_digest = search(
+        &fixture,
+        ACCOUNT,
+        &SearchQuery::new().with_digest(d1).with_text("alpha"),
+    )
+    .await;
+    assert_eq!(paths(&with_digest), vec!["dir/01-one.bin"]);
+    let with_pkg = search(
+        &fixture,
+        ACCOUNT,
+        &SearchQuery::new()
+            .with_package_name("tri-both")
+            .with_text("both"),
+    )
+    .await;
+    assert_eq!(paths(&with_pkg), vec!["dir/03-tri-both.bin"]);
+}
+
+/// HSP-335: upgrading an existing Dgraph schema from `@index(exact)` to
+/// `@index(exact, trigram)` via `DgraphCatalogStore::open` is additive and
+/// indexes pre-existing assets in place.
+#[tokio::test]
+async fn additive_trigram_schema_migration_indexes_preexisting_assets() {
+    use hodei_graph_client::{
+        GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction, dql_string,
+    };
+
+    let tenant = GraphTenant::create();
+    let client = tenant.client().await;
+
+    // 1. Seed a legacy v1 schema (only `@index(exact)`, NO trigram) and an
+    // existing asset row before opening `DgraphCatalogStore`.
+    let legacy_ddl = "\
+        hodei.catalog.asset.key: string @index(exact) @upsert .\n\
+        hodei.catalog.asset.account: string @index(exact) .\n\
+        hodei.catalog.asset.repository: string @index(exact) .\n\
+        hodei.catalog.asset.asset_path: string @index(exact) .\n\
+        hodei.catalog.asset.package_name: string @index(exact) .\n\
+        hodei.catalog.asset.package_key: string @index(exact) .\n\
+        hodei.catalog.asset.package_version: string @index(exact) .\n\
+        hodei.catalog.asset.digest_algorithm: string @index(exact) .\n\
+        hodei.catalog.asset.digest: string @index(exact) .\n\
+        hodei.catalog.asset.size_bytes: int .\n\
+        hodei.catalog.asset.updated_at: datetime .\n";
+    client
+        .alter_schema(legacy_ddl)
+        .await
+        .expect("legacy v1 schema applies");
+
+    let nquads = format!(
+        "_:legacy <dgraph.type> \"CatalogAsset\" .\n\
+         _:legacy <hodei.catalog.asset.key> {key} .\n\
+         _:legacy <hodei.catalog.asset.account> {account} .\n\
+         _:legacy <hodei.catalog.asset.repository> {repo} .\n\
+         _:legacy <hodei.catalog.asset.asset_path> \"preexisting/legacy-trigram.whl\" .\n\
+         _:legacy <hodei.catalog.asset.package_name> \"LegacyPkg\" .\n\
+         _:legacy <hodei.catalog.asset.package_key> {pkg_key} .\n\
+         _:legacy <hodei.catalog.asset.package_version> \"0.1.0\" .\n\
+         _:legacy <hodei.catalog.asset.digest_algorithm> \"sha256\" .\n\
+         _:legacy <hodei.catalog.asset.digest> \"{digest}\" .\n\
+         _:legacy <hodei.catalog.asset.size_bytes> \"42\" .\n\
+         _:legacy <hodei.catalog.asset.updated_at> \"2026-12-01T00:00:00.000Z\" .\n",
+        key = dql_string(&format!("{ACCOUNT}|{OPEN}|preexisting/legacy-trigram.whl")),
+        account = dql_string(ACCOUNT),
+        repo = dql_string(OPEN),
+        pkg_key = dql_string(&format!("{ACCOUNT}|{OPEN}|p|LegacyPkg")),
+        digest = "b".repeat(64),
+    );
+    client
+        .upsert(GraphUpsertTransaction {
+            query: "{ q(func: uid(0x0)) { uid } }".to_string(),
+            blocks: vec![GraphMutationBlock::set(nquads)],
+            commit_now: true,
+        })
+        .await
+        .expect("pre-existing asset commits");
+
+    // 2. Open the v2 catalog store (additive alter upgrades to exact+trigram).
+    let store = tenant.catalog_store().await;
+    store
+        .create_repository(ACCOUNT, descriptor(ACCOUNT, OPEN, false))
+        .await
+        .expect("repository created");
+
+    // 3. Verify both predicates carry exact AND trigram indexes in Dgraph.
+    for pred in [
+        "hodei.catalog.asset.package_name",
+        "hodei.catalog.asset.asset_path",
+    ] {
+        let schema = client
+            .execute_dql(&format!("schema(pred: [{pred}]) {{}}"))
+            .await
+            .expect("schema query");
+        let text = schema.json.to_string();
+        assert!(text.contains("exact"), "{pred} lost exact index: {text}");
+        assert!(
+            text.contains("trigram"),
+            "{pred} missing trigram index after additive migration: {text}"
+        );
+    }
+
+    // 4. Verify the pre-existing asset is immediately findable via trigram search
+    // by both package_name and asset_path.
+    let repos = store.repositories(ACCOUNT).await.expect("repos");
+    let by_pkg = store
+        .search(ACCOUNT, &repos, &SearchQuery::new().with_text("legacypkg"))
+        .await
+        .expect("search by preexisting package_name");
+    assert_eq!(paths(&by_pkg), vec!["preexisting/legacy-trigram.whl"]);
+
+    let by_path = store
+        .search(ACCOUNT, &repos, &SearchQuery::new().with_text("trigram"))
+        .await
+        .expect("search by preexisting asset_path");
+    assert_eq!(paths(&by_path), vec!["preexisting/legacy-trigram.whl"]);
+}
