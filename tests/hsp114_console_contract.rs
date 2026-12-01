@@ -612,6 +612,12 @@ async fn the_capabilities_say_what_can_be_created() {
         "the rpm surface serves the three modalities"
     );
     assert_eq!(
+        of("terraform")["modes"],
+        json!(["hosted"]),
+        "without signing keys the provider mirror is not announced as served: \
+         the archive URLs it must hand out cannot be issued"
+    );
+    assert_eq!(
         of("conan")["modes"],
         json!(["hosted"]),
         "the conan remote serves what conan publishes and what conan resolves"
@@ -632,6 +638,18 @@ async fn the_capabilities_say_what_can_be_created() {
 
     // Every served format carries structured operations matching the common
     // catalog registry (dialect, declarable, served, native-client status).
+    // The registry speaks of the release; the wire speaks of **this
+    // deployment**: a release-served cell is only offered as served when every
+    // deployment capability it requires is available (HSP-356: the terraform
+    // mirror needs the signing ring).
+    let deployment = &body["deployment"];
+    let the_requirements_hold = |op: &Value| {
+        op["requires"].as_array().is_none_or(|features| {
+            features.iter().all(|feature| {
+                deployment[feature.as_str().expect("a feature name")]["available"] == true
+            })
+        })
+    };
     for &format in RepositoryFormat::served() {
         let wire = of(format.as_str());
         let operations = wire["operations"].as_array().expect("operations array");
@@ -646,7 +664,13 @@ async fn the_capabilities_say_what_can_be_created() {
                 });
             assert_eq!(op["dialect"], cell.dialect);
             assert_eq!(op["declarable"], cell.declarable);
-            assert_eq!(op["served"], cell.served);
+            assert_eq!(
+                op["served"],
+                cell.served && the_requirements_hold(op),
+                "{}/{} is served exactly when the release serves it and this deployment has every required capability",
+                format.as_str(),
+                mode.as_str()
+            );
             assert_eq!(op["accreditation"], cell.status.wire_str());
             assert_eq!(
                 op["accredited_with_native_client"],
@@ -1011,6 +1035,279 @@ async fn missing_rpm_snapshot_store_is_refused_coherently_between_capabilities_a
         .await
         .expect("rpm group create response");
     assert_eq!(rpm_group_create.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn missing_signing_keys_are_refused_coherently_between_capabilities_and_creation() {
+    let tmp = Workdir::new();
+    let store = Arc::new(tmp.tenant().catalog_store().await);
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = false;
+    tmp.apply(&mut config);
+
+    // No `[signing]` key is configured: the provider mirror cannot issue the
+    // credential-less archive URLs terraform downloads with.
+    let state = bootstrap(
+        &config,
+        BootstrapConfig {
+            register_iam_schema: false,
+            schema_version: None,
+            validate_schemas: false,
+        },
+    )
+    .await
+    .expect("bootstrap")
+    .with_authorization(cedar())
+    .with_repository_auth(
+        Arc::new(TestAuthenticator),
+        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
+    )
+    .with_catalog(store.clone(), store.clone())
+    .with_catalog_search(store.clone())
+    .with_trust_ledger(Arc::new(tmp.tenant().trust_store().await));
+    let app = build_router(state, &config);
+
+    // Capabilities report `deployment.signed_urls.available == false`, drop
+    // `proxy` from `terraform.modes`, and keep the module registry (hosted)
+    // and every other proxy format served.
+    let cap_response = app
+        .clone()
+        .oneshot(request("GET", "/api/v1/capabilities", "alice", None))
+        .await
+        .expect("capabilities response");
+    assert_eq!(cap_response.status(), StatusCode::OK);
+    let cap_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cap_response.into_body(), 1024 * 1024)
+            .await
+            .expect("capabilities body"),
+    )
+    .expect("json");
+    assert_eq!(cap_body["deployment"]["proxy"]["available"], true);
+    assert_eq!(cap_body["deployment"]["signed_urls"]["available"], false);
+    let expected_reason = cap_body["deployment"]["signed_urls"]["reason"]
+        .as_str()
+        .expect("signed_urls unavailable reason");
+    assert!(
+        expected_reason.contains("[signing]"),
+        "the reason names the configuration that fixes it: {expected_reason}"
+    );
+
+    let formats = cap_body["formats"].as_array().expect("formats");
+    let terraform = formats
+        .iter()
+        .find(|entry| entry["name"] == "terraform")
+        .expect("terraform hosted remains served");
+    assert_eq!(terraform["modes"], json!(["hosted"]));
+    let terraform_ops = terraform["operations"].as_array().expect("operations");
+    let terraform_proxy_op = terraform_ops
+        .iter()
+        .find(|op| op["mode"] == "proxy")
+        .expect("terraform proxy operation");
+    assert_eq!(terraform_proxy_op["declarable"], true);
+    assert_eq!(terraform_proxy_op["served"], false);
+    assert_eq!(
+        terraform_proxy_op["requires"],
+        json!(["proxy", "signed_urls"])
+    );
+    assert_eq!(terraform_proxy_op["unavailable_reason"], expected_reason);
+    let terraform_hosted_op = terraform_ops
+        .iter()
+        .find(|op| op["mode"] == "hosted")
+        .expect("terraform hosted operation");
+    assert_eq!(terraform_hosted_op["served"], true);
+    assert!(terraform_hosted_op.get("unavailable_reason").is_none());
+
+    let npm = formats
+        .iter()
+        .find(|entry| entry["name"] == "npm")
+        .expect("npm served");
+    assert_eq!(npm["modes"], json!(["hosted", "proxy", "group"]));
+
+    // Creating a terraform proxy repository is explicitly refused with 501 and
+    // the exact same unavailability reason advertised by `/api/v1/capabilities`.
+    let terraform_proxy_create = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            "alice",
+            Some(json!({
+                "name": "blocked-tf-mirror",
+                "format": "terraform",
+                "mode": "proxy",
+                "settings": {
+                    "proxy": {
+                        "upstream": {
+                            "id": "lab",
+                            "url": "https://registry.example.org/",
+                            "scopes": ["/"]
+                        }
+                    }
+                }
+            })),
+        ))
+        .await
+        .expect("terraform proxy create response");
+    assert_eq!(terraform_proxy_create.status(), StatusCode::NOT_IMPLEMENTED);
+    let terraform_proxy_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(terraform_proxy_create.into_body(), 1024 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+    assert_eq!(terraform_proxy_body["error"], "unavailable");
+    assert_eq!(terraform_proxy_body["message"], expected_reason);
+
+    // The module registry (hosted) does not depend on the signing ring and
+    // still succeeds, as does a proxy of another format.
+    let terraform_hosted_create = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            "alice",
+            Some(json!({
+                "name": "ok-tf-modules",
+                "format": "terraform",
+                "mode": "hosted"
+            })),
+        ))
+        .await
+        .expect("terraform hosted create response");
+    assert_eq!(terraform_hosted_create.status(), StatusCode::CREATED);
+
+    let npm_proxy_create = app
+        .oneshot(request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            "alice",
+            Some(json!({
+                "name": "ok-npm-proxy",
+                "format": "npm",
+                "mode": "proxy",
+                "settings": {
+                    "proxy": {
+                        "upstream": {
+                            "id": "central",
+                            "url": "https://registry.example.org/",
+                            "scopes": ["/"]
+                        }
+                    }
+                }
+            })),
+        ))
+        .await
+        .expect("npm proxy create response");
+    assert_eq!(npm_proxy_create.status(), StatusCode::CREATED);
+}
+
+#[tokio::test]
+async fn with_signing_keys_the_terraform_mirror_is_offered_and_creatable() {
+    let tmp = Workdir::new();
+    let store = Arc::new(tmp.tenant().catalog_store().await);
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = false;
+    tmp.apply(&mut config);
+    // One key of the ring, its secret read from a file of the deployment: the
+    // same `[signing]` shape an operator writes.
+    let secret = tmp.path().join("signing-secret");
+    std::fs::write(&secret, "hsp-356 console signing secret 0123456789abcdef")
+        .expect("the signing secret is written");
+    config.signing.keys = vec![hodei_artifacts_api::config::SigningKeyConfig {
+        id: "console-k1".to_string(),
+        secret_file: Some(secret.to_string_lossy().into_owned()),
+        secret_env: None,
+    }];
+
+    let state = bootstrap(
+        &config,
+        BootstrapConfig {
+            register_iam_schema: false,
+            schema_version: None,
+            validate_schemas: false,
+        },
+    )
+    .await
+    .expect("bootstrap")
+    .with_authorization(cedar())
+    .with_repository_auth(
+        Arc::new(TestAuthenticator),
+        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
+    )
+    .with_catalog(store.clone(), store.clone())
+    .with_catalog_search(store.clone())
+    .with_trust_ledger(Arc::new(tmp.tenant().trust_store().await));
+    let app = build_router(state, &config);
+
+    // Capabilities announce the mirror as served, without a reason: the
+    // deployment can issue the archive URLs.
+    let cap_response = app
+        .clone()
+        .oneshot(request("GET", "/api/v1/capabilities", "alice", None))
+        .await
+        .expect("capabilities response");
+    assert_eq!(cap_response.status(), StatusCode::OK);
+    let cap_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cap_response.into_body(), 1024 * 1024)
+            .await
+            .expect("capabilities body"),
+    )
+    .expect("json");
+    assert_eq!(cap_body["deployment"]["signed_urls"]["available"], true);
+    assert!(cap_body["deployment"]["signed_urls"]["reason"].is_null());
+
+    let formats = cap_body["formats"].as_array().expect("formats");
+    let terraform = formats
+        .iter()
+        .find(|entry| entry["name"] == "terraform")
+        .expect("terraform served");
+    assert_eq!(
+        terraform["modes"],
+        json!(["proxy", "hosted"]),
+        "the registry serves the mirror first: proxy, then hosted"
+    );
+    let terraform_proxy_op = terraform["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .find(|op| op["mode"] == "proxy")
+        .expect("terraform proxy operation");
+    assert_eq!(terraform_proxy_op["served"], true);
+    assert!(terraform_proxy_op.get("unavailable_reason").is_none());
+
+    // And the creation of the mirror succeeds: discovery and creation are one
+    // voice again.
+    let terraform_proxy_create = app
+        .oneshot(request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            "alice",
+            Some(json!({
+                "name": "ok-tf-mirror",
+                "format": "terraform",
+                "mode": "proxy",
+                "settings": {
+                    "proxy": {
+                        "upstream": {
+                            "id": "lab",
+                            "url": "https://registry.example.org/",
+                            "scopes": ["/"]
+                        }
+                    }
+                }
+            })),
+        ))
+        .await
+        .expect("terraform proxy create response");
+    assert_eq!(terraform_proxy_create.status(), StatusCode::CREATED);
+    let created = store
+        .repository(ACCOUNT, "ok-tf-mirror")
+        .await
+        .expect("the repository is in the catalog");
+    assert_eq!(created.format, RepositoryFormat::Terraform);
+    assert_eq!(created.mode, RepositoryMode::Proxy);
 }
 
 #[tokio::test]

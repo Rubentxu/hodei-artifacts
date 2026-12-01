@@ -96,6 +96,18 @@ async fn real_app() -> (axum::Router, Workdir) {
     config.security.raw_api_enabled = true;
     tmp.apply(&mut config);
     config.content.cas_path = tmp.path().join("cas").to_string_lossy().into_owned();
+    // The deployment is fully wired, the signing ring included: the recipes
+    // assert that the live capabilities offer exactly what the registry
+    // serves, and an unconfigured `[signing]` legitimately drops the terraform
+    // mirror from that offer (the console contract measures that degradation).
+    let secret = tmp.path().join("signing-secret");
+    std::fs::write(&secret, "hsp-243 guides signing secret 0123456789abcdef")
+        .expect("the signing secret is written");
+    config.signing.keys = vec![hodei_artifacts_api::config::SigningKeyConfig {
+        id: "guides-k1".to_string(),
+        secret_file: Some(secret.to_string_lossy().into_owned()),
+        secret_env: None,
+    }];
 
     let state = bootstrap(
         &config,

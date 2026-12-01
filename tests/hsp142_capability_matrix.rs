@@ -113,6 +113,12 @@ fn cedar() -> Arc<dyn AuthorizerPort> {
 }
 
 /// The application with a real catalog behind it.
+///
+/// The deployment is fully wired, the signing ring included: the matrix
+/// equality this suite measures ("the wire offers exactly what the registry
+/// serves") is a statement about a deployment whose dependencies exist, not
+/// about a degraded one (an unconfigured `[signing]` legitimately drops the
+/// terraform mirror from the offer, as the console contract measures).
 async fn app_with(authorizer: Arc<dyn AuthorizerPort>) -> (axum::Router, Workdir) {
     let tmp = Workdir::new();
     let store = Arc::new(tmp.tenant().catalog_store().await);
@@ -120,6 +126,14 @@ async fn app_with(authorizer: Arc<dyn AuthorizerPort>) -> (axum::Router, Workdir
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = false;
     tmp.apply(&mut config);
+    let secret = tmp.path().join("signing-secret");
+    std::fs::write(&secret, "hsp-142 matrix signing secret 0123456789abcdef")
+        .expect("the signing secret is written");
+    config.signing.keys = vec![hodei_artifacts_api::config::SigningKeyConfig {
+        id: "matrix-k1".to_string(),
+        secret_file: Some(secret.to_string_lossy().into_owned()),
+        secret_env: None,
+    }];
 
     let state = bootstrap(
         &config,
@@ -378,6 +392,7 @@ async fn the_capabilities_offer_exactly_what_the_release_serves() {
         .expect("declared_formats array");
     assert_eq!(declared.len(), RepositoryFormat::declared().len());
     assert_eq!(body["deployment"]["rpm_snapshots"]["available"], true);
+    assert_eq!(body["deployment"]["signed_urls"]["available"], true);
     let rpm_declared = declared
         .iter()
         .find(|entry| entry["name"] == "rpm")

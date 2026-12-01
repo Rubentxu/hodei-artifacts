@@ -206,6 +206,10 @@ impl DeploymentWiring {
     }
 }
 
+/// Why `signed_urls` is unavailable, shared by the deployment feature and the
+/// `(terraform, proxy)` cell so the two never drift apart.
+const SIGNED_URLS_UNAVAILABLE_REASON: &str = "no signing key is configured in [signing]; terraform provider mirror archive URLs require signing keys";
+
 /// Pure check for whether a release-supported `(format, mode)` is blocked by a
 /// missing deployment dependency.
 pub(crate) fn unavailable_reason_for(
@@ -230,6 +234,15 @@ pub(crate) fn unavailable_reason_for(
         && !wiring.rpm_snapshot_store
     {
         return Some("rpm proxy snapshot store is not configured in this deployment");
+    }
+    if format == RepositoryFormat::Terraform && mode == RepositoryMode::Proxy && !wiring.signed_urls
+    {
+        // The mirror downloads provider archives with a credential-less client,
+        // so without the signing ring it cannot serve the operation it claims:
+        // the version document would answer 503 on every read. It is not
+        // offered as served and its creation is refused, like every other
+        // deployment-gated cell.
+        return Some(SIGNED_URLS_UNAVAILABLE_REASON);
     }
     None
 }
@@ -337,7 +350,7 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
         ),
         signed_urls: DeploymentFeatureCapability::from_flag(
             wiring.signed_urls,
-            "no signing key is configured in [signing]; terraform provider mirror archive URLs require signing keys",
+            SIGNED_URLS_UNAVAILABLE_REASON,
         ),
         trusted_publishers: DeploymentFeatureCapability::from_flag(
             wiring.publishers,
@@ -525,6 +538,12 @@ mod tests {
         assert_eq!(tf_hosted.dialect, "terraform-module-registry");
         assert_eq!(tf_proxy.dialect, "terraform-provider-network-mirror");
         assert_eq!(tf_proxy.requires, vec!["proxy", "signed_urls"]);
+        // With the signing ring configured the provider mirror is served for
+        // real: the announcement matches what the handler can serve.
+        assert!(caps.deployment.signed_urls.available);
+        assert!(caps.deployment.signed_urls.reason.is_none());
+        assert!(tf_proxy.served);
+        assert!(tf_proxy.unavailable_reason.is_none());
 
         // Protocol-only cells are never reported as native-client accredited.
         for (format, mode) in [
@@ -681,5 +700,69 @@ mod tests {
             empty_caps.deployment.repository_creation.reason,
             unavailable_reason_for(no_writer, RepositoryFormat::Raw, RepositoryMode::Hosted)
         );
+    }
+
+    #[test]
+    fn missing_signing_keys_drop_terraform_proxy_and_match_the_signed_urls_reason() {
+        let no_signing = DeploymentWiring {
+            signed_urls: false,
+            ..full_wiring()
+        };
+        let caps = capabilities_for_wiring(no_signing, None);
+
+        assert!(!caps.deployment.signed_urls.available);
+        let expected_reason = caps
+            .deployment
+            .signed_urls
+            .reason
+            .expect("the signed urls unavailability reason");
+
+        // Without a signing key the provider mirror cannot issue archive URLs,
+        // so the cell is not announced as served and the reason names `[signing]`.
+        let terraform = caps
+            .formats
+            .iter()
+            .find(|format| format.name == "terraform")
+            .expect("terraform hosted remains served");
+        assert_eq!(terraform.modes, vec!["hosted"]);
+        let tf_proxy = terraform
+            .operations
+            .iter()
+            .find(|op| op.mode == "proxy")
+            .expect("terraform proxy operation");
+        assert!(tf_proxy.declarable);
+        assert!(!tf_proxy.served);
+        assert_eq!(tf_proxy.requires, vec!["proxy", "signed_urls"]);
+        assert_eq!(tf_proxy.unavailable_reason, Some(expected_reason));
+        assert_eq!(
+            tf_proxy.unavailable_reason,
+            unavailable_reason_for(
+                no_signing,
+                RepositoryFormat::Terraform,
+                RepositoryMode::Proxy
+            )
+        );
+        let tf_hosted = terraform
+            .operations
+            .iter()
+            .find(|op| op.mode == "hosted")
+            .expect("terraform hosted operation");
+        assert!(tf_hosted.served);
+        assert!(tf_hosted.unavailable_reason.is_none());
+
+        // The signing ring gates the terraform mirror alone: every other
+        // proxy cell of a proxied deployment stays served.
+        let npm = caps
+            .formats
+            .iter()
+            .find(|format| format.name == "npm")
+            .expect("npm served");
+        assert!(npm.modes.contains(&"proxy"));
+        let rpm = caps
+            .formats
+            .iter()
+            .find(|format| format.name == "rpm")
+            .expect("rpm served");
+        assert!(rpm.modes.contains(&"proxy"));
     }
 }
