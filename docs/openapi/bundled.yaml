@@ -2089,6 +2089,74 @@ components:
           type: object
           description: 'Los ajustes de la modalidad: el upstream de un proxy, los miembros de un grupo.'
           additionalProperties: true
+    CaseConformance:
+      type: object
+      required:
+        - suite
+        - case
+        - client
+        - modality
+        - status
+      properties:
+        suite:
+          type: string
+          description: El target de test que contiene el caso.
+        case:
+          type: string
+          description: El nombre exacto de la función de test del caso.
+        client:
+          type: string
+          description: El cliente real que el caso maneja (`npm`, `mvn`, `curl`, ...).
+        modality:
+          type: string
+          description: La modalidad que el caso ejercita.
+          enum:
+            - hosted
+            - proxy
+            - group
+        status:
+          type: string
+          description: El veredicto del caso, en una palabra.
+          enum:
+            - verified
+            - unverified
+        reason:
+          type: string
+          description: Por qué el caso no está verificado, cuando no lo está.
+        client_version:
+          type: string
+          description: La versión del cliente que la ejecución verificadora registró.
+        route:
+          type: string
+          description: El recorrido que la ejecución verificadora ejercitó.
+    CellConformance:
+      type: object
+      required:
+        - verified
+        - status
+        - cases
+      properties:
+        deployment_commit:
+          type: string
+          description: El build de este despliegue sobre el que se preguntó la verificación.
+        verified:
+          type: boolean
+          description: |
+            Si cada caso concreto declarado por la celda tiene un `PASS` registrado exactamente en este build del despliegue.
+        status:
+          type: string
+          description: El veredicto, en una palabra.
+          enum:
+            - verified
+            - unverified
+        reason:
+          type: string
+          description: Por qué la celda no está verificada, cuando no lo está.
+        cases:
+          type: array
+          description: Una entrada por cada caso concreto que la celda declara.
+          items:
+            $ref: '#/components/schemas/CaseConformance'
     ModeCapability:
       type: object
       required:
@@ -2138,6 +2206,10 @@ components:
         note:
           type: string
           description: Nota operativa o límite registrado en el catálogo.
+        conformance:
+          description: |
+            La verificación **observada** de la evidencia declarada de esta combinación, para el build que este despliegue sirve. Solo aparece cuando el despliegue declara qué sabe de resultados de ejecución (un SHA de build y/o un informe de conformidad); un despliegue que no dice nada omite el campo, y un resultado de otro build, un `NOT_RUN` o un fallo jamás se muestran como verificación.
+          $ref: '#/components/schemas/CellConformance'
     FormatCapability:
       type: object
       required:

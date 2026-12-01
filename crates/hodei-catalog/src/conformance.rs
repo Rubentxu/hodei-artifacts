@@ -15,6 +15,19 @@
 //! document, a table in the frontend, or a list in the CI would be a
 //! second truth about the same thing, and a second truth drifts.
 //!
+//! # The declaration names concrete cases, not words
+//!
+//! A suite stem alone is a file name, and a file that merely mentions a
+//! word proves nothing. Every served cell declares [`ConformanceCase`]s:
+//! the exact test function, the client that function drives, and the
+//! modality it exercises. [`verify_case`] reads the suite on disk and
+//! demands the real thing: a `#[test]` function with that name (a
+//! mention in prose, a file name, or a helper is not a case), a body that
+//! invokes the declared client process, and — for a composed modality — a
+//! body that speaks of the modality it accredits. A group case can
+//! therefore never accredit the proxy cell: the audit binds each case to
+//! one cell of one modality, and a case declared for two is refused.
+//!
 //! # The declaration can be audited, and a fraudulent one fails
 //!
 //! A client of the matrix does not have to trust it. [`audit`] checks a
@@ -28,8 +41,20 @@
 //! modality is a composed one. A declaration that marks cargo hosted as
 //! accredited by the generic proxy suite fails there: the suite does not
 //! speak of cargo.
+//!
+//! # Declared evidence and observed results are two different facts
+//!
+//! What the registry says (a case exists, with a client and a modality)
+//! is **declared evidence**. What a run of that case produced is an
+//! **observed result**: a [`CaseObservation`] with the build SHA it ran
+//! on, the client version that ran it, and the route it exercised. The
+//! two are never conflated: [`verify_observation`] turns an observation
+//! into a [`Verification`] for one deployment build, and a `NOT_RUN`
+//! result, a failed one, or one recorded for another build verifies
+//! nothing. A deployment that declares no build SHA or records no report
+//! simply says, cell by cell, that nothing is verified here.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::model::{RepositoryFormat, RepositoryMode};
 
@@ -49,11 +74,12 @@ pub const PROFILE_VERSION: &str = concat!("hodei-catalog ", env!("CARGO_PKG_VERS
 /// is [`Accreditation::ProtocolOnly`], never [`Accreditation::NativeClient`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accreditation {
-    /// The release serves the modality and at least one real native client
-    /// suite in [`ConformanceCell::native_client_evidence`] accredits it.
+    /// The release serves the modality and at least one declared concrete
+    /// case drives a real native client binary.
     NativeClient,
     /// The release serves the modality and protocol/HTTP integration suites
-    /// verify it, but no standalone native CLI client suite accredits it yet.
+    /// verify it, but no declared case drives a standalone native CLI
+    /// client for it yet.
     ProtocolOnly,
     /// The release refuses the modality for the format: the creation of
     /// such a repository is rejected with a dialect error, and no suite
@@ -94,6 +120,42 @@ impl Accreditation {
     }
 }
 
+/// One concrete case declared as evidence for a cell.
+///
+/// A case is a verifiable reference, not a hint: `suite` is the
+/// integration test target that holds the case, `case` is the exact name
+/// of the `#[test]` function in it, `client` is the client binary that
+/// function drives, and `modality` is the modality the case exercises.
+/// [`verify_case`] reads the suite on disk and refuses a declaration
+/// whose function is not there, whose body does not drive the client, or
+/// whose body does not speak of the modality it claims.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConformanceCase {
+    /// The integration test target (file stem) that holds the case.
+    pub suite: &'static str,
+    /// The exact name of the test function of the case in that suite.
+    pub case: &'static str,
+    /// The client binary the case drives (`curl`, `npm`, `mvn`, `skopeo`,
+    /// ...). A protocol case that exercises the wire without a native
+    /// client declares `http`.
+    pub client: &'static str,
+    /// The modality the case exercises (`hosted`, `proxy` or `group`).
+    pub modality: &'static str,
+}
+
+impl ConformanceCase {
+    /// The reference of the case, the way a report names it.
+    pub fn reference(&self) -> String {
+        format!("{}::{}", self.suite, self.case)
+    }
+
+    /// Whether the case drives a real native client for `format`, as
+    /// opposed to exercising the wire at protocol level.
+    fn is_native_for(&self, format: RepositoryFormat) -> bool {
+        native_client_tools_of(format).contains(&self.client)
+    }
+}
+
 /// One cell of the matrix: a format in a modality, its dialect, its
 /// declarable/served flags, and what accredits it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,10 +177,11 @@ pub struct ConformanceCell {
     /// All suites that verify the cell (protocol and native client together).
     /// Empty when the cell is refused.
     pub evidence: &'static [&'static str],
-    /// The subset of [`ConformanceCell::evidence`] that executes a real native
-    /// client binary against the service. Non-empty if and only if
-    /// [`ConformanceCell::status`] is [`Accreditation::NativeClient`].
-    pub native_client_evidence: &'static [&'static str],
+    /// The concrete cases the cell declares: the verifiable references
+    /// (suite, test function, client, modality) its accreditation stands
+    /// on. Every case's suite is one of [`ConformanceCell::evidence`], and
+    /// every case's modality is the cell's own.
+    pub cases: &'static [ConformanceCase],
     /// The suites that prove the refusal of the cell in its own dialect,
     /// when a client-facing surface exists to be refused. The refusal of
     /// the configuration is proven by the meta-conformance client itself,
@@ -137,6 +200,30 @@ impl ConformanceCell {
             .iter()
             .copied()
             .chain(self.refusal_evidence.iter().copied())
+    }
+
+    /// The declared cases of the cell that drive a real native client.
+    ///
+    /// Non-empty if and only if [`ConformanceCell::status`] is
+    /// [`Accreditation::NativeClient`].
+    pub fn native_client_cases(&self) -> impl Iterator<Item = &'static ConformanceCase> {
+        self.cases
+            .iter()
+            .filter(move |case| case.is_native_for(self.format))
+    }
+
+    /// The distinct suites of the cell's native client cases.
+    ///
+    /// The file-stem view of [`ConformanceCell::native_client_cases`], the
+    /// one the selection report and the audit read.
+    pub fn native_client_evidence(&self) -> Vec<&'static str> {
+        let mut stems: Vec<&'static str> = Vec::new();
+        for case in self.native_client_cases() {
+            if !stems.contains(&case.suite) {
+                stems.push(case.suite);
+            }
+        }
+        stems
     }
 }
 
@@ -171,14 +258,12 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Maven2, RepositoryMode::Hosted) => {
             &["hsp109_maven_e2e", "hsp109_maven_cli"]
         }
-        (RepositoryFormat::Maven2, RepositoryMode::Proxy) => {
-            &["hsp110_maven_remote_e2e", "hsp110_maven_cli"]
-        }
+        (RepositoryFormat::Maven2, RepositoryMode::Proxy) => &["hsp110_maven_remote_e2e"],
         (RepositoryFormat::Maven2, RepositoryMode::Group) => {
             &["hsp110_maven_remote_e2e", "hsp110_maven_cli"]
         }
         (RepositoryFormat::Npm, RepositoryMode::Hosted) => &["hsp111_npm_e2e", "hsp111_npm_cli"],
-        (RepositoryFormat::Npm, RepositoryMode::Proxy) => &["hsp111_npm_cli"],
+        (RepositoryFormat::Npm, RepositoryMode::Proxy) => &["hsp111_npm_e2e"],
         (RepositoryFormat::Npm, RepositoryMode::Group) => &["hsp111_npm_cli", "hsp111_npm_e2e"],
         (RepositoryFormat::PyPi, RepositoryMode::Hosted) => &["hsp112_pypi_e2e", "hsp112_pypi_cli"],
         (RepositoryFormat::PyPi, RepositoryMode::Proxy) => &["hsp112_pypi_e2e"],
@@ -199,9 +284,15 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Go, RepositoryMode::Hosted) => &["hsp121_go_e2e", "hsp121_go_client"],
         (RepositoryFormat::Go, RepositoryMode::Proxy) => &["hsp121_go_e2e"],
         (RepositoryFormat::Go, RepositoryMode::Group) => &["hsp232_go_group"],
-        (RepositoryFormat::Apt, RepositoryMode::Hosted) => &["hsp122_apt_e2e", "hsp122_apt_client"],
-        // The signed mirror snapshots and the group over them are exercised
-        // by the real apt client against a real graph.
+        (RepositoryFormat::Apt, RepositoryMode::Hosted) => &[
+            "hsp122_apt_e2e",
+            "hsp122_apt_client",
+            "hsp195_apt_dgraph_it",
+        ],
+        // The signed mirror snapshots, the proxy precedence and the group
+        // over them are exercised against a real graph in one suite: the
+        // hosted cell drives the real apt-get, the composed cells are
+        // verified on the wire with the real gpgv.
         (RepositoryFormat::Apt, RepositoryMode::Proxy | RepositoryMode::Group) => {
             &["hsp195_apt_dgraph_it"]
         }
@@ -220,56 +311,278 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
     }
 }
 
-/// The subset of suites that exercise a real native client binary for a cell.
+/// The concrete cases the registry declares for a served cell.
 ///
-/// Cells verified only at HTTP/protocol level return `&[]` so they are
-/// honestly classified as [`Accreditation::ProtocolOnly`] rather than falsely
-/// offered as native-client accredited.
-fn native_client_evidence_of(
-    format: RepositoryFormat,
-    mode: RepositoryMode,
-) -> &'static [&'static str] {
+/// Every served cell names at least one: the exact test function, the
+/// client it drives, and the modality it exercises. The status of the
+/// cell is derived from these, not written beside them: a cell with at
+/// least one case driving a native client of the format is
+/// [`Accreditation::NativeClient`], a cell whose cases only exercise the
+/// wire is [`Accreditation::ProtocolOnly`], and a cell with no suites at
+/// all is [`Accreditation::NotSupported`].
+fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [ConformanceCase] {
+    use RepositoryFormat::*;
+    use RepositoryMode::*;
     match (format, mode) {
-        (RepositoryFormat::Raw, RepositoryMode::Hosted) => &["raw_conformity_uat"],
-        (RepositoryFormat::Raw, RepositoryMode::Proxy) => &["hsp106_proxy_e2e"],
-        (RepositoryFormat::Raw, RepositoryMode::Group) => &["hsp108_group_e2e"],
-        (RepositoryFormat::Oci, RepositoryMode::Hosted) => &[
-            "oci_push_contract",
-            "oci_index_contract",
-            "oci_e2e_contract",
-            "hsp121_helm_oci",
+        // Raw counts curl as its real client: every case drives the real
+        // HTTP client through the support `Curl` wrapper.
+        (Raw, Hosted) => &[ConformanceCase {
+            suite: "raw_conformity_uat",
+            case: "the_content_that_is_published_comes_back_intact",
+            client: "curl",
+            modality: "hosted",
+        }],
+        (Raw, Proxy) => &[ConformanceCase {
+            suite: "hsp106_proxy_e2e",
+            case: "the_first_resolution_is_verified_receipted_and_then_served_as_ours",
+            client: "curl",
+            modality: "proxy",
+        }],
+        (Raw, Group) => &[ConformanceCase {
+            suite: "hsp108_group_e2e",
+            case: "the_first_member_that_has_the_path_wins_and_the_headers_say_which",
+            client: "curl",
+            modality: "group",
+        }],
+        (Oci, Hosted) => &[
+            ConformanceCase {
+                suite: "oci_push_contract",
+                case: "skopeo_pushes_and_pulls_the_same_bytes",
+                client: "skopeo",
+                modality: "hosted",
+            },
+            ConformanceCase {
+                suite: "oci_push_contract",
+                case: "podman_pushes_and_pulls_the_same_bytes",
+                client: "podman",
+                modality: "hosted",
+            },
+            ConformanceCase {
+                suite: "oci_index_contract",
+                case: "oras_attaches_an_artifact_and_discovers_it",
+                client: "oras",
+                modality: "hosted",
+            },
+            ConformanceCase {
+                suite: "oci_e2e_contract",
+                case: "podman_pushes_an_image_tags_it_and_pulls_it_back",
+                client: "podman",
+                modality: "hosted",
+            },
+            ConformanceCase {
+                suite: "oci_e2e_contract",
+                case: "the_oras_pushes_an_artifact_attaches_a_sbom_and_discovers_the_referrers",
+                client: "oras",
+                modality: "hosted",
+            },
+            ConformanceCase {
+                suite: "hsp121_helm_oci",
+                case: "a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved",
+                client: "helm",
+                modality: "hosted",
+            },
         ],
-        (RepositoryFormat::Oci, RepositoryMode::Proxy) => &["hsp228_oci_proxy"],
-        (RepositoryFormat::Oci, RepositoryMode::Group) => &["hsp229_oci_group"],
-        (RepositoryFormat::Maven2, RepositoryMode::Hosted) => &["hsp109_maven_cli"],
-        (RepositoryFormat::Maven2, RepositoryMode::Proxy) => &["hsp110_maven_cli"],
-        (RepositoryFormat::Maven2, RepositoryMode::Group) => &["hsp110_maven_cli"],
-        (RepositoryFormat::Npm, RepositoryMode::Hosted) => &["hsp111_npm_cli"],
-        (RepositoryFormat::Npm, RepositoryMode::Proxy) => &["hsp111_npm_cli"],
-        (RepositoryFormat::Npm, RepositoryMode::Group) => &["hsp111_npm_cli"],
-        (RepositoryFormat::PyPi, RepositoryMode::Hosted) => &["hsp112_pypi_cli"],
-        (RepositoryFormat::PyPi, RepositoryMode::Group) => &["hsp226_pypi_registry_real"],
-        (RepositoryFormat::Cargo, RepositoryMode::Hosted) => &["hsp119_cargo_cli"],
-        (RepositoryFormat::Cargo, RepositoryMode::Proxy) => &["hsp156_cargo_proxy_cli"],
-        (RepositoryFormat::NuGet, RepositoryMode::Hosted) => &["hsp120_dotnet_client"],
-        (RepositoryFormat::NuGet, RepositoryMode::Group) => &["hsp231_nuget_group"],
-        (RepositoryFormat::Go, RepositoryMode::Hosted) => &["hsp121_go_client"],
-        (RepositoryFormat::Go, RepositoryMode::Group) => &["hsp232_go_group"],
-        (RepositoryFormat::Apt, RepositoryMode::Hosted) => &["hsp122_apt_client"],
-        (RepositoryFormat::Apt, RepositoryMode::Proxy | RepositoryMode::Group) => {
-            &["hsp195_apt_dgraph_it"]
-        }
-        (RepositoryFormat::Rpm, RepositoryMode::Hosted) => &["hsp122_yum_client"],
-        (RepositoryFormat::Rpm, RepositoryMode::Group) => &["hsp236_rpm_group"],
-        (RepositoryFormat::Conan, RepositoryMode::Hosted) => &["hsp159_conan_client"],
-        (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
-        (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
-            &["hsp158_terraform_modules_client"]
-        }
-        (RepositoryFormat::Terraform, RepositoryMode::Proxy) => &["hsp304_terraform_init"],
-        // PyPi/Proxy, NuGet/Proxy, Go/Proxy, and Rpm/Proxy are protocol-verified
-        // only (no standalone native client suite yet). Unsupported cells have no
-        // evidence at all.
+        (Oci, Proxy) => &[
+            ConformanceCase {
+                suite: "hsp228_oci_proxy",
+                case: "ac5_native_client_pull",
+                client: "skopeo",
+                modality: "proxy",
+            },
+            ConformanceCase {
+                suite: "hsp228_oci_proxy",
+                case: "ac5_native_client_referrers",
+                client: "oras",
+                modality: "proxy",
+            },
+        ],
+        (Oci, Group) => &[ConformanceCase {
+            suite: "hsp229_oci_group",
+            case: "ac3_a_real_oci_client_pulls_from_the_group",
+            client: "skopeo",
+            modality: "group",
+        }],
+        (Maven2, Hosted) => &[ConformanceCase {
+            suite: "hsp109_maven_cli",
+            case: "mvn_deploys_and_resolves_a_release_and_a_snapshot",
+            client: "mvn",
+            modality: "hosted",
+        }],
+        // Maven resolves through the group with the real `mvn`; the direct
+        // proxy is verified on the wire only, so the cell is protocol-only.
+        (Maven2, Proxy) => &[ConformanceCase {
+            suite: "hsp110_maven_remote_e2e",
+            case: "each_proxy_sends_only_its_own_credential_and_never_the_one_of_the_caller",
+            client: "http",
+            modality: "proxy",
+        }],
+        (Maven2, Group) => &[ConformanceCase {
+            suite: "hsp110_maven_cli",
+            case: "mvn_resolves_through_a_group_and_again_offline_from_the_cache",
+            client: "mvn",
+            modality: "group",
+        }],
+        (Npm, Hosted) => &[ConformanceCase {
+            suite: "hsp111_npm_cli",
+            case: "npm_publishes_installs_tags_deprecates_and_cannot_unpublish",
+            client: "npm",
+            modality: "hosted",
+        }],
+        // The npm CLI cases resolve through the group, never against a
+        // proxy repository directly: the proxy cell is protocol-only.
+        (Npm, Proxy) => &[ConformanceCase {
+            suite: "hsp111_npm_e2e",
+            case: "proxies_and_groups_do_not_accept_publications",
+            client: "http",
+            modality: "proxy",
+        }],
+        (Npm, Group) => &[ConformanceCase {
+            suite: "hsp111_npm_cli",
+            case: "npm_installs_through_a_group_and_again_offline_from_the_cache",
+            client: "npm",
+            modality: "group",
+        }],
+        (PyPi, Hosted) => &[ConformanceCase {
+            suite: "hsp112_pypi_cli",
+            case: "twine_publishes_and_pip_installs_a_wheel_and_an_sdist",
+            client: "pip",
+            modality: "hosted",
+        }],
+        (PyPi, Proxy) => &[ConformanceCase {
+            suite: "hsp112_pypi_e2e",
+            case: "a_proxy_serves_the_index_of_its_upstream_without_its_html",
+            client: "http",
+            modality: "proxy",
+        }],
+        (PyPi, Group) => &[ConformanceCase {
+            suite: "hsp226_pypi_registry_real",
+            case: "ac1_pip_download_resolves_the_pinned_version_through_the_group",
+            client: "pip",
+            modality: "group",
+        }],
+        (Cargo, Hosted) => &[ConformanceCase {
+            suite: "hsp119_cargo_cli",
+            case: "cargo_publishes_adds_and_builds_against_the_registry",
+            client: "cargo",
+            modality: "hosted",
+        }],
+        (Cargo, Proxy) => &[ConformanceCase {
+            suite: "hsp156_cargo_proxy_cli",
+            case: "cargo_fetches_and_builds_through_the_proxy_in_network_and_offline",
+            client: "cargo",
+            modality: "proxy",
+        }],
+        (NuGet, Hosted) => &[ConformanceCase {
+            suite: "hsp120_dotnet_client",
+            case: "the_real_dotnet_client_pushes_and_restores_with_the_digest_preserved",
+            client: "dotnet",
+            modality: "hosted",
+        }],
+        (NuGet, Proxy) => &[ConformanceCase {
+            suite: "hsp120_nuget_e2e",
+            case: "the_proxy_caches_the_package_and_survives_without_network",
+            client: "http",
+            modality: "proxy",
+        }],
+        (NuGet, Group) => &[ConformanceCase {
+            suite: "hsp231_nuget_group",
+            case: "dotnet_restore_resolves_hosted_and_nuget_org_via_group_with_identical_hashes",
+            client: "dotnet",
+            modality: "group",
+        }],
+        (Go, Hosted) => &[ConformanceCase {
+            suite: "hsp121_go_client",
+            case: "the_real_go_client_downloads_the_published_module_with_the_digest_preserved",
+            client: "go",
+            modality: "hosted",
+        }],
+        (Go, Proxy) => &[ConformanceCase {
+            suite: "hsp121_go_e2e",
+            case: "the_proxy_caches_the_module_and_survives_without_network",
+            client: "http",
+            modality: "proxy",
+        }],
+        (Go, Group) => &[ConformanceCase {
+            suite: "hsp232_go_group",
+            case: "the_group_of_go_assembles_the_versions_and_resolves_them_from_one_member",
+            client: "go",
+            modality: "group",
+        }],
+        (Apt, Hosted) => &[
+            ConformanceCase {
+                suite: "hsp122_apt_client",
+                case: "the_real_apt_client_installs_and_verifies_the_signed_metadata",
+                client: "apt",
+                modality: "hosted",
+            },
+            ConformanceCase {
+                suite: "hsp195_apt_dgraph_it",
+                case: "the_real_apt_client_updates_and_installs_over_dgraph",
+                client: "apt",
+                modality: "hosted",
+            },
+        ],
+        // The composed apt cells are verified against a real graph on the
+        // wire: the proxy precedence with plain HTTP reads, and the group
+        // snapshot coherence with the real gpgv verifying the served
+        // signatures. No real `apt-get` runs against a proxy or a group
+        // yet, so neither cell claims a native client.
+        (Apt, Proxy) => &[ConformanceCase {
+            suite: "hsp195_apt_dgraph_it",
+            case: "hsp295_dgraph_apt_proxy_precedes_hosted_with_persisted_provenance",
+            client: "http",
+            modality: "proxy",
+        }],
+        (Apt, Group) => &[ConformanceCase {
+            suite: "hsp195_apt_dgraph_it",
+            case: "hsp295_dgraph_apt_group_snapshot_stays_coherent_during_publication",
+            client: "gpgv",
+            modality: "group",
+        }],
+        (Rpm, Hosted) => &[ConformanceCase {
+            suite: "hsp122_yum_client",
+            case: "the_real_dnf_client_installs_and_verifies_the_signed_metadata",
+            client: "dnf",
+            modality: "hosted",
+        }],
+        (Rpm, Proxy) => &[ConformanceCase {
+            suite: "hsp235_rpm_proxy",
+            case: "the_second_download_and_offline_use_the_committed_snapshot",
+            client: "http",
+            modality: "proxy",
+        }],
+        (Rpm, Group) => &[ConformanceCase {
+            suite: "hsp236_rpm_group",
+            case: "ac1_real_dnf_installs_hosted_and_proxy_packages_through_group_with_hodei_signature",
+            client: "dnf",
+            modality: "group",
+        }],
+        (Conan, Hosted) => &[ConformanceCase {
+            suite: "hsp159_conan_client",
+            case: "the_conan_client_publishes_and_resolves_by_package_id",
+            client: "conan",
+            modality: "hosted",
+        }],
+        (Galaxy, Hosted) => &[ConformanceCase {
+            suite: "hsp217_galaxy_client",
+            case: "the_galaxy_client_publishes_installs_and_verifies",
+            client: "ansible",
+            modality: "hosted",
+        }],
+        (Terraform, Hosted) => &[ConformanceCase {
+            suite: "hsp158_terraform_modules_client",
+            case: "the_terraform_client_inits_a_private_module",
+            client: "terraform",
+            modality: "hosted",
+        }],
+        (Terraform, Proxy) => &[ConformanceCase {
+            suite: "hsp304_terraform_init",
+            case: "the_real_terraform_inits_a_provider_through_the_https_mirror",
+            client: "terraform",
+            modality: "proxy",
+        }],
+        // Refused cells declare no case: nothing accredits what is not
+        // served.
         _ => &[],
     }
 }
@@ -298,16 +611,28 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         }
         (RepositoryFormat::Cargo, RepositoryMode::Group) => {
             "cargo has no group: composing a sparse index by package across members has not been \
-             proven with the real client (HSP-156)"
+             proven with the real client"
+        }
+        (RepositoryFormat::Maven2, RepositoryMode::Proxy) => {
+            "protocol-verified only (hsp110_maven_remote_e2e); the real mvn resolves through the \
+             group (hsp110_maven_cli), and no standalone mvn-against-proxy case is declared yet"
+        }
+        (RepositoryFormat::Npm, RepositoryMode::Proxy) => {
+            "protocol-verified only (hsp111_npm_e2e); the real npm resolves through the group \
+             (hsp111_npm_cli, hsp225_npm_registry_real), and no standalone npm-against-proxy \
+             case is declared yet"
         }
         (RepositoryFormat::PyPi, RepositoryMode::Proxy) => {
-            "protocol-verified only (hsp112_pypi_e2e); standalone pip proxy accreditation is not declared yet (group pip download is accredited in hsp226_pypi_registry_real)"
+            "protocol-verified only (hsp112_pypi_e2e); standalone pip proxy accreditation is not \
+             declared yet (group pip download is accredited in hsp226_pypi_registry_real)"
         }
         (RepositoryFormat::NuGet, RepositoryMode::Proxy) => {
-            "protocol-verified only (hsp120_nuget_e2e); standalone dotnet proxy accreditation is not declared yet (group dotnet restore is accredited in hsp231_nuget_group)"
+            "protocol-verified only (hsp120_nuget_e2e); standalone dotnet proxy accreditation is \
+             not declared yet (group dotnet restore is accredited in hsp231_nuget_group)"
         }
         (RepositoryFormat::Go, RepositoryMode::Proxy) => {
-            "protocol-verified only (hsp121_go_e2e); standalone go proxy accreditation is not declared yet (hsp121_go_client tests hosted only)"
+            "protocol-verified only (hsp121_go_e2e); standalone go proxy accreditation is not \
+             declared yet (hsp121_go_client tests hosted only)"
         }
         (RepositoryFormat::Go, RepositoryMode::Group) => {
             "a go group resolves a version from a single member: its .info, .mod and .zip never come from two members, so the go.sum of the client describes one version"
@@ -316,7 +641,18 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
             "a nuget group composes versions across members and resolves each id/version from a single member in configured precedence order, never mixing metadata and bytes from different origins"
         }
         (RepositoryFormat::Rpm, RepositoryMode::Proxy) => {
-            "protocol-verified only (hsp235_rpm_proxy); standalone dnf proxy accreditation is not declared yet (group dnf install is accredited in hsp236_rpm_group)"
+            "protocol-verified only (hsp235_rpm_proxy); standalone dnf proxy accreditation is not \
+             declared yet (group dnf install is accredited in hsp236_rpm_group)"
+        }
+        (RepositoryFormat::Apt, RepositoryMode::Proxy) => {
+            "protocol-verified only over a real graph (hsp195_apt_dgraph_it); the real apt-get \
+             runs against hosted repositories, and no standalone apt-get-against-proxy case is \
+             declared yet"
+        }
+        (RepositoryFormat::Apt, RepositoryMode::Group) => {
+            "protocol-verified only over a real graph: the group snapshot is verified with the \
+             real gpgv (hsp195_apt_dgraph_it), and no standalone apt-get-against-group case is \
+             declared yet"
         }
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             "private module registry (terraform-module-registry), not a provider origin registry"
@@ -345,19 +681,21 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
 
 /// The cell the registry declares for a format in a modality.
 ///
-/// The status is derived, not written by hand: a cell with native client
-/// suites is [`Accreditation::NativeClient`], a cell with only protocol suites
-/// is [`Accreditation::ProtocolOnly`], and a cell with no suites is
+/// The status is derived, not written by hand: a cell with at least one
+/// concrete case driving a native client of the format is
+/// [`Accreditation::NativeClient`], a cell whose cases only exercise the
+/// wire is [`Accreditation::ProtocolOnly`], and a cell with no suites is
 /// [`Accreditation::NotSupported`]. Deriving it keeps one truth and lets
 /// [`audit`] enforce coherence on any declaration it is handed.
 pub fn cell(format: RepositoryFormat, mode: RepositoryMode) -> ConformanceCell {
     let declarable = format.supports(&mode);
     let served = declarable;
     let evidence = evidence_of(format, mode);
-    let native_client_evidence = native_client_evidence_of(format, mode);
+    let cases = cases_of(format, mode);
+    let has_native_case = cases.iter().any(|case| case.is_native_for(format));
     let status = if evidence.is_empty() {
         Accreditation::NotSupported
-    } else if !native_client_evidence.is_empty() {
+    } else if has_native_case {
         Accreditation::NativeClient
     } else {
         Accreditation::ProtocolOnly
@@ -370,7 +708,7 @@ pub fn cell(format: RepositoryFormat, mode: RepositoryMode) -> ConformanceCell {
         served,
         status,
         evidence,
-        native_client_evidence,
+        cases,
         refusal_evidence: refusal_evidence_of(format, mode),
         note: note_of(format, mode),
     }
@@ -466,6 +804,32 @@ pub enum AuditFailure {
         /// The modality of the cell.
         mode: &'static str,
     },
+    /// A cell declares a concrete case whose suite is not among the cell's
+    /// evidence.
+    UnknownCaseSuite {
+        /// The format of the cell.
+        format: &'static str,
+        /// The modality of the cell.
+        mode: &'static str,
+        /// The reference of the misplaced case.
+        case: String,
+    },
+    /// A cell declares a concrete case whose modality is not the cell's: a
+    /// case of one modality can never accredit another.
+    CaseOfAnotherModality {
+        /// The format of the cell.
+        format: &'static str,
+        /// The modality of the cell.
+        mode: &'static str,
+        /// The reference of the case and the modality it declares.
+        case: String,
+    },
+    /// The same concrete case is declared for two cells: one case, one
+    /// cell. A suite reused across modalities proves neither.
+    CaseReused {
+        /// What was reused, and where.
+        detail: String,
+    },
     /// A cell's `declarable` or `served` flags disagree with the declared
     /// service or its accreditation status.
     StateMismatch {
@@ -537,6 +901,24 @@ impl std::fmt::Display for AuditFailure {
                     "the cell {format}/{mode} is marked protocol-only while carrying native client suites"
                 )
             }
+            AuditFailure::UnknownCaseSuite { format, mode, case } => {
+                write!(
+                    f,
+                    "the cell {format}/{mode} declares the case `{case}`, whose suite is not among the cell's evidence"
+                )
+            }
+            AuditFailure::CaseOfAnotherModality { format, mode, case } => {
+                write!(
+                    f,
+                    "the cell {format}/{mode} declares the case `{case}`, which names another modality: a case of one modality cannot accredit another"
+                )
+            }
+            AuditFailure::CaseReused { detail } => {
+                write!(
+                    f,
+                    "the same concrete case is declared for two cells: {detail}"
+                )
+            }
             AuditFailure::StateMismatch {
                 format,
                 mode,
@@ -579,16 +961,33 @@ fn plausible_suite(stem: &str) -> bool {
             .any(|character| character.is_ascii_alphabetic())
 }
 
+/// Whether a name can be the test function of a case.
+///
+/// The same alphabet as a suite stem, and long enough to be a sentence in
+/// the language of the tests, which is exactly what the names of this
+/// workspace are.
+fn plausible_case_name(case: &str) -> bool {
+    (4..=96).contains(&case.len())
+        && case.chars().all(|character| {
+            character.is_ascii_lowercase() || character.is_ascii_digit() || character == '_'
+        })
+        && case
+            .chars()
+            .any(|character| character.is_ascii_alphabetic())
+}
+
 /// The audit of a declared matrix against a declared service.
 ///
 /// `matrix` is the cells a client was handed, `declared` the formats the
 /// registry declares, and `served` the modality pairs the release claims
 /// to serve. The audit demands coherence between the three: everything
 /// declared is covered once, an accreditation is always backed by suites
-/// and always about a served modality, and a served modality is always
-/// accredited. A fraudulent declaration —cargo hosted accredited by the
-/// proxy suite, cargo group promised without evidence, a suite name
-/// erased— fails here with the rule it broke.
+/// and always about a served modality, a served modality is always
+/// accredited, and every concrete case is bound to exactly one cell of
+/// its own modality. A fraudulent declaration —cargo hosted accredited by
+/// the proxy suite, a group case declared for the proxy cell, cargo group
+/// promised without evidence, a suite name erased— fails here with the
+/// rule it broke.
 pub fn audit(
     matrix: &[ConformanceCell],
     declared: &[RepositoryFormat],
@@ -609,6 +1008,31 @@ pub fn audit(
         .iter()
         .map(|(format, mode)| (format.as_str(), mode.as_str()))
         .collect();
+
+    // One case, one cell: the same concrete case declared twice — across
+    // modalities or across formats — proves neither cell. This walks the
+    // whole matrix first, so a reuse inside an otherwise honest cell is
+    // seen before anything else is judged.
+    let mut case_owner: BTreeMap<String, String> = BTreeMap::new();
+    for cell in matrix {
+        for case in cell.cases {
+            let reference = case.reference();
+            if let Some(previous) = case_owner.get(&reference) {
+                return Err(AuditFailure::CaseReused {
+                    detail: format!(
+                        "`{reference}` is declared for {previous} and again for {}/{}",
+                        cell.format.as_str(),
+                        cell.mode.as_str()
+                    ),
+                });
+            }
+            case_owner.insert(
+                reference,
+                format!("{}/{}", cell.format.as_str(), cell.mode.as_str()),
+            );
+        }
+    }
+
     let mut found = BTreeSet::new();
     for cell in matrix {
         if !RepositoryFormat::declared().contains(&cell.format) {
@@ -632,6 +1056,30 @@ pub fn audit(
         }
         let (format, mode) = coordinates;
         let is_served = served_names.contains(&coordinates);
+        for case in cell.cases {
+            let reference = case.reference();
+            if !cell.evidence.contains(&case.suite) {
+                return Err(AuditFailure::UnknownCaseSuite {
+                    format,
+                    mode,
+                    case: reference,
+                });
+            }
+            if case.modality != cell.mode.as_str() {
+                return Err(AuditFailure::CaseOfAnotherModality {
+                    format,
+                    mode,
+                    case: reference,
+                });
+            }
+            if !plausible_suite(case.suite) || !plausible_case_name(case.case) {
+                return Err(AuditFailure::UnknownEvidence {
+                    format,
+                    mode,
+                    stem: reference,
+                });
+            }
+        }
         match cell.status {
             Accreditation::NativeClient | Accreditation::ProtocolOnly => {
                 if !is_served {
@@ -657,29 +1105,29 @@ pub fn audit(
                     }
                 }
                 if cell.status == Accreditation::NativeClient {
-                    if cell.native_client_evidence.is_empty() {
+                    if cell.native_client_evidence().is_empty() {
                         return Err(AuditFailure::NativeClientWithoutClientEvidence {
                             format,
                             mode,
                         });
                     }
-                    for stem in cell.native_client_evidence {
+                    for stem in cell.native_client_evidence() {
                         if !plausible_suite(stem) {
                             return Err(AuditFailure::UnknownEvidence {
                                 format,
                                 mode,
-                                stem: (*stem).to_string(),
+                                stem: stem.to_string(),
                             });
                         }
-                        if !cell.evidence.contains(stem) {
+                        if !cell.evidence.contains(&stem) {
                             return Err(AuditFailure::UnknownNativeClientEvidence {
                                 format,
                                 mode,
-                                stem: (*stem).to_string(),
+                                stem: stem.to_string(),
                             });
                         }
                     }
-                } else if !cell.native_client_evidence.is_empty() {
+                } else if !cell.native_client_cases().next().is_none() {
                     return Err(AuditFailure::ProtocolOnlyWithNativeClientEvidence {
                         format,
                         mode,
@@ -697,7 +1145,7 @@ pub fn audit(
                         detail: "an unsupported cell cannot be marked declarable or served",
                     });
                 }
-                if !cell.evidence.is_empty() || !cell.native_client_evidence.is_empty() {
+                if !cell.evidence.is_empty() || !cell.cases.is_empty() {
                     return Err(AuditFailure::NotSupportedWithEvidence { format, mode });
                 }
                 for stem in cell.suites() {
@@ -766,12 +1214,13 @@ fn aliases_of(format: RepositoryFormat) -> &'static [&'static str] {
 /// The hosted modality is the write surface every publish exercise runs
 /// on, and asking every suite for the word would be a rule about prose
 /// and not about proof. The proxy and the group are composed modalities:
-/// a suite that accredits one names it, because resolution against an
-/// upstream or across members is machinery the file exercises on purpose.
+/// a suite that accredits one names it — in singular or plural, in
+/// English or in Spanish — because resolution against an upstream or
+/// across members is machinery the file exercises on purpose.
 fn mode_words_of(mode: RepositoryMode) -> &'static [&'static str] {
     match mode {
-        RepositoryMode::Proxy => &["proxy"],
-        RepositoryMode::Group => &["group", "grupo"],
+        RepositoryMode::Proxy => &["proxy", "proxies"],
+        RepositoryMode::Group => &["group", "groups", "grupo", "grupos"],
         RepositoryMode::Hosted => &[],
     }
 }
@@ -837,59 +1286,6 @@ pub fn accredits(
     names_the_cell(cell, stem, content, cell.evidence)
 }
 
-/// Whether `content` is the text of a native-client suite that actually invokes
-/// a real client process for the format and modality of the cell.
-///
-/// A protocol-only HTTP suite (one that does not spawn a native client process
-/// via `Command::new`, or `Curl::` for `raw`) fails this check so a modality
-/// cannot be falsely promoted to [`Accreditation::NativeClient`].
-pub fn accredits_native_client(
-    cell: &ConformanceCell,
-    stem: &str,
-    content: &str,
-) -> Result<(), EvidenceMismatch> {
-    let (format, mode) = (cell.format.as_str(), cell.mode.as_str());
-    if cell.status != Accreditation::NativeClient {
-        return Err(EvidenceMismatch {
-            detail: format!(
-                "the cell {format}/{mode} is not marked native-client accredited (status={})",
-                cell.status.as_str()
-            ),
-        });
-    }
-    if !cell.native_client_evidence.contains(&stem) {
-        return Err(EvidenceMismatch {
-            detail: format!(
-                "the suite `{stem}` is not listed in native_client_evidence for {format}/{mode}"
-            ),
-        });
-    }
-    names_the_cell(cell, stem, content, cell.evidence)?;
-    let invokes_client = if cell.format == RepositoryFormat::Raw {
-        content.contains("Command::new") || content.contains("Curl::")
-    } else {
-        content.contains("Command::new")
-    };
-    if !invokes_client {
-        return Err(EvidenceMismatch {
-            detail: format!(
-                "the suite `{stem}` does not invoke a native client process (`Command::new`) for {format}/{mode}: it is protocol-only evidence"
-            ),
-        });
-    }
-    let words = words_of(content);
-    let tools = native_client_tools_of(cell.format);
-    if !tools.iter().any(|tool| words.contains(*tool)) {
-        return Err(EvidenceMismatch {
-            detail: format!(
-                "the suite `{stem}` does not name a native client tool ({}) for {format}/{mode}",
-                tools.join("/")
-            ),
-        });
-    }
-    Ok(())
-}
-
 /// Whether `content` is the text of a suite that proves the refusal the
 /// cell declares.
 pub fn refuses(cell: &ConformanceCell, stem: &str, content: &str) -> Result<(), EvidenceMismatch> {
@@ -937,6 +1333,476 @@ fn names_the_cell(
     Ok(())
 }
 
+/// The body of the test function named `case`, when `content` holds it as
+/// a real test.
+///
+/// A real case is a `fn case(` (plain or `async fn`) whose attribute —
+/// `#[test]` or `#[tokio::test]` — sits between it and the previous
+/// closing brace, so nothing that belongs to another function can pass
+/// for it. A mention of `fn case(` inside prose, a doc comment, or a file
+/// name is not a case, and neither is a helper that only shares the name:
+/// the attribute is what separates a test from a word.
+fn the_case_body<'a>(content: &'a str, case: &str) -> Option<&'a str> {
+    let marker = format!("fn {case}(");
+    let mut search_from = 0;
+    while let Some(found) = content[search_from..].find(&marker) {
+        let start = search_from + found;
+        let head = &content[..start];
+        let after_last_brace = head.rfind('}').map(|position| position + 1).unwrap_or(0);
+        let belongs_to_this_fn = |attribute: &str| {
+            head.rfind(attribute)
+                .is_some_and(|attribute_at| attribute_at >= after_last_brace)
+        };
+        if belongs_to_this_fn("#[test]") || belongs_to_this_fn("#[tokio::test") {
+            let open = content[start..].find('{')? + start;
+            let close = matching_brace(content, open)?;
+            return Some(&content[open..=close]);
+        }
+        search_from = start + marker.len();
+    }
+    None
+}
+
+/// The position of the `}` that closes the `{` at `open`, counted by hand:
+/// the suites are plain Rust, and a counter is all the parser they need.
+fn matching_brace(content: &str, open: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for (offset, character) in content[open..].char_indices() {
+        match character {
+            '{' => depth += 1,
+            '}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(open + offset);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The body of a function of the file named `name`, when there is one.
+///
+/// The cases drive their clients through helpers — a `container_run`, a
+/// client struct's `run`, a `require_*` gate — and the invocation lives in
+/// the helper, not in the case. One level of this walk is what separates
+/// a case that drives a client from a case that only talks about one.
+fn the_fn_body<'a>(content: &'a str, name: &str) -> Option<&'a str> {
+    for opening in [format!("fn {name}("), format!("fn {name}<")] {
+        if let Some(found) = content.find(&opening) {
+            let open = content[found..].find('{')? + found;
+            let close = matching_brace(content, open)?;
+            return Some(&content[open..=close]);
+        }
+    }
+    None
+}
+
+/// The names a body calls, free functions and methods together: the words
+/// immediately followed by an opening parenthesis, minus the words of the
+/// language and the macros that carry their own punctuation.
+fn called_names(body: &str) -> impl Iterator<Item = &str> {
+    const NOT_CALLS: [&str; 12] = [
+        "if", "for", "while", "match", "loop", "when", "unsafe", "fn", "struct", "impl", "mod",
+        "async",
+    ];
+    let bytes = body.as_bytes();
+    let mut names = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'(' {
+            let mut end = index;
+            while end > 0 && !bytes[end - 1].is_ascii_alphanumeric() && bytes[end - 1] != b'_' {
+                end -= 1;
+            }
+            let mut start = end;
+            while start > 0
+                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
+            {
+                start -= 1;
+            }
+            if end > start {
+                let name = &body[start..end];
+                if !NOT_CALLS.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+        index += 1;
+    }
+    names.into_iter()
+}
+
+/// The text of the case and of the helpers it calls, up to two levels of
+/// calls (`container_run`, a client struct's `run`, a `require_*` gate,
+/// and what those call in turn), with a bounded walk so a chain of
+/// helpers cannot pull the whole file in.
+fn the_case_and_its_helpers<'a>(body: &'a str, content: &'a str) -> Vec<&'a str> {
+    let mut texts = vec![body];
+    let mut seen = BTreeSet::new();
+    let mut index = 0;
+    while index < texts.len() && texts.len() < 24 {
+        for name in called_names(texts[index]) {
+            if name.len() < 3 || !seen.insert(name.to_string()) {
+                continue;
+            }
+            if let Some(helper) = the_fn_body(content, name)
+                && !texts.contains(&helper)
+            {
+                texts.push(helper);
+            }
+        }
+        index += 1;
+    }
+    texts
+}
+
+/// Whether the case drives its declared client, in its body or in the
+/// helpers it calls.
+///
+/// The invocation is `Command::new` — or `Curl::` for the `curl` client —
+/// somewhere in that chain. A case whose body and helpers never spawn the
+/// client process is protocol evidence, whatever the words around it say.
+fn invokes_the_client(texts: &[&str], client: &str) -> Result<(), EvidenceMismatch> {
+    let spawns =
+        |text: &str| text.contains("Command::new") || (client == "curl" && text.contains("Curl::"));
+    if texts.iter().copied().any(spawns) {
+        return Ok(());
+    }
+    Err(EvidenceMismatch {
+        detail: format!(
+            "the case drives no client process (`Command::new`{}) in its body or in the helpers it calls: \
+             it is protocol evidence, not the client `{client}`",
+            if client == "curl" { " or `Curl::`" } else { "" }
+        ),
+    })
+}
+
+/// Whether the case names the client it declares, in its body or in the
+/// helpers it calls: the client binary appears as a word where the process
+/// is chosen or the command line is built (`Command::new("npm")`, a
+/// `require_*` gate that greps `mvn --version`, a command line with
+/// `apt-get` in it).
+fn names_the_client(texts: &[&str], client: &str) -> Result<(), EvidenceMismatch> {
+    if texts.iter().any(|text| words_of(text).contains(client)) {
+        return Ok(());
+    }
+    Err(EvidenceMismatch {
+        detail: format!(
+            "the case does not name the client `{client}` in its body or in the helpers it calls"
+        ),
+    })
+}
+
+/// Whether `content` is the text of a suite in which the concrete case the
+/// cell declares is a real test that exercises the cell.
+///
+/// The check reads the suite on disk and demands, in order:
+///
+/// 1. the case is declared for this cell, of this cell's modality, out of
+///    one of the cell's suites — the binding of a case to a cell is data
+///    the [`audit`] enforces, and one case accredits exactly one cell;
+/// 2. the file holds a real `#[test]`/`#[tokio::test]` function with the
+///    case's name (a mention in prose, a file name, or a helper sharing
+///    the name is not a case);
+/// 3. the file speaks of the format — and of the modality, when it is a
+///    composed one;
+/// 4. when the case declares a native client, the body — or the helpers
+///    it calls — spawns the client process and names the client binary.
+///
+/// The modality a case exercises is decided by the declaration, not by
+/// the words of its body: a body that names `proxy` in a comment is not
+/// a proxy exercise, and a body that resolves a proxy under a short
+/// repository name proves it all the same.
+pub fn verify_case(
+    cell: &ConformanceCell,
+    case: &ConformanceCase,
+    content: &str,
+) -> Result<(), EvidenceMismatch> {
+    let (format, mode) = (cell.format.as_str(), cell.mode.as_str());
+    if !cell.status.is_served() {
+        return Err(EvidenceMismatch {
+            detail: format!(
+                "the cell {format}/{mode} is refused: nothing accredits what is not served"
+            ),
+        });
+    }
+    if !cell.cases.contains(case) {
+        return Err(EvidenceMismatch {
+            detail: format!(
+                "the case `{}` is not one the cell {format}/{mode} declares",
+                case.reference()
+            ),
+        });
+    }
+    if case.modality != cell.mode.as_str() {
+        return Err(EvidenceMismatch {
+            detail: format!(
+                "the case `{}` names the modality {}, not the cell's {}: it cannot accredit it",
+                case.reference(),
+                case.modality,
+                mode
+            ),
+        });
+    }
+    if !cell.evidence.contains(&case.suite) {
+        return Err(EvidenceMismatch {
+            detail: format!(
+                "the case `{}` lives in `{}`, which the cell {format}/{mode} does not declare",
+                case.reference(),
+                case.suite
+            ),
+        });
+    }
+    names_the_cell(cell, case.suite, content, cell.evidence)?;
+    let body = the_case_body(content, case.case).ok_or_else(|| EvidenceMismatch {
+        detail: format!(
+            "the suite `{}` holds no test function named `{}`: a mention in prose or a file name is not a case",
+            case.suite, case.case
+        ),
+    })?;
+    if case.is_native_for(cell.format) {
+        let texts = the_case_and_its_helpers(body, content);
+        invokes_the_client(&texts, case.client)?;
+        names_the_client(&texts, case.client)?;
+    }
+    Ok(())
+}
+
+/// The outcome a runner observed for one case.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// The case ran and held.
+    Pass,
+    /// The case ran and did not hold.
+    Fail,
+    /// The case was selected but never executed: a missing binary, a
+    /// skipped environment. A name in a report is not a run.
+    NotRun,
+}
+
+/// What a run of one concrete case produced.
+///
+/// This is **observed** evidence, and it is never confused with the
+/// declaration: it carries the build it ran on, the version of the client
+/// that ran it, and the route it exercised. An observation proves
+/// something about its build and about nothing else.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CaseObservation {
+    /// The suite that holds the observed case.
+    pub suite: String,
+    /// The test function whose run produced this observation.
+    pub case: String,
+    /// The outcome the runner observed.
+    pub outcome: Outcome,
+    /// The commit of the build that executed the case: the SHA the result
+    /// belongs to, and to no other.
+    pub commit: String,
+    /// The version of the client binary that executed the case, when the
+    /// runner recorded it (`npm 10.8.1`, `curl 8.5.0`, ...).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+    /// The route the case exercised (`/npm/npm-all/left-pad`, ...), when
+    /// the runner recorded it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+}
+
+/// The report a conformance run writes: one build, the cases it observed.
+///
+/// This is not a certification database and it is not required to exist:
+/// a deployment that has no report simply verifies nothing, and says so.
+/// When a deployment does carry one, [`verify_observation`] decides, case
+/// by case, whether a recorded result belongs to the build the
+/// deployment runs.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ObservationReport {
+    /// The commit of the build whose run produced every observation.
+    pub commit: String,
+    /// One entry per observed case.
+    #[serde(default)]
+    pub observations: Vec<CaseObservation>,
+}
+
+/// Read an [`ObservationReport`] from its JSON text.
+///
+/// A report that cannot be read is no report: the caller answers
+/// "nothing is verified here" instead of inventing one.
+pub fn parse_observation_report(json: &str) -> Result<ObservationReport, serde_json::Error> {
+    serde_json::from_str(json)
+}
+
+/// The verdict on one declared case for one deployment build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Verification {
+    /// Every fact lined up: the case ran, it held, and it ran on exactly
+    /// the build this deployment serves.
+    Verified {
+        /// The build the verifying run belongs to (the deployment's own).
+        commit: String,
+        /// The reference of the case that verified.
+        case: String,
+        /// The client version the run recorded, when it did.
+        client_version: Option<String>,
+        /// The route the run recorded, when it did.
+        route: Option<String>,
+    },
+    /// Nothing was proved for this build, and the reason says why: no
+    /// result recorded, a result of another build, a `NOT_RUN`, or a
+    /// failure.
+    Unverified {
+        /// Why nothing is verified, in words a client can act on.
+        reason: String,
+    },
+}
+
+impl Verification {
+    /// Whether the verdict verifies anything at all.
+    pub fn is_verified(&self) -> bool {
+        matches!(self, Verification::Verified { .. })
+    }
+
+    /// The name of the verdict, the one that goes on the wire.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Verification::Verified { .. } => "verified",
+            Verification::Unverified { .. } => "unverified",
+        }
+    }
+
+    /// Why nothing is verified, when nothing is.
+    pub fn reason(&self) -> Option<&str> {
+        match self {
+            Verification::Verified { .. } => None,
+            Verification::Unverified { reason } => Some(reason),
+        }
+    }
+
+    /// The build the verdict belongs to, when it verifies.
+    pub fn commit(&self) -> Option<&str> {
+        match self {
+            Verification::Verified { commit, .. } => Some(commit),
+            Verification::Unverified { .. } => None,
+        }
+    }
+}
+
+/// Whether the observation of one declared case verifies it for the build
+/// `deployment_commit`.
+///
+/// The rule is strict on purpose: a missing result, a result of another
+/// case, a result recorded for another build, a `NOT_RUN` and a `FAIL`
+/// all verify nothing, and each says which rule it failed. Only a `PASS`
+/// stamped with the very SHA the deployment runs is a verification.
+pub fn verify_observation(
+    case: &ConformanceCase,
+    observation: Option<&CaseObservation>,
+    deployment_commit: &str,
+) -> Verification {
+    let reference = case.reference();
+    let Some(observation) = observation else {
+        return Verification::Unverified {
+            reason: format!("no execution result is recorded for `{reference}` in this deployment"),
+        };
+    };
+    if observation.suite != case.suite || observation.case != case.case {
+        return Verification::Unverified {
+            reason: format!(
+                "the recorded result is for `{}::{}`, not for `{reference}`",
+                observation.suite, observation.case
+            ),
+        };
+    }
+    if observation.commit != deployment_commit {
+        return Verification::Unverified {
+            reason: format!(
+                "the result of `{reference}` belongs to build {}, not to this deployment's build {deployment_commit}",
+                observation.commit
+            ),
+        };
+    }
+    match observation.outcome {
+        Outcome::Pass => Verification::Verified {
+            commit: observation.commit.clone(),
+            case: reference,
+            client_version: observation.client_version.clone(),
+            route: observation.route.clone(),
+        },
+        Outcome::Fail => Verification::Unverified {
+            reason: format!(
+                "`{reference}` failed when it ran on build {}",
+                observation.commit
+            ),
+        },
+        Outcome::NotRun => Verification::Unverified {
+            reason: format!(
+                "`{reference}` was selected but never executed (NOT_RUN) on build {}",
+                observation.commit
+            ),
+        },
+    }
+}
+
+/// The observation recorded for one declared case, if the report holds one.
+fn the_observation_of<'a>(
+    case: &ConformanceCase,
+    observations: &'a [CaseObservation],
+) -> Option<&'a CaseObservation> {
+    observations
+        .iter()
+        .find(|observation| observation.suite == case.suite && observation.case == case.case)
+}
+
+/// Whether the declared evidence of one cell is verified for the build
+/// `deployment_commit`.
+///
+/// Every concrete case the cell declares must have a `PASS` recorded on
+/// that exact build: one missing result is enough for the cell to be
+/// unverified, and the reason names the first case that failed to line
+/// up. This is the cell-level view the capabilities endpoint serves.
+pub fn verify_cell(
+    cell: &ConformanceCell,
+    observations: &[CaseObservation],
+    deployment_commit: &str,
+) -> Verification {
+    if !cell.status.is_served() {
+        return Verification::Unverified {
+            reason: format!(
+                "the cell {}/{} is not served: nothing is verified for what is not served",
+                cell.format.as_str(),
+                cell.mode.as_str()
+            ),
+        };
+    }
+    if cell.cases.is_empty() {
+        return Verification::Unverified {
+            reason: format!(
+                "the cell {}/{} declares no concrete case: there is nothing to verify",
+                cell.format.as_str(),
+                cell.mode.as_str()
+            ),
+        };
+    }
+    for case in cell.cases {
+        let verdict = verify_observation(
+            case,
+            the_observation_of(case, observations),
+            deployment_commit,
+        );
+        if !verdict.is_verified() {
+            return verdict;
+        }
+    }
+    Verification::Verified {
+        commit: deployment_commit.to_string(),
+        case: cell.cases[0].reference(),
+        client_version: None,
+        route: None,
+    }
+}
+
 /// The words of a text, lower case, whole: what a reader sees as a word.
 fn words_of(content: &str) -> BTreeSet<String> {
     content
@@ -956,6 +1822,57 @@ mod tests {
             .expect("the registry is coherent with itself");
     }
 
+    /// Every served cell declares concrete cases: the verifiable
+    /// references (suite, test function, client, modality) the whole
+    /// profile stands on. An evidence table without cases is a list of
+    /// file names, and a list of file names proves nothing.
+    #[test]
+    fn every_served_cell_declares_concrete_cases() {
+        let mut served_cells = 0;
+        for cell in matrix() {
+            if !cell.status.is_served() {
+                assert!(
+                    cell.cases.is_empty(),
+                    "the refused cell {}/{} declares cases",
+                    cell.format.as_str(),
+                    cell.mode.as_str()
+                );
+                continue;
+            }
+            served_cells += 1;
+            assert!(
+                !cell.cases.is_empty(),
+                "the served cell {}/{} declares no concrete case",
+                cell.format.as_str(),
+                cell.mode.as_str()
+            );
+            for case in cell.cases {
+                assert_eq!(
+                    case.modality,
+                    cell.mode.as_str(),
+                    "the case {} names another modality than the cell it accredits",
+                    case.reference()
+                );
+                assert!(
+                    cell.evidence.contains(&case.suite),
+                    "the case {} lives outside the cell's evidence",
+                    case.reference()
+                );
+            }
+            assert_eq!(
+                cell.status == Accreditation::NativeClient,
+                cell.native_client_cases().next().is_some(),
+                "the status of {}/{} and its native cases disagree",
+                cell.format.as_str(),
+                cell.mode.as_str()
+            );
+        }
+        assert!(
+            served_cells >= 30,
+            "the matrix serves {served_cells} cells; the matrix that was accredited served more"
+        );
+    }
+
     /// The fraud of the encargo: cargo hosted accredited by the generic
     /// proxy suite. The shape is right, the names are right, and the
     /// suite does not speak of cargo — so the client fails, and it is
@@ -973,7 +1890,7 @@ mod tests {
             evidence: &["hsp106_proxy_e2e"],
             ..*cargo_hosted
         };
-        let content = "//! El repository proxy remoto (HSP-106 / HAR-12), contra el wire.\n\
+        let content = "//! El repository proxy remoto (HAR-12), contra el wire.\n\
                        //! El upstream es un servidor local que este fichero controla.\n";
         let failure = accredits(&fraudulent, "hsp106_proxy_e2e", content)
             .expect_err("the proxy suite does not speak of cargo");
@@ -995,7 +1912,7 @@ mod tests {
                 cell.served = true;
                 cell.status = Accreditation::NativeClient;
                 cell.evidence = &["hsp106_proxy_e2e"];
-                cell.native_client_evidence = &["hsp106_proxy_e2e"];
+                cell.cases = &[];
                 cell.note = "";
             }
         }
@@ -1013,7 +1930,7 @@ mod tests {
     fn protocol_only_modality_cannot_claim_native_client_accreditation() {
         let rpm_proxy = cell(RepositoryFormat::Rpm, RepositoryMode::Proxy);
         assert_eq!(rpm_proxy.status, Accreditation::ProtocolOnly);
-        assert!(rpm_proxy.native_client_evidence.is_empty());
+        assert!(rpm_proxy.native_client_cases().next().is_none());
 
         let mut matrix = matrix();
         for cell in matrix.iter_mut() {
@@ -1031,17 +1948,18 @@ mod tests {
             }
         );
 
+        // The same fraud alone on the matrix: the cell keeps the protocol
+        // case it really has and only its status is lifted to native
+        // client. The audit finds a native client status with no native
+        // client suite behind it.
         let fraudulent = ConformanceCell {
             status: Accreditation::NativeClient,
-            native_client_evidence: &["hsp235_rpm_proxy"],
             ..rpm_proxy
         };
-        let http_only_content = "rpm proxy test using Curl::call against upstream repodata";
-        let mismatch = accredits_native_client(&fraudulent, "hsp235_rpm_proxy", http_only_content)
-            .expect_err("an HTTP-only suite without Command::new cannot accredit native client");
+        let failure = audit(&[fraudulent], RepositoryFormat::declared(), &served_pairs());
         assert!(
-            mismatch.detail.contains("Command::new"),
-            "explanation cites missing native client invocation: {mismatch}"
+            failure.is_err(),
+            "a native client status carried by an http-only case is a fraud"
         );
     }
 
@@ -1104,7 +2022,7 @@ mod tests {
         let npm_proxy = cell(RepositoryFormat::Npm, RepositoryMode::Proxy);
         let failure = accredits(
             &npm_proxy,
-            "hsp111_npm_cli",
+            "hsp111_npm_e2e",
             "npm hosted, and the publish of a package: nothing composed anywhere",
         )
         .expect_err("the suite does not name the modality");
@@ -1152,6 +2070,7 @@ mod tests {
         for cell in matrix.iter_mut() {
             if cell.format == RepositoryFormat::Raw && cell.mode == RepositoryMode::Hosted {
                 cell.evidence = &["Suite With Spaces"];
+                cell.cases = &[];
             }
         }
         let failure = audit(&matrix, RepositoryFormat::declared(), &served_pairs())
@@ -1177,6 +2096,209 @@ mod tests {
         assert!(
             failure.to_string().contains("helm") && failure.to_string().contains("group"),
             "the explanation names the missing cell: {failure}"
+        );
+    }
+
+    /// Control of the composed modalities: a case of the group can never
+    /// accredit the proxy cell. The audit refuses the case whose modality
+    /// is not the cell's, refuses the same concrete case declared for a
+    /// second cell, and the content check refuses a body that does not
+    /// exercise the modality the cell names.
+    #[test]
+    fn a_group_case_cannot_accredit_the_proxy_cell() {
+        let npm_proxy = cell(RepositoryFormat::Npm, RepositoryMode::Proxy);
+        let npm_group = cell(RepositoryFormat::Npm, RepositoryMode::Group);
+        let group_case = npm_group
+            .cases
+            .iter()
+            .find(|case| {
+                case.case == "npm_installs_through_a_group_and_again_offline_from_the_cache"
+            })
+            .expect("the npm group case exists");
+
+        // The lie in data: the group case, declared for the proxy cell
+        // with the modality it really exercises. A forger also adds the
+        // suite to the cell's evidence; the audit refuses the modality
+        // mismatch of the case itself.
+        let mut doctored = npm_proxy;
+        doctored.evidence = &["hsp111_npm_e2e", "hsp111_npm_cli"];
+        let mut lied = vec![*group_case];
+        lied[0].modality = "group";
+        doctored.cases = Box::leak(lied.into_boxed_slice());
+        let failure = audit(&[doctored], RepositoryFormat::declared(), &served_pairs())
+            .expect_err("a group case cannot accredit the proxy cell");
+        assert!(
+            failure.to_string().contains("another modality"),
+            "the explanation names the modality mismatch: {failure}"
+        );
+
+        // The lie that hides the modality: the group case declared for the
+        // proxy cell as if it exercised the proxy. The same concrete case
+        // is already declared for the group cell, and one case accredits
+        // one cell: the audit refuses the reuse.
+        let honest_matrix = matrix();
+        audit(
+            &honest_matrix,
+            RepositoryFormat::declared(),
+            &served_pairs(),
+        )
+        .expect("the honest matrix holds before the doctored one");
+        let mut whole = honest_matrix;
+        for matrix_cell in whole.iter_mut() {
+            if matrix_cell.format == RepositoryFormat::Npm
+                && matrix_cell.mode == RepositoryMode::Proxy
+            {
+                matrix_cell.cases = std::slice::from_ref(group_case);
+            }
+        }
+        let failure = audit(&whole, RepositoryFormat::declared(), &served_pairs())
+            .expect_err("the group case is already the group cell's: one case, one cell");
+        assert!(
+            failure.to_string().contains("two cells"),
+            "the explanation names the reuse: {failure}"
+        );
+
+        // And the machinery refuses a case that belongs to another cell:
+        // verifying the raw group case against the raw proxy cell is not a
+        // declaration this registry makes, and the verifier says so before
+        // a single byte of prose is trusted.
+        let raw_proxy = cell(RepositoryFormat::Raw, RepositoryMode::Proxy);
+        let raw_group = cell(RepositoryFormat::Raw, RepositoryMode::Group);
+        let group_case = *raw_group.cases.first().expect("the raw group case exists");
+        let failure = verify_case(&raw_proxy, &group_case, "")
+            .expect_err("the proxy cell does not declare the group case");
+        assert!(
+            failure.detail.contains("not one the cell"),
+            "the explanation names the undeclared case: {failure}"
+        );
+    }
+
+    /// Control of the observed side: a report that did not run the case,
+    /// or ran it for another build, verifies nothing — whatever the case,
+    /// the cell or the client.
+    #[test]
+    fn a_not_run_or_foreign_build_result_never_verifies() {
+        let cargo_proxy = cell(RepositoryFormat::Cargo, RepositoryMode::Proxy);
+        let case = cargo_proxy
+            .cases
+            .first()
+            .expect("cargo proxy declares a concrete case");
+
+        // No result at all.
+        let verdict = verify_observation(case, None, "b1");
+        assert!(!verdict.is_verified());
+        assert!(
+            verdict
+                .reason()
+                .is_some_and(|reason| reason.contains("no execution result")),
+            "the absence is said: {verdict:?}"
+        );
+
+        // A result for another build: the SHA does not line up.
+        let foreign = CaseObservation {
+            suite: case.suite.to_string(),
+            case: case.case.to_string(),
+            outcome: Outcome::Pass,
+            commit: "another-build".to_string(),
+            client_version: Some("cargo 1.0".to_string()),
+            route: Some("/cargo/proxy/...".to_string()),
+        };
+        let verdict = verify_observation(case, Some(&foreign), "b1");
+        assert!(!verdict.is_verified());
+        assert!(
+            verdict
+                .reason()
+                .is_some_and(|reason| reason.contains("another-build")),
+            "the foreign build is named: {verdict:?}"
+        );
+
+        // A case that was selected but never executed.
+        let not_run = CaseObservation {
+            outcome: Outcome::NotRun,
+            commit: "b1".to_string(),
+            ..foreign.clone()
+        };
+        let verdict = verify_observation(case, Some(&not_run), "b1");
+        assert!(!verdict.is_verified());
+        assert!(
+            verdict
+                .reason()
+                .is_some_and(|reason| reason.contains("NOT_RUN")),
+            "the not-run is said: {verdict:?}"
+        );
+
+        // A failure is a result, and it is not a verification.
+        let failed = CaseObservation {
+            outcome: Outcome::Fail,
+            ..not_run.clone()
+        };
+        assert!(!verify_observation(case, Some(&failed), "b1").is_verified());
+
+        // And the whole cell: one not-run among the cases, and the cell is
+        // not verified.
+        let verdict = verify_cell(&cargo_proxy, &[not_run], "b1");
+        assert!(!verdict.is_verified());
+    }
+
+    /// A result that lines up — the case ran, held, on this exact build —
+    /// verifies, and carries the client version and the route the run
+    /// recorded.
+    #[test]
+    fn a_pass_on_this_build_verifies_with_its_route_and_client_version() {
+        let cargo_proxy = cell(RepositoryFormat::Cargo, RepositoryMode::Proxy);
+        let case = cargo_proxy.cases.first().expect("a declared case");
+        let run = CaseObservation {
+            suite: case.suite.to_string(),
+            case: case.case.to_string(),
+            outcome: Outcome::Pass,
+            commit: "b1".to_string(),
+            client_version: Some("cargo 1.75.0".to_string()),
+            route: Some("/cargo/proxy/remote/crates.io".to_string()),
+        };
+        let verdict = verify_observation(case, Some(&run), "b1");
+        assert!(verdict.is_verified());
+        assert_eq!(verdict.commit(), Some("b1"));
+        let Verification::Verified {
+            client_version,
+            route,
+            ..
+        } = verdict
+        else {
+            panic!("the verdict verifies");
+        };
+        assert_eq!(client_version.as_deref(), Some("cargo 1.75.0"));
+        assert_eq!(route.as_deref(), Some("/cargo/proxy/remote/crates.io"));
+    }
+
+    /// Control of the declaration side: a mention in prose, a file name,
+    /// or a helper that only shares the case's name is not a case. The
+    /// suite on disk must hold the `#[test]` function itself.
+    #[test]
+    fn a_mention_in_prose_is_not_a_case() {
+        let cargo_proxy = cell(RepositoryFormat::Cargo, RepositoryMode::Proxy);
+        let case = cargo_proxy.cases.first().expect("a declared case");
+
+        // A file whose text only mentions the function, without holding
+        // it: no attribute, no body, no case.
+        let prose = format!(
+            "//! The plan names {}::{} and its Command::new of {}.\n\
+             //! The file {} is where it will live some day.\n",
+            case.suite, case.case, case.client, case.suite
+        );
+        let failure =
+            verify_case(&cargo_proxy, case, &prose).expect_err("a mention in prose is not a case");
+        assert!(
+            failure.detail.contains("no test function"),
+            "the explanation says the function is not there: {failure}"
+        );
+
+        // A helper that shares the name but is not a test: no attribute.
+        let helper = format!("fn {}() {{ /* not a test, no attribute */ }}\n", case.case);
+        let failure = verify_case(&cargo_proxy, case, &helper)
+            .expect_err("a function without a test attribute is not a case");
+        assert!(
+            failure.detail.contains("no test function"),
+            "the explanation says the attribute is missing: {failure}"
         );
     }
 }
