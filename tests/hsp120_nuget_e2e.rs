@@ -7,18 +7,31 @@
 //! the protocol cannot do. The proxy and its cache survive without network,
 //! byte for byte: a rewritten nupkg would stop matching its `contentHash`.
 //!
-//! The real client (`dotnet`) is tested in its own file; here the
-//! protocol is spoken the way the client would speak it.
+//! The real client (`dotnet`) is tested in its own file for the hosted mode;
+//! here the protocol is spoken the way the client would speak it, and the
+//! accreditation of the **direct v3 proxy** with the real client lives at the
+//! end of the file: a `dotnet restore` produced by the SDK itself, served by
+//! the proxy from a v3 fixture upstream, a second restore with the client
+//! cache empty and the upstream disconnected, the refusal of client writes,
+//! and the fail-closed verdict when the upstream offers a package whose bytes
+//! do not match the digest it declares.
 
 mod support;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
+use base64::Engine as _;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha512};
+use support::lab::{
+    self, Doc, Expectation, LabCase, Scope, describe_registry_lab, run_registry_lab_case,
+};
 use support::{Answer, Curl, Deployment};
 
 #[test]
@@ -771,4 +784,593 @@ fn the_proxy_caches_the_package_and_survives_without_network() {
     assert_eq!(unknown.status, 503, "{}", text_of(&unknown));
     support::stop(&mut service);
     assert_eq!(upstream.total(), before, "offline toco la red");
+}
+
+// ---------------------------------------------------------------------------
+// The accreditation of the direct v3 proxy with the real client (`dotnet`).
+//
+// A package produced by the SDK itself travels a fake v3 upstream (service
+// index, flat container and registration) through the proxy, in a client
+// whose cache, home and NuGet source are all its own: NuGet.config declares
+// the proxy as the only source in the world. The second restore starts with
+// an empty client cache and a closed upstream port, so the proxy cache is
+// the only thing that can answer. Client writes are refused, and a package
+// whose bytes do not match the digest the upstream declares is withheld
+// before it can reach the client.
+//
+// The outcome of every case is written, with command, client version, digest,
+// state and endpoint, into the report of this suite.
+// ---------------------------------------------------------------------------
+
+const PROXY_REPO: &str = "nuget-proxy";
+const PACKAGE_ID: &str = "Proxied.Pkg";
+const PACKAGE_VERSION: &str = "1.0.0";
+const PACKAGE_LOW: &str = "proxied.pkg";
+
+/// The cases a complete accreditation run executes. A run that does not
+/// reach one of them leaves it `NOT_RUN` in the report, and the report is
+/// never green with a `NOT_RUN` in it.
+const THE_DOTNET_CASES: &[(&str, &str)] = &[
+    (
+        "ac1-dotnet-restores-a-proxied-package-through-the-direct-v3-proxy",
+        "the real dotnet client restores a fixture package through the direct v3 proxy: service index, flat container and registration, and the bytes in the client cache are the bytes the fixture packed",
+    ),
+    (
+        "ac1-a-second-restore-with-empty-client-cache-is-served-by-the-proxy-cache",
+        "with the client cache empty and the upstream port closed, the second restore succeeds from the proxy cache and the upstream sees nothing",
+    ),
+    (
+        "ac2-client-writes-to-the-proxy-are-refused",
+        "dotnet nuget push against the proxy source fails natively: the proxy is not an upload endpoint",
+    ),
+    (
+        "ac2-a-manipulated-package-fails-closed-and-installs-nothing",
+        "a nupkg whose bytes do not match the digest the upstream declares is withheld by the proxy, dotnet restore fails natively and the client cache installs nothing",
+    ),
+];
+
+/// The `dotnet` binary: the `DOTNET` variable first, then the PATH, then
+/// the local installation of the official script.
+fn require_dotnet() -> PathBuf {
+    if let Some(found) = std::env::var_os("DOTNET")
+        .map(PathBuf::from)
+        .filter(|path| path.exists())
+    {
+        return found;
+    }
+    if let Some(paths) = std::env::var_os("PATH")
+        && let Some(found) = std::env::split_paths(&paths)
+            .map(|directory| directory.join("dotnet"))
+            .find(|candidate| candidate.exists())
+    {
+        return found;
+    }
+    let home = std::env::var_os("HOME").map(PathBuf::from).expect("a HOME");
+    let installed = home.join(".local/share/dotnet/dotnet");
+    assert!(
+        installed.exists(),
+        "the .NET SDK is not installed: the real-client accreditation needs `dotnet` in the PATH, at {}, or named by DOTNET",
+        installed.display()
+    );
+    installed
+}
+
+/// The version the client reports, as the report records it.
+fn dotnet_version(dotnet: &Path) -> String {
+    let output = Command::new(dotnet)
+        .arg("--version")
+        .env("DOTNET_NOLOGO", "1")
+        .output()
+        .expect("dotnet runs");
+    assert!(
+        output.status.success(),
+        "dotnet --version failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The `contentHash` of a registration entry: base64 of the SHA512 of the
+/// nupkg, exactly as the NuGet protocol writes it.
+fn content_hash_of(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes))
+}
+
+/// The client's home: every state of the client lives inside the deployment.
+struct DotnetClient {
+    dotnet: PathBuf,
+    root: PathBuf,
+}
+
+impl DotnetClient {
+    /// `dotnet <args...>` in the given directory, with the isolated
+    /// environment: an own HOME, an own CLI home and an own package cache.
+    /// Nothing of the real HOME is read or written.
+    fn run(&self, work: &Path, args: &[&str]) -> Output {
+        let output = self.try_run(work, args);
+        assert!(
+            output.status.success(),
+            "dotnet {}: stdout: {}\nstderr: {}",
+            args.join(" "),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    }
+
+    /// The same, without demanding success: the refusal cases read the
+    /// outcome and decide.
+    fn try_run(&self, work: &Path, args: &[&str]) -> Output {
+        Command::new(&self.dotnet)
+            .current_dir(work)
+            .env("HOME", &self.root)
+            .env("DOTNET_CLI_HOME", &self.root)
+            .env("DOTNET_CLI_TELEMETRY_OPTOUT", "1")
+            .env("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1")
+            .env("DOTNET_NOLOGO", "1")
+            // No daemons inheriting descriptors: MSBuild nodes and
+            // VBCSCompiler outliving the child hold on to the pipe of the
+            // step's output, and the gate transcript never sees the EOF.
+            .env("DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER", "1")
+            .env("MSBUILDDISABLENODEREUSE", "1")
+            .env("UseSharedCompilation", "false")
+            // The client's package cache, in here: an accreditation that
+            // could find the package in the operator's cache would prove
+            // nothing about the proxy.
+            .env("NUGET_PACKAGES", self.root.join("packages"))
+            .args(args)
+            .output()
+            .expect("dotnet runs")
+    }
+
+    /// The nupkg in the client cache of a restored version.
+    fn cached_nupkg(&self) -> PathBuf {
+        self.root
+            .join("packages")
+            .join(PACKAGE_LOW)
+            .join(PACKAGE_VERSION)
+            .join(format!("{PACKAGE_LOW}.{PACKAGE_VERSION}.nupkg"))
+    }
+
+    /// A fresh console project that references the fixture package, with
+    /// the proxy as the only source in the world. A fresh client root is a
+    /// virgin client: empty package cache, empty http cache, empty home.
+    fn restore_project(&self, port: u16, repository: &str, token: &str) {
+        let consumer = self.root.join("consumer");
+        std::fs::create_dir_all(&consumer).expect("the consumer directory");
+        write_only_the_proxy(&consumer, port, repository, token);
+        self.run(&consumer, &["new", "console", "-n", "Consumer", "--force"]);
+        let csproj = consumer.join("Consumer").join("Consumer.csproj");
+        let edited = std::fs::read_to_string(&csproj)
+            .expect("the consumer csproj")
+            .replace(
+                "</Project>",
+                &format!(
+                    "  <ItemGroup>\n    <PackageReference Include=\"{PACKAGE_ID}\" Version=\"{PACKAGE_VERSION}\" />\n  </ItemGroup>\n</Project>"
+                ),
+            );
+        std::fs::write(&csproj, edited).expect("the consumer csproj is rewritten");
+        // The restore takes the config from the parent: copy it into the project.
+        write_only_the_proxy(&consumer.join("Consumer"), port, repository, token);
+    }
+
+    /// A fresh classlib packed by the SDK: the fixture package bytes a real
+    /// toolchain produces, not a handcrafted zip.
+    fn pack_the_fixture(&self) -> Vec<u8> {
+        let proj = self.root.join("src");
+        std::fs::create_dir_all(&proj).expect("the project directory");
+        self.run(&proj, &["new", "classlib", "-n", "Fixture", "--force"]);
+        let csproj = proj.join("Fixture").join("Fixture.csproj");
+        let edited = std::fs::read_to_string(&csproj)
+            .expect("the csproj")
+            .replace(
+                "</PropertyGroup>",
+                &format!(
+                    "    <PackageId>{PACKAGE_ID}</PackageId>\n    <Version>{PACKAGE_VERSION}</Version>\n    <Authors>Hodei</Authors>\n  </PropertyGroup>"
+                ),
+            );
+        std::fs::write(&csproj, edited).expect("the csproj is rewritten");
+        self.run(
+            &proj.join("Fixture"),
+            &["pack", "-c", "Release", "-p:UseSharedCompilation=false"],
+        );
+        let found: Vec<PathBuf> = std::fs::read_dir(proj.join("Fixture").join("bin/Release"))
+            .expect("the pack output")
+            .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+            .filter(|path| path.extension().is_some_and(|why| why == "nupkg"))
+            .collect();
+        assert_eq!(found.len(), 1, "pack did not leave exactly one nupkg");
+        std::fs::read(&found[0]).expect("the packed nupkg")
+    }
+}
+
+/// The NuGet.config that makes the proxy **the only source in the world**:
+/// `<clear/>` is the proof that what the client downloaded came from Hodei
+/// and not from any other feed. The credentials travel as Basic
+/// `user:key`, with the key as the password.
+fn write_only_the_proxy(directory: &Path, port: u16, repository: &str, token: &str) {
+    std::fs::write(
+        directory.join("NuGet.config"),
+        format!(
+            r#"<configuration>
+  <packageSources>
+    <clear />
+    <add key="hodei" value="http://127.0.0.1:{port}/nuget/{repository}/v3/index.json" allowInsecureConnections="true" />
+  </packageSources>
+  <packageSourceCredentials>
+    <hodei>
+      <add key="Username" value="hodei" />
+      <add key="ClearTextPassword" value="{token}" />
+    </hodei>
+  </packageSourceCredentials>
+</configuration>
+"#
+        ),
+    )
+    .expect("the nuget config");
+}
+
+/// The fake v3 upstream of the accreditation: a service index with absolute
+/// addresses, a flat container and a registration page whose `contentHash`
+/// is the hash of the delivered bytes, in the shape the protocol asks for.
+///
+/// `declared_nupkg_sha256` overrides what the upstream **declares** for the
+/// nupkg (`X-Checksum-Sha256`): the tamper case declares the digest of the
+/// honest bytes and delivers other ones. The metadata documents always
+/// declare their own honest digest, so that a demanding policy only
+/// trips on what was really manipulated.
+fn install_the_v3_fixture(
+    upstream: &lab::Upstream,
+    nupkg: &[u8],
+    declared_nupkg_sha256: Option<&str>,
+) {
+    let base = format!("http://127.0.0.1:{}/", upstream.port());
+    let with_digest = |path: &str, body: Vec<u8>| {
+        let hex = sha256_hex(&body);
+        upstream.put_doc(path, Doc::new(&body).with_declared_sha256(&hex));
+    };
+
+    let index = json!({
+        "version": "3.0.0",
+        "resources": [
+            {"@id": format!("{base}flatcontainer/"), "@type": "PackageBaseAddress/3.0.0"},
+            {"@id": format!("{base}registrations/"), "@type": "RegistrationsBaseUrl/3.6.0"},
+        ],
+    });
+    with_digest("v3/index.json", index.to_string().into_bytes());
+
+    let versions = json!({"count": 1, "versions": [PACKAGE_VERSION]});
+    with_digest(
+        &format!("flatcontainer/{PACKAGE_LOW}/index.json"),
+        versions.to_string().into_bytes(),
+    );
+
+    let nupkg_path = format!(
+        "flatcontainer/{PACKAGE_LOW}/{PACKAGE_VERSION}/{PACKAGE_LOW}.{PACKAGE_VERSION}.nupkg"
+    );
+    let mut nupkg_doc = Doc::new(nupkg);
+    let declared = declared_nupkg_sha256.map_or_else(|| sha256_hex(nupkg), str::to_string);
+    nupkg_doc = nupkg_doc.with_declared_sha256(&declared);
+    upstream.put_doc(&nupkg_path, nupkg_doc);
+
+    // The package content is named relative to the feed: whatever the client
+    // resolves it against, the download address of a v3 source is the flat
+    // container the proxy advertises, and the identity travels in the
+    // catalog entry with the hash of the delivered bytes.
+    let registration = json!({
+        "@id": format!("{base}registrations/{PACKAGE_LOW}/index.json"),
+        "count": 1,
+        "commitId": "fixture-0000",
+        "items": [{
+            "@id": format!("{base}registrations/{PACKAGE_LOW}/{PACKAGE_VERSION}.json"),
+            "lower": PACKAGE_VERSION,
+            "upper": PACKAGE_VERSION,
+            "commitId": "fixture-0000",
+            "items": [{
+                "catalogEntry": {
+                    "id": PACKAGE_ID,
+                    "version": PACKAGE_VERSION,
+                    "authors": "Hodei",
+                    "description": "the fixture package of the proxy accreditation",
+                    "listed": true,
+                    "packageStatus": "validated",
+                    "contentHash": content_hash_of(nupkg),
+                },
+                "packageContent": format!("flatcontainer/{PACKAGE_LOW}/{PACKAGE_VERSION}/{PACKAGE_LOW}.{PACKAGE_VERSION}.nupkg"),
+            }],
+        }],
+    });
+    with_digest(
+        &format!("registrations/{PACKAGE_LOW}/index.json"),
+        registration.to_string().into_bytes(),
+    );
+}
+
+/// The proxy configuration of the lab upstream, as a repository setting.
+fn proxy_of(upstream: &lab::Upstream, demanding_checksum: bool) -> Value {
+    json!({
+        "upstream": {
+            "id": "fixture",
+            "url": format!("http://127.0.0.1:{}/v3/index.json", upstream.port()),
+            "scopes": ["/"],
+            "max_bytes": 1_048_576,
+            "require_checksum": demanding_checksum,
+        },
+    })
+}
+
+/// The lab case runner of the accreditation: declares the complete case
+/// list (a case a run does not reach stays `NOT_RUN`) and the limits of
+/// what the report certifies.
+fn an_accreditation_case(
+    case: (&'static str, &'static str),
+    expectation: Expectation,
+    body: impl FnOnce() -> LabCase,
+) {
+    describe_registry_lab(
+        "Acreditacion del proxy NuGet v3 directo con el cliente real dotnet",
+        &[
+            "- **Un upstream local, no una distribucion real.** El upstream es el fixture v3 del laboratorio (service index, flat container y registro en `127.0.0.1`); lo acreditado es el camino del proxy directo con un upstream v3, no la red de `api.nuget.org`.",
+            "- **El cliente es real.** `dotnet` del SDK oficial crea, empaqueta, restaura y publica; su cache (`NUGET_PACKAGES`), su HOME y su NuGet.config viven dentro del despliegue: la verificacion de bytes y hashes es la del propio cliente, no la del arnes.",
+            "- **La integridad exigida al upstream.** El caso de manipulacion exige checksum declarado (`require_checksum`): el upstream entrega bytes que no corresponden al digest que declara, y el proxy debe retenerlos antes de servirlos.",
+        ],
+    );
+    run_registry_lab_case(
+        THE_DOTNET_CASES,
+        case.0,
+        case.1,
+        Scope::Product,
+        expectation,
+        body,
+    );
+}
+
+/// What a `dotnet` invocation says, for the cause of a refusal.
+fn the_output_of(output: &Output) -> String {
+    format!(
+        "exit: {:?}\nstdout: {}\nstderr: {}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    )
+}
+
+/// The full positive recorrido: pack, restore through the direct proxy,
+/// restore again with an empty client cache and the upstream closed, and
+/// the refusal of a client write.
+#[test]
+fn the_real_dotnet_client_restores_through_the_proxy_and_the_cache_serves_the_second_client() {
+    let dotnet = require_dotnet();
+    let version = dotnet_version(&dotnet);
+    let upstream = lab::Upstream::start();
+    let deployment = Deployment::new();
+    deployment.seed_nuget_proxies(&[(PROXY_REPO, proxy_of(&upstream, false))]);
+    let token = support::token(support::FIRST_ACCOUNT, "alice");
+    let allowed = format!("127.0.0.1:{};private;http", upstream.port());
+    let service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    // The fixture package: packed by the SDK itself, published into the
+    // upstream of the lab, never into the proxy.
+    let packer = DotnetClient {
+        dotnet: dotnet.clone(),
+        root: deployment.directory.path().join("dotnet-fixture"),
+    };
+    let nupkg = packer.pack_the_fixture();
+    install_the_v3_fixture(&upstream, &nupkg, None);
+    let packed_sha256 = sha256_hex(&nupkg);
+    let endpoint = format!("http://127.0.0.1:{port}/nuget/{PROXY_REPO}/v3/index.json");
+
+    // 1. The first restore, through the direct proxy.
+    let first = DotnetClient {
+        dotnet: dotnet.clone(),
+        root: deployment.directory.path().join("dotnet-first"),
+    };
+    an_accreditation_case(THE_DOTNET_CASES[0], Expectation::Succeeds, || {
+        let case = LabCase::new(THE_DOTNET_CASES[0].0, THE_DOTNET_CASES[0].1)
+                .command(&format!(
+                    "dotnet {version} new console + add PackageReference {PACKAGE_ID}/{PACKAGE_VERSION} + dotnet restore (NuGet.config: {endpoint} as the only source)"
+                ))
+                .origin(&endpoint);
+        let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            first.restore_project(port, PROXY_REPO, &token);
+            first.run(&first.root.join("consumer/Consumer"), &["restore"]);
+        }));
+        if let Err(panic) = output {
+            return case.failed(format!("the restore failed: {panic:?}"));
+        }
+        let cached = first.cached_nupkg();
+        if !cached.exists() {
+            return case.failed("the client cache holds no restored package");
+        }
+        let bytes = std::fs::read(&cached).expect("the cached nupkg");
+        let sha = sha256_hex(&bytes);
+        if sha != packed_sha256 {
+            return case.failed(format!(
+                "the cached bytes are not the packed ones: {sha} != {packed_sha256}"
+            ));
+        }
+        let fetched = upstream.hits(&format!(
+            "flatcontainer/{PACKAGE_LOW}/{PACKAGE_VERSION}/{PACKAGE_LOW}.{PACKAGE_VERSION}.nupkg"
+        ));
+        if fetched != 1 {
+            return case.failed(format!(
+                "the proxy fetched the package {fetched} times for one restore"
+            ));
+        }
+        case.sha256(&sha).passed()
+    });
+
+    // 2. The second restore: a virgin client, and the upstream port closed.
+    //    Only the proxy cache can answer.
+    let second = DotnetClient {
+        dotnet: dotnet.clone(),
+        root: deployment.directory.path().join("dotnet-second"),
+    };
+    an_accreditation_case(THE_DOTNET_CASES[1], Expectation::Succeeds, || {
+        let before = upstream.total();
+        upstream.disconnect();
+        if upstream.accepts_connections() {
+            return LabCase::new(THE_DOTNET_CASES[1].0, THE_DOTNET_CASES[1].1)
+                .failed("the upstream port is still open");
+        }
+        let case = LabCase::new(THE_DOTNET_CASES[1].0, THE_DOTNET_CASES[1].1)
+                .command(&format!(
+                    "dotnet {version} restore with an empty client cache (fresh HOME, fresh NUGET_PACKAGES) while the upstream port is closed"
+                ))
+                .origin(&endpoint);
+        let output = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            second.restore_project(port, PROXY_REPO, &token);
+            second.run(&second.root.join("consumer/Consumer"), &["restore"]);
+        }));
+        if let Err(panic) = output {
+            return case.failed(format!("the restore failed: {panic:?}"));
+        }
+        if upstream.total() != before {
+            return case.failed(format!(
+                "the closed upstream saw {} requests",
+                upstream.total() - before
+            ));
+        }
+        let cached = second.cached_nupkg();
+        if !cached.exists() {
+            return case.failed("the second client cache holds no restored package");
+        }
+        let bytes = std::fs::read(&cached).expect("the cached nupkg");
+        let sha = sha256_hex(&bytes);
+        if sha != packed_sha256 {
+            return case.failed(format!(
+                "the cache-served bytes are not the packed ones: {sha} != {packed_sha256}"
+            ));
+        }
+        case.sha256(&sha).passed()
+    });
+
+    // 3. A client write against the proxy source: refused, natively.
+    an_accreditation_case(THE_DOTNET_CASES[2], Expectation::Refused, || {
+        let case = LabCase::new(THE_DOTNET_CASES[2].0, THE_DOTNET_CASES[2].1)
+            .command(&format!(
+                "dotnet {version} nuget push <fixture.nupkg> --source hodei against {endpoint}"
+            ))
+            .origin(&endpoint);
+        // The push talks to the source named in the config: the proxy
+        // is the only source the client knows.
+        write_only_the_proxy(&packer.root.join("src"), port, PROXY_REPO, &token);
+        let packed = packer
+            .root
+            .join("src/Fixture/bin/Release")
+            .join(format!("{PACKAGE_ID}.{PACKAGE_VERSION}.nupkg"));
+        let output = packer.try_run(
+            &packer.root.join("src"),
+            &[
+                "nuget",
+                "push",
+                packed.to_str().expect("a path"),
+                "--source",
+                "hodei",
+            ],
+        );
+        if output.status.success() {
+            return case.failed("the proxy accepted a client write");
+        }
+        let said = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        if !said.contains("405") {
+            return LabCase::new(THE_DOTNET_CASES[2].0, THE_DOTNET_CASES[2].1).failed(format!(
+                "the refusal does not name the method: {}",
+                the_output_of(&output)
+            ));
+        }
+        case.refused(format!(
+            "the client saw the refusal of the proxy: {}",
+            the_output_of(&output)
+        ))
+    });
+}
+
+/// The decisive negative: the upstream declares the digest of the honest
+/// package and delivers manipulated bytes. The proxy withholds them before
+/// serving, the restore fails natively and the client cache installs
+/// nothing.
+#[test]
+fn a_manipulated_package_is_withheld_by_the_proxy_and_the_client_installs_nothing() {
+    let dotnet = require_dotnet();
+    let version = dotnet_version(&dotnet);
+    let upstream = lab::Upstream::start();
+    let deployment = Deployment::new();
+    deployment.seed_nuget_proxies(&[("nuget-tampered", proxy_of(&upstream, true))]);
+    let token = support::token(support::FIRST_ACCOUNT, "alice");
+    let allowed = format!("127.0.0.1:{};private;http", upstream.port());
+    let service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    let packer = DotnetClient {
+        dotnet: dotnet.clone(),
+        root: deployment.directory.path().join("dotnet-fixture"),
+    };
+    let nupkg = packer.pack_the_fixture();
+    // The manipulation: the identity stays, the bytes change, and the
+    // digest the upstream declares keeps naming the honest package.
+    let manipulated = nupkg_declaring_tagged(PACKAGE_ID, PACKAGE_VERSION, "tampered-content");
+    assert_ne!(manipulated, nupkg, "the manipulation changed nothing");
+    install_the_v3_fixture(&upstream, &manipulated, Some(&sha256_hex(&nupkg)));
+    let endpoint = format!("http://127.0.0.1:{port}/nuget/nuget-tampered/v3/index.json");
+
+    let client = DotnetClient {
+        dotnet,
+        root: deployment.directory.path().join("dotnet-victim"),
+    };
+    an_accreditation_case(THE_DOTNET_CASES[3], Expectation::Refused, || {
+        let case = LabCase::new(THE_DOTNET_CASES[3].0, THE_DOTNET_CASES[3].1)
+                .command(&format!(
+                    "dotnet {version} restore of {PACKAGE_ID}/{PACKAGE_VERSION} whose delivered bytes do not match the digest the upstream declares (require_checksum on the proxy)"
+                ))
+                .origin(&endpoint);
+        client.restore_project(port, "nuget-tampered", &token);
+        let restore = client.try_run(&client.root.join("consumer/Consumer"), &["restore"]);
+        if restore.status.success() {
+            return case.failed(format!(
+                "the restore succeeded with manipulated content:\n{}",
+                the_output_of(&restore)
+            ));
+        }
+        let installed = client.cached_nupkg();
+        if installed.exists() {
+            return case.failed("the manipulated package was installed in the client cache");
+        }
+        // At the protocol level: the proxy is the one that refuses, and
+        // what it withheld is not served afterwards either.
+        let refused = call(
+            port,
+            "GET",
+            &format!(
+                "/nuget/nuget-tampered/flatcontainer/{PACKAGE_LOW}/{PACKAGE_VERSION}/{PACKAGE_LOW}.{PACKAGE_VERSION}.nupkg"
+            ),
+            &token,
+            None,
+        );
+        if refused.status != 502 {
+            return case.failed(format!(
+                "the proxy answered {} to the manipulated package: {}",
+                refused.status,
+                text_of(&refused)
+            ));
+        }
+        case.refused(format!(
+            "the proxy withheld the content (502: {}) and the client saw a native failure:\n{}",
+            text_of(&refused),
+            the_output_of(&restore)
+        ))
+    });
 }
