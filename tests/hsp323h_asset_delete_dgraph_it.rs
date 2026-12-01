@@ -923,3 +923,112 @@ async fn more_versions_than_the_bound_are_removed_by_repeating_the_request() {
     let (_, body) = delete(&v, &alice(), "reg", "lib/x.bin").await;
     assert_eq!(json_of(&body)["deleted"], false);
 }
+
+#[tokio::test]
+async fn hsp344_package_key_delete_is_independent_of_distractor_corpus_and_never_truncates() {
+    // Cap deliberately much smaller than the distractor corpus: with the old
+    // `func: eq(version.repository, ...), first: cap` query, `first: 4` would
+    // truncate before reaching `target-pkg` and orphan its version.
+    let Some(v) = mount_with(Some(4)).await else {
+        return;
+    };
+    seed(&v, ACCOUNT, "reg", json!({})).await;
+
+    const DISTRACTORS: usize = 200;
+    for i in 0..DISTRACTORS {
+        let path = format!("distractor-{i:04}/1.0.0.bin");
+        let payload = format!("distractor-payload-{i:04}");
+        upload(&v, "reg", &alice(), &path, payload.as_bytes()).await;
+    }
+
+    // Publish the target package with two assets sharing the same package_name
+    // (`target-pkg`) so deleting the first asset must preserve the version,
+    // and deleting the last asset must remove it even with 200 distractors >> cap.
+    let bytes_a = b"hsp344-target-asset-a";
+    let bytes_b = b"hsp344-target-asset-b";
+    let digest_a = v.cas.put(bytes_a).await.expect("put blob a in CAS");
+    let digest_b = v.cas.put(bytes_b).await.expect("put blob b in CAS");
+    for (path, version, digest, len, corr) in [
+        (
+            "target/a.bin",
+            "1.0.0",
+            digest_a,
+            bytes_a.len() as u64,
+            "hsp344-a",
+        ),
+        (
+            "target/b.bin",
+            "2.0.0",
+            digest_b,
+            bytes_b.len() as u64,
+            "hsp344-b",
+        ),
+    ] {
+        v.store
+            .publish(
+                ACCOUNT,
+                Publication {
+                    repository: "reg".into(),
+                    asset_path: path.into(),
+                    coordinates: PackageCoordinates {
+                        package_name: "target-pkg".into(),
+                        package_version: version.into(),
+                    },
+                    digest,
+                    size_bytes: len,
+                    tags: Vec::new(),
+                    actor: "alice".into(),
+                    correlation_id: corr.into(),
+                    overwrite: false,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("target asset publication must succeed");
+    }
+
+    // Deleting the intermediate asset must preserve the sibling asset and the
+    // package version.
+    let (status_del_a, body_del_a) = delete(&v, &alice(), "reg", "target/a.bin").await;
+    assert_eq!(status_del_a, StatusCode::OK);
+    let del_a = json_of(&body_del_a);
+    assert_eq!(del_a["deleted"], true);
+    assert_eq!(del_a["versions_removed"], 0);
+
+    // Sibling asset is still readable.
+    let (status_get_b, _) = download(&v, &alice(), "reg", "target/b.bin").await;
+    assert_eq!(status_get_b, StatusCode::OK);
+
+    // Deleting the LAST asset of the package must remove its version even with
+    // 200 distractors >> cap (4) in the same repository.
+    let (status_del_b, body_del_b) = delete(&v, &alice(), "reg", "target/b.bin").await;
+    assert_eq!(status_del_b, StatusCode::OK);
+    let del_b = json_of(&body_del_b);
+    assert_eq!(del_b["deleted"], true);
+    assert_eq!(
+        del_b["versions_removed"], 2,
+        "last asset deletion must remove both package versions without truncation"
+    );
+
+    // Distractor corpus remains intact.
+    let distractor_probe = v
+        .store
+        .asset(ACCOUNT, "reg", "distractor-0000/1.0.0.bin")
+        .await
+        .expect("distractor asset must remain intact");
+    assert_eq!(
+        distractor_probe.coordinates.package_name,
+        "distractor-0000/1.0.0.bin"
+    );
+
+    // Audit recorded both deletions.
+    let delete_events = results_of(&v)
+        .iter()
+        .filter(|r| **r == AuditResult::Allowed)
+        .count();
+    assert!(
+        delete_events >= 2,
+        "expected at least 2 allowed delete audit events, got {delete_events}"
+    );
+}
