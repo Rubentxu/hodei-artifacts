@@ -57,6 +57,28 @@
 // necesitan un solo hilo. Duplicaría la cobertura en cada ejecución sin
 // estar en el camino de la entrega.
 
+// Execution mode:
+//   full      default mode for transversal changes, releases, and full CI certification
+//   selective local blast-radius mode delegating to scripts/test-affected.sh (fail-closed)
+val pipelineMode =
+    when ((System.getenv("HODEI_PIPELINE_MODE") ?: "full").trim().lowercase()) {
+        "selective" -> "selective"
+        else -> "full"
+    }
+val pipelineBase = (System.getenv("HODEI_PIPELINE_BASE") ?: "main").trim().ifEmpty { "main" }
+
+fun measureCmd(
+    stage: String,
+    phase: String,
+    command: String,
+    skipStatusFile: String? = null,
+    reportsDir: String = "target/reports",
+    scriptPath: String = "scripts/test-cost-history.py",
+): String {
+    val skipFlag = if (skipStatusFile != null) " --skip-status-file '$skipStatusFile'" else ""
+    return "python3 $scriptPath measure --out-dir $reportsDir --stage '$stage' --phase $phase$skipFlag -- $command"
+}
+
 pipeline {
     stages {
         // The history needs a real start: this stamp is where the duration
@@ -67,113 +89,141 @@ pipeline {
         stage("start (test cost history)") {
             timestamps {
                 sh("mkdir -p target/reports/runs")
-                sh("python3 scripts/test-cost-history.py pipeline-start --out-dir target/reports")
+                sh("python3 scripts/test-cost-history.py pipeline-start --out-dir target/reports --suite 'pipeline:$pipelineMode'")
             }
         }
 
-        stage("validate (format, lint and build)") {
-            timestamps {
-                sh("cargo fmt --all -- --check")
-                sh("cargo clippy --workspace --all-targets -- -D warnings")
-                sh("cargo build --workspace")
+        if (pipelineMode == "selective") {
+            stage("selective (affected blast radius)") {
+                timestamps {
+                    // Local selective mode: computes blast radius via scripts/test-affected.py,
+                    // escalates fail-closed on global or unclassified changes, deduplicates
+                    // targets, and records compile/link/execution phases plus NOT_RUN skips.
+                    sh(
+                        measureCmd(
+                            "selective (affected blast radius)",
+                            "execution",
+                            "bash scripts/test-affected.sh $pipelineBase",
+                        )
+                    )
+                }
             }
-        }
+        } else {
+            stage("validate (format, lint and build)") {
+                timestamps {
+                    // Separate setup (fmt) and compile/build phases once for the workspace:
+                    // compiling all workspace test binaries here with --no-run avoids
+                    // repeated cargo graph/linking work across downstream test stages.
+                    sh(measureCmd("validate:fmt", "setup", "cargo fmt --all -- --check"))
+                    sh(measureCmd("validate:clippy", "compile", "cargo clippy --workspace --all-targets -- -D warnings"))
+                    sh(measureCmd("validate:build", "compile", "cargo build --workspace"))
+                    sh(measureCmd("validate:compile-tests", "compile", "cargo test --no-run --workspace"))
+                }
+            }
 
-        stage("contract (openapi)") {
-            timestamps {
-                // El contrato de la API es producto: quien lo edita y el
-                // gate tienen que ver las mismas reglas (redocly.yaml), y
-                // el bundle versionado tiene que estar en sincronía con
-                // las fuentes modulares. La comprobación vive en un script
-                // porque encadena lint, bundle y deriva con códigos de
-                // salida propios.
-                sh("bash scripts/check-openapi.sh")
+            stage("fast (unit and contract)") {
+                // Only strictly isolated fixtures/tools without shared state, containers,
+                // or ports run in parallel. All Rust targets are pre-compiled in validate.
+                parallel {
+                    branch("rust-fast-unit-and-contract") {
+                        sh(
+                            measureCmd(
+                                "fast (unit and contract)",
+                                "execution",
+                                "cargo test --workspace --lib --bins " + listOf(
+                                    "--test authorization_isolation",
+                                    "--test hsp314_cedar_artifact_schema",
+                                    "--test hsp314_no_embedded_engine_sbom",
+                                    "--test outbox_flow",
+                                    "--test planned_isolation",
+                                    "--test architecture_fitness",
+                                    "--test capsule_contract",
+                                    "--test trust_policy_contract",
+                                    "--test risk_contract",
+                                    "--test reachability_contract",
+                                    "--test reactive_contract",
+                                    "--test simulation_contract",
+                                    "--test base_contract",
+                                    "--test hsp92_result_contract",
+                                    "--test hsp92_conformance",
+                                    "--test investigator_contract",
+                                    "--test deterministic_contract",
+                                    "--test freshness_contract",
+                                    "--test hub_contract",
+                                    "--test m9_uat",
+                                    "--test har01_cas_contract",
+                                    "--test hsp104_reclaim_contract",
+                                    "--test ci_suites",
+                                    "--test compose_smoke_contract",
+                                    "--test test_affected_selection",
+                                    "--test evidence_contract",
+                                    "--test graph_projection",
+                                    "--test ledger_metrics",
+                                    "--test hrn_migration",
+                                    "--test hrn_parity",
+                                    "--test module_tree",
+                                    "--test scale_model",
+                                    "--test standards_contract",
+                                    "--test hsp93_counterfactual",
+                                    "--test hsp116_parity_suite",
+                                    "--test hsp123_migration_pure",
+                                    "--test hsp124_quota_pure",
+                                    "--test hsp134_risk_facts",
+                                    // HSP-321 tramo j (HSP-152): exchange OIDC de trusted publishers contra un emisor falso en proceso.
+                                    "--test hsp321j_publishers_exchange",
+                                ).joinToString(" "),
+                            )
+                        )
+                    }
+                    branch("contract (openapi)") {
+                        // Isolated API contract check (redocly lint + bundle sync).
+                        sh(measureCmd("contract (openapi)", "setup", "bash scripts/check-openapi.sh"))
+                    }
+                    branch("scripts (python contracts)") {
+                        // Isolated Python planner and test-cost-history contract tests.
+                        sh(
+                            measureCmd(
+                                "scripts (python contracts)",
+                                "execution",
+                                "python3 -m unittest discover -s scripts -p 'test_*.py'",
+                            )
+                        )
+                    }
+                }
             }
-        }
 
-        stage("fast (unit and contract)") {
-            timestamps {
-                sh(
-                    "cargo test --workspace --lib --bins " + listOf(
-                        "--test authorization_isolation",
-                        "--test hsp314_cedar_artifact_schema",
-                        "--test hsp314_no_embedded_engine_sbom",
-                        "--test outbox_flow",
-                        "--test planned_isolation",
-                        "--test architecture_fitness",
-                        "--test capsule_contract",
-                        "--test trust_policy_contract",
-                        "--test risk_contract",
-                        "--test reachability_contract",
-                        "--test reactive_contract",
-                        "--test simulation_contract",
-                        "--test base_contract",
-                        "--test hsp92_result_contract",
-                        "--test hsp92_conformance",
-                        "--test investigator_contract",
-                        "--test deterministic_contract",
-                        "--test freshness_contract",
-                        "--test hub_contract",
-                        "--test m9_uat",
-                        "--test har01_cas_contract",
-                        "--test hsp104_reclaim_contract",
-                        "--test ci_suites",
-                        "--test compose_smoke_contract",
-                        "--test test_affected_selection",
-                        "--test evidence_contract",
-                        "--test graph_projection",
-                        "--test ledger_metrics",
-                        "--test hrn_migration",
-                        "--test hrn_parity",
-                        "--test module_tree",
-                        "--test scale_model",
-                        "--test standards_contract",
-                        "--test hsp93_counterfactual",
-                        "--test hsp116_parity_suite",
-                        "--test hsp123_migration_pure",
-                        "--test hsp124_quota_pure",
-                        "--test hsp134_risk_facts",
-                        // HSP-321 tramo j (HSP-152): exchange OIDC de trusted publishers contra un emisor falso en proceso.
-                        "--test hsp321j_publishers_exchange",
-                    ).joinToString(" ")
-                )
+            stage("fast doctests") {
+                timestamps {
+                    sh(measureCmd("fast doctests", "execution", "cargo test --workspace --doc"))
+                }
             }
-        }
 
-        stage("scripts (python contracts)") {
-            timestamps {
-                // The test cost history and the planner of `test-affected`
-                // are scripts, not crates: nothing else runs their tests.
-                sh("python3 -m unittest discover -s scripts -p 'test_*.py'")
+            stage("integration (database)") {
+                timestamps {
+                    // Isolated in-process suites without Dgraph/Podman/shared ports:
+                    // binaries are pre-compiled in validate and run with default thread parallelism.
+                    sh(
+                        measureCmd(
+                            "integration (database)",
+                            "execution",
+                            "cargo test --workspace " + listOf(
+                                "--test dgraph_profile_failclosed",
+                                "--test backend_selection_failclosed",
+                                "--test hsp104_gc_service",
+                                "--test hsp174_gc_census_cache",
+                                "--test hsp192_gc_coordinated_pass",
+                                "--test hsp210_idempotent_import",
+                                "--test hsp211_projection_reconcile",
+                                "--test hsp212_cutover_rehearsal",
+                                "--test hsp166_dataset",
+                                "--test intelligence_oracle",
+                                "--test slsa_contract",
+                                "--test trust_chain_contract",
+                            ).joinToString(" "),
+                        )
+                    )
+                }
             }
-        }
-
-        stage("fast doctests") {
-            timestamps {
-                sh("cargo test --workspace --doc")
-            }
-        }
-
-        stage("integration (database)") {
-            timestamps {
-                sh(
-                    "cargo test --workspace " + listOf(
-                        "--test dgraph_profile_failclosed",
-                        "--test backend_selection_failclosed",
-                        "--test hsp104_gc_service",
-                        "--test hsp174_gc_census_cache",
-                        "--test hsp192_gc_coordinated_pass",
-                        "--test hsp210_idempotent_import",
-                        "--test hsp211_projection_reconcile",
-                        "--test hsp212_cutover_rehearsal",
-                        "--test hsp166_dataset",
-                        "--test intelligence_oracle",
-                        "--test slsa_contract",
-                        "--test trust_chain_contract",
-                    ).joinToString(" ")
-                )
-            }
-        }
 
         // Los `*_it` de Dgraph de las slices HSP-187 a HSP-220 (HSP-209 y
         // HSP-192 siguen en su sitio de "integration (database)"). Cada
@@ -185,9 +235,16 @@ pipeline {
         // leen por membresia sobre el alpha compartido.
         stage("integration (dgraph)") {
             timestamps {
-                sh("bash scripts/dgraph-it-gate.sh")
-                sh(
-                    "cargo test --workspace " + listOf(
+                lock(
+                    resource = "dgraph-alpha",
+                    reason = "exclusive Dgraph Zero+Alpha instance and shared ACL namespaces",
+                ) {
+                    sh("bash scripts/dgraph-it-gate.sh")
+                    sh(
+                        measureCmd(
+                            "integration (dgraph):core",
+                            "execution",
+                            "cargo test --workspace " + listOf(
                         "--test hsp189_dgraph_graph_it",
                         "--test hsp189_upsert_probe_it",
                         // HSP-334: the guard's retry budget carries a full thundering herd
@@ -288,16 +345,21 @@ pipeline {
                         "--test production_auth",
                         "--test bootstrap_integration",
                         "--test hsp314_p2_graph_schema",
-                    ).joinToString(" ") + " -- --test-threads=1"
-                )
+                    ).joinToString(" ") + " -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // HSP-314 F4 S2a: las suites de comportamiento migradas al harness del
                 // perfil de grafo (tests/support/graph_profile.rs): el binario (o el
                 // `bootstrap` en proceso) arranca sobre `RUN_MODE=dgraph` y cada despliegue
                 // crea y borra su propio namespace ACL del alpha. Sin
                 // HODEI_GRAPH_IT_ENDPOINT (+ _USER/_PASSWORD/_ADMIN) se saltan a si mismas
                 // (exit 0) y el gate de arriba declara NOT_RUN.
-                sh(
-                    "cargo test --workspace " + listOf(
+                    sh(
+                        measureCmd(
+                            "integration (dgraph):behavior",
+                            "execution",
+                            "cargo test --workspace " + listOf(
                         // HSP-314 F4 S7: the four suites that used to seed the embedded
                         // engine now deploy their own namespace on the graph profile.
                         "--test audit_events",
@@ -330,8 +392,10 @@ pipeline {
                         "--test hsp237_graph_readiness",
                         "--test iam_audit",
                         "--test playground_isolation",
-                    ).joinToString(" ") + " -- --test-threads=1"
-                )
+                    ).joinToString(" ") + " -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // HSP-314 F4 S2c-seed: las suites que sembraban el motor embebido,
                 // ahora sembradas por el catalogo real de Dgraph (tests/support/
                 // graph_profile.rs, graph_risk.rs). Hugging Face y formatos
@@ -339,8 +403,11 @@ pipeline {
                 // cortado en caliente (HSP-237), marcas de las politicas IAM, las
                 // consultas de investigacion y la frescura del ledger, y los hechos
                 // de riesgo y el ciclo CVE sobre el ledger de deltas de Dgraph.
-                sh(
-                    "cargo test --workspace " + listOf(
+                    sh(
+                        measureCmd(
+                            "integration (dgraph):seeded",
+                            "execution",
+                            "cargo test --workspace " + listOf(
                         "--test hsp218_hf_client",
                         "--test hsp297_format_prefixes",
                         "--test hsp297_trusted_listings",
@@ -351,19 +418,31 @@ pipeline {
                         "--test hsp89_investigation_freshness",
                         "--test hsp134_risk_facts_e2e",
                         "--test hsp137_ciclo_cve_e2e",
-                    ).joinToString(" ") + " -- --test-threads=1"
-                )
+                    ).joinToString(" ") + " -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // El arranque con S3 inalcanzable y el GC fenced: el barrido
                 // coordinado borra con If-Match, y LocalStack no implementa el
                 // DELETE condicional (501), asi que la suite levanta RustFS fijado
                 // por digest (HSP138_S3_CONTAINER pone el nombre del contenedor).
-                sh("cargo test --workspace --test hsp138_s3_arranque_e2e -- --test-threads=1")
+                    sh(
+                        measureCmd(
+                            "integration (dgraph):s3-fenced-gc",
+                            "execution",
+                            "cargo test --workspace --test hsp138_s3_arranque_e2e -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // HSP-314 F4 S2b (lote A): el binario real sobre el perfil de grafo con
                 // los clientes de cada formato. Varios comandos para acotar el tiempo
                 // de cada uno (un namespace por despliegue: 1-3 s de alta).
                 // Maven, npm, PyPI, trust, proxy y migracion.
-                sh(
-                    "cargo test --workspace " + listOf(
+                    sh(
+                        measureCmd(
+                            "integration (dgraph):formats-a",
+                            "execution",
+                            "cargo test --workspace " + listOf(
                         "--test hsp105_trust_e2e",
                         "--test hsp106_proxy_e2e",
                         "--test hsp109_maven_cli",
@@ -375,14 +454,19 @@ pipeline {
                         "--test hsp143_npm_namespaces_cli",
                         "--test hsp123_migration_e2e",
                         "--test hsp135_vigencia_e2e",
-                    ).joinToString(" ") + " -- --test-threads=1"
-                )
+                    ).joinToString(" ") + " -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // Cargo, NuGet, Go, Helm, apt, yum, Terraform, Conan y Galaxy. Los
                 // clientes reales (dotnet, podman, helm, go, conan via CONAN_BIN,
                 // ansible-galaxy 2.19 via GALAXY_BIN) no se saltan: la suite hace
                 // assert de que existen y falla si faltan.
-                sh(
-                    "cargo test --workspace " + listOf(
+                    sh(
+                        measureCmd(
+                            "integration (dgraph):formats-b",
+                            "execution",
+                            "cargo test --workspace " + listOf(
                         "--test hsp119_cargo_cli",
                         "--test hsp119_cargo_e2e",
                         "--test hsp156_cargo_proxy_cli",
@@ -403,26 +487,36 @@ pipeline {
                         "--test hsp235_rpm_proxy",
                         "--test hsp236_rpm_group",
                         "--test hsp300_go_sumdb",
-                    ).joinToString(" ") + " -- --test-threads=1"
-                )
+                    ).joinToString(" ") + " -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // HSP-314 F4 S2b: la direccion publica del despliegue (HSP-238) y el
                 // mirror de Terraform con URLs de zip firmadas (HSP-157, HSP-304,
                 // HSP-313), sobre el perfil de grafo: `bootstrap_graph_profile` cablea
                 // `public_url` y `signing` con la misma funcion que el perfil embebido.
-                sh(
-                    "cargo test --workspace " + listOf(
+                    sh(
+                        measureCmd(
+                            "integration (dgraph):public-url-and-terraform",
+                            "execution",
+                            "cargo test --workspace " + listOf(
                         "--test hsp238_public_url",
                         "--test hsp157_terraform_mirror",
                         "--test hsp304_terraform_init",
                         "--test hsp313_signed_archive_url",
-                    ).joinToString(" ") + " -- --test-threads=1"
-                )
+                    ).joinToString(" ") + " -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // Registry lab, upstreams reales (red externa), OCI proxy/group, raw,
                 // guias nativas, auditoria de formatos y el informe de conformidad
                 // cruda (`raw_conformity_uat`).
-                sh("rm -f target/uat/raw-conformity.md")
-                sh(
-                    "cargo test --workspace " + listOf(
+                    sh("rm -f target/uat/raw-conformity.md")
+                    sh(
+                        measureCmd(
+                            "integration (dgraph):raw-and-external",
+                            "execution",
+                            "cargo test --workspace " + listOf(
                         "--test hsp223_registry_lab",
                         "--test hsp224_maven_central_real",
                         "--test hsp225_npm_registry_real",
@@ -435,8 +529,10 @@ pipeline {
                         "--test hsp296_formats_audit",
                         "--test raw_conformity_uat",
                         "--test raw_hosted_restart_contract",
-                    ).joinToString(" ") + " -- --test-threads=1"
-                )
+                    ).joinToString(" ") + " -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 sh(
                     "if [ ! -f target/uat/raw-conformity.md ]; then " +
                         "echo 'the conformity report is missing: the suite did not write it' >&2; " +
@@ -456,8 +552,11 @@ pipeline {
                 // deleted before running, so that a suite that passes without
                 // writing them shows.
                 sh("rm -f target/uat/oci-index-conformity.md target/uat/doc9.md target/uat/oci-push-conformity.md")
-                sh(
-                    "cargo test --workspace " + listOf(
+                    sh(
+                        measureCmd(
+                            "integration (dgraph):oci-and-doc9",
+                            "execution",
+                            "cargo test --workspace " + listOf(
                         "--test hsp118_bundle_contract",
                         "--test hsp126_capsule_oci",
                         // HSP-160: the trust passport of the capsule. Neither needs the
@@ -477,8 +576,10 @@ pipeline {
                         // crosses a kill -9 of the service with a durable session
                         // (HSP-201) and finishes the upload on the new process.
                         "--test oci_push_contract",
-                    ).joinToString(" ") + " -- --test-threads=1"
-                )
+                    ).joinToString(" ") + " -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // La UAT de doc-9 trae sus dieciseis escenarios, cada uno
                 // con su comando y su resultado. La cuenta se comprueba
                 // aqui y no en el test, porque el binario de pruebas no
@@ -535,17 +636,24 @@ pipeline {
                     artifacts = "target/uat/doc9.md",
                     allowEmptyArchive = false,
                 )
+                }
             }
         }
 
         stage("infrastructure (boot and processes)") {
             timestamps {
-                // El informe de una ejecución anterior no es evidencia de
-                // esta: se borra antes de correr, para que una suite que
-                // pase sin escribirlo se note.
-                sh("rm -rf target/uat")
-                sh(
-                    "cargo test --workspace " + listOf(
+                // Exclusive hardware/container resources: Podman, RustFS, Dgraph,
+                // host ports, and shared target/uat artifacts stay strictly serialized.
+                lock(
+                    resource = "podman-and-dgraph",
+                    reason = "exclusive Podman/RustFS/Dgraph containers, ports, and target/uat artifacts",
+                ) {
+                    sh("rm -rf target/uat")
+                    sh(
+                        measureCmd(
+                            "infrastructure:boot-and-containers",
+                            "execution",
+                            "cargo test --workspace " + listOf(
                         "--test binary_contract",
                         "--test distribution_contract",
                         "--test startup_errors",
@@ -640,8 +748,9 @@ pipeline {
                         // Sesiones OCI reanudables de punta a punta (HSP-201),
                         // sin Dgraph.
                         "--test hsp201_oci_sessions_e2e",
-                    ).joinToString(" ")
-                )
+                    ).joinToString(" "),
+                        )
+                    )
                 // Prueba del libro coordinado de GC (HSP-192): sin
                 // HODEI_GRAPH_IT_ENDPOINT se salta; con el perfil real
                 // ejercita el claim CAS durable, el zombie con lease
@@ -650,18 +759,28 @@ pipeline {
                 // el mismo Zero+Alpha. Va en comando aparte porque las
                 // claves de GC comparten el alpha con otras slices y
                 // necesita un solo hilo.
-                sh(
-                    "cargo test --workspace --test hsp192_gc_ledger_dgraph_it -- --test-threads=1"
-                )
+                    sh(
+                        measureCmd(
+                            "infrastructure:hsp192_gc_ledger_dgraph_it",
+                            "execution",
+                            "cargo test --workspace --test hsp192_gc_ledger_dgraph_it -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // Dos nodos reales sobre un mismo Dgraph (HSP-331): sin
                 // HODEI_GRAPH_IT_ENDPOINT se salta; con el alpha real dos
                 // aplicaciones independientes barren con el GC coordinado:
                 // lease vigente => 409, expirada => generacion superior, el
                 // zombie no borra y una particion falla cerrada. Un solo
                 // hilo: comparten alpha y directorio de contenido.
-                sh(
-                    "cargo test --workspace --test hsp331_gc_two_nodes_dgraph_it -- --test-threads=1"
-                )
+                    sh(
+                        measureCmd(
+                            "infrastructure:hsp331_gc_two_nodes_dgraph_it",
+                            "execution",
+                            "cargo test --workspace --test hsp331_gc_two_nodes_dgraph_it -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // El perfil HA minimo (HSP-145 AC1/AC4): DOS procesos reales
                 // del binario detras de un balanceador minimo (round-robin
                 // TCP) sobre la misma autoridad Dgraph y el mismo CAS. Sin
@@ -670,9 +789,14 @@ pipeline {
                 // ambos caminos, mata un nodo con SIGKILL a mitad de commit
                 // y mide RPO/RTO como JSON en target/uat/hsp145/. Un solo
                 // hilo: comparten autoridad y directorio de contenido.
-                sh(
-                    "cargo test --workspace --test hsp145_ha_failover_dgraph_it -- --test-threads=1"
-                )
+                    sh(
+                        measureCmd(
+                            "infrastructure:hsp145_ha_failover_dgraph_it",
+                            "execution",
+                            "cargo test --workspace --test hsp145_ha_failover_dgraph_it -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // El humo del perfil productivo sobre la autoridad unica
                 // (HSP-209): sin HODEI_GRAPH_IT_ENDPOINT se salta; con el
                 // alpha real arranca el binario con RUN_MODE=dgraph
@@ -683,131 +807,145 @@ pipeline {
                 // nombrandolo. La evidencia queda en target/uat/hsp209/.
                 // Un solo hilo: las claves propias se leen por membresia
                 // sobre el alpha compartido.
-                sh(
-                    "cargo test --workspace --test hsp209_profile_smoke_it -- --test-threads=1"
-                )
+                    sh(
+                        measureCmd(
+                            "infrastructure:hsp209_profile_smoke_it",
+                            "execution",
+                            "cargo test --workspace --test hsp209_profile_smoke_it -- --test-threads=1",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // El laboratorio de rendimiento del perfil de grafo (HSP-319 S1):
                 // publica, lee y busca a escala pequena contra el alpha real y
                 // falla si una peticion falla. Sin HODEI_GRAPH_IT_ENDPOINT se salta.
                 // La comparacion con el baseline (docs/perf/baseline-graph.json) es
                 // manual y de la misma maquina: ver docs/perf-lab.md.
-                sh(
-                    "cargo test --workspace --test hsp319_perf_lab_it -- --scales 200"
-                )
+                    sh(
+                        measureCmd(
+                            "infrastructure:hsp319_perf_lab_it",
+                            "execution",
+                            "cargo test --workspace --test hsp319_perf_lab_it -- --scales 200",
+                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
                 // El cierre productivo (HSP-213, HSP-314 F4): la promesa de que
                 // el arbol del binario no enlaza ni surrealdb ni rocksdb se
                 // comprueba contra el propio arbol de dependencias.
-                sh("bash scripts/check-production-closure.sh")
+                    sh(measureCmd("infrastructure:production-closure", "setup", "bash scripts/check-production-closure.sh"))
                 // La mitad observable del retiro, con el proceso real: el
                 // binario rechaza el perfil embebido con el mensaje de
                 // migracion (nombra la retirada y el perfil [graph]) y no crea
                 // el almacen local. En el mismo arbol corre el ensayo de
                 // rollback (HSP-213/AC3): volver atras no levanta dos
                 // autoridades.
-                sh(
-                    "cargo test -p hodei-artifacts-api --test hsp213_profile_rejection --test hsp213_rollback_single_authority"
-                )
+                    sh(
+                        measureCmd(
+                            "infrastructure:hsp213_profile_and_rollback",
+                            "execution",
+                            "cargo test -p hodei-artifacts-api --test hsp213_profile_rejection --test hsp213_rollback_single_authority",
+                        )
+                    )
+                }
             }
         }
 
         stage("e2e (real clients and conformance)") {
             timestamps {
-                // Las herramientas primero: una que falta se ve como un
-                // fallo del registro, y el `assert` que falla no dice
-                // que lo que falta es el `podman`.
-                sh("bash scripts/oci-e2e-preflight.sh")
-                // La suite oficial de conformidad no está en el
-                // repositorio: es código de OpenContainers, con su
-                // licencia y su ritmo. Lo que se fija aquí es el commit
-                // exacto del que se usa y el digest de sus fuentes, y lo
-                // que se ejecuta se compila antes de correr.
-                sh("bash scripts/oci-conformance.sh")
-                // El informe de una ejecución anterior no es la evidencia
-                // de esta: se borra antes de correr.
-                sh("rm -rf target/uat/oci-compatibility.md target/uat/oci-conformance")
-                sh("mkdir -p target/uat")
-                // Un solo hilo: los casos eligen el puerto al azar y el
-                // almacén de imágenes del `podman` es de la máquina, y
-                // dos casos a la vez se pisan el puerto y el almacén. La
-                // suite tarda más, y lo que se mide se mide igual.
-                //
-                // Y la suite toma, ademas, un cerrojo para las
-                // construcciones de imagen: dos `podman build` a la vez se
-                // pelean por el `fuse-overlayfs`, el desmontaje se queda
-                // esperando y la máquina se queda colgada.
-                //
-                // El código de salida se guarda en un fichero porque cada
-                // `sh` es una consola distinta: el veredicto se da al
-                // final, con la evidencia ya archivada.
-                sh(
-                    "cargo test --workspace --test oci_e2e_contract -- --test-threads=1 " +
-                        "> target/uat/oci-e2e.log 2>&1; echo $? > target/uat/oci-e2e.status"
-                )
-                // El log y el informe se leen **antes** de fallar: la
-                // evidencia de un fallo es justo lo que hay que poder
-                // leer, y un fallo que se lleva la evidencia consigo no
-                // deja nada que mirar.
-                sh("cat target/uat/oci-e2e.log")
-                sh("cat target/uat/oci-compatibility.md || true")
-                archiveArtifacts(
-                    artifacts = "target/uat/oci-e2e.log",
-                    allowEmptyArchive = true,
-                )
-                archiveArtifacts(
-                    artifacts = "target/uat/oci-compatibility.md",
-                    allowEmptyArchive = true,
-                )
-                // Y el detalle de la suite oficial: el informe declara
-                // las categorías, y estos son los resultados de cada
-                // prueba.
-                archiveArtifacts(
-                    artifacts = "target/uat/oci-conformance",
-                    allowEmptyArchive = true,
-                )
-                // Y ahora el veredicto, con la evidencia ya guardada: la
-                // suite en verde y el informe escrito.
-                sh(
-                    "if [ \"$(cat target/uat/oci-e2e.status)\" != \"0\" ]; then " +
-                        "echo 'the OCI E2E suite did not pass: the log is target/uat/oci-e2e.log' >&2; " +
-                        "exit 1; fi"
-                )
-                sh(
-                    "if [ ! -f target/uat/oci-compatibility.md ]; then " +
-                        "echo 'the OCI compatibility report is missing: the suite did not write it' >&2; " +
-                        "exit 1; fi"
-                )
-                // Y el informe tiene que estar **completo**. Un informe
-                // que existe pero a quien le faltan casos--porque un caso
-                // se renombró, se marcó como ignorado o se borró-- es el
-                // informe de una suite que no es la que esta etapa cree.
-                // El fichero se archiva antes: aunque este paso falle,
-                // el informe de lo que pasó se puede leer.
-                sh("bash scripts/check-oci-compatibility.sh target/uat/oci-compatibility.md")
+                // Exclusive Podman image store, fuse-overlayfs, and host ports stay serialized.
+                lock(
+                    resource = "podman-runtime",
+                    reason = "exclusive Podman image store, fuse-overlayfs, and host ports",
+                ) {
+                    sh("bash scripts/oci-e2e-preflight.sh")
+                    sh(measureCmd("e2e:oci-conformance-build", "compile", "bash scripts/oci-conformance.sh"))
+                    sh("rm -rf target/uat/oci-compatibility.md target/uat/oci-conformance")
+                    sh("mkdir -p target/uat")
+                    sh(
+                        "python3 scripts/test-cost-history.py measure --out-dir target/reports " +
+                            "--stage 'e2e (real clients and conformance)' --phase execution " +
+                            "--shell 'cargo test --workspace --test oci_e2e_contract -- --test-threads=1 " +
+                            "> target/uat/oci-e2e.log 2>&1; echo \$? > target/uat/oci-e2e.status'"
+                    )
+                    sh("cat target/uat/oci-e2e.log")
+                    sh("cat target/uat/oci-compatibility.md || true")
+                    archiveArtifacts(
+                        artifacts = "target/uat/oci-e2e.log",
+                        allowEmptyArchive = true,
+                    )
+                    archiveArtifacts(
+                        artifacts = "target/uat/oci-compatibility.md",
+                        allowEmptyArchive = true,
+                    )
+                    archiveArtifacts(
+                        artifacts = "target/uat/oci-conformance",
+                        allowEmptyArchive = true,
+                    )
+                    sh(
+                        "if [ \"$(cat target/uat/oci-e2e.status)\" != \"0\" ]; then " +
+                            "echo 'the OCI E2E suite did not pass: the log is target/uat/oci-e2e.log' >&2; " +
+                            "exit 1; fi"
+                    )
+                    sh(
+                        "if [ ! -f target/uat/oci-compatibility.md ]; then " +
+                            "echo 'the OCI compatibility report is missing: the suite did not write it' >&2; " +
+                            "exit 1; fi"
+                    )
+                    sh("bash scripts/check-oci-compatibility.sh target/uat/oci-compatibility.md")
+                }
             }
         }
 
         stage("frontend (components)") {
             timestamps {
                 dir("frontend") {
-                    sh("npm ci --ignore-scripts")
-                    sh("npm test")
-                    sh("npm run type-check")
-                    // La consola contra el servicio de verdad. El binario
-                    // lo construye la etapa de validacion, y el navegador
-                    // se instala aqui porque `npm ci --ignore-scripts` no
-                    // lo descarga. La instalacion no hace nada cuando el
-                    // navegador ya esta.
+                    sh(
+                        measureCmd(
+                            "frontend:npm-ci",
+                            "setup",
+                            "npm ci --ignore-scripts",
+                            reportsDir = "../target/reports",
+                            scriptPath = "../scripts/test-cost-history.py",
+                        )
+                    )
+                    sh(
+                        measureCmd(
+                            "frontend:unit",
+                            "execution",
+                            "npm test",
+                            reportsDir = "../target/reports",
+                            scriptPath = "../scripts/test-cost-history.py",
+                        )
+                    )
+                    sh(
+                        measureCmd(
+                            "frontend:type-check",
+                            "compile",
+                            "npm run type-check",
+                            reportsDir = "../target/reports",
+                            scriptPath = "../scripts/test-cost-history.py",
+                        )
+                    )
                     sh("npx playwright install chromium")
-                    sh("npx playwright test")
+                    sh(
+                        measureCmd(
+                            "frontend:playwright",
+                            "execution",
+                            "npx playwright test",
+                            reportsDir = "../target/reports",
+                            scriptPath = "../scripts/test-cost-history.py",
+                        )
+                    )
                 }
             }
+        }
         }
 
         stage("report (test cost history)") {
             timestamps {
                 // Duration is the wall time since the start stamp and status
                 // is `auto`: this stage is only reached when every earlier
-                // stage passed. Nothing here is typed in by hand.
+                // stage passed. Per-phase compile/execution and NOT_RUN metrics
+                // are merged from `.pipeline-phases.jsonl` when present.
                 sh(
                     "python3 scripts/test-cost-history.py record " +
                         "--source-type pipeline " +
@@ -815,7 +953,8 @@ pipeline {
                         "--phase execution " +
                         "--status auto " +
                         "--started-at-file target/reports/.pipeline-start.json " +
-                        "--suite 'pipeline:full' " +
+                        "--phases-file target/reports/.pipeline-phases.jsonl " +
+                        "--suite 'pipeline:$pipelineMode' " +
                         "--out-dir target/reports " +
                         "--render"
                 )
