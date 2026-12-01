@@ -682,3 +682,100 @@ fn simultaneous_publications_of_one_package_are_all_kept() {
     }
     support::stop(&mut service);
 }
+
+/// HSP-338: npm separates metadata limits from tarball payload limits and
+/// enforces the global in-flight memory budget with native JSON errors.
+#[test]
+fn upload_budget_separates_metadata_from_payload_and_bounds_in_flight_memory() {
+    let deployment = Deployment::new();
+    deployment.seed_npm(&[("npm-hosted", Value::Null)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[
+        ("HODEI_SERVER__MAX_BODY_SIZE", "65536"),
+        ("HODEI_UPLOAD_BUDGET__MAX_METADATA_BYTES", "4096"),
+        ("HODEI_UPLOAD_BUDGET__MAX_IN_FLIGHT_BYTES", "65536"),
+        ("HODEI_UPLOAD_BUDGET__ACQUIRE_TIMEOUT_MS", "0"),
+    ]);
+    let port = service.port;
+    let dir = deployment.directory.path();
+
+    // 1. A 16 KiB tarball fits both payload (64 KiB) and global in-flight
+    // memory (~37 KiB peak <= 64 KiB) -> 201 Created.
+    let ok_tarball = vec![0x42u8; 16 * 1024];
+    let created = call(
+        dir,
+        port,
+        "PUT",
+        "/npm/npm-hosted/okpkg",
+        &token,
+        Some(&publication("okpkg", "1.0.0", &ok_tarball)),
+    );
+    assert_eq!(
+        created.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+
+    // 2. Small tarball with 8 KiB metadata (> 4 KiB max_metadata_bytes) -> 413 JSON.
+    let mut big_meta = publication("bigmeta", "1.0.0", b"tiny");
+    big_meta["description"] = json!("m".repeat(8192));
+    let refused_meta = call(
+        dir,
+        port,
+        "PUT",
+        "/npm/npm-hosted/bigmeta",
+        &token,
+        Some(&big_meta),
+    );
+    assert_eq!(
+        refused_meta.status,
+        413,
+        "{}",
+        String::from_utf8_lossy(&refused_meta.body)
+    );
+    assert!(json_of(&refused_meta)["error"].is_string());
+
+    // 3. Oversized dist-tag body (> 4 KiB metadata limit) -> 413 JSON.
+    let refused_tag = call(
+        dir,
+        port,
+        "PUT",
+        "/npm/npm-hosted/-/package/okpkg/dist-tags/beta",
+        &token,
+        Some(&json!("1".repeat(8192))),
+    );
+    assert_eq!(refused_tag.status, 413);
+    assert!(json_of(&refused_tag)["error"].is_string());
+
+    // 4. Single tarball whose peak RAM exceeds the 64 KiB global in-flight
+    // budget (40 KiB tarball -> ~93 KiB peak > 64 KiB) -> 413 JSON.
+    let over_global = vec![0x77u8; 40 * 1024];
+    let refused_global = call(
+        dir,
+        port,
+        "PUT",
+        "/npm/npm-hosted/overbudget",
+        &token,
+        Some(&publication("overbudget", "1.0.0", &over_global)),
+    );
+    assert_eq!(
+        refused_global.status,
+        413,
+        "{}",
+        String::from_utf8_lossy(&refused_global.body)
+    );
+    assert!(json_of(&refused_global)["error"].is_string());
+
+    // Neither rejected package was published.
+    assert_eq!(
+        call(dir, port, "GET", "/npm/npm-hosted/bigmeta", &token, None).status,
+        404
+    );
+    assert_eq!(
+        call(dir, port, "GET", "/npm/npm-hosted/overbudget", &token, None).status,
+        404
+    );
+
+    support::stop(&mut service);
+}

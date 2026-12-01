@@ -62,21 +62,22 @@ use hodei_catalog::{
     pypi::{self, FileEntry, ProjectDocument, ProjectName, Route},
 };
 use hodei_evidence::domain::content::ContentDigest;
+use hodei_hub::blob::{BlobStore, BlobWriteSession, CommitExpectation};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 use url::Url;
 
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
 use crate::handlers::{bearer_token, correlation_id, record_audit};
 use crate::public_url::TheOrigin;
+use crate::quota::QuotaTicket;
 use crate::raw::conditional;
 use crate::resolution::{
-    ResolutionError as RawApiError, apply_common_headers, hex_of, the_admission_error,
-    the_blob_error, the_catalog, the_content_store, the_current_asset, the_decision,
-    the_proxy_asset_at, the_publication_error, the_repository_in, verify_credential_context,
-    write_the_content,
+    ResolutionError as RawApiError, apply_common_headers, the_admission_error, the_blob_error,
+    the_catalog, the_content_store, the_current_asset, the_decision, the_proxy_asset_at,
+    the_publication_error, the_repository_in, verify_credential_context, write_the_content,
 };
+use crate::upload_budget::UploadBudgetRefusal;
 
 /// How many times a document write that loses the race to another
 /// is retried.
@@ -100,6 +101,8 @@ pub enum Failure {
     Raw(RawApiError),
     /// An error from the PyPI protocol.
     Pypi(pypi::PypiError),
+    /// Refusal from the global upload memory/concurrency budget.
+    Budget(UploadBudgetRefusal),
     /// A status and a reason.
     Plain(StatusCode, String),
 }
@@ -113,6 +116,12 @@ impl From<RawApiError> for Failure {
 impl From<pypi::PypiError> for Failure {
     fn from(error: pypi::PypiError) -> Self {
         Self::Pypi(error)
+    }
+}
+
+impl From<UploadBudgetRefusal> for Failure {
+    fn from(error: UploadBudgetRefusal) -> Self {
+        Self::Budget(error)
     }
 }
 
@@ -193,7 +202,25 @@ impl Failure {
                     "the stored project document is not valid".into(),
                 ),
             },
+            Self::Budget(refusal) => match refusal {
+                UploadBudgetRefusal::ExceedsBudget => {
+                    (StatusCode::PAYLOAD_TOO_LARGE, refusal.to_string())
+                }
+                UploadBudgetRefusal::Saturated { .. } => {
+                    (StatusCode::SERVICE_UNAVAILABLE, refusal.to_string())
+                }
+            },
             Self::Plain(status, reason) => (*status, reason.clone()),
+        }
+    }
+
+    fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::Raw(error) => error.the_retry_after(),
+            Self::Budget(UploadBudgetRefusal::Saturated { retry_after_secs }) => {
+                Some(*retry_after_secs)
+            }
+            _ => None,
         }
     }
 
@@ -217,8 +244,7 @@ impl IntoResponse for Failure {
         // The advice on when to come back travels with the refusal for
         // saturation, in this surface as well: the verdict is a single
         // one, and the header is not a detail of the raw transport.
-        if let Self::Raw(error) = &self
-            && let Some(seconds) = error.the_retry_after()
+        if let Some(seconds) = self.retry_after_secs()
             && let Ok(value) = HeaderValue::from_str(&seconds.to_string())
         {
             response.headers_mut().insert(header::RETRY_AFTER, value);
@@ -1197,6 +1223,59 @@ async fn the_index_fits(
     Ok(())
 }
 
+/// A distribution streamed directly into CAS staging while enforcing per-account
+/// quota and computing SHA-256 on the fly.
+///
+/// Dropping this handle without committing (on error, panic, or mid-flight
+/// cancellation) triggers both `BlobWriteSession`'s drop cleanup (removing the
+/// staging file / aborting the multipart) and `QuotaTicket`'s drop rollback.
+struct StagedDistribution {
+    filename: String,
+    session: Box<dyn BlobWriteSession>,
+    ticket: QuotaTicket,
+}
+
+impl StagedDistribution {
+    async fn abort(&mut self) {
+        let _ = self.session.abort().await;
+    }
+
+    async fn commit(mut self, store: &dyn BlobStore) -> Result<(ContentDigest, u64), Failure> {
+        let digest = self.session.the_digest();
+        let length = self.session.bytes_written();
+        let already_had = match store.exists(&digest).await {
+            Ok(exists) => exists,
+            Err(error) => {
+                self.abort().await;
+                return Err(the_blob_error(&error).into());
+            }
+        };
+        let committed = match self
+            .session
+            .commit(CommitExpectation {
+                digest: digest.clone(),
+                length,
+            })
+            .await
+        {
+            Ok(committed) => committed,
+            Err(error) => {
+                self.abort().await;
+                return Err(the_blob_error(&error).into());
+            }
+        };
+        self.ticket.settle(if already_had { 0 } else { length });
+        Ok((committed, length))
+    }
+}
+
+fn declared_content_length(headers: &HeaderMap) -> Option<usize> {
+    headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|text| text.trim().parse::<usize>().ok())
+}
+
 /// `POST /pypi/{repository}/`: the `twine` upload.
 async fn upload(
     state: &AppState,
@@ -1206,36 +1285,69 @@ async fn upload(
     correlation: &str,
 ) -> Result<Response, Failure> {
     the_write_gate(state, context, repository)?;
-    let (fields, file) = the_multipart(state, request).await?;
-    let (filename, bytes) = file.ok_or(pypi::PypiError::MissingFile)?;
-    // The hash is computed here: what the client declares is checked
-    // against the bytes that arrived.
-    let sha256 = hex_of(&Sha256::digest(&bytes));
-    let upload = pypi::parse_upload(&fields, &filename, &sha256)?;
+    let store = the_content_store(state)?;
+    let (_, writer) = the_catalog(state)?;
+
+    let content_length = declared_content_length(request.headers());
+    if let Some(length) = content_length
+        && length > state.upload_budget.pypi_transport_limit()
+    {
+        return Err(RawApiError::PayloadTooLarge.into());
+    }
+    let _lease = state
+        .upload_budget
+        .acquire(state.upload_budget.pypi_memory_need(content_length))
+        .await?;
+
+    let (fields, staged) =
+        stream_multipart(state, context.account().as_str(), store.as_ref(), request).await?;
+    let mut staged = staged.ok_or(pypi::PypiError::MissingFile)?;
+
+    // The hash is computed on the fly while streaming to CAS staging: what the
+    // client declares is verified against the staged bytes before committing.
+    let digest = staged.session.the_digest();
+    let length = staged.session.bytes_written();
+    let upload = match pypi::parse_upload(&fields, &staged.filename, &digest.value) {
+        Ok(upload) => upload,
+        Err(error) => {
+            staged.abort().await;
+            return Err(error.into());
+        }
+    };
 
     let asset_path = format!("{}/{}", upload.project.as_str(), upload.filename);
     let entry = FileEntry {
         filename: upload.filename.clone(),
         sha256: upload.sha256.clone(),
-        size: Some(bytes.len() as u64),
+        size: Some(length),
         requires_python: upload.requires_python.clone(),
         yanked: None,
         source: None,
     };
-    // The project index must be able to hold it: if it does not fit, this is said before
-    // publishing the distribution. Publishing and then being unable to announce
-    // leaves the content published and invisible.
-    the_index_fits(state, context, repository, &upload.project, &entry).await?;
+    // The project index must be able to hold it: if it does not fit, abort
+    // staging before committing any blob. Publishing and then being unable to
+    // announce leaves the content published and invisible.
+    if let Err(error) = the_index_fits(state, context, repository, &upload.project, &entry).await {
+        staged.abort().await;
+        return Err(error);
+    }
 
-    let (digest, length) = write_the_content(
-        state,
-        context.account().as_str(),
-        Body::from(bytes),
-        None,
-        None,
-    )
-    .await?;
-    let (_, writer) = the_catalog(state)?;
+    // Check immutability before committing the staged blob so conflicting
+    // re-uploads leave no unreferenced blob behind.
+    match the_current_asset(state, context, &repository.repo_key, &asset_path).await {
+        Ok(Some(existing)) if existing.digest != digest => {
+            staged.abort().await;
+            return Err(pypi::PypiError::FileExists.into());
+        }
+        Ok(_) => {}
+        Err(error) => {
+            staged.abort().await;
+            return Err(error.into());
+        }
+    }
+
+    let (digest, length) = staged.commit(store.as_ref()).await?;
+
     let publication = Publication {
         repository: repository.repo_key.clone(),
         asset_path: asset_path.clone(),
@@ -1306,17 +1418,20 @@ async fn upload(
     Ok(response)
 }
 
-/// The fields and the file of an upload.
+/// Streams a multipart upload with separate metadata and payload budgets.
 ///
-/// The limit is the content's: a distribution that does not fit is not
-/// published, and this is said before spending it. The limit counts **all** the
-/// bytes of the upload, not those of one field: `twine` sends a few text
-/// fields and the file, and a client that sends a thousand empty
-/// fields does not spend memory.
-async fn the_multipart(
+/// Text form fields and ignored auxiliary parts (such as `gpg_signature` from
+/// `twine upload --sign`) are capped by `upload_budget.max_metadata_bytes()`.
+/// The distribution file (`name == "content"`) is streamed directly into a CAS
+/// staging session (`BlobStore::begin()`) capped by
+/// `upload_budget.max_payload_bytes()` and account quota without buffering the
+/// full distribution in RAM.
+async fn stream_multipart(
     state: &AppState,
+    account: &str,
+    store: &dyn BlobStore,
     request: Request<Body>,
-) -> Result<(Vec<(String, String)>, Option<(String, Vec<u8>)>), Failure> {
+) -> Result<(Vec<(String, String)>, Option<StagedDistribution>), Failure> {
     let mut multipart = axum::extract::Multipart::from_request(request, &state)
         .await
         .map_err(|_| {
@@ -1325,18 +1440,29 @@ async fn the_multipart(
                 "the upload is not a multipart form",
             )
         })?;
-    let limit = state.max_body_size;
+    let metadata_limit = state.upload_budget.max_metadata_bytes();
+    let payload_limit = state.upload_budget.max_payload_bytes() as u64;
     let mut fields: Vec<(String, String)> = Vec::new();
-    let mut file: Option<(String, Vec<u8>)> = None;
-    let mut total = 0usize;
+    let mut staged: Option<StagedDistribution> = None;
+    let mut metadata_bytes = 0usize;
     let mut parts = 0usize;
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|error| the_upload_error(error.status()))?
-    {
+
+    let abort_staged = |staged: Option<StagedDistribution>| async move {
+        if let Some(mut staged) = staged {
+            staged.abort().await;
+        }
+    };
+
+    while let Some(mut field) = match multipart.next_field().await {
+        Ok(field) => field,
+        Err(error) => {
+            abort_staged(staged).await;
+            return Err(the_upload_error(error.status()));
+        }
+    } {
         parts += 1;
         if parts > MAX_PARTS {
+            abort_staged(staged).await;
             return Err(Failure::plain(
                 StatusCode::BAD_REQUEST,
                 "the upload carries too many fields",
@@ -1344,41 +1470,102 @@ async fn the_multipart(
         }
         let name = field.name().unwrap_or_default().to_string();
         let filename = field.file_name().map(str::to_string);
-        let mut bytes: Vec<u8> = Vec::new();
-        while let Some(chunk) = field
-            .chunk()
-            .await
-            .map_err(|error| the_upload_error(error.status()))?
-        {
-            total += chunk.len();
-            if total > limit {
-                return Err(RawApiError::PayloadTooLarge.into());
-            }
-            bytes.extend_from_slice(&chunk);
+        metadata_bytes = metadata_bytes
+            .saturating_add(name.len())
+            .saturating_add(filename.as_deref().map_or(0, str::len));
+        if metadata_bytes > metadata_limit {
+            abort_staged(staged).await;
+            return Err(RawApiError::PayloadTooLarge.into());
         }
+
         match filename {
-            Some(filename) => {
-                if name != "content" {
-                    // A part with a file name that is not the
-                    // distribution--the signature of `twine upload --sign`--
-                    // is not a second distribution: it is ignored. This
-                    // surface does not store signatures.
-                    continue;
-                }
-                if file.is_some() {
+            Some(filename) if name == "content" => {
+                if staged.is_some() {
                     // Two distributions in one upload: one is not chosen, it is
                     // said no.
+                    abort_staged(staged).await;
                     return Err(Failure::plain(
                         StatusCode::BAD_REQUEST,
                         "the upload carries more than one distribution",
                     ));
                 }
-                file = Some((filename, bytes));
+                let ticket = state
+                    .quota
+                    .begin(account, None)
+                    .map_err(RawApiError::Quota)?;
+                let session = store
+                    .begin()
+                    .await
+                    .map_err(|error| the_blob_error(&error))?;
+                let mut current = StagedDistribution {
+                    filename,
+                    session,
+                    ticket,
+                };
+                let mut file_bytes: u64 = 0;
+                while let Some(chunk) = match field.chunk().await {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        current.abort().await;
+                        return Err(the_upload_error(error.status()));
+                    }
+                } {
+                    file_bytes = file_bytes.saturating_add(chunk.len() as u64);
+                    if file_bytes > payload_limit {
+                        current.abort().await;
+                        return Err(RawApiError::PayloadTooLarge.into());
+                    }
+                    if let Err(refusal) = current.ticket.admit(file_bytes) {
+                        current.abort().await;
+                        return Err(RawApiError::Quota(refusal).into());
+                    }
+                    if let Err(error) = current.session.append(&chunk).await {
+                        current.abort().await;
+                        return Err(the_blob_error(&error).into());
+                    }
+                }
+                staged = Some(current);
             }
-            None => fields.push((name, String::from_utf8_lossy(&bytes).into_owned())),
+            Some(_) => {
+                // A part with a file name that is not the distribution--the
+                // signature of `twine upload --sign`--is not a second
+                // distribution: drain without buffering, bounded by the
+                // metadata budget. This surface does not store signatures.
+                while let Some(chunk) = match field.chunk().await {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        abort_staged(staged).await;
+                        return Err(the_upload_error(error.status()));
+                    }
+                } {
+                    metadata_bytes = metadata_bytes.saturating_add(chunk.len());
+                    if metadata_bytes > metadata_limit {
+                        abort_staged(staged).await;
+                        return Err(RawApiError::PayloadTooLarge.into());
+                    }
+                }
+            }
+            None => {
+                let mut bytes: Vec<u8> = Vec::new();
+                while let Some(chunk) = match field.chunk().await {
+                    Ok(chunk) => chunk,
+                    Err(error) => {
+                        abort_staged(staged).await;
+                        return Err(the_upload_error(error.status()));
+                    }
+                } {
+                    metadata_bytes = metadata_bytes.saturating_add(chunk.len());
+                    if metadata_bytes > metadata_limit {
+                        abort_staged(staged).await;
+                        return Err(RawApiError::PayloadTooLarge.into());
+                    }
+                    bytes.extend_from_slice(&chunk);
+                }
+                fields.push((name, String::from_utf8_lossy(&bytes).into_owned()));
+            }
         }
     }
-    Ok((fields, file))
+    Ok((fields, staged))
 }
 
 /// The error of an upload that cannot be read.
@@ -1462,4 +1649,428 @@ async fn yank(
         correlation,
     );
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use bytes::Bytes;
+    use futures_util::stream;
+    use hodei_catalog::RepositoryFormat;
+    use sha2::{Digest, Sha256};
+    use tower::ServiceExt;
+
+    use crate::quota::QuotaLimits;
+    use crate::upload_budget::{UploadBudgetLimits, test_support::UploadTestHarness};
+
+    const BOUNDARY: &str = "hsp338pypitestboundary";
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn multipart_body(
+        project: &str,
+        version: &str,
+        filename: &str,
+        content: &[u8],
+        declared_sha256: &str,
+        extra_fields: &[(&str, &str)],
+        signature: Option<&[u8]>,
+    ) -> Vec<u8> {
+        let mut body = Vec::new();
+        for (name, value) in [
+            (":action", "file_upload"),
+            ("protocol_version", "1"),
+            ("name", project),
+            ("version", version),
+            ("sha256_digest", declared_sha256),
+        ]
+        .into_iter()
+        .chain(extra_fields.iter().copied())
+        {
+            body.extend_from_slice(
+                format!(
+                    "--{BOUNDARY}\r\n\
+                     Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+                )
+                .as_bytes(),
+            );
+        }
+        body.extend_from_slice(
+            format!(
+                "--{BOUNDARY}\r\n\
+                 Content-Disposition: form-data; name=\"content\"; filename=\"{filename}\"\r\n\
+                 Content-Type: application/octet-stream\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(content);
+        body.extend_from_slice(b"\r\n");
+        if let Some(sig) = signature {
+            body.extend_from_slice(
+                format!(
+                    "--{BOUNDARY}\r\n\
+                     Content-Disposition: form-data; name=\"gpg_signature\"; filename=\"{filename}.asc\"\r\n\
+                     Content-Type: application/pgp-signature\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+            body.extend_from_slice(sig);
+            body.extend_from_slice(b"\r\n");
+        }
+        body.extend_from_slice(format!("--{BOUNDARY}--\r\n").as_bytes());
+        body
+    }
+
+    fn upload_request(body: Body, content_length: Option<usize>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/pypi/pypi-hosted/")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .header(
+                header::CONTENT_TYPE,
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            );
+        if let Some(len) = content_length {
+            builder = builder.header(header::CONTENT_LENGTH, len.to_string());
+        }
+        builder.body(body).expect("request")
+    }
+
+    #[tokio::test]
+    async fn pypi_separates_metadata_limit_from_payload_limit_and_cleans_staging() {
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::PyPi,
+            "pypi-hosted",
+            serde_json::json!({}),
+            UploadBudgetLimits {
+                max_metadata_bytes: 2 * 1024,
+                max_payload_bytes: 32 * 1024,
+                max_in_flight_bytes: 64 * 1024,
+                max_concurrent_uploads: 4,
+                acquire_timeout: Duration::from_secs(1),
+                retry_after_secs: 2,
+            },
+            QuotaLimits::default(),
+        );
+
+        // 1. Valid 20 KiB payload with small metadata fits cleanly.
+        let wheel = vec![0x5Au8; 20 * 1024];
+        let hash = sha256_hex(&wheel);
+        let body = multipart_body(
+            "demo",
+            "1.0.0",
+            "demo-1.0.0-py3-none-any.whl",
+            &wheel,
+            &hash,
+            &[],
+            None,
+        );
+        let len = body.len();
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(upload_request(Body::from(body), Some(len)))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+
+        // 2. Small payload (512 B) + oversized metadata field (4 KiB > 2 KiB) -> 413.
+        let small = vec![0x11u8; 512];
+        let small_hash = sha256_hex(&small);
+        let giant_desc = "m".repeat(4 * 1024);
+        let body = multipart_body(
+            "bigmeta",
+            "1.0.0",
+            "bigmeta-1.0.0-py3-none-any.whl",
+            &small,
+            &small_hash,
+            &[("description", giant_desc.as_str())],
+            None,
+        );
+        let len = body.len();
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(upload_request(Body::from(body), Some(len)))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+
+        // 3. Small payload + oversized ignored gpg_signature (4 KiB > 2 KiB) -> 413.
+        let big_sig = vec![b'S'; 4 * 1024];
+        let body = multipart_body(
+            "bigsig",
+            "1.0.0",
+            "bigsig-1.0.0-py3-none-any.whl",
+            &small,
+            &small_hash,
+            &[],
+            Some(&big_sig),
+        );
+        let len = body.len();
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(upload_request(Body::from(body), Some(len)))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+
+        // 4. Payload above max_payload_bytes (40 KiB > 32 KiB) -> 413, no staging left.
+        let oversized = vec![0x22u8; 40 * 1024];
+        let oversized_hash = sha256_hex(&oversized);
+        let body = multipart_body(
+            "bigfile",
+            "1.0.0",
+            "bigfile-1.0.0-py3-none-any.whl",
+            &oversized,
+            &oversized_hash,
+            &[],
+            None,
+        );
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(upload_request(Body::from(body), None))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+
+        // Global budget completely restored.
+        assert_eq!(harness.state.upload_budget.available_slots(), 4);
+        assert_eq!(harness.state.upload_budget.available_bytes(), 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn pypi_digest_mismatch_and_mid_flight_cancellation_clean_staging_and_budget() {
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::PyPi,
+            "pypi-hosted",
+            serde_json::json!({}),
+            UploadBudgetLimits {
+                max_metadata_bytes: 8 * 1024,
+                max_payload_bytes: 128 * 1024,
+                max_in_flight_bytes: 64 * 1024,
+                max_concurrent_uploads: 2,
+                acquire_timeout: Duration::from_secs(1),
+                retry_after_secs: 2,
+            },
+            QuotaLimits::default(),
+        );
+
+        // Part A: Digest mismatch rejects with 400 and cleans staging without publishing.
+        let wheel = vec![0x42u8; 8 * 1024];
+        let wrong = "0".repeat(64);
+        let body = multipart_body(
+            "badhash",
+            "1.0.0",
+            "badhash-1.0.0-py3-none-any.whl",
+            &wheel,
+            &wrong,
+            &[],
+            None,
+        );
+        let len = body.len();
+        let resp = harness
+            .router
+            .clone()
+            .oneshot(upload_request(Body::from(body), Some(len)))
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+        assert_eq!(harness.catalog.asset_count(), 0);
+        assert_eq!(harness.state.quota.usage("acme").in_flight_bytes, 0);
+        assert_eq!(harness.state.quota.usage("acme").active_uploads, 0);
+
+        // Part B: Mid-flight cancellation while streaming into CAS staging.
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let streaming_body = Body::from_stream(stream::poll_fn(move |cx| rx.poll_recv(cx)));
+        let router = harness.router.clone();
+        let handle =
+            tokio::spawn(async move { router.oneshot(upload_request(streaming_body, None)).await });
+
+        let prefix = format!(
+            "--{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\":action\"\r\n\r\nfile_upload\r\n\
+             --{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"protocol_version\"\r\n\r\n1\r\n\
+             --{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"name\"\r\n\r\ncancelled\r\n\
+             --{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"version\"\r\n\r\n1.0.0\r\n\
+             --{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"content\"; filename=\"cancelled-1.0.0-py3-none-any.whl\"\r\n\
+             Content-Type: application/octet-stream\r\n\r\n"
+        );
+        tx.send(Ok(Bytes::from(prefix))).await.unwrap();
+        tx.send(Ok(Bytes::from(vec![0xABu8; 16 * 1024])))
+            .await
+            .unwrap();
+
+        // Wait until the handler has genuinely streamed chunks into a real CAS staging file on disk.
+        let mut saw_staging = false;
+        for _ in 0..100 {
+            if !harness.store.staging_entries().unwrap().is_empty() {
+                saw_staging = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            saw_staging,
+            "PyPI upload must stream chunks to CAS staging before EOF"
+        );
+        assert_eq!(harness.state.upload_budget.available_slots(), 1);
+        assert!(harness.state.quota.usage("acme").in_flight_bytes > 0);
+
+        // Abort the in-flight request (simulates client disconnect / server timeout).
+        handle.abort();
+        let _ = handle.await;
+        drop(tx);
+
+        // RAII cleanup must remove the staging file and restore quota + global budget.
+        assert!(
+            harness.store.staging_entries().unwrap().is_empty(),
+            "aborted PyPI upload left an orphan staging file"
+        );
+        assert_eq!(harness.catalog.asset_count(), 0);
+        assert_eq!(harness.state.quota.usage("acme").in_flight_bytes, 0);
+        assert_eq!(harness.state.quota.usage("acme").active_uploads, 0);
+        assert_eq!(harness.state.upload_budget.available_slots(), 2);
+        assert_eq!(harness.state.upload_budget.available_bytes(), 64 * 1024);
+    }
+
+    #[tokio::test]
+    async fn pypi_global_saturation_returns_503_with_retry_after_and_quota_refuses_mid_stream() {
+        // 1. Global concurrency saturation: 1 slot, non-blocking fail-closed.
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::PyPi,
+            "pypi-hosted",
+            serde_json::json!({}),
+            UploadBudgetLimits {
+                max_metadata_bytes: 8 * 1024,
+                max_payload_bytes: 64 * 1024,
+                max_in_flight_bytes: 64 * 1024,
+                max_concurrent_uploads: 1,
+                acquire_timeout: Duration::ZERO,
+                retry_after_secs: 4,
+            },
+            QuotaLimits {
+                max_stored_bytes_per_account: Some(4 * 1024),
+                max_concurrent_uploads_per_account: None,
+                retry_after_secs: 2,
+            },
+        );
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(4);
+        let body1 = Body::from_stream(stream::poll_fn(move |cx| rx.poll_recv(cx)));
+        let router1 = harness.router.clone();
+        let in_flight =
+            tokio::spawn(async move { router1.oneshot(upload_request(body1, None)).await });
+
+        tx.send(Ok(Bytes::from(format!(
+            "--{BOUNDARY}\r\n\
+             Content-Disposition: form-data; name=\"name\"\r\n\r\nheld\r\n"
+        ))))
+        .await
+        .unwrap();
+        for _ in 0..100 {
+            if harness.state.upload_budget.available_slots() == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(harness.state.upload_budget.available_slots(), 0);
+
+        // Concurrent second upload must fail closed with 503 + Retry-After.
+        let small = vec![0x33u8; 1024];
+        let body2 = multipart_body(
+            "second",
+            "1.0.0",
+            "second-1.0.0-py3-none-any.whl",
+            &small,
+            &sha256_hex(&small),
+            &[],
+            None,
+        );
+        let len2 = body2.len();
+        let refused = harness
+            .router
+            .clone()
+            .oneshot(upload_request(Body::from(body2), Some(len2)))
+            .await
+            .expect("response");
+        assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            refused
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("4")
+        );
+
+        // Cancel first upload to release slot.
+        in_flight.abort();
+        let _ = in_flight.await;
+        drop(tx);
+        assert_eq!(harness.state.upload_budget.available_slots(), 1);
+
+        // 2. Account storage quota (4 KiB) refuses an 8 KiB wheel mid-stream -> 413, no staging left.
+        let over_quota = vec![0x77u8; 8 * 1024];
+        let body3 = multipart_body(
+            "quotaover",
+            "1.0.0",
+            "quotaover-1.0.0-py3-none-any.whl",
+            &over_quota,
+            &sha256_hex(&over_quota),
+            &[],
+            None,
+        );
+        let len3 = body3.len();
+        let quota_refused = harness
+            .router
+            .clone()
+            .oneshot(upload_request(Body::from(body3), Some(len3)))
+            .await
+            .expect("response");
+        assert_eq!(quota_refused.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+        assert_eq!(harness.state.quota.usage("acme").stored_bytes, 0);
+        assert_eq!(harness.state.quota.usage("acme").in_flight_bytes, 0);
+
+        // 3. A 2 KiB wheel fits quota and budget -> 200 OK.
+        let fits = vec![0x55u8; 2 * 1024];
+        let body4 = multipart_body(
+            "fits",
+            "1.0.0",
+            "fits-1.0.0-py3-none-any.whl",
+            &fits,
+            &sha256_hex(&fits),
+            &[],
+            None,
+        );
+        let len4 = body4.len();
+        let ok = harness
+            .router
+            .clone()
+            .oneshot(upload_request(Body::from(body4), Some(len4)))
+            .await
+            .expect("response");
+        assert_eq!(ok.status(), StatusCode::OK);
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+    }
 }

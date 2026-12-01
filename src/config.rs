@@ -942,6 +942,149 @@ impl QuotaConfig {
     }
 }
 
+/// Memory and concurrency budgets for package uploads (npm and PyPI, HSP-338).
+///
+/// Separates per-request metadata bytes from artifact payload bytes, and bounds
+/// process-wide in-flight memory and concurrency so concurrent publishes cannot
+/// exhaust RSS. Every field has a safe, backward-compatible default; invalid
+/// or incoherent values fail validation at startup.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UploadBudgetConfig {
+    /// Maximum metadata bytes accepted in a single upload request (PyPI text
+    /// form fields and ignored parts; npm JSON excluding the base64 tarball
+    /// payload, plus dist-tag and deprecate bodies).
+    ///
+    /// Default: 262144 (256 KiB).
+    #[serde(default = "the_default_upload_max_metadata_bytes")]
+    pub max_metadata_bytes: usize,
+    /// Maximum decoded artifact payload bytes accepted in a single npm or PyPI
+    /// upload. When absent, inherits `server.max_body_size`. Must be greater
+    /// than zero and must not exceed `server.max_body_size`.
+    ///
+    /// Default: absent (inherits `server.max_body_size`).
+    #[serde(default)]
+    pub max_payload_bytes: Option<usize>,
+    /// Global in-flight RAM budget, in bytes, shared across concurrent npm and
+    /// PyPI uploads.
+    ///
+    /// Default: 134217728 (128 MiB).
+    #[serde(default = "the_default_upload_max_in_flight_bytes")]
+    pub max_in_flight_bytes: usize,
+    /// Maximum number of concurrent npm and PyPI upload/write requests in
+    /// flight across the deployment.
+    ///
+    /// Default: 16.
+    #[serde(default = "the_default_upload_max_concurrent_uploads")]
+    pub max_concurrent_uploads: usize,
+    /// Maximum time, in milliseconds, an upload waits for global budget
+    /// capacity (backpressure window) before failing closed with `503`. `0`
+    /// disables waiting (immediate non-blocking rejection when saturated).
+    ///
+    /// Default: 5000 (5 seconds).
+    #[serde(default = "the_default_upload_acquire_timeout_ms")]
+    pub acquire_timeout_ms: u64,
+    /// Seconds advertised in `Retry-After` when the global upload budget is
+    /// saturated. Minimum: 1.
+    ///
+    /// Default: 1.
+    #[serde(default = "the_default_upload_retry_after_secs")]
+    pub retry_after_secs: u64,
+}
+
+fn the_default_upload_max_metadata_bytes() -> usize {
+    crate::upload_budget::DEFAULT_MAX_METADATA_BYTES
+}
+
+fn the_default_upload_max_in_flight_bytes() -> usize {
+    crate::upload_budget::DEFAULT_MAX_IN_FLIGHT_BYTES
+}
+
+fn the_default_upload_max_concurrent_uploads() -> usize {
+    crate::upload_budget::DEFAULT_MAX_CONCURRENT_UPLOADS
+}
+
+fn the_default_upload_acquire_timeout_ms() -> u64 {
+    crate::upload_budget::DEFAULT_ACQUIRE_TIMEOUT_MS
+}
+
+fn the_default_upload_retry_after_secs() -> u64 {
+    crate::upload_budget::DEFAULT_RETRY_AFTER_SECS
+}
+
+impl Default for UploadBudgetConfig {
+    fn default() -> Self {
+        Self {
+            max_metadata_bytes: the_default_upload_max_metadata_bytes(),
+            max_payload_bytes: None,
+            max_in_flight_bytes: the_default_upload_max_in_flight_bytes(),
+            max_concurrent_uploads: the_default_upload_max_concurrent_uploads(),
+            acquire_timeout_ms: the_default_upload_acquire_timeout_ms(),
+            retry_after_secs: the_default_upload_retry_after_secs(),
+        }
+    }
+}
+
+impl UploadBudgetConfig {
+    /// Validates upload budget fields and coherence against `server.max_body_size`.
+    pub fn validate(&self, server_max_body_size: usize) -> Result<(), ConfigError> {
+        if self.max_metadata_bytes == 0 {
+            return Err(ConfigError::Message(
+                "Invalid upload_budget configuration: max_metadata_bytes must be greater than zero. Set HODEI_UPLOAD_BUDGET__MAX_METADATA_BYTES to a positive byte limit".to_string(),
+            ));
+        }
+        if let Some(payload) = self.max_payload_bytes {
+            if payload == 0 {
+                return Err(ConfigError::Message(
+                    "Invalid upload_budget configuration: max_payload_bytes must be greater than zero. Set HODEI_UPLOAD_BUDGET__MAX_PAYLOAD_BYTES to a positive byte limit or omit it".to_string(),
+                ));
+            }
+            if payload > server_max_body_size {
+                return Err(ConfigError::Message(format!(
+                    "Invalid upload_budget configuration: max_payload_bytes ({payload}) cannot exceed server.max_body_size ({server_max_body_size})"
+                )));
+            }
+        }
+        if self.max_in_flight_bytes == 0 || self.max_in_flight_bytes > u32::MAX as usize {
+            return Err(ConfigError::Message(format!(
+                "Invalid upload_budget configuration: max_in_flight_bytes ({}) must be between 1 and {}. Set HODEI_UPLOAD_BUDGET__MAX_IN_FLIGHT_BYTES inside that range",
+                self.max_in_flight_bytes,
+                u32::MAX
+            )));
+        }
+        if self.max_in_flight_bytes < self.max_metadata_bytes {
+            return Err(ConfigError::Message(format!(
+                "Invalid upload_budget configuration: max_in_flight_bytes ({}) must be at least max_metadata_bytes ({})",
+                self.max_in_flight_bytes, self.max_metadata_bytes
+            )));
+        }
+        if self.max_concurrent_uploads == 0 {
+            return Err(ConfigError::Message(
+                "Invalid upload_budget configuration: max_concurrent_uploads must be greater than zero. Set HODEI_UPLOAD_BUDGET__MAX_CONCURRENT_UPLOADS to at least 1".to_string(),
+            ));
+        }
+        if self.retry_after_secs == 0 {
+            return Err(ConfigError::Message(
+                "Invalid upload_budget configuration: retry_after_secs must be at least 1 second, and 0 was given".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Builds the runtime [`crate::upload_budget::UploadBudget`] anchored to
+    /// `server.max_body_size`.
+    pub fn the_budget(&self, server_max_body_size: usize) -> crate::upload_budget::UploadBudget {
+        crate::upload_budget::UploadBudget::new(crate::upload_budget::UploadBudgetLimits {
+            max_metadata_bytes: self.max_metadata_bytes,
+            max_payload_bytes: self.max_payload_bytes.unwrap_or(server_max_body_size),
+            max_in_flight_bytes: self.max_in_flight_bytes,
+            max_concurrent_uploads: self.max_concurrent_uploads,
+            acquire_timeout: std::time::Duration::from_millis(self.acquire_timeout_ms),
+            retry_after_secs: self.retry_after_secs,
+        })
+    }
+}
+
 /// The egress of the remote proxy: where the service may fetch from.
 ///
 /// A proxy repository names an upstream, but the repository configuration
@@ -1139,6 +1282,10 @@ pub struct AppConfig {
     /// it may do at once.
     #[serde(default)]
     pub quota: QuotaConfig,
+
+    /// Memory and concurrency budgets for npm and PyPI package uploads (HSP-338).
+    #[serde(default)]
+    pub upload_budget: UploadBudgetConfig,
 
     /// The public address of the deployment: the URL the clients are
     /// told about, and the proxies whose forwarded headers are believed.
@@ -1568,6 +1715,7 @@ impl AppConfig {
         }
         self.investigation.validate()?;
         self.quota.validate()?;
+        self.upload_budget.validate(self.server.max_body_size)?;
         self.public_url.validate()?;
         self.signing.validate()?;
         self.trust.validate()?;
@@ -2900,5 +3048,138 @@ mod trust_cache_config_tests {
         );
         assert!(read("cache_max_entriez = 128").is_err());
         assert!(read("cache_max_entries = -1").is_err());
+    }
+}
+
+#[cfg(test)]
+mod upload_budget_config_tests {
+    use super::*;
+
+    #[test]
+    fn upload_budget_defaults_are_valid_and_incoherent_values_are_rejected() {
+        let defaults = UploadBudgetConfig::default();
+        defaults
+            .validate(10 * 1024 * 1024)
+            .expect("defaults are valid for 10 MiB");
+        defaults
+            .validate(65_536)
+            .expect("defaults remain valid when max_body_size is lowered");
+
+        let zero_meta = UploadBudgetConfig {
+            max_metadata_bytes: 0,
+            ..Default::default()
+        };
+        assert!(zero_meta.validate(10 * 1024 * 1024).is_err());
+
+        let zero_payload = UploadBudgetConfig {
+            max_payload_bytes: Some(0),
+            ..Default::default()
+        };
+        assert!(zero_payload.validate(10 * 1024 * 1024).is_err());
+
+        let payload_above_server = UploadBudgetConfig {
+            max_payload_bytes: Some(20 * 1024 * 1024),
+            ..Default::default()
+        };
+        assert!(payload_above_server.validate(10 * 1024 * 1024).is_err());
+
+        let zero_in_flight = UploadBudgetConfig {
+            max_in_flight_bytes: 0,
+            ..Default::default()
+        };
+        assert!(zero_in_flight.validate(10 * 1024 * 1024).is_err());
+
+        let in_flight_below_meta = UploadBudgetConfig {
+            max_metadata_bytes: 512 * 1024,
+            max_in_flight_bytes: 256 * 1024,
+            ..Default::default()
+        };
+        assert!(in_flight_below_meta.validate(10 * 1024 * 1024).is_err());
+
+        let zero_slots = UploadBudgetConfig {
+            max_concurrent_uploads: 0,
+            ..Default::default()
+        };
+        assert!(zero_slots.validate(10 * 1024 * 1024).is_err());
+
+        let zero_retry = UploadBudgetConfig {
+            retry_after_secs: 0,
+            ..Default::default()
+        };
+        assert!(zero_retry.validate(10 * 1024 * 1024).is_err());
+
+        // acquire_timeout_ms = 0 is valid (non-blocking fail-closed mode).
+        let non_blocking = UploadBudgetConfig {
+            acquire_timeout_ms: 0,
+            ..Default::default()
+        };
+        non_blocking
+            .validate(10 * 1024 * 1024)
+            .expect("zero timeout means non-blocking try_acquire");
+
+        // Unknown fields are refused.
+        let read = |toml: &str| {
+            Config::builder()
+                .add_source(File::from_str(toml, ::config::FileFormat::Toml))
+                .build()
+                .unwrap()
+                .try_deserialize::<UploadBudgetConfig>()
+        };
+        assert!(read("unknown_key = 1").is_err());
+        assert_eq!(
+            read("max_metadata_bytes = 65536\nmax_concurrent_uploads = 4")
+                .unwrap()
+                .max_concurrent_uploads,
+            4
+        );
+    }
+
+    #[test]
+    fn upload_budget_environment_overrides_are_honored() {
+        let mut overrides: std::collections::HashMap<String, String> = [
+            ("HODEI_SERVER__PORT", "41535"),
+            ("HODEI_SERVER__HOST", "127.0.0.1"),
+            ("HODEI_DATABASE__DB_TYPE", "dgraph"),
+            ("HODEI_GRAPH__ENDPOINT", "127.0.0.1:9080"),
+            ("HODEI_GRAPH__TLS__ENABLED", "false"),
+            ("HODEI_SCHEMA__REGISTER_IAM_ON_STARTUP", "true"),
+            ("HODEI_LOGGING__LEVEL", "warn"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        overrides.insert(
+            "HODEI_UPLOAD_BUDGET__MAX_METADATA_BYTES".to_string(),
+            "131072".to_string(),
+        );
+        overrides.insert(
+            "HODEI_UPLOAD_BUDGET__MAX_PAYLOAD_BYTES".to_string(),
+            "2097152".to_string(),
+        );
+        overrides.insert(
+            "HODEI_UPLOAD_BUDGET__MAX_IN_FLIGHT_BYTES".to_string(),
+            "16777216".to_string(),
+        );
+        overrides.insert(
+            "HODEI_UPLOAD_BUDGET__MAX_CONCURRENT_UPLOADS".to_string(),
+            "4".to_string(),
+        );
+        overrides.insert(
+            "HODEI_UPLOAD_BUDGET__ACQUIRE_TIMEOUT_MS".to_string(),
+            "250".to_string(),
+        );
+        overrides.insert(
+            "HODEI_UPLOAD_BUDGET__RETRY_AFTER_SECS".to_string(),
+            "3".to_string(),
+        );
+
+        let config = build_config(environment_source().source(Some(overrides)))
+            .expect("upload_budget environment overrides must parse");
+        assert_eq!(config.upload_budget.max_metadata_bytes, 131_072);
+        assert_eq!(config.upload_budget.max_payload_bytes, Some(2_097_152));
+        assert_eq!(config.upload_budget.max_in_flight_bytes, 16_777_216);
+        assert_eq!(config.upload_budget.max_concurrent_uploads, 4);
+        assert_eq!(config.upload_budget.acquire_timeout_ms, 250);
+        assert_eq!(config.upload_budget.retry_after_secs, 3);
     }
 }

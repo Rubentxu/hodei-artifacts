@@ -284,7 +284,9 @@ async fn bootstrap_graph_profile(
     // `DgraphQuotaStore` waits for its production consumer), and the
     // production security bundle, which on this profile is the file-based
     // gate without the persistence step.
-    let app_state = app_state.with_body_limit(config.server.max_body_size);
+    let app_state = app_state
+        .with_body_limit(config.server.max_body_size)
+        .with_upload_budget(config.upload_budget.the_budget(config.server.max_body_size));
     // Readiness of the graph profile: the alpha (reachable + valid ACL
     // login, one authenticated read) and the content store. Without this the
     // default `NothingRequired` probe would report ready with the alpha down.
