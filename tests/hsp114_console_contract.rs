@@ -629,6 +629,233 @@ async fn the_capabilities_say_what_can_be_created() {
         formats.iter().all(|format| format["name"] != "helm"),
         "a format that this release does not serve is not offered: helm"
     );
+
+    // Every served format carries structured operations matching the common
+    // catalog registry (dialect, declarable, served, native-client status).
+    for &format in RepositoryFormat::served() {
+        let wire = of(format.as_str());
+        let operations = wire["operations"].as_array().expect("operations array");
+        assert_eq!(operations.len(), format.serves_modes().len());
+        for &mode in format.serves_modes() {
+            let cell = hodei_catalog::conformance_cell(format, mode);
+            let op = operations
+                .iter()
+                .find(|entry| entry["mode"] == mode.as_str())
+                .unwrap_or_else(|| {
+                    panic!("missing operation {}/{}", format.as_str(), mode.as_str())
+                });
+            assert_eq!(op["dialect"], cell.dialect);
+            assert_eq!(op["declarable"], cell.declarable);
+            assert_eq!(op["served"], cell.served);
+            assert_eq!(op["accreditation"], cell.status.wire_str());
+            assert_eq!(
+                op["accredited_with_native_client"],
+                cell.status.is_native_client_accredited()
+            );
+        }
+    }
+
+    // Deployment capabilities reflect what is actually wired in this instance.
+    assert_eq!(body["deployment"]["repository_creation"]["available"], true);
+    assert_eq!(body["deployment"]["proxy"]["available"], true);
+    assert_eq!(body["deployment"]["apt_snapshots"]["available"], true);
+    assert_eq!(body["deployment"]["trusted_channel"]["available"], true);
+    assert_eq!(body["deployment"]["signed_urls"]["available"], false);
+    assert!(
+        body["deployment"]["signed_urls"]["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("[signing]")),
+        "unconfigured signing keys must report an explicit reason"
+    );
+}
+
+#[tokio::test]
+async fn missing_deployment_dependencies_are_refused_coherently_between_capabilities_and_creation()
+{
+    let tmp = Workdir::new();
+    let store = Arc::new(tmp.tenant().catalog_store().await);
+
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = false;
+    tmp.apply(&mut config);
+
+    let state = bootstrap(
+        &config,
+        BootstrapConfig {
+            register_iam_schema: false,
+            schema_version: None,
+            validate_schemas: false,
+        },
+    )
+    .await
+    .expect("bootstrap")
+    .with_authorization(cedar())
+    .with_repository_auth(
+        Arc::new(TestAuthenticator),
+        Arc::new(hodei_artifacts_api::repository::InMemoryRepositoryReader::empty()),
+    )
+    .with_catalog(store.clone(), store.clone())
+    .with_catalog_search(store.clone())
+    .without_proxy_plane()
+    .without_apt_snapshot_store()
+    .without_trust_ledger();
+    let app = build_router(state, &config);
+
+    // Capabilities reflect the missing dependencies and never offer unservable
+    // modes in `formats[].modes`.
+    let cap_response = app
+        .clone()
+        .oneshot(request("GET", "/api/v1/capabilities", "alice", None))
+        .await
+        .expect("capabilities response");
+    assert_eq!(cap_response.status(), StatusCode::OK);
+    let cap_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(cap_response.into_body(), 1024 * 1024)
+            .await
+            .expect("capabilities body"),
+    )
+    .expect("json");
+    assert_eq!(cap_body["deployment"]["proxy"]["available"], false);
+    assert_eq!(cap_body["deployment"]["apt_snapshots"]["available"], false);
+    assert_eq!(
+        cap_body["deployment"]["trusted_channel"]["available"],
+        false
+    );
+
+    let formats = cap_body["formats"].as_array().expect("formats");
+    for entry in formats {
+        let modes = entry["modes"].as_array().expect("modes");
+        assert!(
+            modes.iter().all(|mode| mode != "proxy"),
+            "proxy must not be offered when proxy_plane is unconfigured: {}",
+            entry["name"]
+        );
+    }
+    let apt = formats
+        .iter()
+        .find(|entry| entry["name"] == "apt")
+        .expect("apt hosted remains served");
+    assert_eq!(apt["modes"], json!(["hosted"]));
+    let apt_group_op = apt["operations"]
+        .as_array()
+        .expect("apt operations")
+        .iter()
+        .find(|op| op["mode"] == "group")
+        .expect("apt group operation");
+    assert_eq!(apt_group_op["declarable"], true);
+    assert_eq!(apt_group_op["served"], false);
+    assert!(apt_group_op["unavailable_reason"].as_str().is_some());
+
+    // Creating a proxy repository is explicitly refused with 501.
+    let proxy_create = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            "alice",
+            Some(json!({
+                "name": "blocked-proxy",
+                "format": "npm",
+                "mode": "proxy",
+                "settings": {
+                    "proxy": {
+                        "upstream": {
+                            "id": "central",
+                            "url": "https://registry.example.org/",
+                            "scopes": ["/"]
+                        }
+                    }
+                }
+            })),
+        ))
+        .await
+        .expect("proxy create response");
+    assert_eq!(proxy_create.status(), StatusCode::NOT_IMPLEMENTED);
+    let proxy_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(proxy_create.into_body(), 1024 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+    assert_eq!(proxy_body["error"], "unavailable");
+    assert_eq!(
+        proxy_body["message"],
+        cap_body["deployment"]["proxy"]["reason"]
+    );
+
+    // Creating an APT group is explicitly refused with 501.
+    let apt_group_create = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            "alice",
+            Some(json!({
+                "name": "blocked-apt-group",
+                "format": "apt",
+                "mode": "group",
+                "settings": { "group": { "members": ["upstream-apt"] } }
+            })),
+        ))
+        .await
+        .expect("apt group create response");
+    assert_eq!(apt_group_create.status(), StatusCode::NOT_IMPLEMENTED);
+    let apt_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(apt_group_create.into_body(), 1024 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+    assert_eq!(apt_body["error"], "unavailable");
+    assert_eq!(
+        apt_body["message"],
+        cap_body["deployment"]["apt_snapshots"]["reason"]
+    );
+
+    // Creating a hosted repository with trusted channel is explicitly refused with 501.
+    let trusted_create = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            "alice",
+            Some(json!({
+                "name": "blocked-trusted",
+                "format": "raw",
+                "mode": "hosted",
+                "settings": { "trust": { "serve": "trusted" } }
+            })),
+        ))
+        .await
+        .expect("trusted create response");
+    assert_eq!(trusted_create.status(), StatusCode::NOT_IMPLEMENTED);
+    let trusted_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(trusted_create.into_body(), 1024 * 1024)
+            .await
+            .expect("body"),
+    )
+    .expect("json");
+    assert_eq!(trusted_body["error"], "unavailable");
+    assert_eq!(
+        trusted_body["message"],
+        cap_body["deployment"]["trusted_channel"]["reason"]
+    );
+
+    // An open hosted repository without missing dependencies still succeeds.
+    let ok_create = app
+        .oneshot(request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            "alice",
+            Some(json!({
+                "name": "open-raw",
+                "format": "raw",
+                "mode": "hosted"
+            })),
+        ))
+        .await
+        .expect("open create response");
+    assert_eq!(ok_create.status(), StatusCode::CREATED);
 }
 
 #[tokio::test]

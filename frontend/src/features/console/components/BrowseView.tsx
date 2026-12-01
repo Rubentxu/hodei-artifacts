@@ -26,31 +26,14 @@ import { Spinner } from '@/components/ui/Spinner';
 
 import type { SearchParams } from '../api/consoleApi';
 import { failureOf } from '../api/errors';
-import type { RepositoryFormat, SearchHit, TrustState } from '../api/types';
-import { useSearch } from '../hooks/useConsole';
+import type { SearchHit, TrustState } from '../api/types';
+import { useCapabilities, useSearch } from '../hooks/useConsole';
 import { buildPackageDetailPath } from '../lib/packageReference';
 import { FailureNotice } from './FailureNotice';
+import { formatLabel } from './formatLabels';
 
 /** How many results the page brings. */
 const PAGE_SIZE = 20;
-
-/** Supported catalog formats for filtering via `attribute=format=<name>`. */
-const FORMAT_OPTIONS: ReadonlyArray<{
-  value: RepositoryFormat;
-  label: string;
-}> = [
-  { value: 'raw', label: 'Raw' },
-  { value: 'oci', label: 'OCI' },
-  { value: 'maven2', label: 'Maven 2' },
-  { value: 'npm', label: 'npm' },
-  { value: 'pypi', label: 'PyPI' },
-  { value: 'cargo', label: 'Cargo' },
-  { value: 'nuget', label: 'NuGet' },
-  { value: 'go', label: 'Go' },
-  { value: 'helm', label: 'Helm' },
-  { value: 'apt', label: 'APT' },
-  { value: 'rpm', label: 'RPM' },
-];
 
 /** The label of a trust state. */
 const TRUST_LABELS: Record<TrustState, string> = {
@@ -160,6 +143,25 @@ export const BrowseView = ({
     ]
   );
 
+  const capabilities = useCapabilities();
+  const formatOptions = useMemo(() => {
+    const served = capabilities.data?.formats ?? [];
+    const options = served.map(candidate => ({
+      value: candidate.name,
+      label: formatLabel(candidate.name),
+    }));
+    if (
+      draft.format &&
+      !options.some(option => option.value === draft.format)
+    ) {
+      options.push({
+        value: draft.format,
+        label: formatLabel(draft.format),
+      });
+    }
+    return options;
+  }, [capabilities.data, draft.format]);
+
   const search = useSearch(query);
 
   const submit = (event: FormEvent) => {
@@ -266,7 +268,7 @@ export const BrowseView = ({
               className="flex h-10 w-full rounded-md border border-input bg-background px-3 py-2 text-sm ring-offset-background focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
             >
               <option value="">All formats</option>
-              {FORMAT_OPTIONS.map(option => (
+              {formatOptions.map(option => (
                 <option key={option.value} value={option.value}>
                   {option.label}
                 </option>

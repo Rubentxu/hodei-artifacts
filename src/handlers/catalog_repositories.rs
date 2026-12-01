@@ -70,6 +70,8 @@ pub enum CatalogRepositoryError {
     Corrupt,
     /// Something failed inside.
     Internal,
+    /// A required deployment feature/dependency is not configured.
+    NotImplemented(String),
     /// The catalog could not answer.
     Unavailable,
 }
@@ -92,6 +94,10 @@ impl IntoResponse for CatalogRepositoryError {
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 error_body("indeterminate", "internal error"),
+            ),
+            Self::NotImplemented(reason) => (
+                StatusCode::NOT_IMPLEMENTED,
+                error_body("unavailable", &reason),
             ),
             Self::Unavailable => (
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -285,6 +291,17 @@ pub async fn create_repository(
         .catalog_writer
         .as_ref()
         .ok_or(CatalogRepositoryError::Unavailable)?;
+    if let Some(reason) =
+        crate::handlers::capabilities::deployment_unavailable_reason(&state, body.format, body.mode)
+    {
+        return Err(CatalogRepositoryError::NotImplemented(reason.to_string()));
+    }
+    if ServeChannel::of(&config) == ServeChannel::Trusted
+        && let Some(reason) =
+            crate::handlers::capabilities::trusted_channel_unavailable_reason(&state)
+    {
+        return Err(CatalogRepositoryError::NotImplemented(reason.to_string()));
+    }
     let now = state.identity.now();
     let descriptor = RepositoryDescriptor {
         hrn: hrn.clone(),

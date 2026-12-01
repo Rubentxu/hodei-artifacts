@@ -313,4 +313,154 @@ describe('RepositoryCreateDialog', () => {
     );
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it('fails closed with an explicit reason when deployment repository creation is unavailable', async () => {
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [],
+          deployment: {
+            repository_creation: {
+              available: false,
+              reason: 'catalog writer is not configured in this deployment',
+            },
+          },
+        })
+      )
+    );
+
+    render(<RepositoryCreateDialog open onClose={() => {}} />);
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'catalog writer is not configured in this deployment'
+    );
+    expect(screen.queryByRole('combobox')).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
+  });
+
+  it('refuses unserved deployment modalities, marks protocol-only modes, and disables unavailable trusted channel', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [
+            {
+              name: 'rpm',
+              modes: ['hosted', 'proxy'],
+              operations: [
+                {
+                  mode: 'hosted',
+                  dialect: 'rpm-repomd',
+                  declarable: true,
+                  served: true,
+                  accreditation: 'native_client',
+                  accredited_with_native_client: true,
+                },
+                {
+                  mode: 'proxy',
+                  dialect: 'rpm-repomd',
+                  declarable: true,
+                  served: true,
+                  accreditation: 'protocol_only',
+                  accredited_with_native_client: false,
+                  requires: ['proxy'],
+                },
+                {
+                  mode: 'group',
+                  dialect: 'rpm-repomd',
+                  declarable: true,
+                  served: false,
+                  accreditation: 'native_client',
+                  accredited_with_native_client: true,
+                  unavailable_reason: 'group backend is disabled in this deployment',
+                },
+              ],
+            },
+          ],
+          deployment: {
+            repository_creation: { available: true },
+            proxy: { available: true },
+            trusted_channel: {
+              available: false,
+              reason: 'trust ledger is not configured in this deployment',
+            },
+          },
+        })
+      )
+    );
+
+    render(<RepositoryCreateDialog open onClose={() => {}} />);
+
+    await screen.findByRole('option', { name: 'RPM' });
+    await user.selectOptions(screen.getByRole('combobox'), 'rpm');
+
+    // Only served modes (`hosted` and `proxy`) are selectable radios; `group` is excluded and explained.
+    expect(screen.getAllByRole('radio')).toHaveLength(2);
+    expect(screen.queryByRole('radio', { name: /Group/ })).not.toBeInTheDocument();
+    expect(
+      screen.getByText(/group backend is disabled in this deployment/)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/Protocol verified \(not native-client accredited\)/)
+    ).toBeInTheDocument();
+
+    // Trusted channel checkbox is disabled with explicit reason when trust ledger is absent.
+    await user.click(screen.getByRole('radio', { name: /Hosted/ }));
+    expect(
+      screen.getByRole('checkbox', {
+        name: /Serve only what has a live concession/,
+      })
+    ).toBeDisabled();
+    expect(
+      screen.getByText(/trust ledger is not configured in this deployment/)
+    ).toBeInTheDocument();
+  });
+
+  it('warns when a selected operation depends on an unconfigured deployment capability', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [
+            {
+              name: 'terraform',
+              modes: ['proxy'],
+              operations: [
+                {
+                  mode: 'proxy',
+                  dialect: 'terraform-provider-network-mirror',
+                  declarable: true,
+                  served: true,
+                  accreditation: 'native_client',
+                  accredited_with_native_client: true,
+                  requires: ['proxy', 'signed_urls'],
+                },
+              ],
+            },
+          ],
+          deployment: {
+            repository_creation: { available: true },
+            proxy: { available: true },
+            signed_urls: {
+              available: false,
+              reason: 'no signing key is configured in [signing]',
+            },
+          },
+        })
+      )
+    );
+
+    render(<RepositoryCreateDialog open onClose={() => {}} />);
+
+    await screen.findByRole('option', { name: 'terraform' });
+    await user.selectOptions(screen.getByRole('combobox'), 'terraform');
+    await user.click(screen.getByRole('radio', { name: /Proxy/ }));
+
+    expect(
+      screen.getByText(/terraform-provider-network-mirror/)
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(/no signing key is configured in \[signing\]/)
+    ).toBeInTheDocument();
+  });
 });

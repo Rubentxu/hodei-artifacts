@@ -11,7 +11,7 @@ import { http, HttpResponse, delay } from 'msw';
 import { screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MemoryRouter, useLocation, useNavigate } from 'react-router-dom';
-import { describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it } from 'vitest';
 
 import SearchPage from '@/pages/search/SearchPage';
 import { server } from '@/shared/test/mocks/server';
@@ -33,6 +33,20 @@ const theHit = {
 };
 
 describe('BrowseView', () => {
+  beforeEach(() => {
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [
+            { name: 'npm', modes: ['hosted', 'proxy', 'group'] },
+            { name: 'pypi', modes: ['hosted', 'proxy', 'group'] },
+            { name: 'terraform', modes: ['hosted', 'proxy'] },
+          ],
+        })
+      )
+    );
+  });
+
   it('does not say that there are no results while the search is on its way', async () => {
     server.use(
       http.get('/api/v1/search', async () => {
@@ -400,5 +414,33 @@ describe('BrowseView', () => {
     for (const params of capturedParams) {
       expect(params).not.toHaveProperty('cursor');
     }
+  });
+
+  it('derives format filter options from capabilities without a hardcoded allowlist', async () => {
+    server.use(
+      http.get('/api/v1/search', () =>
+        HttpResponse.json({
+          total: 0,
+          more: false,
+          limit: 20,
+          offset: 0,
+          results: [],
+        })
+      )
+    );
+
+    render(
+      <MemoryRouter initialEntries={['/console/browse']}>
+        <BrowseView />
+      </MemoryRouter>
+    );
+
+    expect(
+      await screen.findByRole('option', { name: 'terraform' })
+    ).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'npm' })).toBeInTheDocument();
+    expect(
+      screen.queryByRole('option', { name: 'Helm' })
+    ).not.toBeInTheDocument();
   });
 });
