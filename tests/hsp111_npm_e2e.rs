@@ -779,3 +779,256 @@ fn upload_budget_separates_metadata_from_payload_and_bounds_in_flight_memory() {
 
     support::stop(&mut service);
 }
+
+/// HSP-346 (AC1/AC2): a real failure between phase 1 (tarball published in
+/// Dgraph) and phase 2 (packument snapshot commit) triggers clean compensation
+/// so no orphan tarball remains exposed in Dgraph, and a subsequent publish
+/// succeeds cleanly.
+#[test]
+fn phase2_failure_compensates_cleanly_in_dgraph_and_allows_subsequent_publish() {
+    use hodei_catalog::{CatalogError, CatalogReader};
+
+    let deployment = Deployment::new();
+    deployment.seed_npm(&[("npm-hosted", Value::Null)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let dir = deployment.directory.path();
+    let tarball = vec![0x5Au8; 4096];
+
+    // Quota fits the 4096-byte tarball in phase 1 (leaving 104 bytes), so
+    // phase 2 fails closed with 413 when persisting the ~600-byte packument.
+    let quota_limit = (tarball.len() + 104).to_string();
+    let mut service =
+        deployment.start(&[("HODEI_QUOTA__MAX_STORED_BYTES_PER_ACCOUNT", &quota_limit)]);
+    let port = service.port;
+
+    let failed = call(
+        dir,
+        port,
+        "PUT",
+        "/npm/npm-hosted/compkg",
+        &token,
+        Some(&publication("compkg", "1.0.0", &tarball)),
+    );
+    assert_eq!(
+        failed.status,
+        413,
+        "phase-2 quota refusal must fail closed: {}",
+        String::from_utf8_lossy(&failed.body)
+    );
+
+    // Clean compensation removed the phase-1 tarball: neither tarball nor
+    // packument is visible over HTTP.
+    assert_eq!(
+        call(
+            dir,
+            port,
+            "GET",
+            "/npm/npm-hosted/compkg/-/compkg-1.0.0.tgz",
+            &token,
+            None
+        )
+        .status,
+        404,
+        "clean compensation must remove the phase-1 orphan tarball"
+    );
+    assert_eq!(
+        call(dir, port, "GET", "/npm/npm-hosted/compkg", &token, None).status,
+        404
+    );
+
+    // Verify directly against real Dgraph that no orphan asset row survived.
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let tenant = deployment.graph.as_ref().expect("real Dgraph tenant");
+        let store = tenant.catalog_store().await;
+        let asset = store
+            .asset(FIRST_ACCOUNT, "npm-hosted", "compkg/-/compkg-1.0.0.tgz")
+            .await;
+        assert!(
+            matches!(asset, Err(CatalogError::Missing { .. })),
+            "Dgraph must not retain an orphan tarball after phase-2 rollback: {asset:?}"
+        );
+    });
+
+    support::stop(&mut service);
+
+    // Restart over the same Dgraph namespace with normal quota: retry succeeds cleanly.
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+    let created = call(
+        dir,
+        port,
+        "PUT",
+        "/npm/npm-hosted/compkg",
+        &token,
+        Some(&publication("compkg", "1.0.0", &tarball)),
+    );
+    assert_eq!(
+        created.status,
+        201,
+        "{}",
+        String::from_utf8_lossy(&created.body)
+    );
+    let dl = call(
+        dir,
+        port,
+        "GET",
+        "/npm/npm-hosted/compkg/-/compkg-1.0.0.tgz",
+        &token,
+        None,
+    );
+    assert_eq!(dl.status, 200);
+    assert_eq!(dl.body, tarball);
+    support::stop(&mut service);
+}
+
+/// HSP-346 (AC1/AC2): when phase 1 already committed a tarball in real Dgraph
+/// without a packument entry (simulating a crash or failed rollback), retrying
+/// with a different digest fails closed (403) without overwriting, while
+/// retrying with the exact same digest recovers idempotently (201).
+#[test]
+fn phase1_orphan_in_dgraph_recovers_idempotently_for_same_digest_and_rejects_different_digest() {
+    use hodei_catalog::{CatalogReader, CatalogWriter, PackageCoordinates, Publication};
+    use hodei_evidence::domain::content::ContentDigest;
+    use hodei_hub::blob::{BlobStore, CommitExpectation, FileBlobStore};
+
+    let deployment = Deployment::new();
+    deployment.seed_npm(&[("npm-hosted", Value::Null)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let dir = deployment.directory.path();
+
+    let tarball_a = b"npm-dgraph-orphan-original-tarball-bytes".to_vec();
+    let tarball_b = b"npm-dgraph-orphan-TAMPERED-tarball-bytes".to_vec();
+    let digest_a = ContentDigest::of_bytes(&tarball_a);
+
+    // Seed an orphan phase-1 tarball directly into CAS + real Dgraph (without packument),
+    // simulating a crash right between phase 1 and phase 2.
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let blob_store = FileBlobStore::new(&deployment.cas).expect("cas store");
+        let mut session = blob_store.begin().await.expect("begin blob");
+        session.append(&tarball_a).await.expect("append blob");
+        session
+            .commit(CommitExpectation {
+                digest: digest_a.clone(),
+                length: tarball_a.len() as u64,
+            })
+            .await
+            .expect("commit blob");
+
+        let tenant = deployment.graph.as_ref().expect("real Dgraph tenant");
+        let catalog = tenant.catalog_store().await;
+        catalog
+            .publish(
+                FIRST_ACCOUNT,
+                Publication {
+                    repository: "npm-hosted".to_string(),
+                    asset_path: "recoverpkg/-/recoverpkg-1.0.0.tgz".to_string(),
+                    coordinates: PackageCoordinates {
+                        package_name: "recoverpkg".to_string(),
+                        package_version: "1.0.0".to_string(),
+                    },
+                    digest: digest_a.clone(),
+                    size_bytes: tarball_a.len() as u64,
+                    tags: Vec::new(),
+                    actor: "hrn:hodei:iam::acme:User/alice".to_string(),
+                    correlation_id: "hsp346-seed-orphan".to_string(),
+                    overwrite: false,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("seed orphan phase-1 tarball in Dgraph");
+    });
+
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+
+    // Packument does not exist yet.
+    assert_eq!(
+        call(dir, port, "GET", "/npm/npm-hosted/recoverpkg", &token, None).status,
+        404
+    );
+
+    // 1. Retry with DIFFERENT digest must fail closed with 403 without overwriting.
+    let rejected = call(
+        dir,
+        port,
+        "PUT",
+        "/npm/npm-hosted/recoverpkg",
+        &token,
+        Some(&publication("recoverpkg", "1.0.0", &tarball_b)),
+    );
+    assert_eq!(
+        rejected.status,
+        403,
+        "different-digest retry must fail closed: {}",
+        String::from_utf8_lossy(&rejected.body)
+    );
+    assert_eq!(
+        call(dir, port, "GET", "/npm/npm-hosted/recoverpkg", &token, None).status,
+        404
+    );
+    rt.block_on(async {
+        let tenant = deployment.graph.as_ref().expect("real Dgraph tenant");
+        let catalog = tenant.catalog_store().await;
+        let stored = catalog
+            .asset(
+                FIRST_ACCOUNT,
+                "npm-hosted",
+                "recoverpkg/-/recoverpkg-1.0.0.tgz",
+            )
+            .await
+            .expect("orphan tarball must remain untouched");
+        assert_eq!(stored.digest, digest_a);
+    });
+
+    // 2. Retry with EXACT SAME digest recovers idempotently -> 201 Created.
+    let recovered = call(
+        dir,
+        port,
+        "PUT",
+        "/npm/npm-hosted/recoverpkg",
+        &token,
+        Some(&publication("recoverpkg", "1.0.0", &tarball_a)),
+    );
+    assert_eq!(
+        recovered.status,
+        201,
+        "same-digest retry must recover idempotently: {}",
+        String::from_utf8_lossy(&recovered.body)
+    );
+
+    // Packument and tarball download both work with the original bytes & integrity.
+    let packument = call(dir, port, "GET", "/npm/npm-hosted/recoverpkg", &token, None);
+    assert_eq!(packument.status, 200);
+    let doc = json_of(&packument);
+    assert_eq!(
+        doc["versions"]["1.0.0"]["dist"]["integrity"],
+        json!(the_integrity(&tarball_a))
+    );
+    let dl = call(
+        dir,
+        port,
+        "GET",
+        "/npm/npm-hosted/recoverpkg/-/recoverpkg-1.0.0.tgz",
+        &token,
+        None,
+    );
+    assert_eq!(dl.status, 200);
+    assert_eq!(dl.body, tarball_a);
+
+    // 3. Once published in the packument, repeating the version still returns 403.
+    let dup = call(
+        dir,
+        port,
+        "PUT",
+        "/npm/npm-hosted/recoverpkg",
+        &token,
+        Some(&publication("recoverpkg", "1.0.0", &tarball_a)),
+    );
+    assert_eq!(dup.status, 403);
+
+    support::stop(&mut service);
+}

@@ -71,8 +71,8 @@ use crate::handlers::{bearer_token, correlation_id, record_audit};
 use crate::public_url::TheOrigin;
 use crate::publication::{
     AuthorizedWrite, ImmutableAssetPublication, PublicationError, SnapshotError, SnapshotOutcome,
-    SnapshotSpec, SnapshotTransition, WriteGateError, authorize_write, publish_immutable_in_state,
-    update_snapshot_in_state,
+    SnapshotSpec, SnapshotTransition, TwoPhasePublishError, WriteGateError, authorize_write,
+    publish_artifact_and_snapshot_in_state, update_snapshot_in_state,
 };
 use crate::quota::QuotaTicket;
 use crate::raw::conditional;
@@ -1159,8 +1159,11 @@ async fn the_index_fits(
             }
             None => pypi::ProjectDocument::new(project.as_str()),
         };
-    if document.file(&entry.filename).is_some() {
-        // It was already there: the document does not grow.
+    if let Some(existing) = document.file(&entry.filename) {
+        if existing.sha256 != entry.sha256 {
+            return Err(pypi::PypiError::FileExists.into());
+        }
+        // It was already there with the exact same digest: the document does not grow.
         return Ok(());
     }
     document
@@ -1292,70 +1295,104 @@ async fn upload(
     }
 
     // Check immutability before committing the staged blob so conflicting
-    // re-uploads leave no unreferenced blob behind.
-    match the_current_asset(state, write.context(), write.repo_key(), &asset_path).await {
-        Ok(Some(existing)) if existing.digest != digest => {
+    // re-uploads leave no unreferenced blob behind, and idempotent retries
+    // whose blob is already in CAS skip re-committing and double-charging quota.
+    let existing_asset =
+        match the_current_asset(state, write.context(), write.repo_key(), &asset_path).await {
+            Ok(existing) => existing,
+            Err(error) => {
+                staged.abort().await;
+                return Err(error.into());
+            }
+        };
+    let (digest, length) = match existing_asset {
+        Some(existing) if existing.digest != digest || existing.size_bytes != length => {
             staged.abort().await;
             return Err(pypi::PypiError::FileExists.into());
         }
-        Ok(_) => {}
-        Err(error) => {
-            staged.abort().await;
-            return Err(error.into());
-        }
-    }
-
-    let (digest, length) = staged.commit(store.as_ref()).await?;
-
-    match publish_immutable_in_state(
-        state,
-        &write,
-        ImmutableAssetPublication {
-            asset_path: asset_path.clone(),
-            coordinates: PackageCoordinates {
-                // A PyPI version may have more than one file--the wheel
-                // and the sdist-- and each is distinct content. That is why the
-                // name in the coordinates is the file's: two
-                // distributions of the same version are not the same published
-                // version.
-                package_name: asset_path.clone(),
-                package_version: upload.version.clone(),
-            },
-            digest: digest.clone(),
-            size_bytes: length,
-            correlation_id: correlation.to_string(),
-        },
-    )
-    .await
-    {
-        Ok(_) => {}
-        Err(PublicationError::Conflict) => {
-            // The same content again is not a problem: it is the same.
-            let existing =
-                the_current_asset(state, write.context(), write.repo_key(), &asset_path).await?;
-            if existing.is_none_or(|asset| asset.digest != digest) {
-                return Err(pypi::PypiError::FileExists.into());
+        Some(_) => match store.exists(&digest).await {
+            Ok(true) => {
+                staged.abort().await;
+                (digest, length)
             }
-        }
-        Err(error) => return Err(error.into()),
-    }
+            Ok(false) => staged.commit(store.as_ref()).await?,
+            Err(error) => {
+                staged.abort().await;
+                return Err(the_blob_error(&error).into());
+            }
+        },
+        None => staged.commit(store.as_ref()).await?,
+    };
 
-    let written = update_document(
-        state,
-        &write,
-        &upload.project,
+    // Consistent two-phase publication (HSP-346):
+    // - Phase 1 publishes the immutable distribution (or recovers an
+    //   identical-digest orphan from an interrupted attempt).
+    // - Phase 2 commits the updated project index snapshot.
+    // - If phase 2 fails after phase 1 created the asset, clean compensation
+    //   deletes the orphan asset from the catalog.
+    let artifact = ImmutableAssetPublication {
+        asset_path: asset_path.clone(),
+        coordinates: PackageCoordinates {
+            // A PyPI version may have more than one file--the wheel
+            // and the sdist-- and each is distinct content. That is why the
+            // name in the coordinates is the file's: two
+            // distributions of the same version are not the same published
+            // version.
+            package_name: asset_path,
+            package_version: upload.version.clone(),
+        },
+        digest: digest.clone(),
+        size_bytes: length,
+        correlation_id: correlation.to_string(),
+    };
+    let files_base = the_files_base(write.repo_key());
+    let snapshot_spec = SnapshotSpec::new(
+        upload.project.as_str(),
+        format!(
+            "{}{}",
+            upload.project.as_str(),
+            pypi::PROJECT_COORDINATES_SUFFIX
+        ),
         true,
         correlation,
-        |document| {
-            if document.file(&entry.filename).is_some() {
-                // It was already there: the document does not change.
-                return Ok(false);
+    );
+    let outcome = publish_artifact_and_snapshot_in_state(
+        state,
+        &write,
+        artifact,
+        &snapshot_spec,
+        |current_bytes| {
+            let mut document = match current_bytes {
+                Some(bytes) => {
+                    let value: Value = serde_json::from_slice(bytes)
+                        .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+                    pypi::ProjectDocument::from_value(&value)
+                        .map_err(|_| Failure::Raw(RawApiError::Internal))?
+                }
+                None => ProjectDocument::new(upload.project.as_str()),
+            };
+            if let Some(existing) = document.file(&entry.filename) {
+                if existing.sha256 != entry.sha256 {
+                    return Err(pypi::PypiError::FileExists.into());
+                }
+                // It was already there with the exact same digest: idempotent no-op.
+                return Ok(SnapshotTransition::Unchanged);
             }
             document.add(entry.clone())?;
-            Ok(true)
+            let bytes = serde_json::to_vec(&document.to_value(&files_base))
+                .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+            Ok(SnapshotTransition::Publish(bytes))
         },
+        |_| true,
     )
-    .await?;
+    .await
+    .map_err(|error| match error {
+        TwoPhasePublishError::Artifact(PublicationError::Conflict) => {
+            pypi::PypiError::FileExists.into()
+        }
+        TwoPhasePublishError::Artifact(other) => other.into(),
+        TwoPhasePublishError::Snapshot { error, .. } => map_snapshot_error(error),
+    })?;
 
     let body = serde_json::json!({
         "ok": true,
@@ -1363,7 +1400,7 @@ async fn upload(
         "version": upload.version,
         "filename": upload.filename,
         "sha256": upload.sha256,
-        "changed": written.changed(),
+        "changed": outcome.snapshot.changed(),
     });
     let mut response = (StatusCode::OK, axum::Json(body)).into_response();
     apply_common_headers(&mut response, &conditional::the_etag(&digest), correlation);
@@ -2183,5 +2220,272 @@ mod tests {
                 .expect("response");
             assert_eq!(yank_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
         }
+    }
+
+    #[tokio::test]
+    async fn pypi_phase2_failure_compensates_cleanly_without_leaving_orphan_distribution() {
+        use std::sync::Arc;
+
+        use axum::body::to_bytes;
+        use hodei_catalog::CatalogError;
+
+        use crate::config::AppConfig;
+        use crate::publication::test_support::FaultInjectingCatalog;
+        use crate::router::build_router;
+
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::PyPi,
+            "pypi-hosted",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        );
+        let catalog = Arc::new(FaultInjectingCatalog::default());
+        catalog.add_repository(
+            "acme",
+            "pypi-hosted",
+            RepositoryFormat::PyPi,
+            serde_json::json!({}),
+        );
+        catalog.fail_publish_on("demo", 1, || {
+            CatalogError::unavailable("injected phase-2 project index outage")
+        });
+
+        let state = harness
+            .state
+            .clone()
+            .with_catalog(catalog.clone(), catalog.clone());
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.server.max_body_size = 64 * 1024;
+        config.server.request_timeout_secs = 30;
+        let router = build_router(state.clone(), &config);
+
+        let wheel = b"pypi-wheel-phase2-compensation-bytes".to_vec();
+        let body = multipart_body(
+            "demo",
+            "1.0.0",
+            "demo-1.0.0-py3-none-any.whl",
+            &wheel,
+            &sha256_hex(&wheel),
+            &[],
+            None,
+        );
+
+        // 1. Phase 2 fails -> 503 fail-closed and clean compensation removes phase-1 distribution.
+        let failed = router
+            .clone()
+            .oneshot(upload_request(Body::from(body.clone()), Some(body.len())))
+            .await
+            .expect("response");
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(catalog.delete_calls(), 1);
+        assert_eq!(
+            catalog.asset_count(),
+            0,
+            "clean compensation must remove the phase-1 orphan distribution"
+        );
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+        assert_eq!(
+            state.upload_budget.available_bytes(),
+            state.upload_budget.max_in_flight_bytes()
+        );
+
+        let get_index = Request::builder()
+            .method(Method::GET)
+            .uri("/pypi/pypi-hosted/simple/demo/")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(get_index).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // 2. Subsequent retry succeeds cleanly and serves the distribution.
+        let ok = router
+            .clone()
+            .oneshot(upload_request(Body::from(body.clone()), Some(body.len())))
+            .await
+            .expect("response");
+        assert_eq!(ok.status(), StatusCode::OK);
+        let ok_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(ok.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(ok_json["changed"], serde_json::json!(true));
+        assert_eq!(catalog.asset_count(), 2);
+
+        let dl = Request::builder()
+            .method(Method::GET)
+            .uri("/pypi/pypi-hosted/files/demo/demo-1.0.0-py3-none-any.whl")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let dl_resp = router.clone().oneshot(dl).await.unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(dl_resp.into_body(), 4096).await.unwrap().as_ref(),
+            wheel.as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn pypi_phase1_orphan_recovers_idempotently_for_same_digest_and_rejects_different_digest()
+    {
+        use std::sync::Arc;
+
+        use axum::body::to_bytes;
+        use hodei_catalog::{CatalogError, CatalogReader};
+        use hodei_evidence::domain::content::ContentDigest;
+
+        use crate::config::AppConfig;
+        use crate::publication::test_support::FaultInjectingCatalog;
+        use crate::router::build_router;
+
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::PyPi,
+            "pypi-hosted",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        );
+        let catalog = Arc::new(FaultInjectingCatalog::default());
+        catalog.add_repository(
+            "acme",
+            "pypi-hosted",
+            RepositoryFormat::PyPi,
+            serde_json::json!({}),
+        );
+        // Fail both phase 2 and compensation delete to simulate a crash/outage
+        // leaving an orphan distribution without a project index entry.
+        catalog.fail_publish_on("demo", 1, || {
+            CatalogError::unavailable("injected phase-2 outage")
+        });
+        catalog.fail_next_deletes(1);
+
+        let state = harness
+            .state
+            .clone()
+            .with_catalog(catalog.clone(), catalog.clone());
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.server.max_body_size = 64 * 1024;
+        config.server.request_timeout_secs = 30;
+        let router = build_router(state.clone(), &config);
+
+        let wheel_a = vec![b'W'; 4096];
+        let wheel_b = vec![b'X'; 4096];
+        let digest_a = ContentDigest::of_bytes(&wheel_a);
+        let body_a = multipart_body(
+            "demo",
+            "1.0.0",
+            "demo-1.0.0-py3-none-any.whl",
+            &wheel_a,
+            &sha256_hex(&wheel_a),
+            &[],
+            None,
+        );
+        let body_b = multipart_body(
+            "demo",
+            "1.0.0",
+            "demo-1.0.0-py3-none-any.whl",
+            &wheel_b,
+            &sha256_hex(&wheel_b),
+            &[],
+            None,
+        );
+
+        // 1. Initial upload fails in phase 2 and compensation fails -> orphan distribution remains.
+        let failed = router
+            .clone()
+            .oneshot(upload_request(
+                Body::from(body_a.clone()),
+                Some(body_a.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(catalog.has_asset("acme", "pypi-hosted", "demo/demo-1.0.0-py3-none-any.whl"));
+        assert!(!catalog.has_asset("acme", "pypi-hosted", "demo"));
+        let stored_after_orphan = state.quota.usage("acme").stored_bytes;
+        assert!(stored_after_orphan >= wheel_a.len() as u64);
+
+        // 2. Retry with DIFFERENT digest must fail closed with 409 without overwriting or charging quota.
+        let rejected = router
+            .clone()
+            .oneshot(upload_request(
+                Body::from(body_b.clone()),
+                Some(body_b.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(rejected.status(), StatusCode::CONFLICT);
+        assert!(!catalog.has_asset("acme", "pypi-hosted", "demo"));
+        assert_eq!(
+            catalog
+                .asset("acme", "pypi-hosted", "demo/demo-1.0.0-py3-none-any.whl")
+                .await
+                .unwrap()
+                .digest,
+            digest_a
+        );
+        assert_eq!(state.quota.usage("acme").stored_bytes, stored_after_orphan);
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+
+        // 3. Retry with EXACT SAME digest recovers idempotently -> 200 OK, index updated, no double quota.
+        let recovered = router
+            .clone()
+            .oneshot(upload_request(
+                Body::from(body_a.clone()),
+                Some(body_a.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(recovered.status(), StatusCode::OK);
+        let recovered_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(recovered.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(recovered_json["changed"], serde_json::json!(true));
+        let index_asset = catalog
+            .asset("acme", "pypi-hosted", "demo")
+            .await
+            .expect("project index committed");
+        let delta = state.quota.usage("acme").stored_bytes - stored_after_orphan;
+        assert!(
+            delta <= index_asset.size_bytes && delta < wheel_a.len() as u64,
+            "idempotent recovery must not double-charge distribution quota (delta={delta}, index={})",
+            index_asset.size_bytes
+        );
+        assert!(harness.store.staging_entries().unwrap().is_empty());
+
+        // Download serves the original bytes verified against the index sha256.
+        let dl = Request::builder()
+            .method(Method::GET)
+            .uri("/pypi/pypi-hosted/files/demo/demo-1.0.0-py3-none-any.whl")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let dl_resp = router.clone().oneshot(dl).await.unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(dl_resp.into_body(), 8192).await.unwrap().as_ref(),
+            wheel_a.as_slice()
+        );
+
+        // 4. Re-uploading DIFFERENT content after full publication still fails closed with 409.
+        let conflict_after = router
+            .clone()
+            .oneshot(upload_request(
+                Body::from(body_b.clone()),
+                Some(body_b.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(conflict_after.status(), StatusCode::CONFLICT);
+        assert_eq!(
+            state.upload_budget.available_bytes(),
+            state.upload_budget.max_in_flight_bytes()
+        );
     }
 }

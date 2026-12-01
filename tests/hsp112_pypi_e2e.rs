@@ -1288,6 +1288,329 @@ fn upload_budget_separates_metadata_from_payload_and_cleans_aborted_staging() {
     assert_eq!(ok.status, 200, "{}", text_of(&ok));
 }
 
+/// HSP-346 (AC1/AC2): a real failure between phase 1 (distribution published in
+/// Dgraph) and phase 2 (project index snapshot commit) triggers clean
+/// compensation so no orphan distribution remains in Dgraph, and a subsequent
+/// upload succeeds cleanly.
+#[test]
+fn phase2_failure_compensates_cleanly_in_dgraph_and_allows_subsequent_upload() {
+    use hodei_catalog::{CatalogError, CatalogReader};
+
+    let deployment = Deployment::new();
+    deployment.seed_pypi(&[("pypi-hosted", Value::Null)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let dir = deployment.directory.path();
+
+    let wheel = support::a_big_wheel("comppkg", "1.0", None, 4096);
+    let hash = the_sha256(&wheel);
+
+    // Quota fits the wheel in phase 1 (leaving 64 bytes), so phase 2 fails
+    // closed with 413 when persisting the ~300-byte project index document.
+    let quota_limit = (wheel.len() + 64).to_string();
+    let mut service =
+        deployment.start(&[("HODEI_QUOTA__MAX_STORED_BYTES_PER_ACCOUNT", &quota_limit)]);
+    let port = service.port;
+
+    let failed = upload(
+        dir,
+        port,
+        "pypi-hosted",
+        &token,
+        the_upload(
+            "comppkg",
+            "1.0",
+            "comppkg-1.0-py3-none-any.whl",
+            &wheel,
+            &hash,
+        ),
+    );
+    assert_eq!(
+        failed.status,
+        413,
+        "phase-2 quota refusal must fail closed: {}",
+        text_of(&failed)
+    );
+
+    // Neither project index nor distribution is exposed over HTTP.
+    assert_eq!(
+        call(
+            dir,
+            port,
+            "GET",
+            "/pypi/pypi-hosted/simple/comppkg/",
+            &token,
+            &[],
+            None,
+        )
+        .status,
+        404
+    );
+    assert_eq!(
+        call(
+            dir,
+            port,
+            "GET",
+            "/pypi/pypi-hosted/files/comppkg/comppkg-1.0-py3-none-any.whl",
+            &token,
+            &[],
+            None,
+        )
+        .status,
+        404
+    );
+
+    // Verify directly against real Dgraph that the phase-1 asset was cleanly rolled back.
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let tenant = deployment.graph.as_ref().expect("real Dgraph tenant");
+        let store = tenant.catalog_store().await;
+        let asset = store
+            .asset(
+                FIRST_ACCOUNT,
+                "pypi-hosted",
+                "comppkg/comppkg-1.0-py3-none-any.whl",
+            )
+            .await;
+        assert!(
+            matches!(asset, Err(CatalogError::Missing { .. })),
+            "Dgraph must not retain an orphan distribution after phase-2 rollback: {asset:?}"
+        );
+    });
+
+    support::stop(&mut service);
+
+    // Restart over the same Dgraph namespace with normal quota: upload succeeds cleanly.
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+    let ok = upload(
+        dir,
+        port,
+        "pypi-hosted",
+        &token,
+        the_upload(
+            "comppkg",
+            "1.0",
+            "comppkg-1.0-py3-none-any.whl",
+            &wheel,
+            &hash,
+        ),
+    );
+    assert_eq!(ok.status, 200, "{}", text_of(&ok));
+    assert_eq!(json_of(&ok)["changed"], json!(true));
+
+    let into = dir.join("comppkg-recovered.whl");
+    let dl = call(
+        dir,
+        port,
+        "GET",
+        "/pypi/pypi-hosted/files/comppkg/comppkg-1.0-py3-none-any.whl",
+        &token,
+        &[],
+        Some(&into),
+    );
+    assert_eq!(dl.status, 200);
+    assert_eq!(std::fs::read(&into).expect("downloaded wheel"), wheel);
+    support::stop(&mut service);
+}
+
+/// HSP-346 (AC1/AC2): when phase 1 already committed a distribution in real
+/// Dgraph without a project index entry (simulating a crash or failed rollback),
+/// retrying with a different digest fails closed (409) without overwriting,
+/// while retrying with the exact same digest recovers idempotently (200).
+#[test]
+fn phase1_orphan_in_dgraph_recovers_idempotently_for_same_digest_and_rejects_different_digest() {
+    use hodei_catalog::{CatalogReader, CatalogWriter, PackageCoordinates, Publication};
+    use hodei_evidence::domain::content::ContentDigest;
+    use hodei_hub::blob::{BlobStore, CommitExpectation, FileBlobStore};
+
+    let deployment = Deployment::new();
+    deployment.seed_pypi(&[("pypi-hosted", Value::Null)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let dir = deployment.directory.path();
+
+    let wheel_a = support::a_wheel("recoverpkg", "1.0", None);
+    let wheel_b = support::a_big_wheel("recoverpkg", "1.0", None, 2048);
+    let hash_a = the_sha256(&wheel_a);
+    let hash_b = the_sha256(&wheel_b);
+    assert_ne!(hash_a, hash_b);
+    let digest_a = ContentDigest::of_bytes(&wheel_a);
+
+    // Seed an orphan phase-1 distribution directly into CAS + real Dgraph (without index),
+    // simulating a crash right between phase 1 and phase 2.
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let blob_store = FileBlobStore::new(&deployment.cas).expect("cas store");
+        let mut session = blob_store.begin().await.expect("begin blob");
+        session.append(&wheel_a).await.expect("append blob");
+        session
+            .commit(CommitExpectation {
+                digest: digest_a.clone(),
+                length: wheel_a.len() as u64,
+            })
+            .await
+            .expect("commit blob");
+
+        let tenant = deployment.graph.as_ref().expect("real Dgraph tenant");
+        let catalog = tenant.catalog_store().await;
+        catalog
+            .publish(
+                FIRST_ACCOUNT,
+                Publication {
+                    repository: "pypi-hosted".to_string(),
+                    asset_path: "recoverpkg/recoverpkg-1.0-py3-none-any.whl".to_string(),
+                    coordinates: PackageCoordinates {
+                        package_name: "recoverpkg/recoverpkg-1.0-py3-none-any.whl".to_string(),
+                        package_version: "1.0".to_string(),
+                    },
+                    digest: digest_a.clone(),
+                    size_bytes: wheel_a.len() as u64,
+                    tags: Vec::new(),
+                    actor: "hrn:hodei:iam::acme:User/alice".to_string(),
+                    correlation_id: "hsp346-seed-pypi-orphan".to_string(),
+                    overwrite: false,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("seed orphan phase-1 distribution in Dgraph");
+    });
+
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+
+    // Project index does not exist yet.
+    assert_eq!(
+        call(
+            dir,
+            port,
+            "GET",
+            "/pypi/pypi-hosted/simple/recoverpkg/",
+            &token,
+            &[],
+            None,
+        )
+        .status,
+        404
+    );
+
+    // 1. Retry with DIFFERENT digest must fail closed with 409 without overwriting.
+    let rejected = upload(
+        dir,
+        port,
+        "pypi-hosted",
+        &token,
+        the_upload(
+            "recoverpkg",
+            "1.0",
+            "recoverpkg-1.0-py3-none-any.whl",
+            &wheel_b,
+            &hash_b,
+        ),
+    );
+    assert_eq!(
+        rejected.status,
+        409,
+        "different-digest retry must fail closed: {}",
+        text_of(&rejected)
+    );
+    assert_eq!(
+        call(
+            dir,
+            port,
+            "GET",
+            "/pypi/pypi-hosted/simple/recoverpkg/",
+            &token,
+            &[],
+            None,
+        )
+        .status,
+        404
+    );
+    rt.block_on(async {
+        let tenant = deployment.graph.as_ref().expect("real Dgraph tenant");
+        let catalog = tenant.catalog_store().await;
+        let stored = catalog
+            .asset(
+                FIRST_ACCOUNT,
+                "pypi-hosted",
+                "recoverpkg/recoverpkg-1.0-py3-none-any.whl",
+            )
+            .await
+            .expect("orphan distribution must remain untouched");
+        assert_eq!(stored.digest, digest_a);
+    });
+
+    // 2. Retry with EXACT SAME digest recovers idempotently -> 200 OK, changed: true.
+    let recovered = upload(
+        dir,
+        port,
+        "pypi-hosted",
+        &token,
+        the_upload(
+            "recoverpkg",
+            "1.0",
+            "recoverpkg-1.0-py3-none-any.whl",
+            &wheel_a,
+            &hash_a,
+        ),
+    );
+    assert_eq!(
+        recovered.status,
+        200,
+        "same-digest retry must recover idempotently: {}",
+        text_of(&recovered)
+    );
+    assert_eq!(json_of(&recovered)["changed"], json!(true));
+
+    // Simple index and distribution download both verify against wheel_a.
+    let page = call(
+        dir,
+        port,
+        "GET",
+        "/pypi/pypi-hosted/simple/recoverpkg/",
+        &token,
+        &[("accept", "application/vnd.pypi.simple.v1+json")],
+        None,
+    );
+    assert_eq!(page.status, 200, "{}", text_of(&page));
+    assert_eq!(
+        json_of(&page)["files"][0]["hashes"]["sha256"],
+        json!(hash_a)
+    );
+
+    let into = dir.join("recoverpkg.whl");
+    let dl = call(
+        dir,
+        port,
+        "GET",
+        "/pypi/pypi-hosted/files/recoverpkg/recoverpkg-1.0-py3-none-any.whl",
+        &token,
+        &[],
+        Some(&into),
+    );
+    assert_eq!(dl.status, 200);
+    assert_eq!(std::fs::read(&into).expect("downloaded wheel"), wheel_a);
+
+    // 3. After full publication, uploading different bytes still fails closed with 409.
+    let conflict_after = upload(
+        dir,
+        port,
+        "pypi-hosted",
+        &token,
+        the_upload(
+            "recoverpkg",
+            "1.0",
+            "recoverpkg-1.0-py3-none-any.whl",
+            &wheel_b,
+            &hash_b,
+        ),
+    );
+    assert_eq!(conflict_after.status, 409);
+
+    support::stop(&mut service);
+}
+
 /// The pages of an upstream: the JSON one and the HTML one.
 type Pages = HashMap<String, (Vec<u8>, Vec<u8>)>;
 
