@@ -1032,3 +1032,404 @@ fn phase1_orphan_in_dgraph_recovers_idempotently_for_same_digest_and_rejects_dif
 
     support::stop(&mut service);
 }
+
+/// Verifies `DgraphCatalogStore::publish_pair` directly against real Dgraph:
+/// - Failed snapshot precondition creates neither artifact nor snapshot.
+/// - Conflicting artifact digest fails closed without modifying the snapshot.
+/// - Two concurrent `publish_pair` writers racing on the same artifact never
+///   corrupt or delete the committed pair (exactly one commits; the loser gets
+///   `PreconditionFailed`).
+/// - A preexisting identical-digest orphan artifact is preserved while the
+///   snapshot commits atomically.
+#[test]
+fn dgraph_publish_pair_enforces_atomicity_immutability_and_concurrent_consistency() {
+    use hodei_catalog::{
+        AssetDisposition, CatalogError, CatalogReader, CatalogWriter, PackageCoordinates,
+        Precondition, Publication,
+    };
+    use hodei_evidence::domain::content::ContentDigest;
+
+    let deployment = Deployment::new();
+    deployment.seed_npm(&[("npm-hosted", Value::Null)]);
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    rt.block_on(async {
+        let tenant = deployment.graph.as_ref().expect("real Dgraph tenant");
+        let store = tenant.catalog_store().await;
+
+        let art_a = ContentDigest::of_bytes(b"dgraph-pair-tarball-a");
+        let art_b = ContentDigest::of_bytes(b"dgraph-pair-tarball-b-different");
+        let snap_1 = ContentDigest::of_bytes(b"{\"v\":\"1.0.0\",\"writer\":\"a\"}");
+        let snap_2 = ContentDigest::of_bytes(b"{\"v\":\"1.0.0\",\"writer\":\"b\"}");
+        let stale_snap = ContentDigest::of_bytes(b"{\"stale\":true}");
+
+        let make_art =
+            |path: &str, pkg: &str, ver: &str, digest: &ContentDigest, size: u64, corr: &str| {
+                Publication {
+                    repository: "npm-hosted".to_string(),
+                    asset_path: path.to_string(),
+                    coordinates: PackageCoordinates {
+                        package_name: pkg.to_string(),
+                        package_version: ver.to_string(),
+                    },
+                    digest: digest.clone(),
+                    size_bytes: size,
+                    tags: Vec::new(),
+                    actor: "hrn:hodei:iam::acme:User/alice".to_string(),
+                    correlation_id: corr.to_string(),
+                    overwrite: false,
+                    precondition: None,
+                    subject: None,
+                }
+            };
+        let make_snap = |path: &str,
+                         pkg: &str,
+                         digest: &ContentDigest,
+                         size: u64,
+                         pre: Precondition,
+                         corr: &str| {
+            Publication {
+                repository: "npm-hosted".to_string(),
+                asset_path: path.to_string(),
+                coordinates: PackageCoordinates {
+                    package_name: format!("{pkg}#packument"),
+                    package_version: digest.value.clone(),
+                },
+                digest: digest.clone(),
+                size_bytes: size,
+                tags: Vec::new(),
+                actor: "hrn:hodei:iam::acme:User/alice".to_string(),
+                correlation_id: corr.to_string(),
+                overwrite: true,
+                precondition: Some(pre),
+                subject: None,
+            }
+        };
+
+        // 1. Stale snapshot precondition rejects atomically: NEITHER artifact NOR snapshot is created.
+        let pre_err = store
+            .publish_pair(
+                FIRST_ACCOUNT,
+                make_art(
+                    "atomic/-/atomic-1.0.0.tgz",
+                    "atomic",
+                    "1.0.0",
+                    &art_a,
+                    21,
+                    "c-stale",
+                ),
+                make_snap(
+                    "atomic",
+                    "atomic",
+                    &snap_1,
+                    26,
+                    Precondition::Present(vec![stale_snap]),
+                    "c-stale",
+                ),
+            )
+            .await
+            .expect_err("stale precondition must fail");
+        assert!(matches!(pre_err, CatalogError::PreconditionFailed { .. }));
+        assert!(matches!(
+            store
+                .asset(FIRST_ACCOUNT, "npm-hosted", "atomic/-/atomic-1.0.0.tgz")
+                .await,
+            Err(CatalogError::Missing { .. })
+        ));
+        assert!(matches!(
+            store.asset(FIRST_ACCOUNT, "npm-hosted", "atomic").await,
+            Err(CatalogError::Missing { .. })
+        ));
+
+        // 2. Concurrent `publish_pair` race for the exact same artifact (`Precondition::Absent`).
+        let (res_a, res_b) = tokio::join!(
+            store.publish_pair(
+                FIRST_ACCOUNT,
+                make_art(
+                    "atomic/-/atomic-1.0.0.tgz",
+                    "atomic",
+                    "1.0.0",
+                    &art_a,
+                    21,
+                    "c-race-a"
+                ),
+                make_snap(
+                    "atomic",
+                    "atomic",
+                    &snap_1,
+                    26,
+                    Precondition::Absent,
+                    "c-race-a"
+                ),
+            ),
+            store.publish_pair(
+                FIRST_ACCOUNT,
+                make_art(
+                    "atomic/-/atomic-1.0.0.tgz",
+                    "atomic",
+                    "1.0.0",
+                    &art_a,
+                    21,
+                    "c-race-b"
+                ),
+                make_snap(
+                    "atomic",
+                    "atomic",
+                    &snap_2,
+                    26,
+                    Precondition::Absent,
+                    "c-race-b"
+                ),
+            ),
+        );
+        let (winner, loser) = match (res_a, res_b) {
+            (Ok(w), Err(l)) | (Err(l), Ok(w)) => (w, l),
+            other => panic!(
+                "expected exactly one winner and one PreconditionFailed loser, got {other:?}"
+            ),
+        };
+        assert!(winner.artifact.created);
+        assert_eq!(winner.artifact.disposition, AssetDisposition::Created);
+        assert!(winner.snapshot.created);
+        assert!(
+            matches!(loser, CatalogError::PreconditionFailed { .. }),
+            "expected PreconditionFailed for loser, got {loser:?}"
+        );
+        let winning_snap_digest = winner.snapshot.asset.digest.clone();
+
+        // Both artifact and snapshot are present and consistent in Dgraph.
+        let stored_art = store
+            .asset(FIRST_ACCOUNT, "npm-hosted", "atomic/-/atomic-1.0.0.tgz")
+            .await
+            .expect("winning artifact must exist");
+        assert_eq!(stored_art.digest, art_a);
+        let stored_snap = store
+            .asset(FIRST_ACCOUNT, "npm-hosted", "atomic")
+            .await
+            .expect("winning snapshot must exist");
+        assert_eq!(stored_snap.digest, winning_snap_digest);
+
+        // 3. Conflicting artifact digest fails closed without touching the existing snapshot.
+        let snap_3 = ContentDigest::of_bytes(b"{\"v\":\"1.0.0\",\"tampered\":true}");
+        let conflict = store
+            .publish_pair(
+                FIRST_ACCOUNT,
+                make_art(
+                    "atomic/-/atomic-1.0.0.tgz",
+                    "atomic",
+                    "1.0.0",
+                    &art_b,
+                    31,
+                    "c-conflict",
+                ),
+                make_snap(
+                    "atomic",
+                    "atomic",
+                    &snap_3,
+                    30,
+                    Precondition::Present(vec![winning_snap_digest.clone()]),
+                    "c-conflict",
+                ),
+            )
+            .await
+            .expect_err("conflicting artifact digest must fail closed");
+        assert!(matches!(conflict, CatalogError::Conflict { .. }));
+        assert_eq!(
+            store
+                .asset(FIRST_ACCOUNT, "npm-hosted", "atomic")
+                .await
+                .unwrap()
+                .digest,
+            winning_snap_digest
+        );
+
+        // 4. Preexisting identical-digest orphan artifact is preserved while snapshot commits.
+        store
+            .publish(
+                FIRST_ACCOUNT,
+                make_art(
+                    "orphan/-/orphan-1.0.0.tgz",
+                    "orphan",
+                    "1.0.0",
+                    &art_a,
+                    21,
+                    "c-seed",
+                ),
+            )
+            .await
+            .expect("seed orphan artifact");
+        let recovered = store
+            .publish_pair(
+                FIRST_ACCOUNT,
+                make_art(
+                    "orphan/-/orphan-1.0.0.tgz",
+                    "orphan",
+                    "1.0.0",
+                    &art_a,
+                    21,
+                    "c-rec",
+                ),
+                make_snap(
+                    "orphan",
+                    "orphan",
+                    &snap_1,
+                    26,
+                    Precondition::Absent,
+                    "c-rec",
+                ),
+            )
+            .await
+            .expect("identical-digest orphan must recover atomically");
+        assert!(!recovered.artifact.created);
+        assert_eq!(recovered.artifact.disposition, AssetDisposition::Unchanged);
+        assert!(recovered.snapshot.created);
+        assert_eq!(recovered.snapshot.disposition, AssetDisposition::Created);
+    });
+}
+
+/// Concurrent HTTP publishes for the exact same npm version (both identical
+/// digest and competing different digests) against real Dgraph keep packument
+/// and tarball strictly consistent: exactly one wins (201), losers fail closed
+/// (403), and the announced tarball is never deleted or corrupted.
+#[test]
+fn concurrent_same_version_publish_preserves_announced_tarball_and_packument_in_dgraph() {
+    use std::sync::{Arc, Barrier};
+
+    let deployment = Deployment::new();
+    deployment.seed_npm(&[("npm-hosted", Value::Null)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+    let dir = deployment.directory.path().to_path_buf();
+
+    // 1. Four concurrent writers publishing the exact same version and tarball.
+    let tarball = b"npm-concurrent-same-version-tarball-payload".to_vec();
+    let payload = publication("samever", "1.0.0", &tarball);
+    let barrier = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let dir = dir.clone();
+            let token = token.clone();
+            let payload = payload.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                call(
+                    &dir,
+                    port,
+                    "PUT",
+                    "/npm/npm-hosted/samever",
+                    &token,
+                    Some(&payload),
+                )
+            })
+        })
+        .collect();
+    let statuses: Vec<u16> = handles
+        .into_iter()
+        .map(|h| h.join().expect("publisher thread").status)
+        .collect();
+    let created_count = statuses.iter().filter(|&&s| s == 201).count();
+    let forbidden_count = statuses.iter().filter(|&&s| s == 403).count();
+    assert_eq!(
+        created_count, 1,
+        "exactly one concurrent npm publish must return 201: {statuses:?}"
+    );
+    assert_eq!(
+        forbidden_count, 3,
+        "all losing concurrent npm publishes must fail closed with 403: {statuses:?}"
+    );
+
+    // Packument and tarball both exist and match byte-for-byte.
+    let packument = call(&dir, port, "GET", "/npm/npm-hosted/samever", &token, None);
+    assert_eq!(packument.status, 200);
+    assert_eq!(
+        json_of(&packument)["versions"]["1.0.0"]["dist"]["integrity"],
+        json!(the_integrity(&tarball))
+    );
+    let dl = call(
+        &dir,
+        port,
+        "GET",
+        "/npm/npm-hosted/samever/-/samever-1.0.0.tgz",
+        &token,
+        None,
+    );
+    assert_eq!(dl.status, 200);
+    assert_eq!(dl.body, tarball);
+
+    // 2. Two concurrent writers publishing the same version with DIFFERENT tarballs.
+    let tarball_a = b"npm-concurrent-conflict-tarball-ALPHA".to_vec();
+    let tarball_b = b"npm-concurrent-conflict-tarball-BRAVO-DIFFERENT".to_vec();
+    let payload_a = publication("conflictver", "1.0.0", &tarball_a);
+    let payload_b = publication("conflictver", "1.0.0", &tarball_b);
+    let barrier2 = Arc::new(Barrier::new(2));
+    let h1 = {
+        let dir = dir.clone();
+        let token = token.clone();
+        let barrier = Arc::clone(&barrier2);
+        std::thread::spawn(move || {
+            barrier.wait();
+            call(
+                &dir,
+                port,
+                "PUT",
+                "/npm/npm-hosted/conflictver",
+                &token,
+                Some(&payload_a),
+            )
+            .status
+        })
+    };
+    let h2 = {
+        let dir = dir.clone();
+        let token = token.clone();
+        let barrier = Arc::clone(&barrier2);
+        std::thread::spawn(move || {
+            barrier.wait();
+            call(
+                &dir,
+                port,
+                "PUT",
+                "/npm/npm-hosted/conflictver",
+                &token,
+                Some(&payload_b),
+            )
+            .status
+        })
+    };
+    let mut pair_statuses = vec![h1.join().unwrap(), h2.join().unwrap()];
+    pair_statuses.sort_unstable();
+    assert_eq!(pair_statuses, vec![201, 403]);
+
+    // Downloaded tarball MUST match the exact integrity announced in the packument.
+    let packument = call(
+        &dir,
+        port,
+        "GET",
+        "/npm/npm-hosted/conflictver",
+        &token,
+        None,
+    );
+    assert_eq!(packument.status, 200);
+    let announced_integrity = json_of(&packument)["versions"]["1.0.0"]["dist"]["integrity"]
+        .as_str()
+        .expect("announced integrity")
+        .to_string();
+    let dl = call(
+        &dir,
+        port,
+        "GET",
+        "/npm/npm-hosted/conflictver/-/conflictver-1.0.0.tgz",
+        &token,
+        None,
+    );
+    assert_eq!(dl.status, 200);
+    assert_eq!(
+        the_integrity(&dl.body),
+        announced_integrity,
+        "tarball bytes must strictly match the integrity announced in the packument"
+    );
+
+    support::stop(&mut service);
+}

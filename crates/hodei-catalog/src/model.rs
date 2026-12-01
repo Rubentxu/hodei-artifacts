@@ -912,6 +912,16 @@ pub enum AssetDisposition {
     Unchanged,
 }
 
+/// Outcome of atomically publishing an immutable artifact together with its
+/// updated index or packument snapshot in a single catalog transaction.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PublishPairOutcome {
+    /// Outcome for the immutable artifact asset.
+    pub artifact: PublishOutcome,
+    /// Outcome for the updated snapshot asset.
+    pub snapshot: PublishOutcome,
+}
+
 /// What a deletion of an asset left behind (HSP-113).
 ///
 /// The deletion is logical: the catalog stops naming the content, and the

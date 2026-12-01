@@ -1570,13 +1570,11 @@ async fn publish_version(
         }
     };
 
-    // 2. Consistent two-phase publication (HSP-346):
-    //    - Phase 1 publishes the immutable tarball (or recovers an identical-digest
-    //      orphan from an interrupted attempt).
-    //    - Phase 2 commits the new packument snapshot pointing to that tarball.
-    //    - If phase 2 fails after phase 1 created the tarball (for any reason
-    //      other than another writer already announcing the version), clean
-    //      compensation removes the orphan tarball from the catalog.
+    // 2. Atomic artifact-and-snapshot publication:
+    //    commits both the immutable tarball and the updated packument in one
+    //    catalog transaction (recovering an identical-digest preexisting orphan
+    //    idempotently and failing closed on any conflicting digest). No
+    //    uncommitted orphan is exposed and no rollback deletion ever runs.
     let artifact = ImmutableAssetPublication {
         asset_path: tarball_path,
         coordinates: PackageCoordinates {
@@ -1617,12 +1615,6 @@ async fn publish_version(
                 .map_err(|_| Failure::Raw(RawApiError::Internal))?;
             Ok(SnapshotTransition::Publish(bytes))
         },
-        |error| {
-            !matches!(
-                error,
-                SnapshotError::Transform(Failure::Npm(NpmError::VersionExists(_)))
-            )
-        },
     )
     .await
     .map_err(|error| match error {
@@ -1630,7 +1622,7 @@ async fn publish_version(
             NpmError::VersionExists(new.version.clone()).into()
         }
         TwoPhasePublishError::Artifact(other) => other.into(),
-        TwoPhasePublishError::Snapshot { error, .. } => map_snapshot_error(error),
+        TwoPhasePublishError::Snapshot(error) => map_snapshot_error(error),
     })?;
     let digest = outcome.snapshot.digest().ok_or(RawApiError::Internal)?;
     Ok(written_response(name, digest, correlation))
@@ -2332,7 +2324,7 @@ mod tests {
         let tarball = b"npm-tarball-phase2-compensation".to_vec();
         let body = serde_json::to_vec(&publish_doc("widget", "1.0.0", &tarball)).unwrap();
 
-        // 1. Phase 2 fails -> HTTP 503 fail-closed and clean compensation removes phase-1 tarball.
+        // 1. Atomic pair commit fails -> HTTP 503 fail-closed with zero assets written and zero deletes.
         let failed = router
             .clone()
             .oneshot(npm_put(
@@ -2343,11 +2335,11 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(catalog.delete_calls(), 1);
+        assert_eq!(catalog.delete_calls(), 0);
         assert_eq!(
             catalog.asset_count(),
             0,
-            "clean compensation must leave no orphan tarball or partial packument"
+            "failed atomic commit must leave no orphan tarball or partial packument"
         );
         assert_eq!(
             state.upload_budget.available_bytes(),
@@ -2417,8 +2409,9 @@ mod tests {
         use std::sync::Arc;
 
         use axum::body::to_bytes;
-        use hodei_catalog::{CatalogError, CatalogReader};
+        use hodei_catalog::{CatalogReader, CatalogWriter, PackageCoordinates, Publication};
         use hodei_evidence::domain::content::ContentDigest;
+        use hodei_hub::blob::{BlobStore, CommitExpectation};
 
         use crate::config::AppConfig;
         use crate::publication::test_support::FaultInjectingCatalog;
@@ -2433,12 +2426,6 @@ mod tests {
         );
         let catalog = Arc::new(FaultInjectingCatalog::default());
         catalog.add_repository("acme", "npm-hosted", RepositoryFormat::Npm, json!({}));
-        // Fail both phase 2 and compensation delete to simulate a crash/outage
-        // leaving an orphan tarball without a packument entry.
-        catalog.fail_publish_on("widget", 1, || {
-            CatalogError::unavailable("injected phase-2 outage")
-        });
-        catalog.fail_next_deletes(1);
 
         let state = harness
             .state
@@ -2456,17 +2443,43 @@ mod tests {
         let body_a = serde_json::to_vec(&publish_doc("widget", "1.0.0", &tarball_a)).unwrap();
         let body_b = serde_json::to_vec(&publish_doc("widget", "1.0.0", &tarball_b)).unwrap();
 
-        // 1. Initial publish fails in phase 2 and compensation also fails -> orphan tarball remains.
-        let failed = router
-            .clone()
-            .oneshot(npm_put(
-                "/npm/npm-hosted/widget",
-                Body::from(body_a.clone()),
-                Some(body_a.len()),
-            ))
-            .await
-            .expect("response");
-        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // 1. Seed a preexisting orphan tarball directly into CAS + catalog (without a packument).
+        {
+            let mut ticket = state.quota.begin("acme", None).unwrap();
+            ticket.admit(tarball_a.len() as u64).unwrap();
+            let mut session = harness.store.begin().await.unwrap();
+            session.append(&tarball_a).await.unwrap();
+            session
+                .commit(CommitExpectation {
+                    digest: digest_a.clone(),
+                    length: tarball_a.len() as u64,
+                })
+                .await
+                .unwrap();
+            ticket.settle(tarball_a.len() as u64);
+            catalog
+                .publish(
+                    "acme",
+                    Publication {
+                        repository: "npm-hosted".to_string(),
+                        asset_path: "widget/-/widget-1.0.0.tgz".to_string(),
+                        coordinates: PackageCoordinates {
+                            package_name: "widget".to_string(),
+                            package_version: "1.0.0".to_string(),
+                        },
+                        digest: digest_a.clone(),
+                        size_bytes: tarball_a.len() as u64,
+                        tags: Vec::new(),
+                        actor: "hrn:hodei:iam::acme:User/alice".to_string(),
+                        correlation_id: "seed-orphan".to_string(),
+                        overwrite: false,
+                        precondition: None,
+                        subject: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
         assert!(catalog.has_asset("acme", "npm-hosted", "widget/-/widget-1.0.0.tgz"));
         assert!(!catalog.has_asset("acme", "npm-hosted", "widget"));
         let stored_after_orphan = state.quota.usage("acme").stored_bytes;
@@ -2546,6 +2559,201 @@ mod tests {
         assert_eq!(
             state.upload_budget.available_bytes(),
             state.upload_budget.max_in_flight_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn npm_concurrent_interleaving_and_lost_response_never_delete_published_tarball() {
+        use std::sync::Arc;
+
+        use axum::body::to_bytes;
+        use hodei_catalog::{CatalogReader, PackageCoordinates};
+        use hodei_evidence::domain::content::ContentDigest;
+        use hodei_hub::blob::{BlobStore, CommitExpectation};
+        use sha2::{Digest, Sha512};
+
+        use crate::config::AppConfig;
+        use crate::publication::test_support::FaultInjectingCatalog;
+        use crate::resolution::hex_of;
+        use crate::router::build_router;
+
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::Npm,
+            "npm-hosted",
+            json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        );
+        let catalog = Arc::new(FaultInjectingCatalog::default());
+        catalog.add_repository("acme", "npm-hosted", RepositoryFormat::Npm, json!({}));
+
+        let state = harness
+            .state
+            .clone()
+            .with_catalog(catalog.clone(), catalog.clone());
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.server.max_body_size = 64 * 1024;
+        config.server.request_timeout_secs = 30;
+        let router = build_router(state.clone(), &config);
+
+        // Scenario A: Writer B commits tarball + packument right before Writer A
+        // enters `publish_pair`. Writer A must fail closed with 403 and NEVER
+        // delete Writer B's announced tarball.
+        let tarball = b"npm-tarball-interleaved-race".to_vec();
+        let tarball_digest = ContentDigest::of_bytes(&tarball);
+        let body = serde_json::to_vec(&publish_doc("racepkg", "1.0.0", &tarball)).unwrap();
+
+        let packument_doc = json!({
+            "_id": "racepkg",
+            "name": "racepkg",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "racepkg",
+                    "version": "1.0.0",
+                    "dist": {
+                        "shasum": hex_of(&sha1::Sha1::digest(&tarball)),
+                        "integrity": format!(
+                            "sha512-{}",
+                            base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&tarball))
+                        ),
+                    }
+                }
+            },
+            "time": { "created": "2026-12-01T00:00:00.000Z", "modified": "2026-12-01T00:00:00.000Z", "1.0.0": "2026-12-01T00:00:00.000Z" }
+        });
+        let packument_bytes = serde_json::to_vec(&packument_doc).unwrap();
+        let packument_digest = ContentDigest::of_bytes(&packument_bytes);
+        {
+            let mut session = harness.store.begin().await.unwrap();
+            session.append(&packument_bytes).await.unwrap();
+            session
+                .commit(CommitExpectation {
+                    digest: packument_digest.clone(),
+                    length: packument_bytes.len() as u64,
+                })
+                .await
+                .unwrap();
+        }
+
+        let catalog_b = Arc::clone(&catalog);
+        let art_digest_b = tarball_digest.clone();
+        let pack_digest_b = packument_digest.clone();
+        let pack_len_b = packument_bytes.len() as u64;
+        let art_len_b = tarball.len() as u64;
+        catalog.on_next_publish_pair(move || {
+            catalog_b.seed_committed_pair(
+                "acme",
+                "npm-hosted",
+                "racepkg/-/racepkg-1.0.0.tgz",
+                PackageCoordinates {
+                    package_name: "racepkg".to_string(),
+                    package_version: "1.0.0".to_string(),
+                },
+                art_digest_b,
+                art_len_b,
+                "racepkg",
+                PackageCoordinates {
+                    package_name: "racepkg#packument".to_string(),
+                    package_version: pack_digest_b.value.clone(),
+                },
+                pack_digest_b,
+                pack_len_b,
+            );
+        });
+
+        let loser = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/racepkg",
+                Body::from(body.clone()),
+                Some(body.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(loser.status(), StatusCode::FORBIDDEN);
+        assert_eq!(catalog.delete_calls(), 0);
+
+        let dl = Request::builder()
+            .method(Method::GET)
+            .uri("/npm/npm-hosted/racepkg/-/racepkg-1.0.0.tgz")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let dl_resp = router.clone().oneshot(dl).await.unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(dl_resp.into_body(), 4096).await.unwrap().as_ref(),
+            tarball.as_slice()
+        );
+
+        // Scenario B: Lost response AFTER server commits both tarball and packument.
+        catalog.lose_response_after_commit_on("lostnpm", 1);
+        let lost_tarball = b"npm-tarball-lost-response".to_vec();
+        let lost_body =
+            serde_json::to_vec(&publish_doc("lostnpm", "1.0.0", &lost_tarball)).unwrap();
+        let lost_resp = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/lostnpm",
+                Body::from(lost_body.clone()),
+                Some(lost_body.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(lost_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(catalog.delete_calls(), 0);
+        assert!(catalog.has_asset("acme", "npm-hosted", "lostnpm/-/lostnpm-1.0.0.tgz"));
+        assert!(catalog.has_asset("acme", "npm-hosted", "lostnpm"));
+
+        // Packument and tarball both resolve consistently despite the dropped reply.
+        let get_pack = Request::builder()
+            .method(Method::GET)
+            .uri("/npm/npm-hosted/lostnpm")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(get_pack).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let get_tgz = Request::builder()
+            .method(Method::GET)
+            .uri("/npm/npm-hosted/lostnpm/-/lostnpm-1.0.0.tgz")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let tgz_resp = router.clone().oneshot(get_tgz).await.unwrap();
+        assert_eq!(tgz_resp.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(tgz_resp.into_body(), 4096).await.unwrap().as_ref(),
+            lost_tarball.as_slice()
+        );
+
+        // Repeat PUT fails closed with 403 without deleting or charging extra quota.
+        let stored_before_dup = state.quota.usage("acme").stored_bytes;
+        let dup = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/lostnpm",
+                Body::from(lost_body.clone()),
+                Some(lost_body.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(dup.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.quota.usage("acme").stored_bytes, stored_before_dup);
+        assert_eq!(
+            catalog
+                .asset("acme", "npm-hosted", "lostnpm/-/lostnpm-1.0.0.tgz")
+                .await
+                .unwrap()
+                .digest,
+            ContentDigest::of_bytes(&lost_tarball)
         );
     }
 }

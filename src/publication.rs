@@ -23,22 +23,23 @@
 //!    returns typed application outcomes and errors without importing `axum`
 //!    or `http`. Each protocol adapter keeps its native metadata format, error
 //!    dialect, headers, and serialization.
-//! 4. **Consistent two-phase publication with clean compensation and idempotent
-//!    recovery (HSP-346):**
-//!    [`publish_artifact_and_snapshot`] publishes the immutable artifact
-//!    (phase 1) and updates the protocol's index/packument snapshot (phase 2).
-//!    If phase 2 fails after phase 1 created the asset, it performs best-effort
-//!    clean compensation via `CatalogWriter::delete_asset` bound to the same
-//!    [`AuthorizedWrite`] witness so no orphan asset remains exposed. If a
-//!    crash or transient storage outage prevents compensation, a client retry
-//!    carrying the exact same digest recovers idempotently and completes
-//!    phase 2, while any retry with a different digest fails closed with
+//! 4. **Atomic artifact-and-snapshot publication with idempotent recovery:**
+//!    [`publish_artifact_and_snapshot`] reads the current snapshot, evaluates
+//!    the protocol adapter's pure transform, persists the new snapshot bytes
+//!    in CAS, and commits BOTH the immutable artifact and the updated snapshot
+//!    in a single atomic catalog transaction (`CatalogWriter::publish_pair`)
+//!    bound to the same [`AuthorizedWrite`] witness. Because neither asset is
+//!    exposed before both preconditions hold, a failing or timed-out writer
+//!    never leaves an uncommitted orphan asset and never executes a
+//!    destructive rollback deletion that could race with a concurrent writer
+//!    or a lost commit response. A preexisting identical-digest orphan recovers
+//!    idempotently while any different digest fails closed with
 //!    [`PublicationError::Conflict`].
 
 use hodei_authz::VerifiedContext;
 use hodei_catalog::{
-    AssetDeletion, AssetDisposition, CatalogError, CatalogReader, CatalogWriter,
-    PackageCoordinates, Precondition, Publication, RepositoryDescriptor,
+    AssetDisposition, CatalogError, CatalogReader, CatalogWriter, PackageCoordinates, Precondition,
+    Publication, RepositoryDescriptor,
 };
 use hodei_evidence::domain::content::ContentDigest;
 use hodei_hub::blob::{BlobError, BlobStore, CommitExpectation};
@@ -434,28 +435,41 @@ pub async fn publish_immutable_idempotent(
     }
 }
 
-/// Performs clean best-effort compensation by deleting a phase-1 immutable
-/// asset from the catalog when phase 2 fails.
+/// Verifies that the catalog artifact already matches `artifact` (digest and
+/// byte length) when the snapshot transform reported [`SnapshotTransition::Unchanged`].
 ///
-/// Requires `&AuthorizedWrite` so rollback is bound to the exact
-/// `(VerifiedContext, RepositoryDescriptor)` authorized by the write gate.
-pub async fn compensate_immutable_asset(
+/// If the artifact already exists with a different digest or size, fails closed
+/// with [`PublicationError::Conflict`]. If the artifact row is missing despite
+/// the snapshot announcing it, heals it idempotently via
+/// [`publish_immutable_idempotent`].
+async fn ensure_artifact_present_for_unchanged_snapshot(
     ports: &PublicationPorts<'_>,
     authorized: &AuthorizedWrite,
-    asset_path: &str,
-    correlation_id: &str,
-) -> Result<AssetDeletion, PublicationError> {
-    ports
-        .writer
-        .delete_asset(
+    artifact: ImmutableAssetPublication,
+) -> Result<ImmutableOutcome, PublicationError> {
+    match ports
+        .reader
+        .asset(
             authorized.account(),
             authorized.repo_key(),
-            asset_path,
-            authorized.actor(),
-            correlation_id,
+            &artifact.asset_path,
         )
         .await
-        .map_err(|error| PublicationError::from_catalog(&error))
+    {
+        Ok(existing)
+            if existing.digest == artifact.digest && existing.size_bytes == artifact.size_bytes =>
+        {
+            Ok(ImmutableOutcome {
+                digest: existing.digest,
+                disposition: ImmutableDisposition::AlreadyPresentSameDigest,
+            })
+        }
+        Ok(_) => Err(PublicationError::Conflict),
+        Err(CatalogError::Missing { .. }) => {
+            publish_immutable_idempotent(ports, authorized, artifact).await
+        }
+        Err(error) => Err(PublicationError::from_catalog(&error)),
+    }
 }
 
 /// Parameters describing an optimistic snapshot asset update.
@@ -667,50 +681,55 @@ where
     update_snapshot(&ports, authorized, spec, transform).await
 }
 
-/// Typed application outcome of a consistent two-phase publication
-/// (immutable artifact in phase 1 + index/packument snapshot in phase 2).
+/// Typed application outcome of an atomic artifact-and-snapshot publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TwoPhasePublishOutcome {
     pub artifact: ImmutableOutcome,
     pub snapshot: SnapshotOutcome,
 }
 
-/// Typed application error of a consistent two-phase publication.
+/// Typed application error of an atomic artifact-and-snapshot publication.
 #[derive(Debug)]
 pub enum TwoPhasePublishError<E> {
-    /// Phase 1 (immutable artifact publication) failed.
+    /// The immutable artifact invariant failed.
     ///
-    /// `PublicationError::Conflict` means the path already holds a different
-    /// digest (or conflicting version coordinates) and must fail closed.
+    /// `PublicationError::Conflict` means the path or version coordinates
+    /// already hold a different digest or size and must fail closed without
+    /// modifying the snapshot.
     Artifact(PublicationError),
-    /// Phase 2 (index/packument snapshot update) failed.
+    /// The snapshot read, protocol transform, CAS persistence, or atomic
+    /// commit failed.
     ///
-    /// `compensated` is `true` when phase 1 created the asset and clean
-    /// rollback via `CatalogWriter::delete_asset` succeeded. When compensation
-    /// could not complete (or was skipped because a concurrent writer already
-    /// owned the asset), a retry with the exact same digest recovers
-    /// idempotently.
-    Snapshot {
-        error: SnapshotError<E>,
-        compensated: bool,
-    },
+    /// Because artifact and snapshot commit in a single atomic catalog
+    /// transaction, no rollback deletion is ever executed: a failure before
+    /// commit leaves neither asset modified, and a lost response after commit
+    /// leaves both assets durably consistent.
+    Snapshot(SnapshotError<E>),
 }
 
-/// Executes a consistent two-phase publication (HSP-346):
+/// Executes an atomic artifact-and-snapshot publication:
 ///
-/// 1. **Phase 1 — Immutable artifact:** calls [`publish_immutable_idempotent`].
-///    If the asset already exists with the **exact same digest and byte
-///    length**, proceeds to phase 2 for idempotent recovery. If it exists with
-///    a different digest or length, fails closed with
-///    [`TwoPhasePublishError::Artifact(PublicationError::Conflict)`].
-/// 2. **Phase 2 — Index/packument snapshot:** calls [`update_snapshot`].
-/// 3. **Clean compensation on phase-2 failure:** if phase 2 fails and phase 1
-///    created the asset in this attempt (`artifact.created()`) AND
-///    `should_compensate(&error)` returns `true`, performs best-effort rollback
-///    via [`compensate_immutable_asset`] so no orphan asset remains exposed.
+/// 1. Reads the current snapshot (if any) and evaluates the protocol adapter's
+///    pure `transform` before modifying any catalog state.
+/// 2. If `transform` returns [`SnapshotTransition::Unchanged`], verifies that
+///    the immutable artifact matches the exact expected digest and byte length
+///    (failing closed on mismatch).
+/// 3. Otherwise persists the serialized snapshot bytes into CAS and commits
+///    BOTH the immutable artifact and the updated snapshot in one atomic
+///    catalog transaction via `CatalogWriter::publish_pair`, retrying on
+///    snapshot `PreconditionFailed` up to `snapshot_spec.max_attempts`.
 ///
-/// Requires `&AuthorizedWrite` so neither phase nor compensation can bypass the
-/// Cedar + repository-mode write gate:
+/// Because both assets commit under one atomic transaction gate:
+/// - A failing writer never leaves an uncommitted orphan artifact exposed.
+/// - A writer that loses a concurrency race or loses the response after server
+///   commit never issues a destructive `delete_asset` rollback that could wipe
+///   out an announced artifact.
+/// - A preexisting orphan carrying the exact same digest and byte length
+///   recovers idempotently, while any different digest fails closed with
+///   [`TwoPhasePublishError::Artifact(PublicationError::Conflict)`].
+///
+/// Requires `&AuthorizedWrite` so publication cannot bypass the Cedar +
+/// repository-mode write gate:
 ///
 /// ```compile_fail
 /// use hodei_artifacts_api::publication::{
@@ -723,103 +742,191 @@ pub enum TwoPhasePublishError<E> {
 ///     artifact: ImmutableAssetPublication,
 ///     spec: &SnapshotSpec,
 /// ) {
-///     let _ = publish_artifact_and_snapshot::<_, _, ()>(
+///     let _ = publish_artifact_and_snapshot::<_, ()>(
 ///         ports,
 ///         artifact,
 ///         spec,
 ///         |_| Ok(SnapshotTransition::Unchanged),
-///         |_| true,
 ///     )
 ///     .await;
 /// }
 /// ```
-pub async fn publish_artifact_and_snapshot<F, C, E>(
+pub async fn publish_artifact_and_snapshot<F, E>(
     ports: &PublicationPorts<'_>,
     authorized: &AuthorizedWrite,
     artifact: ImmutableAssetPublication,
     snapshot_spec: &SnapshotSpec,
-    transform: F,
-    should_compensate: C,
+    mut transform: F,
 ) -> Result<TwoPhasePublishOutcome, TwoPhasePublishError<E>>
 where
     F: FnMut(Option<&[u8]>) -> Result<SnapshotTransition, E>,
-    C: FnOnce(&SnapshotError<E>) -> bool,
 {
-    let asset_path = artifact.asset_path.clone();
-    let correlation_id = artifact.correlation_id.clone();
+    let max_attempts = snapshot_spec.max_attempts.max(1);
+    let expected_snapshot_key = format!("{}/{}", authorized.repo_key(), snapshot_spec.asset_path);
 
-    let artifact_outcome = publish_immutable_idempotent(ports, authorized, artifact)
-        .await
-        .map_err(TwoPhasePublishError::Artifact)?;
+    for attempt in 1..=max_attempts {
+        let current = match ports
+            .reader
+            .asset(
+                authorized.account(),
+                authorized.repo_key(),
+                &snapshot_spec.asset_path,
+            )
+            .await
+        {
+            Ok(asset) => Some(asset),
+            Err(CatalogError::Missing { .. }) => None,
+            Err(error) => {
+                return Err(TwoPhasePublishError::Snapshot(SnapshotError::Publication(
+                    PublicationError::from_catalog(&error),
+                )));
+            }
+        };
 
-    match update_snapshot(ports, authorized, snapshot_spec, transform).await {
-        Ok(snapshot) => Ok(TwoPhasePublishOutcome {
-            artifact: artifact_outcome,
-            snapshot,
-        }),
-        Err(error) => {
-            let compensated = if artifact_outcome.created() && should_compensate(&error) {
-                match compensate_immutable_asset(ports, authorized, &asset_path, &correlation_id)
-                    .await
+        let (current_bytes, precondition) = match &current {
+            Some(asset) => {
+                let bytes = ports.store.get(&asset.digest).await.map_err(|error| {
+                    TwoPhasePublishError::Snapshot(SnapshotError::Publication(
+                        PublicationError::from_blob(&error),
+                    ))
+                })?;
+                (
+                    Some(bytes),
+                    Precondition::Present(vec![asset.digest.clone()]),
+                )
+            }
+            None if snapshot_spec.create => (None, Precondition::Absent),
+            None => return Err(TwoPhasePublishError::Snapshot(SnapshotError::NotFound)),
+        };
+
+        let next_bytes = match transform(current_bytes.as_deref()) {
+            Ok(SnapshotTransition::Unchanged) => {
+                let artifact_outcome =
+                    ensure_artifact_present_for_unchanged_snapshot(ports, authorized, artifact)
+                        .await
+                        .map_err(TwoPhasePublishError::Artifact)?;
+                return Ok(TwoPhasePublishOutcome {
+                    artifact: artifact_outcome,
+                    snapshot: SnapshotOutcome::Unchanged {
+                        digest: current.map(|asset| asset.digest),
+                    },
+                });
+            }
+            Ok(SnapshotTransition::Publish(bytes)) => bytes,
+            Err(error) => {
+                return Err(TwoPhasePublishError::Snapshot(SnapshotError::Transform(
+                    error,
+                )));
+            }
+        };
+
+        let (snapshot_digest, snapshot_length) =
+            store_snapshot_bytes(ports, authorized.account(), &next_bytes)
+                .await
+                .map_err(|error| {
+                    TwoPhasePublishError::Snapshot(SnapshotError::Publication(error))
+                })?;
+
+        let artifact_publication = Publication {
+            repository: authorized.repo_key().to_string(),
+            asset_path: artifact.asset_path.clone(),
+            coordinates: artifact.coordinates.clone(),
+            digest: artifact.digest.clone(),
+            size_bytes: artifact.size_bytes,
+            tags: Vec::new(),
+            actor: authorized.actor().to_string(),
+            correlation_id: artifact.correlation_id.clone(),
+            overwrite: false,
+            precondition: None,
+            subject: None,
+        };
+        let snapshot_publication = Publication {
+            repository: authorized.repo_key().to_string(),
+            asset_path: snapshot_spec.asset_path.clone(),
+            coordinates: PackageCoordinates {
+                package_name: snapshot_spec.coordinates_name.clone(),
+                package_version: snapshot_digest.value.clone(),
+            },
+            digest: snapshot_digest.clone(),
+            size_bytes: snapshot_length,
+            tags: Vec::new(),
+            actor: authorized.actor().to_string(),
+            correlation_id: snapshot_spec.correlation_id.clone(),
+            overwrite: true,
+            precondition: Some(precondition),
+            subject: None,
+        };
+
+        match ports
+            .writer
+            .publish_pair(
+                authorized.account(),
+                artifact_publication,
+                snapshot_publication,
+            )
+            .await
+        {
+            Ok(pair) => {
+                if pair.artifact.reference.digest != artifact.digest
+                    || pair.artifact.asset.size_bytes != artifact.size_bytes
                 {
-                    Ok(deletion) => {
-                        if !deletion.settled {
-                            tracing::warn!(
-                                account = authorized.account(),
-                                repository = authorized.repo_key(),
-                                asset_path = %asset_path,
-                                correlation_id = %correlation_id,
-                                removed = deletion.removed,
-                                partial = deletion.partial,
-                                "phase-2 rollback deletion did not settle; identical-digest retry remains idempotent"
-                            );
-                        }
-                        deletion.removed || deletion.settled
-                    }
-                    Err(comp_error) => {
-                        tracing::warn!(
-                            account = authorized.account(),
-                            repository = authorized.repo_key(),
-                            asset_path = %asset_path,
-                            correlation_id = %correlation_id,
-                            error = ?comp_error,
-                            "phase-2 rollback deletion failed; identical-digest retry remains idempotent"
-                        );
-                        false
-                    }
+                    return Err(TwoPhasePublishError::Artifact(PublicationError::Conflict));
                 }
-            } else {
-                false
-            };
-
-            Err(TwoPhasePublishError::Snapshot { error, compensated })
+                let disposition = if pair.artifact.created
+                    && pair.artifact.disposition == AssetDisposition::Created
+                {
+                    ImmutableDisposition::Created
+                } else {
+                    ImmutableDisposition::AlreadyPresentSameDigest
+                };
+                return Ok(TwoPhasePublishOutcome {
+                    artifact: ImmutableOutcome {
+                        digest: pair.artifact.reference.digest,
+                        disposition,
+                    },
+                    snapshot: SnapshotOutcome::Published {
+                        digest: pair.snapshot.reference.digest,
+                        attempts: attempt,
+                    },
+                });
+            }
+            Err(CatalogError::PreconditionFailed { .. }) => {
+                continue;
+            }
+            Err(CatalogError::Conflict { ref key, .. })
+                if key == &snapshot_spec.asset_path || key == &expected_snapshot_key =>
+            {
+                continue;
+            }
+            Err(CatalogError::Conflict { .. }) => {
+                return Err(TwoPhasePublishError::Artifact(PublicationError::Conflict));
+            }
+            Err(error) => {
+                return Err(TwoPhasePublishError::Snapshot(SnapshotError::Publication(
+                    PublicationError::from_catalog(&error),
+                )));
+            }
         }
     }
+
+    Err(TwoPhasePublishError::Snapshot(SnapshotError::Contended {
+        attempts: max_attempts,
+    }))
 }
 
 /// Convenience wrapper around [`publish_artifact_and_snapshot`] using [`AppState`].
-pub async fn publish_artifact_and_snapshot_in_state<F, C, E>(
+pub async fn publish_artifact_and_snapshot_in_state<F, E>(
     state: &AppState,
     authorized: &AuthorizedWrite,
     artifact: ImmutableAssetPublication,
     snapshot_spec: &SnapshotSpec,
     transform: F,
-    should_compensate: C,
 ) -> Result<TwoPhasePublishOutcome, TwoPhasePublishError<E>>
 where
     F: FnMut(Option<&[u8]>) -> Result<SnapshotTransition, E>,
-    C: FnOnce(&SnapshotError<E>) -> bool,
 {
     let ports = PublicationPorts::from_state(state).map_err(TwoPhasePublishError::Artifact)?;
-    publish_artifact_and_snapshot(
-        &ports,
-        authorized,
-        artifact,
-        snapshot_spec,
-        transform,
-        should_compensate,
-    )
-    .await
+    publish_artifact_and_snapshot(&ports, authorized, artifact, snapshot_spec, transform).await
 }
 
 /// Persists serialized snapshot bytes into the CAS blob store while enforcing
@@ -893,7 +1000,7 @@ mod tests {
         RepositoryFormat, RepositoryMode, TrustState,
     };
     use hodei_evidence::domain::content::ContentDigest;
-    use hodei_hub::blob::FileBlobStore;
+    use hodei_hub::blob::{BlobStore, FileBlobStore};
     use kernel::Hrn as CanonicalHrn;
 
     use super::{
@@ -1463,7 +1570,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_phase_publish_compensates_cleanly_when_snapshot_fails() {
+    async fn atomic_pair_publish_leaves_no_orphan_when_snapshot_commit_fails() {
         use super::{
             ImmutableDisposition, TwoPhasePublishError, publish_artifact_and_snapshot,
             test_support::FaultInjectingCatalog,
@@ -1478,9 +1585,9 @@ mod tests {
             RepositoryFormat::Npm,
             serde_json::json!({}),
         );
-        // Inject a phase-2 failure on the packument path while phase 1 succeeds.
+        // Inject an outage on the atomic pair commit targeting the packument path.
         catalog.fail_publish_on("pkg", 1, || {
-            CatalogError::unavailable("injected phase-2 catalog outage")
+            CatalogError::unavailable("injected pair commit outage")
         });
         let quota = QuotaLedger::new(QuotaLimits::default());
         let ports = PublicationPorts {
@@ -1509,45 +1616,46 @@ mod tests {
         };
         let spec = SnapshotSpec::new("pkg", "pkg#packument", true, "corr-comp-1");
 
-        let err = publish_artifact_and_snapshot::<_, _, &'static str>(
+        let err = publish_artifact_and_snapshot::<_, &'static str>(
             &ports,
             &write,
             artifact.clone(),
             &spec,
             |_| Ok(SnapshotTransition::Publish(br#"{"v":"1.0.0"}"#.to_vec())),
-            |_| true,
         )
         .await
-        .expect_err("phase-2 outage must fail closed");
+        .expect_err("pair commit outage must fail closed");
 
         assert!(
             matches!(
                 err,
-                TwoPhasePublishError::Snapshot {
-                    error: SnapshotError::Publication(PublicationError::Unavailable),
-                    compensated: true
-                }
+                TwoPhasePublishError::Snapshot(SnapshotError::Publication(
+                    PublicationError::Unavailable
+                ))
             ),
-            "expected compensated phase-2 Unavailable error, got {err:?}"
+            "expected Unavailable snapshot error, got {err:?}"
         );
-        assert_eq!(catalog.delete_calls(), 1);
+        assert_eq!(
+            catalog.delete_calls(),
+            0,
+            "atomic pair commit must never perform destructive rollback deletes"
+        );
         assert_eq!(
             catalog.asset_count(),
             0,
-            "clean compensation must remove the phase-1 orphan asset"
+            "failed atomic commit must leave neither artifact nor snapshot"
         );
 
         // Retry after the outage clears succeeds cleanly from scratch.
-        let ok = publish_artifact_and_snapshot::<_, _, &'static str>(
+        let ok = publish_artifact_and_snapshot::<_, &'static str>(
             &ports,
             &write,
             artifact,
             &spec,
             |_| Ok(SnapshotTransition::Publish(br#"{"v":"1.0.0"}"#.to_vec())),
-            |_| true,
         )
         .await
-        .expect("retry after clean compensation must succeed");
+        .expect("retry after outage must succeed");
         assert_eq!(ok.artifact.disposition, ImmutableDisposition::Created);
         assert_eq!(ok.artifact.digest, digest);
         assert!(ok.snapshot.changed());
@@ -1555,8 +1663,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn two_phase_publish_recovers_idempotently_when_compensation_fails_and_rejects_different_digest()
-     {
+    async fn atomic_pair_publish_recovers_preexisting_orphan_and_rejects_different_digest() {
         use super::{
             ImmutableDisposition, TwoPhasePublishError, publish_artifact_and_snapshot,
             test_support::FaultInjectingCatalog,
@@ -1571,11 +1678,6 @@ mod tests {
             RepositoryFormat::PyPi,
             serde_json::json!({}),
         );
-        // Inject both phase-2 failure AND compensation failure (simulating crash / outage).
-        catalog.fail_publish_on("demo", 1, || {
-            CatalogError::unavailable("injected phase-2 outage")
-        });
-        catalog.fail_next_deletes(1);
         let quota = QuotaLedger::new(QuotaLimits::default());
         let ports = PublicationPorts {
             reader: &catalog,
@@ -1608,42 +1710,26 @@ mod tests {
         };
         let spec = SnapshotSpec::new("demo", "demo#project", true, "corr-rec-1");
 
-        // 1. Phase 2 fails and rollback also fails -> orphan asset left in catalog.
-        let err = publish_artifact_and_snapshot::<_, _, &'static str>(
-            &ports,
-            &write,
-            artifact_a.clone(),
-            &spec,
-            |_| Ok(SnapshotTransition::Publish(br#"{"name":"demo"}"#.to_vec())),
-            |_| true,
-        )
-        .await
-        .expect_err("phase-2 failure must fail closed");
-        assert!(matches!(
-            err,
-            TwoPhasePublishError::Snapshot {
-                error: SnapshotError::Publication(PublicationError::Unavailable),
-                compensated: false
-            }
-        ));
-        assert_eq!(catalog.delete_calls(), 1);
+        // 1. Seed a preexisting orphan artifact (without a project index).
+        publish_immutable(&ports, &write, artifact_a.clone())
+            .await
+            .expect("seed preexisting orphan");
         assert_eq!(catalog.asset_count(), 1);
         assert!(catalog.has_asset("acme", "pypi-hosted", "demo/demo-1.0.0-py3-none-any.whl"));
         assert!(!catalog.has_asset("acme", "pypi-hosted", "demo"));
 
-        // 2. Retry with a DIFFERENT digest must fail closed with Conflict without overwriting.
+        // 2. Retry with a DIFFERENT digest must fail closed with Conflict without creating snapshot.
         let artifact_b = ImmutableAssetPublication {
             digest: digest_b,
             size_bytes: 21,
             ..artifact_a.clone()
         };
-        let conflict = publish_artifact_and_snapshot::<_, _, &'static str>(
+        let conflict = publish_artifact_and_snapshot::<_, &'static str>(
             &ports,
             &write,
             artifact_b,
             &spec,
             |_| Ok(SnapshotTransition::Publish(br#"{"name":"demo"}"#.to_vec())),
-            |_| true,
         )
         .await
         .expect_err("different digest must fail closed");
@@ -1652,15 +1738,22 @@ mod tests {
             TwoPhasePublishError::Artifact(PublicationError::Conflict)
         ));
         assert!(!catalog.has_asset("acme", "pypi-hosted", "demo"));
+        assert_eq!(
+            catalog
+                .asset("acme", "pypi-hosted", "demo/demo-1.0.0-py3-none-any.whl")
+                .await
+                .unwrap()
+                .digest,
+            digest_a
+        );
 
-        // 3. Retry with the EXACT SAME digest recovers idempotently and completes phase 2.
-        let recovered = publish_artifact_and_snapshot::<_, _, &'static str>(
+        // 3. Retry with the EXACT SAME digest recovers idempotently and commits the snapshot.
+        let recovered = publish_artifact_and_snapshot::<_, &'static str>(
             &ports,
             &write,
             artifact_a,
             &spec,
             |_| Ok(SnapshotTransition::Publish(br#"{"name":"demo"}"#.to_vec())),
-            |_| true,
         )
         .await
         .expect("identical-digest retry must recover idempotently");
@@ -1671,12 +1764,158 @@ mod tests {
         assert_eq!(recovered.artifact.digest, digest_a);
         assert!(recovered.snapshot.changed());
         assert!(catalog.has_asset("acme", "pypi-hosted", "demo"));
+        assert_eq!(catalog.delete_calls(), 0);
     }
 
     #[tokio::test]
-    async fn two_phase_publish_does_not_delete_preexisting_or_excluded_assets_on_phase2_error() {
+    async fn concurrent_writer_interleaving_never_deletes_or_corrupts_announced_artifact() {
         use super::{
-            TwoPhasePublishError, publish_artifact_and_snapshot,
+            ImmutableDisposition, TwoPhasePublishError, publish_artifact_and_snapshot,
+            test_support::FaultInjectingCatalog,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = FileBlobStore::new(dir.path().join("cas")).unwrap();
+        let catalog = Arc::new(FaultInjectingCatalog::default());
+        catalog.add_repository(
+            "acme",
+            "npm-hosted",
+            RepositoryFormat::Npm,
+            serde_json::json!({}),
+        );
+        let quota = QuotaLedger::new(QuotaLimits::default());
+        let ports = PublicationPorts {
+            reader: catalog.as_ref(),
+            writer: catalog.as_ref(),
+            store: &store,
+            quota: &quota,
+            max_body_size: 64 * 1024,
+        };
+
+        let context = test_context().await;
+        let permit = AuthorizeResourceUseCase::new(Arc::new(PermitAuthorizer));
+        let repo = repository_with("npm-hosted", RepositoryFormat::Npm, RepositoryMode::Hosted);
+        let write = authorize_write_with(&permit, &context, &repo).unwrap();
+
+        let digest = ContentDigest::of_bytes(b"tarball-concurrent-race");
+        let artifact = ImmutableAssetPublication {
+            asset_path: "race/-/race-1.0.0.tgz".to_string(),
+            coordinates: PackageCoordinates {
+                package_name: "race".to_string(),
+                package_version: "1.0.0".to_string(),
+            },
+            digest: digest.clone(),
+            size_bytes: 23,
+            correlation_id: "corr-writer-a".to_string(),
+        };
+        let spec = SnapshotSpec::new("race", "race#packument", true, "corr-writer-a");
+
+        // Interleave Writer B committing BOTH the artifact and snapshot right
+        // before Writer A enters `publish_pair`, AND also inject a transient
+        // outage on Writer A's attempt to prove Writer A never deletes Writer B's
+        // committed artifact under either contention or failure.
+        let winning_snapshot_bytes = br#"{"versions":{"1.0.0":{"owner":"writer-b"}}}"#.to_vec();
+        let winning_snapshot_digest = {
+            let mut session = store.begin().await.unwrap();
+            session.append(&winning_snapshot_bytes).await.unwrap();
+            let d = ContentDigest::of_bytes(&winning_snapshot_bytes);
+            session
+                .commit(hodei_hub::blob::CommitExpectation {
+                    digest: d.clone(),
+                    length: winning_snapshot_bytes.len() as u64,
+                })
+                .await
+                .unwrap()
+        };
+
+        let catalog_for_b = Arc::clone(&catalog);
+        let digest_for_b = digest.clone();
+        let snap_digest_for_b = winning_snapshot_digest.clone();
+        let snap_len_for_b = winning_snapshot_bytes.len() as u64;
+        catalog.on_next_publish_pair(move || {
+            catalog_for_b.seed_committed_pair(
+                "acme",
+                "npm-hosted",
+                "race/-/race-1.0.0.tgz",
+                PackageCoordinates {
+                    package_name: "race".to_string(),
+                    package_version: "1.0.0".to_string(),
+                },
+                digest_for_b,
+                23,
+                "race",
+                PackageCoordinates {
+                    package_name: "race#packument".to_string(),
+                    package_version: snap_digest_for_b.value.clone(),
+                },
+                snap_digest_for_b,
+                snap_len_for_b,
+            );
+        });
+
+        // Writer A starts when snapshot is absent, Writer B wins before commit,
+        // Writer A receives PreconditionFailed, re-reads Writer B's snapshot,
+        // and its transform rejects duplicate version ("version_exists").
+        let err = publish_artifact_and_snapshot::<_, &'static str>(
+            &ports,
+            &write,
+            artifact.clone(),
+            &spec,
+            |current| match current {
+                None => Ok(SnapshotTransition::Publish(
+                    br#"{"versions":{"1.0.0":{"owner":"writer-a"}}}"#.to_vec(),
+                )),
+                Some(bytes) if bytes == winning_snapshot_bytes.as_slice() => Err("version_exists"),
+                Some(_) => Err("unexpected_snapshot"),
+            },
+        )
+        .await
+        .expect_err("loser writer must observe version_exists after Writer B commits");
+
+        assert!(matches!(
+            err,
+            TwoPhasePublishError::Snapshot(SnapshotError::Transform("version_exists"))
+        ));
+        assert_eq!(catalog.delete_calls(), 0);
+        // Writer B's artifact AND snapshot remain intact and consistent.
+        let stored_art = catalog
+            .asset("acme", "npm-hosted", "race/-/race-1.0.0.tgz")
+            .await
+            .expect("winning artifact must survive");
+        assert_eq!(stored_art.digest, digest);
+        let stored_snap = catalog
+            .asset("acme", "npm-hosted", "race")
+            .await
+            .expect("winning snapshot must survive");
+        assert_eq!(stored_snap.digest, winning_snapshot_digest);
+
+        // Now verify an idempotent transform (PyPI-style) resolves Unchanged
+        // without mutating or deleting anything.
+        let idempotent = publish_artifact_and_snapshot::<_, &'static str>(
+            &ports,
+            &write,
+            artifact,
+            &spec,
+            |current| {
+                assert_eq!(current, Some(winning_snapshot_bytes.as_slice()));
+                Ok(SnapshotTransition::Unchanged)
+            },
+        )
+        .await
+        .expect("idempotent transform must succeed cleanly");
+        assert_eq!(
+            idempotent.artifact.disposition,
+            ImmutableDisposition::AlreadyPresentSameDigest
+        );
+        assert_eq!(idempotent.artifact.digest, digest);
+        assert!(!idempotent.snapshot.changed());
+        assert_eq!(catalog.delete_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn lost_response_after_commit_preserves_pair_and_recovers_idempotently() {
+        use super::{
+            ImmutableDisposition, TwoPhasePublishError, publish_artifact_and_snapshot,
             test_support::FaultInjectingCatalog,
         };
 
@@ -1685,10 +1924,13 @@ mod tests {
         let catalog = FaultInjectingCatalog::default();
         catalog.add_repository(
             "acme",
-            "npm-hosted",
-            RepositoryFormat::Npm,
+            "pypi-hosted",
+            RepositoryFormat::PyPi,
             serde_json::json!({}),
         );
+        // Commit succeeds on server, then response is lost on the wire.
+        catalog.lose_response_after_commit_on("lostpkg", 1);
+
         let quota = QuotaLedger::new(QuotaLimits::default());
         let ports = PublicationPorts {
             reader: &catalog,
@@ -1700,68 +1942,110 @@ mod tests {
 
         let context = test_context().await;
         let permit = AuthorizeResourceUseCase::new(Arc::new(PermitAuthorizer));
-        let repo = repository_with("npm-hosted", RepositoryFormat::Npm, RepositoryMode::Hosted);
+        let repo = repository_with(
+            "pypi-hosted",
+            RepositoryFormat::PyPi,
+            RepositoryMode::Hosted,
+        );
         let write = authorize_write_with(&permit, &context, &repo).unwrap();
 
-        let digest = ContentDigest::of_bytes(b"tarball-race");
-        let artifact = ImmutableAssetPublication {
-            asset_path: "race/-/race-1.0.0.tgz".to_string(),
+        let digest_a = ContentDigest::of_bytes(b"wheel-lost-response-a");
+        let digest_b = ContentDigest::of_bytes(b"wheel-lost-response-DIFFERENT");
+        let artifact_a = ImmutableAssetPublication {
+            asset_path: "lostpkg/lostpkg-1.0.0-py3-none-any.whl".to_string(),
             coordinates: PackageCoordinates {
-                package_name: "race".to_string(),
+                package_name: "lostpkg/lostpkg-1.0.0-py3-none-any.whl".to_string(),
                 package_version: "1.0.0".to_string(),
             },
-            digest,
-            size_bytes: 12,
-            correlation_id: "corr-race-1".to_string(),
+            digest: digest_a.clone(),
+            size_bytes: 21,
+            correlation_id: "corr-lost-1".to_string(),
         };
-        let spec = SnapshotSpec::new("race", "race#packument", true, "corr-race-1");
+        let spec = SnapshotSpec::new("lostpkg", "lostpkg#project", true, "corr-lost-1");
+        let index_bytes = br#"{"file":"lostpkg-1.0.0-py3-none-any.whl"}"#.to_vec();
 
-        // 1. When should_compensate returns false (e.g., concurrent writer already
-        // announced the version in packument), do NOT delete the phase-1 asset.
-        let err = publish_artifact_and_snapshot::<_, _, &'static str>(
+        // 1. Server commits BOTH artifact and snapshot, then transport drops the reply.
+        let err = publish_artifact_and_snapshot::<_, &'static str>(
             &ports,
             &write,
-            artifact.clone(),
+            artifact_a.clone(),
             &spec,
-            |_| Err("version_exists"),
-            |err| !matches!(err, SnapshotError::Transform("version_exists")),
+            |_| Ok(SnapshotTransition::Publish(index_bytes.clone())),
         )
         .await
-        .expect_err("transform error must propagate");
+        .expect_err("lost response surfaces as Unavailable");
         assert!(matches!(
             err,
-            TwoPhasePublishError::Snapshot {
-                error: SnapshotError::Transform("version_exists"),
-                compensated: false
-            }
+            TwoPhasePublishError::Snapshot(SnapshotError::Publication(
+                PublicationError::Unavailable
+            ))
         ));
-        assert_eq!(catalog.delete_calls(), 0);
-        assert!(catalog.has_asset("acme", "npm-hosted", "race/-/race-1.0.0.tgz"));
+        assert_eq!(
+            catalog.delete_calls(),
+            0,
+            "lost response must never trigger destructive rollback deletion"
+        );
+        // Both committed rows survive intact.
+        assert_eq!(catalog.asset_count(), 2);
+        assert_eq!(
+            catalog
+                .asset(
+                    "acme",
+                    "pypi-hosted",
+                    "lostpkg/lostpkg-1.0.0-py3-none-any.whl"
+                )
+                .await
+                .unwrap()
+                .digest,
+            digest_a
+        );
+        assert!(catalog.has_asset("acme", "pypi-hosted", "lostpkg"));
 
-        // 2. When the asset already existed before this attempt (AlreadyPresentSameDigest)
-        // and phase 2 fails transiently, do NOT delete the preexisting asset either.
-        catalog.fail_publish_on("race", 1, || {
-            CatalogError::unavailable("transient phase-2 outage")
-        });
-        let err2 = publish_artifact_and_snapshot::<_, _, &'static str>(
+        // 2. Retrying with a DIFFERENT digest while snapshot reports Unchanged still fails closed.
+        let artifact_b = ImmutableAssetPublication {
+            digest: digest_b,
+            size_bytes: 29,
+            ..artifact_a.clone()
+        };
+        let conflict = publish_artifact_and_snapshot::<_, &'static str>(
             &ports,
             &write,
-            artifact,
+            artifact_b,
             &spec,
-            |_| Ok(SnapshotTransition::Publish(b"{}".to_vec())),
-            |_| true,
+            |current| {
+                assert_eq!(current, Some(index_bytes.as_slice()));
+                Ok(SnapshotTransition::Unchanged)
+            },
         )
         .await
-        .expect_err("phase-2 outage must propagate");
+        .expect_err("different digest must fail closed even on unchanged snapshot");
         assert!(matches!(
-            err2,
-            TwoPhasePublishError::Snapshot {
-                error: SnapshotError::Publication(PublicationError::Unavailable),
-                compensated: false
-            }
+            conflict,
+            TwoPhasePublishError::Artifact(PublicationError::Conflict)
         ));
+
+        // 3. Retrying with the EXACT SAME digest succeeds idempotently without rewriting or deleting.
+        let quota_before_retry = quota.usage("acme").stored_bytes;
+        let ok = publish_artifact_and_snapshot::<_, &'static str>(
+            &ports,
+            &write,
+            artifact_a,
+            &spec,
+            |current| {
+                assert_eq!(current, Some(index_bytes.as_slice()));
+                Ok(SnapshotTransition::Unchanged)
+            },
+        )
+        .await
+        .expect("identical-digest retry after lost response must succeed idempotently");
+        assert_eq!(
+            ok.artifact.disposition,
+            ImmutableDisposition::AlreadyPresentSameDigest
+        );
+        assert_eq!(ok.artifact.digest, digest_a);
+        assert!(!ok.snapshot.changed());
+        assert_eq!(quota.usage("acme").stored_bytes, quota_before_retry);
         assert_eq!(catalog.delete_calls(), 0);
-        assert!(catalog.has_asset("acme", "npm-hosted", "race/-/race-1.0.0.tgz"));
     }
 }
 
@@ -1776,8 +2060,8 @@ pub(crate) mod test_support {
     use hodei_catalog::{
         AssetDeletion, AssetDisposition, AssetRecord, BlobReference, CatalogError, CatalogReader,
         CatalogWriter, DigestScope, MutableTag, PackageCoordinates, PackageVersion, Precondition,
-        Publication, PublishOutcome, ReferrerRecord, RepositoryConfig, RepositoryDescriptor,
-        RepositoryFormat, RepositoryMode, TrustState,
+        Publication, PublishOutcome, PublishPairOutcome, ReferrerRecord, RepositoryConfig,
+        RepositoryDescriptor, RepositoryFormat, RepositoryMode, TrustState,
     };
     use hodei_evidence::domain::content::ContentDigest;
     use kernel::Hrn;
@@ -1787,17 +2071,20 @@ pub(crate) mod test_support {
         make_error: Box<dyn Fn() -> CatalogError + Send + Sync>,
     }
 
+    type PairHook = Box<dyn FnOnce() + Send + Sync>;
+
     #[derive(Default)]
     struct CatalogState {
         repos: HashMap<(String, String), RepositoryDescriptor>,
         assets: HashMap<(String, String, String), AssetRecord>,
         publish_faults: HashMap<String, PublishFault>,
+        lost_response_after_commit: HashMap<String, usize>,
         delete_faults_remaining: usize,
+        before_publish_pair: Option<PairHook>,
     }
 
-    /// In-memory `CatalogReader + CatalogWriter` with real `delete_asset`
-    /// semantics and deterministic per-path fault injection for testing
-    /// phase-2 failures, clean compensation, and idempotent recovery.
+    /// In-memory `CatalogReader + CatalogWriter` with atomic `publish_pair`
+    /// semantics and deterministic per-path fault / interleaving injection.
     #[derive(Default)]
     pub(crate) struct FaultInjectingCatalog {
         state: Mutex<CatalogState>,
@@ -1852,6 +2139,81 @@ pub(crate) mod test_support {
             );
         }
 
+        /// Commits the pair atomically on the server and then returns a
+        /// simulated transport `Unavailable` error to the caller.
+        pub(crate) fn lose_response_after_commit_on(&self, snapshot_path: &str, times: usize) {
+            self.state
+                .lock()
+                .unwrap()
+                .lost_response_after_commit
+                .insert(snapshot_path.to_string(), times);
+        }
+
+        /// Registers a one-shot hook executed immediately before the next
+        /// `publish_pair` critical section (without holding the catalog lock)
+        /// so tests can deterministically interleave a concurrent writer.
+        pub(crate) fn on_next_publish_pair<F>(&self, hook: F)
+        where
+            F: FnOnce() + Send + Sync + 'static,
+        {
+            self.state.lock().unwrap().before_publish_pair = Some(Box::new(hook));
+        }
+
+        /// Atomically inserts both an artifact and its snapshot directly into
+        /// the in-memory catalog (simulating a concurrent winning writer).
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) fn seed_committed_pair(
+            &self,
+            account: &str,
+            repo: &str,
+            artifact_path: &str,
+            artifact_coords: PackageCoordinates,
+            artifact_digest: ContentDigest,
+            artifact_size: u64,
+            snapshot_path: &str,
+            snapshot_coords: PackageCoordinates,
+            snapshot_digest: ContentDigest,
+            snapshot_size: u64,
+        ) {
+            let now = Utc::now();
+            let mut guard = self.state.lock().unwrap();
+            guard.assets.insert(
+                (
+                    account.to_string(),
+                    repo.to_string(),
+                    artifact_path.to_string(),
+                ),
+                AssetRecord {
+                    account: account.to_string(),
+                    repository: repo.to_string(),
+                    asset_path: artifact_path.to_string(),
+                    coordinates: artifact_coords,
+                    digest: artifact_digest,
+                    size_bytes: artifact_size,
+                    subject: None,
+                    updated_at: now,
+                },
+            );
+            guard.assets.insert(
+                (
+                    account.to_string(),
+                    repo.to_string(),
+                    snapshot_path.to_string(),
+                ),
+                AssetRecord {
+                    account: account.to_string(),
+                    repository: repo.to_string(),
+                    asset_path: snapshot_path.to_string(),
+                    coordinates: snapshot_coords,
+                    digest: snapshot_digest,
+                    size_bytes: snapshot_size,
+                    subject: None,
+                    updated_at: now,
+                },
+            );
+        }
+
+        #[allow(dead_code)]
         pub(crate) fn fail_next_deletes(&self, times: usize) {
             self.state.lock().unwrap().delete_faults_remaining = times;
         }
@@ -2114,6 +2476,185 @@ pub(crate) mod test_support {
                 } else {
                     AssetDisposition::Replaced
                 },
+            })
+        }
+
+        async fn publish_pair(
+            &self,
+            principal_account: &str,
+            artifact: Publication,
+            snapshot: Publication,
+        ) -> Result<PublishPairOutcome, CatalogError> {
+            self.publish_calls.fetch_add(1, Ordering::SeqCst);
+
+            // Execute optional interleaving hook outside the lock so tests can
+            // commit a competing writer deterministically before this attempt.
+            let hook = self.state.lock().unwrap().before_publish_pair.take();
+            if let Some(hook) = hook {
+                hook();
+            }
+
+            let mut guard = self.state.lock().unwrap();
+
+            // Check injected pre-commit faults on either artifact or snapshot path.
+            for path in [&artifact.asset_path, &snapshot.asset_path] {
+                if let Some(fault) = guard.publish_faults.get_mut(path)
+                    && fault.remaining > 0
+                {
+                    fault.remaining -= 1;
+                    return Err((fault.make_error)());
+                }
+            }
+
+            let art_key = (
+                principal_account.to_string(),
+                artifact.repository.clone(),
+                artifact.asset_path.clone(),
+            );
+            let snap_key = (
+                principal_account.to_string(),
+                snapshot.repository.clone(),
+                snapshot.asset_path.clone(),
+            );
+
+            // 1. Validate artifact immutability atomically (same digest+size is
+            //    preserved idempotently; different digest or size fails closed).
+            let existing_art = guard.assets.get(&art_key).cloned();
+            let art_created = match &existing_art {
+                None => true,
+                Some(existing)
+                    if existing.digest == artifact.digest
+                        && existing.size_bytes == artifact.size_bytes =>
+                {
+                    false
+                }
+                Some(_) => {
+                    return Err(CatalogError::Conflict {
+                        kind: "asset",
+                        key: format!("{}/{}", artifact.repository, artifact.asset_path),
+                        detail: "immutable artifact path already holds other content".into(),
+                    });
+                }
+            };
+
+            // 2. Validate snapshot precondition atomically before writing either key.
+            let existing_snap = guard.assets.get(&snap_key).cloned();
+            if let Some(precondition) = &snapshot.precondition {
+                match precondition {
+                    Precondition::Absent if existing_snap.is_some() => {
+                        return Err(CatalogError::PreconditionFailed {
+                            kind: "asset",
+                            key: format!("{}/{}", snapshot.repository, snapshot.asset_path),
+                            detail: "snapshot already exists".into(),
+                        });
+                    }
+                    Precondition::Present(expected) => match &existing_snap {
+                        Some(current) if expected.contains(&current.digest) => {}
+                        _ => {
+                            return Err(CatalogError::PreconditionFailed {
+                                kind: "asset",
+                                key: format!("{}/{}", snapshot.repository, snapshot.asset_path),
+                                detail: "snapshot digest mismatch".into(),
+                            });
+                        }
+                    },
+                    _ => {}
+                }
+            }
+
+            // 3. Commit BOTH artifact and snapshot atomically under the same lock.
+            let now = Utc::now();
+            let art_record = match existing_art {
+                Some(existing) => existing,
+                None => {
+                    let record = AssetRecord {
+                        account: principal_account.to_string(),
+                        repository: artifact.repository.clone(),
+                        asset_path: artifact.asset_path.clone(),
+                        coordinates: artifact.coordinates.clone(),
+                        digest: artifact.digest.clone(),
+                        size_bytes: artifact.size_bytes,
+                        subject: artifact.subject.clone(),
+                        updated_at: now,
+                    };
+                    guard.assets.insert(art_key, record.clone());
+                    record
+                }
+            };
+            let snap_created = existing_snap.is_none();
+            let snap_record = AssetRecord {
+                account: principal_account.to_string(),
+                repository: snapshot.repository.clone(),
+                asset_path: snapshot.asset_path.clone(),
+                coordinates: snapshot.coordinates.clone(),
+                digest: snapshot.digest.clone(),
+                size_bytes: snapshot.size_bytes,
+                subject: snapshot.subject.clone(),
+                updated_at: now,
+            };
+            guard.assets.insert(snap_key, snap_record.clone());
+
+            // Simulate a response lost on the wire AFTER durable server commit.
+            if let Some(remaining) = guard
+                .lost_response_after_commit
+                .get_mut(&snapshot.asset_path)
+                && *remaining > 0
+            {
+                *remaining -= 1;
+                return Err(CatalogError::unavailable(
+                    "simulated lost response after atomic pair commit",
+                ));
+            }
+
+            let make_outcome =
+                |pub_req: &Publication,
+                 record: AssetRecord,
+                 created: bool,
+                 disposition: AssetDisposition| PublishOutcome {
+                    version: PackageVersion {
+                        account: principal_account.to_string(),
+                        repository: pub_req.repository.clone(),
+                        coordinates: pub_req.coordinates.clone(),
+                        digest: pub_req.digest.clone(),
+                        size_bytes: pub_req.size_bytes,
+                        published_at: now,
+                    },
+                    asset: record,
+                    reference: BlobReference {
+                        account: principal_account.to_string(),
+                        repository: pub_req.repository.clone(),
+                        asset_path: pub_req.asset_path.clone(),
+                        digest: pub_req.digest.clone(),
+                        scope: DigestScope::Global,
+                        size_bytes: pub_req.size_bytes,
+                        trust_state: TrustState::Quarantined,
+                        updated_at: now,
+                    },
+                    created,
+                    disposition,
+                };
+
+            Ok(PublishPairOutcome {
+                artifact: make_outcome(
+                    &artifact,
+                    art_record,
+                    art_created,
+                    if art_created {
+                        AssetDisposition::Created
+                    } else {
+                        AssetDisposition::Unchanged
+                    },
+                ),
+                snapshot: make_outcome(
+                    &snapshot,
+                    snap_record,
+                    true,
+                    if snap_created {
+                        AssetDisposition::Created
+                    } else {
+                        AssetDisposition::Replaced
+                    },
+                ),
             })
         }
 
