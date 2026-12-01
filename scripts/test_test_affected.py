@@ -5,12 +5,18 @@ from __future__ import annotations
 
 import argparse
 import importlib.util
+import json
+import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
 
 SCRIPT_PATH = Path(__file__).resolve().parent / "test-affected.py"
+SHELL_SCRIPT_PATH = Path(__file__).resolve().parent / "test-affected.sh"
+COST_HISTORY_PATH = Path(__file__).resolve().parent / "test-cost-history.py"
 REPO_ROOT = SCRIPT_PATH.parent.parent
 
 
@@ -303,6 +309,757 @@ class ResourceIsolationTests(unittest.TestCase):
         self.assertIn("infrastructure (boot and processes)", suites)
         all_targets = [t for targets in suites.values() for t in targets]
         self.assertEqual(len(all_targets), len(set(all_targets)))
+
+
+def _make_executor_repo(
+    root: Path,
+    plan_template: dict,
+    cargo_py_body: str,
+    extra_files: dict[str, str] | None = None,
+) -> tuple[Path, Path]:
+    """Build a throwaway git repo running the real `scripts/test-affected.sh` with a controlled plan."""
+    scripts_dir = root / "scripts"
+    scripts_dir.mkdir(parents=True, exist_ok=True)
+    (scripts_dir / "test-affected.sh").write_text(
+        SHELL_SCRIPT_PATH.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (scripts_dir / "real-planner.py").write_text(
+        SCRIPT_PATH.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+    (scripts_dir / "test-cost-history.py").write_text(
+        COST_HISTORY_PATH.read_text(encoding="utf-8"), encoding="utf-8"
+    )
+
+    plan_json_path = root / "plan-fixture.json"
+    plan_json_path.write_text(json.dumps(plan_template, indent=2), encoding="utf-8")
+
+    # Stub only `plan`; delegate `explain` and `report` to the real planner.
+    (scripts_dir / "test-affected.py").write_text(
+        "import json, runpy, sys\n"
+        "cmd = sys.argv[1]\n"
+        "if cmd == 'plan':\n"
+        "    a = sys.argv\n"
+        "    out = a[a.index('--out') + 1]\n"
+        "    tsv = a[a.index('--tsv') + 1]\n"
+        f"    plan = json.load(open(r'{plan_json_path}', encoding='utf-8'))\n"
+        "    plan.setdefault('schema', 'hodei.test-affected/v1')\n"
+        "    plan.setdefault('execution_mode', 'selective')\n"
+        "    plan.setdefault('escalation_reasons', [])\n"
+        "    plan.setdefault('repository', {'commit': 'a' * 40, 'branch': 'feat/test', 'base': {'commit': 'b' * 40}})\n"
+        "    plan.setdefault('causes', [])\n"
+        "    plan.setdefault('affected_crates', [])\n"
+        "    for c in plan['affected_crates']:\n"
+        "        c.setdefault('scope', 'direct')\n"
+        "        c.setdefault('reason', 'fixture change')\n"
+        "    with open(out, 'w', encoding='utf-8') as f:\n"
+        "        json.dump(plan, f, indent=2)\n"
+        "    with open(tsv, 'w', encoding='utf-8') as f:\n"
+        "        for g in plan['gates']:\n"
+        "            f.write('\\t'.join([g['gate'], g['kind'], g.get('package') or '-', g['command'], g['reason']]) + '\\n')\n"
+        "else:\n"
+        "    sys.argv = ['real-planner.py'] + sys.argv[1:]\n"
+        f"    runpy.run_path(r'{scripts_dir / 'real-planner.py'}', run_name='__main__')\n",
+        encoding="utf-8",
+    )
+
+    if extra_files:
+        for rel_path, content in extra_files.items():
+            full = root / rel_path
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(content, encoding="utf-8")
+            if rel_path.endswith(".sh"):
+                full.chmod(0o755)
+
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    cargo_path = bin_dir / "cargo"
+    cargo_path.write_text(
+        f"#!{sys.executable}\n" + cargo_py_body,
+        encoding="utf-8",
+    )
+    cargo_path.chmod(0o755)
+
+    trace_dir = root / "trace"
+    trace_dir.mkdir(parents=True, exist_ok=True)
+
+    genv = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+    git = ["git", "-C", str(root), "-c", "user.email=t@example.test", "-c", "user.name=t"]
+    subprocess.run(["git", "init", "-q", "-b", "main", str(root)], check=True, env=genv)
+    tree = subprocess.run([*git, "write-tree"], capture_output=True, text=True, check=True, env=genv).stdout.strip()
+    commit = subprocess.run(
+        [*git, "commit-tree", tree, "-m", "init"], capture_output=True, text=True, check=True, env=genv
+    ).stdout.strip()
+    subprocess.run([*git, "update-ref", "refs/heads/main", commit], check=True, env=genv)
+    return bin_dir, trace_dir
+
+
+def _run_affected_sh(
+    root: Path,
+    bin_dir: Path,
+    trace_dir: Path,
+    extra_args: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    env = {
+        **os.environ,
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "GIT_CONFIG_GLOBAL": os.devnull,
+        "GIT_CONFIG_SYSTEM": os.devnull,
+        "TRACE_DIR": str(trace_dir),
+    }
+    if extra_env:
+        env.update(extra_env)
+    cmd = ["bash", str(root / "scripts" / "test-affected.sh"), "--no-bounded"]
+    if extra_args:
+        cmd.extend(extra_args)
+    cmd.append("main")
+    return subprocess.run(cmd, capture_output=True, text=True, cwd=root, env=env)
+
+
+def _read_trace_events(trace_dir: Path) -> list[dict]:
+    events_file = trace_dir / "events.jsonl"
+    if not events_file.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in events_file.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+class ShellExecutorIntegrationTests(unittest.TestCase):
+    def test_compile_plan_runs_once_parallel_overlaps_with_bounded_jobs_and_serial_never_overlaps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = {
+                "affected_crates": [
+                    {"name": "alpha"},
+                    {"name": "beta"},
+                    {"name": "gamma"},
+                    {"name": "delta"},
+                    {"name": "dgraph_a"},
+                    {"name": "dgraph_b"},
+                ],
+                "gates": [
+                    {
+                        "gate": "test:alpha",
+                        "kind": "test",
+                        "package": "alpha",
+                        "command": "cargo test -p alpha",
+                        "reason": "alpha changed",
+                        "compile_group": "default-profile",
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                    {
+                        "gate": "test:beta",
+                        "kind": "test",
+                        "package": "beta",
+                        "command": "cargo test -p beta",
+                        "reason": "beta changed",
+                        "compile_group": "default-profile",
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                    {
+                        "gate": "test:gamma",
+                        "kind": "test",
+                        "package": "gamma",
+                        "command": "cargo test -p gamma",
+                        "reason": "gamma changed",
+                        "compile_group": "default-profile",
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                    {
+                        "gate": "test:delta",
+                        "kind": "test",
+                        "package": "delta",
+                        "command": "cargo test -p delta",
+                        "reason": "delta changed",
+                        "compile_group": "default-profile",
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                    {
+                        "gate": "test:dgraph_a",
+                        "kind": "test",
+                        "package": "dgraph_a",
+                        "command": "cargo test -p dgraph_a",
+                        "reason": "dgraph_a exclusive",
+                        "compile_group": "default-profile",
+                        "isolation": "exclusive",
+                        "parallelizable": False,
+                        "shared_resources": ["dgraph", "ports"],
+                        "test_threads": 1,
+                    },
+                    {
+                        "gate": "test:dgraph_b",
+                        "kind": "test",
+                        "package": "dgraph_b",
+                        "command": "cargo test -p dgraph_b",
+                        "reason": "dgraph_b exclusive",
+                        "compile_group": "default-profile",
+                        "isolation": "exclusive",
+                        "parallelizable": False,
+                        "shared_resources": ["dgraph", "ports"],
+                        "test_threads": 1,
+                    },
+                    {
+                        "gate": "compose-smoke",
+                        "kind": "compose",
+                        "package": None,
+                        "command": "bash scripts/compose-smoke.sh",
+                        "reason": "compose exclusive",
+                        "compile_group": None,
+                        "isolation": "exclusive",
+                        "parallelizable": False,
+                        "shared_resources": ["podman", "ports"],
+                        "test_threads": 1,
+                    },
+                ],
+                "compile_plan": [
+                    {
+                        "group": "default-profile",
+                        "features": "default",
+                        "profile": "test",
+                        "command": "cargo test --no-run -p alpha -p beta -p delta -p dgraph_a -p dgraph_b -p gamma",
+                        "gates": [
+                            "test:alpha",
+                            "test:beta",
+                            "test:gamma",
+                            "test:delta",
+                            "test:dgraph_a",
+                            "test:dgraph_b",
+                        ],
+                    }
+                ],
+                "lanes": {
+                    "parallel_isolated": ["test:alpha", "test:beta", "test:gamma", "test:delta"],
+                    "serial_exclusive": ["test:dgraph_a", "test:dgraph_b", "compose-smoke"],
+                },
+            }
+
+            cargo_py = """
+import fcntl, json, os, sys, time
+from pathlib import Path
+
+trace_dir = Path(os.environ["TRACE_DIR"])
+events_file = trace_dir / "events.jsonl"
+par_state_file = trace_dir / "parallel_state.json"
+par_lock_file = trace_dir / "parallel.lock"
+ser_lock_file = trace_dir / "serial.lock"
+args = sys.argv[1:]
+
+def append_event(ev):
+    with open(events_file, "a", encoding="utf-8") as h:
+        fcntl.flock(h.fileno(), fcntl.LOCK_EX)
+        h.write(json.dumps(ev) + "\\n")
+        h.flush()
+        fcntl.flock(h.fileno(), fcntl.LOCK_UN)
+
+def update_par(delta):
+    with open(par_lock_file, "a+", encoding="utf-8") as lf:
+        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        if par_state_file.exists():
+            state = json.loads(par_state_file.read_text(encoding="utf-8"))
+        else:
+            state = {"active": 0, "max_active": 0}
+        state["active"] += delta
+        if state["active"] > state["max_active"]:
+            state["max_active"] = state["active"]
+        par_state_file.write_text(json.dumps(state), encoding="utf-8")
+        res = dict(state)
+        fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        return res
+
+start_ns = time.monotonic_ns()
+if "--no-run" in args:
+    time.sleep(0.08)
+    end_ns = time.monotonic_ns()
+    append_event({"kind": "compile_no_run", "args": args, "start_ns": start_ns, "end_ns": end_ns})
+    sys.exit(0)
+if args and args[0] == "check":
+    end_ns = time.monotonic_ns()
+    append_event({"kind": "check", "args": args, "start_ns": start_ns, "end_ns": end_ns})
+    sys.exit(0)
+
+pkg = args[args.index("-p") + 1] if "-p" in args else "unknown"
+if pkg.startswith("dgraph_"):
+    # Non-blocking exclusive lock proves zero overlap among serial_exclusive gates.
+    with open(ser_lock_file, "a+", encoding="utf-8") as sf:
+        try:
+            fcntl.flock(sf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"OVERLAP DETECTED in serial_exclusive for {pkg}", file=sys.stderr)
+            sys.exit(99)
+        try:
+            time.sleep(0.12)
+            end_ns = time.monotonic_ns()
+            append_event({"kind": "serial_test", "pkg": pkg, "args": args, "start_ns": start_ns, "end_ns": end_ns})
+        finally:
+            fcntl.flock(sf.fileno(), fcntl.LOCK_UN)
+    print(f"test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+    sys.exit(0)
+
+# Isolated gate: synchronize with a short barrier so parallel runs deterministically overlap.
+update_par(+1)
+try:
+    deadline = time.monotonic() + 0.45
+    while time.monotonic() < deadline:
+        st = json.loads(par_state_file.read_text(encoding="utf-8"))
+        if st["max_active"] >= 2:
+            time.sleep(0.08)
+            break
+        time.sleep(0.01)
+    end_ns = time.monotonic_ns()
+    append_event({"kind": "parallel_test", "pkg": pkg, "args": args, "start_ns": start_ns, "end_ns": end_ns})
+finally:
+    update_par(-1)
+
+print(f"test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+"""
+
+            compose_script = (
+                "#!/usr/bin/env bash\n"
+                f"{sys.executable} - <<'PY'\n"
+                "import fcntl, json, os, sys, time\n"
+                "from pathlib import Path\n"
+                "td = Path(os.environ['TRACE_DIR'])\n"
+                "start_ns = time.monotonic_ns()\n"
+                "with open(td / 'serial.lock', 'a+', encoding='utf-8') as sf:\n"
+                "    fcntl.flock(sf.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "    try:\n"
+                "        time.sleep(0.10)\n"
+                "        end_ns = time.monotonic_ns()\n"
+                "        with open(td / 'events.jsonl', 'a', encoding='utf-8') as ef:\n"
+                "            fcntl.flock(ef.fileno(), fcntl.LOCK_EX)\n"
+                "            ef.write(json.dumps({'kind': 'serial_compose', 'pkg': 'compose-smoke', 'start_ns': start_ns, 'end_ns': end_ns}) + '\\n')\n"
+                "            fcntl.flock(ef.fileno(), fcntl.LOCK_UN)\n"
+                "    finally:\n"
+                "        fcntl.flock(sf.fileno(), fcntl.LOCK_UN)\n"
+                "PY\n"
+            )
+
+            bin_dir, trace_dir = _make_executor_repo(
+                root,
+                plan,
+                cargo_py,
+                extra_files={"scripts/compose-smoke.sh": compose_script},
+            )
+
+            proc = _run_affected_sh(
+                root,
+                bin_dir,
+                trace_dir,
+                extra_env={"HODEI_AFFECTED_JOBS": "2"},
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+            events = _read_trace_events(trace_dir)
+            compile_events = [e for e in events if e["kind"] == "compile_no_run"]
+            check_events = [e for e in events if e["kind"] == "check"]
+            parallel_events = [e for e in events if e["kind"] == "parallel_test"]
+            serial_events = [e for e in events if e["kind"] in ("serial_test", "serial_compose")]
+
+            # 1) Compile-once: exactly one grouped `--no-run` and zero per-gate `cargo check`.
+            self.assertEqual(len(compile_events), 1, events)
+            self.assertEqual(len(check_events), 0, events)
+            self.assertEqual(len(parallel_events), 4, events)
+            self.assertEqual(len(serial_events), 3, events)
+
+            # 2) Compile finished strictly before any test started.
+            compile_end = compile_events[0]["end_ns"]
+            for ev in parallel_events + serial_events:
+                self.assertGreaterEqual(ev["start_ns"], compile_end)
+
+            # 3) parallel_isolated ran concurrently with bounded jobs (1 < max_active <= 2).
+            par_state = json.loads((trace_dir / "parallel_state.json").read_text(encoding="utf-8"))
+            self.assertEqual(par_state["active"], 0)
+            self.assertGreaterEqual(
+                par_state["max_active"],
+                2,
+                f"parallel_isolated must overlap concurrently; got {par_state}",
+            )
+            self.assertLessEqual(
+                par_state["max_active"],
+                2,
+                f"HODEI_AFFECTED_JOBS=2 must bound concurrency; got {par_state}",
+            )
+            has_overlap = any(
+                a["start_ns"] < b["end_ns"] and b["start_ns"] < a["end_ns"]
+                for i, a in enumerate(parallel_events)
+                for b in parallel_events[i + 1 :]
+            )
+            self.assertTrue(has_overlap, f"expected temporal overlap in parallel_isolated: {parallel_events}")
+
+            # 4) serial_exclusive started after parallel_isolated and had zero overlap.
+            max_parallel_end = max(e["end_ns"] for e in parallel_events)
+            serial_sorted = sorted(serial_events, key=lambda e: e["start_ns"])
+            self.assertGreaterEqual(serial_sorted[0]["start_ns"], max_parallel_end)
+            for prev, nxt in zip(serial_sorted, serial_sorted[1:]):
+                self.assertLessEqual(
+                    prev["end_ns"],
+                    nxt["start_ns"],
+                    f"serial_exclusive gates overlapped: {prev} vs {nxt}",
+                )
+
+            # 5) Exclusive cargo test gates received --test-threads=1.
+            for ev in serial_events:
+                if ev["kind"] == "serial_test":
+                    self.assertIn("--test-threads=1", ev["args"], ev)
+
+            # 6) Report and cost history recorded compile_plan once + all 7 gates cleanly.
+            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["result"], "PASS")
+            self.assertEqual(len(report["compile_plan"]), 1)
+            self.assertEqual(report["compile_plan"][0]["status"], "PASS")
+            self.assertEqual(len(report["gates"]), 7)
+            for gate in report["gates"]:
+                self.assertEqual(gate["status"], "PASS", gate)
+                self.assertEqual([p["phase"] for p in gate["phases"]], ["execution"], gate)
+
+            run_files = list((root / "target" / "reports" / "runs").glob("*.json"))
+            self.assertEqual(len(run_files), 1)
+            run = json.loads(run_files[0].read_text(encoding="utf-8"))
+            compile_phases = [p for p in run["phases"] if p["name"] == "compile"]
+            exec_phases = [p for p in run["phases"] if p["name"] == "execution"]
+            self.assertEqual(len(compile_phases), 1)
+            self.assertEqual(compile_phases[0]["stage"], "compile_plan:default-profile")
+            self.assertEqual(len(exec_phases), 7)
+            self.assertEqual(run["gate_counts"], {"PASSED": 7, "FAILED": 0, "NOT_RUN": 0})
+            self.assertEqual(run["test_counts"]["PASSED"], 16)
+
+    def test_compile_plan_failure_fails_closed_without_running_dependent_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = {
+                "affected_crates": [{"name": "alpha"}, {"name": "beta"}],
+                "gates": [
+                    {
+                        "gate": "test:alpha",
+                        "kind": "test",
+                        "package": "alpha",
+                        "command": "cargo test -p alpha",
+                        "reason": "alpha changed",
+                        "compile_group": "default-profile",
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                    {
+                        "gate": "test:beta",
+                        "kind": "test",
+                        "package": "beta",
+                        "command": "cargo test -p beta",
+                        "reason": "beta changed",
+                        "compile_group": "default-profile",
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                ],
+                "compile_plan": [
+                    {
+                        "group": "default-profile",
+                        "features": "default",
+                        "profile": "test",
+                        "command": "cargo test --no-run -p alpha -p beta",
+                        "gates": ["test:alpha", "test:beta"],
+                    }
+                ],
+                "lanes": {
+                    "parallel_isolated": ["test:alpha", "test:beta"],
+                    "serial_exclusive": [],
+                },
+            }
+
+            cargo_py = """
+import json, os, sys
+from pathlib import Path
+events_file = Path(os.environ["TRACE_DIR"]) / "events.jsonl"
+args = sys.argv[1:]
+with open(events_file, "a", encoding="utf-8") as h:
+    h.write(json.dumps({"args": args}) + "\\n")
+if "--no-run" in args:
+    print("error[E0425]: cannot find value `broken` in this scope", file=sys.stderr)
+    sys.exit(101)
+print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+"""
+            bin_dir, trace_dir = _make_executor_repo(root, plan, cargo_py)
+            proc = _run_affected_sh(root, bin_dir, trace_dir)
+
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            events = _read_trace_events(trace_dir)
+            # Only compile_plan ran; neither dependent test gate was executed.
+            self.assertEqual(len(events), 1, events)
+            self.assertIn("--no-run", events[0]["args"])
+
+            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["result"], "FAIL")
+            self.assertEqual(report["compile_plan"][0]["status"], "FAIL")
+            for gate in report["gates"]:
+                self.assertEqual(gate["status"], "FAIL", gate)
+                self.assertEqual(gate["exit_code"], 101, gate)
+                self.assertEqual(gate["phases"][0]["status"], "NOT_RUN", gate)
+
+            run = json.loads(next((root / "target" / "reports" / "runs").glob("*.json")).read_text(encoding="utf-8"))
+            self.assertEqual(run["gate_counts"], {"PASSED": 0, "FAILED": 2, "NOT_RUN": 0})
+            self.assertTrue(any(p["name"] == "compile" and p["status"] == "FAILED" for p in run["phases"]))
+            self.assertTrue(run["failures"])
+
+    def test_parallel_gate_failure_propagates_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = {
+                "affected_crates": [{"name": "ok_pkg"}, {"name": "bad_pkg"}],
+                "gates": [
+                    {
+                        "gate": "test:ok_pkg",
+                        "kind": "test",
+                        "package": "ok_pkg",
+                        "command": "cargo test -p ok_pkg",
+                        "reason": "ok_pkg changed",
+                        "compile_group": "default-profile",
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                    {
+                        "gate": "test:bad_pkg",
+                        "kind": "test",
+                        "package": "bad_pkg",
+                        "command": "cargo test -p bad_pkg",
+                        "reason": "bad_pkg changed",
+                        "compile_group": "default-profile",
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                ],
+                "compile_plan": [
+                    {
+                        "group": "default-profile",
+                        "features": "default",
+                        "profile": "test",
+                        "command": "cargo test --no-run -p bad_pkg -p ok_pkg",
+                        "gates": ["test:ok_pkg", "test:bad_pkg"],
+                    }
+                ],
+                "lanes": {
+                    "parallel_isolated": ["test:ok_pkg", "test:bad_pkg"],
+                    "serial_exclusive": [],
+                },
+            }
+
+            cargo_py = """
+import sys
+args = sys.argv[1:]
+if "--no-run" in args:
+    sys.exit(0)
+pkg = args[args.index("-p") + 1]
+if pkg == "bad_pkg":
+    print("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out")
+    sys.exit(101)
+print("test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out")
+"""
+            bin_dir, trace_dir = _make_executor_repo(root, plan, cargo_py)
+            proc = _run_affected_sh(root, bin_dir, trace_dir, extra_env={"HODEI_AFFECTED_JOBS": "2"})
+
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["result"], "FAIL")
+            by_gate = {g["gate"]: g["status"] for g in report["gates"]}
+            self.assertEqual(by_gate, {"test:ok_pkg": "PASS", "test:bad_pkg": "FAIL"})
+
+    def test_skips_exit_77_and_ignored_only_tests_are_recorded_as_not_run(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = {
+                "affected_crates": [{"name": "ignored_pkg"}],
+                "gates": [
+                    {
+                        "gate": "test:ignored_pkg",
+                        "kind": "test",
+                        "package": "ignored_pkg",
+                        "command": "cargo test -p ignored_pkg",
+                        "reason": "ignored_pkg changed",
+                        "compile_group": "default-profile",
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                    {
+                        "gate": "compose-smoke",
+                        "kind": "compose",
+                        "package": None,
+                        "command": "bash scripts/compose-smoke.sh",
+                        "reason": "compose changed",
+                        "compile_group": None,
+                        "isolation": "exclusive",
+                        "parallelizable": False,
+                        "shared_resources": ["podman", "ports"],
+                        "test_threads": 1,
+                    },
+                ],
+                "compile_plan": [
+                    {
+                        "group": "default-profile",
+                        "features": "default",
+                        "profile": "test",
+                        "command": "cargo test --no-run -p ignored_pkg",
+                        "gates": ["test:ignored_pkg"],
+                    }
+                ],
+                "lanes": {
+                    "parallel_isolated": ["test:ignored_pkg"],
+                    "serial_exclusive": ["compose-smoke"],
+                },
+            }
+
+            cargo_py = """
+import sys
+args = sys.argv[1:]
+if "--no-run" in args:
+    sys.exit(0)
+print("test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out")
+"""
+            compose_skip = "#!/usr/bin/env bash\necho 'NOT_RUN: podman missing'\nexit 77\n"
+            bin_dir, trace_dir = _make_executor_repo(
+                root,
+                plan,
+                cargo_py,
+                extra_files={"scripts/compose-smoke.sh": compose_skip},
+            )
+            proc = _run_affected_sh(root, bin_dir, trace_dir)
+
+            # Fail-closed: NOT_RUN must exit 1, never 0.
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["result"], "NOT_RUN")
+            by_gate = {g["gate"]: g for g in report["gates"]}
+            self.assertEqual(by_gate["test:ignored_pkg"]["status"], "NOT_RUN")
+            self.assertEqual(by_gate["test:ignored_pkg"]["phases"][0]["status"], "NOT_RUN")
+            self.assertEqual(by_gate["compose-smoke"]["status"], "NOT_RUN")
+            self.assertEqual(by_gate["compose-smoke"]["phases"][0]["status"], "NOT_RUN")
+
+            run = json.loads(next((root / "target" / "reports" / "runs").glob("*.json")).read_text(encoding="utf-8"))
+            self.assertEqual(run["gate_counts"], {"PASSED": 0, "FAILED": 0, "NOT_RUN": 2})
+            self.assertEqual(run["test_counts"]["PASSED"], 0)
+            self.assertGreaterEqual(run["test_counts"]["NOT_RUN"], 3)
+            self.assertEqual(run["phase_summary"]["not_run_phases"], 2)
+
+    def test_non_test_gates_respect_lanes_prerequisites_and_invalid_jobs_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = {
+                "affected_crates": [{"name": "alpha"}],
+                "gates": [
+                    {
+                        "gate": "fmt:alpha",
+                        "kind": "fmt",
+                        "package": "alpha",
+                        "command": "cargo fmt -p alpha -- --check",
+                        "reason": "alpha changed",
+                        "compile_group": None,
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                    {
+                        "gate": "clippy:alpha",
+                        "kind": "clippy",
+                        "package": "alpha",
+                        "command": "cargo clippy -p alpha --all-targets -- -D warnings",
+                        "reason": "alpha changed",
+                        "compile_group": None,
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                    {
+                        "gate": "openapi",
+                        "kind": "openapi",
+                        "package": None,
+                        "command": "bash scripts/check-openapi.sh",
+                        "reason": "openapi changed",
+                        "compile_group": None,
+                        "isolation": "isolated",
+                        "parallelizable": True,
+                        "shared_resources": [],
+                        "test_threads": None,
+                    },
+                    {
+                        "gate": "helm-chart",
+                        "kind": "helm",
+                        "package": None,
+                        "command": "bash scripts/test-helm-chart.sh",
+                        "reason": "chart changed",
+                        "compile_group": None,
+                        "isolation": "exclusive",
+                        "parallelizable": False,
+                        "shared_resources": ["helm", "ports"],
+                        "test_threads": 1,
+                    },
+                ],
+                "compile_plan": [],
+                "lanes": {
+                    "parallel_isolated": ["fmt:alpha", "clippy:alpha", "openapi"],
+                    "serial_exclusive": ["helm-chart"],
+                },
+            }
+
+            cargo_py = """
+import json, os, sys
+from pathlib import Path
+events_file = Path(os.environ["TRACE_DIR"]) / "events.jsonl"
+with open(events_file, "a", encoding="utf-8") as h:
+    h.write(json.dumps({"args": sys.argv[1:]}) + "\\n")
+"""
+            bin_dir, trace_dir = _make_executor_repo(
+                root,
+                plan,
+                cargo_py,
+                extra_files={
+                    "scripts/check-openapi.sh": "#!/usr/bin/env bash\nexit 0\n",
+                    # scripts/test-helm-chart.sh intentionally omitted to verify NOT_RUN prerequisite
+                },
+            )
+
+            bad_jobs = _run_affected_sh(root, bin_dir, trace_dir, extra_env={"HODEI_AFFECTED_JOBS": "0"})
+            self.assertEqual(bad_jobs.returncode, 2)
+            self.assertIn("HODEI_AFFECTED_JOBS", bad_jobs.stderr)
+
+            proc = _run_affected_sh(root, bin_dir, trace_dir, extra_env={"HODEI_AFFECTED_JOBS": "2"})
+            # helm-chart missing prerequisite -> NOT_RUN -> overall exit 1 (never PASS).
+            self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            self.assertEqual(report["result"], "NOT_RUN")
+            by_gate = {g["gate"]: g["status"] for g in report["gates"]}
+            self.assertEqual(
+                by_gate,
+                {
+                    "fmt:alpha": "PASS",
+                    "clippy:alpha": "PASS",
+                    "openapi": "PASS",
+                    "helm-chart": "NOT_RUN",
+                },
+            )
 
 
 if __name__ == "__main__":

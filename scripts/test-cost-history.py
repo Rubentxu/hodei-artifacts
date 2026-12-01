@@ -447,6 +447,48 @@ def build_run_from_test_affected(
     total_ignored = 0
     gate_counts = {"PASSED": 0, "FAILED": 0, "NOT_RUN": 0}
 
+    # Grouped compile-once phases (HSP-348): recorded once per compile_plan
+    # group so compile/link cost is never double-counted across dependent gates.
+    failed_compile_groups: set[str] = set()
+    for cp in data.get("compile_plan", []):
+        cp_group = str(cp.get("group") or "default")
+        cp_stage = f"compile_plan:{cp_group}"
+        cp_measured = cp.get("phases")
+        cp_status_raw = cp.get("status")
+        if isinstance(cp_measured, list) and cp_measured:
+            for item in cp_measured:
+                item_phase = _normalize_phase(str(item.get("phase", "compile")))
+                item_status = _normalize_status(str(item.get("status", "NOT_RUN")))
+                if item_status == "FAILED":
+                    failed_compile_groups.add(cp_group)
+                phases.append(
+                    _make_phase(
+                        name=item_phase,
+                        stage=cp_stage,
+                        duration_ms=int(item.get("duration_ms") or 0),
+                        status=item_status,
+                        cpu_user_ms=item.get("cpu_user_ms", UNKNOWN),
+                        cpu_sys_ms=item.get("cpu_sys_ms", UNKNOWN),
+                        max_rss_kib=item.get("max_rss_kib", UNKNOWN),
+                    )
+                )
+        elif cp_status_raw:
+            cp_status = _normalize_status(str(cp_status_raw))
+            if cp_status == "FAILED":
+                failed_compile_groups.add(cp_group)
+            phases.append(
+                _make_phase(
+                    name="compile",
+                    stage=cp_stage,
+                    duration_ms=int(cp.get("duration_ms") or 0),
+                    status=cp_status,
+                    cpu_user_ms=cp.get("cpu_user_ms", UNKNOWN),
+                    cpu_sys_ms=cp.get("cpu_sys_ms", UNKNOWN),
+                    cpu_pct=cp.get("cpu_pct", UNKNOWN),
+                    max_rss_kib=cp.get("max_rss_kib", UNKNOWN),
+                )
+            )
+
     for gate in data.get("gates", []):
         gate_name = str(gate.get("gate", "unknown"))
         kind = str(gate.get("kind", "execution"))
@@ -488,7 +530,10 @@ def build_run_from_test_affected(
                         max_rss_kib=item.get("max_rss_kib", UNKNOWN),
                     )
                 )
-            phase_name = _normalize_phase(str(measured[-1].get("phase", "execution")))
+            if status == "FAILED" and gate.get("compile_group") in failed_compile_groups:
+                phase_name = "compile"
+            else:
+                phase_name = _normalize_phase(str(measured[-1].get("phase", "execution")))
         else:
             # No phase breakdown in the report: one phase by kind, resources UNKNOWN
             # unless the gate carries them.
@@ -517,37 +562,51 @@ def build_run_from_test_affected(
                 }
             )
 
+    if failed_compile_groups and not failures:
+        for cp in data.get("compile_plan", []):
+            cp_group = str(cp.get("group") or "default")
+            if cp_group in failed_compile_groups:
+                failures.append(
+                    {
+                        "stage": redact_text(f"compile_plan:{cp_group}"),
+                        "phase": "compile",
+                        "exit_code": cp.get("exit_code"),
+                        "summary": redact_text(str(cp.get("note") or "compile_plan failed")),
+                    }
+                )
+
     ts = recorded_at or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     run_id = f"{ts.replace(':', '').replace('-', '')}-{sha[:7]}"
     resources = initial_resources or collect_initial_resources(limits=str(data.get("limits") or UNKNOWN))
 
-    return sanitize_value(
-        {
-            "schema": SCHEMA,
-            "run_id": run_id,
-            "recorded_at": ts,
-            "mode": str(data.get("mode") or "run"),
-            "commit": {
-                "sha": sha,
-                "short": sha[:7],
-                "branch": str(repo.get("branch") or "HEAD"),
-                "base_commit": str(base.get("commit") or ""),
-            },
-            "selected_suite": selected_suite,
-            "phases": phases,
-            "phase_summary": summarize_run_phases(phases),
-            "total_duration_ms": comparable_total_ms(phases),
-            "counts_unit": "tests",
-            "test_counts": {
-                "PASSED": total_passed,
-                "FAILED": total_failed,
-                "NOT_RUN": total_ignored,
-            },
-            "gate_counts": gate_counts,
-            "initial_resources": resources,
-            "failures": failures,
-        }
-    )
+    payload: dict[str, Any] = {
+        "schema": SCHEMA,
+        "run_id": run_id,
+        "recorded_at": ts,
+        "mode": str(data.get("mode") or "run"),
+        "commit": {
+            "sha": sha,
+            "short": sha[:7],
+            "branch": str(repo.get("branch") or "HEAD"),
+            "base_commit": str(base.get("commit") or ""),
+        },
+        "selected_suite": selected_suite,
+        "phases": phases,
+        "phase_summary": summarize_run_phases(phases),
+        "total_duration_ms": comparable_total_ms(phases),
+        "counts_unit": "tests",
+        "test_counts": {
+            "PASSED": total_passed,
+            "FAILED": total_failed,
+            "NOT_RUN": total_ignored,
+        },
+        "gate_counts": gate_counts,
+        "initial_resources": resources,
+        "failures": failures,
+    }
+    if data.get("wall_duration_ms") is not None:
+        payload["wall_duration_ms"] = max(0, int(data["wall_duration_ms"]))
+    return sanitize_value(payload)
 
 
 def build_run_from_perf_lab(
