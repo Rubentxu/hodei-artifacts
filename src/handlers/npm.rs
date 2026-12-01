@@ -40,8 +40,7 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use hodei_authz::VerifiedContext;
 use hodei_catalog::{
-    CatalogError, PackageCoordinates, Precondition, Publication, RepositoryDescriptor,
-    RepositoryFormat,
+    PackageCoordinates, RepositoryDescriptor, RepositoryFormat,
     npm::{self, NpmConfig, NpmError, PackageName, Route},
 };
 use hodei_evidence::domain::content::ContentDigest;
@@ -53,18 +52,19 @@ use crate::app_state::AppState;
 use crate::audit::AuditResult;
 use crate::handlers::{correlation_id, record_audit};
 use crate::public_url::TheOrigin;
+use crate::publication::{
+    AuthorizedWrite, ImmutableAssetPublication, PublicationError, SnapshotError, SnapshotOutcome,
+    SnapshotSpec, SnapshotTransition, WriteGateError, authorize_write, publish_immutable_in_state,
+    update_snapshot_in_state,
+};
 use crate::raw::{conditional, path};
 use crate::resolution::{
     ResolutionError as RawApiError, ResolvedAsset, WrittenContent, apply_common_headers,
     apply_origin_headers, authorize_repository, hex_of, resolve_asset, the_admission_error,
-    the_blob_error, the_catalog, the_content_store, the_context, the_current_asset, the_decision,
-    the_publication_error, the_repository_in, write_content,
+    the_blob_error, the_content_store, the_context, the_current_asset, the_decision,
+    the_repository_in, write_content,
 };
 use crate::upload_budget::{UploadBudget, UploadBudgetRefusal, UploadLease};
-
-/// How many times a packument write that loses the race to another
-/// is retried.
-const MAX_ATTEMPTS: usize = 6;
 
 /// What the client is told when the retries run out.
 const CONTENDED: &str = "the package is being updated concurrently; retry";
@@ -99,6 +99,27 @@ impl From<NpmError> for Failure {
 impl From<UploadBudgetRefusal> for Failure {
     fn from(error: UploadBudgetRefusal) -> Self {
         Self::Budget(error)
+    }
+}
+
+impl From<WriteGateError> for Failure {
+    fn from(error: WriteGateError) -> Self {
+        Self::Raw(error.into())
+    }
+}
+
+impl From<PublicationError> for Failure {
+    fn from(error: PublicationError) -> Self {
+        Self::Raw(error.into())
+    }
+}
+
+fn map_snapshot_error(error: SnapshotError<Failure>) -> Failure {
+    match error {
+        SnapshotError::NotFound => RawApiError::NotFound.into(),
+        SnapshotError::Contended { .. } => Failure::plain(StatusCode::CONFLICT, CONTENDED),
+        SnapshotError::Publication(err) => err.into(),
+        SnapshotError::Transform(err) => err,
     }
 }
 
@@ -512,29 +533,6 @@ async fn read(
 // Writes
 // ---------------------------------------------------------------------------
 
-/// What a packument write left behind.
-struct Written {
-    digest: ContentDigest,
-    changed: bool,
-}
-
-/// The permission to write: Cedar and the repository mode.
-fn the_write_gate(
-    state: &AppState,
-    context: &VerifiedContext,
-    repository: &RepositoryDescriptor,
-) -> Result<(), Failure> {
-    the_decision(state, context, crate::actions::upload_asset(), repository)?;
-    // What a proxy says comes from its upstream. It goes after Cedar: whoever
-    // cannot upload receives the same 403 in any repository.
-    if !repository.mode.accepts_client_writes() {
-        return Err(
-            RawApiError::MethodNotAllowed("this repository does not accept uploads").into(),
-        );
-    }
-    Ok(())
-}
-
 /// The freeze gate of the repository (HSP-322), run after Cedar and before any
 /// byte is written. `existing` is whether the write changes a package that is
 /// already published.
@@ -563,97 +561,46 @@ fn the_freeze_gate(
     }
 }
 
-/// Applies a change to the packument and publishes it as a new snapshot.
+/// Applies a change to the packument and publishes it as a new snapshot via the
+/// shared optimistic publication seam.
 ///
-/// The change is **re-evaluated** against what is there on each attempt: if another
-/// writer moved the pointer between the read and the write, the catalog
-/// rejects the precondition, it is re-read and applied again.
+/// Requiring `&AuthorizedWrite` ensures no npm snapshot transition can execute
+/// without first passing the shared Cedar + repository-mode write gate.
 async fn update_packument<F>(
     state: &AppState,
-    context: &VerifiedContext,
-    repository: &RepositoryDescriptor,
+    write: &AuthorizedWrite,
     name: &PackageName,
     create: bool,
     correlation: &str,
     mut change: F,
-) -> Result<Written, Failure>
+) -> Result<SnapshotOutcome, Failure>
 where
     F: FnMut(&mut Map<String, Value>, &str) -> Result<bool, Failure>,
 {
-    let (_, writer) = the_catalog(state)?;
-    let store = the_content_store(state)?;
-    for _ in 0..MAX_ATTEMPTS {
+    let spec = SnapshotSpec::new(
+        name.full(),
+        format!("{}{}", name.full(), npm::PACKUMENT_COORDINATES_SUFFIX),
+        create,
+        correlation,
+    );
+    update_snapshot_in_state(state, write, &spec, |current_bytes| {
         let now = the_now(state);
-        let current = the_current_asset(state, context, &repository.repo_key, name.full()).await?;
-        let (mut packument, precondition) = match &current {
-            Some(asset) => {
-                let bytes = store
-                    .get(&asset.digest)
-                    .await
-                    .map_err(|error| the_blob_error(&error))?;
-                let packument = npm::parse_packument(&bytes).map_err(|_| RawApiError::Internal)?;
-                (packument, Precondition::Present(vec![asset.digest.clone()]))
+        let mut packument = match current_bytes {
+            Some(bytes) => {
+                npm::parse_packument(bytes).map_err(|_| Failure::Raw(RawApiError::Internal))?
             }
-            None if create => (npm::empty_packument(name, &now), Precondition::Absent),
-            None => return Err(RawApiError::NotFound.into()),
+            None => npm::empty_packument(name, &now),
         };
         let changed = change(&mut packument, &now)?;
-        if !changed && let Some(asset) = &current {
-            return Ok(Written {
-                digest: asset.digest.clone(),
-                changed: false,
-            });
+        if !changed && current_bytes.is_some() {
+            return Ok(SnapshotTransition::Unchanged);
         }
-        let bytes =
-            serde_json::to_vec(&Value::Object(packument)).map_err(|_| RawApiError::Internal)?;
-        let WrittenContent { digest, length } = write_content(
-            state,
-            context.account().as_str(),
-            Body::from(bytes),
-            None,
-            None,
-        )
-        .await?;
-        let publication = Publication {
-            repository: repository.repo_key.clone(),
-            asset_path: name.full().to_string(),
-            // Each snapshot is a distinct version of the packument: it is
-            // identified by its content, and the previous one is still there.
-            coordinates: PackageCoordinates {
-                package_name: format!("{}{}", name.full(), npm::PACKUMENT_COORDINATES_SUFFIX),
-                package_version: digest.value.clone(),
-            },
-            digest: digest.clone(),
-            size_bytes: length,
-            tags: Vec::new(),
-            actor: context.principal().subject().as_str().to_string(),
-            correlation_id: correlation.to_string(),
-            overwrite: true,
-            precondition: Some(precondition),
-            subject: None,
-        };
-        match writer
-            .publish(context.account().as_str(), publication)
-            .await
-        {
-            Ok(outcome) => {
-                return Ok(Written {
-                    digest: outcome.reference.digest,
-                    changed: true,
-                });
-            }
-            Err(CatalogError::PreconditionFailed { .. }) => continue,
-            // The engine may arbitrate the race with its guard and report
-            // a conflict AFTER another writer moved the pointer
-            // between the read and the commit: the loser re-reads and
-            // retries, just like the one that loses the precondition. The
-            // coordinates of this snapshot carry the digest of THIS
-            // attempt, so a version conflict cannot be one.
-            Err(CatalogError::Conflict { .. }) => continue,
-            Err(error) => return Err(the_publication_error(&error).into()),
-        }
-    }
-    Err(Failure::plain(StatusCode::CONFLICT, CONTENDED))
+        let bytes = serde_json::to_vec(&Value::Object(packument))
+            .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+        Ok(SnapshotTransition::Publish(bytes))
+    })
+    .await
+    .map_err(map_snapshot_error)
 }
 
 /// The `rev` npm expects to see in write responses.
@@ -662,11 +609,11 @@ fn the_rev(digest: &ContentDigest) -> String {
     format!("1-{short}")
 }
 
-fn written_response(name: &PackageName, written: &Written, correlation: &str) -> Response {
-    let etag = conditional::the_etag(&written.digest);
+fn written_response(name: &PackageName, digest: &ContentDigest, correlation: &str) -> Response {
+    let etag = conditional::the_etag(digest);
     json_response(
         StatusCode::CREATED,
-        &json!({ "ok": true, "id": name.full(), "rev": the_rev(&written.digest) }),
+        &json!({ "ok": true, "id": name.full(), "rev": the_rev(digest) }),
         Some(&etag),
         correlation,
     )
@@ -1456,10 +1403,10 @@ async fn put_packument(
     request: Request<Body>,
     correlation: &str,
 ) -> Result<Response, Failure> {
-    the_write_gate(state, context, repository)?;
+    let write = authorize_write(state, context, repository)?;
     // Publishing requires the strict rules for new names.
     let name = PackageName::parse(route_name.full(), true)?;
-    the_scope_gate(repository, &name)?;
+    the_scope_gate(write.repository(), &name)?;
     let (body, mut lease) = read_budgeted_body(
         &state.upload_budget,
         request,
@@ -1476,15 +1423,21 @@ async fn put_packument(
 
     match update {
         npm::Update::Publish(new) => {
-            publish_version(state, context, repository, &name, *new, lease, correlation).await
+            publish_version(state, &write, &name, *new, lease, correlation).await
         }
         npm::Update::Metadata(document) => {
             lease.release_bytes(usize::MAX);
-            the_freeze_gate(state, context, repository, &name, true, correlation)?;
+            the_freeze_gate(
+                state,
+                write.context(),
+                write.repository(),
+                &name,
+                true,
+                correlation,
+            )?;
             let outcome = update_packument(
                 state,
-                context,
-                repository,
+                &write,
                 &name,
                 false,
                 correlation,
@@ -1493,13 +1446,20 @@ async fn put_packument(
             .await;
             match outcome {
                 Ok(written) => {
-                    let mut response = written_response(&name, &written, correlation);
+                    let digest = written.digest().ok_or(RawApiError::Internal)?;
+                    let mut response = written_response(&name, digest, correlation);
                     *response.status_mut() = StatusCode::OK;
                     Ok(response)
                 }
                 Err(Failure::Npm(NpmError::Unpublish)) => {
                     // Removing a version in a PUT is a disguised unpublish.
-                    audit_unpublish(state, context, repository, &name, correlation);
+                    audit_unpublish(
+                        state,
+                        write.context(),
+                        write.repository(),
+                        &name,
+                        correlation,
+                    );
                     Err(Failure::Npm(NpmError::Unpublish))
                 }
                 Err(other) => Err(other),
@@ -1510,13 +1470,14 @@ async fn put_packument(
 
 async fn publish_version(
     state: &AppState,
-    context: &VerifiedContext,
-    repository: &RepositoryDescriptor,
+    write: &AuthorizedWrite,
     name: &PackageName,
     mut new: npm::NewVersion,
     mut lease: UploadLease,
     correlation: &str,
 ) -> Result<Response, Failure> {
+    let context = write.context();
+    let repository = write.repository();
     let bytes = std::mem::take(&mut new.attachment.bytes);
     let decoded_len = bytes.len();
     // What the service knows about the tarball is what it computes, not what the
@@ -1569,65 +1530,47 @@ async fn publish_version(
     // 1. The tarball, as immutable content at its own path. Move the decoded
     // bytes directly without cloning, then release the remaining byte permits
     // as soon as the CAS write drops the buffer.
-    let WrittenContent { digest, length } = write_content(
-        state,
-        context.account().as_str(),
-        Body::from(bytes),
-        None,
-        None,
-    )
-    .await?;
+    let WrittenContent { digest, length } =
+        write_content(state, write.account(), Body::from(bytes), None, None).await?;
     lease.release_bytes(decoded_len);
-    let (_, writer) = the_catalog(state)?;
-    let publication = Publication {
-        repository: repository.repo_key.clone(),
-        asset_path: name.tarball_path(&new.version),
-        coordinates: PackageCoordinates {
-            package_name: name.full().to_string(),
-            package_version: new.version.clone(),
+    match publish_immutable_in_state(
+        state,
+        write,
+        ImmutableAssetPublication {
+            asset_path: name.tarball_path(&new.version),
+            coordinates: PackageCoordinates {
+                package_name: name.full().to_string(),
+                package_version: new.version.clone(),
+            },
+            digest: digest.clone(),
+            size_bytes: length,
+            correlation_id: correlation.to_string(),
         },
-        digest: digest.clone(),
-        size_bytes: length,
-        tags: Vec::new(),
-        actor: context.principal().subject().as_str().to_string(),
-        correlation_id: correlation.to_string(),
-        overwrite: false,
-        precondition: None,
-        subject: None,
-    };
-    match writer
-        .publish(context.account().as_str(), publication)
-        .await
+    )
+    .await
     {
         Ok(_) => {}
         // Other content at the same version: the version already exists.
-        Err(CatalogError::Conflict { .. }) => {
+        Err(PublicationError::Conflict) => {
             return Err(NpmError::VersionExists(new.version.clone()).into());
         }
-        Err(error) => return Err(the_publication_error(&error).into()),
+        Err(error) => return Err(error.into()),
     }
 
     // 2. The packument: a new snapshot that points to that tarball.
-    let origin_actor = context.principal().subject().as_str().to_string();
-    let written = update_packument(
-        state,
-        context,
-        repository,
-        name,
-        true,
-        correlation,
-        |packument, now| {
-            let origin = npm::Origin {
-                publisher: origin_actor.clone(),
-                at: now.to_string(),
-                correlation: correlation.to_string(),
-            };
-            npm::add_version(packument, &new, &facts, &origin)?;
-            Ok(true)
-        },
-    )
+    let origin_actor = write.actor().to_string();
+    let written = update_packument(state, write, name, true, correlation, |packument, now| {
+        let origin = npm::Origin {
+            publisher: origin_actor.clone(),
+            at: now.to_string(),
+            correlation: correlation.to_string(),
+        };
+        npm::add_version(packument, &new, &facts, &origin)?;
+        Ok(true)
+    })
     .await?;
-    Ok(written_response(name, &written, correlation))
+    let digest = written.digest().ok_or(RawApiError::Internal)?;
+    Ok(written_response(name, digest, correlation))
 }
 
 /// `PUT /npm/{repository}/-/package/{name}/dist-tags/{tag}`
@@ -1640,9 +1583,16 @@ async fn put_dist_tag(
     request: Request<Body>,
     correlation: &str,
 ) -> Result<Response, Failure> {
-    the_write_gate(state, context, repository)?;
-    the_scope_gate(repository, name)?;
-    the_freeze_gate(state, context, repository, name, true, correlation)?;
+    let write = authorize_write(state, context, repository)?;
+    the_scope_gate(write.repository(), name)?;
+    the_freeze_gate(
+        state,
+        write.context(),
+        write.repository(),
+        name,
+        true,
+        correlation,
+    )?;
     let (body, _lease) = read_budgeted_body(
         &state.upload_budget,
         request,
@@ -1655,17 +1605,12 @@ async fn put_dist_tag(
         NpmError::InvalidDocument("the body has to be a JSON string with a version")
     })?;
     npm::valid_version(&version)?;
-    let written = update_packument(
-        state,
-        context,
-        repository,
-        name,
-        false,
-        correlation,
-        |packument, now| Ok(npm::set_dist_tag(packument, tag, &version, now)?),
-    )
+    let written = update_packument(state, &write, name, false, correlation, |packument, now| {
+        Ok(npm::set_dist_tag(packument, tag, &version, now)?)
+    })
     .await?;
-    let mut response = written_response(name, &written, correlation);
+    let digest = written.digest().ok_or(RawApiError::Internal)?;
+    let mut response = written_response(name, digest, correlation);
     *response.status_mut() = StatusCode::OK;
     Ok(response)
 }
@@ -1679,23 +1624,25 @@ async fn delete_dist_tag(
     tag: &str,
     correlation: &str,
 ) -> Result<Response, Failure> {
-    the_write_gate(state, context, repository)?;
-    the_scope_gate(repository, name)?;
-    the_freeze_gate(state, context, repository, name, true, correlation)?;
-    let written = update_packument(
+    let write = authorize_write(state, context, repository)?;
+    the_scope_gate(write.repository(), name)?;
+    the_freeze_gate(
         state,
-        context,
-        repository,
+        write.context(),
+        write.repository(),
         name,
-        false,
+        true,
         correlation,
-        |packument, now| Ok(npm::remove_dist_tag(packument, tag, now)?),
-    )
+    )?;
+    let written = update_packument(state, &write, name, false, correlation, |packument, now| {
+        Ok(npm::remove_dist_tag(packument, tag, now)?)
+    })
     .await?;
-    if !written.changed {
+    if !written.changed() {
         return Err(Failure::plain(StatusCode::NOT_FOUND, "no such dist-tag"));
     }
-    let mut response = written_response(name, &written, correlation);
+    let digest = written.digest().ok_or(RawApiError::Internal)?;
+    let mut response = written_response(name, digest, correlation);
     *response.status_mut() = StatusCode::OK;
     Ok(response)
 }
@@ -1708,8 +1655,14 @@ fn refuse_unpublish(
     name: &PackageName,
     correlation: &str,
 ) -> Result<Response, Failure> {
-    the_write_gate(state, context, repository)?;
-    audit_unpublish(state, context, repository, name, correlation);
+    let write = authorize_write(state, context, repository)?;
+    audit_unpublish(
+        state,
+        write.context(),
+        write.repository(),
+        name,
+        correlation,
+    );
     Err(NpmError::Unpublish.into())
 }
 
@@ -2098,5 +2051,184 @@ mod tests {
             frozen_harness.state.upload_budget.available_bytes(),
             frozen_harness.state.upload_budget.max_in_flight_bytes()
         );
+    }
+
+    #[tokio::test]
+    async fn npm_write_gate_enforces_403_before_405_across_hosted_proxy_and_group() {
+        use std::sync::Arc;
+
+        use hodei_catalog::{
+            CatalogWriter, DigestScope, RepositoryConfig, RepositoryDescriptor, RepositoryMode,
+        };
+        use kernel::Hrn;
+
+        use crate::authorization::DenyAllAuthorizer;
+        use crate::config::AppConfig;
+        use crate::router::build_router;
+
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::Npm,
+            "npm-hosted",
+            json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        );
+        let now = chrono::Utc::now();
+        for (repo_key, mode) in [
+            ("npm-proxy", RepositoryMode::Proxy),
+            ("npm-group", RepositoryMode::Group),
+        ] {
+            harness
+                .catalog
+                .create_repository(
+                    "acme",
+                    RepositoryDescriptor {
+                        repo_key: repo_key.to_string(),
+                        account: "acme".to_string(),
+                        hrn: Hrn::from_string(&format!(
+                            "hrn:hodei:artifacts:eu:acme:repository/{repo_key}"
+                        ))
+                        .unwrap(),
+                        format: RepositoryFormat::Npm,
+                        mode,
+                        config: RepositoryConfig {
+                            version: 1,
+                            digest_scope: DigestScope::Global,
+                            config_settings: json!({}),
+                        },
+                        created_at: now,
+                        updated_at: now,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.server.max_body_size = 64 * 1024;
+        config.server.request_timeout_secs = 30;
+        let denied_router = build_router(
+            harness
+                .state
+                .clone()
+                .with_authorization(Arc::new(DenyAllAuthorizer)),
+            &config,
+        );
+
+        let body_bytes = serde_json::to_vec(&publish_doc("pkg", "1.0.0", b"tgz")).unwrap();
+
+        // Denied caller gets 403 JSON on hosted, proxy, AND group across every write route.
+        for repo in ["npm-hosted", "npm-proxy", "npm-group"] {
+            let publish_req = npm_put(
+                &format!("/npm/{repo}/pkg"),
+                Body::from(body_bytes.clone()),
+                Some(body_bytes.len()),
+            );
+            let resp = denied_router
+                .clone()
+                .oneshot(publish_req)
+                .await
+                .expect("response");
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "denied npm publish on {repo} must return 403 before mode check"
+            );
+            let err: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(err["error"], "forbidden");
+
+            let dist_tag_req = npm_put(
+                &format!("/npm/{repo}/-/package/pkg/dist-tags/latest"),
+                Body::from(r#""1.0.0""#),
+                Some(7),
+            );
+            let resp = denied_router
+                .clone()
+                .oneshot(dist_tag_req)
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+            let del_tag_req = Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/npm/{repo}/-/package/pkg/dist-tags/latest"))
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap();
+            let resp = denied_router
+                .clone()
+                .oneshot(del_tag_req)
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+            let unpublish_req = Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/npm/{repo}/pkg/-rev/1-abc"))
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap();
+            let resp = denied_router
+                .clone()
+                .oneshot(unpublish_req)
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Authorized caller gets 405 JSON on proxy and group across every write route.
+        for repo in ["npm-proxy", "npm-group"] {
+            let publish_req = npm_put(
+                &format!("/npm/{repo}/pkg"),
+                Body::from(body_bytes.clone()),
+                Some(body_bytes.len()),
+            );
+            let resp = harness
+                .router
+                .clone()
+                .oneshot(publish_req)
+                .await
+                .expect("response");
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "authorized npm publish on {repo} must return 405"
+            );
+            let err: Value =
+                serde_json::from_slice(&to_bytes(resp.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(err["error"], "this repository does not accept uploads");
+
+            let dist_tag_req = npm_put(
+                &format!("/npm/{repo}/-/package/pkg/dist-tags/latest"),
+                Body::from(r#""1.0.0""#),
+                Some(7),
+            );
+            let resp = harness
+                .router
+                .clone()
+                .oneshot(dist_tag_req)
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+            let del_tag_req = Request::builder()
+                .method(Method::DELETE)
+                .uri(format!("/npm/{repo}/-/package/pkg/dist-tags/latest"))
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .body(Body::empty())
+                .unwrap();
+            let resp = harness
+                .router
+                .clone()
+                .oneshot(del_tag_req)
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
     }
 }

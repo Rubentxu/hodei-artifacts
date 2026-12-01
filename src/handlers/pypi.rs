@@ -57,8 +57,7 @@ use axum::{
 use base64::Engine as _;
 use hodei_authz::VerifiedContext;
 use hodei_catalog::{
-    CatalogError, PackageCoordinates, Precondition, Publication, RepositoryDescriptor,
-    RepositoryFormat, RepositoryMode, UpstreamConfig,
+    PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode, UpstreamConfig,
     pypi::{self, FileEntry, ProjectDocument, ProjectName, Route},
 };
 use hodei_evidence::domain::content::ContentDigest;
@@ -70,18 +69,19 @@ use crate::app_state::AppState;
 use crate::audit::AuditResult;
 use crate::handlers::{bearer_token, correlation_id, record_audit};
 use crate::public_url::TheOrigin;
+use crate::publication::{
+    AuthorizedWrite, ImmutableAssetPublication, PublicationError, SnapshotError, SnapshotOutcome,
+    SnapshotSpec, SnapshotTransition, WriteGateError, authorize_write, publish_immutable_in_state,
+    update_snapshot_in_state,
+};
 use crate::quota::QuotaTicket;
 use crate::raw::conditional;
 use crate::resolution::{
     ResolutionError as RawApiError, apply_common_headers, the_admission_error, the_blob_error,
     the_catalog, the_content_store, the_current_asset, the_decision, the_proxy_asset_at,
-    the_publication_error, the_repository_in, verify_credential_context, write_the_content,
+    the_publication_error, the_repository_in, verify_credential_context,
 };
 use crate::upload_budget::UploadBudgetRefusal;
-
-/// How many times a document write that loses the race to another
-/// is retried.
-const MAX_ATTEMPTS: usize = 6;
 
 /// How many fields an upload may carry.
 ///
@@ -122,6 +122,27 @@ impl From<pypi::PypiError> for Failure {
 impl From<UploadBudgetRefusal> for Failure {
     fn from(error: UploadBudgetRefusal) -> Self {
         Self::Budget(error)
+    }
+}
+
+impl From<WriteGateError> for Failure {
+    fn from(error: WriteGateError) -> Self {
+        Self::Raw(error.into())
+    }
+}
+
+impl From<PublicationError> for Failure {
+    fn from(error: PublicationError) -> Self {
+        Self::Raw(error.into())
+    }
+}
+
+fn map_snapshot_error(error: SnapshotError<Failure>) -> Failure {
+    match error {
+        SnapshotError::NotFound => RawApiError::NotFound.into(),
+        SnapshotError::Contended { .. } => Failure::plain(StatusCode::CONFLICT, CONTENDED),
+        SnapshotError::Publication(err) => err.into(),
+        SnapshotError::Transform(err) => err,
     }
 }
 
@@ -1064,120 +1085,50 @@ fn the_page(
 // Writes
 // ---------------------------------------------------------------------------
 
-/// The permission to write: Cedar and the repository mode.
-fn the_write_gate(
-    state: &AppState,
-    context: &VerifiedContext,
-    repository: &RepositoryDescriptor,
-) -> Result<(), Failure> {
-    the_decision(state, context, crate::actions::upload_asset(), repository)?;
-    // What a proxy says comes from its upstream. It goes after Cedar: whoever
-    // cannot upload receives the same 403 in any repository.
-    if !repository.mode.accepts_client_writes() {
-        return Err(
-            RawApiError::MethodNotAllowed("this repository does not accept uploads").into(),
-        );
-    }
-    Ok(())
-}
-
-/// What a document write left behind.
-struct Written {
-    /// The digest of the new document.
-    digest: ContentDigest,
-    /// Whether the document changed.
-    changed: bool,
-}
-
-/// Applies a change to a project's document and publishes it.
+/// Applies a change to a project's document and publishes it via the shared
+/// optimistic publication seam.
 ///
-/// The change is **re-evaluated** against what is there on each attempt: if another
-/// writer moved the pointer between the read and the write, the catalog
-/// rejects the precondition, it is re-read and applied again.
+/// Requiring `&AuthorizedWrite` ensures no PyPI project snapshot transition
+/// can execute without first passing the shared Cedar + repository-mode write
+/// gate.
 async fn update_document<F>(
     state: &AppState,
-    context: &VerifiedContext,
-    repository: &RepositoryDescriptor,
+    write: &AuthorizedWrite,
     project: &ProjectName,
     create: bool,
     correlation: &str,
     mut change: F,
-) -> Result<Written, Failure>
+) -> Result<SnapshotOutcome, Failure>
 where
     F: FnMut(&mut ProjectDocument) -> Result<bool, Failure>,
 {
-    let (_, writer) = the_catalog(state)?;
-    let store = the_content_store(state)?;
-    for _ in 0..MAX_ATTEMPTS {
-        let current =
-            the_current_asset(state, context, &repository.repo_key, project.as_str()).await?;
-        let (mut document, precondition) = match &current {
-            Some(asset) => {
-                let bytes = store
-                    .get(&asset.digest)
-                    .await
-                    .map_err(|error| the_blob_error(&error))?;
-                let value: Value =
-                    serde_json::from_slice(&bytes).map_err(|_| RawApiError::Internal)?;
-                let document =
-                    pypi::ProjectDocument::from_value(&value).map_err(|_| RawApiError::Internal)?;
-                (document, Precondition::Present(vec![asset.digest.clone()]))
+    let files_base = the_files_base(write.repo_key());
+    let spec = SnapshotSpec::new(
+        project.as_str(),
+        format!("{}{}", project.as_str(), pypi::PROJECT_COORDINATES_SUFFIX),
+        create,
+        correlation,
+    );
+    update_snapshot_in_state(state, write, &spec, |current_bytes| {
+        let mut document = match current_bytes {
+            Some(bytes) => {
+                let value: Value = serde_json::from_slice(bytes)
+                    .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+                pypi::ProjectDocument::from_value(&value)
+                    .map_err(|_| Failure::Raw(RawApiError::Internal))?
             }
-            None if create => (ProjectDocument::new(project.as_str()), Precondition::Absent),
-            None => return Err(RawApiError::NotFound.into()),
+            None => ProjectDocument::new(project.as_str()),
         };
         let changed = change(&mut document)?;
         if !changed {
-            return Ok(Written {
-                digest: current
-                    .map(|asset| asset.digest)
-                    .unwrap_or(ContentDigest::sha256("")),
-                changed: false,
-            });
+            return Ok(SnapshotTransition::Unchanged);
         }
-        let bytes = serde_json::to_vec(&document.to_value(&the_files_base(&repository.repo_key)))
-            .map_err(|_| RawApiError::Internal)?;
-        let (digest, length) = write_the_content(
-            state,
-            context.account().as_str(),
-            Body::from(bytes),
-            None,
-            None,
-        )
-        .await?;
-        let publication = Publication {
-            repository: repository.repo_key.clone(),
-            asset_path: project.as_str().to_string(),
-            // Each snapshot is a distinct version of the document: it is
-            // identified by its content, and the previous one is still there.
-            coordinates: PackageCoordinates {
-                package_name: format!("{}{}", project.as_str(), pypi::PROJECT_COORDINATES_SUFFIX),
-                package_version: digest.value.clone(),
-            },
-            digest: digest.clone(),
-            size_bytes: length,
-            tags: Vec::new(),
-            actor: context.principal().subject().as_str().to_string(),
-            correlation_id: correlation.to_string(),
-            overwrite: true,
-            precondition: Some(precondition),
-            subject: None,
-        };
-        match writer
-            .publish(context.account().as_str(), publication)
-            .await
-        {
-            Ok(outcome) => {
-                return Ok(Written {
-                    digest: outcome.reference.digest,
-                    changed: true,
-                });
-            }
-            Err(CatalogError::PreconditionFailed { .. }) => continue,
-            Err(error) => return Err(the_publication_error(&error).into()),
-        }
-    }
-    Err(Failure::plain(StatusCode::CONFLICT, CONTENDED))
+        let bytes = serde_json::to_vec(&document.to_value(&files_base))
+            .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+        Ok(SnapshotTransition::Publish(bytes))
+    })
+    .await
+    .map_err(map_snapshot_error)
 }
 
 /// Whether the project index can store this entry.
@@ -1284,9 +1235,9 @@ async fn upload(
     request: Request<Body>,
     correlation: &str,
 ) -> Result<Response, Failure> {
-    the_write_gate(state, context, repository)?;
+    let write = authorize_write(state, context, repository)?;
     let store = the_content_store(state)?;
-    let (_, writer) = the_catalog(state)?;
+    let _ = the_catalog(state)?;
 
     let content_length = declared_content_length(request.headers());
     if let Some(length) = content_length
@@ -1300,7 +1251,7 @@ async fn upload(
         .await?;
 
     let (fields, staged) =
-        stream_multipart(state, context.account().as_str(), store.as_ref(), request).await?;
+        stream_multipart(state, write.account(), store.as_ref(), request).await?;
     let mut staged = staged.ok_or(pypi::PypiError::MissingFile)?;
 
     // The hash is computed on the fly while streaming to CAS staging: what the
@@ -1327,14 +1278,22 @@ async fn upload(
     // The project index must be able to hold it: if it does not fit, abort
     // staging before committing any blob. Publishing and then being unable to
     // announce leaves the content published and invisible.
-    if let Err(error) = the_index_fits(state, context, repository, &upload.project, &entry).await {
+    if let Err(error) = the_index_fits(
+        state,
+        write.context(),
+        write.repository(),
+        &upload.project,
+        &entry,
+    )
+    .await
+    {
         staged.abort().await;
         return Err(error);
     }
 
     // Check immutability before committing the staged blob so conflicting
     // re-uploads leave no unreferenced blob behind.
-    match the_current_asset(state, context, &repository.repo_key, &asset_path).await {
+    match the_current_asset(state, write.context(), write.repo_key(), &asset_path).await {
         Ok(Some(existing)) if existing.digest != digest => {
             staged.abort().await;
             return Err(pypi::PypiError::FileExists.into());
@@ -1348,49 +1307,42 @@ async fn upload(
 
     let (digest, length) = staged.commit(store.as_ref()).await?;
 
-    let publication = Publication {
-        repository: repository.repo_key.clone(),
-        asset_path: asset_path.clone(),
-        coordinates: PackageCoordinates {
-            // A PyPI version may have more than one file--the wheel
-            // and the sdist-- and each is distinct content. That is why the
-            // name in the coordinates is the file's: two
-            // distributions of the same version are not the same published
-            // version.
-            package_name: asset_path.clone(),
-            package_version: upload.version.clone(),
+    match publish_immutable_in_state(
+        state,
+        &write,
+        ImmutableAssetPublication {
+            asset_path: asset_path.clone(),
+            coordinates: PackageCoordinates {
+                // A PyPI version may have more than one file--the wheel
+                // and the sdist-- and each is distinct content. That is why the
+                // name in the coordinates is the file's: two
+                // distributions of the same version are not the same published
+                // version.
+                package_name: asset_path.clone(),
+                package_version: upload.version.clone(),
+            },
+            digest: digest.clone(),
+            size_bytes: length,
+            correlation_id: correlation.to_string(),
         },
-        digest: digest.clone(),
-        size_bytes: length,
-        tags: Vec::new(),
-        actor: context.principal().subject().as_str().to_string(),
-        correlation_id: correlation.to_string(),
-        // A distribution is immutable: publishing it again with other
-        // bytes is a conflict, not a replacement.
-        overwrite: false,
-        precondition: None,
-        subject: None,
-    };
-    match writer
-        .publish(context.account().as_str(), publication)
-        .await
+    )
+    .await
     {
         Ok(_) => {}
-        Err(CatalogError::Conflict { .. }) => {
+        Err(PublicationError::Conflict) => {
             // The same content again is not a problem: it is the same.
             let existing =
-                the_current_asset(state, context, &repository.repo_key, &asset_path).await?;
+                the_current_asset(state, write.context(), write.repo_key(), &asset_path).await?;
             if existing.is_none_or(|asset| asset.digest != digest) {
                 return Err(pypi::PypiError::FileExists.into());
             }
         }
-        Err(error) => return Err(the_publication_error(&error).into()),
+        Err(error) => return Err(error.into()),
     }
 
     let written = update_document(
         state,
-        context,
-        repository,
+        &write,
         &upload.project,
         true,
         correlation,
@@ -1411,7 +1363,7 @@ async fn upload(
         "version": upload.version,
         "filename": upload.filename,
         "sha256": upload.sha256,
-        "changed": written.changed,
+        "changed": written.changed(),
     });
     let mut response = (StatusCode::OK, axum::Json(body)).into_response();
     apply_common_headers(&mut response, &conditional::the_etag(&digest), correlation);
@@ -1595,7 +1547,7 @@ async fn yank(
     request: Request<Body>,
     correlation: &str,
 ) -> Result<Response, Failure> {
-    the_write_gate(state, context, repository)?;
+    let write = authorize_write(state, context, repository)?;
     let body = axum::body::to_bytes(request.into_body(), 64 * 1024)
         .await
         .map_err(|_| RawApiError::BadRequest("the body cannot be read"))?;
@@ -1622,32 +1574,22 @@ async fn yank(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
-    let written = update_document(
-        state,
-        context,
-        repository,
-        &project,
-        false,
-        correlation,
-        |document| {
-            let yanked = if yanked { Some(reason.clone()) } else { None };
-            Ok(document.set_yanked(&version, yanked))
-        },
-    )
+    let written = update_document(state, &write, &project, false, correlation, |document| {
+        let yanked = if yanked { Some(reason.clone()) } else { None };
+        Ok(document.set_yanked(&version, yanked))
+    })
     .await?;
     let body = serde_json::json!({
         "ok": true,
         "project": project.as_str(),
         "version": version,
         "yanked": yanked,
-        "changed": written.changed,
+        "changed": written.changed(),
     });
     let mut response = (StatusCode::OK, axum::Json(body)).into_response();
-    apply_common_headers(
-        &mut response,
-        &conditional::the_etag(&written.digest),
-        correlation,
-    );
+    if let Some(digest) = written.digest() {
+        apply_common_headers(&mut response, &conditional::the_etag(digest), correlation);
+    }
     Ok(response)
 }
 
@@ -2072,5 +2014,174 @@ mod tests {
             .expect("response");
         assert_eq!(ok.status(), StatusCode::OK);
         assert!(harness.store.staging_entries().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn pypi_write_gate_enforces_403_before_405_across_hosted_proxy_and_group() {
+        use std::sync::Arc;
+
+        use axum::body::to_bytes;
+        use hodei_catalog::{
+            CatalogWriter, DigestScope, RepositoryConfig, RepositoryDescriptor, RepositoryMode,
+        };
+        use kernel::Hrn;
+
+        use crate::authorization::DenyAllAuthorizer;
+        use crate::config::AppConfig;
+        use crate::router::build_router;
+
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::PyPi,
+            "pypi-hosted",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        );
+        let now = chrono::Utc::now();
+        for (repo_key, mode) in [
+            ("pypi-proxy", RepositoryMode::Proxy),
+            ("pypi-group", RepositoryMode::Group),
+        ] {
+            harness
+                .catalog
+                .create_repository(
+                    "acme",
+                    RepositoryDescriptor {
+                        repo_key: repo_key.to_string(),
+                        account: "acme".to_string(),
+                        hrn: Hrn::from_string(&format!(
+                            "hrn:hodei:artifacts:eu:acme:repository/{repo_key}"
+                        ))
+                        .unwrap(),
+                        format: RepositoryFormat::PyPi,
+                        mode,
+                        config: RepositoryConfig {
+                            version: 1,
+                            digest_scope: DigestScope::Global,
+                            config_settings: serde_json::json!({}),
+                        },
+                        created_at: now,
+                        updated_at: now,
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.server.max_body_size = 64 * 1024;
+        config.server.request_timeout_secs = 30;
+        let denied_router = build_router(
+            harness
+                .state
+                .clone()
+                .with_authorization(Arc::new(DenyAllAuthorizer)),
+            &config,
+        );
+
+        let wheel = b"wheel-bytes".to_vec();
+        let upload_body = multipart_body(
+            "demo",
+            "1.0.0",
+            "demo-1.0.0-py3-none-any.whl",
+            &wheel,
+            &sha256_hex(&wheel),
+            &[],
+            None,
+        );
+        let yank_body = serde_json::to_vec(&serde_json::json!({
+            "project": "demo",
+            "version": "1.0.0",
+            "yanked": true
+        }))
+        .unwrap();
+
+        let make_upload = |repo: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/pypi/{repo}/"))
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(
+                    header::CONTENT_TYPE,
+                    format!("multipart/form-data; boundary={BOUNDARY}"),
+                )
+                .header(header::CONTENT_LENGTH, upload_body.len().to_string())
+                .body(Body::from(upload_body.clone()))
+                .unwrap()
+        };
+        let make_yank = |repo: &str| {
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/pypi/{repo}/yank"))
+                .header(header::HOST, "127.0.0.1:3000")
+                .header(header::AUTHORIZATION, "Bearer test-token")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(yank_body.clone()))
+                .unwrap()
+        };
+
+        // Denied caller gets 403 text/plain on hosted, proxy, AND group for both upload and yank.
+        for repo in ["pypi-hosted", "pypi-proxy", "pypi-group"] {
+            let resp = denied_router
+                .clone()
+                .oneshot(make_upload(repo))
+                .await
+                .expect("response");
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "denied PyPI upload on {repo} must return 403 before mode check"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("text/plain; charset=utf-8")
+            );
+            let text = String::from_utf8(to_bytes(resp.into_body(), 4096).await.unwrap().to_vec())
+                .unwrap();
+            assert_eq!(text, "forbidden");
+
+            let yank_resp = denied_router
+                .clone()
+                .oneshot(make_yank(repo))
+                .await
+                .expect("response");
+            assert_eq!(yank_resp.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Authorized caller gets 405 text/plain on proxy and group for both upload and yank.
+        for repo in ["pypi-proxy", "pypi-group"] {
+            let resp = harness
+                .router
+                .clone()
+                .oneshot(make_upload(repo))
+                .await
+                .expect("response");
+            assert_eq!(
+                resp.status(),
+                StatusCode::METHOD_NOT_ALLOWED,
+                "authorized PyPI upload on {repo} must return 405"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok()),
+                Some("text/plain; charset=utf-8")
+            );
+            let text = String::from_utf8(to_bytes(resp.into_body(), 4096).await.unwrap().to_vec())
+                .unwrap();
+            assert_eq!(text, "this repository does not accept uploads");
+
+            let yank_resp = harness
+                .router
+                .clone()
+                .oneshot(make_yank(repo))
+                .await
+                .expect("response");
+            assert_eq!(yank_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+        }
     }
 }

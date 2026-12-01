@@ -6,7 +6,9 @@
 //! - resolving a repository in the caller's verified account,
 //! - evaluating a Cedar policy decision (`Permit` / `Deny` / `Indeterminate`)
 //!   without ever degrading `Denied`/`Forbidden` into `404`,
-//! - looking up and publishing assets in the catalog and CAS content store,
+//! - looking up assets in the catalog and CAS content store (write gating and
+//!   optimistic publication live in [`crate::publication`] behind its
+//!   [`crate::publication::AuthorizedWrite`] witness),
 //! - resolving assets across hosted, proxy, and group repositories with
 //!   explicit origin, outcome, and digest types.
 //!
