@@ -556,6 +556,18 @@ pipeline {
                         // variable se salta (exit 0; el script lo reporta
                         // como NOT_RUN, exit 77).
                         "--test hsp237_profile_external_e2e",
+                        // HSP-144 AC1/AC2/AC4: el backup/restore de las dos
+                        // autoridades (Dgraph + cubo S3) automatizado: con
+                        // HSP144_BACKUP_E2E=1 provisiona con podman DOS
+                        // clusters Dgraph (el origen y el restaurado) y un
+                        // LocalStack, publica por la superficie real,
+                        // respalda con escritura concurrente (RPO/RTO
+                        // medidos), destruye, restaura a recursos limpios,
+                        // coteja los cinco campos del objeto CAS y prueba
+                        // el restore parcial por prefijo con reinicio; sin
+                        // la variable se salta (exit 0), y un salto se
+                        // declara SKIPPED, nunca PASS.
+                        "--test hsp144_backup_restore_s3_dgraph_it",
                         // Imagen OCI reproducible, perfiles declarativos y
                         // smoke de despliegue real con Podman (HSP-242).
                         "--test hsp242_oci_image",
