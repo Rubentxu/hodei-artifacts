@@ -103,7 +103,7 @@ pub use proxy::{
     UpstreamConfig, UpstreamConfigError, origin_of,
 };
 pub use search::{
-    DEFAULT_LIMIT, MAX_COUNTED, MAX_LIMIT, MAX_OFFSET, RepositoryAttribute, SearchError, SearchHit,
-    SearchPage, SearchQuery,
+    DEFAULT_LIMIT, MAX_COUNTED, MAX_LIMIT, MAX_OFFSET, MIN_TEXT_LEN, RepositoryAttribute,
+    SearchError, SearchHit, SearchPage, SearchQuery,
 };
 pub use trust::{GrantSweepRow, GrantSweepSource, ServeChannel, TrustGrant, TrustLedger};

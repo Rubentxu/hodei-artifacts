@@ -26,9 +26,10 @@
 //! query the client does not understand, and it is answered with a 400
 //! instead of looking for something the client did not ask for.
 //!
-//! Free text is a **walk**: there is no full text index, and the filter
-//! compares the package name and the path of the asset. The text search
-//! is the only one that does not narrow through an index.
+//! Free text is backed by the catalog's native trigram index on package name
+//! and asset path (HSP-335): queries with fewer than 3 trimmed characters are
+//! rejected with a 400 so every text search resolves through the index instead
+//! of scanning the repository.
 //!
 //! # The cursor (HSP-222)
 //!

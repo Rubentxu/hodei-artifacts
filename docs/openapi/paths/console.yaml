@@ -188,8 +188,8 @@ catalogSearch:
         description: Un atributo con su nombre y su valor, como `format=pypi`.
       - name: text
         in: query
-        schema: { type: string }
-        description: Texto libre dentro del activo.
+        schema: { type: string, minLength: 3 }
+        description: Texto libre dentro del activo (mínimo 3 caracteres).
       - name: limit
         in: query
         schema: { type: integer, minimum: 1, maximum: 100, default: 20 }

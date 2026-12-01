@@ -90,7 +90,11 @@ pub const TAG_TYPE: &str = "CatalogTag";
 /// graph's versioned schema (`hodei-graph-client`, v7): this slice
 /// declares its predicates when the store is opened, and does not touch the startup
 /// contract that the rest of the stack validates.
-pub const CATALOG_DGRAPH_SCHEMA_VERSION: i64 = 1;
+///
+/// - v1: initial exact-indexed catalog predicates.
+/// - v2 (HSP-335): additive `@index(exact, trigram)` on
+///   `hodei.catalog.asset.package_name` and `hodei.catalog.asset.asset_path`.
+pub const CATALOG_DGRAPH_SCHEMA_VERSION: i64 = 2;
 
 /// The additive DDL of the catalog over Dgraph. Each key is an exact index and
 /// `@upsert`: the server aborts whoever writes a second row with the
@@ -128,11 +132,15 @@ pub fn catalog_schema_dql() -> String {
         ("hodei.catalog.asset.key", "string", "@index(exact) @upsert"),
         ("hodei.catalog.asset.account", "string", "@index(exact)"),
         ("hodei.catalog.asset.repository", "string", "@index(exact)"),
-        ("hodei.catalog.asset.asset_path", "string", "@index(exact)"),
+        (
+            "hodei.catalog.asset.asset_path",
+            "string",
+            "@index(exact, trigram)",
+        ),
         (
             "hodei.catalog.asset.package_name",
             "string",
-            "@index(exact)",
+            "@index(exact, trigram)",
         ),
         ("hodei.catalog.asset.package_key", "string", "@index(exact)"),
         (
@@ -3799,15 +3807,16 @@ impl DgraphCatalogStore {
 }
 
 // ---------------------------------------------------------------------------
-// The indexed search (HSP-191).
+// The indexed search (HSP-191, HSP-333, HSP-335, HSP-344).
 //
-// Each query is bounded by account and by repository over exact
+// Each query is bounded by account and by repository over native Dgraph
 // indexes. The trusted channel is walked through the digests with an active
-// grant given by the grant ledger; the trust state of each
-// result comes from the same ledger, never from the reference. The text is a
-// case-insensitive substring evaluated as a filter inside the
-// already bounded repository (no trigram index: no scan leaves
-// the repository, and the write cost of each asset does not change).
+// grant given by the grant ledger; the trust state of each result comes from
+// the same ledger, never from the reference. Free-text queries (`text`) use
+// Dgraph's native `@index(exact, trigram)` on `package_name` and `asset_path`
+// (HSP-335), rooting directly on the trigram union `uid(by_pkg, by_path)`
+// whenever no more selective exact root (digest, granted group, package_name
+// or tag target) is present.
 // ---------------------------------------------------------------------------
 
 /// How many repositories can share a tag that the search
@@ -3891,11 +3900,20 @@ impl DgraphCatalogStore {
         Ok(targets)
     }
 
-    /// The window of rows of ONE repository, by the exact indexes: the
-    /// account and the repository at the root (the index that serves them), the
-    /// rest in the filter of the same index. The page is **by key**
-    /// (HSP-191): with a cursor, the window starts AFTER the key that
-    /// was already seen, and an insertion before that key does not move it.
+    /// The window of rows of ONE repository, rooted on the most selective
+    /// native index available for the query:
+    ///
+    /// 1. `digest` / trusted-channel granted digests (`@index(exact)`),
+    /// 2. `package_key` when `package_name` or a tag `target` is present
+    ///    (`@index(exact)`),
+    /// 3. trigram union `uid(by_pkg, by_path)` over `package_name` and
+    ///    `asset_path` (`@index(exact, trigram)`, HSP-335) when `query.text`
+    ///    is present,
+    /// 4. `repository` (`@index(exact)`) for unfiltered repository walks.
+    ///
+    /// The page is **by key** (HSP-191): with a cursor, the window starts
+    /// AFTER the key that was already seen, and an insertion before that key
+    /// does not move it.
     async fn the_asset_window(
         &self,
         principal_account: &str,
@@ -3904,116 +3922,7 @@ impl DgraphCatalogStore {
         scope: WindowScope<'_>,
         window: usize,
     ) -> Result<Vec<AssetRow>, CatalogError> {
-        let WindowScope {
-            target,
-            after_path,
-            granted,
-        } = scope;
-        let mut filters = vec![format!(
-            "eq(hodei.catalog.asset.account, {})",
-            dql_string(principal_account)
-        )];
-        if let Some(name) = &query.package_name {
-            filters.push(format!(
-                "eq(hodei.catalog.asset.package_name, {})",
-                dql_string(name)
-            ));
-        }
-        if let Some(version) = &query.package_version {
-            filters.push(format!(
-                "eq(hodei.catalog.asset.package_version, {})",
-                dql_string(version)
-            ));
-        }
-        // The digest narrows through its OWN index. Rooted at the
-        // repository, the window would walk every asset of the repository
-        // and filter each one down to the digest asked for: the cost of the
-        // answer would be the weight of the repository, not of what it
-        // says. Rooted at the digest's exact index, the graph resolves the
-        // (handful of) rows that carry the digest first and the rest of
-        // the query stays a filter: the account, the repository, the
-        // algorithm and the order of the path are all still decided by the
-        // graph, so the window says exactly what it said before, at the
-        // cost of what it answers. When a digest is NOT named, the window
-        // stays rooted at the repository, as it has always been.
-        let digest_root = match (granted, &query.digest) {
-            // The trusted channel is walked through the digests with an
-            // active grant, in bounded groups: the group is the root.
-            (Some(group), _) => {
-                filters.push(format!(
-                    "eq(hodei.catalog.asset.digest_algorithm, \"{algorithm}\")",
-                    algorithm = group.algorithm,
-                ));
-                let values = group
-                    .values
-                    .iter()
-                    .map(|value| dql_string(value))
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                Some(format!("eq(hodei.catalog.asset.digest, [{values}])"))
-            }
-            (None, Some(digest)) => {
-                filters.push(format!(
-                    "eq(hodei.catalog.asset.digest_algorithm, \"{algorithm}\")",
-                    algorithm = digest.algorithm,
-                ));
-                Some(format!(
-                    "eq(hodei.catalog.asset.digest, {})",
-                    dql_string(&digest.value)
-                ))
-            }
-            (None, None) => None,
-        };
-        if digest_root.is_some() {
-            filters.push(format!(
-                "eq(hodei.catalog.asset.repository, {})",
-                dql_string(repo_key)
-            ));
-        }
-        if let Some(text) = &query.text {
-            let pattern = the_text_pattern(text)?;
-            filters.push(format!(
-                "(regexp(hodei.catalog.asset.package_name, {pattern}) OR \
-                 regexp(hodei.catalog.asset.asset_path, {pattern}))"
-            ));
-        }
-        if let Some(target) = target {
-            filters.push(format!(
-                "eq(hodei.catalog.asset.package_name, {name}) AND \
-                 eq(hodei.catalog.asset.package_version, {version})",
-                name = dql_string(&target.package_name),
-                version = dql_string(&target.package_version),
-            ));
-        }
-        if let Some(after) = after_path {
-            filters.push(format!(
-                "gt(hodei.catalog.asset.asset_path, {})",
-                dql_string(after)
-            ));
-        }
-        let root = digest_root.unwrap_or_else(|| {
-            if let Some(pkg_name) = query
-                .package_name
-                .as_deref()
-                .or_else(|| target.map(|t| t.package_name.as_str()))
-            {
-                format!(
-                    "eq(hodei.catalog.asset.package_key, {})",
-                    dql_string(&package_key(principal_account, repo_key, pkg_name))
-                )
-            } else {
-                format!(
-                    "eq(hodei.catalog.asset.repository, {})",
-                    dql_string(repo_key)
-                )
-            }
-        });
-        let query_dql = format!(
-            "{{ q(func: {root}, \
-             orderasc: hodei.catalog.asset.asset_path, first: {window}) \
-             @filter({filters}) {{ {ASSET_FIELDS} }} }}",
-            filters = filters.join(" AND "),
-        );
+        let query_dql = asset_window_dql(principal_account, repo_key, query, scope, window)?;
         let response = self
             .client
             .execute_dql(&query_dql)
@@ -4078,17 +3987,191 @@ struct GrantedDigests {
     values: Vec<String>,
 }
 
+/// Builds the DQL query for [`DgraphCatalogStore::the_asset_window`].
+///
+/// Precedence of root index selection (most selective first):
+/// 1. Digest exact index (`granted` digest group or explicit `query.digest`)
+/// 2. Canonical `package_key` exact index (`query.package_name` or tag `target`)
+/// 3. Native trigram union `uid(by_pkg, by_path)` over `package_name` and
+///    `asset_path` when `query.text` is set (HSP-335)
+/// 4. Repository exact index for unfiltered repository walks.
+fn asset_window_dql(
+    principal_account: &str,
+    repo_key: &str,
+    query: &SearchQuery,
+    scope: WindowScope<'_>,
+    window: usize,
+) -> Result<String, CatalogError> {
+    let WindowScope {
+        target,
+        after_path,
+        granted,
+    } = scope;
+    let text_pattern = query.text.as_deref().map(the_text_pattern).transpose()?;
+
+    let mut filters = vec![format!(
+        "eq(hodei.catalog.asset.account, {})",
+        dql_string(principal_account)
+    )];
+    if let Some(name) = &query.package_name {
+        filters.push(format!(
+            "eq(hodei.catalog.asset.package_name, {})",
+            dql_string(name)
+        ));
+    }
+    if let Some(version) = &query.package_version {
+        filters.push(format!(
+            "eq(hodei.catalog.asset.package_version, {})",
+            dql_string(version)
+        ));
+    }
+    // The digest narrows through its OWN index (HSP-333): the graph resolves
+    // the rows that carry the digest first and the account, repository,
+    // algorithm and path order stay as filters and ordering.
+    let digest_root = match (granted, &query.digest) {
+        // The trusted channel is walked through the digests with an
+        // active grant, in bounded groups: the group is the root.
+        (Some(group), _) => {
+            filters.push(format!(
+                "eq(hodei.catalog.asset.digest_algorithm, \"{algorithm}\")",
+                algorithm = group.algorithm,
+            ));
+            let values = group
+                .values
+                .iter()
+                .map(|value| dql_string(value))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Some(format!("eq(hodei.catalog.asset.digest, [{values}])"))
+        }
+        (None, Some(digest)) => {
+            filters.push(format!(
+                "eq(hodei.catalog.asset.digest_algorithm, \"{algorithm}\")",
+                algorithm = digest.algorithm,
+            ));
+            Some(format!(
+                "eq(hodei.catalog.asset.digest, {})",
+                dql_string(&digest.value)
+            ))
+        }
+        (None, None) => None,
+    };
+
+    let package_root = if digest_root.is_none() {
+        query
+            .package_name
+            .as_deref()
+            .or_else(|| target.map(|t| t.package_name.as_str()))
+            .map(|pkg_name| {
+                format!(
+                    "eq(hodei.catalog.asset.package_key, {})",
+                    dql_string(&package_key(principal_account, repo_key, pkg_name))
+                )
+            })
+    } else {
+        None
+    };
+
+    // Free-text queries without a more selective exact root anchor directly on
+    // the native `@index(exact, trigram)` indexes of `package_name` and
+    // `asset_path` via two `var` blocks joined with `uid(by_pkg, by_path)`.
+    // DQL forbids `OR` inside a single `func:`, and `uid(...)` deduplicates
+    // assets that match both predicates while preserving `orderasc: asset_path`
+    // and cursor pagination.
+    if digest_root.is_none()
+        && package_root.is_none()
+        && let Some(pattern) = text_pattern.as_deref()
+    {
+        let repo_q = dql_string(repo_key);
+        let account_q = dql_string(principal_account);
+        let mut remaining_filters = Vec::new();
+        if let Some(version) = &query.package_version {
+            remaining_filters.push(format!(
+                "eq(hodei.catalog.asset.package_version, {})",
+                dql_string(version)
+            ));
+        }
+        if let Some(after) = after_path {
+            remaining_filters.push(format!(
+                "gt(hodei.catalog.asset.asset_path, {})",
+                dql_string(after)
+            ));
+        }
+        let filter_clause = if remaining_filters.is_empty() {
+            String::new()
+        } else {
+            format!(" @filter({})", remaining_filters.join(" AND "))
+        };
+        return Ok(format!(
+            "{{ by_pkg as var(func: regexp(hodei.catalog.asset.package_name, {pattern})) \
+             @filter(eq(hodei.catalog.asset.repository, {repo_q}) AND eq(hodei.catalog.asset.account, {account_q})) \
+             by_path as var(func: regexp(hodei.catalog.asset.asset_path, {pattern})) \
+             @filter(eq(hodei.catalog.asset.repository, {repo_q}) AND eq(hodei.catalog.asset.account, {account_q})) \
+             q(func: uid(by_pkg, by_path), orderasc: hodei.catalog.asset.asset_path, first: {window}){filter_clause} \
+             {{ {ASSET_FIELDS} }} }}"
+        ));
+    }
+
+    if digest_root.is_some() {
+        filters.push(format!(
+            "eq(hodei.catalog.asset.repository, {})",
+            dql_string(repo_key)
+        ));
+    }
+    if let Some(pattern) = text_pattern {
+        filters.push(format!(
+            "(regexp(hodei.catalog.asset.package_name, {pattern}) OR \
+             regexp(hodei.catalog.asset.asset_path, {pattern}))"
+        ));
+    }
+    if let Some(target) = target {
+        filters.push(format!(
+            "eq(hodei.catalog.asset.package_name, {name}) AND \
+             eq(hodei.catalog.asset.package_version, {version})",
+            name = dql_string(&target.package_name),
+            version = dql_string(&target.package_version),
+        ));
+    }
+    if let Some(after) = after_path {
+        filters.push(format!(
+            "gt(hodei.catalog.asset.asset_path, {})",
+            dql_string(after)
+        ));
+    }
+    let root = digest_root.or(package_root).unwrap_or_else(|| {
+        format!(
+            "eq(hodei.catalog.asset.repository, {})",
+            dql_string(repo_key)
+        )
+    });
+    Ok(format!(
+        "{{ q(func: {root}, \
+         orderasc: hodei.catalog.asset.asset_path, first: {window}) \
+         @filter({filters}) {{ {ASSET_FIELDS} }} }}",
+        filters = filters.join(" AND "),
+    ))
+}
+
 /// The DQL pattern `/text/i` for a text the client writes.
 ///
 /// The text is searched as a **case-insensitive substring**, just like
 /// the reference, so every character with a regular expression
 /// meaning is escaped and the pattern is never an expression the client
-/// controls. Control characters are not searchable text.
+/// controls. Control characters are not searchable text, and the trimmed text
+/// must carry at least [`hodei_catalog::search::MIN_TEXT_LEN`] characters so
+/// Dgraph's native `@index(trigram)` index can execute `regexp(...)` without
+/// rejecting the query or scanning the repository.
 fn the_text_pattern(text: &str) -> Result<String, CatalogError> {
     if text.chars().any(char::is_control) {
         return Err(CatalogError::invalid(
             "the text of the search has control characters",
         ));
+    }
+    if text.trim().chars().count() < hodei_catalog::search::MIN_TEXT_LEN {
+        return Err(CatalogError::invalid(format!(
+            "search text must be at least {} characters",
+            hodei_catalog::search::MIN_TEXT_LEN
+        )));
     }
     let mut pattern = String::with_capacity(text.len() + 4);
     pattern.push('/');
@@ -5747,6 +5830,174 @@ mod tests {
             Err(CatalogError::InvalidRequest { .. })
         ));
         assert!(the_text_pattern("a\tb").is_err());
+    }
+
+    #[test]
+    fn the_text_pattern_refuses_fewer_than_three_trimmed_characters() {
+        for short in ["", "   ", "a", "ab", "  a  ", " ab ", "ñá"] {
+            let err = the_text_pattern(short).expect_err(&format!("{short:?} must be rejected"));
+            assert!(
+                matches!(
+                    err,
+                    CatalogError::InvalidRequest { ref detail }
+                        if detail.contains("at least 3 characters")
+                ),
+                "unexpected error for {short:?}: {err:?}"
+            );
+        }
+        assert_eq!(the_text_pattern("abc").unwrap(), "/abc/i");
+        assert_eq!(the_text_pattern("  abc  ").unwrap(), "/  abc  /i");
+        assert_eq!(the_text_pattern("ñáé").unwrap(), "/ñáé/i");
+    }
+
+    #[test]
+    fn catalog_schema_declares_trigram_indexes_for_text_search() {
+        let ddl = catalog_schema_dql();
+        assert!(
+            ddl.contains("hodei.catalog.asset.package_name: string @index(exact, trigram) ."),
+            "package_name must declare exact+trigram index"
+        );
+        assert!(
+            ddl.contains("hodei.catalog.asset.asset_path: string @index(exact, trigram) ."),
+            "asset_path must declare exact+trigram index"
+        );
+    }
+
+    #[test]
+    fn asset_window_dql_roots_text_search_on_trigram_indexes() {
+        let query = SearchQuery::new().with_text("LabPkg");
+        let dql = asset_window_dql("acme", "libs", &query, WindowScope::default(), 21)
+            .expect("trigram DQL builds");
+        assert!(
+            dql.contains(
+                "by_pkg as var(func: regexp(hodei.catalog.asset.package_name, /LabPkg/i))"
+            ),
+            "missing by_pkg trigram root: {dql}"
+        );
+        assert!(
+            dql.contains("by_path as var(func: regexp(hodei.catalog.asset.asset_path, /LabPkg/i))"),
+            "missing by_path trigram root: {dql}"
+        );
+        assert!(
+            dql.contains(
+                "q(func: uid(by_pkg, by_path), orderasc: hodei.catalog.asset.asset_path, first: 21)"
+            ),
+            "missing uid union root with ordering and window: {dql}"
+        );
+        assert!(
+            !dql.contains("func: eq(hodei.catalog.asset.repository,"),
+            "text search must NEVER root on repository: {dql}"
+        );
+        assert!(
+            dql.contains(
+                "@filter(eq(hodei.catalog.asset.repository, \"libs\") AND eq(hodei.catalog.asset.account, \"acme\"))"
+            ),
+            "var blocks must isolate repository and account: {dql}"
+        );
+    }
+
+    #[test]
+    fn asset_window_dql_trigram_applies_version_and_cursor_filters() {
+        let query = SearchQuery::new()
+            .with_text("needle")
+            .with_package_version("1.2.3");
+        let scope = WindowScope {
+            after_path: Some("dist/a.bin"),
+            ..WindowScope::default()
+        };
+        let dql = asset_window_dql("acme", "libs", &query, scope, 11)
+            .expect("trigram DQL with version and cursor builds");
+        assert!(
+            dql.contains("func: uid(by_pkg, by_path), orderasc: hodei.catalog.asset.asset_path, first: 11) @filter(eq(hodei.catalog.asset.package_version, \"1.2.3\") AND gt(hodei.catalog.asset.asset_path, \"dist/a.bin\"))"),
+            "remaining filters must be applied on q: {dql}"
+        );
+    }
+
+    #[test]
+    fn asset_window_dql_preserves_selective_root_precedence_with_text() {
+        let digest = ContentDigest::of_bytes(b"payload");
+
+        // Digest + text keeps digest as root and regexp as filter.
+        let by_digest = SearchQuery::new()
+            .with_digest(digest.clone())
+            .with_text("lab");
+        let dql_digest = asset_window_dql("acme", "libs", &by_digest, WindowScope::default(), 21)
+            .expect("digest+text DQL builds");
+        assert!(
+            dql_digest.contains("q(func: eq(hodei.catalog.asset.digest,"),
+            "digest must remain root: {dql_digest}"
+        );
+        assert!(
+            dql_digest.contains("regexp(hodei.catalog.asset.package_name, /lab/i)"),
+            "text must stay in filter: {dql_digest}"
+        );
+
+        // Trusted-channel granted digests + text keeps granted digests as root.
+        let granted = GrantedDigests {
+            algorithm: DigestAlgorithm::Sha256,
+            values: vec![digest.value.clone()],
+        };
+        let by_granted = SearchQuery::new().with_text("lab");
+        let dql_granted = asset_window_dql(
+            "acme",
+            "tools",
+            &by_granted,
+            WindowScope {
+                granted: Some(&granted),
+                ..WindowScope::default()
+            },
+            21,
+        )
+        .expect("granted+text DQL builds");
+        assert!(
+            dql_granted.contains("q(func: eq(hodei.catalog.asset.digest, ["),
+            "granted digests must remain root: {dql_granted}"
+        );
+
+        // Package name + text keeps package_key as root.
+        let by_pkg = SearchQuery::new()
+            .with_package_name("labpkg")
+            .with_text("lab");
+        let dql_pkg = asset_window_dql("acme", "libs", &by_pkg, WindowScope::default(), 21)
+            .expect("package+text DQL builds");
+        assert!(
+            dql_pkg.contains("q(func: eq(hodei.catalog.asset.package_key,"),
+            "package_key must remain root: {dql_pkg}"
+        );
+
+        // Tag target + text keeps package_key as root.
+        let target = TagTarget {
+            repository: "libs".to_string(),
+            package_name: "labpkg".to_string(),
+            package_version: "1.0".to_string(),
+        };
+        let by_tag = SearchQuery::new().with_text("lab");
+        let dql_tag = asset_window_dql(
+            "acme",
+            "libs",
+            &by_tag,
+            WindowScope {
+                target: Some(&target),
+                ..WindowScope::default()
+            },
+            21,
+        )
+        .expect("tag+text DQL builds");
+        assert!(
+            dql_tag.contains("q(func: eq(hodei.catalog.asset.package_key,"),
+            "tag target must keep package_key as root: {dql_tag}"
+        );
+    }
+
+    #[test]
+    fn asset_window_dql_keeps_repository_walk_without_selective_filters() {
+        let query = SearchQuery::new();
+        let dql = asset_window_dql("acme", "libs", &query, WindowScope::default(), 21)
+            .expect("walk DQL builds");
+        assert!(
+            dql.contains("q(func: eq(hodei.catalog.asset.repository, \"libs\")"),
+            "unfiltered walk must root on repository: {dql}"
+        );
     }
 
     #[test]

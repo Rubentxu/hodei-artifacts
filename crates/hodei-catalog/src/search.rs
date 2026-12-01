@@ -108,6 +108,13 @@ pub const MAX_OFFSET: usize = 100_000;
 /// counted: better than an invented total or an endless wait.
 pub const MAX_COUNTED: usize = 256;
 
+/// Minimum number of trimmed characters required for the free-text (`text`) filter.
+///
+/// Free-text search is backed by Dgraph's native `@index(trigram)` index,
+/// which requires at least 3 literal characters to anchor `regexp(...)`
+/// without falling back to a full repository scan.
+pub const MIN_TEXT_LEN: usize = 3;
+
 /// The error of a search query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchError {
@@ -117,6 +124,8 @@ pub enum SearchError {
     BadOffset(usize),
     /// A filter is empty.
     EmptyFilter(&'static str),
+    /// The free-text filter is shorter than [`MIN_TEXT_LEN`] characters.
+    TextTooShort(usize),
     /// The digest cannot be read.
     BadDigest(String),
     /// The attribute cannot be read.
@@ -133,6 +142,9 @@ impl std::fmt::Display for SearchError {
                 write!(formatter, "the offset {offset} is beyond the window")
             }
             Self::EmptyFilter(name) => write!(formatter, "the filter {name} is empty"),
+            Self::TextTooShort(min) => {
+                write!(formatter, "search text must be at least {min} characters")
+            }
             Self::BadDigest(value) => write!(formatter, "the digest {value} is not a digest"),
             Self::BadAttribute(value) => {
                 write!(formatter, "the attribute {value} is not an attribute")
@@ -381,6 +393,11 @@ impl SearchQuery {
             {
                 return Err(SearchError::EmptyFilter(name));
             }
+        }
+        if let Some(text) = self.text.as_deref()
+            && text.trim().chars().count() < MIN_TEXT_LEN
+        {
+            return Err(SearchError::TextTooShort(MIN_TEXT_LEN));
         }
         if self.cursor.is_some() && self.offset != 0 {
             return Err(SearchError::BadOffset(self.offset));
@@ -693,5 +710,30 @@ mod tests {
     #[test]
     fn an_empty_cursor_is_not_a_cursor() {
         assert!(SearchQuery::new().with_cursor("  ").validate().is_err());
+    }
+
+    #[test]
+    fn search_text_requires_at_least_three_trimmed_characters() {
+        for empty in ["", "   "] {
+            assert_eq!(
+                SearchQuery::new().with_text(empty).validate(),
+                Err(SearchError::EmptyFilter("text")),
+                "{empty:?}"
+            );
+        }
+        for short in ["a", "ab", "  a  ", " ab ", "ñá"] {
+            let err = SearchQuery::new()
+                .with_text(short)
+                .validate()
+                .expect_err(&format!("{short:?} must be rejected"));
+            assert_eq!(err, SearchError::TextTooShort(MIN_TEXT_LEN));
+            assert_eq!(err.to_string(), "search text must be at least 3 characters");
+        }
+        for valid in ["abc", "a.b", "  abc  ", "ñáé", "labpkg"] {
+            assert!(
+                SearchQuery::new().with_text(valid).validate().is_ok(),
+                "{valid:?} must be accepted"
+            );
+        }
     }
 }
