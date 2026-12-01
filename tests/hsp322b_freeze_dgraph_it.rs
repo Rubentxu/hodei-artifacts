@@ -79,6 +79,12 @@ fn config_from_env() -> Option<GraphClientConfig> {
 
 async fn open_store() -> Option<Arc<DgraphCatalogStore>> {
     let Some(config) = config_from_env() else {
+        // HSP-332: with a demanded run a missing harness FAILS; a skip here
+        // would be a green without execution.
+        assert!(
+            std::env::var("HODEI_REQUIRE_IT").as_deref() != Ok("1"),
+            "HODEI_REQUIRE_IT=1 but HODEI_GRAPH_IT_ENDPOINT is not set: a skipped IT is a false green"
+        );
         eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set");
         return None;
     };

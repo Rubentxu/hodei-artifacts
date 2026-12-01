@@ -11,7 +11,8 @@
 //! Environment (the same convention as the other graph ITs):
 //! - `HODEI_GRAPH_IT_ENDPOINT` (`host:port` of the gRPC listener): without it
 //!   the suite skips itself (exit 0) and `scripts/dgraph-it-gate.sh` declares
-//!   NOT_RUN.
+//!   NOT_RUN. With `HODEI_REQUIRE_IT=1` a missing endpoint FAILS instead
+//!   (HSP-332): a skip under a demanded run is a false green.
 //! - `HODEI_GRAPH_IT_USER` / `HODEI_GRAPH_IT_PASSWORD`: the guardian of the
 //!   galaxy namespace, needed to create namespaces (ACL is mandatory).
 //! - `HODEI_GRAPH_IT_ADMIN` (`host:port` of the alpha HTTP port, default
@@ -39,15 +40,28 @@ pub fn endpoint() -> Option<String> {
 
 /// Skip the whole test binary (exit 0, the convention of the `*_it` targets)
 /// when there is no alpha to run against. A skip proves nothing, and the gate
-/// of the pipeline says so.
+/// of the pipeline says so. A demanded run (`HODEI_REQUIRE_IT=1`) does not
+/// accept the skip: a green without execution is a false green, so the binary
+/// fails instead of passing silently (HSP-332).
 pub fn skip_unless_configured() -> String {
     match endpoint() {
         Some(endpoint) => endpoint,
         None => {
+            require_it_or_skip();
             eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set (the suite needs a real Dgraph)");
             std::process::exit(0);
         }
     }
+}
+
+/// The hygiene every gated suite shares: with `HODEI_REQUIRE_IT=1` a missing
+/// harness is a failure, never a skip. Without the demand the caller skips
+/// with the visible SKIP line.
+pub fn require_it_or_skip() {
+    assert!(
+        std::env::var("HODEI_REQUIRE_IT").as_deref() != Ok("1"),
+        "HODEI_REQUIRE_IT=1 but HODEI_GRAPH_IT_ENDPOINT is not set: a skipped IT is a false green"
+    );
 }
 
 fn required(name: &str) -> String {
