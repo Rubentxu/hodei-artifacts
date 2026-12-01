@@ -607,3 +607,144 @@ async fn an_evicted_key_is_reread_live_and_the_watermark_still_invalidates_the_c
     assert!(b.serves(&account, repo, &digests[0]).await);
     assert!(b.cache.len() <= 2);
 }
+
+/// Nearest-rank percentile over samples (1-based `ceil(p * N)`), the same
+/// statistic the HSP-318 SLO UAT reports.
+fn nearest_rank(samples: &[Duration], percentile: f64) -> Duration {
+    assert!(!samples.is_empty(), "samples must not be empty");
+    let mut sorted = samples.to_vec();
+    sorted.sort();
+    let rank = ((sorted.len() as f64) * percentile).ceil() as usize;
+    sorted[rank.saturating_sub(1).min(sorted.len() - 1)]
+}
+
+/// HSP-146 AC3: the p99 of the propagation distribution, not one sample.
+///
+/// Forty independent grant -> revoke -> poll rounds against the real Dgraph,
+/// each with its own digest and decision, measure how long node B keeps
+/// honoring a trust that node A revoked (lease 1 s, cache ttl 30 s). The
+/// SLA is explicit and is the bound the other tests already assert:
+/// `verify` + one probe round trip (`VERIFY + SLACK`). The test asserts the
+/// whole distribution inside it — p50, p95 and p99 —, verifies a request
+/// AFTER the bound is denied, and writes the numbers as JSON when
+/// `HODEI_TRUST_P99_REPORT_PATH` is set, so the SLA statement outlives the
+/// run. What it does not promise: the bytes of an already-started download
+/// are not recalled — the revocation cuts new requests, as the cache
+/// documents.
+#[tokio::test]
+async fn the_propagation_distribution_over_forty_revocations_meets_the_bound() {
+    let Some(w) = world("p99", VERIFY).await else {
+        return;
+    };
+    const N: usize = 40;
+    const POLL: Duration = Duration::from_millis(25);
+    let bound = VERIFY + SLACK;
+
+    let mut samples: Vec<Duration> = Vec::with_capacity(N);
+    let mut round_digests: Vec<ContentDigest> = Vec::with_capacity(N);
+    let mut watermark_before = w.a.ledger.revocation_watermark().await.unwrap().unwrap();
+    for index in 0..N {
+        let digest = ContentDigest::of_bytes(unique(&format!("p99-bytes-{index}")).as_bytes());
+        round_digests.push(digest.clone());
+        let decision = format!("p99-d{index}");
+        w.a.cache
+            .grant(&[a_grant(&w.account, &w.repo, &digest, &decision)])
+            .await
+            .expect("node A grants");
+        assert!(
+            w.b.serves(&w.account, &w.repo, &digest).await,
+            "iteration {index}: B honors the fresh grant"
+        );
+
+        assert_eq!(
+            w.a.cache
+                .revoke_decision(&w.account, &w.repo, &decision, "alice", "cve", Utc::now())
+                .await
+                .expect("node A revokes"),
+            1,
+            "iteration {index}: the revocation confirms"
+        );
+        let after = w.a.ledger.revocation_watermark().await.unwrap().unwrap();
+        assert_eq!(
+            after,
+            watermark_before + 1,
+            "iteration {index}: one confirmed revocation, one watermark step"
+        );
+        watermark_before = after;
+
+        // B polls like a client retrying; the denial is the propagation.
+        let confirmed = Instant::now();
+        let denied_after = loop {
+            if !w.b.serves(&w.account, &w.repo, &digest).await {
+                break confirmed.elapsed();
+            }
+            assert!(
+                confirmed.elapsed() <= bound,
+                "iteration {index}: B honored a revoked trust for {:?} (bound {bound:?})",
+                confirmed.elapsed()
+            );
+            tokio::time::sleep(POLL).await;
+        };
+        samples.push(denied_after);
+    }
+
+    // The SLA's other half: a request AFTER the bound is denied. The last
+    // digest's lease has already expired again by now; one more probe must
+    // stay denied, and the whole cache holds no permit for any of the N.
+    tokio::time::sleep(VERIFY + Duration::from_millis(100)).await;
+    for (index, digest) in round_digests.iter().enumerate() {
+        assert!(
+            !w.b.serves(&w.account, &w.repo, digest).await,
+            "iteration {index}: a request after the bound is denied"
+        );
+    }
+
+    let p50 = nearest_rank(&samples, 0.50);
+    let p95 = nearest_rank(&samples, 0.95);
+    let p99 = nearest_rank(&samples, 0.99);
+    let min = *samples.iter().min().expect("non-empty samples");
+    let max = *samples.iter().max().expect("non-empty samples");
+    let passed = p99 <= bound;
+    let loadavg = std::fs::read_to_string("/proc/loadavg")
+        .unwrap_or_default()
+        .trim()
+        .to_owned();
+
+    eprintln!(
+        "HSP-146 AC3 propagation distribution (N={N}, lease {VERIFY:?}, bound {bound:?}): \
+         min={:?} p50={:?} p95={:?} p99={:?} max={:?} passed={passed} loadavg=[{loadavg}]",
+        min, p50, p95, p99, max,
+    );
+
+    if let Ok(report_path) = std::env::var("HODEI_TRUST_P99_REPORT_PATH") {
+        let report = serde_json::json!({
+            "task": "HSP-146",
+            "test": "the_propagation_distribution_over_forty_revocations_meets_the_bound",
+            "samples": N,
+            "lease_ms": VERIFY.as_millis() as u64,
+            "bound_ms": bound.as_millis() as u64,
+            "min_ms": min.as_secs_f64() * 1_000.0,
+            "p50_ms": p50.as_secs_f64() * 1_000.0,
+            "p95_ms": p95.as_secs_f64() * 1_000.0,
+            "p99_ms": p99.as_secs_f64() * 1_000.0,
+            "max_ms": max.as_secs_f64() * 1_000.0,
+            "samples_us": samples.iter().map(|d| d.as_micros() as u64).collect::<Vec<_>>(),
+            "loadavg": loadavg,
+            "passed": passed,
+        });
+        if let Some(parent) = std::path::Path::new(&report_path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::write(
+            &report_path,
+            serde_json::to_string_pretty(&report).expect("the report serializes"),
+        )
+        .expect("the p99 report is written");
+    }
+
+    assert!(
+        passed,
+        "the propagation p99 {:?} exceeds the SLA bound {bound:?} (p50={p50:?} p95={p95:?} max={max:?})",
+        p99
+    );
+}
