@@ -54,8 +54,8 @@ use crate::handlers::{correlation_id, record_audit};
 use crate::public_url::TheOrigin;
 use crate::publication::{
     AuthorizedWrite, ImmutableAssetPublication, PublicationError, SnapshotError, SnapshotOutcome,
-    SnapshotSpec, SnapshotTransition, WriteGateError, authorize_write, publish_immutable_in_state,
-    update_snapshot_in_state,
+    SnapshotSpec, SnapshotTransition, TwoPhasePublishError, WriteGateError, authorize_write,
+    publish_artifact_and_snapshot_in_state, update_snapshot_in_state,
 };
 use crate::raw::{conditional, path};
 use crate::resolution::{
@@ -1527,49 +1527,112 @@ async fn publish_version(
         }
     }
 
-    // 1. The tarball, as immutable content at its own path. Move the decoded
-    // bytes directly without cloning, then release the remaining byte permits
-    // as soon as the CAS write drops the buffer.
-    let WrittenContent { digest, length } =
-        write_content(state, write.account(), Body::from(bytes), None, None).await?;
-    lease.release_bytes(decoded_len);
-    match publish_immutable_in_state(
+    // 1. Check whether an earlier interrupted publish already committed this
+    // tarball path (phase 1 without phase 2). A different digest fails closed
+    // before writing any bytes or touching quota; an identical digest whose
+    // blob is already in CAS skips re-writing and double-charging quota.
+    let tarball_path = name.tarball_path(&new.version);
+    let tarball_digest = ContentDigest::of_bytes(&bytes);
+    let tarball_len = decoded_len as u64;
+    let existing_tarball =
+        the_current_asset(state, context, &repository.repo_key, &tarball_path).await?;
+    let (digest, length) = match existing_tarball {
+        Some(existing)
+            if existing.digest != tarball_digest || existing.size_bytes != tarball_len =>
+        {
+            lease.release_bytes(decoded_len);
+            return Err(NpmError::VersionExists(new.version.clone()).into());
+        }
+        Some(_) => {
+            let store = the_content_store(state)?;
+            if store
+                .exists(&tarball_digest)
+                .await
+                .map_err(|error| the_blob_error(&error))?
+            {
+                drop(bytes);
+                lease.release_bytes(decoded_len);
+                (tarball_digest, tarball_len)
+            } else {
+                let WrittenContent { digest, length } =
+                    write_content(state, write.account(), Body::from(bytes), None, None).await?;
+                lease.release_bytes(decoded_len);
+                (digest, length)
+            }
+        }
+        None => {
+            // Move the decoded bytes directly without cloning, then release the
+            // remaining byte permits as soon as the CAS write drops the buffer.
+            let WrittenContent { digest, length } =
+                write_content(state, write.account(), Body::from(bytes), None, None).await?;
+            lease.release_bytes(decoded_len);
+            (digest, length)
+        }
+    };
+
+    // 2. Consistent two-phase publication (HSP-346):
+    //    - Phase 1 publishes the immutable tarball (or recovers an identical-digest
+    //      orphan from an interrupted attempt).
+    //    - Phase 2 commits the new packument snapshot pointing to that tarball.
+    //    - If phase 2 fails after phase 1 created the tarball (for any reason
+    //      other than another writer already announcing the version), clean
+    //      compensation removes the orphan tarball from the catalog.
+    let artifact = ImmutableAssetPublication {
+        asset_path: tarball_path,
+        coordinates: PackageCoordinates {
+            package_name: name.full().to_string(),
+            package_version: new.version.clone(),
+        },
+        digest,
+        size_bytes: length,
+        correlation_id: correlation.to_string(),
+    };
+    let snapshot_spec = SnapshotSpec::new(
+        name.full(),
+        format!("{}{}", name.full(), npm::PACKUMENT_COORDINATES_SUFFIX),
+        true,
+        correlation,
+    );
+    let origin_actor = write.actor().to_string();
+    let outcome = publish_artifact_and_snapshot_in_state(
         state,
         write,
-        ImmutableAssetPublication {
-            asset_path: name.tarball_path(&new.version),
-            coordinates: PackageCoordinates {
-                package_name: name.full().to_string(),
-                package_version: new.version.clone(),
-            },
-            digest: digest.clone(),
-            size_bytes: length,
-            correlation_id: correlation.to_string(),
+        artifact,
+        &snapshot_spec,
+        |current_bytes| {
+            let now = the_now(state);
+            let mut packument = match current_bytes {
+                Some(bytes) => {
+                    npm::parse_packument(bytes).map_err(|_| Failure::Raw(RawApiError::Internal))?
+                }
+                None => npm::empty_packument(name, &now),
+            };
+            let origin = npm::Origin {
+                publisher: origin_actor.clone(),
+                at: now.to_string(),
+                correlation: correlation.to_string(),
+            };
+            npm::add_version(&mut packument, &new, &facts, &origin)?;
+            let bytes = serde_json::to_vec(&Value::Object(packument))
+                .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+            Ok(SnapshotTransition::Publish(bytes))
+        },
+        |error| {
+            !matches!(
+                error,
+                SnapshotError::Transform(Failure::Npm(NpmError::VersionExists(_)))
+            )
         },
     )
     .await
-    {
-        Ok(_) => {}
-        // Other content at the same version: the version already exists.
-        Err(PublicationError::Conflict) => {
-            return Err(NpmError::VersionExists(new.version.clone()).into());
+    .map_err(|error| match error {
+        TwoPhasePublishError::Artifact(PublicationError::Conflict) => {
+            NpmError::VersionExists(new.version.clone()).into()
         }
-        Err(error) => return Err(error.into()),
-    }
-
-    // 2. The packument: a new snapshot that points to that tarball.
-    let origin_actor = write.actor().to_string();
-    let written = update_packument(state, write, name, true, correlation, |packument, now| {
-        let origin = npm::Origin {
-            publisher: origin_actor.clone(),
-            at: now.to_string(),
-            correlation: correlation.to_string(),
-        };
-        npm::add_version(packument, &new, &facts, &origin)?;
-        Ok(true)
-    })
-    .await?;
-    let digest = written.digest().ok_or(RawApiError::Internal)?;
+        TwoPhasePublishError::Artifact(other) => other.into(),
+        TwoPhasePublishError::Snapshot { error, .. } => map_snapshot_error(error),
+    })?;
+    let digest = outcome.snapshot.digest().ok_or(RawApiError::Internal)?;
     Ok(written_response(name, digest, correlation))
 }
 
@@ -2230,5 +2293,259 @@ mod tests {
                 .expect("response");
             assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED);
         }
+    }
+
+    #[tokio::test]
+    async fn npm_phase2_failure_compensates_cleanly_without_leaving_orphan_tarball() {
+        use std::sync::Arc;
+
+        use axum::body::to_bytes;
+        use hodei_catalog::CatalogError;
+
+        use crate::config::AppConfig;
+        use crate::publication::test_support::FaultInjectingCatalog;
+        use crate::router::build_router;
+
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::Npm,
+            "npm-hosted",
+            json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        );
+        let catalog = Arc::new(FaultInjectingCatalog::default());
+        catalog.add_repository("acme", "npm-hosted", RepositoryFormat::Npm, json!({}));
+        catalog.fail_publish_on("widget", 1, || {
+            CatalogError::unavailable("injected phase-2 packument outage")
+        });
+
+        let state = harness
+            .state
+            .clone()
+            .with_catalog(catalog.clone(), catalog.clone());
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.server.max_body_size = 64 * 1024;
+        config.server.request_timeout_secs = 30;
+        let router = build_router(state.clone(), &config);
+
+        let tarball = b"npm-tarball-phase2-compensation".to_vec();
+        let body = serde_json::to_vec(&publish_doc("widget", "1.0.0", &tarball)).unwrap();
+
+        // 1. Phase 2 fails -> HTTP 503 fail-closed and clean compensation removes phase-1 tarball.
+        let failed = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/widget",
+                Body::from(body.clone()),
+                Some(body.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(catalog.delete_calls(), 1);
+        assert_eq!(
+            catalog.asset_count(),
+            0,
+            "clean compensation must leave no orphan tarball or partial packument"
+        );
+        assert_eq!(
+            state.upload_budget.available_bytes(),
+            state.upload_budget.max_in_flight_bytes()
+        );
+
+        // Neither tarball nor packument is exposed after rollback.
+        let get_tarball = Request::builder()
+            .method(Method::GET)
+            .uri("/npm/npm-hosted/widget/-/widget-1.0.0.tgz")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(get_tarball).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        let get_packument = Request::builder()
+            .method(Method::GET)
+            .uri("/npm/npm-hosted/widget")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(get_packument)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // 2. Subsequent retry succeeds cleanly and serves the tarball.
+        let ok = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/widget",
+                Body::from(body.clone()),
+                Some(body.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(ok.status(), StatusCode::CREATED);
+        assert_eq!(catalog.asset_count(), 2);
+
+        let dl = Request::builder()
+            .method(Method::GET)
+            .uri("/npm/npm-hosted/widget/-/widget-1.0.0.tgz")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let dl_resp = router.clone().oneshot(dl).await.unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(dl_resp.into_body(), 4096).await.unwrap().as_ref(),
+            tarball.as_slice()
+        );
+    }
+
+    #[tokio::test]
+    async fn npm_phase1_orphan_recovers_idempotently_for_same_digest_and_rejects_different_digest()
+    {
+        use std::sync::Arc;
+
+        use axum::body::to_bytes;
+        use hodei_catalog::{CatalogError, CatalogReader};
+        use hodei_evidence::domain::content::ContentDigest;
+
+        use crate::config::AppConfig;
+        use crate::publication::test_support::FaultInjectingCatalog;
+        use crate::router::build_router;
+
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::Npm,
+            "npm-hosted",
+            json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        );
+        let catalog = Arc::new(FaultInjectingCatalog::default());
+        catalog.add_repository("acme", "npm-hosted", RepositoryFormat::Npm, json!({}));
+        // Fail both phase 2 and compensation delete to simulate a crash/outage
+        // leaving an orphan tarball without a packument entry.
+        catalog.fail_publish_on("widget", 1, || {
+            CatalogError::unavailable("injected phase-2 outage")
+        });
+        catalog.fail_next_deletes(1);
+
+        let state = harness
+            .state
+            .clone()
+            .with_catalog(catalog.clone(), catalog.clone());
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.server.max_body_size = 64 * 1024;
+        config.server.request_timeout_secs = 30;
+        let router = build_router(state.clone(), &config);
+
+        let tarball_a = vec![b'A'; 4096];
+        let tarball_b = vec![b'B'; 4096];
+        let digest_a = ContentDigest::of_bytes(&tarball_a);
+        let body_a = serde_json::to_vec(&publish_doc("widget", "1.0.0", &tarball_a)).unwrap();
+        let body_b = serde_json::to_vec(&publish_doc("widget", "1.0.0", &tarball_b)).unwrap();
+
+        // 1. Initial publish fails in phase 2 and compensation also fails -> orphan tarball remains.
+        let failed = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/widget",
+                Body::from(body_a.clone()),
+                Some(body_a.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(catalog.has_asset("acme", "npm-hosted", "widget/-/widget-1.0.0.tgz"));
+        assert!(!catalog.has_asset("acme", "npm-hosted", "widget"));
+        let stored_after_orphan = state.quota.usage("acme").stored_bytes;
+        assert!(stored_after_orphan >= tarball_a.len() as u64);
+
+        // 2. Retry with DIFFERENT digest must fail closed with 403 and not touch orphan or quota.
+        let rejected = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/widget",
+                Body::from(body_b.clone()),
+                Some(body_b.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        assert!(!catalog.has_asset("acme", "npm-hosted", "widget"));
+        assert_eq!(
+            catalog
+                .asset("acme", "npm-hosted", "widget/-/widget-1.0.0.tgz")
+                .await
+                .unwrap()
+                .digest,
+            digest_a
+        );
+        assert_eq!(state.quota.usage("acme").stored_bytes, stored_after_orphan);
+
+        // 3. Retry with EXACT SAME digest recovers idempotently -> 201 Created, no double tarball quota.
+        let recovered = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/widget",
+                Body::from(body_a.clone()),
+                Some(body_a.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(recovered.status(), StatusCode::CREATED);
+        assert!(catalog.has_asset("acme", "npm-hosted", "widget"));
+        let packument_asset = catalog
+            .asset("acme", "npm-hosted", "widget")
+            .await
+            .expect("packument committed");
+        let delta = state.quota.usage("acme").stored_bytes - stored_after_orphan;
+        assert!(
+            delta <= packument_asset.size_bytes && delta < tarball_a.len() as u64,
+            "idempotent recovery must not double-charge tarball quota (delta={delta}, packument={})",
+            packument_asset.size_bytes
+        );
+
+        // Download tarball and packument both succeed with original content.
+        let dl = Request::builder()
+            .method(Method::GET)
+            .uri("/npm/npm-hosted/widget/-/widget-1.0.0.tgz")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let dl_resp = router.clone().oneshot(dl).await.unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(dl_resp.into_body(), 8192).await.unwrap().as_ref(),
+            tarball_a.as_slice()
+        );
+
+        // 4. Once published in the packument, repeating the same version fails closed with 403.
+        let dup = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/widget",
+                Body::from(body_a.clone()),
+                Some(body_a.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(dup.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            state.upload_budget.available_bytes(),
+            state.upload_budget.max_in_flight_bytes()
+        );
     }
 }
