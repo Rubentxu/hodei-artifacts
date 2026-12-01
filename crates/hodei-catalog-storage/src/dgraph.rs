@@ -65,6 +65,9 @@ use sha2::{Digest as _, Sha256};
 
 mod gc_ledger;
 mod location_journal;
+mod package_key_backfill;
+
+pub use package_key_backfill::{PACKAGE_KEY_BACKFILL_BATCH_SIZE, PackageKeyBackfillReport};
 
 /// How many versions of a package one deletion removes. The rest is removed
 /// by repeating the request (the answer says `partial`).
@@ -2181,7 +2184,7 @@ impl DgraphCatalogStore {
             .alter_schema(&location_journal::location_schema_dql())
             .await
             .map_err(|error| CatalogError::unavailable(error.to_string()))?;
-        Ok(Self {
+        let store = Self {
             client,
             guards,
             authorizer,
@@ -2189,7 +2192,21 @@ impl DgraphCatalogStore {
             identity: Identity::system(),
             trust: None,
             delete_versions_cap: MAX_VERSIONS_PER_DELETE,
-        })
+        };
+        // HSP-345: resumable, idempotent backfill of canonical `package_key`
+        // predicates on pre-HSP-344 legacy `CatalogAsset` and `CatalogVersion`
+        // nodes. Steady-state cost is a single O(1) read query with zero
+        // mutations; corrupt legacy nodes or failed mutations fail closed.
+        let report = store.backfill_package_keys().await?;
+        if report.total_updated() > 0 {
+            tracing::info!(
+                assets_updated = report.assets_updated,
+                versions_updated = report.versions_updated,
+                batches = report.batches,
+                "backfilled canonical package_key predicates on legacy catalog nodes"
+            );
+        }
+        Ok(store)
     }
 
     /// The store with another bound of versions per deletion (a test hook and
