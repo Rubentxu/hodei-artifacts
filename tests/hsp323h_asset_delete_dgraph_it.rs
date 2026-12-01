@@ -1032,3 +1032,667 @@ async fn hsp344_package_key_delete_is_independent_of_distractor_corpus_and_never
         "expected at least 2 allowed delete audit events, got {delete_events}"
     );
 }
+
+/// Counts `CatalogAsset` and `CatalogVersion` nodes currently missing their
+/// canonical `package_key` predicate directly in Dgraph.
+async fn count_legacy_without_package_key(
+    client: &hodei_graph_client::GraphClient,
+) -> (usize, usize) {
+    let query = "{ \
+        assets(func: type(CatalogAsset)) @filter(NOT has(hodei.catalog.asset.package_key)) { uid } \
+        versions(func: type(CatalogVersion)) @filter(NOT has(hodei.catalog.version.package_key)) { uid } \
+    }";
+    let resp = client
+        .execute_dql(query)
+        .await
+        .expect("legacy count query must succeed");
+    let assets = resp
+        .json
+        .get("assets")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let versions = resp
+        .json
+        .get("versions")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    (assets, versions)
+}
+
+/// Strips `hodei.catalog.{asset,version}.package_key` from every asset and
+/// version belonging to `package_names` in `(account, repository)`, recreating
+/// the exact pre-HSP-344 legacy state inside Dgraph while leaving other
+/// packages untouched.
+async fn strip_package_keys_for_packages(
+    client: &hodei_graph_client::GraphClient,
+    account: &str,
+    repository: &str,
+    package_names: &[&str],
+) {
+    use hodei_graph_client::{
+        GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction, dql_string,
+    };
+    for pkg in package_names {
+        let query = format!(
+            "{{ \
+                a as var(func: eq(hodei.catalog.asset.package_name, {pkg})) \
+                  @filter(eq(hodei.catalog.asset.account, {acc}) AND eq(hodei.catalog.asset.repository, {repo})) \
+                v as var(func: eq(hodei.catalog.version.package_name, {pkg})) \
+                  @filter(eq(hodei.catalog.version.account, {acc}) AND eq(hodei.catalog.version.repository, {repo})) \
+            }}",
+            pkg = dql_string(pkg),
+            acc = dql_string(account),
+            repo = dql_string(repository),
+        );
+        let tx = GraphUpsertTransaction {
+            query,
+            blocks: vec![GraphMutationBlock {
+                cond: None,
+                set_nquads: String::new(),
+                delete_nquads: "uid(a) <hodei.catalog.asset.package_key> * .\n\
+                                uid(v) <hodei.catalog.version.package_key> * .\n"
+                    .to_owned(),
+            }],
+            commit_now: true,
+        };
+        client
+            .upsert(tx)
+            .await
+            .expect("stripping package_key to simulate legacy rows must succeed");
+    }
+}
+
+/// Publishes one package asset/version directly into `ACCOUNT`/`reg`.
+async fn publish_package_asset(
+    store: &DgraphCatalogStore,
+    cas: &FileBlobStore,
+    path: &str,
+    coordinates: PackageCoordinates,
+    payload: &[u8],
+    correlation: &str,
+) -> ContentDigest {
+    let digest = cas.put(payload).await.expect("put blob in CAS");
+    store
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: "reg".into(),
+                asset_path: path.into(),
+                coordinates,
+                digest: digest.clone(),
+                size_bytes: payload.len() as u64,
+                tags: Vec::new(),
+                actor: "alice".into(),
+                correlation_id: correlation.into(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("publication must succeed");
+    digest
+}
+
+#[tokio::test]
+async fn hsp345_open_backfills_legacy_nodes_and_preserves_full_package_consistency() {
+    let Some(v) = mount_with(Some(4)).await else {
+        return;
+    };
+    seed(&v, ACCOUNT, "reg", json!({})).await;
+
+    // Seed distractors (> delete_versions_cap=4), a multi-asset legacy package,
+    // a single-asset legacy package, and an already-migrated control package.
+    let mut legacy_packages: Vec<String> = Vec::new();
+    let mut distractor_blobs: Vec<Vec<u8>> = Vec::new();
+    for i in 0..7usize {
+        let pkg = format!("legacy-dist-{i:02}");
+        let path = format!("{pkg}/1.0.0.bin");
+        let payload = format!("hsp345-distractor-payload-{i:02}").into_bytes();
+        publish_package_asset(
+            &v.store,
+            &v.cas,
+            &path,
+            PackageCoordinates {
+                package_name: pkg.clone(),
+                package_version: "1.0.0".into(),
+            },
+            &payload,
+            &format!("hsp345-dist-{i}"),
+        )
+        .await;
+        distractor_blobs.push(payload);
+        legacy_packages.push(pkg);
+    }
+
+    let multi_a = b"hsp345-legacy-multi-a";
+    let multi_b = b"hsp345-legacy-multi-b";
+    let solo_bytes = b"hsp345-legacy-solo";
+    let control_bytes = b"hsp345-already-migrated-control";
+
+    let digest_multi_a = publish_package_asset(
+        &v.store,
+        &v.cas,
+        "legacy-multi/a.bin",
+        PackageCoordinates {
+            package_name: "legacy-multi".into(),
+            package_version: "1.0.0".into(),
+        },
+        multi_a,
+        "hsp345-multi-a",
+    )
+    .await;
+    let digest_multi_b = publish_package_asset(
+        &v.store,
+        &v.cas,
+        "legacy-multi/b.bin",
+        PackageCoordinates {
+            package_name: "legacy-multi".into(),
+            package_version: "2.0.0".into(),
+        },
+        multi_b,
+        "hsp345-multi-b",
+    )
+    .await;
+    let digest_solo = publish_package_asset(
+        &v.store,
+        &v.cas,
+        "legacy-solo/only.bin",
+        PackageCoordinates {
+            package_name: "legacy-solo".into(),
+            package_version: "1.0.0".into(),
+        },
+        solo_bytes,
+        "hsp345-solo",
+    )
+    .await;
+    let digest_control = publish_package_asset(
+        &v.store,
+        &v.cas,
+        "already-migrated/ok.bin",
+        PackageCoordinates {
+            package_name: "already-migrated".into(),
+            package_version: "1.0.0".into(),
+        },
+        control_bytes,
+        "hsp345-control",
+    )
+    .await;
+
+    legacy_packages.push("legacy-multi".into());
+    legacy_packages.push("legacy-solo".into());
+    let legacy_refs: Vec<&str> = legacy_packages.iter().map(String::as_str).collect();
+
+    // Simulate pre-HSP-344 legacy state: strip package_key from the 10 legacy
+    // assets and 10 legacy versions while keeping `already-migrated` untouched.
+    let client = v.tenant.client().await;
+    strip_package_keys_for_packages(&client, ACCOUNT, "reg", &legacy_refs).await;
+    assert_eq!(
+        count_legacy_without_package_key(&client).await,
+        (10, 10),
+        "expected 10 legacy assets and 10 legacy versions without package_key before reopen"
+    );
+
+    // Sanity check: before backfill, package-scoped search cannot find legacy rows.
+    assert!(
+        found(&v, &alice(), "repository=reg&package=legacy-multi")
+            .await
+            .is_empty(),
+        "without package_key, legacy rows must be invisible to package_key-rooted search"
+    );
+
+    // Reopen via DgraphCatalogStore::open() — must automatically backfill all
+    // legacy nodes and leave the store immediately consistent.
+    let reopened =
+        DgraphCatalogStore::open(client.clone(), Arc::new(hodei_catalog::AllowAllAuthorizer))
+            .await
+            .expect("DgraphCatalogStore::open must backfill legacy nodes cleanly");
+    assert_eq!(
+        count_legacy_without_package_key(&client).await,
+        (0, 0),
+        "DgraphCatalogStore::open must migrate every legacy CatalogAsset and CatalogVersion"
+    );
+
+    // Idempotency: a second backfill pass updates 0 assets, 0 versions, 0 batches.
+    let second_pass = reopened
+        .backfill_package_keys()
+        .await
+        .expect("idempotent second pass must succeed");
+    assert_eq!(
+        second_pass,
+        hodei_catalog_storage::PackageKeyBackfillReport {
+            assets_updated: 0,
+            versions_updated: 0,
+            batches: 0,
+            more_remaining: false,
+        }
+    );
+
+    // Package search, versions and references are all visible after backfill.
+    assert_eq!(
+        found(&v, &alice(), "repository=reg&package=legacy-multi").await,
+        vec!["legacy-multi/a.bin", "legacy-multi/b.bin"]
+    );
+    assert!(
+        v.store
+            .version(
+                ACCOUNT,
+                "reg",
+                &PackageCoordinates {
+                    package_name: "legacy-multi".into(),
+                    package_version: "1.0.0".into(),
+                }
+            )
+            .await
+            .is_ok()
+    );
+    assert!(
+        v.store
+            .version(
+                ACCOUNT,
+                "reg",
+                &PackageCoordinates {
+                    package_name: "legacy-multi".into(),
+                    package_version: "2.0.0".into(),
+                }
+            )
+            .await
+            .is_ok()
+    );
+    assert!(
+        v.store
+            .reference(ACCOUNT, "reg", "legacy-multi/a.bin")
+            .await
+            .is_ok()
+    );
+    assert!(
+        v.store
+            .reference(ACCOUNT, "reg", "legacy-multi/b.bin")
+            .await
+            .is_ok()
+    );
+
+    // 1. Delete intermediate asset: sibling exists, so both versions stay alive.
+    let (status_a, body_a) = delete(&v, &alice(), "reg", "legacy-multi/a.bin").await;
+    assert_eq!(status_a, StatusCode::OK);
+    let del_a = json_of(&body_a);
+    assert_eq!(del_a["deleted"], true);
+    assert_eq!(
+        del_a["versions_removed"], 0,
+        "intermediate asset deletion on migrated legacy package must preserve versions"
+    );
+    assert_eq!(
+        download(&v, &alice(), "reg", "legacy-multi/b.bin").await.0,
+        StatusCode::OK
+    );
+    assert!(matches!(
+        v.store
+            .reference(ACCOUNT, "reg", "legacy-multi/a.bin")
+            .await,
+        Err(CatalogError::Missing { .. })
+    ));
+    assert!(
+        v.store
+            .reference(ACCOUNT, "reg", "legacy-multi/b.bin")
+            .await
+            .is_ok()
+    );
+    assert_eq!(outbox_deletions(&v).await.len(), 1);
+
+    // 2. Delete last asset of multi-asset package: both versions must be removed.
+    let (status_b, body_b) = delete(&v, &alice(), "reg", "legacy-multi/b.bin").await;
+    assert_eq!(status_b, StatusCode::OK);
+    let del_b = json_of(&body_b);
+    assert_eq!(del_b["deleted"], true);
+    assert_eq!(
+        del_b["versions_removed"], 2,
+        "last asset deletion on migrated legacy package must remove both versions"
+    );
+    for ver in ["1.0.0", "2.0.0"] {
+        assert!(matches!(
+            v.store
+                .version(
+                    ACCOUNT,
+                    "reg",
+                    &PackageCoordinates {
+                        package_name: "legacy-multi".into(),
+                        package_version: ver.into(),
+                    }
+                )
+                .await,
+            Err(CatalogError::Missing { .. })
+        ));
+    }
+    assert!(matches!(
+        v.store
+            .reference(ACCOUNT, "reg", "legacy-multi/b.bin")
+            .await,
+        Err(CatalogError::Missing { .. })
+    ));
+    assert_eq!(outbox_deletions(&v).await.len(), 2);
+
+    // 3. Delete single-asset legacy package: its single version and reference go.
+    let (status_solo, body_solo) = delete(&v, &alice(), "reg", "legacy-solo/only.bin").await;
+    assert_eq!(status_solo, StatusCode::OK);
+    let del_solo = json_of(&body_solo);
+    assert_eq!(del_solo["deleted"], true);
+    assert_eq!(del_solo["versions_removed"], 1);
+    assert!(matches!(
+        v.store
+            .version(
+                ACCOUNT,
+                "reg",
+                &PackageCoordinates {
+                    package_name: "legacy-solo".into(),
+                    package_version: "1.0.0".into(),
+                }
+            )
+            .await,
+        Err(CatalogError::Missing { .. })
+    ));
+    assert_eq!(outbox_deletions(&v).await.len(), 3);
+
+    // 4. Content ledger references and GC reclaim deleted legacy blobs without
+    //    touching distractors or the already-migrated control package.
+    assert_eq!(
+        v.store
+            .live_reference_count(&digest_multi_a)
+            .await
+            .expect("live_reference_count"),
+        0
+    );
+    assert_eq!(
+        v.store
+            .live_reference_count(&digest_multi_b)
+            .await
+            .expect("live_reference_count"),
+        0
+    );
+    assert_eq!(
+        v.store
+            .live_reference_count(&digest_solo)
+            .await
+            .expect("live_reference_count"),
+        0
+    );
+    assert!(
+        v.store
+            .live_reference_count(&digest_control)
+            .await
+            .expect("live_reference_count")
+            >= 1
+    );
+    let gc_report =
+        v.gc.sweep_platform("alice", ACCOUNT)
+            .await
+            .expect("GC sweep over migrated catalog must succeed");
+    assert!(
+        gc_report.deleted >= 3,
+        "expected >= 3 reclaimed blobs: {gc_report:?}"
+    );
+    assert!(!in_cas(&v, multi_a).await);
+    assert!(!in_cas(&v, multi_b).await);
+    assert!(!in_cas(&v, solo_bytes).await);
+    assert!(in_cas(&v, control_bytes).await);
+    for blob in &distractor_blobs {
+        assert!(in_cas(&v, blob).await);
+    }
+
+    // 5. Quota usage endpoint stays consistent with fresh uploads and no leaked
+    //    in-flight reservations after operating on migrated legacy packages.
+    let fresh_payload = b"hsp345-post-migration-quota-check";
+    upload(&v, "reg", &alice(), "post-migration/new.bin", fresh_payload).await;
+    let (usage_status, usage_body) = send(
+        &v.app,
+        Method::GET,
+        "/api/v1/account/usage",
+        Some(&alice()),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(usage_status, StatusCode::OK);
+    let usage = json_of(&usage_body);
+    assert_eq!(usage["account"], ACCOUNT);
+    assert_eq!(usage["stored_bytes"], fresh_payload.len() as u64);
+    assert_eq!(usage["in_flight_bytes"], 0);
+    assert_eq!(usage["active_uploads"], 0);
+}
+
+#[tokio::test]
+async fn hsp345_backfill_is_paginated_resumable_and_idempotent_across_small_batches() {
+    if !harness_available() {
+        return;
+    }
+    let tenant = GraphTenant::create();
+    let tmp = tempfile::tempdir().expect("temp dir");
+    let cas = FileBlobStore::new(tmp.path().join("cas")).expect("CAS");
+    let store = tenant.catalog_store().await;
+    let client = tenant.client().await;
+
+    // Seed repository with `raw.replace: allow` so we can also exercise real
+    // multi-version history on a single asset (more CatalogVersion than
+    // CatalogAsset nodes, proving asymmetric exhaustion across batches).
+    let mut cfg = RepositoryConfig::new(DigestScope::Global);
+    cfg.config_settings = json!({ "raw": { "replace": "allow" } });
+    store
+        .create_repository(
+            ACCOUNT,
+            RepositoryDescriptor {
+                hrn: repository_hrn("hodei", "artifacts", "eu", ACCOUNT, "reg"),
+                account: ACCOUNT.to_string(),
+                repo_key: "reg".to_string(),
+                format: RepositoryFormat::Raw,
+                mode: RepositoryMode::Hosted,
+                config: cfg,
+                created_at: Utc::now(),
+                updated_at: Utc::now(),
+            },
+        )
+        .await
+        .expect("seed repository");
+
+    // Interleave already-migrated nodes BEFORE, BETWEEN, and AFTER 9 legacy
+    // packages, and overwrite one legacy asset 3 extra times (9 legacy assets
+    // and 12 legacy versions total) so UID pagination with holes and asymmetric
+    // assets/versions exhaustion are both proven on real Dgraph.
+    let mut legacy_pkgs: Vec<String> = Vec::new();
+    for i in 0..13usize {
+        let is_legacy = !matches!(i, 0 | 1 | 6 | 12);
+        let pkg = if is_legacy {
+            format!("legacy-batch-{i:02}")
+        } else {
+            format!("migrated-control-{i:02}")
+        };
+        let path = format!("{pkg}/1.0.0.bin");
+        let payload = format!("hsp345-batch-payload-{i:02}").into_bytes();
+        publish_package_asset(
+            &store,
+            &cas,
+            &path,
+            PackageCoordinates {
+                package_name: pkg.clone(),
+                package_version: "1.0.0".into(),
+            },
+            &payload,
+            &format!("hsp345-batch-{i}"),
+        )
+        .await;
+        if is_legacy {
+            legacy_pkgs.push(pkg);
+        }
+    }
+    for extra in 2..=4usize {
+        let payload = format!("hsp345-batch-02-v{extra}").into_bytes();
+        let digest = cas.put(&payload).await.expect("put replacement blob");
+        store
+            .publish(
+                ACCOUNT,
+                Publication {
+                    repository: "reg".into(),
+                    asset_path: "legacy-batch-02/1.0.0.bin".into(),
+                    coordinates: PackageCoordinates {
+                        package_name: "legacy-batch-02".into(),
+                        package_version: format!("{extra}.0.0"),
+                    },
+                    digest,
+                    size_bytes: payload.len() as u64,
+                    tags: Vec::new(),
+                    actor: "alice".into(),
+                    correlation_id: format!("hsp345-batch-02-v{extra}"),
+                    overwrite: true,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("replacement publication must succeed");
+    }
+    assert_eq!(legacy_pkgs.len(), 9);
+
+    let legacy_refs: Vec<&str> = legacy_pkgs.iter().map(String::as_str).collect();
+    strip_package_keys_for_packages(&client, ACCOUNT, "reg", &legacy_refs).await;
+    assert_eq!(count_legacy_without_package_key(&client).await, (9, 12));
+
+    // Zero batch_size fails closed with InvalidRequest.
+    assert!(matches!(
+        store.backfill_package_keys_with_batch(0).await,
+        Err(CatalogError::InvalidRequest { .. })
+    ));
+
+    // Simulate interruption after committing exactly 1 batch of size 3.
+    let partial = store
+        .backfill_package_keys_bounded(3, Some(1))
+        .await
+        .expect("bounded first batch must succeed");
+    assert_eq!(
+        partial,
+        hodei_catalog_storage::PackageKeyBackfillReport {
+            assets_updated: 3,
+            versions_updated: 3,
+            batches: 1,
+            more_remaining: true,
+        }
+    );
+    assert_eq!(
+        count_legacy_without_package_key(&client).await,
+        (6, 9),
+        "exactly 6 assets and 9 versions must remain after 1 interrupted batch of 3"
+    );
+
+    // Resume from scratch with batch_size=3: must migrate the exact remaining 6
+    // assets and 9 versions across 3 batches (the 3rd batch committing
+    // versions-only after assets exhaust) without duplicates or losses.
+    let resumed = store
+        .backfill_package_keys_with_batch(3)
+        .await
+        .expect("resumed backfill must succeed");
+    assert_eq!(
+        resumed,
+        hodei_catalog_storage::PackageKeyBackfillReport {
+            assets_updated: 6,
+            versions_updated: 9,
+            batches: 3,
+            more_remaining: false,
+        }
+    );
+    assert_eq!(count_legacy_without_package_key(&client).await, (0, 0));
+
+    // Idempotent repeat updates 0 assets, 0 versions, 0 batches.
+    let repeat = store
+        .backfill_package_keys_with_batch(3)
+        .await
+        .expect("idempotent repeat must succeed");
+    assert_eq!(
+        repeat,
+        hodei_catalog_storage::PackageKeyBackfillReport {
+            assets_updated: 0,
+            versions_updated: 0,
+            batches: 0,
+            more_remaining: false,
+        }
+    );
+}
+
+#[tokio::test]
+async fn hsp345_backfill_and_open_fail_closed_on_corrupt_legacy_node() {
+    use hodei_graph_client::{GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction};
+
+    if !harness_available() {
+        return;
+    }
+    let tenant = GraphTenant::create();
+    // Initial open installs catalog schema cleanly on empty tenant.
+    let _initial = tenant.catalog_store().await;
+    let client = tenant.client().await;
+
+    // 1. Insert a corrupt legacy CatalogAsset missing `package_name` (and without package_key).
+    client
+        .upsert(GraphUpsertTransaction {
+            query: "{ q(func: uid(0x1)) { uid } }".into(),
+            blocks: vec![GraphMutationBlock::set(
+                "_:bad_asset <dgraph.type> \"CatalogAsset\" .\n\
+                 _:bad_asset <hodei.catalog.asset.key> \"acme|reg|corrupt/no-pkg.bin\" .\n\
+                 _:bad_asset <hodei.catalog.asset.account> \"acme\" .\n\
+                 _:bad_asset <hodei.catalog.asset.repository> \"reg\" .\n\
+                 _:bad_asset <hodei.catalog.asset.asset_path> \"corrupt/no-pkg.bin\" .\n",
+            )],
+            commit_now: true,
+        })
+        .await
+        .expect("seed corrupt legacy asset");
+
+    let Err(err) =
+        DgraphCatalogStore::open(client.clone(), Arc::new(hodei_catalog::AllowAllAuthorizer)).await
+    else {
+        panic!("open() must fail closed when a legacy CatalogAsset lacks package_name");
+    };
+    assert!(
+        matches!(err, CatalogError::Corrupt { kind: "asset", ref detail, .. }
+            if detail.contains("hodei.catalog.asset.package_name")),
+        "expected Corrupt error diagnosing missing asset package_name, got {err:?}"
+    );
+
+    // Clean up corrupt asset and verify corrupt legacy CatalogVersion (blank account) also fails closed.
+    client
+        .upsert(GraphUpsertTransaction {
+            query:
+                "{ bad as var(func: eq(hodei.catalog.asset.key, \"acme|reg|corrupt/no-pkg.bin\")) \
+                     q(func: uid(bad)) { uid } }"
+                    .into(),
+            blocks: vec![GraphMutationBlock {
+                cond: None,
+                set_nquads: String::new(),
+                delete_nquads: "uid(bad) * * .\n".into(),
+            }],
+            commit_now: true,
+        })
+        .await
+        .expect("remove corrupt legacy asset");
+
+    client
+        .upsert(GraphUpsertTransaction {
+            query: "{ q(func: uid(0x1)) { uid } }".into(),
+            blocks: vec![GraphMutationBlock::set(
+                "_:bad_ver <dgraph.type> \"CatalogVersion\" .\n\
+                 _:bad_ver <hodei.catalog.version.key> \"acme|reg|corrupt-pkg|1.0.0\" .\n\
+                 _:bad_ver <hodei.catalog.version.account> \"   \" .\n\
+                 _:bad_ver <hodei.catalog.version.repository> \"reg\" .\n\
+                 _:bad_ver <hodei.catalog.version.package_name> \"corrupt-pkg\" .\n\
+                 _:bad_ver <hodei.catalog.version.package_version> \"1.0.0\" .\n",
+            )],
+            commit_now: true,
+        })
+        .await
+        .expect("seed corrupt legacy version");
+
+    let Err(err_v) =
+        DgraphCatalogStore::open(client.clone(), Arc::new(hodei_catalog::AllowAllAuthorizer)).await
+    else {
+        panic!("open() must fail closed when a legacy CatalogVersion has blank account");
+    };
+    assert!(
+        matches!(err_v, CatalogError::Corrupt { kind: "version", ref detail, .. }
+            if detail.contains("hodei.catalog.version.account")),
+        "expected Corrupt error diagnosing blank version account, got {err_v:?}"
+    );
+}

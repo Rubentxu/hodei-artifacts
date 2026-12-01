@@ -22,4 +22,7 @@
 // the SAME transaction as the commit.
 pub mod dgraph;
 
-pub use dgraph::{CATALOG_DGRAPH_SCHEMA_VERSION, DgraphAuditOutbox, DgraphCatalogStore};
+pub use dgraph::{
+    CATALOG_DGRAPH_SCHEMA_VERSION, DgraphAuditOutbox, DgraphCatalogStore,
+    PACKAGE_KEY_BACKFILL_BATCH_SIZE, PackageKeyBackfillReport,
+};
