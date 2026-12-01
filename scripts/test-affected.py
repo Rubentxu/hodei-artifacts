@@ -1249,8 +1249,27 @@ def cmd_report(args):
                     "note": note,
                 }
 
+    compile_plan_entries = []
+    compile_plan_duration = 0
+    for group in plan.get("compile_plan", []):
+        cp_entry = dict(group)
+        cp_key = f"compile_plan:{group['group']}"
+        cp_result = results.get(cp_key)
+        if cp_result is not None:
+            cp_entry["status"] = cp_result["status"]
+            cp_entry["duration_ms"] = cp_result["duration_ms"]
+            cp_entry["exit_code"] = cp_result["exit_code"]
+            if cp_result["note"]:
+                cp_entry["note"] = cp_result["note"]
+            compile_plan_duration += cp_result["duration_ms"]
+        cp_measured = phase_rows.get(cp_key)
+        if cp_measured:
+            cp_entry["phases"] = cp_measured
+            cp_entry.update(gate_resources(cp_measured))
+        compile_plan_entries.append(cp_entry)
+
     gates = []
-    total_duration = 0
+    total_duration = compile_plan_duration
     for gate in plan["gates"]:
         result = results.get(gate["gate"])
         if result is None:
@@ -1276,9 +1295,13 @@ def cmd_report(args):
             entry.update(gate_resources(measured))
         gates.append(entry)
 
-    if any(gate["status"] == "FAIL" for gate in gates):
+    if any(gate["status"] == "FAIL" for gate in gates) or any(
+        cp.get("status") == "FAIL" for cp in compile_plan_entries
+    ):
         result = "FAIL"
-    elif any(gate["status"] == "NOT_RUN" for gate in gates):
+    elif any(gate["status"] == "NOT_RUN" for gate in gates) or any(
+        cp.get("status") == "NOT_RUN" for cp in compile_plan_entries
+    ):
         # Un gate que no se ha ejecutado NO es un gate que ha pasado: un
         # NOT_RUN nunca cuenta como PASS.
         result = "NOT_RUN"
@@ -1301,9 +1324,12 @@ def cmd_report(args):
         "gates": gates,
         "deduplicated_gates": plan.get("deduplicated_gates", []),
         "selected_targets": plan.get("selected_targets", []),
-        "compile_plan": plan.get("compile_plan", []),
+        "compile_plan": compile_plan_entries,
         "lanes": plan.get("lanes", {}),
     }
+    wall_duration_ms = getattr(args, "wall_duration_ms", None)
+    if wall_duration_ms is not None:
+        report["wall_duration_ms"] = int(wall_duration_ms)
     with open(args.out, "w", encoding="utf-8") as handle:
         json.dump(report, handle, indent=2, ensure_ascii=False)
         handle.write("\n")
@@ -1362,6 +1388,7 @@ def main():
     report.add_argument("--plan", required=True)
     report.add_argument("--results", default="")
     report.add_argument("--phases", default="")
+    report.add_argument("--wall-duration-ms", type=int, default=None)
     report.add_argument("--out", required=True)
     report.add_argument("--mode", default="run")
     report.add_argument("--limits", default="none")

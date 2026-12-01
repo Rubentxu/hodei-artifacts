@@ -933,6 +933,102 @@ class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):
             exec_phase = next(p for p in run["phases"] if p["name"] == "execution")
             self.assertEqual(exec_phase["status"], "NOT_RUN")
 
+    def test_test_affected_compile_plan_recorded_once_without_double_counting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "logs"
+            logs.mkdir()
+            (logs / "test_crate-a.log").write_text(
+                "test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n",
+                encoding="utf-8",
+            )
+            (logs / "test_crate-b.log").write_text(
+                "test result: ok. 7 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out\n",
+                encoding="utf-8",
+            )
+            rpt = root / "report.json"
+            rpt.write_text(
+                json.dumps(
+                    {
+                        "schema": "hodei.test-affected/v1",
+                        "mode": "run",
+                        "result": "PASS",
+                        "duration_ms": 900,
+                        "wall_duration_ms": 650,
+                        "limits": "none (--no-bounded)",
+                        "repository": {"commit": "1234567", "branch": "feat", "base": {"commit": "0000000"}},
+                        "affected_crates": [{"name": "crate-a"}, {"name": "crate-b"}],
+                        "compile_plan": [
+                            {
+                                "group": "default-profile",
+                                "command": "cargo test --no-run -p crate-a -p crate-b",
+                                "gates": ["test:crate-a", "test:crate-b"],
+                                "status": "PASS",
+                                "duration_ms": 400,
+                                "exit_code": 0,
+                                "phases": [
+                                    {
+                                        "phase": "compile",
+                                        "status": "PASS",
+                                        "duration_ms": 400,
+                                        "cpu_user_ms": 800,
+                                        "cpu_sys_ms": 50,
+                                        "max_rss_kib": 65536,
+                                    }
+                                ],
+                            }
+                        ],
+                        "gates": [
+                            {
+                                "gate": "test:crate-a",
+                                "kind": "test",
+                                "status": "PASS",
+                                "duration_ms": 250,
+                                "exit_code": 0,
+                                "compile_group": "default-profile",
+                                "phases": [
+                                    {
+                                        "phase": "execution",
+                                        "status": "PASS",
+                                        "duration_ms": 250,
+                                        "cpu_user_ms": 100,
+                                        "cpu_sys_ms": 10,
+                                        "max_rss_kib": 8192,
+                                    }
+                                ],
+                            },
+                            {
+                                "gate": "test:crate-b",
+                                "kind": "test",
+                                "status": "PASS",
+                                "duration_ms": 250,
+                                "exit_code": 0,
+                                "compile_group": "default-profile",
+                                "phases": [
+                                    {
+                                        "phase": "execution",
+                                        "status": "PASS",
+                                        "duration_ms": 250,
+                                        "cpu_user_ms": 120,
+                                        "cpu_sys_ms": 12,
+                                        "max_rss_kib": 9000,
+                                    }
+                                ],
+                            },
+                        ],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            run = tch.build_run_from_test_affected(rpt, logs_dir=logs, recorded_at="2026-12-01T12:00:00Z")
+            self.assertEqual(tch.validate_run(run), [])
+            self.assertEqual(run["phase_summary"]["compile_ms"], 400)
+            self.assertEqual(run["phase_summary"]["execution_ms"], 500)
+            self.assertEqual(run["total_duration_ms"], 900)
+            self.assertEqual(run["wall_duration_ms"], 650)
+            self.assertEqual(run["test_counts"], {"PASSED": 12, "FAILED": 0, "NOT_RUN": 1})
+            self.assertEqual(run["gate_counts"], {"PASSED": 2, "FAILED": 0, "NOT_RUN": 0})
+
     def test_pipeline_kts_separates_compile_and_execution_and_preserves_serialization(self):
         text = (Path(__file__).resolve().parent.parent / "pipeline.kts").read_text(encoding="utf-8")
         # Compile-once test prebuild in validate

@@ -175,12 +175,33 @@ else
     LIMITS="bounded"
 fi
 
+# Resolve bounded parallelism for the isolated lane (HODEI_AFFECTED_JOBS,
+# default min(4, nproc)). Exclusive gates always run strictly serially (1 at a time).
+if [ -n "${HODEI_AFFECTED_JOBS:-}" ]; then
+    if [[ ! "${HODEI_AFFECTED_JOBS}" =~ ^[1-9][0-9]*$ ]]; then
+        echo "HODEI_AFFECTED_JOBS debe ser un entero positivo, recibido: '${HODEI_AFFECTED_JOBS}'" >&2
+        exit 2
+    fi
+    MAX_JOBS="${HODEI_AFFECTED_JOBS}"
+else
+    DETECTED_CPUS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+    case "${DETECTED_CPUS}" in
+        ''|*[!0-9]*|0) DETECTED_CPUS=1 ;;
+    esac
+    if [ "${DETECTED_CPUS}" -gt 4 ]; then
+        MAX_JOBS=4
+    else
+        MAX_JOBS="${DETECTED_CPUS}"
+    fi
+fi
+
 echo "── limites ──"
 if [ "${USE_BOUNDED}" = "1" ]; then
     echo "  bounded: los gates se corren con el tope de recursos de la maquina"
 else
     echo "  bounded no se usa: los gates se corren sin el tope de recursos (${LIMITS})"
 fi
+echo "  parallel_isolated: hasta ${MAX_JOBS} gates en paralelo (serial_exclusive: 1 a la vez)"
 
 # ───────────────────────── la ejecucion ─────────────────────────
 
@@ -194,6 +215,16 @@ if [ "${PLAN_ONLY}" = "1" ]; then
         --limits "${LIMITS}"
     exit 0
 fi
+
+SCHEDULE_DIR="${PLAN_DIR}/schedule"
+COMPILE_STATUS_DIR="${SCHEDULE_DIR}/compile_status"
+RESULTS_DIR="${PLAN_DIR}/results.d"
+PHASES_DIR="${PLAN_DIR}/phases.d"
+OUTPUT_DIR="${PLAN_DIR}/output.d"
+
+rm -rf "${SCHEDULE_DIR}" "${RESULTS_DIR}" "${PHASES_DIR}" "${OUTPUT_DIR}"
+rm -f "${PLAN_DIR}"/logs/*.log "${PLAN_DIR}"/logs/*.usage
+mkdir -p "${PLAN_DIR}/logs" "${SCHEDULE_DIR}" "${COMPILE_STATUS_DIR}" "${RESULTS_DIR}" "${PHASES_DIR}" "${OUTPUT_DIR}"
 
 RESULTS="${PLAN_DIR}/results.tsv"
 : > "${RESULTS}"
@@ -219,16 +250,121 @@ now_ms() {
     esac
 }
 
-record() {
-    printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" >> "${RESULTS}"
+sanitize_key() {
+    printf '%s' "$1" | tr ':/ ' '___'
 }
+
+write_result_file() {
+    local file="$1" gate="$2" status="$3" duration="$4" exit_code="$5" note="$6"
+    printf '%s\t%s\t%s\t%s\t%s\n' "${gate}" "${status}" "${duration}" "${exit_code}" "${note}" > "${file}"
+}
+
+append_phase_file() {
+    # file, gate, phase, status, duration, user, sys, rss
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" "$6" "$7" "$8" >> "$1"
+}
+
+# Materialize the structured execution schedule from plan.json (compile_plan + lanes).
+# Uses ASCII unit separator (0x1f) because it is non-whitespace for bash IFS, so
+# empty fields never collapse and spaces inside commands/reasons are preserved.
+if ! python3 - "${PLAN_DIR}/plan.json" "${SCHEDULE_DIR}" <<'PYEOF'
+import json
+import os
+import sys
+
+plan_path, out_dir = sys.argv[1], sys.argv[2]
+with open(plan_path, encoding="utf-8") as handle:
+    plan = json.load(handle)
+
+SEP = "\x1f"
+
+
+def clean(value, fallback="-"):
+    if value is None or value == "":
+        return fallback
+    return str(value).replace("\r", " ").replace("\n", " ").replace(SEP, " ")
+
+
+compile_plan = plan.get("compile_plan") or []
+gate_to_compile_group = {}
+with open(os.path.join(out_dir, "compile_plan.tsv"), "w", encoding="utf-8") as cp_out:
+    for idx, group in enumerate(compile_plan, start=1):
+        group_name = clean(group.get("group"), f"group-{idx}")
+        cmd = clean(group.get("command"), "")
+        if not cmd:
+            continue
+        cp_out.write(SEP.join([f"{idx:04d}", group_name, cmd]) + "\n")
+        for gate_name in group.get("gates") or []:
+            gate_to_compile_group[gate_name] = group_name
+
+gates = plan.get("gates") or []
+gates_by_name = {}
+gate_order = {}
+for idx, gate in enumerate(gates, start=1):
+    name = gate["gate"]
+    gates_by_name[name] = gate
+    gate_order[name] = idx
+
+lanes = plan.get("lanes")
+assigned = set()
+parallel_rows = []
+serial_rows = []
+
+
+def format_gate_row(gate_name):
+    gate = gates_by_name[gate_name]
+    idx = gate_order[gate_name]
+    effective_compile_group = gate_to_compile_group.get(gate_name)
+    return SEP.join(
+        [
+            f"{idx:04d}",
+            clean(gate_name),
+            clean(gate.get("kind"), "test"),
+            clean(gate.get("package"), "-"),
+            clean(effective_compile_group, "-"),
+            clean(gate.get("test_threads"), "-"),
+            clean(gate.get("command"), ""),
+            clean(gate.get("reason"), "-"),
+        ]
+    )
+
+
+if isinstance(lanes, dict) and ("parallel_isolated" in lanes or "serial_exclusive" in lanes):
+    for gate_name in lanes.get("parallel_isolated") or []:
+        if gate_name in gates_by_name and gate_name not in assigned:
+            parallel_rows.append(format_gate_row(gate_name))
+            assigned.add(gate_name)
+    for gate_name in lanes.get("serial_exclusive") or []:
+        if gate_name in gates_by_name and gate_name not in assigned:
+            serial_rows.append(format_gate_row(gate_name))
+            assigned.add(gate_name)
+
+# Fail-closed fallback: any gate not explicitly placed in a lane runs serially.
+for gate in gates:
+    gate_name = gate["gate"]
+    if gate_name not in assigned:
+        serial_rows.append(format_gate_row(gate_name))
+        assigned.add(gate_name)
+
+with open(os.path.join(out_dir, "parallel_isolated.tsv"), "w", encoding="utf-8") as par_out:
+    for row in parallel_rows:
+        par_out.write(row + "\n")
+
+with open(os.path.join(out_dir, "serial_exclusive.tsv"), "w", encoding="utf-8") as ser_out:
+    for row in serial_rows:
+        ser_out.write(row + "\n")
+PYEOF
+then
+    echo "no se pudo leer el schedule de ${PLAN_DIR}/plan.json" >&2
+    exit 1
+fi
 
 # Runs one measured step and sets STEP_EXIT, STEP_MS, STEP_USER, STEP_SYS,
 # STEP_RSS. The step runs under `bounded` when limits apply, with the GNU time
 # wrapper INSIDE the bound so the rusage covers the real process tree.
 run_step() {
     local command="$1" log="$2"
-    local usage="${log}.usage" start end
+    local usage="${log}.${BASHPID:-$$}.usage" start end
     local -a wrapper=()
     : > "${usage}"
     if [ "${HAVE_TIME}" = "1" ]; then
@@ -262,98 +398,264 @@ run_step() {
     rm -f "${usage}"
 }
 
-record_phase() {
-    # gate, phase, status, duration, user, sys, rss
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$7" >> "${PHASES}"
+# Detect skip-only cargo test output (exit 0 with 0 passed, 0 failed, and
+# >0 ignored or explicit NOT_RUN/SKIP marker) so skipped tests never report PASS.
+detect_skip_only_log() {
+    local log="$1"
+    awk '
+        /test result:[[:space:]]+(ok|FAILED)\.[[:space:]]+[0-9]+[[:space:]]+passed;[[:space:]]+[0-9]+[[:space:]]+failed;[[:space:]]+[0-9]+[[:space:]]+ignored;/ {
+            line = $0
+            sub(/^.*test result:[[:space:]]+(ok|FAILED)\.[[:space:]]+/, "", line)
+            p = line; sub(/[[:space:]]+passed;.*$/, "", p)
+            sub(/^[0-9]+[[:space:]]+passed;[[:space:]]+/, "", line)
+            f = line; sub(/[[:space:]]+failed;.*$/, "", f)
+            sub(/^[0-9]+[[:space:]]+failed;[[:space:]]+/, "", line)
+            i = line; sub(/[[:space:]]+ignored;.*$/, "", i)
+            passed += p + 0
+            failed += f + 0
+            ignored += i + 0
+        }
+        /^[[:space:]]*(NOT_RUN:|SKIPPED(:|[[:space:]]|$)|SKIP:)/ {
+            skips += 1
+            if (skip_line == "") {
+                skip_line = $0
+            }
+        }
+        END {
+            if (passed == 0 && failed == 0 && (ignored > 0 || skips > 0)) {
+                if (skip_line != "") {
+                    print skip_line
+                } else {
+                    printf "NOT_RUN: 0 passed; 0 failed; %d ignored\n", ignored
+                }
+                exit 0
+            }
+            exit 1
+        }
+    ' "${log}" 2>/dev/null
+}
+
+# Phase 1: execute grouped compile_plan steps once before any test lane runs.
+run_compile_plan() {
+    local -a cp_rows=()
+    local row
+    while IFS= read -r row; do
+        [ -n "${row}" ] || continue
+        cp_rows+=("${row}")
+    done < "${SCHEDULE_DIR}/compile_plan.tsv"
+
+    if [ "${#cp_rows[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    echo "── compile_plan ──"
+    local cp_idx group command safe_group compile_key compile_log result_file phase_file status_file status note
+    for row in "${cp_rows[@]}"; do
+        IFS=$'\x1f' read -r cp_idx group command <<< "${row}"
+        safe_group="$(sanitize_key "${group}")"
+        compile_key="compile_plan:${group}"
+        compile_log="${PLAN_DIR}/logs/compile_plan_${safe_group}.log"
+        result_file="${RESULTS_DIR}/0000_${cp_idx}_compile_${safe_group}.tsv"
+        phase_file="${PHASES_DIR}/0000_${cp_idx}_compile_${safe_group}.tsv"
+        status_file="${COMPILE_STATUS_DIR}/${safe_group}.tsv"
+
+        echo "── ${compile_key} ──"
+        echo "  ${command}"
+        run_step "${command}" "${compile_log}"
+
+        if [ "${STEP_EXIT}" -eq 0 ]; then
+            status="PASS"
+            note="log: ${compile_log}"
+        else
+            status="FAIL"
+            note="codigo de salida ${STEP_EXIT}; log: ${compile_log}"
+        fi
+
+        append_phase_file "${phase_file}" "${compile_key}" compile "${status}" \
+            "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+        write_result_file "${result_file}" "${compile_key}" "${status}" "${STEP_MS}" "${STEP_EXIT}" "${note}"
+        printf '%s\x1f%s\x1f%s\x1f%s\n' "${status}" "${STEP_EXIT}" "${STEP_MS}" "${compile_log}" > "${status_file}"
+
+        printf '  %-28s %-8s %s ms\n' "${compile_key}" "${status}" "${STEP_MS}"
+        if [ "${status}" = "FAIL" ]; then
+            tail -n 20 "${compile_log}" >&2 || true
+        fi
+    done
 }
 
 run_gate() {
-    local gate="$1" kind="$2" command="$3" reason="$4"
-    local log="${PLAN_DIR}/logs/$(printf '%s' "${gate}" | tr ':' '_').log"
-    local status exit_code note duration
+    local idx="$1" gate="$2" kind="$3" package="$4" compile_group="$5" test_threads="$6" command="$7" reason="$8" lane="$9"
+    local safe_gate
+    safe_gate="$(printf '%s' "${gate}" | tr ':' '_')"
+    local log="${PLAN_DIR}/logs/${safe_gate}.log"
+    local result_file="${RESULTS_DIR}/${idx}_${safe_gate}.tsv"
+    local phase_file="${PHASES_DIR}/${idx}_${safe_gate}.tsv"
+    local status exit_code note duration skip_reason
 
     # Un gate que no se puede ejecutar NO es un gate que ha pasado: se
-    # declara NOT_RUN, con el motivo, y el informe lo dirá.
+    # declara NOT_RUN, con el motivo, y el informe lo dira.
     note=""
     case "${kind}" in
         openapi)
             if [ ! -f "${GIT_ROOT}/scripts/check-openapi.sh" ]; then
-                record "${gate}" "NOT_RUN" 0 0 "falta scripts/check-openapi.sh"
+                write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 0 "falta scripts/check-openapi.sh"
                 printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "falta scripts/check-openapi.sh"
-                return
+                return 0
             fi
             ;;
         compose)
             if [ ! -f "${GIT_ROOT}/scripts/compose-smoke.sh" ]; then
-                record "${gate}" "NOT_RUN" 0 0 "falta scripts/compose-smoke.sh"
+                write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 0 "falta scripts/compose-smoke.sh"
                 printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "falta scripts/compose-smoke.sh"
-                return
+                return 0
             fi
             ;;
         helm)
             if [ ! -f "${GIT_ROOT}/scripts/test-helm-chart.sh" ]; then
-                record "${gate}" "NOT_RUN" 0 0 "falta scripts/test-helm-chart.sh"
+                write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 0 "falta scripts/test-helm-chart.sh"
                 printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "falta scripts/test-helm-chart.sh"
-                return
+                return 0
             fi
             ;;
         frontend)
             if [ ! -f "${GIT_ROOT}/frontend/package.json" ]; then
-                record "${gate}" "NOT_RUN" 0 0 "no hay frontend/package.json"
+                write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 0 "no hay frontend/package.json"
                 printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "no hay frontend/package.json"
-                return
+                return 0
             fi
             if [ ! -d "${GIT_ROOT}/frontend/node_modules" ]; then
-                record "${gate}" "NOT_RUN" 0 0 "las dependencias del frontend no estan instaladas (npm ci)"
+                write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 0 "las dependencias del frontend no estan instaladas (npm ci)"
                 printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "las dependencias del frontend no estan instaladas (npm ci)"
-                return
+                return 0
             fi
             ;;
     esac
 
-    echo "── ${gate} ──"
+    echo "── ${gate} [${lane}] ──"
     echo "  porque ${reason}"
     echo "  ${command}"
 
-    # The phases of a gate. A package test gate is measured in three steps
-    # so compile, link and execution are separate numbers (HSP-290):
-    #   compile    `cargo check --tests`: front-end work, no codegen
-    #   link       `cargo test --no-run`: codegen and linking of the test
-    #              binaries (the artifacts), reusing nothing from `check`
-    #   execution  `cargo test`: artifacts are fresh, so this is run time
-    #              (doctests are compiled by rustdoc here, and counted here)
-    # Every other gate is a single step classified by its kind.
     duration=0
     exit_code=0
-    if [ "${kind}" = "test" ] && [ "${command#cargo test}" != "${command}" ]; then
+    status=""
+
+    if [ "${compile_group}" != "-" ]; then
+        # Precompiled via compile_plan: never re-run `cargo check` or
+        # `cargo test --no-run` per gate. Fail closed if the compile_plan failed.
+        local safe_group status_file cp_status cp_exit cp_ms cp_log exec_command
+        safe_group="$(sanitize_key "${compile_group}")"
+        status_file="${COMPILE_STATUS_DIR}/${safe_group}.tsv"
+        cp_status="FAIL"
+        cp_exit=1
+        cp_ms=0
+        cp_log=""
+        if [ -f "${status_file}" ]; then
+            IFS=$'\x1f' read -r cp_status cp_exit cp_ms cp_log < "${status_file}"
+        fi
+
+        if [ "${cp_status}" != "PASS" ]; then
+            if [ -n "${cp_log}" ] && [ -f "${cp_log}" ]; then
+                cp "${cp_log}" "${log}"
+            else
+                printf 'compile_plan:%s failed before gate execution\n' "${compile_group}" > "${log}"
+            fi
+            append_phase_file "${phase_file}" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+            status="FAIL"
+            exit_code="${cp_exit:-1}"
+            duration=0
+            note="fallo en compile_plan:${compile_group} (codigo de salida ${exit_code}); log: ${log}"
+        else
+            exec_command="${command}"
+            if [ "${lane}" = "serial_exclusive" ] && [ "${test_threads}" = "1" ] \
+                && [ "${exec_command#cargo test }" != "${exec_command}" ] \
+                && [[ "${exec_command}" != *"--test-threads"* ]]; then
+                if [[ "${exec_command}" == *" -- "* ]]; then
+                    exec_command="${exec_command} --test-threads=1"
+                else
+                    exec_command="${exec_command} -- --test-threads=1"
+                fi
+            fi
+
+            run_step "${exec_command}" "${log}"
+            exit_code="${STEP_EXIT}"
+            duration="${STEP_MS}"
+
+            if [ "${exit_code}" -eq 0 ]; then
+                if skip_reason="$(detect_skip_only_log "${log}")"; then
+                    status="NOT_RUN"
+                    note="${skip_reason}; log: ${log}"
+                    append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
+                        "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+                else
+                    status="PASS"
+                    note="log: ${log}"
+                    append_phase_file "${phase_file}" "${gate}" execution PASS \
+                        "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+                fi
+            elif [ "${exit_code}" -eq 77 ]; then
+                status="NOT_RUN"
+                note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
+                note="${note}; log: ${log}"
+                append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
+                    "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+            else
+                status="FAIL"
+                note="codigo de salida ${exit_code}; log: ${log}"
+                append_phase_file "${phase_file}" "${gate}" execution FAIL \
+                    "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+            fi
+        fi
+    elif [ "${kind}" = "test" ] && [ "${command#cargo test}" != "${command}" ]; then
+        # Legacy fallback when a plan has no compile_plan coverage for this test gate:
+        # measure compile (`cargo check`), link (`cargo test --no-run`), and execution apart.
         local rest="${command#cargo test}"
         local compile_log="${log%.log}.compile.log"
         local link_log="${log%.log}.link.log"
 
         run_step "cargo check${rest} --tests" "${compile_log}"
-        record_phase "${gate}" compile "$([ "${STEP_EXIT}" -eq 0 ] && echo PASS || echo FAIL)" \
+        append_phase_file "${phase_file}" "${gate}" compile "$([ "${STEP_EXIT}" -eq 0 ] && echo PASS || echo FAIL)" \
             "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
         duration=$(( duration + STEP_MS ))
         exit_code="${STEP_EXIT}"
         if [ "${exit_code}" -ne 0 ]; then
             cp "${compile_log}" "${log}"
-            record_phase "${gate}" link NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
-            record_phase "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+            append_phase_file "${phase_file}" "${gate}" link NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+            append_phase_file "${phase_file}" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
         else
             run_step "cargo test${rest} --no-run" "${link_log}"
-            record_phase "${gate}" link "$([ "${STEP_EXIT}" -eq 0 ] && echo PASS || echo FAIL)" \
+            append_phase_file "${phase_file}" "${gate}" link "$([ "${STEP_EXIT}" -eq 0 ] && echo PASS || echo FAIL)" \
                 "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
             duration=$(( duration + STEP_MS ))
             exit_code="${STEP_EXIT}"
             if [ "${exit_code}" -ne 0 ]; then
                 cp "${link_log}" "${log}"
-                record_phase "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+                append_phase_file "${phase_file}" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
             else
                 run_step "${command}" "${log}"
-                record_phase "${gate}" execution "$([ "${STEP_EXIT}" -eq 0 ] && echo PASS || echo FAIL)" \
-                    "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
                 duration=$(( duration + STEP_MS ))
                 exit_code="${STEP_EXIT}"
+                if [ "${exit_code}" -eq 0 ]; then
+                    if skip_reason="$(detect_skip_only_log "${log}")"; then
+                        status="NOT_RUN"
+                        note="${skip_reason}; log: ${log}"
+                        append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
+                            "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+                    else
+                        status="PASS"
+                        note="log: ${log}"
+                        append_phase_file "${phase_file}" "${gate}" execution PASS \
+                            "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+                    fi
+                elif [ "${exit_code}" -eq 77 ]; then
+                    status="NOT_RUN"
+                    note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
+                    note="${note}; log: ${log}"
+                    append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
+                        "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+                else
+                    append_phase_file "${phase_file}" "${gate}" execution FAIL \
+                        "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+                fi
             fi
         fi
     else
@@ -366,29 +668,38 @@ run_gate() {
         exit_code="${STEP_EXIT}"
         duration="${STEP_MS}"
         if [ "${exit_code}" -eq 0 ]; then
-            record_phase "${gate}" "${phase}" PASS "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
-        elif { [ "${kind}" = "compose" ] || [ "${kind}" = "helm" ]; } && [ "${exit_code}" -eq 77 ]; then
-            record_phase "${gate}" "${phase}" NOT_RUN "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+            status="PASS"
+            note="log: ${log}"
+            append_phase_file "${phase_file}" "${gate}" "${phase}" PASS "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+        elif [ "${exit_code}" -eq 77 ]; then
+            # Un gate que sale con 77 declara que no pudo verificar nada:
+            # NOT_RUN, nunca PASS (HSP-273).
+            status="NOT_RUN"
+            note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
+            note="${note}; log: ${log}"
+            append_phase_file "${phase_file}" "${gate}" "${phase}" NOT_RUN "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
         else
-            record_phase "${gate}" "${phase}" FAIL "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+            status="FAIL"
+            note="codigo de salida ${exit_code}; log: ${log}"
+            append_phase_file "${phase_file}" "${gate}" "${phase}" FAIL "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
         fi
     fi
 
-    if [ "${exit_code}" -eq 0 ]; then
-        status="PASS"
-        note="log: ${log}"
-    elif { [ "${kind}" = "compose" ] || [ "${kind}" = "helm" ]; } && [ "${exit_code}" -eq 77 ]; then
-        # El smoke devuelve 77 cuando no hay runtime, proveedor compose o
-        # imagen: no ha verificado nada, y eso NO es un PASS (HSP-273).
-        status="NOT_RUN"
-        note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el smoke salio con 77")"
-        note="${note}; log: ${log}"
-    else
-        status="FAIL"
-        note="codigo de salida ${exit_code}; log: ${log}"
+    if [ -z "${status}" ]; then
+        if [ "${exit_code}" -eq 0 ]; then
+            status="PASS"
+            note="log: ${log}"
+        elif [ "${exit_code}" -eq 77 ]; then
+            status="NOT_RUN"
+            note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
+            note="${note}; log: ${log}"
+        else
+            status="FAIL"
+            note="codigo de salida ${exit_code}; log: ${log}"
+        fi
     fi
 
-    record "${gate}" "${status}" "${duration}" "${exit_code}" "${note}"
+    write_result_file "${result_file}" "${gate}" "${status}" "${duration}" "${exit_code}" "${note}"
     printf '  %-28s %-8s %s ms\n' "${gate}" "${status}" "${duration}"
     if [ "${status}" = "NOT_RUN" ]; then
         echo "  ${note}" >&2
@@ -399,17 +710,137 @@ run_gate() {
     fi
 }
 
+# Phase 2: execute isolated gates with bounded parallelism (MAX_JOBS).
+# Each worker writes exclusively to its own per-gate result/phase/log/output files
+# so concurrent workers never contend on shared TSV files.
+run_parallel_lane() {
+    local -a rows=()
+    local row
+    while IFS= read -r row; do
+        [ -n "${row}" ] || continue
+        rows+=("${row}")
+    done < "${SCHEDULE_DIR}/parallel_isolated.tsv"
+
+    if [ "${#rows[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    echo "── lane: parallel_isolated (max ${MAX_JOBS} jobs) ──"
+    local -a active_pids=()
+    local -a all_pids=()
+    local -a worker_gates=()
+    local -a worker_results=()
+    local -a worker_outs=()
+    local -a worker_errs=()
+    local idx gate kind package compile_group test_threads command reason safe_gate out_file err_file res_file pid p
+    local -a next_pids=()
+
+    for row in "${rows[@]}"; do
+        IFS=$'\x1f' read -r idx gate kind package compile_group test_threads command reason <<< "${row}"
+        safe_gate="$(printf '%s' "${gate}" | tr ':' '_')"
+        out_file="${OUTPUT_DIR}/${idx}_${safe_gate}.out"
+        err_file="${OUTPUT_DIR}/${idx}_${safe_gate}.err"
+        res_file="${RESULTS_DIR}/${idx}_${safe_gate}.tsv"
+
+        while [ "${#active_pids[@]}" -ge "${MAX_JOBS}" ]; do
+            wait -n 2>/dev/null || true
+            next_pids=()
+            for p in "${active_pids[@]}"; do
+                if kill -0 "${p}" 2>/dev/null; then
+                    next_pids+=("${p}")
+                fi
+            done
+            active_pids=("${next_pids[@]}")
+            if [ "${#active_pids[@]}" -ge "${MAX_JOBS}" ]; then
+                wait "${active_pids[0]}" 2>/dev/null || true
+                active_pids=("${active_pids[@]:1}")
+            fi
+        done
+
+        (
+            run_gate "${idx}" "${gate}" "${kind}" "${package}" "${compile_group}" \
+                "${test_threads}" "${command}" "${reason}" "parallel_isolated"
+        ) < /dev/null > "${out_file}" 2> "${err_file}" &
+        pid=$!
+        active_pids+=("${pid}")
+        all_pids+=("${pid}")
+        worker_gates+=("${gate}")
+        worker_results+=("${res_file}")
+        worker_outs+=("${out_file}")
+        worker_errs+=("${err_file}")
+    done
+
+    local i worker_rc
+    for i in "${!all_pids[@]}"; do
+        worker_rc=0
+        wait "${all_pids[$i]}" || worker_rc=$?
+        if [ -s "${worker_outs[$i]}" ]; then
+            cat "${worker_outs[$i]}"
+        fi
+        if [ -s "${worker_errs[$i]}" ]; then
+            cat "${worker_errs[$i]}" >&2
+        fi
+        # Fail-closed guard if a background worker died before writing its result.
+        if [ ! -s "${worker_results[$i]}" ]; then
+            write_result_file "${worker_results[$i]}" "${worker_gates[$i]}" "FAIL" 0 "${worker_rc:-1}" \
+                "worker paralelo termino inesperadamente (codigo ${worker_rc:-1})"
+        fi
+    done
+}
+
+# Phase 3: execute exclusive gates strictly serially (1 at a time).
+run_serial_lane() {
+    local -a rows=()
+    local row
+    while IFS= read -r row; do
+        [ -n "${row}" ] || continue
+        rows+=("${row}")
+    done < "${SCHEDULE_DIR}/serial_exclusive.tsv"
+
+    if [ "${#rows[@]}" -eq 0 ]; then
+        return 0
+    fi
+
+    echo "── lane: serial_exclusive (1 a la vez) ──"
+    local idx gate kind package compile_group test_threads command reason
+    for row in "${rows[@]}"; do
+        IFS=$'\x1f' read -r idx gate kind package compile_group test_threads command reason <<< "${row}"
+        run_gate "${idx}" "${gate}" "${kind}" "${package}" "${compile_group}" \
+            "${test_threads}" "${command}" "${reason}" "serial_exclusive"
+    done
+}
+
+consolidate_tsv_dir() {
+    local src_dir="$1" dest_file="$2"
+    : > "${dest_file}"
+    local -a files=()
+    local file
+    while IFS= read -r file; do
+        [ -n "${file}" ] || continue
+        files+=("${file}")
+    done < <(LC_ALL=C find "${src_dir}" -maxdepth 1 -type f -name '*.tsv' | LC_ALL=C sort)
+    if [ "${#files[@]}" -gt 0 ]; then
+        cat "${files[@]}" > "${dest_file}"
+    fi
+}
+
 echo "── ejecucion ──"
-while IFS=$'\t' read -r gate kind package command reason; do
-    [ -n "${gate}" ] || continue
-    run_gate "${gate}" "${kind}" "${command}" "${reason}"
-done < "${PLAN_DIR}/plan.tsv"
+RUN_START_MS="$(now_ms)"
+run_compile_plan
+run_parallel_lane
+run_serial_lane
+RUN_END_MS="$(now_ms)"
+WALL_DURATION_MS=$(( RUN_END_MS - RUN_START_MS ))
+
+consolidate_tsv_dir "${RESULTS_DIR}" "${RESULTS}"
+consolidate_tsv_dir "${PHASES_DIR}" "${PHASES}"
 
 report_rc=0
 python3 "${PLANNER}" report \
     --plan "${PLAN_DIR}/plan.json" \
     --results "${RESULTS}" \
     --phases "${PHASES}" \
+    --wall-duration-ms "${WALL_DURATION_MS}" \
     --out "${REPORT_PATH}" \
     --mode run \
     --limits "${LIMITS}" || report_rc=$?
@@ -423,7 +854,7 @@ if [ -f "${SCRIPT_DIR}/test-cost-history.py" ]; then
     INPUTS_DIR="${HISTORY_DIR}/inputs"
     if mkdir -p "${INPUTS_DIR}/logs" \
         && cp "${REPORT_PATH}" "${INPUTS_DIR}/report.json" \
-        && { find "${INPUTS_DIR}/logs" -type f -name '*.log' -delete; cp "${PLAN_DIR}"/logs/*.log "${INPUTS_DIR}/logs/"; } \
+        && { find "${INPUTS_DIR}/logs" -type f -name '*.log' -delete; find "${PLAN_DIR}/logs" -maxdepth 1 -type f -name '*.log' -exec cp -t "${INPUTS_DIR}/logs/" {} +; } \
         && python3 "${SCRIPT_DIR}/test-cost-history.py" record \
             --source-type test-affected \
             --input "${INPUTS_DIR}/report.json" \
