@@ -62,6 +62,54 @@ fn the_target(uri: &OriginalUri) -> Result<path::RawTarget, RawApiError> {
     path::the_target(uri.path()).map_err(|error| RawApiError::BadRequest(error.message()))
 }
 
+/// The headers of a request, with a `Basic` credential translated to the
+/// bearer token it carries.
+///
+/// Some installers talk to a registry through `netrc` (`curl --netrc`,
+/// `mise`): they can only send `Authorization: Basic`, with the credential
+/// in the **password** field. The credential itself is the same bearer
+/// token the API takes everywhere else; only its transport is different.
+/// This translation lives on the raw surface and nowhere else: no other
+/// surface changes its contract, and the credential is **checked exactly
+/// the same** — it is the same verifier, the same Cedar decision and the
+/// same audit trail.
+///
+/// A `Basic` header that cannot be decoded, or one whose password is
+/// empty, travels untouched: the authenticator answers it with a `401`,
+/// as it answers any credential it does not understand. Nothing here
+/// turns a broken credential into an absent one.
+fn the_compatible_headers(headers: &HeaderMap) -> HeaderMap {
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return headers.clone();
+    };
+    let Some(encoded) = value
+        .strip_prefix("Basic ")
+        .or_else(|| value.strip_prefix("basic "))
+    else {
+        return headers.clone();
+    };
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let Some((_, token)) = decoded.as_deref().and_then(|text| text.split_once(':')) else {
+        return headers.clone();
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        return headers.clone();
+    }
+    let mut compatible = headers.clone();
+    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+        compatible.insert(header::AUTHORIZATION, value);
+    }
+    compatible
+}
+
 /// The repository, in the verified account.
 ///
 /// The account comes from the principal: a repository of another account does not
@@ -153,9 +201,17 @@ pub async fn publish(
 ) -> Result<Response, RawApiError> {
     // The identity comes through one of two doors: the short credential of a
     // trusted publisher (OIDC exchange, HSP-152) or the user credential of
-    // always. Each verifier only sees the credentials of its kind.
+    // always. Each verifier only sees the credentials of its kind. A
+    // `netrc` client brings its credential as a `Basic` password; the
+    // translation above turns it into the bearer token it is.
     let correlation = correlation_id(&headers, &state.identity);
-    let (context, by_publisher) = the_publish_context(&state, &headers, &uri, &correlation).await?;
+    let (context, by_publisher) = the_publish_context(
+        &state,
+        &the_compatible_headers(&headers),
+        &uri,
+        &correlation,
+    )
+    .await?;
     let target = the_target(&uri)?;
     let repository = the_repository(&state, &context, &target.repository).await?;
     // The credential of a publisher IS its grant (the registry record an
@@ -387,6 +443,7 @@ pub async fn provenance(
     axum::extract::Query(query): axum::extract::Query<ProvenanceQuery>,
     headers: HeaderMap,
 ) -> Result<Response, RawApiError> {
+    let headers = the_compatible_headers(&headers);
     let context = the_context(&state, &headers).await?;
     // The path is validated with the same rules as the content's.
     let target = path::the_target(&format!("/repository/{}/{}", query.repository, query.path))
@@ -507,6 +564,7 @@ pub async fn delete(
     headers: HeaderMap,
 ) -> Result<Response, RawApiError> {
     let correlation = correlation_id(&headers, &state.identity);
+    let headers = the_compatible_headers(&headers);
     let context = the_context(&state, &headers).await?;
     let target = the_target(&uri)?;
     let repository = the_repository(&state, &context, &target.repository).await?;
@@ -713,6 +771,9 @@ async fn the_content(
     headers: HeaderMap,
     head: bool,
 ) -> Result<(Response, String), RawApiError> {
+    // A `netrc` client cannot name a scheme: its `Basic` password is the
+    // bearer token, and it is checked as one.
+    let headers = the_compatible_headers(&headers);
     let context = the_context(&state, &headers).await?;
     let correlation = correlation_id(&headers, &state.identity);
     // The trail says what happened, **also** when what happened is that
@@ -797,6 +858,22 @@ async fn the_content_of(
         if let Some(response) = derived {
             return Ok((response, correlation));
         }
+    }
+    // The version list a `mise` installer discovers releases through is
+    // **derived** from what is committed, not kept: it cannot name a
+    // version whose files were never published.
+    if let Some(response) = the_mise_version_list(
+        state,
+        context,
+        &repository,
+        &target.asset_path,
+        headers,
+        head,
+        &correlation,
+    )
+    .await?
+    {
+        return Ok((response, correlation));
     }
     let Resolved {
         asset,
@@ -960,6 +1037,165 @@ fn declared_digest(headers: &HeaderMap) -> Result<Option<ContentDigest>, RawApiE
         ));
     }
     Ok(Some(digest))
+}
+
+// ---------------------------------------------------------------------------
+// The version list of an internal binary release (`mise` http backend)
+// ---------------------------------------------------------------------------
+
+/// The file that names the versions of a released tool.
+///
+/// The convention of a release: `{tool-directory}/versions.txt`. An
+/// installer (`mise` and its `http` backend) reads that list to discover
+/// the versions it can install.
+const MISE_VERSION_LIST_FILE: &str = "versions.txt";
+
+/// The version list of a released tool, **derived** from what is committed.
+///
+/// Every asset under `{tool-directory}/` that lives **inside** a version
+/// directory names that version: publishing
+/// `mytool/1.0.0/mytool-1.0.0-linux-x64.tar.gz` is what makes `1.0.0`
+/// appear in `mytool/versions.txt`. The list is a projection, and so it
+/// cannot lie the way a kept index can: it cannot precede the files it
+/// lists, it cannot outlive them, and it does not name a version whose
+/// digests the trust gate does not serve.
+///
+/// An asset published **at** the `versions.txt` path wins: the derivation
+/// only serves what the publisher did not publish explicitly. And the
+/// projection is served by **hosted raw** repositories only: a proxy has
+/// an upstream to answer for its versions, and a group composes what its
+/// members serve.
+///
+/// `Ok(None)` says the path is not a derived list: the normal flow
+/// answers, and a path that holds nothing keeps saying `404`.
+async fn the_mise_version_list(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    asset_path: &str,
+    headers: &HeaderMap,
+    head: bool,
+    correlation: &str,
+) -> Result<Option<Response>, RawApiError> {
+    if repository.format != RepositoryFormat::Raw || repository.mode != RepositoryMode::Hosted {
+        return Ok(None);
+    }
+    let Some((tool_directory, file)) = asset_path.rsplit_once('/') else {
+        return Ok(None);
+    };
+    if file != MISE_VERSION_LIST_FILE || tool_directory.is_empty() {
+        return Ok(None);
+    }
+    // An asset published at the path wins: the projection is only asked
+    // when the publisher did not put its own list there.
+    if the_current_asset(state, context, &repository.repo_key, asset_path)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let (reader, _) = the_catalog(state)?;
+    let assets = reader
+        .assets_under(
+            context.account().as_str(),
+            &repository.repo_key,
+            &format!("{tool_directory}/"),
+        )
+        .await
+        .map_err(|error| match error {
+            CatalogError::Denied { .. } => RawApiError::Forbidden,
+            _ => RawApiError::Unavailable,
+        })?;
+    // The trust gate decides which digests may be served, and so which
+    // versions may be named: a version whose files are quarantined is not
+    // listed, and the installer cannot resolve what is not listed.
+    let servable = crate::trust::servable(state, context.account().as_str(), repository)
+        .await
+        .map_err(the_admission_error)?;
+    let mut versions: Vec<String> = assets
+        .into_iter()
+        .filter(|asset| {
+            servable
+                .as_ref()
+                .is_none_or(|served| served.contains(&asset.digest.value))
+        })
+        .filter_map(|asset| the_version_segment(tool_directory, &asset.asset_path))
+        .collect();
+    versions.sort_unstable_by_key(|version| natural(version));
+    versions.dedup();
+    if versions.is_empty() {
+        return Ok(None);
+    }
+    let mut body = String::new();
+    for version in &versions {
+        body.push_str(version);
+        body.push('\n');
+    }
+    Ok(Some(serve_system_bytes(
+        body.into_bytes(),
+        "text/plain; charset=utf-8",
+        headers,
+        head,
+        correlation,
+    )?))
+}
+
+/// The version an asset names, if it names one.
+///
+/// The convention: the asset lives at `{tool-directory}/{version}/{file}`
+/// — inside the directory of its version. An asset sitting directly under
+/// the tool directory names no version, and neither does the list itself.
+fn the_version_segment(tool_directory: &str, asset_path: &str) -> Option<String> {
+    let rest = asset_path.strip_prefix(tool_directory)?.strip_prefix('/')?;
+    let (version, file) = rest.split_once('/')?;
+    if version.is_empty() || file.is_empty() {
+        return None;
+    }
+    Some(version.to_string())
+}
+
+/// The key that orders versions the way a person reads them: `1.10`
+/// comes after `1.9`, and what is not a number is compared as text.
+///
+/// The installer sorts on its own; this order is for whoever reads the
+/// list with their eyes. It is deterministic, which is what a document
+/// that names the releases of a tool owes.
+fn natural(version: &str) -> Vec<(bool, u64, String)> {
+    let mut key = Vec::new();
+    let mut chunk = String::new();
+    let mut chunk_has_digits = false;
+    let mut flush = |chunk: &mut String, has_digits: &mut bool| {
+        if chunk.is_empty() {
+            return;
+        }
+        let number = if *has_digits {
+            chunk.parse::<u64>().ok()
+        } else {
+            None
+        };
+        key.push(match number {
+            Some(number) => (true, number, String::new()),
+            None => (false, 0, std::mem::take(chunk)),
+        });
+        chunk.clear();
+        *has_digits = false;
+    };
+    for character in version.chars() {
+        if character.is_ascii_digit() {
+            if !chunk_has_digits && !chunk.is_empty() {
+                flush(&mut chunk, &mut chunk_has_digits);
+            }
+            chunk_has_digits = true;
+            chunk.push(character);
+        } else {
+            if chunk_has_digits {
+                flush(&mut chunk, &mut chunk_has_digits);
+            }
+            chunk.push(character);
+        }
+    }
+    flush(&mut chunk, &mut chunk_has_digits);
+    key
 }
 
 // ---------------------------------------------------------------------------
