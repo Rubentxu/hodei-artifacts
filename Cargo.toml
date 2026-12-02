@@ -295,6 +295,9 @@ base64 = { workspace = true }
 # trusts it for the rest of the host.
 reqwest = { workspace = true }
 bytes = { workspace = true }
+# El Chart.yaml de un chart clasico se lee en la publicacion y en el indice
+# derivado: es el unico documento YAML que la superficie helm interpreta.
+serde_yaml = "0.9"
 
 # Testing utilities
 tempfile = { workspace = true }

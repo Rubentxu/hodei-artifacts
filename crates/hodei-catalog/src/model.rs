@@ -52,11 +52,14 @@ pub enum RepositoryFormat {
     NuGet,
     /// Go Modules, with the GOPROXY protocol.
     Go,
-    /// Helm classic chart index repository (`index.yaml`), declared in the
-    /// catalog vocabulary only and **not served** by this release.
+    /// Helm classic chart index repository (`index.yaml`).
     ///
-    /// Helm charts are served over the OCI distribution surface (`oci`,
-    /// `helm push` / `helm pull`), not as a classic Helm chart repository.
+    /// The served modality is the hosted one: `helm repo add` / `helm repo
+    /// update` / `helm pull` read a derived `index.yaml`, and charts are
+    /// published through Hodei's publication API (there is no classic
+    /// `helm push`). Helm charts over OCI keep riding the `oci` surface
+    /// (`helm push` / `helm pull` with `oci://`), which is a different
+    /// dialect announced apart.
     Helm,
     /// APT, with indexes and signatures.
     Apt,
@@ -166,9 +169,12 @@ impl RepositoryFormat {
     ///   origin) and `hosted` (private module registry); `group` is refused.
     /// - `conan` and `galaxy` serve `hosted` only; `proxy` and `group` are
     ///   refused until proven with real clients.
-    /// - `helm` (classic chart index) and `hf` (operator-seeded read-only hub)
-    ///   serve no creatable repository modality (`&[]`) and are refused on
-    ///   creation. Helm charts are served over `oci` (`helm-oci`).
+    /// - `helm` (classic chart index) serves `hosted` only: the index and the
+    ///   charts are read by the real `helm` client, and the publication is
+    ///   Hodei's own, not a classic `helm push`. `proxy` and `group` are
+    ///   refused until proven with a real client.
+    /// - `hf` (operator-seeded read-only hub) serves no creatable repository
+    ///   modality (`&[]`) and is refused on creation.
     ///
     /// Note that whether a served modality is accredited with a real native
     /// client or only by protocol-level suites is tracked separately in
@@ -233,7 +239,11 @@ impl RepositoryFormat {
             // group either. Reading the seeded content exists and is
             // proven with a real client, but it is not a modality.
             RepositoryFormat::Hf => &[],
-            RepositoryFormat::Helm => &[],
+            // Helm classic serves the hosted one: the `index.yaml` and the
+            // charts are derived from what is published, and the publication
+            // is Hodei's own. The proxy and the group wait for real-client
+            // validation, as conan and galaxy do.
+            RepositoryFormat::Helm => &[RepositoryMode::Hosted],
         }
     }
 
@@ -254,9 +264,10 @@ impl RepositoryFormat {
     /// example, Terraform `hosted` speaks the private module registry dialect
     /// (`terraform-module-registry`) while Terraform `proxy` speaks the
     /// provider network mirror dialect (`terraform-provider-network-mirror`),
-    /// neither of which is a provider origin registry; classic Helm indexes
-    /// (`helm`) are explicitly unsupported because Helm charts ride on
-    /// `oci-distribution`; and `hf` is a read-only seeded hub dialect rather
+    /// neither of which is a provider origin registry; the classic Helm
+    /// hosted dialect (`helm-classic-index`) is served apart from
+    /// `oci-distribution`, the dialect the `helm push`/`pull` OCI client
+    /// speaks; and `hf` is a read-only seeded hub dialect rather
     /// than a hosted or proxy repository modality.
     pub fn dialect_for(&self, mode: RepositoryMode) -> &'static str {
         if !self.supports(&mode) {
@@ -283,6 +294,7 @@ impl RepositoryFormat {
             }
             (RepositoryFormat::Conan, RepositoryMode::Hosted) => "conan-v2",
             (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => "ansible-galaxy-v3",
+            (RepositoryFormat::Helm, RepositoryMode::Hosted) => "helm-classic-index",
             _ => "unsupported",
         }
     }
@@ -308,14 +320,16 @@ impl RepositoryFormat {
             RepositoryFormat::Terraform,
             RepositoryFormat::Conan,
             RepositoryFormat::Galaxy,
+            RepositoryFormat::Helm,
         ]
     }
 
     /// The formats this release declares, whether it serves them or not.
     ///
     /// A format can be part of the vocabulary of the registry —it parses,
-    /// it has a name on the wire— without a surface that serves it: helm
-    /// is declared, and no helm repository can be created yet. A client
+    /// it has a name on the wire— without serving every modality: `hf` is
+    /// declared and no `hf` repository can be created yet, and the declared
+    /// formats that do serve a modality refuse the ones they do not. A client
     /// that builds a matrix of what exists and what is refused walks this
     /// list, and the refusal of a declared but unserved combination is an
     /// answer, not a failure: the registry knows the name and says no.
@@ -1022,11 +1036,19 @@ mod tests {
             "unsupported"
         );
         for &mode in RepositoryMode::all() {
-            assert_eq!(
-                RepositoryFormat::Helm.dialect_for(mode),
-                "helm-classic-unsupported"
-            );
-            assert!(!RepositoryFormat::Helm.supports(&mode));
+            if mode == RepositoryMode::Hosted {
+                assert_eq!(
+                    RepositoryFormat::Helm.dialect_for(mode),
+                    "helm-classic-index"
+                );
+                assert!(RepositoryFormat::Helm.supports(&mode));
+            } else {
+                assert_eq!(
+                    RepositoryFormat::Helm.dialect_for(mode),
+                    "helm-classic-unsupported"
+                );
+                assert!(!RepositoryFormat::Helm.supports(&mode));
+            }
             assert_eq!(
                 RepositoryFormat::Hf.dialect_for(mode),
                 "hf-hub-seeded-readonly"

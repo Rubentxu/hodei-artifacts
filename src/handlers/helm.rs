@@ -1,0 +1,1407 @@
+//! The **helm classic** surface: `helm repo add` / `helm repo update` /
+//! `helm pull` against a hosted classic chart repository.
+//!
+//! Lives at `/helm/{repository}/...` and speaks the classic chart repository
+//! dialect: the client reads a derived `index.yaml` and downloads the chart
+//! archives and their provenance files at the paths the index names. There
+//! is **no classic `helm push`**: the charts are published through Hodei's
+//! publication API, a `PUT` of the `.tgz` (and its optional `.prov`) on this
+//! same surface, guarded by the same write gate as every other publication
+//! ([`crate::publication`]). Helm charts over OCI ride the `oci` surface and
+//! are a different dialect announced apart.
+//!
+//! The `index.yaml` is **derived, never stored**: each read walks the
+//! committed chart assets, reads their `Chart.yaml` out of the archive in
+//! the CAS, and renders the document from what is actually there. An asset
+//! whose bytes cannot be read or parsed is skipped, never announced: a
+//! concurrent publication or a failed write can never leave the index
+//! promising a path whose content is missing.
+//!
+//! Each chart leaves **one immutable asset** in the catalog at the path the
+//! client downloads (`charts/{name}-{version}.tgz` by convention, any
+//! directory-less path the publisher chose), and its provenance file leaves
+//! **one more** at `{path}.prov`. The archive's own `Chart.yaml` must agree
+//! with the coordinates of its file name, and a `.prov` must carry the
+//! `sha256` of the chart it signs: the index's `digest` field and the
+//! provenance file the client verifies are two views of the same committed
+//! bytes.
+
+use axum::{
+    body::Body,
+    extract::{OriginalUri, State},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use base64::Engine as _;
+use hodei_catalog::{PackageCoordinates, RepositoryDescriptor, RepositoryFormat};
+use serde_json::json;
+
+use super::raw::{
+    RawApiError, apply_cache_headers, apply_common_headers, the_admission_error, the_blob_error,
+    the_catalog, the_content_store, the_context, the_current_asset, the_publication_error,
+    the_repository_in, the_resolved_asset, write_the_content,
+};
+use crate::app_state::AppState;
+use crate::audit::AuditResult;
+use crate::handlers::{correlation_id, record_audit};
+use crate::publication::{ImmutableAssetPublication, publish_immutable_idempotent};
+use crate::raw::conditional;
+
+/// The index document the classic client reads.
+const INDEX_PATH: &str = "index.yaml";
+
+/// How much of an archive this surface inflates to find the `Chart.yaml`.
+///
+/// A chart is a source tree, and the metadata lives at its root: the walker
+/// never needs more than this, no matter the size of what the client
+/// downloads later.
+const MAX_CHART_INSPECTION_BYTES: usize = 16 * 1024 * 1024;
+
+/// What happens to a request that cannot be served.
+#[derive(Debug)]
+pub enum Failure {
+    /// An error from the shared surface.
+    Raw(RawApiError),
+    /// A status and a reason.
+    Plain(StatusCode, String),
+}
+
+impl From<RawApiError> for Failure {
+    fn from(error: RawApiError) -> Self {
+        Self::Raw(error)
+    }
+}
+
+impl Failure {
+    fn plain(status: StatusCode, reason: impl Into<String>) -> Self {
+        Self::Plain(status, reason.into())
+    }
+}
+
+impl IntoResponse for Failure {
+    fn into_response(self) -> Response {
+        let (status, message) = match self {
+            Self::Raw(error) => error.the_verdict(),
+            Self::Plain(status, message) => (status, message),
+        };
+        let mut response = (status, axum::Json(json!({ "error": message }))).into_response();
+        if status == StatusCode::UNAUTHORIZED {
+            response
+                .headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        }
+        response
+    }
+}
+
+/// The `helm` client authenticates with Basic from its repository
+/// credentials, and the credential goes in the password: the user is
+/// informative. The shared surface only speaks Bearer, so the header is
+/// normalized here, just as the `go` channel does with the `.netrc` token.
+fn normalize_authorization(headers: &mut HeaderMap) {
+    let encoded = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| {
+            value
+                .strip_prefix("Basic ")
+                .or_else(|| value.strip_prefix("basic "))
+                .map(str::to_string)
+        })
+        .and_then(|value| {
+            base64::engine::general_purpose::STANDARD
+                .decode(value.trim())
+                .ok()
+        })
+        .and_then(|decoded| String::from_utf8(decoded).ok())
+        .and_then(|decoded| {
+            decoded
+                .split_once(':')
+                .filter(|(_, password)| !password.is_empty())
+                .map(|(_, password)| password.to_string())
+        });
+    if let Some(token) = encoded
+        && let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}"))
+    {
+        headers.insert(header::AUTHORIZATION, value);
+    }
+}
+
+/// The rest of the path of `/helm/{repository}/{rest}`, undecoded: the
+/// classic client escapes nothing by itself, and a `%2f` must not open paths.
+fn the_split(uri: &OriginalUri) -> Result<(String, String), Failure> {
+    let rest = uri
+        .path()
+        .strip_prefix("/helm/")
+        .ok_or(RawApiError::NotFound)?;
+    let (repository, rest) = rest.split_once('/').ok_or(RawApiError::NotFound)?;
+    if !crate::raw::path::valid_repository_name(repository) || rest.is_empty() {
+        return Err(RawApiError::NotFound.into());
+    }
+    Ok((repository.to_string(), rest.to_string()))
+}
+
+/// Whether every segment of a content path is a literal name: the same rule
+/// the raw surface applies (`crate::raw::path`), restated here because the
+/// prefix of this surface is its own. A `..`, a segment that still carries
+/// encoding, or an empty one is a path that two systems read differently.
+fn valid_asset_path(path: &str) -> bool {
+    !path.is_empty()
+        && path.len() <= 1024
+        && path.split('/').all(|segment| {
+            !segment.is_empty()
+                && segment.len() <= 255
+                && segment != "."
+                && segment != ".."
+                && segment.chars().all(|character| {
+                    character.is_ascii_alphanumeric()
+                        || matches!(
+                            character,
+                            '-' | '.'
+                                | '_'
+                                | '~'
+                                | '!'
+                                | '$'
+                                | '&'
+                                | '\''
+                                | '('
+                                | ')'
+                                | '*'
+                                | '+'
+                                | ','
+                                | ';'
+                                | '='
+                                | ':'
+                                | '@'
+                        )
+                })
+        })
+}
+
+/// Any request to `/helm/{repository}/...`.
+pub async fn handle(
+    State(state): State<AppState>,
+    method: Method,
+    uri: OriginalUri,
+    mut headers: HeaderMap,
+    request: axum::extract::Request<Body>,
+) -> Result<Response, Failure> {
+    normalize_authorization(&mut headers);
+    let context = the_context(&state, &headers).await?;
+    let correlation = correlation_id(&headers, &state.identity);
+    let (repository_key, rest) = the_split(&uri)?;
+    if !valid_asset_path(rest.trim_end_matches('/')) {
+        return Err(RawApiError::BadRequest("the path is not a chart path").into());
+    }
+    let repository =
+        the_repository_in(&state, &context, &repository_key, &[RepositoryFormat::Helm]).await?;
+
+    let reading = method == Method::GET || method == Method::HEAD;
+    let writing = method == Method::PUT;
+    let outcome = if rest == INDEX_PATH && reading {
+        read_index(
+            &state,
+            &context,
+            &repository,
+            method == Method::HEAD,
+            &correlation,
+        )
+        .await
+    } else if reading {
+        read_asset(
+            &state,
+            &context,
+            &repository,
+            rest.trim_end_matches('/'),
+            method == Method::HEAD,
+            &correlation,
+        )
+        .await
+    } else if writing {
+        publish(
+            &state,
+            &context,
+            &repository,
+            rest.trim_end_matches('/'),
+            headers,
+            request,
+            &correlation,
+        )
+        .await
+    } else {
+        Err(RawApiError::MethodNotAllowed(
+            "a chart is published with a PUT of its .tgz, and its provenance with a PUT of its .prov",
+        )
+        .into())
+    };
+    record_outcome(
+        &state,
+        &context,
+        &repository_key,
+        &rest,
+        &outcome,
+        &correlation,
+    );
+    outcome
+}
+
+fn record_outcome(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &str,
+    path: &str,
+    outcome: &Result<Response, Failure>,
+    correlation: &str,
+) {
+    let result = match outcome {
+        Ok(_) => AuditResult::Allowed,
+        Err(Failure::Raw(RawApiError::Forbidden)) => AuditResult::Denied,
+        Err(_) => AuditResult::Failed,
+    };
+    record_audit(
+        state,
+        context.principal().subject().as_str(),
+        context.account().as_str(),
+        "helm",
+        &format!("{repository}/{path}"),
+        result,
+        correlation,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Reads
+// ---------------------------------------------------------------------------
+
+/// `GET /helm/{repository}/index.yaml`: the repository index, derived from
+/// the committed chart assets.
+async fn read_index(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    crate::resolution::the_decision(state, context, crate::actions::download_asset(), repository)?;
+    let entries = the_index_entries(state, context, repository).await?;
+    let generated = chrono::Utc::now();
+    let body = render_index(&entries, &generated);
+    let length = body.len();
+    let mut response = body_response(
+        StatusCode::OK,
+        if head { Vec::new() } else { body.into_bytes() },
+        "application/x-yaml",
+        "-",
+        correlation,
+    );
+    if head && let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    Ok(response)
+}
+
+/// `GET /helm/{repository}/{path}`: a chart archive or its provenance file,
+/// at the exact path the index names.
+async fn read_asset(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    path: &str,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    crate::resolution::the_decision(state, context, crate::actions::download_asset(), repository)?;
+    let content_type = if path.ends_with(".prov") {
+        "text/plain"
+    } else {
+        "application/x-tgz"
+    };
+    let crate::resolution::Resolved {
+        asset,
+        served,
+        resolved_by: _,
+        repository: backing,
+    } = the_resolved_asset(state, context, repository.clone(), path, correlation).await?;
+
+    // The trust gate: Cedar already said this person can read the
+    // repository; it remains to say whether this **digest** may be served
+    // through its channel. It goes before the content is read.
+    crate::trust::admit(state, context.account().as_str(), &backing, &asset.digest)
+        .await
+        .map_err(the_admission_error)?;
+
+    let etag = conditional::the_etag(&asset.digest);
+    let bytes = if head {
+        Vec::new()
+    } else {
+        let store = the_content_store(state)?;
+        store
+            .get(&asset.digest)
+            .await
+            .map_err(|error| the_blob_error(&error))?
+            .to_vec()
+    };
+    let length = if head {
+        asset.size_bytes as usize
+    } else {
+        bytes.len()
+    };
+    let mut response = body_response(StatusCode::OK, bytes, content_type, &etag, correlation);
+    apply_cache_headers(&mut response, &served);
+    if head && let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    Ok(response)
+}
+
+/// The entries of the index, one list per chart name, read from what is
+/// actually committed.
+///
+/// The walk is the coherence contract: the index only names the archives
+/// whose bytes are in the CAS right now. An asset whose blob went missing,
+/// or whose archive does not carry a readable `Chart.yaml`, is skipped — a
+/// document that announces a path the server cannot serve is a lie with a
+/// download failure attached.
+async fn the_index_entries(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+) -> Result<Vec<IndexEntry>, Failure> {
+    let (reader, _) = the_catalog(state)?;
+    let records = reader
+        .assets_under(context.account().as_str(), &repository.repo_key, "")
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    // The trusted channel decides which digests the surface names at all:
+    // a digest without a concession is hidden as if it did not exist, the
+    // same rule the raw listings follow.
+    let admitted = crate::resolution::the_admitted(
+        state,
+        context.account().as_str(),
+        repository,
+        records
+            .into_iter()
+            .filter(|record| is_chart_archive(&record.asset_path))
+            .collect(),
+    )
+    .await?;
+    let store = the_content_store(state)?;
+    let mut entries = Vec::with_capacity(admitted.len());
+    for record in admitted {
+        let Ok(blob) = store.get(&record.digest).await else {
+            continue;
+        };
+        let Ok(meta) = chart_meta_of(blob.as_ref()) else {
+            continue;
+        };
+        // The archive speaks for itself: the coordinates the index announces
+        // are the ones inside the committed bytes, and the URL is the path
+        // the archive actually lives at.
+        entries.push(IndexEntry {
+            name: meta.name,
+            version: meta.version,
+            description: meta.description,
+            app_version: meta.app_version,
+            api_version: meta.api_version,
+            digest: record.digest.value.clone(),
+            created: record.updated_at,
+            url: record.asset_path.clone(),
+        });
+    }
+    // Newest first, the order the classic client expects to find: the first
+    // entry of a chart is its latest version.
+    entries.sort_by(|left, right| compare_versions(&left.version, &right.version).reverse());
+    Ok(entries)
+}
+
+// ---------------------------------------------------------------------------
+// Publishing (hosted): Hodei's publication API, no classic helm push
+// ---------------------------------------------------------------------------
+
+/// `PUT /helm/{repository}/{path}`: the publication of a chart archive or
+/// of its provenance file.
+///
+/// The gate is the shared publication seam: Cedar (`UploadAsset`) first,
+/// then the repository mode. The archive's own `Chart.yaml` must name the
+/// chart and the version of its file name, the provenance file must carry
+/// the `sha256` of the chart that is already committed, and a version that
+/// is already published is forever: the same digest is the echo of an
+/// interrupted publication, a different one is a conflict.
+async fn publish(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    path: &str,
+    headers: HeaderMap,
+    request: axum::extract::Request<Body>,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let authorized = crate::publication::authorize_write(state, context, repository)
+        .map_err(RawApiError::from)
+        .map_err(Failure::from)?;
+    let limit = state.max_body_size.saturating_add(1024 * 1024);
+    let body = axum::body::to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|_| Failure::Raw(RawApiError::PayloadTooLarge))?
+        .to_vec();
+
+    if path.ends_with(".prov") {
+        return publish_provenance(state, repository, &authorized, path, body, correlation).await;
+    }
+    publish_chart(
+        state,
+        context,
+        repository,
+        &authorized,
+        path,
+        headers,
+        body,
+        correlation,
+    )
+    .await
+}
+
+/// The publication of a chart archive.
+async fn publish_chart(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    authorized: &crate::publication::AuthorizedWrite,
+    path: &str,
+    headers: HeaderMap,
+    body: Vec<u8>,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let Some((name, version)) = chart_file_coordinates(path) else {
+        return Err(Failure::plain(
+            StatusCode::BAD_REQUEST,
+            "a chart is published at a {name}-{version}.tgz path",
+        ));
+    };
+    if body.is_empty() {
+        return Err(Failure::plain(
+            StatusCode::BAD_REQUEST,
+            "the chart archive is empty",
+        ));
+    }
+    // The archive speaks before anything is written: a Chart.yaml that does
+    // not parse, does not agree with its file name, or travels in a tarball
+    // that walks outside its own directory, is refused with nothing committed.
+    let meta = chart_meta_of(&body).map_err(|error| {
+        Failure::plain(
+            StatusCode::BAD_REQUEST,
+            format!("the chart archive is not valid: {error}"),
+        )
+    })?;
+    if meta.name != name || meta.version != version {
+        return Err(Failure::plain(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "the Chart.yaml names {}-{} but the file name is {name}-{version}",
+                meta.name, meta.version
+            ),
+        ));
+    }
+
+    // The digest the client declared travels to the CAS write, which checks
+    // it against what actually arrived.
+    let declared = the_declared_digest(&headers)?;
+    let (digest, length) = write_the_content(
+        state,
+        context.account().as_str(),
+        Body::from(body),
+        declared,
+        None,
+    )
+    .await?;
+    commit_asset(
+        state,
+        repository,
+        authorized,
+        path,
+        name,
+        version,
+        digest,
+        length,
+        correlation,
+    )
+    .await
+}
+
+/// The publication of a provenance file.
+///
+/// A `.prov` signs a chart that is already committed: the chart at the
+/// sibling path must exist, and the `files:` checksum of the document must
+/// be the `sha256` of exactly those committed bytes. What the client later
+/// verifies with its keyring is a document that this repository has already
+/// checked against the content it names.
+async fn publish_provenance(
+    state: &AppState,
+    repository: &RepositoryDescriptor,
+    authorized: &crate::publication::AuthorizedWrite,
+    path: &str,
+    body: Vec<u8>,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let chart_path = path
+        .strip_suffix(".prov")
+        .ok_or_else(|| Failure::plain(StatusCode::BAD_REQUEST, "the path is not a .prov"))?;
+    let Some((name, version)) = chart_file_coordinates(chart_path) else {
+        return Err(Failure::plain(
+            StatusCode::BAD_REQUEST,
+            "a provenance file is published beside a {name}-{version}.tgz",
+        ));
+    };
+    let chart = the_current_asset(
+        state,
+        authorized.context(),
+        &repository.repo_key,
+        chart_path,
+    )
+    .await?
+    .ok_or_else(|| {
+        Failure::plain(
+            StatusCode::CONFLICT,
+            "the provenance names a chart that is not published in this repository",
+        )
+    })?;
+    if body.is_empty() {
+        return Err(Failure::plain(
+            StatusCode::BAD_REQUEST,
+            "the provenance file is empty",
+        ));
+    }
+    let checksum =
+        the_prov_checksum(&body, &chart_file_name(&name, &version)).ok_or_else(|| {
+            Failure::plain(
+                StatusCode::BAD_REQUEST,
+                "the provenance file is not a clear-signed document with the checksum of its chart",
+            )
+        })?;
+    if checksum != chart.digest.value {
+        return Err(Failure::plain(
+            StatusCode::BAD_REQUEST,
+            "the provenance checksum does not match the published chart bytes",
+        ));
+    }
+    let (digest, length) =
+        write_the_content(state, authorized.account(), Body::from(body), None, None).await?;
+    // The provenance travels under its own coordinates: the catalog keeps one
+    // version row per coordinates, and the row of `{name}#{version}` is the
+    // chart archive's, exactly as the `.mod` of a go module does.
+    let coordinates = format!("{name}#prov");
+    commit_asset(
+        state,
+        repository,
+        authorized,
+        path,
+        coordinates,
+        version,
+        digest,
+        length,
+        correlation,
+    )
+    .await
+}
+
+/// Writes the catalog row of a published asset through the shared
+/// publication seam. A path that already holds another content is a
+/// conflict; the same digest again is the echo of an interrupted
+/// publication, and it completes instead of failing.
+#[allow(clippy::too_many_arguments)]
+async fn commit_asset(
+    state: &AppState,
+    repository: &RepositoryDescriptor,
+    authorized: &crate::publication::AuthorizedWrite,
+    path: &str,
+    name: String,
+    version: String,
+    digest: hodei_evidence::ContentDigest,
+    length: u64,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let existing =
+        the_current_asset(state, authorized.context(), &repository.repo_key, path).await?;
+    if let Some(existing) = existing
+        && existing.digest != digest
+    {
+        return Err(Failure::plain(
+            StatusCode::CONFLICT,
+            format!("{path} already holds another content: a published chart version is immutable"),
+        ));
+    }
+    let ports = crate::publication::PublicationPorts::from_state(state)
+        .map_err(RawApiError::from)
+        .map_err(Failure::from)?;
+    let outcome = publish_immutable_idempotent(
+        &ports,
+        authorized,
+        ImmutableAssetPublication {
+            asset_path: path.to_string(),
+            coordinates: PackageCoordinates {
+                package_name: name,
+                package_version: version,
+            },
+            digest: digest.clone(),
+            size_bytes: length,
+            correlation_id: correlation.to_string(),
+        },
+    )
+    .await
+    .map_err(RawApiError::from)
+    .map_err(Failure::from)?;
+    let status = if outcome.created() {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        axum::Json(json!({
+            "repository": repository.repo_key,
+            "path": path,
+            "digest": digest.to_string(),
+            "size_bytes": length,
+        })),
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------
+// The pure grammar: file names, archives, documents
+// ---------------------------------------------------------------------------
+
+/// Whether a path names a chart archive (and not its provenance file).
+fn is_chart_archive(path: &str) -> bool {
+    path.ends_with(".tgz")
+}
+
+/// The coordinates a chart archive path names: `{name}-{version}.tgz`.
+///
+/// The version carries the rest of the stem: a prerelease reads
+/// `{name}-1.0.0-alpha.1.tgz`, and the name never wins the last dash alone.
+fn chart_file_coordinates(path: &str) -> Option<(String, String)> {
+    let file = path.rsplit('/').next()?;
+    let stem = file.strip_suffix(".tgz")?;
+    let (name, version) = stem.split_once('-')?;
+    if name.is_empty() || version.is_empty() {
+        return None;
+    }
+    Some((name.to_string(), version.to_string()))
+}
+
+/// The file name of a chart with its coordinates.
+fn chart_file_name(name: &str, version: &str) -> String {
+    format!("{name}-{version}.tgz")
+}
+
+/// What the `Chart.yaml` of a chart says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChartMeta {
+    pub api_version: String,
+    pub name: String,
+    pub version: String,
+    pub description: Option<String>,
+    pub app_version: Option<String>,
+}
+
+/// The `Chart.yaml` of a committed archive, read out of the CAS bytes.
+fn chart_meta_of(archive: &[u8]) -> Result<ChartMeta, ChartReadError> {
+    let yaml = chart_yaml_bytes(archive)?;
+    ChartMeta::parse(&yaml)
+}
+
+/// Why an archive cannot be read as a chart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChartReadError {
+    /// The bytes are not a gzip stream a chart travels in.
+    NotGzip,
+    /// The inflated archive is larger than the inspection bound.
+    TooLarge,
+    /// The archive walks outside its own directory: a member named `..`
+    /// or an absolute path is a traversal, and it is not read.
+    Traversal,
+    /// The archive holds no readable `Chart.yaml`.
+    NoChartYaml,
+    /// The `Chart.yaml` does not parse or misses its mandatory fields.
+    BadChartYaml,
+}
+
+impl std::fmt::Display for ChartReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::NotGzip => "the archive is not a gzip stream",
+            Self::TooLarge => "the archive is larger than the inspection bound",
+            Self::Traversal => "the archive holds a member outside its own directory",
+            Self::NoChartYaml => "the archive holds no Chart.yaml",
+            Self::BadChartYaml => "the Chart.yaml does not parse or misses its name and version",
+        };
+        f.write_str(text)
+    }
+}
+
+impl ChartMeta {
+    /// The metadata of a `Chart.yaml`: `apiVersion`, `name` and `version`
+    /// are what the classic index cannot do without, and the rest is
+    /// information.
+    pub fn parse(yaml: &[u8]) -> Result<Self, ChartReadError> {
+        let value: serde_yaml::Value =
+            serde_yaml::from_slice(yaml).map_err(|_| ChartReadError::BadChartYaml)?;
+        let map = value.as_mapping().ok_or(ChartReadError::BadChartYaml)?;
+        let text = |key: &str| {
+            map.get(serde_yaml::Value::from(key))
+                .and_then(serde_yaml::Value::as_str)
+                .map(str::to_string)
+        };
+        let name = text("name").ok_or(ChartReadError::BadChartYaml)?;
+        let version = text("version").ok_or(ChartReadError::BadChartYaml)?;
+        let api_version = text("apiVersion").unwrap_or_else(|| "v1".to_string());
+        if name.is_empty() || version.is_empty() {
+            return Err(ChartReadError::BadChartYaml);
+        }
+        Ok(Self {
+            api_version,
+            name,
+            version,
+            description: text("description"),
+            app_version: text("appVersion"),
+        })
+    }
+}
+
+/// The bytes of the `Chart.yaml` member of a chart archive.
+///
+/// The archive is a gzip stream of a tar: the walker reads the ustar
+/// records directly and refuses any member whose name walks outside the
+/// archive — absolute paths and `..` components are a traversal, and an
+/// archive that carries one is refused whole, not read piecemeal.
+pub fn chart_yaml_bytes(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
+    let tar = the_inflated(archive)?;
+    if walks_outside(&tar) {
+        return Err(ChartReadError::Traversal);
+    }
+    chart_yaml_member(&tar).ok_or(ChartReadError::NoChartYaml)
+}
+
+/// Whether any member of the archive walks outside it: a pass over the
+/// names, before any content is read.
+fn walks_outside(tar: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while offset + 512 <= tar.len() {
+        let header = &tar[offset..offset + 512];
+        if header.iter().all(|byte| *byte == 0) {
+            return false;
+        }
+        let kind = header[156];
+        let Some(size) = the_record_size(header) else {
+            return true;
+        };
+        let Some(data_end) = offset
+            .checked_add(512)
+            .and_then(|start| start.checked_add(size))
+        else {
+            return true;
+        };
+        if data_end > tar.len() {
+            return true;
+        }
+        if !is_extended_header(kind)
+            && let Some(name) = the_record_name(header)
+            && is_outside_member(&name)
+        {
+            return true;
+        }
+        offset = data_end + the_padding(size);
+    }
+    false
+}
+
+/// The inflated tar of an archive: gunzipped when the magic says gzip, with
+/// the inflation bounded.
+fn the_inflated(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
+    use std::io::Read as _;
+    if archive.len() >= 2 && archive[0] == 0x1f && archive[1] == 0x8b {
+        let mut tar = Vec::new();
+        let mut limited =
+            flate2::read::MultiGzDecoder::new(archive).take(MAX_CHART_INSPECTION_BYTES as u64 + 1);
+        limited
+            .read_to_end(&mut tar)
+            .map_err(|_| ChartReadError::NotGzip)?;
+        if tar.len() > MAX_CHART_INSPECTION_BYTES {
+            return Err(ChartReadError::TooLarge);
+        }
+        Ok(tar)
+    } else {
+        Err(ChartReadError::NotGzip)
+    }
+}
+
+/// The content of the `Chart.yaml` member of a tar archive.
+///
+/// A member of depth at most two (`Chart.yaml` or `{chart}/Chart.yaml`,
+/// the layout `helm package` writes) whose data is a regular file is the
+/// metadata; everything else —the templates, the values, the extended
+/// headers— is walked past. The extended headers of the PAX and GNU formats
+/// (`x`/`g`/`L`/`K`) carry the name or the attributes of the member that
+/// follows: their payload is never chart content, and the next real record
+/// is read as usual.
+fn chart_yaml_member(tar: &[u8]) -> Option<Vec<u8>> {
+    let mut offset = 0usize;
+    while offset + 512 <= tar.len() {
+        let header = &tar[offset..offset + 512];
+        if header.iter().all(|byte| *byte == 0) {
+            return None;
+        }
+        let kind = header[156];
+        let size = the_record_size(header)?;
+        let data_start = offset + 512;
+        let data_end = data_start.checked_add(size)?;
+        if data_end > tar.len() {
+            return None;
+        }
+        let data = &tar[data_start..data_end];
+        if !is_extended_header(kind)
+            && let Some(name) = the_record_name(header)
+        {
+            if is_outside_member(&name) {
+                return None;
+            }
+            if is_chart_yaml_name(&name) && is_regular_member(kind) {
+                return Some(data.to_vec());
+            }
+        }
+        offset = data_end + the_padding(size);
+    }
+    None
+}
+
+/// Whether a record kind is an extended header whose payload is metadata of
+/// the member that follows, never chart content.
+fn is_extended_header(kind: u8) -> bool {
+    matches!(kind, b'x' | b'g' | b'L' | b'K')
+}
+
+/// Whether a record kind names a regular file: `0` or the NUL convention.
+fn is_regular_member(kind: u8) -> bool {
+    matches!(kind, b'0' | 0)
+}
+
+/// Whether a member name walks outside the archive: an absolute path or a
+/// `..` component is a traversal.
+fn is_outside_member(name: &str) -> bool {
+    name.starts_with('/') || name.split('/').any(|component| component == "..")
+}
+
+/// Whether a member name is the `Chart.yaml` of the chart root: the file at
+/// the archive root, or one directory down (`{chart}/Chart.yaml`).
+fn is_chart_yaml_name(name: &str) -> bool {
+    let name = name.strip_prefix("./").unwrap_or(name);
+    name == "Chart.yaml" || {
+        let mut components = name.split('/');
+        components.next() != Some("Chart.yaml")
+            && components.next() == Some("Chart.yaml")
+            && components.next().is_none()
+    }
+}
+
+/// The size a ustar record declares, read off its octal field.
+fn the_record_size(header: &[u8]) -> Option<usize> {
+    let field = header.get(124..136)?;
+    let text = std::str::from_utf8(field).ok()?;
+    let text = text.trim_matches(|character| character == ' ' || character == '\0');
+    if text.is_empty() {
+        return Some(0);
+    }
+    usize::from_str_radix(text, 8).ok()
+}
+
+/// The name a ustar record declares: the `prefix` and `name` fields joined,
+/// when the prefix is there.
+fn the_record_name(header: &[u8]) -> Option<String> {
+    let name = clean_field(header.get(0..100)?);
+    if name.is_empty() {
+        return None;
+    }
+    let prefix = clean_field(header.get(345..500)?);
+    if prefix.is_empty() {
+        Some(name)
+    } else {
+        Some(format!("{prefix}/{name}"))
+    }
+}
+
+/// The text of a ustar field, without its padding.
+fn clean_field(field: &[u8]) -> String {
+    let end = field
+        .iter()
+        .position(|byte| *byte == 0)
+        .unwrap_or(field.len());
+    String::from_utf8_lossy(&field[..end]).trim().to_string()
+}
+
+/// How many padding bytes a record's data carries: the data is rounded up
+/// to a 512 boundary.
+fn the_padding(size: usize) -> usize {
+    let rest = size % 512;
+    if rest == 0 { 0 } else { 512 - rest }
+}
+
+/// The `sha256` checksum that a provenance document declares for a chart.
+///
+/// The document is a clear-signed text: the signed section names the chart
+/// (`name:`, `version:`) and a `files:` block carries the checksum, one
+/// line per file, `name: sha256:hex`. The checksum of the chart is what
+/// `helm verify` compares the archive bytes against, and what this
+/// repository compares the committed bytes against before the document is
+/// stored.
+pub fn the_prov_checksum(prov: &[u8], chart_file: &str) -> Option<String> {
+    let text = std::str::from_utf8(prov).ok()?;
+    if !text.contains("-----BEGIN PGP SIGNED MESSAGE-----") {
+        return None;
+    }
+    let mut in_files = false;
+    for line in text.lines() {
+        let line = line.trim_end();
+        if line == "files:" {
+            in_files = true;
+            continue;
+        }
+        if in_files {
+            // A key at column zero ends the block.
+            if !line.starts_with(' ') && !line.is_empty() {
+                return None;
+            }
+            if let Some((file, checksum)) = line.trim_start().split_once(':') {
+                let file = file.trim();
+                let checksum = checksum.trim();
+                if file == chart_file {
+                    return match checksum.strip_prefix("sha256:") {
+                        Some(hex)
+                            if hex.trim().len() == 64
+                                && hex
+                                    .trim()
+                                    .chars()
+                                    .all(|character| character.is_ascii_hexdigit()) =>
+                        {
+                            Some(hex.trim().to_ascii_lowercase())
+                        }
+                        _ => None,
+                    };
+                }
+            }
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// The index document
+// ---------------------------------------------------------------------------
+
+/// One version of one chart in the index.
+#[derive(Debug, Clone)]
+pub struct IndexEntry {
+    pub name: String,
+    pub version: String,
+    pub description: Option<String>,
+    pub app_version: Option<String>,
+    pub api_version: String,
+    /// The `sha256` of the committed archive bytes, lowercase hex: what the
+    /// client compares its download against.
+    pub digest: String,
+    pub created: chrono::DateTime<chrono::Utc>,
+    /// The path of the archive in the repository, resolved by the client
+    /// against the URL the repository was added with.
+    pub url: String,
+}
+
+/// The `index.yaml` of the repository: `apiVersion`, `entries`, `generated`.
+///
+/// The document is what the client unmarshals, and it says only what is
+/// true: every entry names an archive whose bytes were in the CAS when the
+/// document was rendered.
+pub fn render_index(entries: &[IndexEntry], generated: &chrono::DateTime<chrono::Utc>) -> String {
+    use serde_yaml::Value as Yaml;
+    let mut charts: std::collections::BTreeMap<String, Vec<&IndexEntry>> =
+        std::collections::BTreeMap::new();
+    for entry in entries {
+        charts.entry(entry.name.clone()).or_default().push(entry);
+    }
+    let mut document = serde_yaml::Mapping::new();
+    document.insert(Yaml::from("apiVersion"), Yaml::from("v1"));
+    let mut rendered = serde_yaml::Mapping::new();
+    for (name, versions) in charts {
+        let list = versions
+            .iter()
+            .map(|entry| {
+                let mut item = serde_yaml::Mapping::new();
+                item.insert(Yaml::from("name"), Yaml::from(entry.name.clone()));
+                item.insert(Yaml::from("version"), Yaml::from(entry.version.clone()));
+                item.insert(
+                    Yaml::from("description"),
+                    entry
+                        .description
+                        .clone()
+                        .map(Yaml::from)
+                        .unwrap_or(Yaml::Null),
+                );
+                item.insert(
+                    Yaml::from("apiVersion"),
+                    Yaml::from(entry.api_version.clone()),
+                );
+                item.insert(
+                    Yaml::from("appVersion"),
+                    entry
+                        .app_version
+                        .clone()
+                        .map(Yaml::from)
+                        .unwrap_or(Yaml::Null),
+                );
+                item.insert(
+                    Yaml::from("created"),
+                    Yaml::from(
+                        entry
+                            .created
+                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+                    ),
+                );
+                item.insert(Yaml::from("digest"), Yaml::from(entry.digest.clone()));
+                item.insert(
+                    Yaml::from("urls"),
+                    Yaml::from(vec![Yaml::from(entry.url.clone())]),
+                );
+                Yaml::Mapping(item)
+            })
+            .collect::<Vec<_>>();
+        rendered.insert(Yaml::from(name), Yaml::from(list));
+    }
+    document.insert(Yaml::from("entries"), Yaml::Mapping(rendered));
+    document.insert(
+        Yaml::from("generated"),
+        Yaml::from(generated.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+    );
+    serde_yaml::to_string(&Yaml::Mapping(document)).expect("the index renders")
+}
+
+/// Which of two chart versions is newer: semver where both parse, and the
+/// lexicographic order decides what semver cannot.
+fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
+    match (semver::Version::parse(left), semver::Version::parse(right)) {
+        (Ok(left), Ok(right)) => left.cmp(&right),
+        _ => left.cmp(right),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Responses
+// ---------------------------------------------------------------------------
+
+fn body_response(
+    status: StatusCode,
+    body: Vec<u8>,
+    content_type: &str,
+    etag: &str,
+    correlation: &str,
+) -> Response {
+    let mut response = (status, Body::from(body)).into_response();
+    apply_common_headers(&mut response, etag, correlation);
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_str(content_type).expect("a content type"),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
+/// The digest a publishing client declares in `x-checksum-sha256`, the same
+/// header the raw surface reads: a declared digest that does not match what
+/// arrives aborts the write.
+fn the_declared_digest(
+    headers: &HeaderMap,
+) -> Result<Option<hodei_evidence::ContentDigest>, Failure> {
+    let Some(value) = headers.get("x-checksum-sha256") else {
+        return Ok(None);
+    };
+    let value = value
+        .to_str()
+        .map_err(|_| Failure::Raw(RawApiError::BadRequest("the declared digest is not valid")))?
+        .trim();
+    let value = match value.split_once(':') {
+        Some((algorithm, value)) if algorithm.eq_ignore_ascii_case("sha256") => value,
+        Some(_) => {
+            return Err(Failure::Raw(RawApiError::BadRequest(
+                "the declared digest is not a sha256",
+            )));
+        }
+        None => value,
+    };
+    let digest = hodei_evidence::ContentDigest::sha256(value);
+    if !digest.is_well_formed() {
+        return Err(Failure::Raw(RawApiError::BadRequest(
+            "the declared digest is not a valid sha256",
+        )));
+    }
+    Ok(Some(digest))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    /// A tar archive built by hand: one ustar record per entry, the same
+    /// 512-byte header plus padded data the format is made of.
+    fn tar_bytes(entries: &[(&str, &[u8], u8)]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, data, kind) in entries {
+            let mut header = [0u8; 512];
+            header[..name.len()].copy_from_slice(name.as_bytes());
+            header[100..107].copy_from_slice(b"0000644");
+            header[108..115].copy_from_slice(b"0000000");
+            header[116..123].copy_from_slice(b"0000000");
+            let size = format!("{:011o}", data.len());
+            header[124..135].copy_from_slice(size.as_bytes());
+            header[136..147].copy_from_slice(b"00000000000");
+            header[156] = *kind;
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let checksum = header.iter().map(|byte| *byte as u64).sum::<u64>();
+            let checksum = format!("{:06o}\0 ", checksum);
+            header[148..156].copy_from_slice(checksum.as_bytes());
+            tar.extend_from_slice(&header);
+            tar.extend_from_slice(data);
+            for _ in 0..the_padding(data.len()) {
+                tar.push(0);
+            }
+        }
+        tar.extend_from_slice(&[0u8; 1024]);
+        tar
+    }
+
+    /// The gzip stream of a tar, the shape a chart travels in.
+    fn gzip(tar: &[u8]) -> Vec<u8> {
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(tar).expect("the tar compresses");
+        encoder.finish().expect("the gzip closes")
+    }
+
+    fn the_chart_yaml() -> Vec<u8> {
+        b"apiVersion: v2\nname: demo\nversion: 1.0.0\ndescription: A demo chart\nappVersion: \"2.0\"\n".to_vec()
+    }
+
+    /// A chart archive as `helm package` writes it: `{chart}/Chart.yaml`
+    /// plus a template that is not the metadata.
+    fn chart_archive(extra: &[(&str, &[u8], u8)]) -> Vec<u8> {
+        let yaml = the_chart_yaml();
+        let mut entries = vec![
+            ("demo/", &[][..], b'5'),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+            (
+                "demo/templates/deployment.yaml",
+                b"apiVersion: v1\nkind: ConfigMap\n".as_slice(),
+                b'0',
+            ),
+        ];
+        entries.extend_from_slice(extra);
+        gzip(&tar_bytes(&entries))
+    }
+
+    #[test]
+    fn the_chart_meta_of_a_packaged_archive_is_read() {
+        let meta = chart_meta_of(&chart_archive(&[])).expect("the archive is read");
+        assert_eq!(meta.name, "demo");
+        assert_eq!(meta.version, "1.0.0");
+        assert_eq!(meta.api_version, "v2");
+        assert_eq!(meta.description.as_deref(), Some("A demo chart"));
+        assert_eq!(meta.app_version.as_deref(), Some("2.0"));
+    }
+
+    #[test]
+    fn a_chart_at_the_archive_root_is_read_too() {
+        let yaml = the_chart_yaml();
+        let archive = gzip(&tar_bytes(&[("Chart.yaml", yaml.as_slice(), b'0')]));
+        let meta = chart_meta_of(&archive).expect("the root archive is read");
+        assert_eq!(meta.name, "demo");
+    }
+
+    #[test]
+    fn an_extended_header_before_the_metadata_is_walked_past() {
+        let yaml = the_chart_yaml();
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &[][..], b'5'),
+            ("PaxHeader/Chart.yaml", b"mtime=1700000000.0\n", b'x'),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+        ]));
+        let meta = chart_meta_of(&archive).expect("the archive with PAX is read");
+        assert_eq!(meta.version, "1.0.0");
+    }
+
+    #[test]
+    fn a_member_outside_its_directory_refuses_the_whole_archive() {
+        let yaml = the_chart_yaml();
+        for traversal in ["../evil.txt", "/etc/evil.txt", "demo/../../evil.txt"] {
+            let archive = gzip(&tar_bytes(&[
+                ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+                (traversal, b"payload", b'0'),
+            ]));
+            assert_eq!(
+                chart_meta_of(&archive),
+                Err(ChartReadError::Traversal),
+                "{traversal} is a traversal"
+            );
+        }
+    }
+
+    #[test]
+    fn bytes_that_are_not_a_chart_are_refused() {
+        assert_eq!(chart_meta_of(b"not a gzip"), Err(ChartReadError::NotGzip));
+        let not_tar = gzip(b"not a tar at all, and long enough to be walked");
+        assert_eq!(chart_meta_of(&not_tar), Err(ChartReadError::NoChartYaml));
+        let no_meta = gzip(&tar_bytes(&[("demo/values.yaml", b"a: 1\n", b'0')]));
+        assert_eq!(chart_meta_of(&no_meta), Err(ChartReadError::NoChartYaml));
+        let bad_yaml = gzip(&tar_bytes(&[(
+            "demo/Chart.yaml",
+            b"\t-name: [unclosed",
+            b'0',
+        )]));
+        assert_eq!(chart_meta_of(&bad_yaml), Err(ChartReadError::BadChartYaml));
+        let empty_name = gzip(&tar_bytes(&[(
+            "demo/Chart.yaml",
+            "name: \"\"\nversion: 1.0.0\n".as_bytes(),
+            b'0',
+        )]));
+        assert_eq!(
+            chart_meta_of(&empty_name),
+            Err(ChartReadError::BadChartYaml)
+        );
+    }
+
+    #[test]
+    fn the_coordinates_of_a_path_are_the_stem_around_the_first_dash() {
+        assert_eq!(
+            chart_file_coordinates("charts/demo-1.0.0.tgz"),
+            Some(("demo".to_string(), "1.0.0".to_string()))
+        );
+        assert_eq!(
+            chart_file_coordinates("charts/demo-1.0.0-alpha.1.tgz"),
+            Some(("demo".to_string(), "1.0.0-alpha.1".to_string()))
+        );
+        assert_eq!(chart_file_coordinates("charts/demo.tgz"), None);
+        assert_eq!(chart_file_coordinates("charts/-1.0.0.tgz"), None);
+        assert_eq!(chart_file_coordinates("index.yaml"), None);
+    }
+
+    #[test]
+    fn a_content_path_is_a_list_of_literal_names() {
+        assert!(valid_asset_path("index.yaml"));
+        assert!(valid_asset_path("charts/demo-1.0.0.tgz"));
+        assert!(valid_asset_path("charts/demo-1.0.0.tgz.prov"));
+        assert!(!valid_asset_path("charts/../../etc/passwd"));
+        assert!(!valid_asset_path("charts/.."));
+        assert!(!valid_asset_path("charts/"));
+        assert!(!valid_asset_path(""));
+        assert!(!valid_asset_path("charts/demo%2f.tgz"));
+        assert!(!valid_asset_path("charts/with space.tgz"));
+    }
+
+    #[test]
+    fn the_checksum_of_a_provenance_is_the_line_of_its_chart() {
+        let prov = b"-----BEGIN PGP SIGNED MESSAGE-----\nHash: SHA256\n\nname: demo\nversion: 1.0.0\n\nfiles:\n  demo-1.0.0.tgz: sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\n  values.yaml: sha256:1111111111111111111111111111111111111111111111111111111111111111\n-----BEGIN PGP SIGNATURE-----\n...\n";
+        assert_eq!(
+            the_prov_checksum(prov, "demo-1.0.0.tgz"),
+            Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789".to_string())
+        );
+        // The checksum of another named file is its own line.
+        assert_eq!(
+            the_prov_checksum(prov, "values.yaml"),
+            Some("1111111111111111111111111111111111111111111111111111111111111111".to_string())
+        );
+        // A document that is not clear-signed is not a provenance.
+        assert_eq!(
+            the_prov_checksum(b"name: demo\nfiles:\n", "demo-1.0.0.tgz"),
+            None
+        );
+        // A malformed checksum line names no checksum.
+        let bad = b"-----BEGIN PGP SIGNED MESSAGE-----\n\nfiles:\n  demo-1.0.0.tgz: sha256:short\n";
+        assert_eq!(the_prov_checksum(bad, "demo-1.0.0.tgz"), None);
+        let missing = b"-----BEGIN PGP SIGNED MESSAGE-----\n\nfiles:\n  other-2.0.0.tgz: sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789\n";
+        assert_eq!(the_prov_checksum(missing, "demo-1.0.0.tgz"), None);
+    }
+
+    #[test]
+    fn the_index_names_api_version_entries_and_generated() {
+        let created = chrono::DateTime::parse_from_rfc3339("2026-12-01T10:00:00Z")
+            .expect("the moment")
+            .with_timezone(&chrono::Utc);
+        let entries = vec![
+            IndexEntry {
+                name: "demo".to_string(),
+                version: "1.0.0".to_string(),
+                description: Some("A demo chart".to_string()),
+                app_version: Some("2.0".to_string()),
+                api_version: "v2".to_string(),
+                digest: "aa".repeat(32),
+                created,
+                url: "charts/demo-1.0.0.tgz".to_string(),
+            },
+            IndexEntry {
+                name: "other".to_string(),
+                version: "0.2.0".to_string(),
+                description: None,
+                app_version: None,
+                api_version: "v1".to_string(),
+                digest: "bb".repeat(32),
+                created,
+                url: "charts/other-0.2.0.tgz".to_string(),
+            },
+        ];
+        let generated = chrono::DateTime::parse_from_rfc3339("2026-12-02T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&chrono::Utc);
+        let index = render_index(&entries, &generated);
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&index).expect("the index is yaml");
+        assert_eq!(parsed["apiVersion"], serde_yaml::Value::from("v1"));
+        assert_eq!(
+            parsed["generated"],
+            serde_yaml::Value::from("2026-12-02T00:00:00Z")
+        );
+        let demo = &parsed["entries"]["demo"];
+        let list = demo.as_sequence().expect("the versions of demo");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], serde_yaml::Value::from("demo"));
+        assert_eq!(list[0]["version"], serde_yaml::Value::from("1.0.0"));
+        assert_eq!(list[0]["digest"], serde_yaml::Value::from("aa".repeat(32)));
+        assert_eq!(
+            list[0]["urls"],
+            serde_yaml::Value::from(vec![serde_yaml::Value::from("charts/demo-1.0.0.tgz")])
+        );
+        assert_eq!(
+            list[0]["created"],
+            serde_yaml::Value::from("2026-12-01T10:00:00Z")
+        );
+        let other = parsed["entries"]["other"][0]
+            .as_mapping()
+            .expect("the entry");
+        assert!(other.get(serde_yaml::Value::from("description")).is_some());
+        assert_eq!(
+            parsed["entries"]["other"][0]["apiVersion"],
+            serde_yaml::Value::from("v1")
+        );
+    }
+
+    #[test]
+    fn the_versions_are_ordered_newest_first() {
+        assert_eq!(
+            compare_versions("1.0.0", "1.0.0-alpha.1"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_versions("1.10.0", "1.9.0"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(compare_versions("abc", "abd"), std::cmp::Ordering::Less);
+    }
+}

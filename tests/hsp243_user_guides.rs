@@ -256,11 +256,6 @@ fn capabilities_table_matches_catalog_and_conformance() {
                 format.as_str()
             );
         }
-        let helm_row = format!("| `helm` | {no} | {no} | {no} |");
-        assert!(
-            content.contains(&helm_row),
-            "{rel_path} must declare helm as not served: '{helm_row}'"
-        );
     }
 }
 

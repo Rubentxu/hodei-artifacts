@@ -75,7 +75,7 @@ Derived from [`RepositoryFormat::served()`](crates/hodei-catalog/src/model.rs), 
 | `terraform` | Yes | Yes | No | `/terraform/{repo}/...` |
 | `conan` | Yes | No | No | `/conan/{repo}/...` |
 | `galaxy` | Yes | No | No | `/galaxy/{repo}/...` |
-| `helm` | No | No | No | Declared only; Helm charts use `oci` (`/v2/{repo}/...`) |
+| `helm` | Yes | No | No | `/helm/{repo}/...` classic `index.yaml`; charts published via `PUT /helm/{repo}/...` (no classic `helm push`); Helm OCI keeps riding `oci` (`/v2/`) |
 
 ---
 
