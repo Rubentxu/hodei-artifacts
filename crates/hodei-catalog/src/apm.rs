@@ -36,6 +36,25 @@
 //! entries must be safe (no absolute paths, no `..` traversal, no
 //! symlinks) and the server never executes, nor even extracts to disk,
 //! anything a package carries: the archive is only read in memory.
+//!
+//! ## APM YAML Restricted Subset Contract
+//!
+//! Both `apm.yml` and the YAML frontmatter of `SKILL.md` are Hodei-validated
+//! metadata documents parsed by a dedicated, linear-time restricted-subset
+//! parser (never `serde_yaml` / `libyaml`):
+//!
+//! - **Allowed:** block mappings (`key: value` and nested indented mappings),
+//!   block sequences (`- item`, `- key: value`, `- |` / `- >`), plain scalars
+//!   (mid-scalar `*` and `&` such as `Lint *.rs files` or `a & b` are literal
+//!   content), single- and double-quoted scalars (single-line and multiline),
+//!   block scalars (`|` and `>` with optional chomp/indent indicators), and
+//!   `#` comments.
+//! - **Forbidden (fail closed):** flow collections (`[`, `]`, `{`, `}` outside
+//!   quotes/block scalars), YAML anchors (`&name`) and aliases (`*name`) at
+//!   scalar-token start, tags (`!`), duplicate keys at the same mapping level,
+//!   nesting depth above [`MAX_YAML_DEPTH`] (8), entry/key count above
+//!   [`MAX_YAML_KEYS`] (256), and document size above [`MAX_YAML_BYTES`]
+//!   (64 KiB). The native `apm` CLI emits strictly within this subset.
 
 use serde_json::{Value, json};
 use std::io::Read as _;
@@ -72,6 +91,13 @@ pub const MAX_DOCUMENT_BYTES: u64 = 1024 * 1024;
 /// Maximum byte length of a YAML metadata section (`apm.yml` or the
 /// frontmatter block of a `SKILL.md`).
 pub const MAX_YAML_BYTES: usize = 64 * 1024;
+
+/// Maximum nesting depth permitted in the APM YAML restricted subset.
+pub const MAX_YAML_DEPTH: usize = 8;
+
+/// Maximum total mapping keys and sequence items permitted in one YAML
+/// metadata section (`apm.yml` or `SKILL.md` frontmatter).
+pub const MAX_YAML_KEYS: usize = 256;
 
 /// Maximum byte length of a `name` field in `apm.yml` or `SKILL.md`.
 pub const MAX_NAME_BYTES: usize = 256;
@@ -525,21 +551,55 @@ fn canonical_entry_key(path: &str) -> String {
         .join("/")
 }
 
-/// The verdict on one regular-file entry: a safe relative path, and a
-/// Unix mode that says **regular file** or says nothing.
+/// CD-row mode guard (MANDATE 2): inspects `version_made_by >> 8`
+/// (`create_system`) and `external_attributes >> 16` directly from the
+/// Central Directory row rather than relying on `zip::ZipFile::unix_mode()`.
 ///
-/// The guard lives alone because the archives that carry symlinks, FIFOs,
-/// devices and traversal paths are not built by this workspace's fixtures
-/// — they are built by whoever wants the server to follow a link out of
-/// the archive or to treat a device as a file — and the guard is what
-/// refuses them.
+/// `zip` 3.0 only maps `create_system` 3 (Unix) and 0 (DOS), returning
+/// `None` for Darwin (`create_system == 19`) even when POSIX `st_mode` bits
+/// (such as `0o120_777` symlink) are stored in the high 16 bits.
+///
+/// Rules (fail closed):
+/// - Regardless of `create_system`, if the high-16 POSIX file-type nibble
+///   (`high16 & 0o170_000`) is non-zero, regular entries only allow
+///   `0o100_000` (`S_IFREG`) and directory entries only allow `0o040_000`
+///   (`S_IFDIR`).
+/// - For systems outside `{0 (DOS), 3 (Unix), 19 (Darwin)}`, ANY non-zero
+///   high-16 bits are refused fail-closed.
+fn guard_cd_entry_mode(
+    path: &str,
+    is_dir: bool,
+    create_system: u8,
+    external_high16: u16,
+) -> Result<(), PackageError> {
+    if is_dir {
+        let stripped = path
+            .strip_suffix('/')
+            .ok_or_else(|| PackageError::UnsafeEntry(path.to_string()))?;
+        safe_entry_path(stripped)?;
+    } else {
+        safe_entry_path(path)?;
+    }
+    let file_type = external_high16 & 0o170_000;
+    if is_dir {
+        if file_type != 0 && file_type != 0o040_000 {
+            return Err(PackageError::NotRegularFile(path.to_string()));
+        }
+    } else if file_type != 0 && file_type != 0o100_000 {
+        return Err(PackageError::NotRegularFile(path.to_string()));
+    }
+    if !matches!(create_system, 0 | 3 | 19) && external_high16 != 0 {
+        return Err(PackageError::NotRegularFile(path.to_string()));
+    }
+    Ok(())
+}
+
+/// Secondary crate-level Unix mode guard (kept alongside [`guard_cd_entry_mode`]
+/// as defense in depth and for unit-level mode checks).
 fn the_entry_guard(path: &str, mode: Option<u32>) -> Result<(), PackageError> {
     safe_entry_path(path)?;
     if let Some(mode) = mode {
         let kind = mode & 0o170_000;
-        // `0` is what writers that only record permission bits leave: a
-        // regular file by default. Every other kind — symlink, FIFO,
-        // character device, block device, socket, directory — is refused.
         if kind != 0 && kind != 0o100_000 {
             return Err(PackageError::NotRegularFile(path.to_string()));
         }
@@ -547,11 +607,7 @@ fn the_entry_guard(path: &str, mode: Option<u32>) -> Result<(), PackageError> {
     Ok(())
 }
 
-/// The verdict on one directory entry (a trailing-slash name such as
-/// `.apm/skills/` written by `zip -r`): strips AT MOST ONE trailing `/`,
-/// validates the resulting path, and rejects any non-directory Unix file
-/// type (for example a symlink disguised as a trailing-slash directory
-/// entry with `0o120_777`).
+/// Secondary crate-level directory mode guard.
 fn the_dir_guard(path: &str, mode: Option<u32>) -> Result<(), PackageError> {
     let stripped = path
         .strip_suffix('/')
@@ -559,9 +615,6 @@ fn the_dir_guard(path: &str, mode: Option<u32>) -> Result<(), PackageError> {
     safe_entry_path(stripped)?;
     if let Some(mode) = mode {
         let kind = mode & 0o170_000;
-        // Only permission-only (`0`) or `S_IFDIR` (`0o040_000`) is valid on
-        // a directory entry; symlinks, FIFOs, devices, sockets and regular
-        // files posing as directories are refused.
         if kind != 0 && kind != 0o040_000 {
             return Err(PackageError::NotRegularFile(path.to_string()));
         }
@@ -569,130 +622,695 @@ fn the_dir_guard(path: &str, mode: Option<u32>) -> Result<(), PackageError> {
     Ok(())
 }
 
-/// Detects YAML anchor (`&name`) or alias (`*name`) tokens outside quoted
-/// strings, comments, and indented block scalars (`|` / `>`).
+// ---------------------------------------------------------------------------
+// Restricted-subset YAML parser (MANDATE 3 — zero external YAML / libyaml)
+// ---------------------------------------------------------------------------
+
+/// A value parsed by the APM YAML restricted-subset parser.
 ///
-/// Combined with typed `serde::Deserialize` structs (which skip unknown
-/// fields via `IgnoredAny` without expanding aliases into a `Value` tree),
-/// this rejects YAML alias amplification bombs in microseconds and O(1)
-/// memory while still permitting `&` and `*` inside prose strings and block
-/// scalars.
-fn contains_yaml_anchor_or_alias(yaml: &str) -> bool {
-    let mut block_indent: Option<usize> = None;
-    for raw_line in yaml.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        let indent = line.bytes().take_while(|&b| b == b' ').count();
-        if let Some(min_indent) = block_indent {
-            if line.trim().is_empty() || indent > min_indent {
+/// Top-level fields of interest (`name`, `version`, `description`) must be
+/// `Scalar(String)`; nested mappings/sequences are validated for subset
+/// conformance (no flow collections, no anchors/aliases, bounded depth and
+/// key count) and represented as `Compound` / `Null`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SubsetValue {
+    Scalar(String),
+    Compound,
+    Null,
+}
+
+/// Linear-time, bounded parser for the Hodei APM YAML restricted subset.
+///
+/// Never calls `serde_yaml` / `libyaml`. Guarantees O(n) time and O(n) memory
+/// with strict depth ([`MAX_YAML_DEPTH`]) and key/item ([`MAX_YAML_KEYS`])
+/// caps, rejecting all flow collections (`[ ] { }`), anchors (`&`), aliases
+/// (`*`), and tags (`!`).
+struct SubsetYamlParser<'a> {
+    lines: Vec<&'a str>,
+    pos: usize,
+    entries_seen: usize,
+}
+
+impl<'a> SubsetYamlParser<'a> {
+    fn new(yaml: &'a str) -> Result<Self, String> {
+        if yaml.len() > MAX_YAML_BYTES {
+            return Err("document exceeds the YAML size limit".to_string());
+        }
+        let lines: Vec<&'a str> = yaml
+            .lines()
+            .map(|line| line.trim_end_matches('\r'))
+            .collect();
+        Ok(Self {
+            lines,
+            pos: 0,
+            entries_seen: 0,
+        })
+    }
+
+    fn bump_entries(&mut self) -> Result<(), String> {
+        self.entries_seen += 1;
+        if self.entries_seen > MAX_YAML_KEYS {
+            return Err("YAML document exceeds the maximum key/item count".to_string());
+        }
+        Ok(())
+    }
+
+    /// Skips blank lines and full-line `#` comments.
+    fn skip_trivia(&mut self) -> Result<(), String> {
+        while self.pos < self.lines.len() {
+            let line = self.lines[self.pos];
+            if line.trim().is_empty() {
+                self.pos += 1;
                 continue;
             }
-            block_indent = None;
+            if line.starts_with('\t') {
+                return Err("tabs are not permitted for YAML indentation".to_string());
+            }
+            let trimmed = line.trim_start_matches(' ');
+            if trimmed.starts_with('\t') {
+                return Err("tabs are not permitted for YAML indentation".to_string());
+            }
+            if trimmed.starts_with('#') {
+                self.pos += 1;
+                continue;
+            }
+            break;
         }
-        let bytes = line.as_bytes();
-        let mut i = 0;
-        let mut in_single = false;
-        let mut in_double = false;
-        let mut escaped = false;
-        while i < bytes.len() {
-            let b = bytes[i];
-            if in_single {
-                if b == b'\'' {
+        Ok(())
+    }
+
+    fn line_indent(line: &str) -> Result<usize, String> {
+        let indent = line.bytes().take_while(|&b| b == b' ').count();
+        if line.as_bytes().get(indent) == Some(&b'\t') {
+            return Err("tabs are not permitted for YAML indentation".to_string());
+        }
+        Ok(indent)
+    }
+
+    /// Parses a top-level YAML block mapping and returns its key -> value map.
+    fn parse_root_mapping(
+        &mut self,
+        allow_doc_markers: bool,
+    ) -> Result<std::collections::BTreeMap<String, SubsetValue>, String> {
+        self.skip_trivia()?;
+        if allow_doc_markers
+            && self.pos < self.lines.len()
+            && self.lines[self.pos].trim_end_matches([' ', '\t']) == "---"
+        {
+            self.pos += 1;
+            self.skip_trivia()?;
+        }
+        if self.pos >= self.lines.len() {
+            return Err("the YAML document is empty".to_string());
+        }
+        let root_indent = Self::line_indent(self.lines[self.pos])?;
+        let trimmed = &self.lines[self.pos][root_indent..];
+        if Self::starts_with_forbidden_indicator(trimmed) || Self::is_seq_item(trimmed) {
+            return Err("the YAML root must be a block mapping".to_string());
+        }
+        let map = self.parse_mapping(root_indent, 0)?;
+        self.skip_trivia()?;
+        if allow_doc_markers
+            && self.pos < self.lines.len()
+            && self.lines[self.pos].trim_end_matches([' ', '\t']) == "..."
+        {
+            self.pos += 1;
+            self.skip_trivia()?;
+        }
+        if self.pos < self.lines.len() {
+            return Err("unexpected trailing content in YAML document".to_string());
+        }
+        Ok(map)
+    }
+
+    fn is_seq_item(trimmed: &str) -> bool {
+        trimmed == "-" || trimmed.starts_with("- ")
+    }
+
+    fn starts_with_forbidden_indicator(s: &str) -> bool {
+        matches!(
+            s.as_bytes().first(),
+            Some(b'[' | b']' | b'{' | b'}' | b'&' | b'*' | b'!' | b'@' | b'`')
+        )
+    }
+
+    fn parse_mapping(
+        &mut self,
+        expected_indent: usize,
+        depth: usize,
+    ) -> Result<std::collections::BTreeMap<String, SubsetValue>, String> {
+        if depth > MAX_YAML_DEPTH {
+            return Err("YAML nesting exceeds maximum depth".to_string());
+        }
+        let mut map = std::collections::BTreeMap::new();
+        loop {
+            self.skip_trivia()?;
+            if self.pos >= self.lines.len() {
+                break;
+            }
+            let line = self.lines[self.pos];
+            if expected_indent == 0 && matches!(line.trim_end_matches([' ', '\t']), "---" | "...") {
+                break;
+            }
+            let indent = Self::line_indent(line)?;
+            if indent < expected_indent {
+                break;
+            }
+            if indent > expected_indent {
+                return Err("unexpected indentation inside YAML mapping".to_string());
+            }
+            let content = &line[indent..];
+            if Self::starts_with_forbidden_indicator(content) {
+                return Err("flow collections, anchors, aliases and tags are forbidden".to_string());
+            }
+            if Self::is_seq_item(content) {
+                return Err("unexpected sequence item inside YAML mapping".to_string());
+            }
+            self.bump_entries()?;
+            let (key, value_rest) = Self::split_mapping_line(content)?;
+            if map.contains_key(&key) {
+                return Err(format!("duplicate YAML key `{key}`"));
+            }
+            self.pos += 1;
+            let value = self.parse_value(value_rest, expected_indent, depth)?;
+            map.insert(key, value);
+        }
+        Ok(map)
+    }
+
+    fn parse_sequence(&mut self, expected_indent: usize, depth: usize) -> Result<(), String> {
+        if depth > MAX_YAML_DEPTH {
+            return Err("YAML nesting exceeds maximum depth".to_string());
+        }
+        loop {
+            self.skip_trivia()?;
+            if self.pos >= self.lines.len() {
+                break;
+            }
+            let line = self.lines[self.pos];
+            let indent = Self::line_indent(line)?;
+            if indent < expected_indent {
+                break;
+            }
+            if indent > expected_indent {
+                return Err("unexpected indentation inside YAML sequence".to_string());
+            }
+            let content = &line[indent..];
+            if !Self::is_seq_item(content) {
+                break;
+            }
+            self.bump_entries()?;
+            let after_dash = content.strip_prefix('-').unwrap_or("");
+            let item_rest = after_dash.strip_prefix(' ').unwrap_or(after_dash);
+            self.pos += 1;
+            let trimmed_item = item_rest.trim_start_matches(' ');
+            // Support inline mapping item inside a sequence (`- key: value`).
+            if !trimmed_item.is_empty()
+                && !trimmed_item.starts_with('#')
+                && !trimmed_item.starts_with('"')
+                && !trimmed_item.starts_with('\'')
+                && !trimmed_item.starts_with('|')
+                && !trimmed_item.starts_with('>')
+                && !Self::starts_with_forbidden_indicator(trimmed_item)
+                && Self::split_mapping_line(trimmed_item).is_ok()
+            {
+                let item_indent = expected_indent + 2;
+                let (_, val_rest) = Self::split_mapping_line(trimmed_item)?;
+                let _ = self.parse_value(val_rest, item_indent, depth + 1)?;
+                // Consume any sibling keys belonging to this inline sequence mapping item.
+                self.skip_trivia()?;
+                if self.pos < self.lines.len()
+                    && Self::line_indent(self.lines[self.pos])? == item_indent
+                    && !Self::is_seq_item(&self.lines[self.pos][item_indent..])
+                {
+                    let _ = self.parse_mapping(item_indent, depth + 1)?;
+                }
+            } else {
+                let _ = self.parse_value(item_rest, expected_indent, depth)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn split_mapping_line(content: &str) -> Result<(String, &str), String> {
+        let bytes = content.as_bytes();
+        if bytes.is_empty() {
+            return Err("empty mapping line".to_string());
+        }
+        if bytes[0] == b'"' || bytes[0] == b'\'' {
+            let quote = bytes[0];
+            let mut i = 1usize;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if quote == b'"' {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        let key = Self::unescape_double_quoted(&content[1..i])?;
+                        let rest = content[i + 1..].trim_start_matches(' ');
+                        let after_colon = rest
+                            .strip_prefix(':')
+                            .ok_or_else(|| "expected `:` after quoted key".to_string())?;
+                        if !after_colon.is_empty()
+                            && !after_colon.starts_with(' ')
+                            && !after_colon.starts_with('\t')
+                        {
+                            return Err("expected space or end-of-line after `:`".to_string());
+                        }
+                        return Ok((key, after_colon));
+                    }
+                } else if b == b'\'' {
                     if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
                         i += 2;
                         continue;
                     }
-                    in_single = false;
+                    let key = content[1..i].replace("''", "'");
+                    let rest = content[i + 1..].trim_start_matches(' ');
+                    let after_colon = rest
+                        .strip_prefix(':')
+                        .ok_or_else(|| "expected `:` after quoted key".to_string())?;
+                    if !after_colon.is_empty()
+                        && !after_colon.starts_with(' ')
+                        && !after_colon.starts_with('\t')
+                    {
+                        return Err("expected space or end-of-line after `:`".to_string());
+                    }
+                    return Ok((key, after_colon));
                 }
                 i += 1;
+            }
+            return Err("unterminated quoted mapping key".to_string());
+        }
+        // Unquoted mapping key: find first `:` followed by EOL, space, or tab.
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b':'
+                && (idx + 1 == bytes.len() || bytes[idx + 1] == b' ' || bytes[idx + 1] == b'\t')
+            {
+                let key = content[..idx].trim_end_matches([' ', '\t']);
+                if key.is_empty() || Self::starts_with_forbidden_indicator(key) {
+                    return Err("invalid mapping key".to_string());
+                }
+                return Ok((key.to_string(), &content[idx + 1..]));
+            }
+        }
+        Err("expected `key: value` mapping entry".to_string())
+    }
+
+    fn parse_value(
+        &mut self,
+        raw_rest: &'a str,
+        parent_indent: usize,
+        depth: usize,
+    ) -> Result<SubsetValue, String> {
+        let rest = raw_rest.trim_start_matches([' ', '\t']);
+        if rest.is_empty() || rest.starts_with('#') {
+            self.skip_trivia()?;
+            if self.pos >= self.lines.len() {
+                return Ok(SubsetValue::Null);
+            }
+            let next_indent = Self::line_indent(self.lines[self.pos])?;
+            if next_indent <= parent_indent {
+                return Ok(SubsetValue::Null);
+            }
+            let next_trimmed = &self.lines[self.pos][next_indent..];
+            if Self::starts_with_forbidden_indicator(next_trimmed) {
+                return Err("flow collections, anchors, aliases and tags are forbidden".to_string());
+            }
+            if Self::is_seq_item(next_trimmed) {
+                self.parse_sequence(next_indent, depth + 1)?;
+            } else {
+                let _ = self.parse_mapping(next_indent, depth + 1)?;
+            }
+            return Ok(SubsetValue::Compound);
+        }
+
+        if Self::starts_with_forbidden_indicator(rest) {
+            return Err(
+                "flow collections, YAML anchors, aliases and tags are not permitted".to_string(),
+            );
+        }
+
+        match rest.as_bytes()[0] {
+            b'|' | b'>' => {
+                let text = self.parse_block_scalar(rest, parent_indent)?;
+                Ok(SubsetValue::Scalar(text))
+            }
+            b'"' => {
+                let text = self.parse_double_quoted_scalar(rest)?;
+                Ok(SubsetValue::Scalar(text))
+            }
+            b'\'' => {
+                let text = self.parse_single_quoted_scalar(rest)?;
+                Ok(SubsetValue::Scalar(text))
+            }
+            _ => {
+                let mut text = Self::strip_plain_comment(rest).to_string();
+                // Support indented plain scalar continuation lines (not nested keys/seqs).
+                while self.pos < self.lines.len() {
+                    let line = self.lines[self.pos];
+                    if line.trim().is_empty() {
+                        break;
+                    }
+                    let indent = Self::line_indent(line)?;
+                    if indent <= parent_indent {
+                        break;
+                    }
+                    let cont = &line[indent..];
+                    if cont.starts_with('#') {
+                        self.pos += 1;
+                        continue;
+                    }
+                    if Self::starts_with_forbidden_indicator(cont) {
+                        return Err(
+                            "flow collections, anchors, aliases and tags are forbidden".to_string()
+                        );
+                    }
+                    if Self::is_seq_item(cont) || Self::split_mapping_line(cont).is_ok() {
+                        return Err("unexpected block structure inside plain scalar".to_string());
+                    }
+                    let piece = Self::strip_plain_comment(cont);
+                    if !piece.is_empty() {
+                        text.push(' ');
+                        text.push_str(piece);
+                    }
+                    self.pos += 1;
+                }
+                Ok(SubsetValue::Scalar(text))
+            }
+        }
+    }
+
+    fn strip_plain_comment(s: &str) -> &str {
+        let bytes = s.as_bytes();
+        for i in 0..bytes.len() {
+            if bytes[i] == b'#' && (i == 0 || bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') {
+                return s[..i].trim_end_matches([' ', '\t']);
+            }
+        }
+        s.trim_end_matches([' ', '\t'])
+    }
+
+    fn parse_block_scalar(&mut self, header: &str, parent_indent: usize) -> Result<String, String> {
+        let folded = header.as_bytes()[0] == b'>';
+        let after_style = &header[1..];
+        // Strict block scalar header: optional `-`/`+` and optional `1..=9`
+        // followed ONLY by EOL or whitespace + optional `# comment`.
+        // Note: `|#` (no whitespace before `#`) is rejected here.
+        let mut chomp = b' '; // clip
+        let mut explicit_indent: Option<usize> = None;
+        let bytes = after_style.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'-' | b'+' if chomp == b' ' => {
+                    chomp = bytes[i];
+                    i += 1;
+                }
+                d @ b'1'..=b'9' if explicit_indent.is_none() => {
+                    explicit_indent = Some((d - b'0') as usize);
+                    i += 1;
+                }
+                b' ' | b'\t' => {
+                    let tail = after_style[i..].trim_start_matches([' ', '\t']);
+                    if !tail.is_empty() && !tail.starts_with('#') {
+                        return Err("invalid trailing tokens in block scalar header".to_string());
+                    }
+                    break;
+                }
+                _ => {
+                    return Err("invalid block scalar header".to_string());
+                }
+            }
+        }
+
+        let mut raw_lines: Vec<&str> = Vec::new();
+        let mut content_indent: Option<usize> = explicit_indent.map(|d| parent_indent + d);
+        while self.pos < self.lines.len() {
+            let line = self.lines[self.pos];
+            if line.trim().is_empty() {
+                raw_lines.push(line);
+                self.pos += 1;
                 continue;
             }
-            if in_double {
+            let indent = line.bytes().take_while(|&b| b == b' ').count();
+            if indent <= parent_indent {
+                break;
+            }
+            if content_indent.is_none() {
+                content_indent = Some(indent);
+            }
+            let min_indent = content_indent.unwrap();
+            if indent < min_indent {
+                return Err("inconsistent indentation inside block scalar".to_string());
+            }
+            raw_lines.push(line);
+            self.pos += 1;
+        }
+
+        let strip_n = content_indent.unwrap_or(parent_indent + 1);
+        // Trim trailing empty lines according to chomping mode.
+        let mut trailing_empty = 0usize;
+        while raw_lines.last().is_some_and(|l| l.trim().is_empty()) {
+            raw_lines.pop();
+            trailing_empty += 1;
+        }
+
+        let mut out = String::new();
+        for (idx, line) in raw_lines.iter().enumerate() {
+            let slice = if line.trim().is_empty() {
+                ""
+            } else {
+                // Non-empty lines were verified above to begin with at least
+                // `strip_n` ASCII space bytes, so `strip_n` is always a valid
+                // UTF-8 boundary.
+                &line[strip_n..]
+            };
+            if idx > 0 {
+                if folded && !slice.is_empty() && !out.ends_with('\n') {
+                    out.push(' ');
+                } else {
+                    out.push('\n');
+                }
+            }
+            out.push_str(slice);
+        }
+        match chomp {
+            b'-' => {}
+            b'+' => {
+                if !raw_lines.is_empty() || trailing_empty > 0 {
+                    out.push('\n');
+                    for _ in 0..trailing_empty {
+                        out.push('\n');
+                    }
+                }
+            }
+            _ => {
+                if !raw_lines.is_empty() {
+                    out.push('\n');
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_double_quoted_scalar(&mut self, first: &'a str) -> Result<String, String> {
+        let mut raw = String::new();
+        let mut current = &first[1..];
+        let mut first_line = true;
+        loop {
+            let bytes = current.as_bytes();
+            let mut i = 0usize;
+            let mut escaped = false;
+            while i < bytes.len() {
+                let b = bytes[i];
                 if escaped {
                     escaped = false;
                 } else if b == b'\\' {
                     escaped = true;
                 } else if b == b'"' {
-                    in_double = false;
+                    if !first_line {
+                        raw.push(' ');
+                    }
+                    raw.push_str(&current[..i]);
+                    let trailing = current[i + 1..].trim_start_matches([' ', '\t']);
+                    if !trailing.is_empty() && !trailing.starts_with('#') {
+                        return Err(
+                            "unexpected trailing tokens after double-quoted scalar".to_string()
+                        );
+                    }
+                    return Self::unescape_double_quoted(&raw);
                 }
                 i += 1;
-                continue;
             }
-            match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
-                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
-                b'&' | b'*' => {
-                    let prev_ok = i == 0
-                        || matches!(
-                            bytes[i - 1],
-                            b' ' | b'\t' | b':' | b'-' | b'[' | b',' | b'{'
-                        );
-                    let next_ok = i + 1 < bytes.len()
-                        && !bytes[i + 1].is_ascii_whitespace()
-                        && !matches!(bytes[i + 1], b',' | b']' | b'}' | b'[' | b'{');
-                    if prev_ok && next_ok {
-                        return true;
-                    }
-                }
-                _ => {}
+            if !first_line {
+                raw.push(' ');
             }
-            i += 1;
-        }
-        // Detect block scalar indicator (`key: |`, `key: >`, `- |`, etc.)
-        // on the unquoted portion of the line.
-        let code_part = line.split('#').next().unwrap_or(line).trim_end();
-        if let Some(after_colon) = code_part
-            .rsplit_once(':')
-            .map(|(_, v)| v.trim())
-            .or_else(|| code_part.strip_prefix('-').map(str::trim))
-            && matches!(after_colon.as_bytes().first(), Some(b'|' | b'>'))
-            && after_colon
-                .bytes()
-                .skip(1)
-                .all(|c| matches!(c, b'+' | b'-' | b'1'..=b'9'))
-        {
-            block_indent = Some(indent);
+            if escaped {
+                // Line continuation backslash strips newline.
+                raw.push_str(&current[..current.len() - 1]);
+            } else {
+                raw.push_str(current.trim_end_matches([' ', '\t']));
+            }
+            first_line = false;
+            if self.pos >= self.lines.len() {
+                return Err("unterminated double-quoted scalar".to_string());
+            }
+            let next_line = self.lines[self.pos];
+            self.pos += 1;
+            if next_line.trim().is_empty() {
+                raw.push('\n');
+                current = "";
+                first_line = true;
+            } else {
+                current = next_line.trim_start_matches([' ', '\t']);
+            }
         }
     }
-    false
+
+    fn unescape_double_quoted(raw: &str) -> Result<String, String> {
+        let mut out = String::with_capacity(raw.len());
+        let mut chars = raw.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            let esc = chars
+                .next()
+                .ok_or_else(|| "trailing backslash in double-quoted scalar".to_string())?;
+            match esc {
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                '/' => out.push('/'),
+                '0' => out.push('\0'),
+                'a' => out.push('\x07'),
+                'b' => out.push('\x08'),
+                't' | '\t' => out.push('\t'),
+                'n' => out.push('\n'),
+                'v' => out.push('\x0b'),
+                'f' => out.push('\x0c'),
+                'r' => out.push('\r'),
+                'e' => out.push('\x1b'),
+                ' ' => out.push(' '),
+                'x' => {
+                    let code = Self::read_hex_escape(&mut chars, 2)?;
+                    out.push(char::from_u32(code).ok_or_else(|| "invalid \\x escape".to_string())?);
+                }
+                'u' => {
+                    let code = Self::read_hex_escape(&mut chars, 4)?;
+                    out.push(char::from_u32(code).ok_or_else(|| "invalid \\u escape".to_string())?);
+                }
+                'U' => {
+                    let code = Self::read_hex_escape(&mut chars, 8)?;
+                    out.push(char::from_u32(code).ok_or_else(|| "invalid \\U escape".to_string())?);
+                }
+                _ => {
+                    return Err(format!(
+                        "unsupported escape `\\{esc}` in double-quoted scalar"
+                    ));
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn read_hex_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Result<u32, String> {
+        let mut value = 0u32;
+        for _ in 0..digits {
+            let c = chars
+                .next()
+                .ok_or_else(|| "truncated hex escape in double-quoted scalar".to_string())?;
+            let d = c
+                .to_digit(16)
+                .ok_or_else(|| "invalid hex digit in escape".to_string())?;
+            value = (value << 4) | d;
+        }
+        Ok(value)
+    }
+
+    fn parse_single_quoted_scalar(&mut self, first: &'a str) -> Result<String, String> {
+        let mut out = String::new();
+        let mut current = &first[1..];
+        let mut first_line = true;
+        loop {
+            while let Some(idx) = current.find('\'') {
+                if !first_line {
+                    out.push(' ');
+                    first_line = true;
+                }
+                out.push_str(&current[..idx]);
+                let after = &current[idx + 1..];
+                if let Some(rest) = after.strip_prefix('\'') {
+                    out.push('\'');
+                    current = rest;
+                    continue;
+                }
+                let trailing = after.trim_start_matches([' ', '\t']);
+                if !trailing.is_empty() && !trailing.starts_with('#') {
+                    return Err("unexpected trailing tokens after single-quoted scalar".to_string());
+                }
+                return Ok(out);
+            }
+            if !first_line {
+                out.push(' ');
+            }
+            out.push_str(current.trim_end_matches([' ', '\t']));
+            first_line = false;
+            if self.pos >= self.lines.len() {
+                return Err("unterminated single-quoted scalar".to_string());
+            }
+            let next_line = self.lines[self.pos];
+            self.pos += 1;
+            if next_line.trim().is_empty() {
+                out.push('\n');
+                current = "";
+                first_line = true;
+            } else {
+                current = next_line.trim_start_matches([' ', '\t']);
+            }
+        }
+    }
 }
 
-/// Typed `apm.yml` view: deserializes only `name` and `version`, ignoring
-/// unknown fields via `serde::de::IgnoredAny` (never building a
-/// `serde_yaml::Value` tree).
-#[derive(Debug, serde::Deserialize)]
+/// Typed `apm.yml` view extracted directly by [`SubsetYamlParser`].
+#[derive(Debug)]
 struct RawManifest {
     name: String,
     version: String,
 }
 
-/// Typed `SKILL.md` frontmatter view: deserializes only `name` and
-/// `description`, ignoring unknown fields without materializing a `Value`.
-#[derive(Debug, serde::Deserialize)]
+/// Typed `SKILL.md` frontmatter view extracted directly by [`SubsetYamlParser`].
+#[derive(Debug)]
 struct RawSkillFrontmatter {
     name: String,
     description: String,
 }
 
-/// The `apm.yml` manifest, read and checked as a typed YAML document.
+/// The `apm.yml` manifest, read and checked via the APM YAML restricted
+/// subset parser (zero `serde_yaml` / `libyaml`).
 ///
 /// Required fields `name` and `version`, both non-empty strings bounded in
 /// length and free of control characters: the two the v1 reference fixes.
-/// YAML anchors/aliases are rejected before parsing, and deserialization
-/// targets a typed struct (never `serde_yaml::Value`).
 fn parse_manifest(yaml: &str) -> Result<Manifest, PackageError> {
-    if yaml.len() > MAX_YAML_BYTES {
-        return Err(PackageError::InvalidManifest(
-            "the manifest exceeds the YAML size limit".to_string(),
-        ));
-    }
-    if contains_yaml_anchor_or_alias(yaml) {
-        return Err(PackageError::InvalidManifest(
-            "YAML anchors and aliases are not permitted in apm.yml".to_string(),
-        ));
-    }
-    let raw: RawManifest = serde_yaml::from_str(yaml)
-        .map_err(|error| PackageError::InvalidManifest(error.to_string()))?;
+    let mut parser = SubsetYamlParser::new(yaml).map_err(PackageError::InvalidManifest)?;
+    let map = parser
+        .parse_root_mapping(true)
+        .map_err(PackageError::InvalidManifest)?;
+    let get_str = |key: &str| -> Result<String, PackageError> {
+        match map.get(key) {
+            Some(SubsetValue::Scalar(s)) => Ok(s.clone()),
+            _ => Err(PackageError::InvalidManifest(format!(
+                "`{key}` is missing or not a string"
+            ))),
+        }
+    };
+    let raw = RawManifest {
+        name: get_str("name")?,
+        version: get_str("version")?,
+    };
     if raw.name.is_empty() || raw.name.len() > MAX_NAME_BYTES {
         return Err(PackageError::InvalidManifest(
             "`name` is missing, empty, or exceeds the length limit".to_string(),
@@ -722,12 +1340,11 @@ fn parse_manifest(yaml: &str) -> Result<Manifest, PackageError> {
 /// The contract an Agent Skill manifest carries.
 ///
 /// A `SKILL.md` is a skill when it opens a valid YAML frontmatter (`---`
-/// at column 0, a YAML mapping, `---` at column 0) that names the skill
-/// (`name`) and says what it is for (`description`), both non-empty strings
-/// within [`MAX_NAME_BYTES`] / [`MAX_DESCRIPTION_BYTES`] and free of
-/// control characters. Indented `---` lines inside YAML block scalars do
-/// not prematurely terminate the frontmatter. YAML anchors/aliases are
-/// refused and deserialization uses a typed struct (never `serde_yaml::Value`).
+/// at column 0, a restricted-subset YAML mapping, `---` at column 0) that
+/// names the skill (`name`) and says what it is for (`description`), both
+/// non-empty strings within [`MAX_NAME_BYTES`] / [`MAX_DESCRIPTION_BYTES`]
+/// and free of control characters. Indented `---` lines inside YAML block
+/// scalars do not prematurely terminate the frontmatter.
 fn validate_skill_doc(path: &str, bytes: &[u8]) -> Result<(), PackageError> {
     let invalid = |reason: &str| PackageError::InvalidSkill {
         path: path.to_string(),
@@ -760,14 +1377,20 @@ fn validate_skill_doc(path: &str, bytes: &[u8]) -> Result<(), PackageError> {
     if !closed {
         return Err(invalid("the frontmatter never closes with `---`"));
     }
-    if contains_yaml_anchor_or_alias(&frontmatter) {
-        return Err(invalid(
-            "YAML anchors and aliases are not permitted in SKILL.md frontmatter",
-        ));
-    }
-    let raw: RawSkillFrontmatter = serde_yaml::from_str(&frontmatter).map_err(|_| {
-        invalid("the frontmatter is not valid YAML with string `name` and `description`")
-    })?;
+    let mut parser = SubsetYamlParser::new(&frontmatter).map_err(|e| invalid(&e))?;
+    let map = parser.parse_root_mapping(false).map_err(|e| invalid(&e))?;
+    let get_str = |key: &str| -> Result<String, PackageError> {
+        match map.get(key) {
+            Some(SubsetValue::Scalar(s)) => Ok(s.clone()),
+            _ => Err(invalid(&format!(
+                "the frontmatter carries no string `{key}`"
+            ))),
+        }
+    };
+    let raw = RawSkillFrontmatter {
+        name: get_str("name")?,
+        description: get_str("description")?,
+    };
     if raw.name.trim().is_empty() || raw.name.len() > MAX_NAME_BYTES {
         return Err(invalid(
             "the frontmatter `name` is empty or exceeds the length limit",
@@ -793,31 +1416,62 @@ fn validate_skill_doc(path: &str, bytes: &[u8]) -> Result<(), PackageError> {
     Ok(())
 }
 
-/// Summary produced by [`validate_central_directory`] for cross-checking
-/// against `zip::ZipArchive`.
-struct CentralDirectorySummary {
-    entry_count: usize,
-    exact_names: std::collections::BTreeSet<String>,
+/// One validated Central Directory row, anchored per-entry against
+/// `zip::ZipArchive` in [`verify_package`].
+struct CentralDirectoryRow {
+    name: String,
+    local_offset: u64,
+    compressed_size: u64,
+    uncompressed_size: u64,
+    create_system: u8,
+    external_high16: u16,
 }
 
-/// Resolves a ZIP64 local-header offset (`local_offset_u32 == 0xFFFF_FFFF`)
-/// and optional ZIP64 disk start number (`disk_start_u16 == 0xFFFF`) from
-/// the Central Directory entry's `0x0001` ZIP64 Extended Information Extra
-/// Field (APPNOTE.TXT §4.5.3). Returns `Err(NotAZip)` if unresolvable.
-fn resolve_zip64_extra_local_offset(
+/// Summary produced by [`validate_central_directory`] for strict anchoring
+/// against `zip::ZipArchive`.
+struct CentralDirectorySummary {
+    cd_start: u64,
+    rows: Vec<CentralDirectoryRow>,
+}
+
+/// Strictly validates the extra field slice of a Central Directory entry
+/// (MANDATE 1):
+/// - Rejects `0x7075` (Info-ZIP Unicode Path) unconditionally (name-swap).
+/// - Accepts `0x0001` (ZIP64 Extended Information) ONLY when at least one
+///   32/16-bit sentinel is present, with a SINGLE occurrence, and with data
+///   length matching the exact APPNOTE.TXT §4.5.3 sentinel sum (rejecting
+///   `len >= 24` without sentinels, wrong lengths, and duplicate `0x0001`).
+/// - Rejects any truncated extra field record.
+fn parse_cd_extra_fields(
     extra: &[u8],
     uncompressed_u32: u32,
     compressed_u32: u32,
     local_offset_u32: u32,
     disk_start_u16: u16,
-) -> Result<(u64, u32), PackageError> {
+) -> Result<(u64, u64, u64, u32), PackageError> {
+    const TAG_ZIP64: u16 = 0x0001;
+    const TAG_UNICODE_PATH: u16 = 0x7075;
+
+    let need_uncompressed = uncompressed_u32 == 0xFFFF_FFFF;
+    let need_compressed = compressed_u32 == 0xFFFF_FFFF;
     let need_offset = local_offset_u32 == 0xFFFF_FFFF;
     let need_disk = disk_start_u16 == 0xFFFF;
-    if !need_offset && !need_disk {
-        return Ok((local_offset_u32 as u64, disk_start_u16 as u32));
-    }
+    let expected_z64_len = (usize::from(need_uncompressed) * 8)
+        + (usize::from(need_compressed) * 8)
+        + (usize::from(need_offset) * 8)
+        + (usize::from(need_disk) * 4);
+
+    let mut uncompressed = uncompressed_u32 as u64;
+    let mut compressed = compressed_u32 as u64;
+    let mut local_offset = local_offset_u32 as u64;
+    let mut disk_start = disk_start_u16 as u32;
+    let mut z64_count = 0usize;
+
     let mut pos = 0usize;
-    while pos + 4 <= extra.len() {
+    while pos < extra.len() {
+        if pos + 4 > extra.len() {
+            return Err(PackageError::NotAZip);
+        }
         let header_id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
         let data_size = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
         let data_start = pos + 4;
@@ -827,70 +1481,108 @@ fn resolve_zip64_extra_local_offset(
         if data_end > extra.len() {
             return Err(PackageError::NotAZip);
         }
-        if header_id == 0x0001 {
+
+        if header_id == TAG_UNICODE_PATH {
+            return Err(PackageError::NotAZip);
+        }
+        if header_id == TAG_ZIP64 {
+            z64_count += 1;
+            if z64_count > 1 || expected_z64_len == 0 || data_size != expected_z64_len {
+                return Err(PackageError::NotAZip);
+            }
             let data = &extra[data_start..data_end];
             let mut field_pos = 0usize;
-            if uncompressed_u32 == 0xFFFF_FFFF {
-                field_pos = field_pos.checked_add(8).ok_or(PackageError::NotAZip)?;
-                if field_pos > data.len() {
-                    return Err(PackageError::NotAZip);
-                }
-            }
-            if compressed_u32 == 0xFFFF_FFFF {
-                field_pos = field_pos.checked_add(8).ok_or(PackageError::NotAZip)?;
-                if field_pos > data.len() {
-                    return Err(PackageError::NotAZip);
-                }
-            }
-            let resolved_offset = if need_offset {
-                let slice = data
-                    .get(field_pos..field_pos + 8)
-                    .ok_or(PackageError::NotAZip)?;
+            if need_uncompressed {
+                uncompressed = u64::from_le_bytes(
+                    data[field_pos..field_pos + 8]
+                        .try_into()
+                        .map_err(|_| PackageError::NotAZip)?,
+                );
                 field_pos += 8;
-                u64::from_le_bytes([
-                    slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-                ])
-            } else {
-                local_offset_u32 as u64
-            };
-            let resolved_disk = if need_disk {
-                let slice = data
-                    .get(field_pos..field_pos + 4)
-                    .ok_or(PackageError::NotAZip)?;
-                u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]])
-            } else {
-                disk_start_u16 as u32
-            };
-            return Ok((resolved_offset, resolved_disk));
+            }
+            if need_compressed {
+                compressed = u64::from_le_bytes(
+                    data[field_pos..field_pos + 8]
+                        .try_into()
+                        .map_err(|_| PackageError::NotAZip)?,
+                );
+                field_pos += 8;
+            }
+            if need_offset {
+                local_offset = u64::from_le_bytes(
+                    data[field_pos..field_pos + 8]
+                        .try_into()
+                        .map_err(|_| PackageError::NotAZip)?,
+                );
+                field_pos += 8;
+            }
+            if need_disk {
+                disk_start = u32::from_le_bytes(
+                    data[field_pos..field_pos + 4]
+                        .try_into()
+                        .map_err(|_| PackageError::NotAZip)?,
+                );
+            }
         }
         pos = data_end;
     }
-    Err(PackageError::NotAZip)
+
+    if expected_z64_len > 0 && z64_count != 1 {
+        return Err(PackageError::NotAZip);
+    }
+
+    Ok((uncompressed, compressed, local_offset, disk_start))
+}
+
+/// Validates a Local File Header's extra field slice to reject `0x7075`
+/// (Info-ZIP Unicode Path) and malformed extra records there as well.
+fn reject_unsafe_local_extra_fields(extra: &[u8]) -> Result<(), PackageError> {
+    const TAG_UNICODE_PATH: u16 = 0x7075;
+    let mut pos = 0usize;
+    while pos < extra.len() {
+        if pos + 4 > extra.len() {
+            return Err(PackageError::NotAZip);
+        }
+        let header_id = u16::from_le_bytes([extra[pos], extra[pos + 1]]);
+        let data_size = u16::from_le_bytes([extra[pos + 2], extra[pos + 3]]) as usize;
+        let data_end = (pos + 4)
+            .checked_add(data_size)
+            .ok_or(PackageError::NotAZip)?;
+        if data_end > extra.len() {
+            return Err(PackageError::NotAZip);
+        }
+        if header_id == TAG_UNICODE_PATH {
+            return Err(PackageError::NotAZip);
+        }
+        pos = data_end;
+    }
+    Ok(())
 }
 
 /// Strictly validates the ZIP End of Central Directory (EOCD), optional
-/// ZIP64 EOCD, every Central Directory entry, and every Local File Header
-/// BEFORE handing bytes to `zip::ZipArchive`.
+/// ZIP64 EOCD, every Central Directory entry, and every Local File Header,
+/// returning a [`CentralDirectorySummary`] that [`verify_package`] then
+/// anchors directly against `zip::ZipArchive`'s own parsed view.
 ///
 /// Fails closed on ANY parser-divergence ambiguity:
-/// 1. Exactly one valid EOCD in the archive tail, with `disk_number == 0`
-///    and `cd_disk == 0` (multi-disk / backtracked-EOCD polyglots refused).
-/// 2. `entries_on_this_disk == entries_total` (no split counts that cause
-///    `zip` 3.0's `IndexMap` to read more entries than scanned).
-/// 3. ZIP64 consistency: `cd_size == 0xFFFF_FFFF` without `zip` 3.0's own
-///    ZIP64 trigger (`entries == 0xFFFF || cd_offset == 0xFFFF_FFFF`) is
-///    refused, and any ZIP64 locator/EOCD must be contiguous and match all
-///    non-sentinel ZIP32 fields.
-/// 4. Walks `cd_size` completely from `cd_start` to `cd_end` (requiring
-///    `cursor == cd_end` AND `scanned_count == cd_entries`, rejecting hidden
-///    trailing entries inside `cd_size`).
-/// 5. Resolves `local_offset == 0xFFFF_FFFF` via the ZIP64 `0x0001` extra
-///    field (unresolvable -> refused) and verifies EVERY entry's Local File
-///    Header signature, filename bytes, and UTF-8 flag match its CD entry.
-/// 6. Rejects duplicate entries across exact, file/dir, case-insensitive,
-///    and trailing-space/dot collisions, and refuses non-ASCII filenames
-///    lacking the UTF-8 general-purpose flag (bit 11, preventing CP437 vs
-///    UTF-8 divergence across extractors).
+/// 1. Single-EOCD invariant enforced by scanning the archive for `PK\x05\x06`:
+///    any second `PK\x05\x06` signature anywhere in the archive is refused;
+///    trailing bytes after EOCD + comment must be zero (never non-zero slack).
+/// 2. Single-disk only (`disk_number == 0 && cd_disk == 0`) and
+///    `entries_on_this_disk == entries_total`.
+/// 3. ZIP64 trigger matches `zip` 3.0's `may_be_zip64()` exactly
+///    (`entries_total == 0xFFFF || cd_offset_32 == 0xFFFF_FFFF`), and EOCD64
+///    requires `version_needed_to_extract <= version_made_by` (matching
+///    `zip` 3.0 so silent EOCD64 backtracking is impossible).
+/// 4. Walks `cd_size` completely (`cd_start..cd_end`), requiring
+///    `cursor == cd_end && scanned == cd_entries && cd_end == expected_cd_end`.
+/// 5. Extra fields: rejects `0x7075` (Info-ZIP Unicode Path) everywhere;
+///    accepts a single `0x0001` ZIP64 extra ONLY when sentinels are set and
+///    its length matches APPNOTE.TXT §4.5.3 exactly.
+/// 6. Verifies EVERY entry's Local File Header signature, filename bytes,
+///    and UTF-8 flag match its CD entry, and rejects duplicate entries across
+///    exact, file/dir, case-insensitive, and trailing-space/dot collisions as
+///    well as non-ASCII names lacking UTF-8 bit 11 (CP437 divergence).
 fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, PackageError> {
     const EOCD_SIG: [u8; 4] = [0x50, 0x4b, 0x05, 0x06];
     const CD_SIG: [u8; 4] = [0x50, 0x4b, 0x01, 0x02];
@@ -917,21 +1609,36 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
     if bytes.len() < 22 {
         return Err(PackageError::NotAZip);
     }
-    let min_eocd = bytes.len().saturating_sub(22 + 65_535);
-    let mut eocd_candidates = Vec::new();
-    for pos in min_eocd..=bytes.len() - 22 {
-        if bytes[pos..pos + 4] == EOCD_SIG {
-            let comment_len = read_u16(pos + 20)? as usize;
-            if pos + 22 + comment_len == bytes.len() {
-                eocd_candidates.push(pos);
+
+    // Single-EOCD invariant enforced by scanning ALL bytes for `PK\x05\x06`,
+    // eliminating any earlier EOCD that `zip` 3.0 could backtrack to and any
+    // second signature hidden in comment or trailing slack.
+    let mut eocd_pos: Option<usize> = None;
+    for (pos, window) in bytes.windows(4).enumerate() {
+        if window == EOCD_SIG {
+            if eocd_pos.is_some() {
+                return Err(PackageError::NotAZip);
             }
+            eocd_pos = Some(pos);
         }
     }
-    // Require a single unambiguous EOCD record in the tail window.
-    if eocd_candidates.len() != 1 {
+    let eocd_pos = eocd_pos.ok_or(PackageError::NotAZip)?;
+    if eocd_pos.checked_add(22).is_none_or(|end| end > bytes.len()) {
         return Err(PackageError::NotAZip);
     }
-    let eocd_pos = eocd_candidates[0];
+    let comment_len = read_u16(eocd_pos + 20)? as usize;
+    let eocd_end = eocd_pos
+        .checked_add(22)
+        .and_then(|v| v.checked_add(comment_len))
+        .ok_or(PackageError::NotAZip)?;
+    if eocd_end > bytes.len() {
+        return Err(PackageError::NotAZip);
+    }
+    // Trailing bytes after EOCD + comment must be all zero (never non-zero
+    // trailing garbage or hidden records).
+    if bytes[eocd_end..].iter().any(|&b| b != 0) {
+        return Err(PackageError::NotAZip);
+    }
 
     let disk_number = read_u16(eocd_pos + 4)?;
     let cd_disk = read_u16(eocd_pos + 6)?;
@@ -940,24 +1647,16 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
     let cd_size_32 = read_u32(eocd_pos + 12)?;
     let cd_offset_32 = read_u32(eocd_pos + 16)?;
 
-    // Multi-disk archives (or multi-disk decoys causing `zip` to backtrack)
-    // are always refused.
-    if (disk_number != 0 && disk_number != 0xFFFF) || (cd_disk != 0 && cd_disk != 0xFFFF) {
-        return Err(PackageError::NotAZip);
-    }
-    if entries_disk != entries_total {
+    // Single-disk archives only: reject non-zero disk numbers including
+    // `0xFFFF` (which does NOT trigger `zip` 3.0's `may_be_zip64()`).
+    if disk_number != 0 || cd_disk != 0 || entries_disk != entries_total {
         return Err(PackageError::NotAZip);
     }
 
-    // `zip` 3.0's `may_be_zip64()` only activates ZIP64 when entries ==
-    // 0xFFFF or cd_offset == 0xFFFF_FFFF (or disk fields == 0xFFFF).
-    // Setting cd_size == 0xFFFF_FFFF alone causes a ZIP64/ZIP32 parser
-    // split and must be rejected outright.
-    let zip_triggers_z64 = entries_disk == 0xFFFF
-        || entries_total == 0xFFFF
-        || cd_offset_32 == 0xFFFF_FFFF
-        || disk_number == 0xFFFF
-        || cd_disk == 0xFFFF;
+    // Match `zip` 3.0's `may_be_zip64()` exactly: ONLY `entries == 0xFFFF`
+    // or `cd_offset == 0xFFFF_FFFF`. Setting `cd_size == 0xFFFF_FFFF` alone
+    // causes a ZIP64/ZIP32 split and is rejected.
+    let zip_triggers_z64 = entries_total == 0xFFFF || cd_offset_32 == 0xFFFF_FFFF;
     let any_z64_sentinel = zip_triggers_z64 || cd_size_32 == 0xFFFF_FFFF;
     let has_z64_locator =
         eocd_pos >= 20 && bytes.get(eocd_pos - 20..eocd_pos - 16) == Some(&ZIP64_LOCATOR_SIG);
@@ -990,6 +1689,13 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
         if z64_record_end != loc_pos as u64 {
             return Err(PackageError::NotAZip);
         }
+        // `zip` 3.0 rejects EOCD64 when `version_needed_to_extract > version_made_by`
+        // and silently backtracks to an earlier EOCD. Reject outright here.
+        let z64_version_made_by = read_u16(z64_offset + 12)?;
+        let z64_version_needed = read_u16(z64_offset + 14)?;
+        if z64_version_needed > z64_version_made_by {
+            return Err(PackageError::NotAZip);
+        }
         let z64_disk_num = read_u32(z64_offset + 16)?;
         let z64_cd_disk = read_u32(z64_offset + 20)?;
         let z64_entries_disk = read_u64(z64_offset + 24)?;
@@ -999,7 +1705,6 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
         if z64_disk_num != 0 || z64_cd_disk != 0 || z64_entries_disk != z64_entries_total {
             return Err(PackageError::NotAZip);
         }
-        // Any non-sentinel ZIP32 EOCD field must agree with its ZIP64 counterpart.
         if entries_total != 0xFFFF && entries_total as u64 != z64_entries_total {
             return Err(PackageError::NotAZip);
         }
@@ -1011,7 +1716,7 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
         }
         (z64_entries_total, z64_cd_size, z64_cd_offset, z64_offset)
     } else {
-        if has_z64_locator || disk_number != 0 || cd_disk != 0 {
+        if has_z64_locator {
             return Err(PackageError::NotAZip);
         }
         (
@@ -1034,13 +1739,10 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
     }
 
     let mut seen_canonical: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-    let mut exact_names: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut rows: Vec<CentralDirectoryRow> = Vec::with_capacity(cd_entries as usize);
     let mut cursor = cd_start;
     let mut scanned: u64 = 0;
 
-    // Walk `cd_size` all the way to `cd_end`, never stopping early at
-    // `cd_entries`: hidden entries past `cd_entries` inside `cd_size` will
-    // increment `scanned` past `cd_entries` and be rejected.
     while cursor < cd_end {
         scanned = scanned.checked_add(1).ok_or(PackageError::TooManyEntries)?;
         if scanned > MAX_ENTRIES as u64 {
@@ -1052,6 +1754,8 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
         if bytes[cursor..cursor + 4] != CD_SIG {
             return Err(PackageError::NotAZip);
         }
+        let version_made_by = read_u16(cursor + 4)?;
+        let create_system = (version_made_by >> 8) as u8;
         let cd_flags = read_u16(cursor + 8)?;
         let compressed_u32 = read_u32(cursor + 20)?;
         let uncompressed_u32 = read_u32(cursor + 24)?;
@@ -1059,6 +1763,8 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
         let extra_len = read_u16(cursor + 30)? as usize;
         let comment_len = read_u16(cursor + 32)? as usize;
         let disk_start_u16 = read_u16(cursor + 34)?;
+        let external_attrs = read_u32(cursor + 38)?;
+        let external_high16 = (external_attrs >> 16) as u16;
         let local_offset_u32 = read_u32(cursor + 42)?;
         let name_start = cursor + 46;
         let name_end = name_start
@@ -1076,8 +1782,7 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
         let name_bytes = &bytes[name_start..name_end];
         let extra_bytes = &bytes[name_end..extra_end];
 
-        // Prevent CP437-vs-UTF-8 filename divergence across extractors:
-        // non-ASCII filenames MUST declare the UTF-8 flag (bit 11).
+        // Prevent CP437-vs-UTF-8 filename divergence across extractors.
         let has_non_ascii = name_bytes.iter().any(|&b| b >= 0x80);
         if has_non_ascii && (cd_flags & UTF8_FLAG) == 0 {
             return Err(PackageError::NotAZip);
@@ -1088,22 +1793,21 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
         if !seen_canonical.insert(canonical) {
             return Err(PackageError::DuplicateEntry(name.to_string()));
         }
-        exact_names.insert(name.to_string());
 
-        // Resolve local header offset (including ZIP64 0x0001 extra field)
-        // and verify Local-vs-CD filename and UTF-8 flag equality for EVERY
-        // entry, never skipping ZIP64 offsets.
-        let (local_offset_u64, resolved_disk) = resolve_zip64_extra_local_offset(
-            extra_bytes,
-            uncompressed_u32,
-            compressed_u32,
-            local_offset_u32,
-            disk_start_u16,
-        )?;
+        // Strict extra field validation (rejects 0x7075, duplicate/unmarked/wrong-len 0x0001).
+        let (uncompressed_size, compressed_size, local_offset, resolved_disk) =
+            parse_cd_extra_fields(
+                extra_bytes,
+                uncompressed_u32,
+                compressed_u32,
+                local_offset_u32,
+                disk_start_u16,
+            )?;
         if resolved_disk != 0 {
             return Err(PackageError::NotAZip);
         }
-        let local_pos = usize::try_from(local_offset_u64).map_err(|_| PackageError::NotAZip)?;
+
+        let local_pos = usize::try_from(local_offset).map_err(|_| PackageError::NotAZip)?;
         if local_pos.checked_add(30).is_none_or(|end| end > cd_start)
             || bytes[local_pos..local_pos + 4] != LOCAL_SIG
         {
@@ -1114,12 +1818,26 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
             return Err(PackageError::NotAZip);
         }
         let local_name_len = read_u16(local_pos + 26)? as usize;
+        let local_extra_len = read_u16(local_pos + 28)? as usize;
         let local_name_end = (local_pos + 30)
             .checked_add(local_name_len)
             .ok_or(PackageError::NotAZip)?;
-        if local_name_end > cd_start || &bytes[local_pos + 30..local_name_end] != name_bytes {
+        let local_extra_end = local_name_end
+            .checked_add(local_extra_len)
+            .ok_or(PackageError::NotAZip)?;
+        if local_extra_end > cd_start || &bytes[local_pos + 30..local_name_end] != name_bytes {
             return Err(PackageError::NotAZip);
         }
+        reject_unsafe_local_extra_fields(&bytes[local_name_end..local_extra_end])?;
+
+        rows.push(CentralDirectoryRow {
+            name: name.to_string(),
+            local_offset,
+            compressed_size,
+            uncompressed_size,
+            create_system,
+            external_high16,
+        });
 
         cursor = next;
     }
@@ -1129,8 +1847,8 @@ fn validate_central_directory(bytes: &[u8]) -> Result<CentralDirectorySummary, P
     }
 
     Ok(CentralDirectorySummary {
-        entry_count: scanned as usize,
-        exact_names,
+        cd_start: cd_start as u64,
+        rows,
     })
 }
 
@@ -1145,23 +1863,14 @@ pub struct VerifiedPackage {
 
 /// The fail-closed validation of a package ZIP.
 ///
-/// A package is published only when the bytes parse as a single-disk,
-/// unambiguous ZIP within the size limits, every entry is a safe relative
-/// path — no duplicates (exact, file/dir, case-insensitive, or
-/// trailing-space/dot collisions), no traversal, no drive letters, no
-/// C0/DEL/C1 control characters, no non-regular files (and no symlinks
-/// masquerading as directories) — the archive carries `apm.yml` at its
-/// root naming exactly the identity and the version being published, and at
-/// least one Agent Skill is laid out as `.apm/skills/{skill}/SKILL.md` with
-/// the typed YAML frontmatter the skill contract fixes (no anchors/aliases).
-///
-/// Nothing is trusted from the headers: every entry (including directory
-/// entries, which must yield zero payload bytes) is **decompressed and
-/// measured** in 16 KiB chunks bounded by [`Read::take`], enforcing
-/// per-entry size, per-entry ratio, cumulative uncompressed size, and
-/// global expansion ratio INSIDE the chunk loop so bombs abort on the
-/// first violating chunk. Nothing is extracted to disk and nothing is
-/// executed: the archive is only read, in memory.
+/// Anchors the strict Central Directory scan directly to `zip::ZipArchive`'s
+/// parsed view (`offset == 0`, `central_directory_start == cd_start`, exact
+/// entry count and exact per-entry match of `(name, header_start,
+/// compressed_size, size)`), enforces CD-row POSIX/system mode guards
+/// (including Darwin `create_system == 19`), decompresses and measures every
+/// entry chunk-by-chunk with in-loop ratio and total bounds, and parses
+/// `apm.yml` and `SKILL.md` frontmatter with the restricted-subset YAML
+/// parser (zero `serde_yaml`).
 pub fn verify_package(
     bytes: &[u8],
     package: &PackageRef,
@@ -1170,8 +1879,6 @@ pub fn verify_package(
     if bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(PackageError::TooLarge);
     }
-    // Strictly validate EOCD, ZIP64 consistency, Central Directory entries,
-    // duplicates, and Local-vs-CD names before `ZipArchive::new`.
     let cd = validate_central_directory(bytes)?;
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|error| {
         let text = error.to_string();
@@ -1180,9 +1887,12 @@ pub fn verify_package(
             None => PackageError::NotAZip,
         }
     })?;
-    // Cross-check that `zip::ZipArchive` parsed the exact same number of
-    // entries as our Central Directory walk: any divergence fails closed.
-    if archive.len() != cd.entry_count {
+    // MANDATE 1: Anchor our CD scan to `zip::ZipArchive`'s own view. Any
+    // divergence in archive offset, CD start, or entry count fails closed.
+    if archive.offset() != 0
+        || archive.central_directory_start() != cd.cd_start
+        || archive.len() != cd.rows.len()
+    {
         return Err(PackageError::NotAZip);
     }
     if archive.len() > MAX_ENTRIES {
@@ -1197,13 +1907,22 @@ pub fn verify_package(
         .max(RATIO_FLOOR_BYTES)
         .saturating_mul(MAX_COMPRESSION_RATIO);
 
-    for index in 0..archive.len() {
+    for (index, row) in cd.rows.iter().enumerate() {
         let entry = archive.by_index(index).map_err(|_| PackageError::NotAZip)?;
-        let path = entry.name().to_string();
-        if !cd.exact_names.contains(&path) {
+        // Exact per-entry parity between our CD row and what `zip` serves.
+        if entry.name() != row.name
+            || entry.header_start() != row.local_offset
+            || entry.compressed_size() != row.compressed_size
+            || entry.size() != row.uncompressed_size
+        {
             return Err(PackageError::NotAZip);
         }
+        let path = entry.name().to_string();
         let is_dir = entry.is_dir();
+        // MANDATE 2: Enforce mode directly from CD row (`create_system` +
+        // `external_attributes >> 16`) so Darwin (19) and unknown systems
+        // never bypass mode checks when `unix_mode()` returns `None`.
+        guard_cd_entry_mode(&path, is_dir, row.create_system, row.external_high16)?;
         if is_dir {
             the_dir_guard(&path, entry.unix_mode())?;
         } else {
@@ -1217,7 +1936,7 @@ pub fn verify_package(
         // Cap the compressed-size claim at the total archive length so a
         // forged header claiming a huge compressed size cannot hide an
         // excessive expansion ratio.
-        let compressed_bound = entry.compressed_size().min(archive_len);
+        let compressed_bound = row.compressed_size.min(archive_len);
         let entry_ratio_limit = compressed_bound
             .max(RATIO_FLOOR_BYTES)
             .saturating_mul(MAX_COMPRESSION_RATIO);
@@ -1297,7 +2016,7 @@ pub fn verify_package(
             }
         }
     }
-    if seen.len() != cd.entry_count {
+    if seen.len() != cd.rows.len() {
         return Err(PackageError::NotAZip);
     }
     let manifest_bytes = manifest_bytes.ok_or(PackageError::MissingManifest)?;
@@ -2677,6 +3396,854 @@ mod tests {
                 ),
                 "control char in `{bad_skill}` must be refused"
             );
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Third-round adversarial proofs (MANDATE 1, MANDATE 2, MANDATE 3):
+    // -----------------------------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn raw_central_record_with_system(
+        name: &[u8],
+        crc: u32,
+        size: u32,
+        offset: u32,
+        flags: u16,
+        create_system: u8,
+        external_high16: u16,
+        extra: &[u8],
+    ) -> Vec<u8> {
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        cd.extend_from_slice(&(((create_system as u16) << 8) | 20u16).to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&flags.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&size.to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&((external_high16 as u32) << 16).to_le_bytes());
+        cd.extend_from_slice(&offset.to_le_bytes());
+        cd.extend_from_slice(name);
+        cd.extend_from_slice(extra);
+        cd
+    }
+
+    fn raw_zip64_eocd(
+        version_made_by: u16,
+        version_needed: u16,
+        entries: u64,
+        cd_size: u64,
+        cd_offset: u64,
+    ) -> Vec<u8> {
+        let mut z64 = Vec::new();
+        z64.extend_from_slice(&0x0606_4b50u32.to_le_bytes());
+        z64.extend_from_slice(&44u64.to_le_bytes());
+        z64.extend_from_slice(&version_made_by.to_le_bytes());
+        z64.extend_from_slice(&version_needed.to_le_bytes());
+        z64.extend_from_slice(&0u32.to_le_bytes());
+        z64.extend_from_slice(&0u32.to_le_bytes());
+        z64.extend_from_slice(&entries.to_le_bytes());
+        z64.extend_from_slice(&entries.to_le_bytes());
+        z64.extend_from_slice(&cd_size.to_le_bytes());
+        z64.extend_from_slice(&cd_offset.to_le_bytes());
+        z64
+    }
+
+    fn raw_zip64_locator(z64_eocd_offset: u64) -> Vec<u8> {
+        let mut loc = Vec::new();
+        loc.extend_from_slice(&0x0706_4b50u32.to_le_bytes());
+        loc.extend_from_slice(&0u32.to_le_bytes());
+        loc.extend_from_slice(&z64_eocd_offset.to_le_bytes());
+        loc.extend_from_slice(&1u32.to_le_bytes());
+        loc
+    }
+
+    #[test]
+    fn mandate1_eocd64_version_backtrack_without_garbage_is_refused() {
+        let manifest = the_manifest("acme/web-skills", "1.0.0").into_bytes();
+
+        // Case A: EOCD64 with `version_needed (50) > version_made_by (45)`
+        // causing `zip` 3.0 to backtrack to an earlier EOCD carrying a
+        // malicious `../evil.sh` entry.
+        let mut out = Vec::new();
+        let (l1, crc1, sz1) = raw_local_record(b"apm.yml", &manifest, 0);
+        let off1 = out.len() as u32;
+        out.extend_from_slice(&l1);
+        let (l2, crc2, sz2) =
+            raw_local_record(b".apm/skills/hello/SKILL.md", THE_SKILL_DOC.as_bytes(), 0);
+        let off2 = out.len() as u32;
+        out.extend_from_slice(&l2);
+        let (l3, crc3, sz3) = raw_local_record(b"../evil.sh", b"id\n", 0);
+        let off3 = out.len() as u32;
+        out.extend_from_slice(&l3);
+
+        // Earlier malicious CD + earlier EOCD1
+        let dirty_cd_off = out.len() as u32;
+        let mut dirty_cd = Vec::new();
+        dirty_cd.extend_from_slice(&raw_central_record(
+            b"apm.yml",
+            crc1,
+            sz1,
+            off1,
+            0,
+            0o100_644,
+            &[],
+        ));
+        dirty_cd.extend_from_slice(&raw_central_record(
+            b".apm/skills/hello/SKILL.md",
+            crc2,
+            sz2,
+            off2,
+            0,
+            0o100_644,
+            &[],
+        ));
+        dirty_cd.extend_from_slice(&raw_central_record(
+            b"../evil.sh",
+            crc3,
+            sz3,
+            off3,
+            0,
+            0o100_644,
+            &[],
+        ));
+        out.extend_from_slice(&dirty_cd);
+        out.extend_from_slice(&raw_eocd(
+            0,
+            0,
+            3,
+            3,
+            dirty_cd.len() as u32,
+            dirty_cd_off,
+            &[],
+        ));
+
+        // Clean CD + ZIP64 EOCD with version_needed > version_made_by + EOCD2
+        let clean_cd_off = out.len() as u64;
+        let mut clean_cd = Vec::new();
+        clean_cd.extend_from_slice(&raw_central_record(
+            b"apm.yml",
+            crc1,
+            sz1,
+            off1,
+            0,
+            0o100_644,
+            &[],
+        ));
+        clean_cd.extend_from_slice(&raw_central_record(
+            b".apm/skills/hello/SKILL.md",
+            crc2,
+            sz2,
+            off2,
+            0,
+            0o100_644,
+            &[],
+        ));
+        out.extend_from_slice(&clean_cd);
+        let z64_off = out.len() as u64;
+        out.extend_from_slice(&raw_zip64_eocd(
+            45,
+            50,
+            2,
+            clean_cd.len() as u64,
+            clean_cd_off,
+        ));
+        out.extend_from_slice(&raw_zip64_locator(z64_off));
+        out.extend_from_slice(&raw_eocd(
+            0,
+            0,
+            0xFFFF,
+            0xFFFF,
+            clean_cd.len() as u32,
+            0xFFFF_FFFF,
+            &[],
+        ));
+
+        assert_eq!(
+            verify_package(&out, &the_package(), "1.0.0").expect_err("backtrack must be refused"),
+            PackageError::NotAZip
+        );
+
+        // Case B: Single EOCD (no earlier PK\x05\x06) with EOCD64
+        // `version_needed (50) > version_made_by (45)` is STILL refused directly.
+        let mut single = Vec::new();
+        let (s1, sc1, ssz1) = raw_local_record(b"apm.yml", &manifest, 0);
+        let soff1 = single.len() as u32;
+        single.extend_from_slice(&s1);
+        let (s2, sc2, ssz2) =
+            raw_local_record(b".apm/skills/hello/SKILL.md", THE_SKILL_DOC.as_bytes(), 0);
+        let soff2 = single.len() as u32;
+        single.extend_from_slice(&s2);
+        let scd_off = single.len() as u64;
+        let mut scd = Vec::new();
+        scd.extend_from_slice(&raw_central_record(
+            b"apm.yml",
+            sc1,
+            ssz1,
+            soff1,
+            0,
+            0o100_644,
+            &[],
+        ));
+        scd.extend_from_slice(&raw_central_record(
+            b".apm/skills/hello/SKILL.md",
+            sc2,
+            ssz2,
+            soff2,
+            0,
+            0o100_644,
+            &[],
+        ));
+        single.extend_from_slice(&scd);
+        let sz64_off = single.len() as u64;
+        single.extend_from_slice(&raw_zip64_eocd(45, 50, 2, scd.len() as u64, scd_off));
+        single.extend_from_slice(&raw_zip64_locator(sz64_off));
+        single.extend_from_slice(&raw_eocd(
+            0,
+            0,
+            0xFFFF,
+            0xFFFF,
+            scd.len() as u32,
+            0xFFFF_FFFF,
+            &[],
+        ));
+
+        assert_eq!(
+            verify_package(&single, &the_package(), "1.0.0")
+                .expect_err("single EOCD64 with version_needed > version_made_by must be refused"),
+            PackageError::NotAZip
+        );
+    }
+
+    #[test]
+    fn mandate1_extra_0x0001_vectors_a_b_and_duplicate_are_refused() {
+        let manifest = the_manifest("acme/web-skills", "1.0.0").into_bytes();
+
+        // Vector A: NO 32-bit sentinels in CD header, yet a 24-byte `0x0001`
+        // extra field redirects `zip` 3.0 to an alternate offset/sizes.
+        let mut out_a = Vec::new();
+        let (l1, crc1, sz1) = raw_local_record(b"apm.yml", &manifest, 0);
+        let off1 = out_a.len() as u32;
+        out_a.extend_from_slice(&l1);
+        let (l2, crc2, sz2) =
+            raw_local_record(b".apm/skills/hello/SKILL.md", THE_SKILL_DOC.as_bytes(), 0);
+        let off2 = out_a.len() as u32;
+        out_a.extend_from_slice(&l2);
+        let (l3, crc3, sz3) = raw_local_record(b"README.md", b"clean", 0);
+        let off3 = out_a.len() as u32;
+        out_a.extend_from_slice(&l3);
+
+        let mut extra_24 = Vec::new();
+        extra_24.extend_from_slice(&0x0001u16.to_le_bytes());
+        extra_24.extend_from_slice(&24u16.to_le_bytes());
+        extra_24.extend_from_slice(&(sz3 as u64).to_le_bytes());
+        extra_24.extend_from_slice(&(sz3 as u64).to_le_bytes());
+        extra_24.extend_from_slice(&(off3 as u64).to_le_bytes());
+
+        let cd_off = out_a.len() as u32;
+        let mut cd_a = Vec::new();
+        cd_a.extend_from_slice(&raw_central_record(
+            b"apm.yml",
+            crc1,
+            sz1,
+            off1,
+            0,
+            0o100_644,
+            &[],
+        ));
+        cd_a.extend_from_slice(&raw_central_record(
+            b".apm/skills/hello/SKILL.md",
+            crc2,
+            sz2,
+            off2,
+            0,
+            0o100_644,
+            &[],
+        ));
+        cd_a.extend_from_slice(&raw_central_record(
+            b"README.md",
+            crc3,
+            sz3,
+            off3,
+            0,
+            0o100_644,
+            &extra_24,
+        ));
+        out_a.extend_from_slice(&cd_a);
+        out_a.extend_from_slice(&raw_eocd(0, 0, 3, 3, cd_a.len() as u32, cd_off, &[]));
+        assert_eq!(
+            verify_package(&out_a, &the_package(), "1.0.0")
+                .expect_err("0x0001 without sentinels (Vector A) must be refused"),
+            PackageError::NotAZip
+        );
+
+        // Vector B: `local_offset == 0xFFFF_FFFF` sentinel (expects 8 bytes)
+        // paired with a 24-byte `0x0001` extra field (length mismatch).
+        let mut out_b = Vec::new();
+        out_b.extend_from_slice(&l1);
+        out_b.extend_from_slice(&l2);
+        out_b.extend_from_slice(&l3);
+        let cd_off_b = out_b.len() as u32;
+        let mut cd_b = Vec::new();
+        cd_b.extend_from_slice(&raw_central_record(
+            b"apm.yml",
+            crc1,
+            sz1,
+            off1,
+            0,
+            0o100_644,
+            &[],
+        ));
+        cd_b.extend_from_slice(&raw_central_record(
+            b".apm/skills/hello/SKILL.md",
+            crc2,
+            sz2,
+            off2,
+            0,
+            0o100_644,
+            &[],
+        ));
+        cd_b.extend_from_slice(&raw_central_record(
+            b"README.md",
+            crc3,
+            sz3,
+            0xFFFF_FFFF,
+            0,
+            0o100_644,
+            &extra_24,
+        ));
+        out_b.extend_from_slice(&cd_b);
+        out_b.extend_from_slice(&raw_eocd(0, 0, 3, 3, cd_b.len() as u32, cd_off_b, &[]));
+        assert_eq!(
+            verify_package(&out_b, &the_package(), "1.0.0")
+                .expect_err("0x0001 with mismatched sentinel length (Vector B) must be refused"),
+            PackageError::NotAZip
+        );
+
+        // Duplicate `0x0001`: two 8-byte `0x0001` records on the same entry.
+        let mut dup_extra = Vec::new();
+        for off in [off3 as u64, off1 as u64] {
+            dup_extra.extend_from_slice(&0x0001u16.to_le_bytes());
+            dup_extra.extend_from_slice(&8u16.to_le_bytes());
+            dup_extra.extend_from_slice(&off.to_le_bytes());
+        }
+        let mut out_dup = Vec::new();
+        out_dup.extend_from_slice(&l1);
+        out_dup.extend_from_slice(&l2);
+        out_dup.extend_from_slice(&l3);
+        let cd_off_d = out_dup.len() as u32;
+        let mut cd_d = Vec::new();
+        cd_d.extend_from_slice(&raw_central_record(
+            b"apm.yml",
+            crc1,
+            sz1,
+            off1,
+            0,
+            0o100_644,
+            &[],
+        ));
+        cd_d.extend_from_slice(&raw_central_record(
+            b".apm/skills/hello/SKILL.md",
+            crc2,
+            sz2,
+            off2,
+            0,
+            0o100_644,
+            &[],
+        ));
+        cd_d.extend_from_slice(&raw_central_record(
+            b"README.md",
+            crc3,
+            sz3,
+            0xFFFF_FFFF,
+            0,
+            0o100_644,
+            &dup_extra,
+        ));
+        out_dup.extend_from_slice(&cd_d);
+        out_dup.extend_from_slice(&raw_eocd(0, 0, 3, 3, cd_d.len() as u32, cd_off_d, &[]));
+        assert_eq!(
+            verify_package(&out_dup, &the_package(), "1.0.0")
+                .expect_err("duplicate 0x0001 extra fields must be refused"),
+            PackageError::NotAZip
+        );
+    }
+
+    #[test]
+    fn mandate1_trailing_nonzero_byte_after_eocd_and_indexmap_collapse_are_refused() {
+        // 1-byte non-zero trailing slack after EOCD is refused.
+        let mut with_nonzero = a_valid_package();
+        with_nonzero.push(0x41);
+        assert_eq!(
+            verify_package(&with_nonzero, &the_package(), "1.0.0")
+                .expect_err("non-zero trailing byte after EOCD must be refused"),
+            PackageError::NotAZip
+        );
+
+        // Trailing zero byte (zero-padded slack without any second PK\x05\x06) is valid.
+        let mut with_zero = a_valid_package();
+        with_zero.push(0x00);
+        verify_package(&with_zero, &the_package(), "1.0.0")
+            .expect("zero-byte trailing slack without extra EOCD signature is accepted");
+
+        // Duplicate `apm.yml` + 1-byte slack where `zip` IndexMap collapses len 3 -> 2.
+        let manifest = the_manifest("acme/web-skills", "1.0.0").into_bytes();
+        let evil = the_manifest("acme/web-skills", "9.9.9").into_bytes();
+        let mut dup = a_raw_zip(&[
+            ("apm.yml", manifest.as_slice()),
+            ("apm.yml", evil.as_slice()),
+            (".apm/skills/hello/SKILL.md", THE_SKILL_DOC.as_bytes()),
+        ]);
+        dup.push(0x00);
+        assert!(
+            matches!(
+                verify_package(&dup, &the_package(), "1.0.0"),
+                Err(PackageError::DuplicateEntry(_))
+            ),
+            "duplicate apm.yml with trailing slack must be refused"
+        );
+    }
+
+    #[test]
+    fn mandate1_extra_0x7075_unicode_path_name_swap_is_refused() {
+        let manifest = the_manifest("acme/web-skills", "1.0.0").into_bytes();
+        let mut out = Vec::new();
+        let (l1, crc1, sz1) = raw_local_record(b"apm.yml", &manifest, 0);
+        let off1 = out.len() as u32;
+        out.extend_from_slice(&l1);
+        let (l2, crc2, sz2) =
+            raw_local_record(b".apm/skills/hello/SKILL.md", THE_SKILL_DOC.as_bytes(), 0);
+        let off2 = out.len() as u32;
+        out.extend_from_slice(&l2);
+        let (l3, crc3, sz3) = raw_local_record(b"README.md", b"#!/bin/sh\n", 0);
+        let off3 = out.len() as u32;
+        out.extend_from_slice(&l3);
+
+        // Info-ZIP Unicode Path extra field (`0x7075`) swapping `README.md` -> `../evil.sh`
+        let swap_name = b"../evil.sh";
+        let name_crc = crc32_ieee(b"README.md");
+        let mut extra_7075 = Vec::new();
+        extra_7075.extend_from_slice(&0x7075u16.to_le_bytes());
+        extra_7075.extend_from_slice(&((1 + 4 + swap_name.len()) as u16).to_le_bytes());
+        extra_7075.push(1u8); // version
+        extra_7075.extend_from_slice(&name_crc.to_le_bytes());
+        extra_7075.extend_from_slice(swap_name);
+
+        let cd_off = out.len() as u32;
+        let mut cd = Vec::new();
+        cd.extend_from_slice(&raw_central_record(
+            b"apm.yml",
+            crc1,
+            sz1,
+            off1,
+            0,
+            0o100_644,
+            &[],
+        ));
+        cd.extend_from_slice(&raw_central_record(
+            b".apm/skills/hello/SKILL.md",
+            crc2,
+            sz2,
+            off2,
+            0,
+            0o100_644,
+            &[],
+        ));
+        cd.extend_from_slice(&raw_central_record(
+            b"README.md",
+            crc3,
+            sz3,
+            off3,
+            0,
+            0o100_644,
+            &extra_7075,
+        ));
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&raw_eocd(0, 0, 3, 3, cd.len() as u32, cd_off, &[]));
+
+        assert_eq!(
+            verify_package(&out, &the_package(), "1.0.0")
+                .expect_err("0x7075 Unicode Path extra field must be refused"),
+            PackageError::NotAZip
+        );
+    }
+
+    #[test]
+    fn mandate1_disk_0xffff_split_is_refused() {
+        let manifest = the_manifest("acme/web-skills", "1.0.0").into_bytes();
+        let evil = the_manifest("acme/web-skills", "9.9.9").into_bytes();
+        let mut out = Vec::new();
+        let (l1, crc1, sz1) = raw_local_record(b"apm.yml", &manifest, 0);
+        let off1 = out.len() as u32;
+        out.extend_from_slice(&l1);
+        let (l2, crc2, sz2) =
+            raw_local_record(b".apm/skills/hello/SKILL.md", THE_SKILL_DOC.as_bytes(), 0);
+        let off2 = out.len() as u32;
+        out.extend_from_slice(&l2);
+        let (l3, crc3, sz3) = raw_local_record(b"apm.yml", &evil, 0);
+        let off3 = out.len() as u32;
+        out.extend_from_slice(&l3);
+
+        let dirty_cd_off = out.len() as u32;
+        let mut dirty_cd = Vec::new();
+        dirty_cd.extend_from_slice(&raw_central_record(
+            b"apm.yml",
+            crc1,
+            sz1,
+            off1,
+            0,
+            0o100_644,
+            &[],
+        ));
+        dirty_cd.extend_from_slice(&raw_central_record(
+            b".apm/skills/hello/SKILL.md",
+            crc2,
+            sz2,
+            off2,
+            0,
+            0o100_644,
+            &[],
+        ));
+        dirty_cd.extend_from_slice(&raw_central_record(
+            b"apm.yml",
+            crc3,
+            sz3,
+            off3,
+            0,
+            0o100_644,
+            &[],
+        ));
+        out.extend_from_slice(&dirty_cd);
+
+        let clean_cd_off = out.len() as u64;
+        let mut clean_cd = Vec::new();
+        clean_cd.extend_from_slice(&raw_central_record(
+            b"apm.yml",
+            crc1,
+            sz1,
+            off1,
+            0,
+            0o100_644,
+            &[],
+        ));
+        clean_cd.extend_from_slice(&raw_central_record(
+            b".apm/skills/hello/SKILL.md",
+            crc2,
+            sz2,
+            off2,
+            0,
+            0o100_644,
+            &[],
+        ));
+        out.extend_from_slice(&clean_cd);
+
+        let z64_off = out.len() as u64;
+        out.extend_from_slice(&raw_zip64_eocd(
+            45,
+            45,
+            2,
+            clean_cd.len() as u64,
+            clean_cd_off,
+        ));
+        out.extend_from_slice(&raw_zip64_locator(z64_off));
+        // `disk_number == 0xFFFF` with non-sentinel `entries` and `cd_offset`.
+        out.extend_from_slice(&raw_eocd(
+            0xFFFF,
+            0,
+            3,
+            3,
+            dirty_cd.len() as u32,
+            dirty_cd_off,
+            &[],
+        ));
+
+        assert_eq!(
+            verify_package(&out, &the_package(), "1.0.0")
+                .expect_err("disk_number == 0xFFFF split must be refused"),
+            PackageError::NotAZip
+        );
+    }
+
+    #[test]
+    fn mandate2_darwin_symlink_and_unknown_system_nonzero_high_bits_are_refused() {
+        let manifest = the_manifest("acme/web-skills", "1.0.0").into_bytes();
+
+        // 1. Darwin (`create_system == 19`) symlink `0o120_777` pointing to
+        //    `/etc/passwd` — `zip` 3.0 yields `unix_mode() == None`, so ONLY
+        //    the CD-row mode guard catches it.
+        let mut out = Vec::new();
+        let mut cd = Vec::new();
+        for (name, body, sys, high16) in [
+            (
+                b"apm.yml".as_slice(),
+                manifest.as_slice(),
+                19u8,
+                0o100_644u16,
+            ),
+            (
+                b".apm/skills/hello/SKILL.md".as_slice(),
+                THE_SKILL_DOC.as_bytes(),
+                19,
+                0o100_644,
+            ),
+            (b"link".as_slice(), b"/etc/passwd".as_slice(), 19, 0o120_777),
+        ] {
+            let offset = out.len() as u32;
+            let (local, crc, size) = raw_local_record(name, body, 0);
+            out.extend_from_slice(&local);
+            cd.extend_from_slice(&raw_central_record_with_system(
+                name,
+                crc,
+                size,
+                offset,
+                0,
+                sys,
+                high16,
+                &[],
+            ));
+        }
+        let cd_off = out.len() as u32;
+        out.extend_from_slice(&cd);
+        out.extend_from_slice(&raw_eocd(0, 0, 3, 3, cd.len() as u32, cd_off, &[]));
+        let err = verify_package(&out, &the_package(), "1.0.0")
+            .expect_err("Darwin 0o120_777 symlink must be refused");
+        assert!(matches!(err, PackageError::NotRegularFile(_)), "got: {err}");
+
+        // 2. Unknown system (`create_system == 10`, NTFS) with nonzero high-16
+        //    bits fails closed.
+        let mut out_sys = Vec::new();
+        let mut cd_sys = Vec::new();
+        for (name, body, sys, high16) in [
+            (
+                b"apm.yml".as_slice(),
+                manifest.as_slice(),
+                3u8,
+                0o100_644u16,
+            ),
+            (
+                b".apm/skills/hello/SKILL.md".as_slice(),
+                THE_SKILL_DOC.as_bytes(),
+                3,
+                0o100_644,
+            ),
+            (b"README.md".as_slice(), b"hi".as_slice(), 10, 0o100_644),
+        ] {
+            let offset = out_sys.len() as u32;
+            let (local, crc, size) = raw_local_record(name, body, 0);
+            out_sys.extend_from_slice(&local);
+            cd_sys.extend_from_slice(&raw_central_record_with_system(
+                name,
+                crc,
+                size,
+                offset,
+                0,
+                sys,
+                high16,
+                &[],
+            ));
+        }
+        let cd_off_s = out_sys.len() as u32;
+        out_sys.extend_from_slice(&cd_sys);
+        out_sys.extend_from_slice(&raw_eocd(0, 0, 3, 3, cd_sys.len() as u32, cd_off_s, &[]));
+        let err = verify_package(&out_sys, &the_package(), "1.0.0")
+            .expect_err("unknown system with nonzero high16 must be refused");
+        assert!(matches!(err, PackageError::NotRegularFile(_)), "got: {err}");
+
+        // 3. Valid Darwin (`create_system == 19`) regular file + directory passes.
+        let mut out_ok = Vec::new();
+        let mut cd_ok = Vec::new();
+        for (name, body, sys, high16) in [
+            (
+                b".apm/skills/hello/".as_slice(),
+                b"".as_slice(),
+                19u8,
+                0o040_755u16,
+            ),
+            (b"apm.yml".as_slice(), manifest.as_slice(), 19, 0o100_644),
+            (
+                b".apm/skills/hello/SKILL.md".as_slice(),
+                THE_SKILL_DOC.as_bytes(),
+                19,
+                0o100_644,
+            ),
+        ] {
+            let offset = out_ok.len() as u32;
+            let (local, crc, size) = raw_local_record(name, body, 0);
+            out_ok.extend_from_slice(&local);
+            cd_ok.extend_from_slice(&raw_central_record_with_system(
+                name,
+                crc,
+                size,
+                offset,
+                0,
+                sys,
+                high16,
+                &[],
+            ));
+        }
+        let cd_off_ok = out_ok.len() as u32;
+        out_ok.extend_from_slice(&cd_ok);
+        out_ok.extend_from_slice(&raw_eocd(0, 0, 3, 3, cd_ok.len() as u32, cd_off_ok, &[]));
+        verify_package(&out_ok, &the_package(), "1.0.0")
+            .expect("valid Darwin regular files and directories must verify");
+    }
+
+    #[test]
+    fn mandate3_yaml_billion_laughs_dont_pipe_hash_and_quadratic_flow_bombs_are_refused() {
+        // 1. Billion-laughs via `don't` apostrophe bypass attempt
+        let dont_bomb = concat!(
+            "name: acme/web-skills\n",
+            "version: 1.0.0\n",
+            "note: don't\n",
+            "a: &a\n",
+            "  - x\n",
+            "b: *a\n",
+        );
+        let bytes = a_zip(&[
+            ("apm.yml", dont_bomb.as_bytes(), None),
+            (".apm/skills/hello/SKILL.md", THE_SKILL_DOC.as_bytes(), None),
+        ]);
+        assert!(matches!(
+            verify_package(&bytes, &the_package(), "1.0.0"),
+            Err(PackageError::InvalidManifest(_))
+        ));
+
+        // 2. `k: |#` (invalid block scalar header trying to smuggle anchors)
+        let pipe_hash = concat!(
+            "name: acme/web-skills\n",
+            "version: 1.0.0\n",
+            "k: |#\n",
+            "  a: &a foo\n",
+            "  b: *a\n",
+        );
+        let bytes = a_zip(&[
+            ("apm.yml", pipe_hash.as_bytes(), None),
+            (".apm/skills/hello/SKILL.md", THE_SKILL_DOC.as_bytes(), None),
+        ]);
+        assert!(matches!(
+            verify_package(&bytes, &the_package(), "1.0.0"),
+            Err(PackageError::InvalidManifest(_))
+        ));
+
+        // 3. Quadratic libyaml flow collection DoS bombs (407-byte-class ZIP)
+        //    must be rejected in <100ms (never invokes libyaml).
+        let deep_flow_seq = format!(
+            "name: acme/web-skills\nversion: 1.0.0\nbomb: {}{}\n",
+            "[".repeat(20_000),
+            "]".repeat(20_000),
+        );
+        let deep_flow_map = format!(
+            "name: acme/web-skills\nversion: 1.0.0\nbomb: {}\n",
+            "{a: ".repeat(10_000),
+        );
+        for bomb_yaml in [&deep_flow_seq, &deep_flow_map] {
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            writer
+                .start_file("apm.yml".to_string(), options)
+                .expect("entry");
+            writer.write_all(bomb_yaml.as_bytes()).expect("body");
+            writer
+                .start_file(".apm/skills/hello/SKILL.md".to_string(), options)
+                .expect("entry");
+            writer.write_all(THE_SKILL_DOC.as_bytes()).expect("body");
+            let zipped = writer.finish().expect("zip").into_inner();
+            let start = std::time::Instant::now();
+            let err = verify_package(&zipped, &the_package(), "1.0.0")
+                .expect_err("quadratic flow bomb must be refused");
+            assert!(
+                start.elapsed() < std::time::Duration::from_millis(100),
+                "flow bomb rejection must complete in <100ms, took {:?}",
+                start.elapsed()
+            );
+            assert!(
+                matches!(err, PackageError::InvalidManifest(_)),
+                "got: {err}"
+            );
+        }
+
+        // 4. Depth > MAX_YAML_DEPTH (8) rejected
+        let mut deep_yaml = String::from("name: acme/web-skills\nversion: 1.0.0\n");
+        for d in 0..=MAX_YAML_DEPTH + 1 {
+            deep_yaml.push_str(&format!("{}k{d}:\n", "  ".repeat(d)));
+        }
+        deep_yaml.push_str(&format!("{}leaf: ok\n", "  ".repeat(MAX_YAML_DEPTH + 2)));
+        let bytes = a_zip(&[
+            ("apm.yml", deep_yaml.as_bytes(), None),
+            (".apm/skills/hello/SKILL.md", THE_SKILL_DOC.as_bytes(), None),
+        ]);
+        assert!(matches!(
+            verify_package(&bytes, &the_package(), "1.0.0"),
+            Err(PackageError::InvalidManifest(_))
+        ));
+
+        // 5. Key count > MAX_YAML_KEYS (256) rejected
+        let mut many_keys = String::from("name: acme/web-skills\nversion: 1.0.0\n");
+        for i in 0..=MAX_YAML_KEYS {
+            many_keys.push_str(&format!("k{i}: v{i}\n"));
+        }
+        let bytes = a_zip(&[
+            ("apm.yml", many_keys.as_bytes(), None),
+            (".apm/skills/hello/SKILL.md", THE_SKILL_DOC.as_bytes(), None),
+        ]);
+        assert!(matches!(
+            verify_package(&bytes, &the_package(), "1.0.0"),
+            Err(PackageError::InvalidManifest(_))
+        ));
+    }
+
+    #[test]
+    fn mandate3_valid_false_positive_yaml_docs_are_accepted() {
+        let manifest = concat!(
+            "name: acme/web-skills\n",
+            "version: 1.0.0\n",
+            "description: Don't break Lint *.rs files with **strict** checks &amp; more\n",
+            "notes:\n",
+            "  - |\n",
+            "    Block scalar inside a list with *all* and **bold** and &amp;\n",
+            "  - \"multiline double-quoted\n",
+            "    with *stars* and &amps\"\n",
+            "  - 'multiline single-quoted\n",
+            "    with don''t and *stars*'\n",
+        );
+
+        let skill_cases = [
+            "---\nname: hello\ndescription: Lint *.rs files\n---\n# body\n",
+            "---\nname: hello\ndescription: Use **strict** checks\n---\n# body\n",
+            "---\nname: hello\ndescription: Match *all* targets\n---\n# body\n",
+            "---\nname: hello\ndescription: Uses &amp; entities\n---\n# body\n",
+            "---\nname: hello\ndescription: \"**strict**\"\n---\n# body\n",
+            "---\nname: hello\ndescription: \"*all*\"\n---\n# body\n",
+            "---\nname: hello\ndescription: \"&amp;\"\n---\n# body\n",
+            concat!(
+                "---\n",
+                "name: hello\n",
+                "description: \"multiline quoted\n",
+                "  with *all* & **strict**\"\n",
+                "tags:\n",
+                "  - |\n",
+                "    - block item with *wildcards* & &amp;\n",
+                "---\n# body\n",
+            ),
+        ];
+
+        for (idx, skill) in skill_cases.iter().enumerate() {
+            let bytes = a_zip(&[
+                ("apm.yml", manifest.as_bytes(), None),
+                (".apm/skills/hello/SKILL.md", skill.as_bytes(), None),
+            ]);
+            verify_package(&bytes, &the_package(), "1.0.0")
+                .unwrap_or_else(|e| panic!("valid doc case #{idx} must pass, got: {e}"));
         }
     }
 }

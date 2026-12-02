@@ -177,6 +177,7 @@ impl IntoResponse for Failure {
 /// word a client needs to tell it apart from the others.
 fn the_title_of(status: StatusCode) -> &'static str {
     match status {
+        StatusCode::BAD_REQUEST => "bad request",
         StatusCode::UNAUTHORIZED => "unauthenticated",
         StatusCode::FORBIDDEN => "forbidden",
         StatusCode::NOT_FOUND => "not found",
@@ -411,12 +412,45 @@ async fn the_publish(
             }
         }
         None => {
-            // Pass `Bytes` straight into `Body::from(bytes)` without an
-            // extra copy; drop the memory lease once the buffer is handed
-            // off and persisted in CAS.
-            let (digest, length) =
-                write_the_content(state, write.account(), Body::from(bytes), None, None).await?;
-            drop(lease);
+            // Skip CAS staging/re-hashing when the blob is already present
+            // in CAS (e.g. another package/version or a concurrent identical
+            // PUT already committed it).
+            //
+            // Known cross-format concurrency notes (outside HSP-371's
+            // single-format scope, reconciled by the registry's GC/quota
+            // reconciliation path — HSP-138 `gc`/`scrub`):
+            // - Shared `crate::resolution::write_content` checks
+            //   `store.exists` before `commit` and settles quota on the
+            //   calling task, leaving a narrow TOCTOU window under two
+            //   simultaneous identical first-time uploads;
+            // - `write_content` recomputes SHA-256 while streaming bytes
+            //   into `BlobWriteSession` to enforce `CommitExpectation`;
+            // - A concurrent different-bytes race can write a blob before
+            //   `publish_immutable_idempotent` returns `409 Conflict`,
+            //   leaving an unreferenced blob reclaimed by GC.
+            let store = the_content_store(state)?;
+            let blob_present = store
+                .exists(&candidate_digest)
+                .await
+                .map_err(|error| Failure::from(the_blob_error(&error)))?;
+            let (digest, length) = if blob_present {
+                drop(lease);
+                (candidate_digest, candidate_len)
+            } else {
+                // Pass `Bytes` straight into `Body::from(bytes)` without an
+                // extra copy; drop the memory lease once the buffer is
+                // persisted in CAS.
+                let written = write_the_content(
+                    state,
+                    write.account(),
+                    Body::from(bytes),
+                    Some(candidate_digest),
+                    None,
+                )
+                .await?;
+                drop(lease);
+                written
+            };
             let ports = PublicationPorts::from_state(state).map_err(Failure::from)?;
             // Use `publish_immutable_idempotent` in the `None` race arm so
             // two concurrent PUTs carrying identical bytes both succeed
@@ -450,14 +484,13 @@ async fn the_publish(
             })?;
             // Read back the stored record's `updated_at` so the `201`
             // response's `published_at` matches `GET .../versions` and any
-            // subsequent idempotent retry.
+            // subsequent idempotent retry; propagate catalog read failures
+            // instead of fabricating a timestamp with `Utc::now()`.
             let stored_at =
                 the_current_asset(state, write.context(), write.repo_key(), &asset_path)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|record| record.updated_at)
-                    .unwrap_or_else(chrono::Utc::now);
+                    .await?
+                    .ok_or(Failure::Raw(RawApiError::Internal))?
+                    .updated_at;
             (digest, length, stored_at)
         }
     };
@@ -918,6 +951,11 @@ mod tests {
             StatusCode::BAD_REQUEST,
             "client I/O error must answer 400, not 413"
         );
+        let body = axum::body::to_bytes(resp.into_body(), 4096)
+            .await
+            .expect("problem body");
+        let problem: Value = serde_json::from_slice(&body).expect("problem json");
+        assert_eq!(problem["title"], "bad request");
         assert_eq!(
             budget.available_bytes(),
             2048,
