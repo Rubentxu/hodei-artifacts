@@ -1737,8 +1737,9 @@ fn a_member_that_disagrees_with_itself_is_a_conflict_for_the_download_too() {
         "the conflict does not name the member and its two checksums:\n{body}"
     );
 
-    // The download hits the same rejection: taking the first line would
-    // be a silent pick of bytes nobody agreed on.
+    // The download hits the same rejection — both through the group and on
+    // the direct proxy path: taking the first line would be a silent pick of
+    // bytes nobody agreed on.
     let download = get(
         port,
         root,
@@ -1749,6 +1750,17 @@ fn a_member_that_disagrees_with_itself_is_a_conflict_for_the_download_too() {
         download.status, 409,
         "the download picked the first line of a self-disagreeing member: {}",
         download.status
+    );
+    let direct_download = get(
+        port,
+        root,
+        "/cargo/cargo-mirror-dup/api/v1/crates/hodei-group-twin/1.0.0/download",
+        &token,
+    );
+    assert_eq!(
+        direct_download.status, 409,
+        "the direct proxy download picked the first line of a self-disagreeing index: {}",
+        direct_download.status
     );
     support::stop(&mut service);
 }
@@ -1826,16 +1838,20 @@ fn a_reservation_the_caller_cannot_read_is_never_named() {
     );
 
     let prefix = hodei_catalog::cargo::Route::index_path("hodei-private").expect("a name");
-    let index = get(port, root, &format!("/cargo/cargo-group/{prefix}"), &token);
-    assert_eq!(
-        index.status, 404,
-        "the hidden reservation answered {}: it must be indistinguishable from unserved",
-        index.status
+    let absent_prefix = hodei_catalog::cargo::Route::index_path("hodei-nowhere").expect("a name");
+    let genuine_miss = get(
+        port,
+        root,
+        &format!("/cargo/cargo-mirror/{absent_prefix}"),
+        &token,
     );
-    let body = String::from_utf8_lossy(&index.body).into_owned();
-    assert!(
-        !body.contains("cargo-hosted"),
-        "the refusal names the holder the caller cannot read:\n{body}"
+    the_canonical_miss(&genuine_miss, "a genuine upstream miss on the direct path");
+
+    let index = get(port, root, &format!("/cargo/cargo-group/{prefix}"), &token);
+    the_canonical_miss(&index, "the hidden reservation on the group index");
+    assert_eq!(
+        index.body, genuine_miss.body,
+        "the hidden reservation body differs from a genuine miss"
     );
     let download = get(
         port,
@@ -1843,22 +1859,17 @@ fn a_reservation_the_caller_cannot_read_is_never_named() {
         "/cargo/cargo-group/api/v1/crates/hodei-private/1.0.0/download",
         &token,
     );
-    assert_eq!(download.status, 404, "{}", download.status);
-    let download_body = String::from_utf8_lossy(&download.body).into_owned();
-    assert!(
-        !download_body.contains("cargo-hosted"),
-        "the download refusal names the hidden holder:\n{download_body}"
-    );
+    the_canonical_miss(&download, "the hidden reservation on the group download");
+    assert_eq!(download.body, genuine_miss.body);
 
     // The direct proxy path is bound by the same rule: the name is
-    // blocked — the impersonation is not served — and the holder is not
-    // named.
+    // blocked — the impersonation is not served — and the refusal is
+    // byte-for-byte identical to a genuine upstream miss.
     let direct = get(port, root, &format!("/cargo/cargo-mirror/{prefix}"), &token);
-    assert_eq!(direct.status, 404, "{}", direct.status);
-    let direct_body = String::from_utf8_lossy(&direct.body).into_owned();
-    assert!(
-        !direct_body.contains("cargo-hosted"),
-        "the direct refusal names the hidden holder:\n{direct_body}"
+    the_canonical_miss(&direct, "the hidden reservation on the direct proxy path");
+    assert_eq!(
+        direct.body, genuine_miss.body,
+        "the direct proxy 404 body is an oracle against a genuine miss"
     );
 
     // And the impersonation was never consulted, whoever asks.
@@ -1866,6 +1877,682 @@ fn a_reservation_the_caller_cannot_read_is_never_named() {
         !upstream.was_asked_about("hodei-private"),
         "the hidden reservation leaked the name to the upstream:\n{:?}",
         upstream.asked_paths()
+    );
+    support::stop(&mut service);
+}
+
+#[test]
+fn a_readable_holder_after_an_unreadable_one_is_still_named() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    let upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        a_version_on(
+            &mut pages,
+            "hodei-dual-held",
+            "9.9.9",
+            &"9".repeat(64),
+            false,
+            vec![1u8; 8],
+        );
+        (pages, Vec::new())
+    });
+
+    deployment.seed_cargo(&[
+        ("cargo-hosted-a", serde_json::Value::Null),
+        ("cargo-hosted-b", serde_json::Value::Null),
+    ]);
+    deployment.seed_cargo_proxies(&[("cargo-mirror", a_proxy(upstream.port))]);
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[upstream.port]),
+    )]);
+    let port = service.port;
+    for hosted in ["cargo-hosted-a", "cargo-hosted-b"] {
+        publish_through_the_client(
+            root,
+            port,
+            hosted,
+            &token,
+            "hodei-dual-held",
+            "1.0.0",
+            "pub fn the_answer() -> i32 {\n    42\n}\n",
+        );
+    }
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-dual-held").expect("a name");
+
+    // Test BOTH visibility directions so that regardless of catalog scan
+    // order, one direction visits the unreadable holder FIRST: the scan must
+    // continue and name the readable holder instead of returning early.
+    for (readable, hidden) in [
+        ("cargo-hosted-b", "cargo-hosted-a"),
+        ("cargo-hosted-a", "cargo-hosted-b"),
+    ] {
+        let mut policy = String::new();
+        for key in ["cargo-mirror", readable] {
+            policy.push_str(&format!(
+                "permit(principal == Iam::User::\"hrn:hodei:iam::{FIRST_ACCOUNT}:User/alice\", action == Artifacts::Action::\"DownloadAsset\", resource == Artifacts::Repository::\"hrn:hodei:artifacts:eu:{FIRST_ACCOUNT}:repository/{key}\");\n"
+            ));
+        }
+        deployment.write_policy(&policy);
+        support::stop(&mut service);
+        service = deployment.start_on(
+            port,
+            &[(
+                "HODEI_PROXY__ALLOWED_HOSTS",
+                &allowed_hosts(&[upstream.port]),
+            )],
+        );
+
+        let answer = get(port, root, &format!("/cargo/cargo-mirror/{prefix}"), &token);
+        assert_eq!(
+            answer.status, 409,
+            "with {hidden} hidden and {readable} readable, the scan stopped early: {}",
+            answer.status
+        );
+        let body = String::from_utf8_lossy(&answer.body).into_owned();
+        assert!(
+            body.contains(readable) && !body.contains(hidden),
+            "expected {readable} named and {hidden} omitted:\n{body}"
+        );
+    }
+    assert!(
+        !upstream.was_asked_about("hodei-dual-held"),
+        "the upstream was asked despite the hosted holders"
+    );
+    support::stop(&mut service);
+}
+
+#[test]
+fn an_upstream_that_rejects_the_credential_stops_the_group() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    let bytes = vec![5u8; 32];
+    let cksum = the_cksum(&bytes);
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-group-auth").expect("a name");
+    let rejecting = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        let hostile = vec![(
+            format!("/{prefix}"),
+            "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer realm=\"private\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                .to_string(),
+        )];
+        (pages, hostile)
+    });
+    let fallback = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        a_version_on(
+            &mut pages,
+            "hodei-group-auth",
+            "1.0.0",
+            &cksum,
+            false,
+            bytes,
+        );
+        (pages, Vec::new())
+    });
+
+    deployment.seed_cargo_proxies(&[
+        ("cargo-mirror-auth", a_proxy(rejecting.port)),
+        ("cargo-mirror-fallback", a_proxy(fallback.port)),
+    ]);
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-mirror-auth", "cargo-mirror-fallback"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[rejecting.port, fallback.port]),
+    )]);
+    let port = service.port;
+
+    let index = get(port, root, &format!("/cargo/cargo-group/{prefix}"), &token);
+    assert_eq!(
+        index.status, 502,
+        "a rejected upstream credential did not stop the group: {}",
+        index.status
+    );
+    let body = String::from_utf8_lossy(&index.body).into_owned();
+    assert!(
+        body.contains("credential"),
+        "the refusal does not report the credential rejection:\n{body}"
+    );
+    assert!(
+        fallback.asked_paths().is_empty(),
+        "the group walked past a rejected credential to the next member:\n{:?}",
+        fallback.asked_paths()
+    );
+    support::stop(&mut service);
+}
+// ---------------------------------------------------------------------------
+// The trust channel speaks of CRATES, in both member kinds, and never
+// changes the walk's shape: a hidden line is a miss, not an abort, and
+// every hidden or unserved case answers the ONE canonical no-answer.
+// ---------------------------------------------------------------------------
+
+/// The one canonical no-answer: every hidden or unserved case answers
+/// byte for byte this verdict, so existence cannot be read from the
+/// shape of a refusal.
+fn the_canonical_miss(answer: &Answer, what: &str) {
+    assert_eq!(answer.status, 404, "{what} answered {}", answer.status);
+    assert_eq!(
+        String::from_utf8_lossy(&answer.body),
+        "{\"error\":\"not found\"}",
+        "{what} did not answer the canonical body"
+    );
+}
+
+/// Promotes one digest of one repository through the real promotions API.
+fn the_promotion(
+    deployment: &Deployment,
+    port: u16,
+    token: &str,
+    repository: &str,
+    path: &str,
+    digest: &str,
+) {
+    let body = serde_json::json!({
+        "repository": repository,
+        "path": path,
+        "digest": format!("sha256:{digest}"),
+    })
+    .to_string();
+    let file = deployment.directory.path().join("promotion.json");
+    std::fs::write(&file, body).expect("the promotion body is written");
+    let answer = Curl::call(
+        port,
+        "POST",
+        "/api/v1/promotions",
+        token,
+        Some(&file),
+        Some("application/json"),
+        None,
+    )
+    .run();
+    assert!(
+        (200..300).contains(&answer.status),
+        "the promotion of {digest} on {repository} failed: {} {}",
+        answer.status,
+        String::from_utf8_lossy(&answer.body)
+    );
+}
+
+#[test]
+fn the_trusted_channel_speaks_of_crates_in_the_group() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // The trusted mirror's upstream: two versions of one crate and a
+    // second crate an OPEN proxy also mirrors.
+    let mirrored_one = the_packed_bytes(root, "hodei-trusted-mirrored", "1.0.0");
+    let mirrored_one_cksum = the_cksum(&mirrored_one);
+    let mirrored_two = the_packed_bytes(root, "hodei-trusted-mirrored", "2.0.0");
+    let mirrored_two_cksum = the_cksum(&mirrored_two);
+    let shared = the_packed_bytes(root, "hodei-shared-trusted", "1.0.0");
+    let shared_cksum = the_cksum(&shared);
+    let mirrored_prefix =
+        hodei_catalog::cargo::Route::index_path("hodei-trusted-mirrored").expect("a name");
+    // The digest of the index DOCUMENT the mirror caches: promoting it
+    // alone must expose nothing, because the client consumes crates.
+    let mirrored_document = an_index_document(&[
+        an_index_line(
+            "hodei-trusted-mirrored",
+            "1.0.0",
+            &mirrored_one_cksum,
+            false,
+        ),
+        an_index_line(
+            "hodei-trusted-mirrored",
+            "2.0.0",
+            &mirrored_two_cksum,
+            false,
+        ),
+    ]);
+    let mirrored_document_cksum = the_cksum(&mirrored_document);
+
+    let trusted_upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        pages.insert(format!("/{mirrored_prefix}"), mirrored_document.clone());
+        pages.insert(
+            "/files/hodei-trusted-mirrored/1.0.0.crate".to_string(),
+            mirrored_one.clone(),
+        );
+        pages.insert(
+            "/files/hodei-trusted-mirrored/2.0.0.crate".to_string(),
+            mirrored_two.clone(),
+        );
+        a_version_on(
+            &mut pages,
+            "hodei-shared-trusted",
+            "1.0.0",
+            &shared_cksum,
+            false,
+            shared.clone(),
+        );
+        (pages, Vec::new())
+    });
+    let open_upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        a_version_on(
+            &mut pages,
+            "hodei-shared-trusted",
+            "1.0.0",
+            &shared_cksum,
+            false,
+            shared,
+        );
+        // Decoy for M-B: the trusted hosted repo owns hodei-trusted-own.
+        // Even while unadmitted (hidden), it reserves the name so this
+        // upstream is never consulted.
+        a_version_on(
+            &mut pages,
+            "hodei-trusted-own",
+            "9.9.9",
+            &"9".repeat(64),
+            false,
+            vec![7u8; 16],
+        );
+        (pages, Vec::new())
+    });
+
+    // Two trusted members and two open ones, behind one group.
+    deployment.seed_repositories(&[
+        serde_json::json!({
+            "key": "cargo-trusted-hosted",
+            "format": "cargo",
+            "trusted": true,
+        }),
+        serde_json::json!({
+            "key": "cargo-trusted-mirror",
+            "format": "cargo",
+            "proxy": a_proxy(trusted_upstream.port),
+            "trusted": true,
+        }),
+        serde_json::json!({
+            "key": "cargo-open-proxy",
+            "format": "cargo",
+            "proxy": a_proxy(open_upstream.port),
+        }),
+        serde_json::json!({
+            "key": "cargo-open-hosted",
+            "format": "cargo",
+        }),
+    ]);
+    the_group(
+        &deployment,
+        "cargo-group-all",
+        &[
+            "cargo-trusted-hosted",
+            "cargo-trusted-mirror",
+            "cargo-open-proxy",
+            "cargo-open-hosted",
+        ],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    // A policy that promotes everything: what is tested is the CHANNEL,
+    // not the admission rules.
+    let policy = hodei_trust_policy::TrustPolicy::new("default", "1", Vec::new());
+    let policy_path = root.join("trust-policy.json");
+    std::fs::write(
+        &policy_path,
+        serde_json::to_vec(&policy).expect("the trust policy serializes"),
+    )
+    .expect("the trust policy is written");
+    let mut service = deployment.start(&[
+        (
+            "HODEI_TRUST__POLICY_FILE",
+            policy_path.to_string_lossy().as_ref(),
+        ),
+        (
+            "HODEI_PROXY__ALLOWED_HOSTS",
+            &allowed_hosts(&[trusted_upstream.port, open_upstream.port]),
+        ),
+    ]);
+    let port = service.port;
+
+    // The trusted HOSTED member receives its crate through the real
+    // client; the open hosted one is the sanity channel.
+    publish_through_the_client(
+        root,
+        port,
+        "cargo-trusted-hosted",
+        &token,
+        "hodei-trusted-own",
+        "1.0.0",
+        "pub fn the_answer() -> i32 {\n    42\n}\n",
+    );
+    publish_through_the_client(
+        root,
+        port,
+        "cargo-open-hosted",
+        &token,
+        "hodei-open-own",
+        "1.0.0",
+        "pub fn the_answer() -> i32 {\n    42\n}\n",
+    );
+    let own_cksum = the_cksum(&the_packed_bytes(root, "hodei-trusted-own", "1.0.0"));
+    let own_prefix = hodei_catalog::cargo::Route::index_path("hodei-trusted-own").expect("a name");
+    let open_prefix = hodei_catalog::cargo::Route::index_path("hodei-open-own").expect("a name");
+
+    // Warm the trusted mirror: the direct reads CACHE the documents and
+    // the crates while the channel hides them — hidden, not absent.
+    let direct_index = get(
+        port,
+        root,
+        &format!("/cargo/cargo-trusted-mirror/{mirrored_prefix}"),
+        &token,
+    );
+    the_canonical_miss(
+        &direct_index,
+        "the unpromoted mirror index on the direct path",
+    );
+    let direct_one = get(
+        port,
+        root,
+        "/cargo/cargo-trusted-mirror/api/v1/crates/hodei-trusted-mirrored/1.0.0/download",
+        &token,
+    );
+    the_canonical_miss(&direct_one, "the unpromoted crate on the direct path");
+    let direct_two = get(
+        port,
+        root,
+        "/cargo/cargo-trusted-mirror/api/v1/crates/hodei-trusted-mirrored/2.0.0/download",
+        &token,
+    );
+    the_canonical_miss(
+        &direct_two,
+        "the second unpromoted crate on the direct path",
+    );
+
+    // BEFORE any promotion: nothing the channel hides exists for the
+    // group OR the direct paths, and the answer is THE canonical one —
+    // byte for byte identical, so existence cannot be read from the shape
+    // of a refusal.
+    let direct_hosted_own = get(
+        port,
+        root,
+        &format!("/cargo/cargo-trusted-hosted/{own_prefix}"),
+        &token,
+    );
+    the_canonical_miss(
+        &direct_hosted_own,
+        "the unpromoted hosted crate on its direct index path",
+    );
+    let own = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group-all/{own_prefix}"),
+        &token,
+    );
+    the_canonical_miss(&own, "the unpromoted hosted crate through the group");
+    // M-B: the unpromoted trusted hosted crate STILL reserves the name
+    // against proxies (anti-impersonation), yet its holder is invisible:
+    // canonical 404, no holder name, and open_upstream is never consulted.
+    let reserved_open_proxy = get(
+        port,
+        root,
+        &format!("/cargo/cargo-open-proxy/{own_prefix}"),
+        &token,
+    );
+    the_canonical_miss(
+        &reserved_open_proxy,
+        "the unpromoted trusted holder on a direct proxy path",
+    );
+    assert!(
+        !open_upstream.was_asked_about("hodei-trusted-own"),
+        "the unpromoted trusted hosted crate failed to reserve the name:\n{:?}",
+        open_upstream.asked_paths()
+    );
+    let mirrored = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group-all/{mirrored_prefix}"),
+        &token,
+    );
+    the_canonical_miss(&mirrored, "the unpromoted mirrored crate through the group");
+    assert_eq!(
+        mirrored.body, direct_index.body,
+        "the group and the direct path answer different no-things"
+    );
+
+    // The open channel is untouched: its lines serve without promotion.
+    let open = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group-all/{open_prefix}"),
+        &token,
+    );
+    assert_eq!(open.status, 200, "the open channel lost its lines");
+
+    // The shared crate: BOTH members hold it, the trusted one FIRST in
+    // precedence. Its lines are unpromoted: the trusted member offers
+    // nothing — and that is a MISS, not an abort: the walk continues and
+    // the open proxy serves. The answer says who served it.
+    let shared_prefix =
+        hodei_catalog::cargo::Route::index_path("hodei-shared-trusted").expect("a name");
+    let shared = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group-all/{shared_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        shared.status, 200,
+        "the hidden lines of the trusted member aborted the walk: {}",
+        shared.status
+    );
+    assert_eq!(
+        shared.header("x-hodei-resolved-from").as_deref(),
+        Some("cargo-open-proxy"),
+        "the walk did not continue past the hidden lines of the trusted member"
+    );
+
+    // (c) A grant on the index DOCUMENT exposes nothing: the client
+    // consumes crates, and admission judges checksums.
+    the_promotion(
+        &deployment,
+        port,
+        &token,
+        "cargo-trusted-mirror",
+        &mirrored_prefix,
+        &mirrored_document_cksum,
+    );
+    let doc_granted = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group-all/{mirrored_prefix}"),
+        &token,
+    );
+    the_canonical_miss(&doc_granted, "the crate behind a document-only grant");
+    let direct_doc_granted = get(
+        port,
+        root,
+        &format!("/cargo/cargo-trusted-mirror/{mirrored_prefix}"),
+        &token,
+    );
+    the_canonical_miss(
+        &direct_doc_granted,
+        "the direct proxy index behind a document-only grant",
+    );
+
+    // (a) A grant on the CRATE exposes exactly its line: 1.0.0 appears,
+    // 2.0.0 stays hidden — on BOTH the group and the direct proxy path.
+    the_promotion(
+        &deployment,
+        port,
+        &token,
+        "cargo-trusted-mirror",
+        "hodei-trusted-mirrored/-/hodei-trusted-mirrored-1.0.0.crate",
+        &mirrored_one_cksum,
+    );
+    let promoted = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group-all/{mirrored_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        promoted.status, 200,
+        "the promoted crate did not appear: {}",
+        promoted.status
+    );
+    let promoted_body = String::from_utf8_lossy(&promoted.body).into_owned();
+    assert!(
+        promoted_body.contains("\"vers\":\"1.0.0\"")
+            && !promoted_body.contains("\"vers\":\"2.0.0\""),
+        "the group did not expose exactly the promoted line:\n{promoted_body}"
+    );
+    let direct_promoted = get(
+        port,
+        root,
+        &format!("/cargo/cargo-trusted-mirror/{mirrored_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        direct_promoted.status, 200,
+        "the direct proxy index did not expose the promoted crate: {}",
+        direct_promoted.status
+    );
+    let direct_promoted_body = String::from_utf8_lossy(&direct_promoted.body).into_owned();
+    assert!(
+        direct_promoted_body.contains("\"vers\":\"1.0.0\"")
+            && !direct_promoted_body.contains("\"vers\":\"2.0.0\""),
+        "the direct proxy index did not filter by crate checksum:\n{direct_promoted_body}"
+    );
+
+    // The promoted version downloads through the group with its real
+    // bytes; the unpromoted one is refused on the direct path with the
+    // canonical verdict.
+    let downloaded = get(
+        port,
+        root,
+        "/cargo/cargo-group-all/api/v1/crates/hodei-trusted-mirrored/1.0.0/download",
+        &token,
+    );
+    assert_eq!(downloaded.status, 200, "{}", downloaded.status);
+    assert_eq!(
+        downloaded.body, mirrored_one,
+        "the bytes are not the promoted ones"
+    );
+    let hidden_download = get(
+        port,
+        root,
+        "/cargo/cargo-trusted-mirror/api/v1/crates/hodei-trusted-mirrored/2.0.0/download",
+        &token,
+    );
+    the_canonical_miss(
+        &hidden_download,
+        "the unpromoted version on the direct path",
+    );
+
+    // (hosted) The promoted crate of the trusted HOSTED member serves
+    // through the group: the line filter is by checksum, and the
+    // download is admitted by the crate digest.
+    the_promotion(
+        &deployment,
+        port,
+        &token,
+        "cargo-trusted-hosted",
+        "hodei-trusted-own/-/hodei-trusted-own-1.0.0.crate",
+        &own_cksum,
+    );
+    let own_promoted = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group-all/{own_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        own_promoted.status, 200,
+        "the promoted hosted crate did not appear: {}",
+        own_promoted.status
+    );
+    assert!(
+        String::from_utf8_lossy(&own_promoted.body).contains("\"vers\":\"1.0.0\""),
+        "the composed line is not the promoted one"
+    );
+    let own_download = get(
+        port,
+        root,
+        "/cargo/cargo-group-all/api/v1/crates/hodei-trusted-own/1.0.0/download",
+        &token,
+    );
+    assert_eq!(own_download.status, 200, "{}", own_download.status);
+    let direct_hosted_promoted = get(
+        port,
+        root,
+        &format!("/cargo/cargo-trusted-hosted/{own_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        direct_hosted_promoted.status, 200,
+        "the direct trusted hosted index did not serve the promoted crate"
+    );
+    // Once promoted, the trusted hosted holder is visible to the caller, so
+    // the direct open proxy names it in the reservation conflict.
+    let visible_reservation = get(
+        port,
+        root,
+        &format!("/cargo/cargo-open-proxy/{own_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        visible_reservation.status, 409,
+        "the now-promoted holder was not named on the proxy: {}",
+        visible_reservation.status
+    );
+    assert!(
+        String::from_utf8_lossy(&visible_reservation.body).contains("cargo-trusted-hosted"),
+        "the reservation conflict does not name the now-visible trusted holder"
+    );
+
+    // Warm the shared crate on the trusted mirror (cached while hidden),
+    // then promote its crate digest: precedence comes back, and the FIRST
+    // member serves it again.
+    let direct_shared_hidden = get(
+        port,
+        root,
+        "/cargo/cargo-trusted-mirror/api/v1/crates/hodei-shared-trusted/1.0.0/download",
+        &token,
+    );
+    the_canonical_miss(
+        &direct_shared_hidden,
+        "the unpromoted shared crate on the direct mirror path",
+    );
+    the_promotion(
+        &deployment,
+        port,
+        &token,
+        "cargo-trusted-mirror",
+        "hodei-shared-trusted/-/hodei-shared-trusted-1.0.0.crate",
+        &shared_cksum,
+    );
+    let shared_promoted = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group-all/{shared_prefix}"),
+        &token,
+    );
+    assert_eq!(shared_promoted.status, 200, "{}", shared_promoted.status);
+    assert_eq!(
+        shared_promoted.header("x-hodei-resolved-from").as_deref(),
+        Some("cargo-trusted-mirror"),
+        "the admitted line of the first member did not win the precedence back"
     );
     support::stop(&mut service);
 }

@@ -735,10 +735,14 @@ pub(crate) async fn the_proxy_asset_as_verified(
         _ => {
             return match current {
                 Some(asset) if !digest_mismatch => Ok(ProxyServed::new(asset, CacheStatus::Hit)),
-                Some(_) => Err(ResolutionError::BadGateway(
+                // A configuration error and a digest the cache cannot
+                // vouch for: integrity verdicts, never an outage.
+                Some(_) => Err(ResolutionError::Untrustworthy(
                     "the cached content does not match the expected digest",
                 )),
-                None => Err(ResolutionError::BadGateway("the proxy is not configured")),
+                None => Err(ResolutionError::Untrustworthy(
+                    "the proxy is not configured",
+                )),
             };
         }
     };
@@ -910,7 +914,7 @@ pub(crate) async fn the_proxy_asset_as_verified(
                 receipt = %receipt.id,
                 "the upstream offered other bytes for immutable content: withheld"
             );
-            return Err(ResolutionError::BadGateway(
+            return Err(ResolutionError::Untrustworthy(
                 "the upstream content is withheld pending review",
             ));
         }
@@ -951,7 +955,7 @@ pub(crate) async fn the_proxy_asset_as_verified(
         .await?
         .ok_or(ResolutionError::Unavailable)?;
     if expect_digest.is_some_and(|expected| asset.digest.value != expected) {
-        return Err(ResolutionError::BadGateway(
+        return Err(ResolutionError::Untrustworthy(
             "the resolved content does not match the expected digest",
         ));
     }
@@ -1079,13 +1083,21 @@ fn the_proxy_failure(
         }
         ResolveError::Fetch(FetchError::Redirect(reason)) => ProxyFailure::Untrustworthy(reason),
         ResolveError::Fetch(FetchError::BadResponse(reason)) => ProxyFailure::Untrustworthy(reason),
+        // A credential the upstream rejects is a configuration and trust
+        // failure of THIS route: jumping to another member would resolve
+        // from a less trusted origin because this one said no.
+        ResolveError::Fetch(FetchError::Credential | FetchError::Unauthorized(_)) => {
+            ProxyFailure::Untrustworthy("the upstream rejects the credential of this service")
+        }
         ResolveError::Fetch(FetchError::ChecksumMismatch | FetchError::ChecksumMissing) => {
             ProxyFailure::Unverified
         }
         ResolveError::Fetch(FetchError::Truncated | FetchError::TooLarge) => {
             ProxyFailure::Incomplete
         }
-        ResolveError::Fetch(_) => ProxyFailure::UpstreamFailed,
+        ResolveError::Fetch(FetchError::Unreachable | FetchError::Status(_)) => {
+            ProxyFailure::UpstreamFailed
+        }
         ResolveError::Blob(error) => {
             ProxyFailure::Local(the_local_failure(&the_blob_error(&error)))
         }

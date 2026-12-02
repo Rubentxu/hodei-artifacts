@@ -414,6 +414,11 @@ async fn read_index(
         .await
         .map_err(|error| Failure::from(the_publication_error_ref(&error)))?;
 
+    let allowed = match crate::trust::servable(state, context.account().as_str(), repository).await
+    {
+        Ok(allowed) => allowed,
+        Err(error) => return Err(the_admission_error(error).into()),
+    };
     let mut lines: Vec<(semver::Version, Value)> = Vec::new();
     for record in records {
         let bytes = store
@@ -433,14 +438,19 @@ async fn read_index(
                     "a stored index document has an unusable version",
                 )
             })?;
+        if let Some(allowed) = &allowed
+            && !line["cksum"]
+                .as_str()
+                .is_some_and(|cksum| allowed.contains(&cksum.to_lowercase()))
+        {
+            continue;
+        }
         lines.push((version, line));
     }
     if lines.is_empty() {
-        // Cargo expects a 404 saying the crate does not exist here.
-        return Err(Failure::plain(
-            StatusCode::NOT_FOUND,
-            "there is no crate of that name in this repository",
-        ));
+        // The one canonical no-answer: the crate does not exist here, and
+        // the verdict is the same the whole surface answers.
+        return Err(RawApiError::NotFound.into());
     }
     lines.sort_by(|left, right| left.0.cmp(&right.0));
     let mut body = String::new();
@@ -809,6 +819,12 @@ async fn the_hosted_collision(
         .await
         .map_err(|error| Failure::from(the_publication_error_ref(&error)))?;
     let prefix = format!("{name}/");
+    // Any holder reserves the name — the upstream is never consulted,
+    // whoever calls — but only a holder the caller may SEE is named: one
+    // it cannot read, or whose every crate the trust channel hides, is
+    // invisible to the answer. The scan does not stop at the first
+    // holder: a readable holder after an invisible one is still named.
+    let mut invisible = false;
     for repository in repositories {
         if repository.format != RepositoryFormat::Cargo || repository.mode != RepositoryMode::Hosted
         {
@@ -823,11 +839,56 @@ async fn the_hosted_collision(
         }
         let readable =
             super::raw_group::can_read(state, context, &repository).map_err(Failure::from)?;
-        return Ok(Some(Reservation {
-            holder: readable.then(|| repository.repo_key.clone()),
-        }));
+        if !readable {
+            invisible = true;
+            continue;
+        }
+        if the_crates_are_admitted(state, account, &repository, &known).await? {
+            return Ok(Some(Reservation {
+                holder: Some(repository.repo_key),
+            }));
+        }
+        // Everything it holds under this name is hidden by the trust
+        // channel: it reserves, and says nothing.
+        invisible = true;
     }
-    Ok(None)
+    Ok(invisible.then_some(Reservation { holder: None }))
+}
+
+/// Whether at least one crate under the held prefix is admitted.
+///
+/// The stored documents name their crate by its checksum, and the trust
+/// channel speaks of those checksums — the digest of the index document
+/// is not what the client consumes, so it is not what admission judges
+/// here either.
+async fn the_crates_are_admitted(
+    state: &AppState,
+    account: &str,
+    repository: &RepositoryDescriptor,
+    records: &[hodei_catalog::AssetRecord],
+) -> Result<bool, Failure> {
+    match crate::trust::servable(state, account, repository).await {
+        Ok(None) => Ok(true),
+        Ok(Some(allowed)) => {
+            let store = the_content_store(state)?;
+            for record in records {
+                let bytes = store
+                    .get(&record.digest)
+                    .await
+                    .map_err(|error| the_blob_error(&error))?;
+                let Ok(line) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                if let Some(cksum) = line["cksum"].as_str()
+                    && allowed.contains(&cksum.to_lowercase())
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Err(error) => Err(the_admission_error(error).into()),
+    }
 }
 
 /// The reservation is blocked with a 409 that says who holds it — to a
@@ -849,10 +910,10 @@ async fn guard_against_hosted(
                 ),
             ));
         }
-        return Err(Failure::plain(
-            StatusCode::NOT_FOUND,
-            "there is no crate of that name on this proxy",
-        ));
+        // The one canonical no-answer: the same body, status and headers
+        // a genuine upstream miss answers, so a hidden holder and an
+        // absent crate are indistinguishable byte by byte.
+        return Err(RawApiError::NotFound.into());
     }
     Ok(())
 }
@@ -879,7 +940,54 @@ async fn read_proxy_index(
     guard_against_hosted(state, context, &normalized).await?;
     let index_path = cargo::Route::index_path(&normalized)?;
     let served = the_proxy_asset(state, context, repository, &index_path, correlation).await?;
-    serve_proxy_document(state, context, repository, served, head, correlation).await
+    let allowed = match crate::trust::servable(state, context.account().as_str(), repository).await
+    {
+        Ok(allowed) => allowed,
+        Err(error) => return Err(the_admission_error(error).into()),
+    };
+    let Some(allowed) = allowed else {
+        return serve_proxy_document(state, context, repository, served, head, correlation).await;
+    };
+    // On a trusted channel the direct proxy index speaks the same language as
+    // the group: lines are admitted by their CRATE checksum, never by the
+    // digest of the index document. An empty result is the one canonical
+    // no-answer.
+    let raw = proxy_bytes(state, &served.asset, false).await?;
+    let text = std::str::from_utf8(&raw).map_err(|_| {
+        Failure::plain(
+            StatusCode::BAD_GATEWAY,
+            "the index of the upstream is not text",
+        )
+    })?;
+    let lines: Vec<OfferedLine> = cargo::parse_index_document(&normalized, text)
+        .map_err(|error| Failure::plain(StatusCode::BAD_GATEWAY, &error.message()))?
+        .into_iter()
+        .filter(|line| allowed.contains(&line.cksum))
+        .collect();
+    if lines.is_empty() {
+        return Err(RawApiError::NotFound.into());
+    }
+    let mut body = String::new();
+    for offered in &lines {
+        body.push_str(&serde_json::to_string(&offered.line).expect("a line serializes"));
+        body.push('\n');
+    }
+    let digest = ContentDigest::of_bytes(body.as_bytes());
+    let etag = conditional::the_etag(&digest);
+    let length = body.len();
+    let payload = if head { Vec::new() } else { body.into_bytes() };
+    let mut response = body_response(
+        StatusCode::OK,
+        payload,
+        "application/octet-stream",
+        &etag,
+        correlation,
+    );
+    apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+    if head && let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    Ok(response)
 }
 
 /// The download of a version on a proxy.
@@ -907,14 +1015,23 @@ async fn read_proxy_download(
     // checked all the same.
     let index = the_proxy_asset(state, context, repository, &index_path, correlation).await?;
     let bytes = proxy_bytes(state, &index.asset, false).await?;
-    let cksum = the_version_cksum(&normalized, &bytes, version)?
-        .ok_or_else(|| {
-            Failure::plain(
-                StatusCode::NOT_FOUND,
-                "the version is not in the index of the upstream",
-            )
-        })?
-        .to_lowercase();
+    let cksum = match the_version_cksum(&normalized, &bytes, version)? {
+        TheDeclared::Declared(cksum) => cksum,
+        // The one canonical no-answer: byte for byte the verdict of a
+        // genuine miss.
+        TheDeclared::Absent => return Err(RawApiError::NotFound.into()),
+        TheDeclared::Contradictory { first, second } => {
+            let conflict = CompositionError::VersionConflict {
+                name: normalized.clone(),
+                version: version.to_string(),
+                first: repository.repo_key.clone(),
+                first_cksum: first,
+                second: repository.repo_key.clone(),
+                second_cksum: second,
+            };
+            return Err(Failure::plain(StatusCode::CONFLICT, &conflict.message()));
+        }
+    };
 
     // The upstream's template: where the .crate lives according to what the
     // upstream itself declares.
@@ -968,16 +1085,40 @@ async fn read_proxy_download(
 /// lines offer nothing, and a line that cannot be used — bad JSON, a
 /// checksum that is not a sha256, a line for another crate — is an error,
 /// never a silent skip.
-fn the_version_cksum(name: &str, index: &[u8], version: &str) -> Result<Option<String>, Failure> {
+enum TheDeclared {
+    /// The version is not in the document.
+    Absent,
+    /// One line declares the checksum of its bytes.
+    Declared(String),
+    /// More than one line declares the version, and they disagree about
+    /// the bytes: the same conflict the composed index refuses.
+    Contradictory { first: String, second: String },
+}
+
+fn the_version_cksum(name: &str, index: &[u8], version: &str) -> Result<TheDeclared, Failure> {
     let text = std::str::from_utf8(index)
         .map_err(|_| Failure::plain(StatusCode::BAD_GATEWAY, "the upstream index is not text"))?;
     let parsed = semver::Version::parse(version).ok();
     let lines = cargo::parse_index_document(name, text)
         .map_err(|error| Failure::plain(StatusCode::BAD_GATEWAY, &error.message()))?;
-    Ok(lines
+    let declared: Vec<String> = lines
         .into_iter()
-        .find(|line| parsed.as_ref() == Some(&line.version))
-        .map(|line| line.cksum))
+        .filter(|line| parsed.as_ref() == Some(&line.version))
+        .map(|line| line.cksum)
+        .collect();
+    let Some(first) = declared.first() else {
+        return Ok(TheDeclared::Absent);
+    };
+    if let Some(second) = declared
+        .iter()
+        .find(|cksum| !cargo::same_checksum(first, cksum))
+    {
+        return Ok(TheDeclared::Contradictory {
+            first: first.clone(),
+            second: second.clone(),
+        });
+    }
+    Ok(TheDeclared::Declared(first.clone()))
 }
 
 /// The download URL: the upstream's `dl` template, and if the upstream
@@ -1102,17 +1243,6 @@ async fn the_member_offering(
             let index_path = Route::index_path(normalized)?;
             match the_proxy_asset(state, context, member, &index_path, correlation).await {
                 Ok(served) => {
-                    // The direct path admits the digest before it serves
-                    // the document: the group is not a way around the
-                    // trust channel.
-                    crate::trust::admit(
-                        state,
-                        context.account().as_str(),
-                        member,
-                        &served.asset.digest,
-                    )
-                    .await
-                    .map_err(the_admission_error)?;
                     let bytes = proxy_bytes(state, &served.asset, false).await?;
                     let text = std::str::from_utf8(&bytes).map_err(|_| {
                         Failure::plain(
@@ -1120,9 +1250,29 @@ async fn the_member_offering(
                             "the index of the upstream is not text",
                         )
                     })?;
-                    cargo::parse_index_document(normalized, text)
-                        .map(Offering::Lines)
-                        .map_err(|error| Failure::plain(StatusCode::BAD_GATEWAY, &error.message()))
+                    let mut lines =
+                        cargo::parse_index_document(normalized, text).map_err(|error| {
+                            Failure::plain(StatusCode::BAD_GATEWAY, &error.message())
+                        })?;
+                    // The trust channel speaks of CRATES: a line of the
+                    // upstream is announced only when the bytes its
+                    // checksum names are admitted — the digest of the
+                    // document is not what the client consumes. A hidden
+                    // document is neither an error nor a verdict about the
+                    // walk: its unadmitted lines are simply not offered,
+                    // and the next member is tried like with any miss.
+                    match crate::trust::servable(state, context.account().as_str(), member).await {
+                        Ok(None) => {}
+                        Ok(Some(allowed)) => lines.retain(|line| allowed.contains(&line.cksum)),
+                        Err(error) => return Err(the_admission_error(error).into()),
+                    }
+                    // A member that offers nothing servable does not have
+                    // the crate for this caller: a miss, never a hit with
+                    // nothing inside.
+                    if lines.is_empty() {
+                        return Ok(Offering::Missing);
+                    }
+                    Ok(Offering::Lines(lines))
                 }
                 Err(RawApiError::NotFound) => Ok(Offering::Missing),
                 // AVAILABILITY is typed, not guessed from a message: the
@@ -1156,18 +1306,6 @@ async fn the_member_offering(
                 )
                 .await
                 .map_err(|error| Failure::from(the_publication_error_ref(&error)))?;
-            // The lines expose existence and digests: what the trust
-            // channel does not admit, the member does not offer. The
-            // group never grants what its direct path would refuse.
-            let records =
-                crate::resolution::the_admitted(state, context.account().as_str(), member, records)
-                    .await
-                    .map_err(Failure::from)?;
-            // A hosted member without a servable line does not have the
-            // crate: it is a miss, not a hit with nothing inside.
-            if records.is_empty() {
-                return Ok(Offering::Missing);
-            }
             let mut lines = Vec::with_capacity(records.len());
             for record in records {
                 let bytes = store
@@ -1185,6 +1323,22 @@ async fn the_member_offering(
                         Failure::plain(StatusCode::BAD_GATEWAY, &error.message())
                     })?,
                 );
+            }
+            // The trust channel speaks of CRATES: a line is offered only
+            // when the bytes its checksum names are admitted — the digest
+            // of the index document is not what the client consumes, so
+            // promoting it alone exposes nothing. The group never grants
+            // what the direct path would refuse.
+            match crate::trust::servable(state, context.account().as_str(), member).await {
+                Ok(None) => {}
+                Ok(Some(allowed)) => lines.retain(|line| allowed.contains(&line.cksum)),
+                Err(error) => return Err(the_admission_error(error).into()),
+            }
+            // A hosted member without a servable line does not have the
+            // crate for this caller: a miss, never a hit with nothing
+            // inside.
+            if lines.is_empty() {
+                return Ok(Offering::Missing);
             }
             Ok(Offering::Lines(lines))
         }
@@ -1252,10 +1406,10 @@ fn the_unserved_error(
     if let Some(error) = offline {
         return error.into();
     }
-    Failure::plain(
-        StatusCode::NOT_FOUND,
-        "there is no crate of that name in this group",
-    )
+    // The one canonical no-answer: a crate nobody holds, a holder the
+    // caller cannot read and a holder the trust channel hides answer
+    // byte for byte the same verdict.
+    RawApiError::NotFound.into()
 }
 
 /// The sparse index of a crate on a group: the composition of what its
@@ -1391,12 +1545,8 @@ async fn read_group_download(
 ) -> Result<Response, Failure> {
     the_decision(state, context, crate::actions::download_asset(), group)?;
     let normalized = cargo::normalize(name)?;
-    let requested = semver::Version::parse(version).map_err(|_| {
-        Failure::plain(
-            StatusCode::NOT_FOUND,
-            "the version is not a strict semver this registry knows",
-        )
-    })?;
+    let requested =
+        semver::Version::parse(version).map_err(|_| Failure::from(RawApiError::NotFound))?;
     let reserved = the_hosted_collision(state, context, &normalized).await?;
     let mut trail: Vec<(String, Step)> = Vec::new();
     let (leaves, denied, judgement) =

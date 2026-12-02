@@ -506,7 +506,16 @@ pub fn offered_line(name: &str, line: &Value) -> Result<OfferedLine, Composition
         .ok_or(CompositionError::UnusableLine(
             "the line has no sha256 checksum",
         ))?;
-    if line["name"].as_str() != Some(name) {
+    // The line names its crate the way the upstream wrote it — real
+    // registries keep the original casing (`Inflector` under
+    // `in/fl/inflector`) — and the comparison is by the normalized name
+    // the index path is built from, never by the raw bytes.
+    let line_name = line["name"]
+        .as_str()
+        .ok_or(CompositionError::UnusableLine("the line has no crate name"))?;
+    let line_name = normalize(line_name)
+        .map_err(|_| CompositionError::UnusableLine("the line has an unusable crate name"))?;
+    if line_name != name {
         return Err(CompositionError::UnusableLine(
             "the line is for another crate",
         ));
@@ -847,6 +856,20 @@ mod tests {
             other_crate,
             Err(CompositionError::UnusableLine(_))
         ));
+        // Real registries keep the original casing of the name: the line
+        // of `Inflector` lives under `in/fl/inflector`, and the request
+        // carries the normalized name.
+        let mixed_case = offered_line(
+            "inflector",
+            &json!({"name": "Inflector", "vers": "1.0.0", "deps": [], "cksum": the_hex("aa"), "features": {}}),
+        )
+        .expect("the original casing of the name is usable");
+        assert_eq!(mixed_case.version.to_string(), "1.0.0");
+        let no_name = offered_line(
+            "pkg",
+            &json!({"vers": "1.0.0", "deps": [], "cksum": the_hex("aa"), "features": {}}),
+        );
+        assert!(matches!(no_name, Err(CompositionError::UnusableLine(_))));
         // The same line, asked by its own crate, is usable — and the case
         // of the checksum is normalized, because the comparison later is
         // by value.
