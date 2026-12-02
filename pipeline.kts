@@ -399,7 +399,9 @@ pipeline {
                 // HSP-314 F4 S2c-seed: las suites que sembraban el motor embebido,
                 // ahora sembradas por el catalogo real de Dgraph (tests/support/
                 // graph_profile.rs, graph_risk.rs). Hugging Face y formatos
-                // (siembra de repositorios y publicaciones), readiness con el alpha
+                // (siembra de repositorios y publicaciones), el dialecto APM
+                // alojado y sembrado por el operador (HSP-371, protocolo puro),
+                // readiness con el alpha
                 // cortado en caliente (HSP-237), marcas de las politicas IAM, las
                 // consultas de investigacion y la frescura del ledger, y los hechos
                 // de riesgo y el ciclo CVE sobre el ledger de deltas de Dgraph.
@@ -409,6 +411,7 @@ pipeline {
                             "execution",
                             "cargo test --workspace " + listOf(
                         "--test hsp218_hf_client",
+                        "--test hsp371_apm_hosted_it",
                         "--test hsp297_format_prefixes",
                         "--test hsp297_trusted_listings",
                         "--test hsp304_format_access",

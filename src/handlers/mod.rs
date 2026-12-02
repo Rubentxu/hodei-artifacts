@@ -10,6 +10,7 @@
 pub mod apt;
 
 pub mod advisories;
+pub mod apm;
 pub mod capabilities;
 pub mod capsules;
 pub mod cargo;

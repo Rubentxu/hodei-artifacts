@@ -675,6 +675,12 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         (RepositoryFormat::Helm, _) => {
             "classic helm chart index repositories are not served: charts ride on the OCI surface (oci / hsp121_helm_oci)"
         }
+        (RepositoryFormat::Apm, _) => {
+            "the apm-registry dialect (APM Registry HTTP API v1) is spoken at protocol level only \
+             (hsp371_apm_hosted_it): the native apm client has not run against it, no modality is \
+             declarable, and repository creation stays refused (operator-seeded) until the hosted \
+             cell carries its accredited protocol cases"
+        }
         _ => "",
     }
 }
@@ -1206,6 +1212,7 @@ fn aliases_of(format: RepositoryFormat) -> &'static [&'static str] {
         RepositoryFormat::Conan => &["conan"],
         RepositoryFormat::Galaxy => &["galaxy", "ansible"],
         RepositoryFormat::Hf => &["hf", "huggingface"],
+        RepositoryFormat::Apm => &["apm"],
     }
 }
 
@@ -1257,6 +1264,7 @@ fn native_client_tools_of(format: RepositoryFormat) -> &'static [&'static str] {
         RepositoryFormat::Conan => &["conan"],
         RepositoryFormat::Galaxy => &["ansible"],
         RepositoryFormat::Hf => &["hf", "huggingface"],
+        RepositoryFormat::Apm => &["apm"],
     }
 }
 

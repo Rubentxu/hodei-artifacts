@@ -600,6 +600,19 @@ fn raw_routes(app_state: AppState) -> Router {
                 .head(crate::handlers::hf::handle)
                 .fallback(crate::handlers::hf::handle),
         )
+        // The APM surface (experimental): the APM Registry HTTP API v1
+        // read dialect over a hosted repository (`GET
+        // /v1/packages/{owner}/{repo}/versions` and the version download).
+        // Read-only: the dialect's publish is not served in this release,
+        // the content is operator-seeded, and the `{owner}/{repo}`
+        // identity arrives percent-encoded, so the path is the protocol
+        // grammar's own and the handler is the one that decodes it.
+        .route(
+            "/apm/{*target}",
+            axum::routing::get(crate::handlers::apm::handle)
+                .head(crate::handlers::apm::handle)
+                .fallback(crate::handlers::apm::handle),
+        )
         // The NuGet v3 surface: the service index, the flat container,
         // the registration leaf and the `PUT package/{id}/{version}` that
         // pushes a nupkg. Package ids and versions arrive raw: the

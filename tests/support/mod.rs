@@ -908,6 +908,99 @@ impl Deployment {
         assert!(status.success(), "the hf repositories could not be seeded");
     }
 
+    /// Creates **apm hosted** repositories of the first account and seeds
+    /// their packages. Each package is `(owner, name, version, source zip)`:
+    /// the seeder validates the package fail-closed (`apm.yml` naming the
+    /// identity and the version, Agent Skills under `.apm/skills/`, safe
+    /// entries) and refuses to publish what does not verify, so a seeding
+    /// of an invalid package fails before the service starts.
+    pub fn seed_apm(
+        &self,
+        repositories: &[(&str, Vec<(&str, &str, &str, std::path::PathBuf)>)],
+    ) {
+        let entries: Vec<serde_json::Value> = repositories
+            .iter()
+            .map(|(key, packages)| {
+                serde_json::json!({
+                    "key": key,
+                    "packages": packages
+                        .iter()
+                        .map(|(owner, name, version, file)| {
+                            serde_json::json!({
+                                "owner": owner,
+                                "name": name,
+                                "version": version,
+                                "file": file.to_string_lossy(),
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        let status = Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                "the_catalog_can_be_seeded",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("HODEI_SEED_DB", &self.db)
+            .env("HODEI_SEED_CAS", &self.cas)
+            .env(
+                "HODEI_SEED_APM",
+                serde_json::Value::Array(entries).to_string(),
+            )
+            .status()
+            .expect("the seeder runs");
+        assert!(status.success(), "the apm repositories could not be seeded");
+    }
+
+    /// The seeder of [`Self::seed_apm`] **without** the assertion: `false`
+    /// when the operator import refused what it was handed (a package
+    /// without a valid manifest is not published), `true` when it seeded.
+    /// It exists for the fail-closed cases: the suite asserts on the
+    /// refusal itself, not on the harness.
+    pub fn try_seed_apm(
+        &self,
+        repositories: &[(&str, Vec<(&str, &str, &str, std::path::PathBuf)>)],
+    ) -> bool {
+        let entries: Vec<serde_json::Value> = repositories
+            .iter()
+            .map(|(key, packages)| {
+                serde_json::json!({
+                    "key": key,
+                    "packages": packages
+                        .iter()
+                        .map(|(owner, name, version, file)| {
+                            serde_json::json!({
+                                "owner": owner,
+                                "name": name,
+                                "version": version,
+                                "file": file.to_string_lossy(),
+                            })
+                        })
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .collect();
+        Command::new(std::env::current_exe().expect("the test binary"))
+            .args([
+                "--exact",
+                "the_catalog_can_be_seeded",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("HODEI_SEED_DB", &self.db)
+            .env("HODEI_SEED_CAS", &self.cas)
+            .env(
+                "HODEI_SEED_APM",
+                serde_json::Value::Array(entries).to_string(),
+            )
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false)
+    }
+
     /// Creates **cargo proxy** repositories of the first account: the key and
     /// its `config_settings.proxy` (the upstream and its cache).
     pub fn seed_cargo_proxies(&self, repositories: &[(&str, serde_json::Value)]) {

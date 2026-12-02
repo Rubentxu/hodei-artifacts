@@ -100,6 +100,20 @@ pub enum RepositoryFormat {
     /// nor `group` is served (`serves_modes` is empty) and repository creation
     /// is refused in all modalities.
     Hf,
+    /// APM (Agent Package Manager), the Microsoft APM Registry HTTP API v1
+    /// dialect (`apm-registry`, experimental): versioned ZIP packages whose
+    /// manifest (`apm.yml`) names the package and whose content is Agent
+    /// Skills (`SKILL.md` under `.apm/skills/`).
+    ///
+    /// The dialect surface is declared in the vocabulary and spoken at
+    /// `/apm/{repository}/v1/packages/...`, but **no modality is declarable**
+    /// in this release (`serves_modes` is empty): the accreditation of the
+    /// dialect is protocol-level only — the native `apm` client has not been
+    /// run against it — and the conformance cases that accredit the hosted
+    /// cell are registered before repository creation opens. A repository of
+    /// this format is operator-seeded and creation is refused, exactly like
+    /// `helm` and `hf`.
+    Apm,
 }
 
 impl RepositoryFormat {
@@ -121,6 +135,7 @@ impl RepositoryFormat {
             RepositoryFormat::Conan => "conan",
             RepositoryFormat::Galaxy => "galaxy",
             RepositoryFormat::Hf => "hf",
+            RepositoryFormat::Apm => "apm",
         }
     }
 
@@ -147,6 +162,7 @@ impl RepositoryFormat {
             "conan" => Some(Self::Conan),
             "galaxy" => Some(Self::Galaxy),
             "hf" => Some(Self::Hf),
+            "apm" => Some(Self::Apm),
             _ => None,
         }
     }
@@ -233,6 +249,14 @@ impl RepositoryFormat {
             // group either. Reading the seeded content exists and is
             // proven with a real client, but it is not a modality.
             RepositoryFormat::Hf => &[],
+            // Apm serves no declarable modality yet: the dialect surface
+            // speaks the APM Registry HTTP API v1 and is verified at
+            // protocol level, but the native `apm` client has not run
+            // against it and the conformance cases that accredit the hosted
+            // cell are not registered. Until they are, no repository of the
+            // format can be declared: promising the modality without its
+            // proof would be the false promise the audit refuses.
+            RepositoryFormat::Apm => &[],
             RepositoryFormat::Helm => &[],
         }
     }
@@ -263,6 +287,11 @@ impl RepositoryFormat {
             return match self {
                 RepositoryFormat::Helm => "helm-classic-unsupported",
                 RepositoryFormat::Hf => "hf-hub-seeded-readonly",
+                // The dialect the surface speaks even while no modality is
+                // declarable: the name on the wire is the one the APM
+                // Registry HTTP API v1 fixes, and the capabilities endpoint
+                // shows it to say what is experimental, not what is served.
+                RepositoryFormat::Apm => "apm-registry",
                 _ => "unsupported",
             };
         }
@@ -336,6 +365,7 @@ impl RepositoryFormat {
             RepositoryFormat::Conan,
             RepositoryFormat::Galaxy,
             RepositoryFormat::Hf,
+            RepositoryFormat::Apm,
         ]
     }
 }
@@ -966,6 +996,7 @@ mod tests {
             RepositoryFormat::Conan,
             RepositoryFormat::Galaxy,
             RepositoryFormat::Hf,
+            RepositoryFormat::Apm,
         ];
         // The round trip covers every declared format: a format added to the
         // registry without a line here is a format whose name nobody reads back.
