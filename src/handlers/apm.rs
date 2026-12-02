@@ -2,10 +2,11 @@
 //! (`apm-registry`, **experimental**) over a **hosted** Hodei repository.
 //!
 //! Lives at `/apm/{repository}/...` and speaks the wire the Microsoft
-//! `apm` client speaks, fixed by the APM Registry HTTP API v1 reference:
-//! the route table, the percent-encoded `{owner}/{repo}` identity and the
-//! versions document are those of `hodei_catalog::apm` (pure), and here
-//! there are only effects.
+//! `apm` client speaks, fixed by the APM Registry HTTP API v1 reference
+//! and verified against the real client (`apm` 0.39.2, pinned): the route
+//! table, the percent-encoded `{owner}/{repo}` identity and the versions
+//! document are those of `hodei_catalog::apm` (pure), and here there are
+//! only effects.
 //!
 //! 1. `GET /v1/packages/{owner}/{repo}/versions`: the versions document.
 //!    The `digest` of every version is the sha256 the CAS guarantees when
@@ -16,20 +17,24 @@
 //!    carry the same sha256, and the bytes that come out are the bytes the
 //!    digest names: integrity is guaranteed by the server's CAS
 //!    (connection with HSP-105), which does not deliver bytes that are not
-//!    its digest.
-//!
-//! The surface is **read-only**: the dialect's publish (`PUT`) is not
-//! served in this release, and the content enters through operator
-//! seeding, exactly like the `hf` hub dialect. A repository of the format
-//! is operator-seeded and its creation is refused, and no modality is
-//! declarable yet: the native `apm` client has not run against this
-//! surface, so the accreditation is protocol-level only (the cases of
-//! `hsp371_apm_hosted_it` are the observation source). Until the hosted
-//! cell is accredited, the capabilities endpoint says `apm-registry` as
-//! what is **experimental**, not as what is declarable.
+//!    its digest. The client verifies the download against the lockfile's
+//!    `resolved_hash` and fails closed on a mismatch.
+//! 3. `PUT /v1/packages/{owner}/{repo}/versions/{version}`: the publish,
+//!    **hosted only**, through the shared write gate: Cedar (`upload_asset`)
+//!    decides before the mode, and a proxy or group repository — which
+//!    accepts no client writes — is refused with `405`, the honest answer
+//!    for a repository kind that cannot publish. The archive is validated
+//!    **fail-closed** (`hodei_catalog::apm::verify_package`) before any
+//!    byte is committed: a package whose `apm.yml` does not name the
+//!    identity and the version the URL names, that carries no Agent Skill,
+//!    or that hides an unsafe entry, is a `422` whose problem carries the
+//!    reasons in `extensions.errors[]`. Versions are immutable: a second
+//!    publication of the same coordinates with other bytes is a `409`.
+//!    Nothing the package carries is executed, nor extracted to disk.
 //!
 //! Authentication is the registry's, mapped to the dialect: the client
-//! carries its token as `Authorization: Bearer <token>`, and the errors
+//! carries its token as `Authorization: Bearer <token>` (only over TLS —
+//! the client never sends credentials over plain HTTP), and the errors
 //! travel as RFC 7807 (`application/problem+json`), as the v1 reference
 //! fixes. Per-account scoping is the registry's, not the format's.
 
@@ -42,7 +47,7 @@ use axum::{
 use base64::Engine as _;
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
-    AssetRecord, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
+    AssetRecord, PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
     apm::{self, PackageRef, Route, VersionEntry},
 };
 use hodei_evidence::domain::content::ContentDigest;
@@ -53,15 +58,24 @@ use std::sync::Arc;
 use super::raw::{
     RawApiError, Resolved, apply_cache_headers, apply_common_headers, the_admission_error,
     the_catalog, the_content_store, the_decision, the_publication_error, the_repository_in,
-    the_resolved_asset,
+    the_resolved_asset, write_the_content,
 };
 use crate::app_state::AppState;
 use crate::handlers::{bearer_token, correlation_id};
+use crate::publication::{
+    ImmutableAssetPublication, PublicationError, PublicationPorts, WriteGateError, authorize_write,
+    publish_immutable,
+};
 
 /// The chunk the CAS delivers per read: the same size the other
 /// dialects stream with, and the one that keeps the server's RSS
 /// bounded while the client writes the archive to disk.
 const THE_CHUNK: u64 = 64 * 1024;
+
+/// The transport slack over the archive limit: the declared length a
+/// client may exceed by (framing), never the archive limit itself, which
+/// `verify_package` enforces on the bytes.
+const THE_SLACK: usize = 64 * 1024;
 
 /// What happens to a request that cannot be served.
 #[derive(Debug)]
@@ -70,6 +84,9 @@ pub enum Failure {
     Raw(RawApiError),
     /// A status, a problem `title` and a `detail`.
     Problem(StatusCode, &'static str, String),
+    /// A publish the fail-closed validation refused: `422` with the
+    /// reasons in `extensions.errors[]`, the form the v1 reference fixes.
+    Validation(Vec<String>),
 }
 
 impl From<RawApiError> for Failure {
@@ -78,18 +95,44 @@ impl From<RawApiError> for Failure {
     }
 }
 
+impl From<WriteGateError> for Failure {
+    fn from(error: WriteGateError) -> Self {
+        // The write gate answers as the resolution vocabulary already
+        // names it: Cedar's denial is a `403` on every repository kind,
+        // and a kind that accepts no client writes is a `405`.
+        Self::Raw(error.into())
+    }
+}
+
+impl From<PublicationError> for Failure {
+    fn from(error: PublicationError) -> Self {
+        Self::Raw(error.into())
+    }
+}
+
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        let (status, title, detail) = match self {
+        let (status, title, detail, errors) = match self {
             Self::Raw(error) => {
                 let (status, message) = error.the_verdict();
-                (status, the_title_of(status), message)
+                (status, the_title_of(status), message, Vec::new())
             }
-            Self::Problem(status, title, detail) => (status, title, detail),
+            Self::Problem(status, title, detail) => (status, title, detail, Vec::new()),
+            Self::Validation(errors) => (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "validation failed",
+                "the package does not satisfy the publish validation of the v1 reference"
+                    .to_string(),
+                errors,
+            ),
         };
         // The dialect carries its errors as RFC 7807: `title` and `status`
-        // are the required members, and the reason is the `detail`.
-        let body = json!({ "title": title, "status": status.as_u16(), "detail": detail });
+        // are the required members, the reason is the `detail`, and the
+        // reasons of a refused publication travel in `extensions.errors[]`.
+        let mut body = json!({ "title": title, "status": status.as_u16(), "detail": detail });
+        if !errors.is_empty() {
+            body["extensions"] = json!({ "errors": errors });
+        }
         let mut response = (status, axum::Json(body)).into_response();
         response.headers_mut().insert(
             header::CONTENT_TYPE,
@@ -152,6 +195,7 @@ pub async fn handle(
     method: Method,
     uri: OriginalUri,
     headers: HeaderMap,
+    body: Body,
 ) -> Result<Response, Failure> {
     let correlation = correlation_id(&headers, &state.identity);
     let (repository_key, rest) = the_split(&uri)?;
@@ -160,59 +204,191 @@ pub async fn handle(
     };
 
     let context = the_context(&state, &headers).await?;
-    // The publish of the dialect is refused for what it is — a write on a
-    // surface that declares none in this release — and said with its own
-    // answer: a client that runs `apm publish` against this registry is
-    // told the route exists and is not served, before anything is looked
-    // up, because the refusal is a property of the surface and not of the
-    // repository it names.
-    let reading = method == Method::GET || method == Method::HEAD;
-    let publish = matches!(route, Route::Publish(_, _));
-    if publish || !reading {
-        return Err(Failure::the_problem(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method not allowed",
-            "the publish of the apm dialect is not served in this release: the surface is \
-             read-only and the content enters through operator seeding",
-        ));
-    }
-    let repository =
-        the_repository_in(&state, &context, &repository_key, &[RepositoryFormat::Apm]).await?;
-    // The mode served is hosted: the dialect's proxy and group are
-    // behaviors this release has not verified against the native client,
-    // and they are not declared.
-    if repository.mode != RepositoryMode::Hosted {
-        return Err(Failure::the_absence());
-    }
-    the_decision(
-        &state,
-        &context,
-        crate::actions::download_asset(),
-        &repository,
-    )?;
-    match route {
-        Route::Versions(package) => {
-            the_versions(&state, &context, &repository, &package, &correlation).await
+    match method {
+        Method::GET | Method::HEAD => {
+            let repository =
+                the_repository_in(&state, &context, &repository_key, &[RepositoryFormat::Apm])
+                    .await?;
+            // The mode served is hosted: the dialect's proxy and group are
+            // behaviors this release has not verified against the native
+            // client, and they are not declared.
+            if repository.mode != RepositoryMode::Hosted {
+                return Err(Failure::the_absence());
+            }
+            the_decision(
+                &state,
+                &context,
+                crate::actions::download_asset(),
+                &repository,
+            )?;
+            match route {
+                Route::Versions(package) => {
+                    the_versions(&state, &context, &repository, &package, &correlation).await
+                }
+                Route::Download(package, version) => {
+                    the_archive(
+                        &state,
+                        &context,
+                        &repository,
+                        &package,
+                        &version,
+                        method == Method::HEAD,
+                        &correlation,
+                    )
+                    .await
+                }
+                // A `GET` on the publish route is not a read: the route
+                // exists for `PUT` only.
+                Route::Publish(_, _) => Err(Failure::the_problem(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "method not allowed",
+                    "the publish route answers PUT only",
+                )),
+            }
         }
-        Route::Download(package, version) => {
-            the_archive(
+        Method::PUT => {
+            let Route::Publish(package, version) = route else {
+                return Err(Failure::the_problem(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "method not allowed",
+                    "only the publish route accepts PUT; the reads answer GET and HEAD",
+                ));
+            };
+            let repository =
+                the_repository_in(&state, &context, &repository_key, &[RepositoryFormat::Apm])
+                    .await?;
+            the_publish(
                 &state,
                 &context,
                 &repository,
                 &package,
                 &version,
-                method == Method::HEAD,
+                headers,
+                body,
                 &correlation,
             )
             .await
         }
-        // The grammar names the publish route; the arm exists so the match
-        // stays total, and it is unreachable: the refusal above answered it.
-        Route::Publish(_, _) => Err(Failure::the_problem(
+        _ => Err(Failure::the_problem(
             StatusCode::METHOD_NOT_ALLOWED,
             "method not allowed",
-            "the publish of the apm dialect is not served in this release: the surface is \
-             read-only and the content enters through operator seeding",
+            "the surface answers GET, HEAD and PUT",
+        )),
+    }
+}
+
+/// The publish of a package version: the dialect's `PUT`, **hosted only**.
+///
+/// The order of the gates is the contract's: Cedar decides
+/// `upload_asset` **before** the mode, so a caller without the permission
+/// is a `403` on every repository kind, and a repository kind that
+/// accepts no client writes — a proxy or a group — is a `405`, the
+/// honest answer for a repository that cannot publish. Then the archive
+/// is validated **fail-closed** before any byte is committed, and only
+/// then do the bytes reach the CAS (with the account quota charged) and
+/// the shared immutable publication: a retry with the exact same bytes
+/// is idempotent, and a second publication of the same coordinates with
+/// other bytes is a `409`, because versions are immutable.
+async fn the_publish(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    package: &PackageRef,
+    version: &str,
+    headers: HeaderMap,
+    body: Body,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let write = authorize_write(state, context, repository).map_err(Failure::from)?;
+
+    // The archive travels as a zip: a content type that says otherwise is
+    // not the body the caller thinks it is.
+    if let Some(wrong) = the_wrong_content_type(&headers) {
+        return Err(Failure::the_problem(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "unsupported media type",
+            &wrong,
+        ));
+    }
+    let bytes = axum::body::to_bytes(body, apm::MAX_ARCHIVE_BYTES + THE_SLACK)
+        .await
+        .map_err(|_| Failure::Raw(RawApiError::PayloadTooLarge))?;
+
+    // The fail-closed validation of the v1 reference: the archive is a
+    // ZIP within the limits, carries `apm.yml` naming exactly the identity
+    // and the version the URL names, hosts at least one Agent Skill, and
+    // every entry is a safe relative path and a regular file. The reasons
+    // travel in `extensions.errors[]`, and nothing is published.
+    if let Err(error) = apm::verify_package(&bytes, package, version) {
+        return Err(Failure::Validation(vec![error.to_string()]));
+    }
+
+    // The bytes go into the CAS with the account quota charged on the
+    // write, and the publication rides the shared immutable seam.
+    let (digest, length) = write_the_content(
+        state,
+        write.account(),
+        Body::from(bytes.to_vec()),
+        None,
+        None,
+    )
+    .await?;
+    let ports = PublicationPorts::from_state(state).map_err(Failure::from)?;
+    publish_immutable(
+        &ports,
+        &write,
+        ImmutableAssetPublication {
+            asset_path: package.asset_path(version),
+            coordinates: PackageCoordinates {
+                package_name: package.id(),
+                package_version: version.to_string(),
+            },
+            digest: digest.clone(),
+            size_bytes: length,
+            correlation_id: correlation.to_string(),
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        PublicationError::Conflict => Failure::the_problem(
+            StatusCode::CONFLICT,
+            "conflict",
+            &format!(
+                "Version '{version}' of {} already exists and versions are immutable",
+                package.id()
+            ),
+        ),
+        other => other.into(),
+    })?;
+
+    let document = json!({
+        "package": package.id(),
+        "version": version,
+        "digest": apm::the_digest_id(&digest.value),
+        "published_at": apm::the_timestamp(chrono::Utc::now()),
+        "size_bytes": length,
+    });
+    let mut response = (StatusCode::CREATED, axum::Json(document)).into_response();
+    apply_common_headers(&mut response, &digest.value, correlation);
+    Ok(response)
+}
+
+/// Whether the request's content type is not one the publish accepts:
+/// `application/zip` and the honest `application/octet-stream` are, a
+/// form or a JSON body is not.
+fn the_wrong_content_type(headers: &HeaderMap) -> Option<String> {
+    let declared = headers
+        .get(header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()?
+        .trim()
+        .to_ascii_lowercase();
+    match declared.as_str() {
+        "application/zip" | "application/octet-stream" | "application/x-zip-compressed" => None,
+        other => Some(format!(
+            "the archive must travel as application/zip, and `{other}` is not"
         )),
     }
 }

@@ -17,9 +17,11 @@
 //!    archive bytes (`application/zip`), with `Content-Length`, `Digest`
 //!    (RFC 3230) and `ETag` recommended. The client verifies the body hash
 //!    against `versions[].digest` and fails closed on a mismatch.
-//! 3. `PUT /v1/packages/{owner}/{repo}/versions/{version}`: the publish.
-//!    **Not served in this release**: the surface is read-only and the
-//!    content enters through operator seeding, exactly like `hf`.
+//! 3. `PUT /v1/packages/{owner}/{repo}/versions/{version}`: the publish,
+//!    **hosted only**. The adapter gates it with Cedar (`upload_asset`)
+//!    before the mode, validates the archive fail-closed (below) before
+//!    any byte is committed, and refuses a second publication of the same
+//!    version with other bytes (`409`): versions are immutable.
 //!
 //! The identity is `{owner}/{repo}` where **each parameter arrives
 //! percent-encoded** (GitLab's `gitlab.com/acme/repo` owner travels as
@@ -178,10 +180,10 @@ pub enum Route {
     /// archive bytes. A `HEAD` reads the same metadata without the bytes.
     Download(PackageRef, String),
     /// `PUT /v1/packages/{owner}/{repo}/versions/{version}`: the publish
-    /// of the dialect. The route table names it — the wire fixes it, and
-    /// a client that tries it against this release has to be told it is
-    /// not served, not that the registry is not there — but the adapter
-    /// refuses it: this release declares no write path.
+    /// of the dialect. The route table names it — the wire fixes it — and
+    /// the adapter serves it on hosted repositories through the shared
+    /// write gate: Cedar first, the fail-closed validation of the
+    /// archive second, the immutable publication last.
     Publish(PackageRef, String),
 }
 
@@ -241,17 +243,31 @@ pub fn parse(rest: &str) -> Option<Route> {
         ["v1", "packages", owner, name, "versions"] => {
             Some(Route::Versions(the_package(owner, name)?))
         }
-        ["v1", "packages", owner, name, "versions", version, "download"] => {
+        [
+            "v1",
+            "packages",
+            owner,
+            name,
+            "versions",
+            version,
+            "download",
+        ] => {
             if !valid_version(version) {
                 return None;
             }
-            Some(Route::Download(the_package(owner, name)?, version.to_string()))
+            Some(Route::Download(
+                the_package(owner, name)?,
+                version.to_string(),
+            ))
         }
         ["v1", "packages", owner, name, "versions", version] => {
             if !valid_version(version) {
                 return None;
             }
-            Some(Route::Publish(the_package(owner, name)?, version.to_string()))
+            Some(Route::Publish(
+                the_package(owner, name)?,
+                version.to_string(),
+            ))
         }
         _ => None,
     }
@@ -413,9 +429,9 @@ fn safe_entry_path(path: &str) -> Result<(), PackageError> {
     if path.is_empty()
         || path.starts_with('/')
         || path.contains('\\')
-        || path.split('/').any(|segment| {
-            segment.is_empty() || segment == "." || segment == ".."
-        })
+        || path
+            .split('/')
+            .any(|segment| segment.is_empty() || segment == "." || segment == "..")
     {
         return Err(PackageError::UnsafeEntry(path.to_string()));
     }
@@ -444,9 +460,9 @@ fn the_entry_guard(path: &str, mode: Option<u32>) -> Result<(), PackageError> {
 fn parse_manifest(yaml: &str) -> Result<Manifest, PackageError> {
     let value: serde_yaml::Value = serde_yaml::from_str(yaml)
         .map_err(|error| PackageError::InvalidManifest(error.to_string()))?;
-    let map = value
-        .as_mapping()
-        .ok_or_else(|| PackageError::InvalidManifest("the manifest is not a mapping".to_string()))?;
+    let map = value.as_mapping().ok_or_else(|| {
+        PackageError::InvalidManifest("the manifest is not a mapping".to_string())
+    })?;
     let field = |key: &str| -> Result<String, PackageError> {
         let wanted = serde_yaml::Value::String(key.to_string());
         map.get(&wanted)
@@ -497,8 +513,8 @@ pub fn verify_package(
     if bytes.len() > MAX_ARCHIVE_BYTES {
         return Err(PackageError::TooLarge);
     }
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
-        .map_err(|_| PackageError::NotAZip)?;
+    let mut archive =
+        zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|_| PackageError::NotAZip)?;
     if archive.len() > MAX_ENTRIES {
         return Err(PackageError::TooManyEntries);
     }
@@ -506,9 +522,7 @@ pub fn verify_package(
     let mut skills: Vec<String> = Vec::new();
     let mut uncompressed: u64 = 0;
     for index in 0..archive.len() {
-        let mut entry = archive
-            .by_index(index)
-            .map_err(|_| PackageError::NotAZip)?;
+        let mut entry = archive.by_index(index).map_err(|_| PackageError::NotAZip)?;
         let path = entry.name().to_string();
         the_entry_guard(&path, entry.unix_mode())?;
         uncompressed += entry.size();
@@ -575,7 +589,9 @@ mod tests {
             if let Some(mode) = mode {
                 options = options.unix_permissions(*mode);
             }
-            writer.start_file((*path).to_string(), options).expect("entry");
+            writer
+                .start_file((*path).to_string(), options)
+                .expect("entry");
             writer.write_all(body).expect("body");
         }
         writer.finish().expect("zip").into_inner()
@@ -707,13 +723,7 @@ mod tests {
 
     #[test]
     fn a_package_without_a_manifest_is_not_published() {
-        let bytes = a_zip(&[
-            (
-                ".apm/skills/hello/SKILL.md",
-                b"# hello\n",
-                None,
-            ),
-        ]);
+        let bytes = a_zip(&[(".apm/skills/hello/SKILL.md", b"# hello\n", None)]);
         let error = verify_package(&bytes, &the_package(), "1.0.0")
             .expect_err("a package without apm.yml is not published");
         assert_eq!(error, PackageError::MissingManifest);
@@ -819,7 +829,17 @@ mod tests {
             .expect_err("an unreadable manifest is not published");
         assert!(matches!(error, PackageError::InvalidManifest(_)));
         let bytes = a_zip(&[
-            ("apm.yml", the_manifest("acme/web-skills", "1.0.0").as_bytes().iter().copied().chain(std::iter::once(b'\n')).collect::<Vec<u8>>().as_slice(), None),
+            (
+                "apm.yml",
+                the_manifest("acme/web-skills", "1.0.0")
+                    .as_bytes()
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(b'\n'))
+                    .collect::<Vec<u8>>()
+                    .as_slice(),
+                None,
+            ),
             ("skills.txt", b"- hello", None),
         ]);
         let error = verify_package(&bytes, &the_package(), "1.0.0")
@@ -836,16 +856,25 @@ mod tests {
             "packages/acme/web-skills/1.0.0.zip"
         );
         assert_eq!(
-            PackageRef::the_version_of("packages/acme/web-skills/1.0.0.zip", package.asset_prefix().as_str()),
+            PackageRef::the_version_of(
+                "packages/acme/web-skills/1.0.0.zip",
+                package.asset_prefix().as_str()
+            ),
             Some("1.0.0".to_string())
         );
         assert_eq!(
-            PackageRef::the_version_of("packages/acme/web-skills/nested/1.0.0.zip", package.asset_prefix().as_str()),
+            PackageRef::the_version_of(
+                "packages/acme/web-skills/nested/1.0.0.zip",
+                package.asset_prefix().as_str()
+            ),
             None,
             "a nested file under the prefix is not a version"
         );
         assert_eq!(
-            PackageRef::the_version_of("packages/acme/web-skills/1.0.0.tar", package.asset_prefix().as_str()),
+            PackageRef::the_version_of(
+                "packages/acme/web-skills/1.0.0.tar",
+                package.asset_prefix().as_str()
+            ),
             None,
             "an asset that is not a zip archive is not a version"
         );

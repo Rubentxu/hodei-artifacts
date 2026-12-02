@@ -914,10 +914,7 @@ impl Deployment {
     /// identity and the version, Agent Skills under `.apm/skills/`, safe
     /// entries) and refuses to publish what does not verify, so a seeding
     /// of an invalid package fails before the service starts.
-    pub fn seed_apm(
-        &self,
-        repositories: &[(&str, Vec<(&str, &str, &str, std::path::PathBuf)>)],
-    ) {
+    pub fn seed_apm(&self, repositories: &[(&str, Vec<(&str, &str, &str, std::path::PathBuf)>)]) {
         let entries: Vec<serde_json::Value> = repositories
             .iter()
             .map(|(key, packages)| {

@@ -105,14 +105,12 @@ pub enum RepositoryFormat {
     /// manifest (`apm.yml`) names the package and whose content is Agent
     /// Skills (`SKILL.md` under `.apm/skills/`).
     ///
-    /// The dialect surface is declared in the vocabulary and spoken at
-    /// `/apm/{repository}/v1/packages/...`, but **no modality is declarable**
-    /// in this release (`serves_modes` is empty): the accreditation of the
-    /// dialect is protocol-level only — the native `apm` client has not been
-    /// run against it — and the conformance cases that accredit the hosted
-    /// cell are registered before repository creation opens. A repository of
-    /// this format is operator-seeded and creation is refused, exactly like
-    /// `helm` and `hf`.
+    /// The served modality is the hosted one, accredited with the real
+    /// client: `apm` 0.39.2 (the pinned version) publishes (`PUT`) and
+    /// installs from the registry, and the conformance cases of
+    /// `hsp371_apm_hosted_it` are the declared evidence. Neither proxy nor
+    /// group is served: the upstream dialect and the composed resolution
+    /// have not been proven with a real client.
     Apm,
 }
 
@@ -249,14 +247,13 @@ impl RepositoryFormat {
             // group either. Reading the seeded content exists and is
             // proven with a real client, but it is not a modality.
             RepositoryFormat::Hf => &[],
-            // Apm serves no declarable modality yet: the dialect surface
-            // speaks the APM Registry HTTP API v1 and is verified at
-            // protocol level, but the native `apm` client has not run
-            // against it and the conformance cases that accredit the hosted
-            // cell are not registered. Until they are, no repository of the
-            // format can be declared: promising the modality without its
-            // proof would be the false promise the audit refuses.
-            RepositoryFormat::Apm => &[],
+            // Apm serves the hosted one: the native client (0.39.2, the
+            // pinned version) publishes and installs against the v1
+            // surface, and the validation of a package is fail-closed
+            // before any byte is committed. The proxy needs the upstream
+            // dialect proven with a real client, and the group a composed
+            // resolution proven, before they can be promised.
+            RepositoryFormat::Apm => &[RepositoryMode::Hosted],
             RepositoryFormat::Helm => &[],
         }
     }
@@ -287,10 +284,11 @@ impl RepositoryFormat {
             return match self {
                 RepositoryFormat::Helm => "helm-classic-unsupported",
                 RepositoryFormat::Hf => "hf-hub-seeded-readonly",
-                // The dialect the surface speaks even while no modality is
-                // declarable: the name on the wire is the one the APM
-                // Registry HTTP API v1 fixes, and the capabilities endpoint
-                // shows it to say what is experimental, not what is served.
+                // The dialect the surface speaks for the modalities that
+                // are not declarable (proxy, group): the name on the wire
+                // is the one the APM Registry HTTP API v1 fixes, and the
+                // capabilities endpoint shows it to say what is
+                // experimental, not what is served.
                 RepositoryFormat::Apm => "apm-registry",
                 _ => "unsupported",
             };
@@ -312,6 +310,11 @@ impl RepositoryFormat {
             }
             (RepositoryFormat::Conan, RepositoryMode::Hosted) => "conan-v2",
             (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => "ansible-galaxy-v3",
+            // The hosted cell speaks the APM Registry HTTP API v1, the
+            // name the client fixes; the modalities that are not
+            // declarable answer above with the same name, as what is
+            // experimental.
+            (RepositoryFormat::Apm, RepositoryMode::Hosted) => "apm-registry",
             _ => "unsupported",
         }
     }
@@ -337,6 +340,7 @@ impl RepositoryFormat {
             RepositoryFormat::Terraform,
             RepositoryFormat::Conan,
             RepositoryFormat::Galaxy,
+            RepositoryFormat::Apm,
         ]
     }
 

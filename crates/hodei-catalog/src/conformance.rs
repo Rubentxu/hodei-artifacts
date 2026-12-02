@@ -301,6 +301,7 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Rpm, RepositoryMode::Group) => &["hsp236_rpm_group"],
         (RepositoryFormat::Conan, RepositoryMode::Hosted) => &["hsp159_conan_client"],
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
+        (RepositoryFormat::Apm, RepositoryMode::Hosted) => &["hsp371_apm_hosted_it"],
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
         }
@@ -575,6 +576,26 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "terraform",
             modality: "hosted",
         }],
+        // The apm hosted cell is accredited with the real client: the
+        // pinned `apm` 0.39.2 publishes (PUT, bearer over TLS) and
+        // installs from the registry, the lockfile is reproducible under
+        // `--frozen`, and the client's own errors carry every refusal the
+        // registry makes (Cedar denial, foreign account, invalid package,
+        // immutability, digest mismatch).
+        (Apm, Hosted) => &[
+            ConformanceCase {
+                suite: "hsp371_apm_hosted_it",
+                case: "the_real_apm_client_publishes_installs_and_reproduces_the_lockfile",
+                client: "apm",
+                modality: "hosted",
+            },
+            ConformanceCase {
+                suite: "hsp371_apm_hosted_it",
+                case: "the_native_client_refuses_what_the_registry_refuses",
+                client: "apm",
+                modality: "hosted",
+            },
+        ],
         (Terraform, Proxy) => &[ConformanceCase {
             suite: "hsp304_terraform_init",
             case: "the_real_terraform_inits_a_provider_through_the_https_mirror",
@@ -675,11 +696,8 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         (RepositoryFormat::Helm, _) => {
             "classic helm chart index repositories are not served: charts ride on the OCI surface (oci / hsp121_helm_oci)"
         }
-        (RepositoryFormat::Apm, _) => {
-            "the apm-registry dialect (APM Registry HTTP API v1) is spoken at protocol level only \
-             (hsp371_apm_hosted_it): the native apm client has not run against it, no modality is \
-             declarable, and repository creation stays refused (operator-seeded) until the hosted \
-             cell carries its accredited protocol cases"
+        (RepositoryFormat::Apm, RepositoryMode::Proxy | RepositoryMode::Group) => {
+            "apm serves hosted only; proxy and group wait for real-client validation"
         }
         _ => "",
     }

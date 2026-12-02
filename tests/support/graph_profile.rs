@@ -586,12 +586,9 @@ pub async fn seed_apm(tenant: &GraphTenant, cas: &str, repositories: &[serde_jso
             // The fail-closed gate of the operator import: a package without
             // a valid manifest is not published, and the seeder says so
             // instead of leaving a version without bytes or without skills.
-            let verified = verify_package(&bytes, &identity, version)
-                .unwrap_or_else(|error| {
-                    panic!(
-                        "the package {owner}/{name}@{version} is not published: {error}"
-                    )
-                });
+            let verified = verify_package(&bytes, &identity, version).unwrap_or_else(|error| {
+                panic!("the package {owner}/{name}@{version} is not published: {error}")
+            });
             let digest = blobs.put(&bytes).await.expect("the blob is stored");
             store
                 .publish(
