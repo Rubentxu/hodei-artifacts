@@ -843,7 +843,7 @@ async fn the_hosted_collision(
             invisible = true;
             continue;
         }
-        if the_crates_are_admitted(state, account, &repository, &known).await? {
+        if the_crates_are_admitted(state, account, &repository, name, &known).await? {
             return Ok(Some(Reservation {
                 holder: Some(repository.repo_key),
             }));
@@ -855,38 +855,41 @@ async fn the_hosted_collision(
     Ok(invisible.then_some(Reservation { holder: None }))
 }
 
+/// Whether at least one `.crate` record under `{name}/` is admitted.
+///
+/// The `.crate` asset record's own digest IS the crate checksum: admission
+/// is decided straight from catalog records with zero `BlobStore` reads, so
+/// multi-MB `.crate` tarballs are never loaded into RAM and a missing
+/// unpromoted blob cannot abort the check.
+fn any_crate_record_admitted(
+    name: &str,
+    records: &[hodei_catalog::AssetRecord],
+    allowed: &std::collections::HashSet<String>,
+) -> bool {
+    let crate_prefix = format!("{name}/-/{name}-");
+    records.iter().any(|record| {
+        record.asset_path.starts_with(&crate_prefix)
+            && record.asset_path.ends_with(".crate")
+            && allowed.contains(&record.digest.value.to_lowercase())
+    })
+}
+
 /// Whether at least one crate under the held prefix is admitted.
 ///
-/// The stored documents name their crate by its checksum, and the trust
-/// channel speaks of those checksums — the digest of the index document
-/// is not what the client consumes, so it is not what admission judges
-/// here either.
+/// The `.crate` record's digest IS the crate checksum, and the trust
+/// channel speaks of those checksums — index documents under
+/// `{name}/-/index/` are ignored, so promoting an index document alone
+/// never exposes a hidden holder.
 async fn the_crates_are_admitted(
     state: &AppState,
     account: &str,
     repository: &RepositoryDescriptor,
+    name: &str,
     records: &[hodei_catalog::AssetRecord],
 ) -> Result<bool, Failure> {
     match crate::trust::servable(state, account, repository).await {
         Ok(None) => Ok(true),
-        Ok(Some(allowed)) => {
-            let store = the_content_store(state)?;
-            for record in records {
-                let bytes = store
-                    .get(&record.digest)
-                    .await
-                    .map_err(|error| the_blob_error(&error))?;
-                let Ok(line) = serde_json::from_slice::<Value>(&bytes) else {
-                    continue;
-                };
-                if let Some(cksum) = line["cksum"].as_str()
-                    && allowed.contains(&cksum.to_lowercase())
-                {
-                    return Ok(true);
-                }
-            }
-            Ok(false)
-        }
+        Ok(Some(allowed)) => Ok(any_crate_record_admitted(name, records, &allowed)),
         Err(error) => Err(the_admission_error(error).into()),
     }
 }
@@ -1012,10 +1015,17 @@ async fn read_proxy_download(
 
     // The version's line: without it there is no download to verify. The
     // line is looked up even for a HEAD: the existence of the version is
-    // checked all the same.
+    // checked all the same. On a trusted channel, only lines whose crate
+    // checksum is admitted are visible — hidden lines never surface as a
+    // conflict or leak their checksums.
     let index = the_proxy_asset(state, context, repository, &index_path, correlation).await?;
     let bytes = proxy_bytes(state, &index.asset, false).await?;
-    let cksum = match the_version_cksum(&normalized, &bytes, version)? {
+    let allowed = match crate::trust::servable(state, context.account().as_str(), repository).await
+    {
+        Ok(allowed) => allowed,
+        Err(error) => return Err(the_admission_error(error).into()),
+    };
+    let cksum = match the_version_cksum(&normalized, &bytes, version, allowed.as_ref())? {
         TheDeclared::Declared(cksum) => cksum,
         // The one canonical no-answer: byte for byte the verdict of a
         // genuine miss.
@@ -1061,6 +1071,17 @@ async fn read_proxy_download(
         correlation,
     )
     .await?;
+    // Trust admission runs BEFORE the checksum check: an unadmitted blob
+    // (even corrupted bytes from upstream) is hidden with the canonical 404,
+    // never turning hidden state into a 502 oracle.
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &served.asset.digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
     if served.asset.digest.value.to_lowercase() != cksum {
         tracing::warn!(
             target: "hodei_artifacts::cargo_proxy",
@@ -1084,18 +1105,25 @@ async fn read_proxy_download(
 /// The document is read the same way the composition reads it: blank
 /// lines offer nothing, and a line that cannot be used — bad JSON, a
 /// checksum that is not a sha256, a line for another crate — is an error,
-/// never a silent skip.
+/// never a silent skip. When `allowed` is `Some`, only lines whose crate
+/// checksum is admitted participate: unadmitted lines are invisible.
+#[derive(Debug, PartialEq, Eq)]
 enum TheDeclared {
-    /// The version is not in the document.
+    /// The version is not in the document (or none of its lines are admitted).
     Absent,
-    /// One line declares the checksum of its bytes.
+    /// One line (or agreeing lines) declares the checksum of its bytes.
     Declared(String),
-    /// More than one line declares the version, and they disagree about
-    /// the bytes: the same conflict the composed index refuses.
+    /// More than one admitted line declares the version, and they disagree
+    /// about the bytes: the same conflict the composed index refuses.
     Contradictory { first: String, second: String },
 }
 
-fn the_version_cksum(name: &str, index: &[u8], version: &str) -> Result<TheDeclared, Failure> {
+fn the_version_cksum(
+    name: &str,
+    index: &[u8],
+    version: &str,
+    allowed: Option<&std::collections::HashSet<String>>,
+) -> Result<TheDeclared, Failure> {
     let text = std::str::from_utf8(index)
         .map_err(|_| Failure::plain(StatusCode::BAD_GATEWAY, "the upstream index is not text"))?;
     let parsed = semver::Version::parse(version).ok();
@@ -1104,6 +1132,7 @@ fn the_version_cksum(name: &str, index: &[u8], version: &str) -> Result<TheDecla
     let declared: Vec<String> = lines
         .into_iter()
         .filter(|line| parsed.as_ref() == Some(&line.version))
+        .filter(|line| allowed.is_none_or(|set| set.contains(&line.cksum)))
         .map(|line| line.cksum)
         .collect();
     let Some(first) = declared.first() else {
@@ -1710,5 +1739,115 @@ async fn read_group_download(
         .await
     } else {
         read_crate(state, context, member, &asset_path, head, correlation).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use chrono::Utc;
+    use hodei_catalog::{AssetRecord, PackageCoordinates};
+    use hodei_evidence::ContentDigest;
+
+    use super::*;
+
+    fn hex(tag: &str) -> String {
+        format!("{tag}{}", "0".repeat(64 - tag.len()))
+    }
+
+    fn record(path: &str, digest_hex: &str, size_bytes: u64) -> AssetRecord {
+        AssetRecord {
+            account: "acme".to_string(),
+            repository: "cargo-trusted-hosted".to_string(),
+            asset_path: path.to_string(),
+            coordinates: PackageCoordinates {
+                package_name: "demo".to_string(),
+                package_version: "1.0.0".to_string(),
+            },
+            digest: ContentDigest::sha256(digest_hex),
+            size_bytes,
+            subject: None,
+            updated_at: Utc::now(),
+        }
+    }
+
+    #[test]
+    fn hosted_crate_admission_reads_catalog_digests_without_touching_any_blob_store() {
+        let doc_digest = hex("dd");
+        let crate_digest = hex("cc");
+        // No BlobStore is constructed or passed: admission is decided purely
+        // from the catalog AssetRecords, even for multi-MB tarballs whose
+        // blobs do not exist on disk.
+        let records = vec![
+            record("demo/-/index/1.0.0.json", &doc_digest, 256),
+            record("demo/-/demo-1.0.0.crate", &crate_digest, 50 * 1024 * 1024),
+        ];
+
+        // Promoting only the index document digest never admits the crate.
+        let doc_only: HashSet<String> = [doc_digest].into_iter().collect();
+        assert!(!any_crate_record_admitted("demo", &records, &doc_only));
+
+        // Empty grant set hides everything without failing on missing blobs.
+        let none: HashSet<String> = HashSet::new();
+        assert!(!any_crate_record_admitted("demo", &records, &none));
+
+        // Promoting the .crate digest admits the holder (case-insensitive).
+        let promoted: HashSet<String> = [crate_digest].into_iter().collect();
+        assert!(any_crate_record_admitted("demo", &records, &promoted));
+
+        let uppercase_records = vec![record(
+            "demo/-/demo-1.0.0.crate",
+            &hex("cc").to_uppercase(),
+            1024,
+        )];
+        assert!(any_crate_record_admitted(
+            "demo",
+            &uppercase_records,
+            &promoted
+        ));
+    }
+
+    #[test]
+    fn version_cksum_filters_by_admitted_digests_before_conflict_detection() {
+        let a = hex("aa");
+        let b = hex("bb");
+        let doc = format!(
+            "{{\"name\":\"demo\",\"vers\":\"1.0.0\",\"deps\":[],\"cksum\":\"{a}\",\"features\":{{}}}}\n\
+             {{\"name\":\"demo\",\"vers\":\"1.0.0\",\"deps\":[],\"cksum\":\"{b}\",\"features\":{{}}}}\n"
+        );
+
+        // Open channel sees both lines and reports the contradiction.
+        assert_eq!(
+            the_version_cksum("demo", doc.as_bytes(), "1.0.0", None).expect("open"),
+            TheDeclared::Contradictory {
+                first: a.clone(),
+                second: b.clone()
+            }
+        );
+
+        // Trusted channel with ONLY A promoted: B is invisible, A is declared.
+        let only_a: HashSet<String> = [a.clone()].into_iter().collect();
+        assert_eq!(
+            the_version_cksum("demo", doc.as_bytes(), "1.0.0", Some(&only_a)).expect("only a"),
+            TheDeclared::Declared(a.clone())
+        );
+
+        // Trusted channel with NEITHER promoted: canonical Absent, no leak.
+        let neither: HashSet<String> = HashSet::new();
+        assert_eq!(
+            the_version_cksum("demo", doc.as_bytes(), "1.0.0", Some(&neither)).expect("neither"),
+            TheDeclared::Absent
+        );
+
+        // Trusted channel with BOTH promoted: contradiction among admitted lines.
+        let both: HashSet<String> = [a.clone(), b.clone()].into_iter().collect();
+        assert_eq!(
+            the_version_cksum("demo", doc.as_bytes(), "1.0.0", Some(&both)).expect("both"),
+            TheDeclared::Contradictory {
+                first: a,
+                second: b
+            }
+        );
     }
 }

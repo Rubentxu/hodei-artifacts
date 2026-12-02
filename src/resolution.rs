@@ -1095,9 +1095,32 @@ fn the_proxy_failure(
         ResolveError::Fetch(FetchError::Truncated | FetchError::TooLarge) => {
             ProxyFailure::Incomplete
         }
-        ResolveError::Fetch(FetchError::Unreachable | FetchError::Status(_)) => {
+        // Only network unreachability, rate-limiting (429) and 5xx server
+        // errors are genuine availability/delivery failures. Every other HTTP
+        // status (403 Forbidden, 407 Proxy Auth Required, unsolicited or
+        // cross-origin 304, other 4xx/3xx) is an authorization or protocol
+        // refusal and fails closed as Untrustworthy so a group never walks
+        // past it to a less trusted member.
+        //
+        // Full FetchError::Status mapping (preceding fetch.rs handling keeps
+        // 200 content, 401 Unauthorized, same-origin conditional 304,
+        // 301/302/303/307/308 redirects, and 404/410 NotFound):
+        // - 429 | 500..=599 -> UpstreamFailed (BadGateway, availability)
+        // - 403 | 407       -> Untrustworthy (upstream refused the request)
+        // - 304             -> Untrustworthy (unsolicited or cross-origin 304)
+        // - other           -> Untrustworthy (fail closed on unexpected status)
+        ResolveError::Fetch(FetchError::Unreachable | FetchError::Status(429 | 500..=599)) => {
             ProxyFailure::UpstreamFailed
         }
+        ResolveError::Fetch(FetchError::Status(403 | 407)) => {
+            ProxyFailure::Untrustworthy("the upstream refused the request")
+        }
+        ResolveError::Fetch(FetchError::Status(304)) => {
+            ProxyFailure::Untrustworthy("the upstream answered an unsolicited 304")
+        }
+        ResolveError::Fetch(FetchError::Status(_)) => ProxyFailure::Untrustworthy(
+            "the upstream refused the request with an unexpected status",
+        ),
         ResolveError::Blob(error) => {
             ProxyFailure::Local(the_local_failure(&the_blob_error(&error)))
         }
@@ -1597,5 +1620,43 @@ mod tests {
         };
         assert_eq!(group.proxy_served(), Some((CacheStatus::Miss, None)));
         assert_eq!(group.group_member(), Some(("npm-proxy", 3)));
+    }
+
+    #[test]
+    fn only_delivery_failures_become_bad_gateway_and_refusals_become_untrustworthy() {
+        use super::{the_proxy_error, the_proxy_failure};
+        use crate::proxy::fetch::FetchError;
+        use crate::proxy::resolution::ResolveError;
+
+        for error in [
+            FetchError::Unreachable,
+            FetchError::Status(429),
+            FetchError::Status(500),
+            FetchError::Status(502),
+            FetchError::Status(503),
+            FetchError::Status(599),
+        ] {
+            let mapped = the_proxy_error(&the_proxy_failure(ResolveError::Fetch(error)));
+            assert!(
+                matches!(mapped, ResolutionError::BadGateway(_)),
+                "delivery failure should map to BadGateway, got {mapped:?}"
+            );
+        }
+
+        for error in [
+            FetchError::Status(403),
+            FetchError::Status(407),
+            FetchError::Status(304),
+            FetchError::Status(400),
+            FetchError::Status(418),
+            FetchError::Credential,
+            FetchError::Unauthorized("Bearer".to_string()),
+        ] {
+            let mapped = the_proxy_error(&the_proxy_failure(ResolveError::Fetch(error)));
+            assert!(
+                matches!(mapped, ResolutionError::Untrustworthy(_)),
+                "authorization/protocol refusal must fail closed as Untrustworthy, got {mapped:?}"
+            );
+        }
     }
 }

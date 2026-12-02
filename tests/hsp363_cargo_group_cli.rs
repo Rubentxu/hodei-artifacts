@@ -2035,6 +2035,68 @@ fn an_upstream_that_rejects_the_credential_stops_the_group() {
     );
     support::stop(&mut service);
 }
+
+#[test]
+fn an_upstream_that_answers_403_stops_the_group_and_is_not_walked_past() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    let bytes = vec![6u8; 32];
+    let cksum = the_cksum(&bytes);
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-group-forbid").expect("a name");
+    let forbidding = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        let hostile = vec![(
+            format!("/{prefix}"),
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string(),
+        )];
+        (pages, hostile)
+    });
+    let fallback = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        a_version_on(
+            &mut pages,
+            "hodei-group-forbid",
+            "1.0.0",
+            &cksum,
+            false,
+            bytes,
+        );
+        (pages, Vec::new())
+    });
+
+    deployment.seed_cargo_proxies(&[
+        ("cargo-mirror-forbid", a_proxy(forbidding.port)),
+        ("cargo-mirror-fallback", a_proxy(fallback.port)),
+    ]);
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-mirror-forbid", "cargo-mirror-fallback"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[forbidding.port, fallback.port]),
+    )]);
+    let port = service.port;
+
+    let index = get(port, root, &format!("/cargo/cargo-group/{prefix}"), &token);
+    assert_eq!(
+        index.status, 502,
+        "a 403 authorization refusal from upstream did not stop the group: {}",
+        index.status
+    );
+    assert!(
+        fallback.asked_paths().is_empty(),
+        "the group walked past a 403 refusal to the second member:\n{:?}",
+        fallback.asked_paths()
+    );
+    support::stop(&mut service);
+}
 // ---------------------------------------------------------------------------
 // The trust channel speaks of CRATES, in both member kinds, and never
 // changes the walk's shape: a hidden line is a miss, not an abort, and
@@ -2051,6 +2113,56 @@ fn the_canonical_miss(answer: &Answer, what: &str) {
         "{\"error\":\"not found\"}",
         "{what} did not answer the canonical body"
     );
+}
+
+/// Stores a `.crate` blob in the deployment CAS and registers its catalog
+/// asset record on a proxy repository, matching an operator cache-warm
+/// prior to calling `POST /api/v1/promotions`.
+fn stage_cached_crate(
+    deployment: &Deployment,
+    repository: &str,
+    name: &str,
+    version: &str,
+    bytes: &[u8],
+) {
+    use hodei_catalog::{CatalogWriter as _, PackageCoordinates, Publication};
+    use hodei_hub::{BlobStore as _, FileBlobStore};
+
+    let tenant = deployment
+        .graph
+        .as_ref()
+        .expect("graph profile tenant is present");
+    let blobs = FileBlobStore::new(&deployment.cas).expect("the blob store opens");
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("a tokio runtime");
+    rt.block_on(async {
+        let digest = blobs.put(bytes).await.expect("the crate blob is stored");
+        let store = tenant.catalog_store().await;
+        store
+            .publish(
+                FIRST_ACCOUNT,
+                Publication {
+                    repository: repository.to_string(),
+                    asset_path: format!("{name}/-/{name}-{version}.crate"),
+                    coordinates: PackageCoordinates {
+                        package_name: name.to_string(),
+                        package_version: version.to_string(),
+                    },
+                    digest,
+                    size_bytes: bytes.len() as u64,
+                    tags: Vec::new(),
+                    actor: "operator".to_string(),
+                    correlation_id: "stage-cached-crate".to_string(),
+                    overwrite: false,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("the cached crate is registered in the catalog");
+    });
 }
 
 /// Promotes one digest of one repository through the real promotions API.
@@ -2153,7 +2265,7 @@ fn the_trusted_channel_speaks_of_crates_in_the_group() {
             "1.0.0",
             &shared_cksum,
             false,
-            shared,
+            shared.clone(),
         );
         // Decoy for M-B: the trusted hosted repo owns hodei-trusted-own.
         // Even while unadmitted (hidden), it reserves the name so this
@@ -2201,6 +2313,30 @@ fn the_trusted_channel_speaks_of_crates_in_the_group() {
             "cargo-open-proxy",
             "cargo-open-hosted",
         ],
+    );
+    // Stage the cached .crate blobs on the trusted mirror so `POST /api/v1/promotions`
+    // can promote them once verified; before promotion, the trusted channel hides
+    // them on index and download alike (canonical 404).
+    stage_cached_crate(
+        &deployment,
+        "cargo-trusted-mirror",
+        "hodei-trusted-mirrored",
+        "1.0.0",
+        &mirrored_one,
+    );
+    stage_cached_crate(
+        &deployment,
+        "cargo-trusted-mirror",
+        "hodei-trusted-mirrored",
+        "2.0.0",
+        &mirrored_two,
+    );
+    stage_cached_crate(
+        &deployment,
+        "cargo-trusted-mirror",
+        "hodei-shared-trusted",
+        "1.0.0",
+        &shared,
     );
 
     let token = support::token(FIRST_ACCOUNT, "alice");
@@ -2553,6 +2689,257 @@ fn the_trusted_channel_speaks_of_crates_in_the_group() {
         shared_promoted.header("x-hodei-resolved-from").as_deref(),
         Some("cargo-trusted-mirror"),
         "the admitted line of the first member did not win the precedence back"
+    );
+    support::stop(&mut service);
+}
+
+#[test]
+fn a_trusted_proxy_hides_unadmitted_contradictions_on_index_and_download() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // An upstream index declares TWO contradictory lines for version 1.0.0:
+    // checksum A (whose honest bytes the upstream serves) and checksum B
+    // (unadmitted). Neither line may leak when unpromoted, and promoting A
+    // alone must serve A cleanly on index and download alike (direct + group).
+    let bytes_a = the_packed_bytes(root, "hodei-trusted-twin", "1.0.0");
+    let cksum_a = the_cksum(&bytes_a);
+    let cksum_b = the_cksum(&[0xBBu8; 64]);
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-trusted-twin").expect("a name");
+    let document = an_index_document(&[
+        an_index_line("hodei-trusted-twin", "1.0.0", &cksum_a, false),
+        an_index_line("hodei-trusted-twin", "1.0.0", &cksum_b, false),
+    ]);
+    let upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        pages.insert(format!("/{prefix}"), document.clone());
+        pages.insert(
+            "/files/hodei-trusted-twin/1.0.0.crate".to_string(),
+            bytes_a.clone(),
+        );
+        (pages, Vec::new())
+    });
+
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "cargo-trusted-mirror",
+        "format": "cargo",
+        "proxy": a_proxy(upstream.port),
+        "trusted": true,
+    })]);
+    the_group(
+        &deployment,
+        "cargo-group-trusted",
+        &["cargo-trusted-mirror"],
+    );
+    stage_cached_crate(
+        &deployment,
+        "cargo-trusted-mirror",
+        "hodei-trusted-twin",
+        "1.0.0",
+        &bytes_a,
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let policy = hodei_trust_policy::TrustPolicy::new("default", "1", Vec::new());
+    let policy_path = root.join("trust-policy.json");
+    std::fs::write(
+        &policy_path,
+        serde_json::to_vec(&policy).expect("the trust policy serializes"),
+    )
+    .expect("the trust policy is written");
+    let mut service = deployment.start(&[
+        (
+            "HODEI_TRUST__POLICY_FILE",
+            policy_path.to_string_lossy().as_ref(),
+        ),
+        (
+            "HODEI_PROXY__ALLOWED_HOSTS",
+            &allowed_hosts(&[upstream.port]),
+        ),
+    ]);
+    let port = service.port;
+
+    // Case (b): NEITHER A nor B promoted -> index AND download are both
+    // byte-identical canonical 404 on direct AND group (never 409 leaking
+    // the version or either checksum).
+    let direct_idx = get(
+        port,
+        root,
+        &format!("/cargo/cargo-trusted-mirror/{prefix}"),
+        &token,
+    );
+    the_canonical_miss(&direct_idx, "unpromoted contradictory direct index");
+    let direct_dl = get(
+        port,
+        root,
+        "/cargo/cargo-trusted-mirror/api/v1/crates/hodei-trusted-twin/1.0.0/download",
+        &token,
+    );
+    the_canonical_miss(&direct_dl, "unpromoted contradictory direct download");
+    assert_eq!(direct_idx.body, direct_dl.body);
+
+    let group_idx = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group-trusted/{prefix}"),
+        &token,
+    );
+    the_canonical_miss(&group_idx, "unpromoted contradictory group index");
+    let group_dl = get(
+        port,
+        root,
+        "/cargo/cargo-group-trusted/api/v1/crates/hodei-trusted-twin/1.0.0/download",
+        &token,
+    );
+    the_canonical_miss(&group_dl, "unpromoted contradictory group download");
+    assert_eq!(group_idx.body, group_dl.body);
+    assert_eq!(group_idx.body, direct_idx.body);
+
+    // Case (a): ONLY A promoted -> index announces A (never B) and download
+    // serves A (never 409 naming hidden B), on BOTH direct and group.
+    the_promotion(
+        &deployment,
+        port,
+        &token,
+        "cargo-trusted-mirror",
+        "hodei-trusted-twin/-/hodei-trusted-twin-1.0.0.crate",
+        &cksum_a,
+    );
+    for repo in ["cargo-trusted-mirror", "cargo-group-trusted"] {
+        let idx = get(port, root, &format!("/cargo/{repo}/{prefix}"), &token);
+        assert_eq!(idx.status, 200, "{repo} index failed: {}", idx.status);
+        let idx_body = String::from_utf8_lossy(&idx.body).into_owned();
+        assert!(
+            idx_body.contains(&cksum_a) && !idx_body.contains(&cksum_b),
+            "{repo} index exposed hidden checksum B or dropped A:\n{idx_body}"
+        );
+        let dl = get(
+            port,
+            root,
+            &format!("/cargo/{repo}/api/v1/crates/hodei-trusted-twin/1.0.0/download"),
+            &token,
+        );
+        assert_eq!(
+            dl.status,
+            200,
+            "{repo} download failed instead of serving admitted A: {} {}",
+            dl.status,
+            String::from_utf8_lossy(&dl.body)
+        );
+        assert_eq!(dl.body, bytes_a, "{repo} download did not serve bytes A");
+    }
+    support::stop(&mut service);
+}
+
+#[test]
+fn a_trusted_proxy_hides_corrupted_unadmitted_bytes_as_canonical_404() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // Index declares honest checksum A, which IS promoted on the trusted
+    // mirror (via an already-cached seed asset so the target path itself is
+    // fetched live from upstream). The upstream serves CORRUPTED bytes X != A
+    // (X is NOT promoted). On the trusted mirror, trust::admit runs BEFORE
+    // the checksum discrepancy check so unadmitted X answers canonical 404
+    // (never leaking a 502 oracle); on the open proxy against the exact same
+    // upstream, the checksum discrepancy still fails closed with 502.
+    let honest = the_packed_bytes(root, "hodei-corrupt-trusted", "1.0.0");
+    let honest_cksum = the_cksum(&honest);
+    let corrupted = vec![0xDEu8; 64];
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-corrupt-trusted").expect("a name");
+    let document = an_index_document(&[an_index_line(
+        "hodei-corrupt-trusted",
+        "1.0.0",
+        &honest_cksum,
+        false,
+    )]);
+    let upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        pages.insert(format!("/{prefix}"), document.clone());
+        pages.insert(
+            "/files/hodei-corrupt-trusted/1.0.0.crate".to_string(),
+            corrupted.clone(),
+        );
+        (pages, Vec::new())
+    });
+
+    deployment.seed_repositories(&[
+        serde_json::json!({
+            "key": "cargo-trusted-mirror",
+            "format": "cargo",
+            "proxy": a_proxy(upstream.port),
+            "trusted": true,
+        }),
+        serde_json::json!({
+            "key": "cargo-open-mirror",
+            "format": "cargo",
+            "proxy": a_proxy(upstream.port),
+        }),
+    ]);
+    // Stage honest bytes under a distinct path on cargo-trusted-mirror so we
+    // can promote digest A without short-circuiting the live fetch of
+    // hodei-corrupt-trusted-1.0.0.crate from upstream.
+    stage_cached_crate(
+        &deployment,
+        "cargo-trusted-mirror",
+        "hodei-corrupt-seed",
+        "1.0.0",
+        &honest,
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let policy = hodei_trust_policy::TrustPolicy::new("default", "1", Vec::new());
+    let policy_path = root.join("trust-policy.json");
+    std::fs::write(
+        &policy_path,
+        serde_json::to_vec(&policy).expect("the trust policy serializes"),
+    )
+    .expect("the trust policy is written");
+    let mut service = deployment.start(&[
+        (
+            "HODEI_TRUST__POLICY_FILE",
+            policy_path.to_string_lossy().as_ref(),
+        ),
+        (
+            "HODEI_PROXY__ALLOWED_HOSTS",
+            &allowed_hosts(&[upstream.port]),
+        ),
+    ]);
+    let port = service.port;
+
+    the_promotion(
+        &deployment,
+        port,
+        &token,
+        "cargo-trusted-mirror",
+        "hodei-corrupt-seed/-/hodei-corrupt-seed-1.0.0.crate",
+        &honest_cksum,
+    );
+
+    // Trusted channel: fetched blob X is unadmitted -> canonical 404 (not 502).
+    let trusted_dl = get(
+        port,
+        root,
+        "/cargo/cargo-trusted-mirror/api/v1/crates/hodei-corrupt-trusted/1.0.0/download",
+        &token,
+    );
+    the_canonical_miss(&trusted_dl, "unadmitted corrupted bytes on a trusted proxy");
+
+    // Open channel: exact same upstream fails closed with 502 checksum mismatch.
+    let open_dl = get(
+        port,
+        root,
+        "/cargo/cargo-open-mirror/api/v1/crates/hodei-corrupt-trusted/1.0.0/download",
+        &token,
+    );
+    assert_eq!(
+        open_dl.status, 502,
+        "open proxy did not refuse corrupted bytes: {}",
+        open_dl.status
     );
     support::stop(&mut service);
 }
