@@ -725,15 +725,18 @@ async fn the_helm_client_publishes_reads_the_index_and_pulls_the_exact_version()
 
     // AC2: the refusals.
     // 1. A chart whose declared checksum does not match its bytes: tampered.
-    let tampered = root.join("tampered.tgz");
-    std::fs::write(&tampered, format!("{}tampered", "x".repeat(1024))).expect("the bytes");
+    // The bytes are the real committed archive, so the archive itself parses
+    // fine and the refusal comes from the digest check: a client that
+    // declares what does not travel is refused on the declared-vs-actual
+    // comparison, not on the archive's shape.
+    let wrong = "0".repeat(64);
     let refused = Curl::call_with_headers(
         port,
         "PUT",
         &format!("/helm/{REPO}/charts/demo-{VERSION}.tgz"),
         "alice",
-        Some(&tampered),
-        &[("x-checksum-sha256", &committed)],
+        Some(&archive),
+        &[("x-checksum-sha256", &wrong)],
         Some(&next("answer")),
     )
     .run();
@@ -741,6 +744,11 @@ async fn the_helm_client_publishes_reads_the_index_and_pulls_the_exact_version()
         refused.status,
         400,
         "the declared digest does not match the bytes: {}",
+        text_of(&refused)
+    );
+    assert!(
+        text_of(&refused).contains("declared digest"),
+        "the refusal names the digest check, not another gate: {}",
         text_of(&refused)
     );
 
@@ -959,5 +967,98 @@ async fn the_helm_client_publishes_reads_the_index_and_pulls_the_exact_version()
     assert!(
         entries.is_empty(),
         "the index never announces a missing chart: {entries:?}"
+    );
+}
+
+/// BLOQUEANTE of the review: a chart whose name carries hyphens — the shape
+/// most real charts have (`ingress-nginx`, `cert-manager`) — publishes,
+/// indexes and pulls. The coordinates come from the archive's own
+/// `Chart.yaml`, never from splitting the file name around a dash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chart_whose_name_carries_hyphens_publishes_indexes_and_pulls() {
+    let binary = require_helm();
+    let account = the_account();
+    let vertical = Vertical::mount_helm(&account, REPO).await;
+    let port = serve_over_tcp(&vertical).await;
+    let root = vertical.tmp.path().to_path_buf();
+    let helm = HelmClient::new(binary, &root);
+
+    helm.run(&["create", "my-app"])
+        .expect("the hyphenated chart is created");
+    helm.run(&[
+        "package",
+        root.join("my-app").to_str().expect("the chart path"),
+    ])
+    .expect("the hyphenated chart is packaged");
+    let version = String::from_utf8_lossy(
+        &Command::new("sh")
+            .arg("-c")
+            .arg("sed -n 's/^version: //p' my-app/Chart.yaml | tr -d '[:space:]'")
+            .current_dir(&root)
+            .output()
+            .expect("the version is read")
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    let archive = root.join(format!("my-app-{version}.tgz"));
+    assert!(archive.exists(), "the archive exists at {archive:?}");
+    let committed = sha256_of(&archive);
+
+    let published = call(
+        port,
+        "PUT",
+        &format!("/helm/{REPO}/charts/my-app-{version}.tgz"),
+        "alice",
+        Some(&archive),
+    );
+    assert_eq!(
+        published.status,
+        201,
+        "the hyphenated chart is published: {}",
+        text_of(&published)
+    );
+
+    let index = call(
+        port,
+        "GET",
+        &format!("/helm/{REPO}/index.yaml"),
+        "alice",
+        None,
+    );
+    assert_eq!(index.status, 200, "the index is served");
+    assert_eq!(
+        entries_of(&text_of(&index)),
+        vec![("my-app".to_string(), version.clone(), committed.clone())],
+        "the index announces the hyphenated chart with its own coordinates"
+    );
+
+    helm.run(&[
+        "repo",
+        "add",
+        "hodei",
+        &format!("http://127.0.0.1:{port}/helm/{REPO}/"),
+        "--username",
+        "alice",
+        "--password",
+        "alice",
+    ])
+    .expect("the repo is added");
+    helm.run(&["repo", "update"]).expect("the index is fetched");
+    let pulled = root.join("pulled");
+    std::fs::create_dir_all(&pulled).expect("the destination");
+    helm.run(&[
+        "pull",
+        "hodei/my-app",
+        "--version",
+        &version,
+        "--destination",
+        pulled.to_str().expect("the destination path"),
+    ])
+    .expect("the hyphenated chart is pulled by its exact version");
+    assert_eq!(
+        sha256_of(&pulled.join(format!("my-app-{version}.tgz"))),
+        committed,
+        "the bytes the client downloaded are the bytes the server committed"
     );
 }

@@ -462,6 +462,13 @@ async fn publish(
 }
 
 /// The publication of a chart archive.
+///
+/// The `Chart.yaml` inside decides the coordinates: the archive is parsed
+/// first and its name and version must be exactly the ones its file name
+/// spells (`{name}-{version}.tgz`), the name being the authoritative side —
+/// a chart called `my-app` version `1.0.0` is `my-app-1.0.0.tgz`, and
+/// splitting the file name around a dash can never be trusted with that.
+#[allow(clippy::too_many_arguments)]
 async fn publish_chart(
     state: &AppState,
     context: &hodei_authz::VerifiedContext,
@@ -472,12 +479,6 @@ async fn publish_chart(
     body: Vec<u8>,
     correlation: &str,
 ) -> Result<Response, Failure> {
-    let Some((name, version)) = chart_file_coordinates(path) else {
-        return Err(Failure::plain(
-            StatusCode::BAD_REQUEST,
-            "a chart is published at a {name}-{version}.tgz path",
-        ));
-    };
     if body.is_empty() {
         return Err(Failure::plain(
             StatusCode::BAD_REQUEST,
@@ -493,12 +494,14 @@ async fn publish_chart(
             format!("the chart archive is not valid: {error}"),
         )
     })?;
-    if meta.name != name || meta.version != version {
+    let file = path.rsplit('/').next().unwrap_or_default();
+    let expected = chart_file_name(&meta.name, &meta.version);
+    if file != expected {
         return Err(Failure::plain(
             StatusCode::BAD_REQUEST,
             format!(
-                "the Chart.yaml names {}-{} but the file name is {name}-{version}",
-                meta.name, meta.version
+                "the Chart.yaml names {} but the file name is {file}",
+                expected.strip_suffix(".tgz").unwrap_or(&expected)
             ),
         ));
     }
@@ -519,8 +522,8 @@ async fn publish_chart(
         repository,
         authorized,
         path,
-        name,
-        version,
+        meta.name,
+        meta.version,
         digest,
         length,
         correlation,
@@ -546,12 +549,9 @@ async fn publish_provenance(
     let chart_path = path
         .strip_suffix(".prov")
         .ok_or_else(|| Failure::plain(StatusCode::BAD_REQUEST, "the path is not a .prov"))?;
-    let Some((name, version)) = chart_file_coordinates(chart_path) else {
-        return Err(Failure::plain(
-            StatusCode::BAD_REQUEST,
-            "a provenance file is published beside a {name}-{version}.tgz",
-        ));
-    };
+    // The committed chart decides the coordinates: what the catalog row
+    // carries is what its own Chart.yaml named at publication, never a
+    // guess read off the file name around a dash.
     let chart = the_current_asset(
         state,
         authorized.context(),
@@ -565,6 +565,8 @@ async fn publish_provenance(
             "the provenance names a chart that is not published in this repository",
         )
     })?;
+    let name = chart.coordinates.package_name.clone();
+    let version = chart.coordinates.package_version.clone();
     if body.is_empty() {
         return Err(Failure::plain(
             StatusCode::BAD_REQUEST,
@@ -676,21 +678,12 @@ fn is_chart_archive(path: &str) -> bool {
     path.ends_with(".tgz")
 }
 
-/// The coordinates a chart archive path names: `{name}-{version}.tgz`.
-///
-/// The version carries the rest of the stem: a prerelease reads
-/// `{name}-1.0.0-alpha.1.tgz`, and the name never wins the last dash alone.
-fn chart_file_coordinates(path: &str) -> Option<(String, String)> {
-    let file = path.rsplit('/').next()?;
-    let stem = file.strip_suffix(".tgz")?;
-    let (name, version) = stem.split_once('-')?;
-    if name.is_empty() || version.is_empty() {
-        return None;
-    }
-    Some((name.to_string(), version.to_string()))
-}
-
 /// The file name of a chart with its coordinates.
+///
+/// The file name is **derived** from the coordinates the archive's own
+/// `Chart.yaml` names, never the other way round: a file name split around
+/// a dash cannot tell `my-app-1.0.0` (chart `my-app`) from a chart called
+/// `my` versioned `app-1.0.0`, and it is never asked to.
 fn chart_file_name(name: &str, version: &str) -> String {
     format!("{name}-{version}.tgz")
 }
@@ -771,49 +764,146 @@ impl ChartMeta {
 
 /// The bytes of the `Chart.yaml` member of a chart archive.
 ///
-/// The archive is a gzip stream of a tar: the walker reads the ustar
-/// records directly and refuses any member whose name walks outside the
-/// archive — absolute paths and `..` components are a traversal, and an
-/// archive that carries one is refused whole, not read piecemeal.
+/// The archive is a gzip stream of a tar: the walker resolves the ustar
+/// records the way a real tar reader does — the PAX and GNU extended
+/// headers rename the member that follows — and refuses the archive whole
+/// when any member, under its **effective** name, walks outside the
+/// archive: absolute paths and `..` components are a traversal, and so is
+/// a link whose target walks outside. An archive that carries one is
+/// refused, not read piecemeal.
 pub fn chart_yaml_bytes(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
     let tar = the_inflated(archive)?;
-    if walks_outside(&tar) {
+    let Some(members) = the_members(&tar) else {
+        // A tar whose structure cannot be walked is not accepted: the walk
+        // refusing is the archive refusing to be read.
+        return Err(ChartReadError::Traversal);
+    };
+    let walks = members.iter().any(|member| {
+        is_outside_member(&member.name)
+            || (is_link_member(member.kind)
+                && member.link_target.as_deref().is_some_and(is_outside_member))
+    });
+    if walks {
         return Err(ChartReadError::Traversal);
     }
-    chart_yaml_member(&tar).ok_or(ChartReadError::NoChartYaml)
+    members
+        .into_iter()
+        .find(|member| is_regular_member(member.kind) && is_chart_yaml_name(&member.name))
+        .map(|member| member.data.to_vec())
+        .ok_or(ChartReadError::NoChartYaml)
 }
 
-/// Whether any member of the archive walks outside it: a pass over the
-/// names, before any content is read.
-fn walks_outside(tar: &[u8]) -> bool {
+/// One resolved member of the tar: its **effective** name — the one the
+/// extended headers of the PAX and GNU formats override, when they do —,
+/// its kind, its data and the target of its link, when it is a link.
+struct TarMember<'a> {
+    name: String,
+    kind: u8,
+    data: &'a [u8],
+    link_target: Option<String>,
+}
+
+/// The resolved members of the tar, in order.
+///
+/// The walk is the acceptance pass and the only reader of the archive: a
+/// record that cannot be read ends it with nothing, so no member is ever
+/// accepted past a structure nobody could resolve. The extended records
+/// are resolved before anything is accepted:
+///
+/// - a PAX `x` record carries keyword/value pairs of the member that
+///   follows, and its `path` keyword is that member's name;
+/// - a global PAX `g` record with a `path` keyword names every member that
+///   follows (the POSIX semantics), so a global escape renames them all
+///   outside and the acceptance pass refuses the archive;
+/// - a GNU long-name record (`L`) carries the name of the member that
+///   follows in its data, up to its NUL.
+///
+/// The innocent name a following header may still carry is never trusted
+/// when an extended name exists: what the real reader would open is the
+/// extended one.
+fn the_members(tar: &[u8]) -> Option<Vec<TarMember<'_>>> {
+    let mut members = Vec::new();
+    let mut pending_name: Option<String> = None;
+    let mut global_name: Option<String> = None;
     let mut offset = 0usize;
     while offset + 512 <= tar.len() {
         let header = &tar[offset..offset + 512];
         if header.iter().all(|byte| *byte == 0) {
-            return false;
+            return Some(members);
         }
         let kind = header[156];
-        let Some(size) = the_record_size(header) else {
-            return true;
-        };
-        let Some(data_end) = offset
-            .checked_add(512)
-            .and_then(|start| start.checked_add(size))
-        else {
-            return true;
-        };
+        let size = the_record_size(header)?;
+        let data_start = offset.checked_add(512)?;
+        let data_end = data_start.checked_add(size)?;
         if data_end > tar.len() {
-            return true;
+            return None;
         }
-        if !is_extended_header(kind)
-            && let Some(name) = the_record_name(header)
-            && is_outside_member(&name)
-        {
-            return true;
+        let data = &tar[data_start..data_end];
+        match kind {
+            b'x' => {
+                let renamed = the_pax_paths(data)
+                    .into_iter()
+                    .find(|(keyword, _)| keyword == "path")
+                    .map(|(_, value)| value);
+                if renamed.is_some() {
+                    pending_name = renamed;
+                }
+            }
+            b'g' => {
+                let renamed = the_pax_paths(data)
+                    .into_iter()
+                    .find(|(keyword, _)| keyword == "path")
+                    .map(|(_, value)| value);
+                if renamed.is_some() {
+                    global_name = renamed;
+                }
+            }
+            b'L' => {
+                let name = data.split(|byte| *byte == 0).next()?;
+                pending_name = Some(String::from_utf8_lossy(name).into_owned());
+            }
+            _ => {}
+        }
+        if !is_extended_header(kind) {
+            let fallback = the_record_name(header).unwrap_or_default();
+            let name = pending_name
+                .take()
+                .or_else(|| global_name.clone())
+                .unwrap_or(fallback);
+            let link_target = if is_link_member(kind) {
+                Some(the_record_link(header)).filter(|target| !target.is_empty())
+            } else {
+                None
+            };
+            members.push(TarMember {
+                name,
+                kind,
+                data,
+                link_target,
+            });
         }
         offset = data_end + the_padding(size);
     }
-    false
+    Some(members)
+}
+
+/// The keyword/value pairs of a PAX extended record's payload.
+///
+/// Each entry is `<length> <keyword>=<value>` ended by a newline; the
+/// length counts itself, and it is not needed here: the pairs are read off
+/// the lines as they travel.
+fn the_pax_paths(data: &[u8]) -> Vec<(String, String)> {
+    let mut pairs = Vec::new();
+    for line in data.split(|byte| *byte == b'\n') {
+        let text = String::from_utf8_lossy(line);
+        let Some((_, rest)) = text.split_once(' ') else {
+            continue;
+        };
+        if let Some((keyword, value)) = rest.split_once('=') {
+            pairs.push((keyword.trim().to_string(), value.to_string()));
+        }
+    }
+    pairs
 }
 
 /// The inflated tar of an archive: gunzipped when the magic says gzip, with
@@ -836,45 +926,6 @@ fn the_inflated(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
     }
 }
 
-/// The content of the `Chart.yaml` member of a tar archive.
-///
-/// A member of depth at most two (`Chart.yaml` or `{chart}/Chart.yaml`,
-/// the layout `helm package` writes) whose data is a regular file is the
-/// metadata; everything else —the templates, the values, the extended
-/// headers— is walked past. The extended headers of the PAX and GNU formats
-/// (`x`/`g`/`L`/`K`) carry the name or the attributes of the member that
-/// follows: their payload is never chart content, and the next real record
-/// is read as usual.
-fn chart_yaml_member(tar: &[u8]) -> Option<Vec<u8>> {
-    let mut offset = 0usize;
-    while offset + 512 <= tar.len() {
-        let header = &tar[offset..offset + 512];
-        if header.iter().all(|byte| *byte == 0) {
-            return None;
-        }
-        let kind = header[156];
-        let size = the_record_size(header)?;
-        let data_start = offset + 512;
-        let data_end = data_start.checked_add(size)?;
-        if data_end > tar.len() {
-            return None;
-        }
-        let data = &tar[data_start..data_end];
-        if !is_extended_header(kind)
-            && let Some(name) = the_record_name(header)
-        {
-            if is_outside_member(&name) {
-                return None;
-            }
-            if is_chart_yaml_name(&name) && is_regular_member(kind) {
-                return Some(data.to_vec());
-            }
-        }
-        offset = data_end + the_padding(size);
-    }
-    None
-}
-
 /// Whether a record kind is an extended header whose payload is metadata of
 /// the member that follows, never chart content.
 fn is_extended_header(kind: u8) -> bool {
@@ -884,6 +935,13 @@ fn is_extended_header(kind: u8) -> bool {
 /// Whether a record kind names a regular file: `0` or the NUL convention.
 fn is_regular_member(kind: u8) -> bool {
     matches!(kind, b'0' | 0)
+}
+
+/// Whether a record kind links to another path: a hardlink (`1`) or a
+/// symlink (`2`). Its `linkname` is a path of its own, and a link that
+/// points outside the archive is a traversal with another disguise.
+fn is_link_member(kind: u8) -> bool {
+    matches!(kind, b'1' | b'2')
 }
 
 /// Whether a member name walks outside the archive: an absolute path or a
@@ -928,6 +986,11 @@ fn the_record_name(header: &[u8]) -> Option<String> {
     } else {
         Some(format!("{prefix}/{name}"))
     }
+}
+
+/// The path a ustar link record points at: its `linkname` field.
+fn the_record_link(header: &[u8]) -> String {
+    header.get(157..257).map(clean_field).unwrap_or_default()
 }
 
 /// The text of a ustar field, without its padding.
@@ -1083,12 +1146,22 @@ pub fn render_index(entries: &[IndexEntry], generated: &chrono::DateTime<chrono:
     serde_yaml::to_string(&Yaml::Mapping(document)).expect("the index renders")
 }
 
-/// Which of two chart versions is newer: semver where both parse, and the
-/// lexicographic order decides what semver cannot.
+/// The ascending total order of two chart versions.
+///
+/// The order is **total** — two versions always compare, and the answer
+/// never depends on which side a third version came from: both semver
+/// order by semver, both unparseable order lexicographically, and a
+/// parseable one always sits above an unparseable one. A comparator that
+/// mixed the two worlds without that last rule would cycle (`1.10.0` >
+/// `1.9.0`, `1.9.0` > `1.2`, `1.2` > `1.10.0` through the fallback), and
+/// a sort built on a cycle is a sort that can panic. The index sorts this
+/// order descending: newest semver first, the rest after.
 fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
     match (semver::Version::parse(left), semver::Version::parse(right)) {
         (Ok(left), Ok(right)) => left.cmp(&right),
-        _ => left.cmp(right),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+        (Err(_), Err(_)) => left.cmp(right),
     }
 }
 
@@ -1255,6 +1328,83 @@ mod tests {
         }
     }
 
+    /// A tar record whose `linkname` field carries `target`: only the
+    /// 512-byte header, no data and no end of archive.
+    fn tar_bytes_with_link(name: &str, kind: u8, linkname: &str) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[156] = kind;
+        header[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let checksum = header.iter().map(|byte| *byte as u64).sum::<u64>();
+        let checksum = format!("{:06o}\0 ", checksum);
+        header[148..156].copy_from_slice(checksum.as_bytes());
+        header.to_vec()
+    }
+
+    /// A PAX extended record that renames the member that follows. The
+    /// reader reads the pairs off the lines; the length prefix travels as
+    /// the format writes it.
+    fn the_pax_entry(keyword: &str, value: &str) -> Vec<u8> {
+        let entry = format!("{keyword}={value}\n");
+        let prefix = format!("{} ", entry.len());
+        let mut data = prefix.into_bytes();
+        data.extend_from_slice(entry.as_bytes());
+        data
+    }
+
+    #[test]
+    fn a_pax_path_override_outside_the_archive_refuses_it() {
+        let yaml = the_chart_yaml();
+        // The ustar record is innocent; the PAX header renames it outside.
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &[][..], b'5'),
+            ("innocent", &the_pax_entry("path", "../../evil.txt"), b'x'),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::Traversal),
+            "the PAX path override is the name the reader would open"
+        );
+    }
+
+    #[test]
+    fn a_gnu_long_name_outside_the_archive_refuses_it() {
+        let yaml = the_chart_yaml();
+        let mut long = b"../../evil.txt".to_vec();
+        long.push(0);
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &[][..], b'5'),
+            ("LongName", long.as_slice(), b'L'),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::Traversal),
+            "the GNU long name is the name the reader would open"
+        );
+    }
+
+    #[test]
+    fn a_link_whose_target_walks_outside_refuses_the_archive() {
+        let yaml = the_chart_yaml();
+        for (kind, what) in [(b'2', "symlink"), (b'1', "hardlink")] {
+            let link = tar_bytes_with_link("demo/innocent", kind, "../../etc/evil");
+            let chart = tar_bytes(&[("demo/Chart.yaml", yaml.as_slice(), b'0')]);
+            let mut records = Vec::new();
+            records.extend_from_slice(&link);
+            records.extend_from_slice(&chart);
+            let archive = gzip(&records);
+            assert_eq!(
+                chart_meta_of(&archive),
+                Err(ChartReadError::Traversal),
+                "{what} pointing outside is a traversal"
+            );
+        }
+    }
+
     #[test]
     fn bytes_that_are_not_a_chart_are_refused() {
         assert_eq!(chart_meta_of(b"not a gzip"), Err(ChartReadError::NotGzip));
@@ -1280,18 +1430,22 @@ mod tests {
     }
 
     #[test]
-    fn the_coordinates_of_a_path_are_the_stem_around_the_first_dash() {
+    fn the_file_name_is_derived_from_the_chart_coordinates() {
+        // The dash of a hyphenated chart name can never be told from the
+        // dash of the name-version join: the file name is written from the
+        // Chart.yaml, never read out of the stem.
+        assert_eq!(chart_file_name("demo", "1.0.0"), "demo-1.0.0.tgz");
+        assert_eq!(chart_file_name("my-app", "1.0.0"), "my-app-1.0.0.tgz");
         assert_eq!(
-            chart_file_coordinates("charts/demo-1.0.0.tgz"),
-            Some(("demo".to_string(), "1.0.0".to_string()))
+            chart_file_name("my-app", "1.0.0-alpha.1"),
+            "my-app-1.0.0-alpha.1.tgz"
         );
-        assert_eq!(
-            chart_file_coordinates("charts/demo-1.0.0-alpha.1.tgz"),
-            Some(("demo".to_string(), "1.0.0-alpha.1".to_string()))
-        );
-        assert_eq!(chart_file_coordinates("charts/demo.tgz"), None);
-        assert_eq!(chart_file_coordinates("charts/-1.0.0.tgz"), None);
-        assert_eq!(chart_file_coordinates("index.yaml"), None);
+        // A hyphenated archive whose metadata matches is read whole.
+        let yaml = b"apiVersion: v2\nname: my-app\nversion: 1.0.0\n";
+        let archive = gzip(&tar_bytes(&[("my-app/Chart.yaml", yaml.as_slice(), b'0')]));
+        let meta = chart_meta_of(&archive).expect("the hyphenated archive is read");
+        assert_eq!(meta.name, "my-app");
+        assert_eq!(meta.version, "1.0.0");
     }
 
     #[test]
@@ -1390,6 +1544,39 @@ mod tests {
             parsed["entries"]["other"][0]["apiVersion"],
             serde_yaml::Value::from("v1")
         );
+    }
+
+    #[test]
+    fn the_order_of_versions_is_total_across_semver_and_non_semver() {
+        // Deterministic order under the index's descending sort, and no
+        // panic: a comparator that cycled here could panic the sort itself.
+        let mut versions = vec!["1.2", "1.10.0", "banana", "1.9.0", "apple"];
+        versions.sort_by(|left, right| compare_versions(left, right).reverse());
+        assert_eq!(
+            versions,
+            vec!["1.10.0", "1.9.0", "banana", "apple", "1.2"],
+            "descending: the semver world newest first, the unparseable one after it, each world ordered inside itself"
+        );
+        // The order is total: parseable above unparseable, whichever side.
+        assert_eq!(
+            compare_versions("1.9.0", "banana"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(
+            compare_versions("banana", "1.9.0"),
+            std::cmp::Ordering::Less
+        );
+        // And the unparseable world keeps its own deterministic order.
+        assert_eq!(
+            compare_versions("banana", "apple"),
+            std::cmp::Ordering::Greater
+        );
+        assert_eq!(compare_versions("1.2", "banana"), std::cmp::Ordering::Less);
+        // Repeated sorts of the same list give the same order: a cycle would
+        // give a different one each time, or a panic.
+        let mut again = versions.clone();
+        again.sort_by(|left, right| compare_versions(left, right).reverse());
+        assert_eq!(versions, again);
     }
 
     #[test]
