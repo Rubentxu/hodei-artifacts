@@ -949,7 +949,8 @@ async fn read_proxy_index(
         Err(error) => return Err(the_admission_error(error).into()),
     };
     let Some(allowed) = allowed else {
-        return serve_proxy_document(state, context, repository, served, head, correlation).await;
+        // Open channel (`servable` returned `Ok(None)`): no trust gate applies.
+        return serve_admitted_proxy_document(state, served, head, correlation).await;
     };
     // On a trusted channel the direct proxy index speaks the same language as
     // the group: lines are admitted by their CRATE checksum, never by the
@@ -1027,9 +1028,50 @@ async fn read_proxy_download(
     };
     let cksum = match the_version_cksum(&normalized, &bytes, version, allowed.as_ref())? {
         TheDeclared::Declared(cksum) => cksum,
-        // The one canonical no-answer: byte for byte the verdict of a
-        // genuine miss.
-        TheDeclared::Absent => return Err(RawApiError::NotFound.into()),
+        TheDeclared::Absent => {
+            if allowed.is_some()
+                && matches!(
+                    the_version_cksum(&normalized, &bytes, version, None),
+                    Ok(TheDeclared::Declared(_) | TheDeclared::Contradictory { .. })
+                )
+            {
+                // Best-effort cache warm: the unfiltered index declares this
+                // version, so populate the .crate asset in the catalog so an
+                // operator can inspect and promote it via `POST /api/v1/promotions`.
+                // Any network, config or checksum failure is ignored and the
+                // answer is unconditionally the canonical 404 so hidden state
+                // never becomes an oracle.
+                if let Some(upstream) = hodei_catalog::UpstreamConfig::of(&repository.config)
+                    .ok()
+                    .flatten()
+                    && let Ok(url) = the_upstream_target(
+                        state,
+                        context,
+                        repository,
+                        &upstream,
+                        &normalized,
+                        version,
+                        correlation,
+                    )
+                    .await
+                {
+                    let crate_path = format!("{normalized}/-/{normalized}-{version}.crate");
+                    let _ = the_proxy_asset_at(
+                        state,
+                        context,
+                        repository,
+                        &crate_path,
+                        Some(url),
+                        None,
+                        correlation,
+                    )
+                    .await;
+                }
+            }
+            // The one canonical no-answer: byte for byte the verdict of a
+            // genuine miss.
+            return Err(RawApiError::NotFound.into());
+        }
         TheDeclared::Contradictory { first, second } => {
             let conflict = CompositionError::VersionConflict {
                 name: normalized.clone(),
@@ -1071,9 +1113,9 @@ async fn read_proxy_download(
         correlation,
     )
     .await?;
-    // Trust admission runs BEFORE the checksum check: an unadmitted blob
-    // (even corrupted bytes from upstream) is hidden with the canonical 404,
-    // never turning hidden state into a 502 oracle.
+    // Single trust gate for this download, running BEFORE the checksum check:
+    // an unadmitted blob (even corrupted bytes from upstream) is hidden with
+    // the canonical 404, never turning hidden state into a 502 oracle.
     crate::trust::admit(
         state,
         context.account().as_str(),
@@ -1097,7 +1139,7 @@ async fn read_proxy_download(
             "the upstream crate does not match the checksum declared by its index line",
         ));
     }
-    serve_proxy_document(state, context, repository, served, head, correlation).await
+    serve_admitted_proxy_document(state, served, head, correlation).await
 }
 
 /// The sha256 that the version line declares in the upstream index.
@@ -1199,26 +1241,16 @@ async fn proxy_bytes(
         .to_vec())
 }
 
-/// Serves a proxy document: the trust gate, the ETag of its content and
-/// the state of the cache.
-async fn serve_proxy_document(
+/// Serves a proxy document whose trust gate has already been enforced by its
+/// caller (`read_proxy_index` on an open channel where `trust::servable`
+/// returned `Ok(None)`, or `read_proxy_download` immediately after
+/// `trust::admit` on the crate digest).
+async fn serve_admitted_proxy_document(
     state: &AppState,
-    context: &hodei_authz::VerifiedContext,
-    repository: &RepositoryDescriptor,
     served: ProxyServed,
     head: bool,
     correlation: &str,
 ) -> Result<Response, Failure> {
-    // The trust gate runs before the conditions: a 304 would say the
-    // content exists.
-    crate::trust::admit(
-        state,
-        context.account().as_str(),
-        repository,
-        &served.asset.digest,
-    )
-    .await
-    .map_err(the_admission_error)?;
     let etag = conditional::the_etag(&served.asset.digest);
     let bytes = proxy_bytes(state, &served.asset, head).await?;
     let mut response = body_response(
@@ -1464,7 +1496,19 @@ async fn read_group_index(
     let mut offline: Option<RawApiError> = None;
     for member in &leaves {
         let key = member.repo_key.clone();
-        global_only(member).map_err(Failure::from)?;
+        if let Err(error) = global_only(member) {
+            trail.push((key, Step::Error));
+            record_resolution(
+                state,
+                context,
+                group,
+                &normalized,
+                &trail_text(&trail),
+                false,
+                correlation,
+            );
+            return Err(error.into());
+        }
         if reserved.is_some() && member.mode == RepositoryMode::Proxy {
             // What a hosted repository of the account already published is
             // never asked of an upstream: the reservation outranks the
@@ -1472,19 +1516,32 @@ async fn read_group_index(
             trail.push((key, Step::Deny));
             continue;
         }
-        match the_member_offering(state, context, member, &normalized, correlation).await? {
-            Offering::Lines(lines) => {
+        match the_member_offering(state, context, member, &normalized, correlation).await {
+            Ok(Offering::Lines(lines)) => {
                 trail.push((key.clone(), Step::Hit));
                 holdings.push((key, lines));
             }
-            Offering::Missing => trail.push((key, Step::Miss)),
-            Offering::Offline(error) => {
+            Ok(Offering::Missing) => trail.push((key, Step::Miss)),
+            Ok(Offering::Offline(error)) => {
                 trail.push((key, Step::Miss));
                 // The FIRST outage is the one told: the others add noise
                 // to the same fact.
                 if offline.is_none() {
                     offline = Some(error);
                 }
+            }
+            Err(error) => {
+                trail.push((key, Step::Error));
+                record_resolution(
+                    state,
+                    context,
+                    group,
+                    &normalized,
+                    &trail_text(&trail),
+                    false,
+                    correlation,
+                );
+                return Err(error);
             }
         }
     }
@@ -1507,7 +1564,18 @@ async fn read_group_index(
             );
             return Err(Failure::plain(StatusCode::CONFLICT, &error.message()));
         }
-        Err(error) => return Err(Failure::plain(StatusCode::BAD_GATEWAY, &error.message())),
+        Err(error) => {
+            record_resolution(
+                state,
+                context,
+                group,
+                &normalized,
+                &trail_text(&trail),
+                false,
+                correlation,
+            );
+            return Err(Failure::plain(StatusCode::BAD_GATEWAY, &error.message()));
+        }
     };
     record_resolution(
         state,
@@ -1609,13 +1677,25 @@ async fn read_group_download(
     let mut owner: Option<(RepositoryDescriptor, String)> = None;
     for member in &leaves {
         let key = member.repo_key.clone();
-        global_only(member).map_err(Failure::from)?;
+        if let Err(error) = global_only(member) {
+            trail.push((key, Step::Error));
+            record_resolution(
+                state,
+                context,
+                group,
+                &normalized,
+                &trail_text(&trail),
+                false,
+                correlation,
+            );
+            return Err(error.into());
+        }
         if reserved.is_some() && member.mode == RepositoryMode::Proxy {
             trail.push((key, Step::Deny));
             continue;
         }
-        match the_member_offering(state, context, member, &normalized, correlation).await? {
-            Offering::Lines(lines) => {
+        match the_member_offering(state, context, member, &normalized, correlation).await {
+            Ok(Offering::Lines(lines)) => {
                 // Every line the member declares for the version: a member
                 // that disagrees with ITSELF about the bytes is the same
                 // conflict the index refuses, and the download refuses it
@@ -1682,14 +1762,27 @@ async fn read_group_download(
                     }
                 }
             }
-            Offering::Missing => trail.push((key, Step::Miss)),
-            Offering::Offline(error) => {
+            Ok(Offering::Missing) => trail.push((key, Step::Miss)),
+            Ok(Offering::Offline(error)) => {
                 trail.push((key, Step::Miss));
                 // The FIRST outage is the one told: the others add noise
                 // to the same fact.
                 if offline.is_none() {
                     offline = Some(error);
                 }
+            }
+            Err(error) => {
+                trail.push((key, Step::Error));
+                record_resolution(
+                    state,
+                    context,
+                    group,
+                    &normalized,
+                    &trail_text(&trail),
+                    false,
+                    correlation,
+                );
+                return Err(error);
             }
         }
     }
