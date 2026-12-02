@@ -45,6 +45,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine as _;
+use futures_util::StreamExt as _;
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
     AssetRecord, PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
@@ -64,9 +65,9 @@ use crate::app_state::AppState;
 use crate::handlers::{bearer_token, correlation_id};
 use crate::publication::{
     ImmutableAssetPublication, PublicationError, PublicationPorts, WriteGateError, authorize_write,
-    publish_immutable,
+    publish_immutable_idempotent,
 };
-use crate::upload_budget::UploadBudgetRefusal;
+use crate::upload_budget::{UploadBudget, UploadBudgetRefusal, UploadLease};
 
 /// The chunk the CAS delivers per read: the same size the other
 /// dialects stream with, and the one that keeps the server's RSS
@@ -349,41 +350,26 @@ async fn the_publish(
         .max_payload_bytes()
         .min(apm::MAX_ARCHIVE_BYTES)
         .min(state.max_body_size);
-    let content_length = declared_content_length(&headers);
-    if let Some(length) = content_length
-        && length > archive_limit
-    {
-        return Err(Failure::Raw(RawApiError::PayloadTooLarge));
-    }
-    let needed = match content_length {
-        Some(length) => length,
-        None => archive_limit.min(state.upload_budget.max_in_flight_bytes()),
-    };
-    let mut lease = state.upload_budget.acquire(needed).await?;
-    let read_limit = archive_limit.min(lease.reserved_bytes());
-    let bytes = axum::body::to_bytes(body, read_limit)
-        .await
-        .map_err(|_| Failure::Raw(RawApiError::PayloadTooLarge))?;
-    if content_length.is_none() {
-        let excess = lease.reserved_bytes().saturating_sub(bytes.len());
-        lease.release_bytes(excess);
-    }
-    if bytes.len() > archive_limit {
-        return Err(Failure::Raw(RawApiError::PayloadTooLarge));
-    }
+    let (bytes, lease) =
+        read_archive_body(&state.upload_budget, archive_limit, &headers, body).await?;
 
-    // The fail-closed validation of the v1 reference: the archive is a
-    // ZIP within the limits, carries `apm.yml` naming exactly the identity
-    // and the version the URL names, hosts at least one Agent Skill, and
-    // every entry is a safe relative path and a regular file. Oversize
-    // archives always answer `413`; validation failures travel as `422`
-    // with reasons in `extensions.errors[]`, and nothing is published.
-    if let Err(error) = apm::verify_package(&bytes, package, version) {
-        return match error {
-            apm::PackageError::TooLarge => Err(Failure::Raw(RawApiError::PayloadTooLarge)),
-            other => Err(Failure::Validation(vec![other.to_string()])),
-        };
-    }
+    // Run CPU-bound ZIP decompression validation and SHA-256 hashing on a
+    // blocking worker thread so large archives never stall the Tokio reactor.
+    // `Bytes::clone` is an O(1) refcount bump (zero buffer copy).
+    let bytes_for_verify = bytes.clone();
+    let package_for_verify = package.clone();
+    let version_for_verify = version.to_string();
+    let verified = tokio::task::spawn_blocking(move || {
+        apm::verify_package(&bytes_for_verify, &package_for_verify, &version_for_verify)?;
+        Ok::<ContentDigest, apm::PackageError>(ContentDigest::of_bytes(&bytes_for_verify))
+    })
+    .await
+    .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+    let candidate_digest = match verified {
+        Ok(digest) => digest,
+        Err(apm::PackageError::TooLarge) => return Err(Failure::Raw(RawApiError::PayloadTooLarge)),
+        Err(other) => return Err(Failure::Validation(vec![other.to_string()])),
+    };
 
     // Pre-check version existence BEFORE touching CAS or account quota:
     // - A conflicting version (different digest or size) is refused with
@@ -392,7 +378,6 @@ async fn the_publish(
     //   CAS returns `201` with the original `published_at` without
     //   rewriting CAS or double-charging quota.
     let asset_path = package.asset_path(version);
-    let candidate_digest = ContentDigest::of_bytes(&bytes);
     let candidate_len = bytes.len() as u64;
     let existing = the_current_asset(state, write.context(), write.repo_key(), &asset_path).await?;
     let (digest, length, published_at) = match existing {
@@ -433,7 +418,11 @@ async fn the_publish(
                 write_the_content(state, write.account(), Body::from(bytes), None, None).await?;
             drop(lease);
             let ports = PublicationPorts::from_state(state).map_err(Failure::from)?;
-            publish_immutable(
+            // Use `publish_immutable_idempotent` in the `None` race arm so
+            // two concurrent PUTs carrying identical bytes both succeed
+            // with `201` and the committed metadata, while different bytes
+            // still fail closed with `409`.
+            publish_immutable_idempotent(
                 &ports,
                 &write,
                 ImmutableAssetPublication {
@@ -483,6 +472,51 @@ async fn the_publish(
     let mut response = (StatusCode::CREATED, axum::Json(document)).into_response();
     apply_common_headers(&mut response, &digest.value, correlation);
     Ok(response)
+}
+
+/// Buffers the archive request body under the global [`UploadBudget`] lease,
+/// clearly separating transport/disconnect I/O errors (`400 Bad Request`)
+/// from size/budget overruns (`413 Payload Too Large`), for both
+/// `Content-Length` and chunked (`Transfer-Encoding: chunked`) uploads.
+async fn read_archive_body(
+    budget: &UploadBudget,
+    archive_limit: usize,
+    headers: &HeaderMap,
+    body: Body,
+) -> Result<(Bytes, UploadLease), Failure> {
+    let content_length = declared_content_length(headers);
+    if let Some(length) = content_length
+        && length > archive_limit
+    {
+        return Err(Failure::Raw(RawApiError::PayloadTooLarge));
+    }
+    let needed = match content_length {
+        Some(length) => length,
+        None => archive_limit.min(budget.max_in_flight_bytes()),
+    };
+    let mut lease = budget.acquire(needed).await?;
+    let mut buf = Vec::with_capacity(content_length.unwrap_or(0).min(archive_limit));
+    let mut stream = body.into_data_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|_| {
+            Failure::Raw(RawApiError::BadRequest(
+                "the request body could not be read",
+            ))
+        })?;
+        let next_len = buf.len().saturating_add(chunk.len());
+        if next_len > archive_limit {
+            return Err(Failure::Raw(RawApiError::PayloadTooLarge));
+        }
+        if next_len > lease.reserved_bytes() {
+            return Err(UploadBudgetRefusal::ExceedsBudget.into());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if content_length.is_none() {
+        let excess = lease.reserved_bytes().saturating_sub(buf.len());
+        lease.release_bytes(excess);
+    }
+    Ok((Bytes::from(buf), lease))
 }
 
 /// Parses a declared `Content-Length` header if present and valid.
@@ -813,6 +847,81 @@ mod tests {
                 .get(header::CONTENT_TYPE)
                 .and_then(|v| v.to_str().ok()),
             Some("application/problem+json")
+        );
+    }
+
+    #[tokio::test]
+    async fn chunked_body_exceeding_limit_answers_413_and_client_io_error_answers_400() {
+        use crate::upload_budget::UploadBudgetLimits;
+        use std::time::Duration;
+
+        let budget = UploadBudget::new(UploadBudgetLimits {
+            max_metadata_bytes: 1024,
+            max_payload_bytes: 1024,
+            max_in_flight_bytes: 2048,
+            max_concurrent_uploads: 2,
+            acquire_timeout: Duration::from_millis(50),
+            retry_after_secs: 1,
+        });
+        let chunked_headers = HeaderMap::new(); // No Content-Length header
+
+        // 1. Chunked body exceeding `archive_limit` (1024) answers 413 problem+json.
+        let chunks = vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'a'; 600])),
+            Ok(Bytes::from(vec![b'b'; 600])),
+        ];
+        let body = Body::from_stream(futures_util::stream::iter(chunks));
+        let err = read_archive_body(&budget, 1024, &chunked_headers, body)
+            .await
+            .expect_err("chunked body over archive_limit must be rejected");
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            resp.headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
+        assert_eq!(budget.available_bytes(), 2048, "lease released on 413");
+        assert_eq!(budget.available_slots(), 2, "slot released on 413");
+
+        // 2. Chunked body exceeding budget `max_in_flight_bytes` (when archive_limit > budget)
+        //    also answers 413 problem+json (`UploadBudgetRefusal::ExceedsBudget`).
+        let chunks = vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'c'; 1500])),
+            Ok(Bytes::from(vec![b'd'; 1000])),
+        ];
+        let body = Body::from_stream(futures_util::stream::iter(chunks));
+        let err = read_archive_body(&budget, 4096, &chunked_headers, body)
+            .await
+            .expect_err("chunked body over budget must be rejected");
+        let resp = err.into_response();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(budget.available_bytes(), 2048);
+
+        // 3. Client disconnect / transport I/O error mid-stream answers 400
+        //    Bad Request — NEVER 413 Payload Too Large.
+        let failing_chunks = vec![
+            Ok::<Bytes, std::io::Error>(Bytes::from(vec![b'e'; 100])),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionReset,
+                "peer disconnected",
+            )),
+        ];
+        let body = Body::from_stream(futures_util::stream::iter(failing_chunks));
+        let err = read_archive_body(&budget, 1024, &chunked_headers, body)
+            .await
+            .expect_err("client I/O error must fail");
+        let resp = err.into_response();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_REQUEST,
+            "client I/O error must answer 400, not 413"
+        );
+        assert_eq!(
+            budget.available_bytes(),
+            2048,
+            "lease released on I/O error"
         );
     }
 }

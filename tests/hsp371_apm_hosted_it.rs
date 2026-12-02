@@ -1530,6 +1530,74 @@ fn raw_http_put_validates_enforces_immutability_idempotency_and_decodes_versions
         "original published bytes must be unchanged after 409"
     );
 
+    // YAML alias amplification bomb on the wire -> 422 problem+json in bounded
+    // time (B4).
+    let yaml_bomb_manifest = concat!(
+        "name: acme/web-skills\n",
+        "version: 3.0.0\n",
+        "a: &a [x,x,x,x,x,x,x,x,x,x]\n",
+        "b: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a,*a]\n",
+        "c: [*b,*b,*b,*b,*b,*b,*b,*b,*b,*b]\n",
+    );
+    let yaml_bomb_zip = a_package(yaml_bomb_manifest);
+    let bomb_reply = request_with_content_type(
+        port,
+        "PUT",
+        "/apm/skills/v1/packages/acme/web-skills/versions/3.0.0",
+        Some(&alice),
+        "application/zip",
+        &yaml_bomb_zip,
+    );
+    assert_eq!(
+        bomb_reply.status,
+        422,
+        "YAML alias bomb must be refused with 422: {}",
+        String::from_utf8_lossy(&bomb_reply.body)
+    );
+
+    // M1 concurrent idempotent race: two concurrent PUTs with IDENTICAL bytes
+    // targeting a fresh version `2.0.0` must both answer `201` with the same
+    // digest and committed `published_at` (never a spurious `409`).
+    let concurrent_pkg = a_package(&the_manifest("acme/web-skills", "2.0.0"));
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let barrier = std::sync::Arc::clone(&barrier);
+        let auth = alice.clone();
+        let body = concurrent_pkg.clone();
+        handles.push(std::thread::spawn(move || {
+            barrier.wait();
+            request_with_content_type(
+                port,
+                "PUT",
+                "/apm/skills/v1/packages/acme/web-skills/versions/2.0.0",
+                Some(&auth),
+                "application/zip",
+                &body,
+            )
+        }));
+    }
+    let replies: Vec<Reply> = handles
+        .into_iter()
+        .map(|h| h.join().expect("thread finishes"))
+        .collect();
+    for (idx, reply) in replies.iter().enumerate() {
+        assert_eq!(
+            reply.status,
+            201,
+            "concurrent identical PUT #{idx} must answer 201, got {}: {}",
+            reply.status,
+            String::from_utf8_lossy(&reply.body)
+        );
+    }
+    let doc_a: serde_json::Value = serde_json::from_slice(&replies[0].body).expect("doc_a");
+    let doc_b: serde_json::Value = serde_json::from_slice(&replies[1].body).expect("doc_b");
+    assert_eq!(doc_a["digest"], doc_b["digest"]);
+    assert_eq!(
+        doc_a["published_at"], doc_b["published_at"],
+        "concurrent identical PUTs must agree on committed published_at"
+    );
+
     support::stop(&mut service);
 }
 
