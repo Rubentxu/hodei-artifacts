@@ -1651,7 +1651,7 @@ mod tests {
         star[508..512].copy_from_slice(b"tar\0");
         star[476..500].copy_from_slice(b"../../evil/evil/evil/evi");
         star[148..156].copy_from_slice(b"        ");
-        let checksum = star.iter().map(|byte| *byte as u64).sum::<u64>();
+        let checksum = star[..512].iter().map(|byte| *byte as u64).sum::<u64>();
         let checksum = format!("{:06o}\0 ", checksum);
         star[148..156].copy_from_slice(checksum.as_bytes());
         let archive = gzip(&star);
@@ -1765,15 +1765,17 @@ mod tests {
     fn a_ustar_header_with_a_foreign_version_refuses_the_archive() {
         let yaml = the_chart_yaml();
         let mut tar = tar_bytes(&[
-            ("innocent.txt", b"payload", b'0'),
+            ("demo/innocent.txt", b"payload", b'0'),
             ("demo/Chart.yaml", yaml.as_slice(), b'0'),
         ]);
         // Version "01" on the first header, and a prefix that only a
-        // prefix-honoring reader would apply.
+        // prefix-honoring reader would apply. The checksum covers only this
+        // header's 512 bytes: a valid header must reach the policy, never
+        // die on its checksum before the gate under test.
         tar[263..265].copy_from_slice(b"01");
         tar[345..345 + 14].copy_from_slice(b"../../evil/txt");
         tar[148..156].copy_from_slice(b"        ");
-        let checksum = tar.iter().map(|byte| *byte as u64).sum::<u64>();
+        let checksum = tar[..512].iter().map(|byte| *byte as u64).sum::<u64>();
         let checksum = format!("{:06o}\0 ", checksum);
         tar[148..156].copy_from_slice(checksum.as_bytes());
         let archive = gzip(&tar);
