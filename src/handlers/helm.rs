@@ -549,6 +549,15 @@ async fn publish_provenance(
     let chart_path = path
         .strip_suffix(".prov")
         .ok_or_else(|| Failure::plain(StatusCode::BAD_REQUEST, "the path is not a .prov"))?;
+    // A provenance file lives beside a chart archive: a path that does not
+    // strip down to a .tgz (a chained `.prov.prov`, a bare name) is not one
+    // of them, and it is a bad request before anything is looked up.
+    if !is_chart_archive(chart_path) {
+        return Err(Failure::plain(
+            StatusCode::BAD_REQUEST,
+            "a provenance file is published beside a {name}-{version}.tgz path",
+        ));
+    }
     // The committed chart decides the coordinates: what the catalog row
     // carries is what its own Chart.yaml named at publication, never a
     // guess read off the file name around a dash.
@@ -714,6 +723,11 @@ pub enum ChartReadError {
     /// The archive walks outside its own directory: a member named `..`
     /// or an absolute path is a traversal, and it is not read.
     Traversal,
+    /// The archive carries records the strict walk does not implement: a
+    /// PAX or GNU extended record (`x`, `g`, `L`, `K`), a link, or a header
+    /// whose magic is not plain `ustar`. The walk refuses the archive
+    /// whole: unknown is rejected, never guessed.
+    UnsupportedRecord,
     /// The archive holds no readable `Chart.yaml`.
     NoChartYaml,
     /// The `Chart.yaml` does not parse or misses its mandatory fields.
@@ -726,6 +740,9 @@ impl std::fmt::Display for ChartReadError {
             Self::NotGzip => "the archive is not a gzip stream",
             Self::TooLarge => "the archive is larger than the inspection bound",
             Self::Traversal => "the archive holds a member outside its own directory",
+            Self::UnsupportedRecord => {
+                "the archive carries records outside plain ustar (extended headers, links or another tar format): package the chart with helm package"
+            }
             Self::NoChartYaml => "the archive holds no Chart.yaml",
             Self::BadChartYaml => "the Chart.yaml does not parse or misses its name and version",
         };
@@ -764,28 +781,19 @@ impl ChartMeta {
 
 /// The bytes of the `Chart.yaml` member of a chart archive.
 ///
-/// The archive is a gzip stream of a tar: the walker resolves the ustar
-/// records the way a real tar reader does — the PAX and GNU extended
-/// headers rename the member that follows — and refuses the archive whole
-/// when any member, under its **effective** name, walks outside the
-/// archive: absolute paths and `..` components are a traversal, and so is
-/// a link whose target walks outside. An archive that carries one is
-/// refused, not read piecemeal.
+/// The walk is **strictly narrower than an extractor**: it reads plain
+/// ustar records only — the format `helm package` writes — and refuses the
+/// archive whole when it meets anything else: a PAX or GNU extended record
+/// (`x`, `g`, `L`, `K`), a link (hard or symbolic), or a header whose
+/// magic is not exactly `ustar\0` with version `00`. Extended records
+/// rename members, override link targets and even override declared sizes
+/// in the eyes of a real extractor, and every one of those resolutions is
+/// a way in that a hand-rolled reader can disagree with; the walk that
+/// cannot prove it resolves exactly as the extractor does resolves nothing
+/// it cannot name. Unknown is rejected, never guessed.
 pub fn chart_yaml_bytes(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
     let tar = the_inflated(archive)?;
-    let Some(members) = the_members(&tar) else {
-        // A tar whose structure cannot be walked is not accepted: the walk
-        // refusing is the archive refusing to be read.
-        return Err(ChartReadError::Traversal);
-    };
-    let walks = members.iter().any(|member| {
-        is_outside_member(&member.name)
-            || (is_link_member(member.kind)
-                && member.link_target.as_deref().is_some_and(is_outside_member))
-    });
-    if walks {
-        return Err(ChartReadError::Traversal);
-    }
+    let members = the_members(&tar)?;
     members
         .into_iter()
         .find(|member| is_regular_member(member.kind) && is_chart_yaml_name(&member.name))
@@ -793,117 +801,65 @@ pub fn chart_yaml_bytes(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
         .ok_or(ChartReadError::NoChartYaml)
 }
 
-/// One resolved member of the tar: its **effective** name — the one the
-/// extended headers of the PAX and GNU formats override, when they do —,
-/// its kind, its data and the target of its link, when it is a link.
+/// One member of the tar: its ustar name (the `prefix` field joined when it
+/// is there), its kind and its data.
 struct TarMember<'a> {
     name: String,
     kind: u8,
     data: &'a [u8],
-    link_target: Option<String>,
 }
 
-/// The resolved members of the tar, in order.
+/// The members of the tar, in order, read off **plain ustar records only**.
 ///
-/// The walk is the acceptance pass and the only reader of the archive: a
-/// record that cannot be read ends it with nothing, so no member is ever
-/// accepted past a structure nobody could resolve. The extended records
-/// are resolved before anything is accepted:
-///
-/// - a PAX `x` record carries keyword/value pairs of the member that
-///   follows, and its `path` keyword is that member's name;
-/// - a global PAX `g` record with a `path` keyword names every member that
-///   follows (the POSIX semantics), so a global escape renames them all
-///   outside and the acceptance pass refuses the archive;
-/// - a GNU long-name record (`L`) carries the name of the member that
-///   follows in its data, up to its NUL.
-///
-/// The innocent name a following header may still carry is never trusted
-/// when an extended name exists: what the real reader would open is the
-/// extended one.
-fn the_members(tar: &[u8]) -> Option<Vec<TarMember<'_>>> {
+/// The arithmetic of the walk is the extractor's: each record carries its
+/// declared size in its octal field and the next header starts after the
+/// data rounded up to 512. Because no extended record is ever interpreted,
+/// none of the desyncs an override makes possible — a PAX `size` keyword
+/// that makes the extractor consume bytes this walk would read as headers,
+/// a `path` or `linkpath` keyword that renames what follows, a long-name
+/// record that hides the real name — can slip past: the first extended
+/// record ends the acceptance. A malformed field, a truncated archive or a
+/// missing end-of-archive is equally refused: the walk never accepts what
+/// it could not read to the end.
+fn the_members(tar: &[u8]) -> Result<Vec<TarMember<'_>>, ChartReadError> {
+    let refused = || ChartReadError::UnsupportedRecord;
     let mut members = Vec::new();
-    let mut pending_name: Option<String> = None;
-    let mut global_name: Option<String> = None;
     let mut offset = 0usize;
-    while offset + 512 <= tar.len() {
+    loop {
+        if offset + 512 > tar.len() {
+            // The archive never showed its end-of-archive blocks: truncated
+            // or not a tar at the tail, it is not read.
+            return Err(refused());
+        }
         let header = &tar[offset..offset + 512];
         if header.iter().all(|byte| *byte == 0) {
-            return Some(members);
+            return Ok(members);
+        }
+        if header.get(257..263) != Some(b"ustar\0".as_slice())
+            || header.get(263..265) != Some(b"00".as_slice())
+        {
+            // Old GNU magic (`ustar  \0`), a missing magic or anything else
+            // is another format: its fields mean different things, and the
+            // bytes this walk reads as a prefix field are atime there.
+            return Err(refused());
         }
         let kind = header[156];
-        let size = the_record_size(header)?;
-        let data_start = offset.checked_add(512)?;
-        let data_end = data_start.checked_add(size)?;
-        if data_end > tar.len() {
-            return None;
+        if !is_regular_member(kind) && kind != b'5' {
+            // Links, devices, FIFOs and every other kind: not a layout
+            // `helm package` writes, and a link is an escape channel.
+            return Err(refused());
         }
-        let data = &tar[data_start..data_end];
-        match kind {
-            b'x' => {
-                let renamed = the_pax_paths(data)
-                    .into_iter()
-                    .find(|(keyword, _)| keyword == "path")
-                    .map(|(_, value)| value);
-                if renamed.is_some() {
-                    pending_name = renamed;
-                }
-            }
-            b'g' => {
-                let renamed = the_pax_paths(data)
-                    .into_iter()
-                    .find(|(keyword, _)| keyword == "path")
-                    .map(|(_, value)| value);
-                if renamed.is_some() {
-                    global_name = renamed;
-                }
-            }
-            b'L' => {
-                let name = data.split(|byte| *byte == 0).next()?;
-                pending_name = Some(String::from_utf8_lossy(name).into_owned());
-            }
-            _ => {}
+        let size = the_record_size(header).ok_or_else(refused)?;
+        let data_start = offset.checked_add(512).ok_or_else(refused)?;
+        let data_end = data_start.checked_add(size).ok_or_else(refused)?;
+        let data = tar.get(data_start..data_end).ok_or_else(refused)?;
+        let name = the_record_name(header).ok_or_else(refused)?;
+        if is_outside_member(&name) {
+            return Err(ChartReadError::Traversal);
         }
-        if !is_extended_header(kind) {
-            let fallback = the_record_name(header).unwrap_or_default();
-            let name = pending_name
-                .take()
-                .or_else(|| global_name.clone())
-                .unwrap_or(fallback);
-            let link_target = if is_link_member(kind) {
-                Some(the_record_link(header)).filter(|target| !target.is_empty())
-            } else {
-                None
-            };
-            members.push(TarMember {
-                name,
-                kind,
-                data,
-                link_target,
-            });
-        }
+        members.push(TarMember { name, kind, data });
         offset = data_end + the_padding(size);
     }
-    Some(members)
-}
-
-/// The keyword/value pairs of a PAX extended record's payload.
-///
-/// Each entry is `<length> <keyword>=<value>` ended by a newline; the
-/// length counts itself, and it is not needed here: the pairs are read off
-/// the lines as they travel.
-fn the_pax_paths(data: &[u8]) -> Vec<(String, String)> {
-    let mut pairs = Vec::new();
-    for line in data.split(|byte| *byte == b'\n') {
-        let text = String::from_utf8_lossy(line);
-        let Some((_, rest)) = text.split_once(' ') else {
-            continue;
-        };
-        if let Some((keyword, value)) = rest.split_once('=') {
-            pairs.push((keyword.trim().to_string(), value.to_string()));
-        }
-    }
-    pairs
 }
 
 /// The inflated tar of an archive: gunzipped when the magic says gzip, with
@@ -926,22 +882,9 @@ fn the_inflated(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
     }
 }
 
-/// Whether a record kind is an extended header whose payload is metadata of
-/// the member that follows, never chart content.
-fn is_extended_header(kind: u8) -> bool {
-    matches!(kind, b'x' | b'g' | b'L' | b'K')
-}
-
 /// Whether a record kind names a regular file: `0` or the NUL convention.
 fn is_regular_member(kind: u8) -> bool {
     matches!(kind, b'0' | 0)
-}
-
-/// Whether a record kind links to another path: a hardlink (`1`) or a
-/// symlink (`2`). Its `linkname` is a path of its own, and a link that
-/// points outside the archive is a traversal with another disguise.
-fn is_link_member(kind: u8) -> bool {
-    matches!(kind, b'1' | b'2')
 }
 
 /// Whether a member name walks outside the archive: an absolute path or a
@@ -986,11 +929,6 @@ fn the_record_name(header: &[u8]) -> Option<String> {
     } else {
         Some(format!("{prefix}/{name}"))
     }
-}
-
-/// The path a ustar link record points at: its `linkname` field.
-fn the_record_link(header: &[u8]) -> String {
-    header.get(157..257).map(clean_field).unwrap_or_default()
 }
 
 /// The text of a ustar field, without its padding.
@@ -1301,15 +1239,22 @@ mod tests {
     }
 
     #[test]
-    fn an_extended_header_before_the_metadata_is_walked_past() {
+    fn an_extended_record_is_refused_even_when_it_only_carries_mtime() {
+        // The strict walk implements plain ustar and nothing else: even a
+        // PAX record as benign as an mtime override is a record the
+        // extractor semantics could carry more inside, and it is refused
+        // whole instead of guessed at.
         let yaml = the_chart_yaml();
         let archive = gzip(&tar_bytes(&[
             ("demo/", &[][..], b'5'),
             ("PaxHeader/Chart.yaml", b"mtime=1700000000.0\n", b'x'),
             ("demo/Chart.yaml", yaml.as_slice(), b'0'),
         ]));
-        let meta = chart_meta_of(&archive).expect("the archive with PAX is read");
-        assert_eq!(meta.version, "1.0.0");
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "an extended record is refused, benign or not"
+        );
     }
 
     #[test]
@@ -1365,8 +1310,8 @@ mod tests {
         ]));
         assert_eq!(
             chart_meta_of(&archive),
-            Err(ChartReadError::Traversal),
-            "the PAX path override is the name the reader would open"
+            Err(ChartReadError::UnsupportedRecord),
+            "the PAX path override is the name the reader would open, so the record is refused"
         );
     }
 
@@ -1382,8 +1327,8 @@ mod tests {
         ]));
         assert_eq!(
             chart_meta_of(&archive),
-            Err(ChartReadError::Traversal),
-            "the GNU long name is the name the reader would open"
+            Err(ChartReadError::UnsupportedRecord),
+            "the GNU long name is the name the reader would open, so the record is refused"
         );
     }
 
@@ -1399,8 +1344,8 @@ mod tests {
             let archive = gzip(&records);
             assert_eq!(
                 chart_meta_of(&archive),
-                Err(ChartReadError::Traversal),
-                "{what} pointing outside is a traversal"
+                Err(ChartReadError::UnsupportedRecord),
+                "a {what} is a record the strict walk refuses, target aside"
             );
         }
     }
@@ -1409,7 +1354,11 @@ mod tests {
     fn bytes_that_are_not_a_chart_are_refused() {
         assert_eq!(chart_meta_of(b"not a gzip"), Err(ChartReadError::NotGzip));
         let not_tar = gzip(b"not a tar at all, and long enough to be walked");
-        assert_eq!(chart_meta_of(&not_tar), Err(ChartReadError::NoChartYaml));
+        assert_eq!(
+            chart_meta_of(&not_tar),
+            Err(ChartReadError::UnsupportedRecord),
+            "bytes whose header is not plain ustar are refused on the magic"
+        );
         let no_meta = gzip(&tar_bytes(&[("demo/values.yaml", b"a: 1\n", b'0')]));
         assert_eq!(chart_meta_of(&no_meta), Err(ChartReadError::NoChartYaml));
         let bad_yaml = gzip(&tar_bytes(&[(
@@ -1446,6 +1395,194 @@ mod tests {
         let meta = chart_meta_of(&archive).expect("the hyphenated archive is read");
         assert_eq!(meta.name, "my-app");
         assert_eq!(meta.version, "1.0.0");
+    }
+
+    /// A GNU-format header: the old magic `ustar  \0`, whose bytes after
+    /// position 265 mean different things than plain ustar's.
+    fn tar_bytes_gnu(name: &str, atime: &str) -> Vec<u8> {
+        let mut header = [0u8; 512];
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        header[156] = b'0';
+        // GNU old-format magic: `ustar` plus two spaces, not `ustar\0`+`00`.
+        header[257..265].copy_from_slice(b"ustar  \0");
+        // Where plain ustar keeps the `prefix` field, GNU keeps atime.
+        header[345..345 + atime.len()].copy_from_slice(atime.as_bytes());
+        let checksum = header.iter().map(|byte| *byte as u64).sum::<u64>();
+        let checksum = format!("{:06o}\0 ", checksum);
+        header[148..156].copy_from_slice(checksum.as_bytes());
+        let mut tar = header.to_vec();
+        tar.extend_from_slice(&[0u8; 1024]);
+        tar
+    }
+
+    /// (1) A GNU LongLink (`K`) carries the link target of the record that
+    /// follows: an extractor opens that target, so a K record is refused
+    /// before the innocent `linkname` of the next header can be read.
+    #[test]
+    fn a_longlink_record_refuses_the_archive_whose_next_link_says_safe() {
+        let link = tar_bytes_with_link("demo/evil", b'K', "../../etc/evil");
+        let safe = tar_bytes_with_link("demo/innocent", b'2', "demo/safe");
+        let end = vec![0u8; 1024];
+        let mut records = Vec::new();
+        records.extend_from_slice(&link);
+        records.extend_from_slice(&safe);
+        records.extend_from_slice(&end);
+        let archive = gzip(&records);
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "the K payload is the target the extractor would use, not the ustar linkname"
+        );
+    }
+
+    /// (2) A PAX `linkpath` keyword overrides the link target of the member
+    /// that follows; the strict walk refuses any extended record, so the
+    /// override never gets to be read or ignored.
+    #[test]
+    fn a_pax_linkpath_override_refuses_the_archive() {
+        let yaml = the_chart_yaml();
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &[][..], b'5'),
+            (
+                "innocent",
+                &the_pax_entry("linkpath", "../../etc/evil"),
+                b'x',
+            ),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "a linkpath override is extractor semantics this walk does not guess at"
+        );
+    }
+
+    /// (3) A PAX `size` keyword desyncs the block walk: whatever it makes a
+    /// real extractor see, this walk refuses the archive at the extended
+    /// record, in both directions of the desync.
+    #[test]
+    fn a_pax_size_keyword_refuses_the_archive_before_any_desync() {
+        let yaml = the_chart_yaml();
+        // (A) size=1024 with a zero-size member and 1024 bytes of zeros
+        // where an extractor would keep reading headers.
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &[][..], b'5'),
+            ("innocent", &the_pax_entry("size", "1024"), b'x'),
+            ("demo/Chart.yaml", &[][..], b'0'),
+            ("zeros", &vec![0u8; 1024][..], b'0'),
+            ("../../evil.txt", b"payload", b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "the size keyword's desync is never walked"
+        );
+        // (B) size=0 with a member whose data is 512 bytes that are another
+        // header: this walk reads no data at all past the refused record.
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &[][..], b'5'),
+            ("innocent", &the_pax_entry("size", "0"), b'x'),
+            ("demo/Chart.yaml", &vec![b'a'; 512][..], b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "the skipped-512 exploit never gets to the reader"
+        );
+        // And the well-formed archive behind the malicious record is not
+        // accepted either: the refusal is whole, not partial.
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &[][..], b'5'),
+            ("innocent", &the_pax_entry("size", "1024"), b'x'),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "the x record is refused before any member is accepted"
+        );
+    }
+
+    /// (4) A repeated `path` keyword in one PAX record: extractors keep the
+    /// last value, a first-match reader keeps the first. The strict walk
+    /// refuses the record, so neither value is ever trusted.
+    #[test]
+    fn a_pax_record_with_repeated_path_keywords_refuses_the_archive() {
+        let yaml = the_chart_yaml();
+        let payload = the_pax_entry("path", "demo/safe.txt");
+        let mut pax = payload;
+        pax.extend_from_slice(&the_pax_entry("path", "../../evil.txt"));
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &[][..], b'5'),
+            ("innocent", &pax, b'x'),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "repeated keywords are a first-vs-last disagreement, so the record is refused"
+        );
+    }
+
+    /// (5) A PAX value carrying a newline would split a line-based reader;
+    /// the declared `<length>` prefix is the only lawful frame, and this
+    /// walk implements no PAX framing at all: the record is refused.
+    #[test]
+    fn a_pax_value_with_a_newline_refuses_the_archive() {
+        let yaml = the_chart_yaml();
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &[][..], b'5'),
+            ("innocent", &the_pax_entry("path", "demo/x\ny.txt"), b'x'),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "a newline inside a PAX value is refused with the whole record"
+        );
+    }
+
+    /// (6) PAX and GNU overrides competing: an `x` that renames outside
+    /// followed by an `L` that renames safe — extractors apply the PAX
+    /// merge last, this walk refuses both records on sight.
+    #[test]
+    fn a_pax_rename_chased_by_a_gnu_long_name_refuses_the_archive() {
+        let yaml = the_chart_yaml();
+        let mut long = b"demo/safe.txt".to_vec();
+        long.push(0);
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &[][..], b'5'),
+            ("innocent", &the_pax_entry("path", "../../evil.txt"), b'x'),
+            ("LongName", long.as_slice(), b'L'),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "the precedence of PAX-over-GNU is never resolved, both are refused"
+        );
+    }
+
+    /// (7) A GNU old-format header: its magic is `ustar  \0`, and the bytes
+    /// this walk would read as a `prefix` field carry atime there. An
+    /// absolute name plus a non-empty atime must never read as
+    /// `12345678901//etc/evil` — it is refused on the magic alone.
+    #[test]
+    fn a_gnu_old_format_header_is_refused_on_its_magic() {
+        let archive = gzip(&tar_bytes_gnu("/etc/evil", "1234567890.1234567890 "));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "the GNU magic is refused before any field is read"
+        );
+        // And the atime bytes never join the name: a GNU header with an
+        // innocent-looking absolute name gets the same refusal.
+        let archive = gzip(&tar_bytes_gnu("demo/evil.txt", "1234567890.1234567890 "));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "every GNU-format header is refused, whatever its fields hold"
+        );
     }
 
     #[test]

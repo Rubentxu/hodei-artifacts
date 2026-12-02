@@ -867,6 +867,29 @@ async fn the_helm_client_publishes_reads_the_index_and_pulls_the_exact_version()
         text_of(&refused)
     );
 
+    // A provenance of a provenance is not a chart beside it: the path does
+    // not strip down to a .tgz, and it is a bad request before anything is
+    // looked up.
+    let chained = root.join("chained.tgz.prov.prov");
+    std::fs::write(
+        &chained,
+        std::fs::read(&provenance).expect("the provenance"),
+    )
+    .expect("the bytes");
+    let refused = call(
+        port,
+        "PUT",
+        &format!("/helm/{REPO}/charts/demo-{VERSION}.tgz.prov.prov"),
+        "alice",
+        Some(&chained),
+    );
+    assert_eq!(
+        refused.status,
+        400,
+        "a chained .prov is refused on its path, not on a lookup: {}",
+        text_of(&refused)
+    );
+
     // The provenance is served byte for byte, and the client that pulls
     // with --verify opened it against the keyring above.
     let served_prov = next("prov");
