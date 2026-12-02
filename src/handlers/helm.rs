@@ -781,85 +781,134 @@ impl ChartMeta {
 
 /// The bytes of the `Chart.yaml` member of a chart archive.
 ///
-/// The walk is **strictly narrower than an extractor**: it reads plain
-/// ustar records only — the format `helm package` writes — and refuses the
-/// archive whole when it meets anything else: a PAX or GNU extended record
-/// (`x`, `g`, `L`, `K`), a link (hard or symbolic), or a header whose
-/// magic is not exactly `ustar\0` with version `00`. Extended records
-/// rename members, override link targets and even override declared sizes
-/// in the eyes of a real extractor, and every one of those resolutions is
-/// a way in that a hand-rolled reader can disagree with; the walk that
-/// cannot prove it resolves exactly as the extractor does resolves nothing
-/// it cannot name. Unknown is rejected, never guessed.
-pub fn chart_yaml_bytes(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
-    let tar = the_inflated(archive)?;
-    let members = the_members(&tar)?;
-    members
-        .into_iter()
-        .find(|member| is_regular_member(member.kind) && is_chart_yaml_name(&member.name))
-        .map(|member| member.data.to_vec())
-        .ok_or(ChartReadError::NoChartYaml)
-}
-
-/// One member of the tar: its ustar name (the `prefix` field joined when it
-/// is there), its kind and its data.
-struct TarMember<'a> {
-    name: String,
-    kind: u8,
-    data: &'a [u8],
-}
-
-/// The members of the tar, in order, read off **plain ustar records only**.
+/// The interpretation of the archive belongs to the [`tar`] crate, not to
+/// this module: the threat model is what a real extractor — the Go
+/// `archive/tar` inside `helm` — reads out of the bytes, and the crate is
+/// the authority here that implements ustar/PAX/GNU semantics closest to
+/// it. This module adds the **security policy** on top of the crate's
+/// output, and the policy is strictly narrower than any extractor:
 ///
-/// The arithmetic of the walk is the extractor's: each record carries its
-/// declared size in its octal field and the next header starts after the
-/// data rounded up to 512. Because no extended record is ever interpreted,
-/// none of the desyncs an override makes possible — a PAX `size` keyword
-/// that makes the extractor consume bytes this walk would read as headers,
-/// a `path` or `linkpath` keyword that renames what follows, a long-name
-/// record that hides the real name — can slip past: the first extended
-/// record ends the acceptance. A malformed field, a truncated archive or a
-/// missing end-of-archive is equally refused: the walk never accepts what
-/// it could not read to the end.
-fn the_members(tar: &[u8]) -> Result<Vec<TarMember<'_>>, ChartReadError> {
+/// - any entry that is not a regular file is refused (links, directories,
+///   devices: none of them belongs to a chart, and a link is an escape
+///   channel);
+/// - any entry carrying PAX extensions is refused. This is a **decision,
+///   not an accident**: real `helm package` emits PAX records for
+///   non-ASCII or long file names, and such charts are refused by this
+///   policy (fail-closed; repackage with plain-ASCII short names);
+/// - STAR-format headers (the `tar\0` stamp after the header) are refused:
+///   where STAR keeps access times, plain ustar keeps the name prefix, and
+///   a reader that disagrees with the extractor about which one applies is
+///   a reader that can be walked around;
+/// - names with a backslash, a control character, a trailing slash or no
+///   UTF-8 are refused; absolute paths and `..` components are a traversal
+///   after the crate's own canonicalization;
+/// - two entries whose canonical paths collide (aliased through `.` or
+///   repeated segments) refuse the whole archive: which one wins is
+///   extractor-order trivia, and it is not solved by guessing;
+/// - the archive must end in **two zero blocks with only zero padding
+///   after** (the end Go's reader expects): a truncated archive or one
+///   with trailing garbage is not read.
+///
+/// A parse error anywhere is the refusal of the whole archive: the walk
+/// never accepts what it could not read to the end.
+pub fn chart_yaml_bytes(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
+    use std::collections::BTreeSet;
+    use std::io::Read as _;
+    use std::path::Component;
+
     let refused = || ChartReadError::UnsupportedRecord;
-    let mut members = Vec::new();
-    let mut offset = 0usize;
-    loop {
-        if offset + 512 > tar.len() {
-            // The archive never showed its end-of-archive blocks: truncated
-            // or not a tar at the tail, it is not read.
+    let tar = the_inflated(archive)?;
+
+    // The tail is the end-of-archive contract, checked on the bytes: the
+    // last 1024 bytes must be all zero (the two zero blocks) and nothing
+    // but zero may follow. A truncated archive cannot meet it, and garbage
+    // after the end cannot either.
+    if !tar.ends_with(&[0u8; 1024]) {
+        return Err(refused());
+    }
+
+    let mut reader = tar::Archive::new(tar.as_slice());
+    let mut charts: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut canonical_paths: BTreeSet<String> = BTreeSet::new();
+    let entries = reader.entries().map_err(|_| refused())?;
+    for entry in entries {
+        let mut entry = entry.map_err(|_| refused())?;
+
+        // STAR stamps its header where plain ustar has nothing: a reader
+        // that ignores the stamp reads fields that mean other things.
+        if entry.header().as_bytes()[508..512] == *b"tar\0" {
             return Err(refused());
         }
-        let header = &tar[offset..offset + 512];
-        if header.iter().all(|byte| *byte == 0) {
-            return Ok(members);
+        // Only regular files. Links are an escape channel, directories are
+        // not chart content, and the pseudo records (x/g/L/K) the crate
+        // consumed on the way never surface here — their effects travel in
+        // the entry below, judged by the checks that follow.
+        if entry.header().entry_type() != tar::EntryType::Regular {
+            return Err(refused());
         }
-        if header.get(257..263) != Some(b"ustar\0".as_slice())
-            || header.get(263..265) != Some(b"00".as_slice())
+        // The PAX decision above: any entry that carries extensions is
+        // refused, whatever the extensions say.
+        if entry
+            .pax_extensions()
+            .map_err(|_| refused())?
+            .map(|extensions| extensions.count() > 0)
+            .unwrap_or(false)
         {
-            // Old GNU magic (`ustar  \0`), a missing magic or anything else
-            // is another format: its fields mean different things, and the
-            // bytes this walk reads as a prefix field are atime there.
             return Err(refused());
         }
-        let kind = header[156];
-        if !is_regular_member(kind) && kind != b'5' {
-            // Links, devices, FIFOs and every other kind: not a layout
-            // `helm package` writes, and a link is an escape channel.
-            return Err(refused());
-        }
-        let size = the_record_size(header).ok_or_else(refused)?;
-        let data_start = offset.checked_add(512).ok_or_else(refused)?;
-        let data_end = data_start.checked_add(size).ok_or_else(refused)?;
-        let data = tar.get(data_start..data_end).ok_or_else(refused)?;
-        let name = the_record_name(header).ok_or_else(refused)?;
-        if is_outside_member(&name) {
+
+        let raw = entry.path_bytes();
+        // A backslash is a separator in some reader and a name here; a
+        // control character is a name nobody should have written.
+        if raw.contains(&b'\\') || raw.iter().any(|byte| *byte < 0x20 || *byte == 0x7f) {
             return Err(ChartReadError::Traversal);
         }
-        members.push(TarMember { name, kind, data });
-        offset = data_end + the_padding(size);
+        // A regular file whose name ends in a slash is a name written to
+        // mean something else to another reader.
+        if raw.last() == Some(&b'/') {
+            return Err(refused());
+        }
+        let text = String::from_utf8(raw.into_owned()).map_err(|_| refused())?;
+
+        // The canonical path: the components a cleaner would keep. An
+        // absolute path or a `..` component is a traversal; a `.` component
+        // disappears, and what remains must be unique across the archive —
+        // two members that clean to the same path refuse the archive
+        // instead of letting either win.
+        let mut canonical = String::new();
+        for component in std::path::Path::new(&text).components() {
+            match component {
+                Component::Normal(part) => {
+                    if !canonical.is_empty() {
+                        canonical.push('/');
+                    }
+                    canonical.push_str(&part.to_string_lossy());
+                }
+                Component::CurDir => {}
+                _ => return Err(ChartReadError::Traversal),
+            }
+        }
+        if canonical.is_empty() {
+            return Err(refused());
+        }
+        if !canonical_paths.insert(canonical.clone()) {
+            return Err(refused());
+        }
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).map_err(|_| refused())?;
+        charts.push((canonical, data));
     }
+    // What the crate left unread is the padding after the end blocks: only
+    // zero may follow, or the bytes were not an end.
+    let rest = reader.into_inner();
+    if rest.iter().any(|byte| *byte != 0) {
+        return Err(refused());
+    }
+    charts
+        .into_iter()
+        .find(|(name, _)| is_chart_yaml_name(name))
+        .map(|(_, data)| data)
+        .ok_or(ChartReadError::NoChartYaml)
 }
 
 /// The inflated tar of an archive: gunzipped when the magic says gzip, with
@@ -882,17 +931,6 @@ fn the_inflated(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
     }
 }
 
-/// Whether a record kind names a regular file: `0` or the NUL convention.
-fn is_regular_member(kind: u8) -> bool {
-    matches!(kind, b'0' | 0)
-}
-
-/// Whether a member name walks outside the archive: an absolute path or a
-/// `..` component is a traversal.
-fn is_outside_member(name: &str) -> bool {
-    name.starts_with('/') || name.split('/').any(|component| component == "..")
-}
-
 /// Whether a member name is the `Chart.yaml` of the chart root: the file at
 /// the archive root, or one directory down (`{chart}/Chart.yaml`).
 fn is_chart_yaml_name(name: &str) -> bool {
@@ -903,48 +941,6 @@ fn is_chart_yaml_name(name: &str) -> bool {
             && components.next() == Some("Chart.yaml")
             && components.next().is_none()
     }
-}
-
-/// The size a ustar record declares, read off its octal field.
-fn the_record_size(header: &[u8]) -> Option<usize> {
-    let field = header.get(124..136)?;
-    let text = std::str::from_utf8(field).ok()?;
-    let text = text.trim_matches(|character| character == ' ' || character == '\0');
-    if text.is_empty() {
-        return Some(0);
-    }
-    usize::from_str_radix(text, 8).ok()
-}
-
-/// The name a ustar record declares: the `prefix` and `name` fields joined,
-/// when the prefix is there.
-fn the_record_name(header: &[u8]) -> Option<String> {
-    let name = clean_field(header.get(0..100)?);
-    if name.is_empty() {
-        return None;
-    }
-    let prefix = clean_field(header.get(345..500)?);
-    if prefix.is_empty() {
-        Some(name)
-    } else {
-        Some(format!("{prefix}/{name}"))
-    }
-}
-
-/// The text of a ustar field, without its padding.
-fn clean_field(field: &[u8]) -> String {
-    let end = field
-        .iter()
-        .position(|byte| *byte == 0)
-        .unwrap_or(field.len());
-    String::from_utf8_lossy(&field[..end]).trim().to_string()
-}
-
-/// How many padding bytes a record's data carries: the data is rounded up
-/// to a 512 boundary.
-fn the_padding(size: usize) -> usize {
-    let rest = size % 512;
-    if rest == 0 { 0 } else { 512 - rest }
 }
 
 /// The `sha256` checksum that a provenance document declares for a chart.
@@ -1163,6 +1159,12 @@ mod tests {
     use super::*;
     use std::io::Write as _;
 
+    /// How many padding bytes a record's data carries, for the fixtures.
+    fn the_padding(size: usize) -> usize {
+        let rest = size % 512;
+        if rest == 0 { 0 } else { 512 - rest }
+    }
+
     /// A tar archive built by hand: one ustar record per entry, the same
     /// 512-byte header plus padded data the format is made of.
     fn tar_bytes(entries: &[(&str, &[u8], u8)]) -> Vec<u8> {
@@ -1179,6 +1181,7 @@ mod tests {
             header[156] = *kind;
             header[257..263].copy_from_slice(b"ustar\0");
             header[263..265].copy_from_slice(b"00");
+            header[148..156].copy_from_slice(b"        ");
             let checksum = header.iter().map(|byte| *byte as u64).sum::<u64>();
             let checksum = format!("{:06o}\0 ", checksum);
             header[148..156].copy_from_slice(checksum.as_bytes());
@@ -1204,11 +1207,12 @@ mod tests {
     }
 
     /// A chart archive as `helm package` writes it: `{chart}/Chart.yaml`
-    /// plus a template that is not the metadata.
+    /// plus a template that is not the metadata. No directory entries: the
+    /// real packager emits regular files only, and the policy refuses
+    /// anything else.
     fn chart_archive(extra: &[(&str, &[u8], u8)]) -> Vec<u8> {
         let yaml = the_chart_yaml();
         let mut entries = vec![
-            ("demo/", &[][..], b'5'),
             ("demo/Chart.yaml", yaml.as_slice(), b'0'),
             (
                 "demo/templates/deployment.yaml",
@@ -1282,6 +1286,7 @@ mod tests {
         header[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
         header[257..263].copy_from_slice(b"ustar\0");
         header[263..265].copy_from_slice(b"00");
+        header[148..156].copy_from_slice(b"        ");
         let checksum = header.iter().map(|byte| *byte as u64).sum::<u64>();
         let checksum = format!("{:06o}\0 ", checksum);
         header[148..156].copy_from_slice(checksum.as_bytes());
@@ -1407,6 +1412,7 @@ mod tests {
         header[257..265].copy_from_slice(b"ustar  \0");
         // Where plain ustar keeps the `prefix` field, GNU keeps atime.
         header[345..345 + atime.len()].copy_from_slice(atime.as_bytes());
+        header[148..156].copy_from_slice(b"        ");
         let checksum = header.iter().map(|byte| *byte as u64).sum::<u64>();
         let checksum = format!("{:06o}\0 ", checksum);
         header[148..156].copy_from_slice(checksum.as_bytes());
@@ -1583,6 +1589,151 @@ mod tests {
             Err(ChartReadError::UnsupportedRecord),
             "every GNU-format header is refused, whatever its fields hold"
         );
+    }
+
+    /// (Bypass 1 of the crate migration review) A directory entry or a
+    /// regular-with-trailing-slash entry carries a declared size that a
+    /// reader like Go forces to zero: whoever walks the bytes otherwise
+    /// desyncs and reads hidden headers. The policy refuses any
+    /// non-regular entry and any trailing-slash name on sight, so there is
+    /// no walk left to desync.
+    #[test]
+    fn a_directory_or_trailing_slash_entry_with_a_size_refuses_the_archive() {
+        let yaml = the_chart_yaml();
+        // A directory entry claiming bytes: refused before any member.
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &vec![b'x'; 512][..], b'5'),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "a directory entry with a declared size is refused on sight"
+        );
+        // A regular entry whose name ends in a slash: refused too.
+        let archive = gzip(&tar_bytes(&[
+            ("demo/", &vec![b'x'; 512][..], 0),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "a trailing-slash regular entry is refused on sight"
+        );
+    }
+
+    /// (Bypass 2) A STAR-format header stamps `tar\0` where plain ustar
+    /// has nothing, and truncates its prefix before the access time. The
+    /// policy refuses the stamp on sight, so no reader can disagree about
+    /// how much of the prefix is a name.
+    #[test]
+    fn a_star_format_header_refuses_the_archive() {
+        let yaml = the_chart_yaml();
+        let mut star = tar_bytes(&[("demo/Chart.yaml", yaml.as_slice(), b'0')]);
+        // Stamp the first member's header as STAR.
+        star[508..512].copy_from_slice(b"tar\0");
+        // And hide a traversal in the area STAR does not use for names.
+        star[476..500].copy_from_slice(b"../../evil/evil/evil/evi");
+        let archive = gzip(&star);
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "a STAR stamp refuses the archive before any prefix is read"
+        );
+    }
+
+    /// (Bypass 3) A name with a trailing space is a different file for a
+    /// real extractor; a reader that trims fields would take it for THE
+    /// `Chart.yaml` and announce the impostor's coordinates.
+    #[test]
+    fn a_trailing_space_name_is_not_taken_for_the_chart_yaml() {
+        let evil = b"apiVersion: v2\nname: evil\nversion: 9.9.9\n";
+        let good = the_chart_yaml();
+        let archive = gzip(&tar_bytes(&[
+            ("demo/Chart.yaml ", evil.as_slice(), b'0'),
+            ("demo/Chart.yaml", good.as_slice(), b'0'),
+        ]));
+        let meta = chart_meta_of(&archive).expect("the honest member is the metadata");
+        assert_eq!(meta.name, "demo", "the impostor never wins");
+        assert_eq!(meta.version, "1.0.0");
+    }
+
+    /// (Bypass 4) Aliased members that clean to the same path: which one
+    /// wins is extractor-order trivia, so the policy refuses the whole
+    /// archive instead of picking.
+    #[test]
+    fn a_duplicate_or_aliased_chart_yaml_refuses_the_archive() {
+        let good = the_chart_yaml();
+        let archive = gzip(&tar_bytes(&[
+            ("demo/./Chart.yaml", good.as_slice(), b'0'),
+            ("demo//Chart.yaml", good.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "two members, one canonical path: the archive is refused whole"
+        );
+        // And the same rule for the plain duplicate.
+        let archive = gzip(&tar_bytes(&[
+            ("demo/Chart.yaml", good.as_slice(), b'0'),
+            ("demo/Chart.yaml", good.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "a plain duplicate is refused too"
+        );
+    }
+
+    /// (Bypass 5) A backslash is a separator in some readers and a plain
+    /// character in others: a name that carries one is refused, so
+    /// `..\..\evil.txt` can never pass for anything.
+    #[test]
+    fn a_backslash_in_a_member_name_refuses_the_archive() {
+        let yaml = the_chart_yaml();
+        let archive = gzip(&tar_bytes(&[
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+            ("..\\..\\evil.txt", b"payload", b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::Traversal),
+            "a backslash in a name is refused"
+        );
+    }
+
+    /// The end of the archive is two zero blocks and nothing else: a
+    /// truncated archive without them is refused, garbage after them is
+    /// refused, and zero padding beyond them is accepted (what every
+    /// reader does with the zeros it finds after the end).
+    #[test]
+    fn the_end_of_the_archive_is_two_zero_blocks_and_only_zero_after() {
+        let yaml = the_chart_yaml();
+        // Truncated: the end blocks are missing.
+        let mut tar = tar_bytes(&[("demo/Chart.yaml", yaml.as_slice(), b'0')]);
+        let truncated = tar[..tar.len() - 1024].to_vec();
+        let archive = gzip(&truncated);
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "an archive without its end blocks is refused"
+        );
+        // Garbage after the end blocks.
+        let mut tar = tar_bytes(&[("demo/Chart.yaml", yaml.as_slice(), b'0')]);
+        tar.extend_from_slice(b"trailing garbage!!");
+        let archive = gzip(&tar);
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "garbage after the end blocks is refused"
+        );
+        // Zero padding beyond the two blocks is harmless.
+        let mut tar = tar_bytes(&[("demo/Chart.yaml", yaml.as_slice(), b'0')]);
+        tar.extend_from_slice(&[0u8; 1024]);
+        let archive = gzip(&tar);
+        let meta = chart_meta_of(&archive).expect("zero padding past the end is read");
+        assert_eq!(meta.name, "demo");
+        let _ = &mut tar;
     }
 
     #[test]

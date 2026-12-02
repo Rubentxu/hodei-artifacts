@@ -298,6 +298,10 @@ bytes = { workspace = true }
 # El Chart.yaml de un chart clasico se lee en la publicacion y en el indice
 # derivado: es el unico documento YAML que la superficie helm interpreta.
 serde_yaml = "0.9"
+# El recorrido del tar del chart lo hace el crate `tar`, no un parser
+# propio: la semantica de extractores (ustar/PAX/GNU) es la que hay que
+# imitar, y ahi el crate es la autoridad probada contra los formatos.
+tar = "0.4"
 
 # Testing utilities
 tempfile = { workspace = true }
