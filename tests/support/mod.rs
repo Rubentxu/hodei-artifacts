@@ -28,6 +28,11 @@ use std::time::{Duration, Instant, SystemTime};
 use base64::Engine as _;
 use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use serde::Serialize;
+
+/// One APM package to seed: `(owner, name, version, source zip path)`.
+pub type ApmSeedPackage<'a> = (&'a str, &'a str, &'a str, PathBuf);
+/// One APM repository to seed: `(repository key, packages)`.
+pub type ApmSeedRepository<'a> = (&'a str, Vec<ApmSeedPackage<'a>>);
 use sha2::Digest as _;
 
 /// The registry laboratory: the upstream with a counter, the outcome of
@@ -914,7 +919,7 @@ impl Deployment {
     /// identity and the version, Agent Skills under `.apm/skills/`, safe
     /// entries) and refuses to publish what does not verify, so a seeding
     /// of an invalid package fails before the service starts.
-    pub fn seed_apm(&self, repositories: &[(&str, Vec<(&str, &str, &str, std::path::PathBuf)>)]) {
+    pub fn seed_apm(&self, repositories: &[ApmSeedRepository<'_>]) {
         let entries: Vec<serde_json::Value> = repositories
             .iter()
             .map(|(key, packages)| {
@@ -957,10 +962,7 @@ impl Deployment {
     /// without a valid manifest is not published), `true` when it seeded.
     /// It exists for the fail-closed cases: the suite asserts on the
     /// refusal itself, not on the harness.
-    pub fn try_seed_apm(
-        &self,
-        repositories: &[(&str, Vec<(&str, &str, &str, std::path::PathBuf)>)],
-    ) -> bool {
+    pub fn try_seed_apm(&self, repositories: &[ApmSeedRepository<'_>]) -> bool {
         let entries: Vec<serde_json::Value> = repositories
             .iter()
             .map(|(key, packages)| {

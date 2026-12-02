@@ -58,18 +58,59 @@ struct Reply {
 }
 
 fn request(port: u16, method: &str, path: &str, authorization: Option<&str>, body: &[u8]) -> Reply {
+    request_with_headers(port, method, path, authorization, &[], body)
+}
+
+fn request_with_content_type(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+    content_type: &str,
+    body: &[u8],
+) -> Reply {
+    request_with_headers(
+        port,
+        method,
+        path,
+        authorization,
+        &[("Content-Type", content_type)],
+        body,
+    )
+}
+
+fn request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    authorization: Option<&str>,
+    extra_headers: &[(&str, &str)],
+    body: &[u8],
+) -> Reply {
     let mut head =
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n");
     if let Some(value) = authorization {
         head.push_str(&format!("Authorization: {value}\r\n"));
     }
-    head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
+    let mut has_content_length = false;
+    for (name, value) in extra_headers {
+        if name.eq_ignore_ascii_case("content-length") {
+            has_content_length = true;
+        }
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if !has_content_length {
+        head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+    }
+    head.push_str("\r\n");
     let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("the socket");
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(60)))
         .expect("the timeout");
     stream.write_all(head.as_bytes()).expect("the head");
-    stream.write_all(body).expect("the body");
+    if !body.is_empty() {
+        let _ = stream.write_all(body);
+    }
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw);
     let split = raw
@@ -111,28 +152,63 @@ fn with_entry(writer: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, path: &str,
     writer.write_all(body).expect("body");
 }
 
+/// Valid SKILL.md frontmatter satisfying the B4 contract.
+const VALID_SKILL_DOC: &[u8] = b"---\nname: hello\ndescription: says hello\n---\n\n# hello\n";
+
 /// A valid package: `apm.yml` at the root and one Agent Skill.
 fn a_package(manifest: &str) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     with_entry(&mut writer, "apm.yml", manifest.as_bytes());
-    with_entry(
-        &mut writer,
-        ".apm/skills/hello/SKILL.md",
-        b"---\nname: hello\ndescription: says hello\n---\n\n# hello\n",
-    );
+    with_entry(&mut writer, ".apm/skills/hello/SKILL.md", VALID_SKILL_DOC);
     with_entry(&mut writer, "README.md", b"# web-skills\n");
     writer.finish().expect("the zip").into_inner()
 }
 
-/// A package with a path traversal entry: the archive itself is a weapon.
+/// A valid package built with standard trailing-slash directory entries
+/// (the way `zip -r` produces archives, M5).
+fn a_package_with_directories(manifest: &str) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options =
+        zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    writer
+        .add_directory(".apm/".to_string(), options)
+        .expect("dir");
+    writer
+        .add_directory(".apm/skills/".to_string(), options)
+        .expect("dir");
+    writer
+        .add_directory(".apm/skills/hello/".to_string(), options)
+        .expect("dir");
+    with_entry(&mut writer, "apm.yml", manifest.as_bytes());
+    with_entry(&mut writer, ".apm/skills/hello/SKILL.md", VALID_SKILL_DOC);
+    with_entry(&mut writer, "README.md", b"# web-skills with dirs\n");
+    writer.finish().expect("the zip").into_inner()
+}
+
+/// A genuine package with a valid manifest and README, but NO Agent Skills
+/// under `.apm/skills/` (M3).
+fn a_package_without_skills(manifest: &str) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    with_entry(&mut writer, "apm.yml", manifest.as_bytes());
+    with_entry(&mut writer, "README.md", b"# no skills here\n");
+    writer.finish().expect("the zip").into_inner()
+}
+
+/// A package with a valid manifest and a custom `SKILL.md` body (for B4
+/// contract tests: empty, garbage, missing frontmatter).
+fn a_package_with_skill(manifest: &str, skill_body: &[u8]) -> Vec<u8> {
+    let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    with_entry(&mut writer, "apm.yml", manifest.as_bytes());
+    with_entry(&mut writer, ".apm/skills/hello/SKILL.md", skill_body);
+    writer.finish().expect("the zip").into_inner()
+}
+
+/// A package with a valid manifest and valid `SKILL.md`, plus a path
+/// traversal entry so rejection is guaranteed to be caused by traversal.
 fn a_package_with_traversal(manifest: &str) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     with_entry(&mut writer, "apm.yml", manifest.as_bytes());
-    with_entry(
-        &mut writer,
-        ".apm/skills/hello/SKILL.md",
-        b"---\nname: hello\n---\n",
-    );
+    with_entry(&mut writer, ".apm/skills/hello/SKILL.md", VALID_SKILL_DOC);
     with_entry(&mut writer, "../escape.yml", b"payload");
     writer.finish().expect("the zip").into_inner()
 }
@@ -345,8 +421,9 @@ fn a_package_without_a_valid_manifest_is_not_published() {
     let manifest = the_manifest("acme/web-skills", "1.0.0");
 
     // Each refusal is one the operator import names: the manifest missing,
-    // the identity or the version not matching, no skills, a traversal
-    // entry. The seeder refuses them all, and says so.
+    // the identity or the version not matching, genuinely no skills, a
+    // traversal entry, and empty/garbage SKILL.md documents (B4). The
+    // seeder refuses them all, and says so.
     let refusals: Vec<(&str, Vec<u8>)> = vec![
         ("sin-manifest", a_package("description: no manifest here\n")),
         (
@@ -357,7 +434,13 @@ fn a_package_without_a_valid_manifest_is_not_published() {
             "otra-version",
             a_package(&the_manifest("acme/web-skills", "9.9.9")),
         ),
-        ("sin-skills", a_package_with_traversal(&manifest)),
+        ("sin-skills", a_package_without_skills(&manifest)),
+        ("traversal", a_package_with_traversal(&manifest)),
+        ("skill-vacio", a_package_with_skill(&manifest, b"")),
+        (
+            "skill-basura",
+            a_package_with_skill(&manifest, b"\x00\x01\x02 binary garbage"),
+        ),
     ];
     for (case, bytes) in &refusals {
         let zip_path = root.join(format!("{case}.zip"));
@@ -469,6 +552,10 @@ fn the_surface_refuses_what_it_does_not_serve_and_says_what_is_accredited() {
         .iter()
         .find(|format| format["name"] == "apm")
         .expect("apm is declared");
+    assert_eq!(
+        apm["experimental"], true,
+        "apm format is explicitly marked experimental on /api/v1/capabilities: {apm}"
+    );
     let modes: Vec<&str> = apm["modes"]
         .as_array()
         .expect("the modes")
@@ -488,6 +575,10 @@ fn the_surface_refuses_what_it_does_not_serve_and_says_what_is_accredited() {
             .find(|operation| operation["mode"] == mode)
             .expect("the operation is declared");
         assert_eq!(operation["dialect"], "apm-registry", "{operation}");
+        assert_eq!(
+            operation["experimental"], true,
+            "every apm operation is marked experimental: {operation}"
+        );
         if mode == "hosted" {
             assert_eq!(operation["declarable"], true, "{operation}");
             assert_eq!(operation["served"], true, "{operation}");
@@ -495,6 +586,11 @@ fn the_surface_refuses_what_it_does_not_serve_and_says_what_is_accredited() {
             assert_eq!(
                 operation["accredited_with_native_client"], true,
                 "{operation}"
+            );
+            let note = operation["note"].as_str().expect("the experimental note");
+            assert!(
+                note.contains("experimental"),
+                "the hosted note states the experimental status: {note}"
             );
         } else {
             assert_eq!(operation["declarable"], false, "{operation}");
@@ -1223,6 +1319,369 @@ fn the_native_client_refuses_what_the_registry_refuses() {
         mismatched.contains(&digest),
         "the error names the digest it really got:\n{mismatched}"
     );
+
+    support::stop(&mut service);
+}
+
+/// Raw HTTP `PUT` wire contract:
+/// - missing / wrong Content-Type -> `415` problem+json;
+/// - invalid archives (no skills, empty/garbage SKILL.md, traversal) -> `422`
+///   problem+json with non-empty `extensions.errors[]`;
+/// - valid archive with `zip -r` directory entries (M5) and percent-encoded
+///   version `1.0.0%2Bbuild` (M4) -> `201` + downloadable at decoded selector;
+/// - idempotent retry with identical bytes -> `201` preserving original
+///   `published_at` (M1);
+/// - conflicting retry with different bytes -> `409` pre-CAS without
+///   mutating the published bytes (M1);
+/// - over-limit `Content-Length` -> `413` problem+json, never `422` (M2).
+#[test]
+fn raw_http_put_validates_enforces_immutability_idempotency_and_decodes_versions() {
+    let deployment = Deployment::new();
+    deployment.seed_apm(&[("skills", vec![])]);
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+    let alice = bearer(&support::token(FIRST_ACCOUNT, "alice"));
+
+    let valid = a_package_with_directories(&the_manifest("acme/web-skills", "1.0.0+build"));
+
+    // Missing Content-Type -> 415 problem+json.
+    let missing_ct = request(
+        port,
+        "PUT",
+        "/apm/skills/v1/packages/acme/web-skills/versions/1.0.0%2Bbuild",
+        Some(&alice),
+        &valid,
+    );
+    assert_eq!(
+        missing_ct.status, 415,
+        "missing Content-Type must be refused with 415"
+    );
+    assert_eq!(
+        missing_ct.headers.get("content-type").map(String::as_str),
+        Some("application/problem+json")
+    );
+
+    // Wrong Content-Type -> 415 problem+json.
+    let wrong_ct = request_with_content_type(
+        port,
+        "PUT",
+        "/apm/skills/v1/packages/acme/web-skills/versions/1.0.0%2Bbuild",
+        Some(&alice),
+        "application/json",
+        &valid,
+    );
+    assert_eq!(
+        wrong_ct.status, 415,
+        "application/json Content-Type must be refused with 415"
+    );
+
+    // Invalid archives -> 422 problem+json with `extensions.errors[]`.
+    let manifest = the_manifest("acme/web-skills", "1.0.0+build");
+    for (case, payload) in [
+        ("no-skills", a_package_without_skills(&manifest)),
+        ("empty-skill", a_package_with_skill(&manifest, b"")),
+        (
+            "garbage-skill",
+            a_package_with_skill(&manifest, b"\x00\x01\x02 garbage"),
+        ),
+        ("traversal", a_package_with_traversal(&manifest)),
+    ] {
+        let reply = request_with_content_type(
+            port,
+            "PUT",
+            "/apm/skills/v1/packages/acme/web-skills/versions/1.0.0%2Bbuild",
+            Some(&alice),
+            "application/zip",
+            &payload,
+        );
+        assert_eq!(
+            reply.status,
+            422,
+            "invalid case `{case}` must answer 422: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        assert_eq!(
+            reply.headers.get("content-type").map(String::as_str),
+            Some("application/problem+json")
+        );
+        let problem: serde_json::Value = serde_json::from_slice(&reply.body).expect("problem json");
+        let errors = problem["extensions"]["errors"]
+            .as_array()
+            .expect("extensions.errors[] present on 422");
+        assert!(
+            !errors.is_empty(),
+            "extensions.errors[] must be non-empty for `{case}`: {problem}"
+        );
+    }
+
+    // Over-limit Content-Length -> 413 Payload Too Large, never 422 (M2).
+    let oversize = (hodei_catalog::apm::MAX_ARCHIVE_BYTES + 1).to_string();
+    let too_large = request_with_headers(
+        port,
+        "PUT",
+        "/apm/skills/v1/packages/acme/web-skills/versions/1.0.0%2Bbuild",
+        Some(&alice),
+        &[
+            ("Content-Type", "application/zip"),
+            ("Content-Length", &oversize),
+        ],
+        b"",
+    );
+    assert_eq!(
+        too_large.status,
+        413,
+        "over-limit upload must answer 413 Payload Too Large: {}",
+        String::from_utf8_lossy(&too_large.body)
+    );
+    assert_eq!(
+        too_large.headers.get("content-type").map(String::as_str),
+        Some("application/problem+json")
+    );
+
+    // Valid publish with directory entries (M5) and percent-encoded `+`
+    // version `1.0.0%2Bbuild` (M4) -> 201 Created.
+    let first = request_with_content_type(
+        port,
+        "PUT",
+        "/apm/skills/v1/packages/acme/web-skills/versions/1.0.0%2Bbuild",
+        Some(&alice),
+        "application/zip",
+        &valid,
+    );
+    assert_eq!(
+        first.status,
+        201,
+        "valid PUT with dir entries and encoded version must answer 201: {}",
+        String::from_utf8_lossy(&first.body)
+    );
+    let first_doc: serde_json::Value = serde_json::from_slice(&first.body).expect("201 json");
+    assert_eq!(first_doc["package"], "acme/web-skills");
+    assert_eq!(first_doc["version"], "1.0.0+build");
+    assert_eq!(
+        first_doc["digest"],
+        format!("sha256:{}", sha256_hex(&valid))
+    );
+    assert_eq!(first_doc["size_bytes"], valid.len() as u64);
+    let original_published_at = first_doc["published_at"]
+        .as_str()
+        .expect("published_at")
+        .to_string();
+
+    // Download via the same percent-encoded version succeeds with exact bytes.
+    let download = request(
+        port,
+        "GET",
+        "/apm/skills/v1/packages/acme/web-skills/versions/1.0.0%2Bbuild/download",
+        Some(&alice),
+        b"",
+    );
+    assert_eq!(download.status, 200, "encoded version downloads cleanly");
+    assert_eq!(download.body, valid, "downloaded bytes match published zip");
+
+    // Idempotent retry after >1s with identical bytes -> 201 with the
+    // ORIGINAL `published_at` timestamp (M1, not a fresh `Utc::now()`).
+    std::thread::sleep(Duration::from_millis(1200));
+    let retry = request_with_content_type(
+        port,
+        "PUT",
+        "/apm/skills/v1/packages/acme/web-skills/versions/1.0.0%2Bbuild",
+        Some(&alice),
+        "application/zip",
+        &valid,
+    );
+    assert_eq!(retry.status, 201, "idempotent same-bytes retry answers 201");
+    let retry_doc: serde_json::Value = serde_json::from_slice(&retry.body).expect("retry json");
+    assert_eq!(
+        retry_doc["published_at"].as_str(),
+        Some(original_published_at.as_str()),
+        "idempotent retry must preserve the original published_at timestamp"
+    );
+
+    // Different bytes for the same version -> 409 Conflict (immutability),
+    // and original bytes remain untouched.
+    let different = a_package(&manifest);
+    assert_ne!(different, valid, "different zip bytes");
+    let conflict = request_with_content_type(
+        port,
+        "PUT",
+        "/apm/skills/v1/packages/acme/web-skills/versions/1.0.0%2Bbuild",
+        Some(&alice),
+        "application/zip",
+        &different,
+    );
+    assert_eq!(
+        conflict.status, 409,
+        "republishing same version with different bytes must answer 409"
+    );
+    assert_eq!(
+        conflict.headers.get("content-type").map(String::as_str),
+        Some("application/problem+json")
+    );
+    let after_conflict = request(
+        port,
+        "GET",
+        "/apm/skills/v1/packages/acme/web-skills/versions/1.0.0%2Bbuild/download",
+        Some(&alice),
+        b"",
+    );
+    assert_eq!(after_conflict.status, 200);
+    assert_eq!(
+        after_conflict.body, valid,
+        "original published bytes must be unchanged after 409"
+    );
+
+    support::stop(&mut service);
+}
+
+/// Proxy and group refusals + Cedar-before-mode defense (B5 + M3):
+/// - unauthorized caller (`carol`) on `apm` proxy/group gets `403` on GET,
+///   HEAD and PUT (Cedar runs BEFORE mode check — no mode oracle);
+/// - authorized caller (`alice`) on `apm` proxy/group gets `404` on GET
+///   (unsupported mode) and `405` on PUT (no client writes);
+/// - catalog creation API refuses `format: "apm"` with `mode: "proxy"` or
+///   `mode: "group"` with `400`.
+#[test]
+fn proxy_and_group_refusals_and_cedar_before_mode_oracle_defense() {
+    let deployment = Deployment::new();
+    deployment.seed_apm(&[("skills-hosted", vec![])]);
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "skills-proxy",
+        "format": "apm",
+        "proxy": {
+            "upstream": {
+                "id": "upstream-skills",
+                "url": "https://upstream.example.invalid/",
+                "scopes": ["/"]
+            }
+        }
+    })]);
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": "skills-group",
+        "format": "apm",
+        "members": ["skills-hosted"]
+    })]);
+
+    // Policy: alice may download, upload and create repositories; carol has
+    // NO permissions at all.
+    deployment.write_policy(&format!(
+        "permit(principal == Iam::User::\"hrn:hodei:iam::{FIRST_ACCOUNT}:User/alice\", action == Artifacts::Action::\"DownloadAsset\", resource);\n\
+         permit(principal == Iam::User::\"hrn:hodei:iam::{FIRST_ACCOUNT}:User/alice\", action == Artifacts::Action::\"UploadAsset\", resource);\n\
+         permit(principal == Iam::User::\"hrn:hodei:iam::{FIRST_ACCOUNT}:User/alice\", action == Artifacts::Action::\"CreateRepository\", resource);\n"
+    ));
+
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+    let alice = bearer(&support::token(FIRST_ACCOUNT, "alice"));
+    let carol = bearer(&support::token(FIRST_ACCOUNT, "carol"));
+    let valid = a_package(&the_manifest("acme/web-skills", "1.0.0"));
+
+    // B5: unauthorized carol gets 403 on proxy and group for GET, HEAD and
+    // PUT — never 404/405, so she cannot probe repository mode.
+    for repo in ["skills-proxy", "skills-group"] {
+        for (method, path) in [
+            (
+                "GET",
+                format!("/apm/{repo}/v1/packages/acme/web-skills/versions"),
+            ),
+            (
+                "HEAD",
+                format!("/apm/{repo}/v1/packages/acme/web-skills/versions/1.0.0/download"),
+            ),
+        ] {
+            let reply = request(port, method, &path, Some(&carol), b"");
+            assert_eq!(
+                reply.status,
+                403,
+                "carol {method} on `{repo}` must answer 403 (Cedar before mode), got {}: {}",
+                reply.status,
+                String::from_utf8_lossy(&reply.body)
+            );
+            assert_eq!(
+                reply.headers.get("content-type").map(String::as_str),
+                Some("application/problem+json")
+            );
+        }
+
+        let put_denied = request_with_content_type(
+            port,
+            "PUT",
+            &format!("/apm/{repo}/v1/packages/acme/web-skills/versions/1.0.0"),
+            Some(&carol),
+            "application/zip",
+            &valid,
+        );
+        assert_eq!(
+            put_denied.status, 403,
+            "carol PUT on `{repo}` must answer 403"
+        );
+
+        // Authorized alice sees 404 on GET (unserved modality) and 405 on
+        // PUT (repository kind does not accept client writes).
+        let get_unsupported = request(
+            port,
+            "GET",
+            &format!("/apm/{repo}/v1/packages/acme/web-skills/versions"),
+            Some(&alice),
+            b"",
+        );
+        assert_eq!(
+            get_unsupported.status, 404,
+            "alice GET on `{repo}` must answer 404"
+        );
+        assert_eq!(
+            get_unsupported
+                .headers
+                .get("content-type")
+                .map(String::as_str),
+            Some("application/problem+json")
+        );
+
+        let put_refused = request_with_content_type(
+            port,
+            "PUT",
+            &format!("/apm/{repo}/v1/packages/acme/web-skills/versions/1.0.0"),
+            Some(&alice),
+            "application/zip",
+            &valid,
+        );
+        assert_eq!(
+            put_refused.status, 405,
+            "alice PUT on `{repo}` must answer 405"
+        );
+        assert_eq!(
+            put_refused.headers.get("content-type").map(String::as_str),
+            Some("application/problem+json")
+        );
+    }
+
+    // Creation API refuses `apm` with `proxy` or `group` (400).
+    for (name, mode) in [("new-apm-proxy", "proxy"), ("new-apm-group", "group")] {
+        let body = serde_json::json!({
+            "name": name,
+            "format": "apm",
+            "mode": mode,
+        })
+        .to_string();
+        let reply = request_with_content_type(
+            port,
+            "POST",
+            "/api/v1/catalog/repositories",
+            Some(&alice),
+            "application/json",
+            body.as_bytes(),
+        );
+        assert_eq!(
+            reply.status,
+            400,
+            "creating apm {mode} repository must be refused with 400: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        let text = String::from_utf8_lossy(&reply.body);
+        assert!(
+            text.contains("does not serve") && text.contains(mode),
+            "400 refusal must cite unsupported modality `{mode}`: {text}"
+        );
+    }
 
     support::stop(&mut service);
 }

@@ -400,7 +400,7 @@ pipeline {
                 // ahora sembradas por el catalogo real de Dgraph (tests/support/
                 // graph_profile.rs, graph_risk.rs). Hugging Face y formatos
                 // (siembra de repositorios y publicaciones), el dialecto APM
-                // alojado y sembrado por el operador (HSP-371, protocolo puro),
+                // alojado con protocolo y cliente nativo (HSP-371),
                 // readiness con el alpha
                 // cortado en caliente (HSP-237), marcas de las politicas IAM, las
                 // consultas de investigacion y la frescura del ledger, y los hechos

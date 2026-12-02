@@ -696,8 +696,11 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         (RepositoryFormat::Helm, _) => {
             "classic helm chart index repositories are not served: charts ride on the OCI surface (oci / hsp121_helm_oci)"
         }
+        (RepositoryFormat::Apm, RepositoryMode::Hosted) => {
+            "experimental format: APM Registry HTTP API v1 hosted skills distribution; protocol and client behavior may evolve before GA"
+        }
         (RepositoryFormat::Apm, RepositoryMode::Proxy | RepositoryMode::Group) => {
-            "apm serves hosted only; proxy and group wait for real-client validation"
+            "experimental format: apm serves hosted only; proxy and group wait for real-client validation"
         }
         _ => "",
     }

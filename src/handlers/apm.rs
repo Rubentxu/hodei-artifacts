@@ -57,8 +57,8 @@ use std::sync::Arc;
 
 use super::raw::{
     RawApiError, Resolved, apply_cache_headers, apply_common_headers, the_admission_error,
-    the_catalog, the_content_store, the_decision, the_publication_error, the_repository_in,
-    the_resolved_asset, write_the_content,
+    the_blob_error, the_catalog, the_content_store, the_current_asset, the_decision,
+    the_publication_error, the_repository_in, the_resolved_asset, write_the_content,
 };
 use crate::app_state::AppState;
 use crate::handlers::{bearer_token, correlation_id};
@@ -66,22 +66,20 @@ use crate::publication::{
     ImmutableAssetPublication, PublicationError, PublicationPorts, WriteGateError, authorize_write,
     publish_immutable,
 };
+use crate::upload_budget::UploadBudgetRefusal;
 
 /// The chunk the CAS delivers per read: the same size the other
 /// dialects stream with, and the one that keeps the server's RSS
 /// bounded while the client writes the archive to disk.
 const THE_CHUNK: u64 = 64 * 1024;
 
-/// The transport slack over the archive limit: the declared length a
-/// client may exceed by (framing), never the archive limit itself, which
-/// `verify_package` enforces on the bytes.
-const THE_SLACK: usize = 64 * 1024;
-
 /// What happens to a request that cannot be served.
 #[derive(Debug)]
 pub enum Failure {
     /// An error from the shared surface.
     Raw(RawApiError),
+    /// Refusal from the global upload memory/concurrency budget.
+    Budget(UploadBudgetRefusal),
     /// A status, a problem `title` and a `detail`.
     Problem(StatusCode, &'static str, String),
     /// A publish the fail-closed validation refused: `422` with the
@@ -92,6 +90,12 @@ pub enum Failure {
 impl From<RawApiError> for Failure {
     fn from(error: RawApiError) -> Self {
         Self::Raw(error)
+    }
+}
+
+impl From<UploadBudgetRefusal> for Failure {
+    fn from(error: UploadBudgetRefusal) -> Self {
+        Self::Budget(error)
     }
 }
 
@@ -112,10 +116,26 @@ impl From<PublicationError> for Failure {
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
+        let mut retry_after: Option<u64> = None;
         let (status, title, detail, errors) = match self {
             Self::Raw(error) => {
                 let (status, message) = error.the_verdict();
                 (status, the_title_of(status), message, Vec::new())
+            }
+            Self::Budget(UploadBudgetRefusal::ExceedsBudget) => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload too large",
+                UploadBudgetRefusal::ExceedsBudget.to_string(),
+                Vec::new(),
+            ),
+            Self::Budget(UploadBudgetRefusal::Saturated { retry_after_secs }) => {
+                retry_after = Some(retry_after_secs);
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    UploadBudgetRefusal::Saturated { retry_after_secs }.to_string(),
+                    Vec::new(),
+                )
             }
             Self::Problem(status, title, detail) => (status, title, detail, Vec::new()),
             Self::Validation(errors) => (
@@ -143,6 +163,11 @@ impl IntoResponse for Failure {
                 .headers_mut()
                 .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
         }
+        if let Some(secs) = retry_after
+            && let Ok(value) = HeaderValue::from_str(&secs.to_string())
+        {
+            response.headers_mut().insert(header::RETRY_AFTER, value);
+        }
         response
     }
 }
@@ -155,6 +180,10 @@ fn the_title_of(status: StatusCode) -> &'static str {
         StatusCode::FORBIDDEN => "forbidden",
         StatusCode::NOT_FOUND => "not found",
         StatusCode::METHOD_NOT_ALLOWED => "method not allowed",
+        StatusCode::CONFLICT => "conflict",
+        StatusCode::PAYLOAD_TOO_LARGE => "payload too large",
+        StatusCode::UNSUPPORTED_MEDIA_TYPE => "unsupported media type",
+        StatusCode::TOO_MANY_REQUESTS => "too many requests",
         StatusCode::UNAVAILABLE_FOR_LEGAL_REASONS => "unavailable",
         StatusCode::SERVICE_UNAVAILABLE => "unavailable",
         StatusCode::INTERNAL_SERVER_ERROR => "internal",
@@ -209,18 +238,21 @@ pub async fn handle(
             let repository =
                 the_repository_in(&state, &context, &repository_key, &[RepositoryFormat::Apm])
                     .await?;
-            // The mode served is hosted: the dialect's proxy and group are
-            // behaviors this release has not verified against the native
-            // client, and they are not declared.
-            if repository.mode != RepositoryMode::Hosted {
-                return Err(Failure::the_absence());
-            }
+            // Cedar decides BEFORE the mode check so an unauthorized caller
+            // always receives `403` and cannot probe whether a repository is
+            // hosted, proxy or group (no mode oracle).
             the_decision(
                 &state,
                 &context,
                 crate::actions::download_asset(),
                 &repository,
             )?;
+            // The mode served is hosted: the dialect's proxy and group are
+            // behaviors this release has not verified against the native
+            // client, and they are not declared.
+            if repository.mode != RepositoryMode::Hosted {
+                return Err(Failure::the_absence());
+            }
             match route {
                 Route::Versions(package) => {
                     the_versions(&state, &context, &repository, &package, &correlation).await
@@ -261,8 +293,7 @@ pub async fn handle(
                 &state,
                 &context,
                 &repository,
-                &package,
-                &version,
+                (&package, &version),
                 headers,
                 body,
                 &correlation,
@@ -293,16 +324,15 @@ async fn the_publish(
     state: &AppState,
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,
-    package: &PackageRef,
-    version: &str,
+    (package, version): (&PackageRef, &str),
     headers: HeaderMap,
     body: Body,
     correlation: &str,
 ) -> Result<Response, Failure> {
     let write = authorize_write(state, context, repository).map_err(Failure::from)?;
 
-    // The archive travels as a zip: a content type that says otherwise is
-    // not the body the caller thinks it is.
+    // The archive travels as a zip: a missing, non-ASCII, or wrong content
+    // type is refused before any bytes are buffered.
     if let Some(wrong) = the_wrong_content_type(&headers) {
         return Err(Failure::the_problem(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -310,62 +340,144 @@ async fn the_publish(
             &wrong,
         ));
     }
-    let bytes = axum::body::to_bytes(body, apm::MAX_ARCHIVE_BYTES + THE_SLACK)
+
+    // Align the effective payload limit with the upload budget, server limit
+    // and the dialect's 50 MiB cap, and acquire a global memory/concurrency
+    // lease before buffering the archive.
+    let archive_limit = state
+        .upload_budget
+        .max_payload_bytes()
+        .min(apm::MAX_ARCHIVE_BYTES)
+        .min(state.max_body_size);
+    let content_length = declared_content_length(&headers);
+    if let Some(length) = content_length
+        && length > archive_limit
+    {
+        return Err(Failure::Raw(RawApiError::PayloadTooLarge));
+    }
+    let needed = match content_length {
+        Some(length) => length,
+        None => archive_limit.min(state.upload_budget.max_in_flight_bytes()),
+    };
+    let mut lease = state.upload_budget.acquire(needed).await?;
+    let read_limit = archive_limit.min(lease.reserved_bytes());
+    let bytes = axum::body::to_bytes(body, read_limit)
         .await
         .map_err(|_| Failure::Raw(RawApiError::PayloadTooLarge))?;
+    if content_length.is_none() {
+        let excess = lease.reserved_bytes().saturating_sub(bytes.len());
+        lease.release_bytes(excess);
+    }
+    if bytes.len() > archive_limit {
+        return Err(Failure::Raw(RawApiError::PayloadTooLarge));
+    }
 
     // The fail-closed validation of the v1 reference: the archive is a
     // ZIP within the limits, carries `apm.yml` naming exactly the identity
     // and the version the URL names, hosts at least one Agent Skill, and
-    // every entry is a safe relative path and a regular file. The reasons
-    // travel in `extensions.errors[]`, and nothing is published.
+    // every entry is a safe relative path and a regular file. Oversize
+    // archives always answer `413`; validation failures travel as `422`
+    // with reasons in `extensions.errors[]`, and nothing is published.
     if let Err(error) = apm::verify_package(&bytes, package, version) {
-        return Err(Failure::Validation(vec![error.to_string()]));
+        return match error {
+            apm::PackageError::TooLarge => Err(Failure::Raw(RawApiError::PayloadTooLarge)),
+            other => Err(Failure::Validation(vec![other.to_string()])),
+        };
     }
 
-    // The bytes go into the CAS with the account quota charged on the
-    // write, and the publication rides the shared immutable seam.
-    let (digest, length) = write_the_content(
-        state,
-        write.account(),
-        Body::from(bytes.to_vec()),
-        None,
-        None,
-    )
-    .await?;
-    let ports = PublicationPorts::from_state(state).map_err(Failure::from)?;
-    publish_immutable(
-        &ports,
-        &write,
-        ImmutableAssetPublication {
-            asset_path: package.asset_path(version),
-            coordinates: PackageCoordinates {
-                package_name: package.id(),
-                package_version: version.to_string(),
-            },
-            digest: digest.clone(),
-            size_bytes: length,
-            correlation_id: correlation.to_string(),
-        },
-    )
-    .await
-    .map_err(|error| match error {
-        PublicationError::Conflict => Failure::the_problem(
-            StatusCode::CONFLICT,
-            "conflict",
-            &format!(
-                "Version '{version}' of {} already exists and versions are immutable",
-                package.id()
-            ),
-        ),
-        other => other.into(),
-    })?;
+    // Pre-check version existence BEFORE touching CAS or account quota:
+    // - A conflicting version (different digest or size) is refused with
+    //   `409` without leaving an orphan blob behind or charging quota.
+    // - An idempotent retry with identical bytes whose blob is already in
+    //   CAS returns `201` with the original `published_at` without
+    //   rewriting CAS or double-charging quota.
+    let asset_path = package.asset_path(version);
+    let candidate_digest = ContentDigest::of_bytes(&bytes);
+    let candidate_len = bytes.len() as u64;
+    let existing = the_current_asset(state, write.context(), write.repo_key(), &asset_path).await?;
+    let (digest, length, published_at) = match existing {
+        Some(existing)
+            if existing.digest != candidate_digest || existing.size_bytes != candidate_len =>
+        {
+            return Err(Failure::the_problem(
+                StatusCode::CONFLICT,
+                "conflict",
+                &format!(
+                    "Version '{version}' of {} already exists and versions are immutable",
+                    package.id()
+                ),
+            ));
+        }
+        Some(existing) => {
+            let store = the_content_store(state)?;
+            let blob_present = store
+                .exists(&candidate_digest)
+                .await
+                .map_err(|error| Failure::from(the_blob_error(&error)))?;
+            if !blob_present {
+                let (written_digest, written_len) =
+                    write_the_content(state, write.account(), Body::from(bytes), None, None)
+                        .await?;
+                drop(lease);
+                (written_digest, written_len, existing.updated_at)
+            } else {
+                drop(lease);
+                (existing.digest, existing.size_bytes, existing.updated_at)
+            }
+        }
+        None => {
+            // Pass `Bytes` straight into `Body::from(bytes)` without an
+            // extra copy; drop the memory lease once the buffer is handed
+            // off and persisted in CAS.
+            let (digest, length) =
+                write_the_content(state, write.account(), Body::from(bytes), None, None).await?;
+            drop(lease);
+            let ports = PublicationPorts::from_state(state).map_err(Failure::from)?;
+            publish_immutable(
+                &ports,
+                &write,
+                ImmutableAssetPublication {
+                    asset_path: asset_path.clone(),
+                    coordinates: PackageCoordinates {
+                        package_name: package.id(),
+                        package_version: version.to_string(),
+                    },
+                    digest: digest.clone(),
+                    size_bytes: length,
+                    correlation_id: correlation.to_string(),
+                },
+            )
+            .await
+            .map_err(|error| match error {
+                PublicationError::Conflict => Failure::the_problem(
+                    StatusCode::CONFLICT,
+                    "conflict",
+                    &format!(
+                        "Version '{version}' of {} already exists and versions are immutable",
+                        package.id()
+                    ),
+                ),
+                other => other.into(),
+            })?;
+            // Read back the stored record's `updated_at` so the `201`
+            // response's `published_at` matches `GET .../versions` and any
+            // subsequent idempotent retry.
+            let stored_at =
+                the_current_asset(state, write.context(), write.repo_key(), &asset_path)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map(|record| record.updated_at)
+                    .unwrap_or_else(chrono::Utc::now);
+            (digest, length, stored_at)
+        }
+    };
 
     let document = json!({
         "package": package.id(),
         "version": version,
         "digest": apm::the_digest_id(&digest.value),
-        "published_at": apm::the_timestamp(chrono::Utc::now()),
+        "published_at": apm::the_timestamp(published_at),
         "size_bytes": length,
     });
     let mut response = (StatusCode::CREATED, axum::Json(document)).into_response();
@@ -373,16 +485,31 @@ async fn the_publish(
     Ok(response)
 }
 
-/// Whether the request's content type is not one the publish accepts:
-/// `application/zip` and the honest `application/octet-stream` are, a
-/// form or a JSON body is not.
-fn the_wrong_content_type(headers: &HeaderMap) -> Option<String> {
-    let declared = headers
-        .get(header::CONTENT_TYPE)?
+/// Parses a declared `Content-Length` header if present and valid.
+fn declared_content_length(headers: &HeaderMap) -> Option<usize> {
+    headers
+        .get(header::CONTENT_LENGTH)?
         .to_str()
         .ok()?
+        .trim()
+        .parse::<usize>()
+        .ok()
+}
+
+/// Whether the request's content type is missing, invalid ASCII, or not one
+/// the publish accepts (`application/zip`, `application/octet-stream`,
+/// `application/x-zip-compressed`).
+fn the_wrong_content_type(headers: &HeaderMap) -> Option<String> {
+    let Some(raw) = headers.get(header::CONTENT_TYPE) else {
+        return Some("the archive must declare Content-Type: application/zip".to_string());
+    };
+    let Ok(text) = raw.to_str() else {
+        return Some("the Content-Type header is not valid ASCII".to_string());
+    };
+    let declared = text
         .split(';')
-        .next()?
+        .next()
+        .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
     match declared.as_str() {
@@ -444,19 +571,36 @@ async fn the_versions(
     package: &PackageRef,
     correlation: &str,
 ) -> Result<Response, Failure> {
-    let records = assets_under(state, context, repository, &package.asset_prefix()).await?;
-    let mut versions: Vec<VersionEntry> = records
+    let prefix = package.asset_prefix();
+    let (reader, _) = the_catalog(state)?;
+    let records = reader
+        .assets_under(context.account().as_str(), &repository.repo_key, &prefix)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    // Filter to flat `.zip` version assets with a valid sha256 BEFORE
+    // calling `the_admitted`, so nested sub-owner assets that will be
+    // discarded never trigger needless trust-ledger calls.
+    let candidates: Vec<AssetRecord> = records
+        .into_iter()
+        .filter(|record| {
+            PackageRef::the_version_of(&record.asset_path, &prefix).is_some()
+                && apm::valid_sha256(&record.digest.value)
+        })
+        .collect();
+    let admitted =
+        super::raw::the_admitted(state, context.account().as_str(), repository, candidates)
+            .await
+            .map_err(Failure::from)?;
+    let mut versions: Vec<VersionEntry> = admitted
         .iter()
         .filter_map(|record| {
-            let version = PackageRef::the_version_of(&record.asset_path, &package.asset_prefix())?;
-            Some((version, record))
-        })
-        .filter(|(_, record)| apm::valid_sha256(&record.digest.value))
-        .map(|(version, record)| VersionEntry {
-            version,
-            digest_hex: record.digest.value.clone(),
-            published_at: apm::the_timestamp(record.updated_at),
-            size_bytes: record.size_bytes,
+            let version = PackageRef::the_version_of(&record.asset_path, &prefix)?;
+            Some(VersionEntry {
+                version,
+                digest_hex: record.digest.value.clone(),
+                published_at: apm::the_timestamp(record.updated_at),
+                size_bytes: record.size_bytes,
+            })
         })
         .collect();
     versions.sort_by(|left, right| left.version.cmp(&right.version));
@@ -565,31 +709,6 @@ fn the_digest_header(hex: &str) -> Option<String> {
     ))
 }
 
-/// The listing under a prefix, in the principal's account.
-async fn assets_under(
-    state: &AppState,
-    context: &VerifiedContext,
-    repository: &RepositoryDescriptor,
-    prefix: &str,
-) -> Result<Vec<AssetRecord>, Failure> {
-    let (reader, _) = the_catalog(state)?;
-    // A scan stops at the segment boundary: `c` must not match `c2`.
-    let prefix = if prefix.ends_with('/') {
-        prefix.to_string()
-    } else {
-        format!("{prefix}/")
-    };
-    let records = reader
-        .assets_under(context.account().as_str(), &repository.repo_key, &prefix)
-        .await
-        .map_err(|error| Failure::from(the_publication_error(&error)))?;
-    // A listing exposes digests and existence: what the channel does not
-    // admit is not in it.
-    super::raw::the_admitted(state, context.account().as_str(), repository, records)
-        .await
-        .map_err(Failure::from)
-}
-
 /// The archive bytes as a streaming body: CAS chunks that
 /// go out as they arrive.
 fn the_streamed_body(store: Arc<dyn BlobStore>, digest: ContentDigest, size: u64) -> Body {
@@ -614,4 +733,86 @@ fn the_streamed_body(store: Arc<dyn BlobStore>, digest: ContentDigest, size: u64
         },
     );
     Body::from_stream(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn content_type_must_be_present_ascii_and_zip_compatible() {
+        // Missing Content-Type is refused (415).
+        let empty = HeaderMap::new();
+        assert!(
+            the_wrong_content_type(&empty).is_some(),
+            "missing Content-Type must be rejected"
+        );
+
+        // Non-ASCII Content-Type is refused.
+        let mut non_ascii = HeaderMap::new();
+        non_ascii.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_bytes(b"application/\xffzip").expect("raw header"),
+        );
+        assert!(
+            the_wrong_content_type(&non_ascii).is_some(),
+            "non-ASCII Content-Type must be rejected"
+        );
+
+        // Wrong media type is refused.
+        let mut wrong = HeaderMap::new();
+        wrong.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        assert!(the_wrong_content_type(&wrong).is_some());
+
+        // Accepted zip content types (with or without parameters) pass.
+        for accepted in [
+            "application/zip",
+            "application/octet-stream",
+            "application/x-zip-compressed",
+            "application/zip; charset=binary",
+        ] {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(accepted));
+            assert!(
+                the_wrong_content_type(&headers).is_none(),
+                "{accepted} should be accepted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn budget_refusals_answer_problem_json_413_and_503_with_retry_after() {
+        let exceeds = Failure::from(UploadBudgetRefusal::ExceedsBudget).into_response();
+        assert_eq!(exceeds.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert_eq!(
+            exceeds
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
+
+        let saturated = Failure::from(UploadBudgetRefusal::Saturated {
+            retry_after_secs: 7,
+        })
+        .into_response();
+        assert_eq!(saturated.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            saturated
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok()),
+            Some("7")
+        );
+        assert_eq!(
+            saturated
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/problem+json")
+        );
+    }
 }

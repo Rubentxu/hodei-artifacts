@@ -267,6 +267,15 @@ impl RepositoryFormat {
         self.serves_modes().contains(mode)
     }
 
+    /// Whether this format is marked experimental in this release.
+    ///
+    /// Experimental formats are advertised with `experimental: true` on
+    /// `/api/v1/capabilities` so operators and console UIs clearly distinguish
+    /// evolving wire dialects (such as APM Registry HTTP API v1) from GA ones.
+    pub const fn is_experimental(self) -> bool {
+        matches!(self, Self::Apm)
+    }
+
     /// The protocol dialect that this `(format, mode)` combination speaks in
     /// this release.
     ///

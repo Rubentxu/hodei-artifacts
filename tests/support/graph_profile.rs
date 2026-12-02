@@ -543,9 +543,9 @@ pub async fn seed_hf(tenant: &GraphTenant, cas: &str, repositories: &[serde_json
 /// through the real catalog store — but only after the fail-closed validation
 /// of the dialect (`hodei_catalog::apm::verify_package`): a package whose
 /// `apm.yml` does not name the identity and the version, or whose layout is
-/// not one of Agent Skills, is **not published**. The dialect declares no
-/// write path in this release, so the content enters by seeding, as an
-/// operator import would.
+/// not one of Agent Skills, is **not published**. The hosted surface also
+/// serves client `PUT` writes through the same validation contract; seeding
+/// exercises operator-side imports.
 pub async fn seed_apm(tenant: &GraphTenant, cas: &str, repositories: &[serde_json::Value]) {
     use hodei_catalog::apm::{PackageRef, verify_package};
     use hodei_catalog::{PackageCoordinates, Publication};
@@ -633,7 +633,7 @@ pub async fn seed_groups(tenant: &GraphTenant, groups: &[serde_json::Value]) {
         }
         config.config_settings = settings;
         let format = match group["format"].as_str() {
-            Some(name @ ("npm" | "maven2" | "pypi" | "go" | "nuget" | "oci" | "rpm")) => {
+            Some(name @ ("npm" | "maven2" | "pypi" | "go" | "nuget" | "oci" | "rpm" | "apm")) => {
                 format_of(Some(name))
             }
             _ => RepositoryFormat::Raw,

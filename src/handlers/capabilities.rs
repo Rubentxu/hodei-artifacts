@@ -134,6 +134,10 @@ pub struct ModeCapability {
     pub accreditation: &'static str,
     /// Explicit flag indicating accreditation with a real native CLI client.
     pub accredited_with_native_client: bool,
+    /// Explicit flag indicating that this `(format, mode)` is experimental
+    /// (omitted when false so stable entries stay compact).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub experimental: bool,
     /// Deployment capability keys required by this operation, when any.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub requires: Vec<&'static str>,
@@ -329,6 +333,10 @@ fn cell_conformance(
 pub struct FormatCapability {
     /// The name of the format, the one that goes on the wire.
     pub name: &'static str,
+    /// Explicit flag indicating that this format is experimental in this
+    /// release (omitted when false so stable formats stay compact).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub experimental: bool,
     /// The modalities that **this deployment** currently serves and allows
     /// creating (preserved for backward compatibility with existing clients).
     pub modes: Vec<&'static str>,
@@ -498,6 +506,7 @@ fn mode_capability(
         served,
         accreditation: cell.status.wire_str(),
         accredited_with_native_client: cell.status.is_native_client_accredited(),
+        experimental: format.is_experimental(),
         requires: required_deployment_features(format, mode),
         unavailable_reason,
         note,
@@ -577,6 +586,7 @@ pub(crate) fn capabilities_for_wiring(
                 .collect();
             (!modes.is_empty()).then_some(FormatCapability {
                 name: format.as_str(),
+                experimental: format.is_experimental(),
                 modes,
                 operations,
             })
@@ -597,6 +607,7 @@ pub(crate) fn capabilities_for_wiring(
                 .collect();
             FormatCapability {
                 name: format.as_str(),
+                experimental: format.is_experimental(),
                 modes,
                 operations,
             }
@@ -1155,5 +1166,53 @@ mod tests {
             .expect("the proxy block exists");
         assert!(!proxy_block.verified);
         assert_eq!(proxy_block.status, "unverified");
+    }
+
+    #[test]
+    fn apm_carries_experimental_flag_and_note_while_stable_formats_omit_it() {
+        let caps = capabilities_for_wiring(full_wiring(), None, None);
+        let serialized = serde_json::to_value(&caps).expect("capabilities serialize");
+
+        let apm_served = serialized["formats"]
+            .as_array()
+            .expect("formats array")
+            .iter()
+            .find(|entry| entry["name"] == "apm")
+            .expect("apm is in served formats");
+        assert_eq!(apm_served["experimental"], Value::Bool(true));
+        let apm_hosted = apm_served["operations"]
+            .as_array()
+            .expect("operations array")
+            .iter()
+            .find(|op| op["mode"] == "hosted")
+            .expect("apm hosted op");
+        assert_eq!(apm_hosted["experimental"], Value::Bool(true));
+        assert!(
+            apm_hosted["note"]
+                .as_str()
+                .is_some_and(|note| note.contains("experimental")),
+            "apm hosted carries an experimental note: {apm_hosted}"
+        );
+
+        let raw_served = serialized["formats"]
+            .as_array()
+            .expect("formats array")
+            .iter()
+            .find(|entry| entry["name"] == "raw")
+            .expect("raw is in served formats");
+        assert!(
+            raw_served.get("experimental").is_none(),
+            "stable formats omit experimental: {raw_served}"
+        );
+        let raw_hosted = raw_served["operations"]
+            .as_array()
+            .expect("operations array")
+            .iter()
+            .find(|op| op["mode"] == "hosted")
+            .expect("raw hosted op");
+        assert!(
+            raw_hosted.get("experimental").is_none(),
+            "stable operations omit experimental: {raw_hosted}"
+        );
     }
 }

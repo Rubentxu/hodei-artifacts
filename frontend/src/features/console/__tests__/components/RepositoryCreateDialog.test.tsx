@@ -540,4 +540,48 @@ describe('RepositoryCreateDialog', () => {
     expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
     expect(onCreate).not.toHaveBeenCalled();
   });
+
+  it('marks experimental formats and displays their experimental note', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get('/api/v1/capabilities', () =>
+        HttpResponse.json({
+          formats: [
+            {
+              name: 'apm',
+              experimental: true,
+              modes: ['hosted'],
+              operations: [
+                {
+                  mode: 'hosted',
+                  dialect: 'apm-registry',
+                  declarable: true,
+                  served: true,
+                  accreditation: 'native_client',
+                  accredited_with_native_client: true,
+                  experimental: true,
+                  note: 'experimental format: APM Registry HTTP API v1 hosted skills distribution; protocol and client behavior may evolve before GA',
+                },
+              ],
+            },
+          ],
+          deployment: {
+            repository_creation: { available: true },
+          },
+        })
+      )
+    );
+
+    render(<RepositoryCreateDialog open onClose={() => {}} />);
+
+    await screen.findByRole('option', { name: 'APM (Experimental)' });
+    await user.selectOptions(screen.getByRole('combobox'), 'apm');
+
+    expect(screen.getByText(/apm-registry · Experimental/)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /experimental format: APM Registry HTTP API v1 hosted skills distribution/
+      )
+    ).toBeInTheDocument();
+  });
 });

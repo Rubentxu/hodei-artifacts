@@ -617,7 +617,7 @@ fn raw_routes(app_state: AppState) -> Router {
                 .layer(axum::extract::DefaultBodyLimit::max(
                     app_state
                         .max_body_size
-                        .saturating_add(MULTIPART_ENVELOPE_SLACK),
+                        .min(hodei_catalog::apm::MAX_ARCHIVE_BYTES),
                 )),
         )
         // The NuGet v3 surface: the service index, the flat container,
