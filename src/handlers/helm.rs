@@ -781,36 +781,51 @@ impl ChartMeta {
 
 /// The bytes of the `Chart.yaml` member of a chart archive.
 ///
-/// The interpretation of the archive belongs to the [`tar`] crate, not to
-/// this module: the threat model is what a real extractor — the Go
-/// `archive/tar` inside `helm` — reads out of the bytes, and the crate is
-/// the authority here that implements ustar/PAX/GNU semantics closest to
-/// it. This module adds the **security policy** on top of the crate's
-/// output, and the policy is strictly narrower than any extractor:
+/// The interpretation of the archive belongs to the [`tar`] crate, and the
+/// walk reads it in **raw mode**: every record of the archive — the PAX and
+/// GNU extended ones included — surfaces as its own entry, so nothing is
+/// ever silently consumed and re-applied behind this policy's back. On
+/// that stream the policy is strictly narrower than any extractor:
 ///
-/// - any entry that is not a regular file is refused (links, directories,
-///   devices: none of them belongs to a chart, and a link is an escape
-///   channel);
-/// - any entry carrying PAX extensions is refused. This is a **decision,
-///   not an accident**: real `helm package` emits PAX records for
-///   non-ASCII or long file names, and such charts are refused by this
-///   policy (fail-closed; repackage with plain-ASCII short names);
-/// - STAR-format headers (the `tar\0` stamp after the header) are refused:
-///   where STAR keeps access times, plain ustar keeps the name prefix, and
-///   a reader that disagrees with the extractor about which one applies is
-///   a reader that can be walked around;
-/// - names with a backslash, a control character, a trailing slash or no
-///   UTF-8 are refused; absolute paths and `..` components are a traversal
-///   after the crate's own canonicalization;
+/// - every record must be a **plain ustar regular file**: `as_ustar()` has
+///   to hold (magic exactly `ustar\0` and version exactly `00`, so old
+///   GNU headers — whose atime field plain ustar reads as a name prefix —
+///   and any other version byte are refused before a field is read) and
+///   the typeflag must be plain regular. The PAX and GNU extended records
+///   (`x`, `g`, `L`, `K`), links, directories, devices and the rest are
+///   refused as records;
+/// - STAR-format headers (the `tar\0` stamp after the header) are
+///   refused: where STAR keeps access times, plain ustar keeps the name
+///   prefix, and a reader that disagrees with the extractor about which
+///   one applies is a reader that can be walked around;
+/// - names with a backslash, a control character or a trailing slash are
+///   refused; absolute paths and `..` components are a traversal after the
+///   crate's own canonicalization; names that are not UTF-8 are refused;
+/// - **the loader's geometry**: `helm` strips the first directory segment
+///   of every entry and calls the member it finds at `Chart.yaml` the
+///   metadata. This walk therefore requires **one single root directory**
+///   for every member (a member without a directory segment is content
+///   outside the base directory, refused) and **at most one member whose
+///   stripped path is `Chart.yaml`** — compared the way the loader
+///   compares it, without case, so `a/Chart.yaml` and `b/Chart.yaml` or
+///   `demo/` and `DEMO/` refuse the archive instead of picking a winner;
 /// - two entries whose canonical paths collide (aliased through `.` or
-///   repeated segments) refuse the whole archive: which one wins is
-///   extractor-order trivia, and it is not solved by guessing;
-/// - the archive must end in **two zero blocks with only zero padding
-///   after** (the end Go's reader expects): a truncated archive or one
-///   with trailing garbage is not read.
+///   repeated segments, or a plain duplicate) refuse the whole archive:
+///   which one wins is extractor-order trivia, and it is not solved by
+///   guessing;
+/// - the archive must be a multiple of 512 and the walk must end **on a
+///   zero block**, with at least one more zero block and only zero bytes
+///   after (the end-of-archive Go's reader expects): a truncated archive
+///   or one with trailing garbage is not read.
 ///
-/// A parse error anywhere is the refusal of the whole archive: the walk
-/// never accepts what it could not read to the end.
+/// A parse error anywhere — the header checksum included, which the crate
+/// validates — is the refusal of the whole archive: the walk never accepts
+/// what it could not read to the end.
+///
+/// The PAX decision lives in the raw mode itself: real `helm package`
+/// emits PAX records for non-ASCII or long file names, and such charts are
+/// refused by this policy (fail-closed; repackage with plain-ASCII short
+/// names).
 pub fn chart_yaml_bytes(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
     use std::collections::BTreeSet;
     use std::io::Read as _;
@@ -819,41 +834,34 @@ pub fn chart_yaml_bytes(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
     let refused = || ChartReadError::UnsupportedRecord;
     let tar = the_inflated(archive)?;
 
-    // The tail is the end-of-archive contract, checked on the bytes: the
-    // last 1024 bytes must be all zero (the two zero blocks) and nothing
-    // but zero may follow. A truncated archive cannot meet it, and garbage
-    // after the end cannot either.
-    if !tar.ends_with(&[0u8; 1024]) {
+    // The archive is a stream of 512-byte blocks: a length that is not a
+    // multiple of the block size is a truncated tail before anything is
+    // read.
+    if tar.len() % 512 != 0 {
         return Err(refused());
     }
 
     let mut reader = tar::Archive::new(tar.as_slice());
-    let mut charts: Vec<(String, Vec<u8>)> = Vec::new();
+    // Raw mode: the extended records are entries like any other, judged by
+    // the same policy, never consumed and re-applied in the dark.
+    let entries = reader.entries().map_err(|_| refused())?.raw(true);
+
     let mut canonical_paths: BTreeSet<String> = BTreeSet::new();
-    let entries = reader.entries().map_err(|_| refused())?;
+    let mut root: Option<String> = None;
+    let mut chart_yaml: Option<Vec<u8>> = None;
+    let mut chart_yaml_seen = 0usize;
     for entry in entries {
         let mut entry = entry.map_err(|_| refused())?;
+        let header = entry.header();
 
         // STAR stamps its header where plain ustar has nothing: a reader
         // that ignores the stamp reads fields that mean other things.
-        if entry.header().as_bytes()[508..512] == *b"tar\0" {
+        if header.as_bytes()[508..512] == *b"tar\0" {
             return Err(refused());
         }
-        // Only regular files. Links are an escape channel, directories are
-        // not chart content, and the pseudo records (x/g/L/K) the crate
-        // consumed on the way never surface here — their effects travel in
-        // the entry below, judged by the checks that follow.
-        if entry.header().entry_type() != tar::EntryType::Regular {
-            return Err(refused());
-        }
-        // The PAX decision above: any entry that carries extensions is
-        // refused, whatever the extensions say.
-        if entry
-            .pax_extensions()
-            .map_err(|_| refused())?
-            .map(|extensions| extensions.count() > 0)
-            .unwrap_or(false)
-        {
+        // Plain ustar, plain regular: every other format and every other
+        // record kind — the extended ones included — is refused as itself.
+        if header.as_ustar().is_none() || header.entry_type() != tar::EntryType::Regular {
             return Err(refused());
         }
 
@@ -872,43 +880,60 @@ pub fn chart_yaml_bytes(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
 
         // The canonical path: the components a cleaner would keep. An
         // absolute path or a `..` component is a traversal; a `.` component
-        // disappears, and what remains must be unique across the archive —
-        // two members that clean to the same path refuse the archive
-        // instead of letting either win.
-        let mut canonical = String::new();
+        // disappears, and what remains must be unique across the archive.
+        let mut parts: Vec<String> = Vec::new();
         for component in std::path::Path::new(&text).components() {
             match component {
                 Component::Normal(part) => {
-                    if !canonical.is_empty() {
-                        canonical.push('/');
-                    }
-                    canonical.push_str(&part.to_string_lossy());
+                    parts.push(part.to_string_lossy().into_owned());
                 }
                 Component::CurDir => {}
                 _ => return Err(ChartReadError::Traversal),
             }
         }
-        if canonical.is_empty() {
+        if parts.is_empty() {
             return Err(refused());
         }
+        let canonical = parts.join("/");
         if !canonical_paths.insert(canonical.clone()) {
             return Err(refused());
         }
-        let mut data = Vec::new();
-        entry.read_to_end(&mut data).map_err(|_| refused())?;
-        charts.push((canonical, data));
+
+        // The loader's geometry: one root directory for every member, and
+        // at most one member whose stripped path is the metadata.
+        if parts.len() < 2 {
+            // Content outside the base directory: no first segment to
+            // strip, so the loader never sees it where this policy needs
+            // it. Refused, as the loader refuses it.
+            return Err(refused());
+        }
+        let this_root = parts[0].clone();
+        match &root {
+            None => root = Some(this_root),
+            Some(seen_root) if *seen_root == this_root => {}
+            Some(_) => return Err(refused()),
+        }
+        if parts[1..].join("/").eq_ignore_ascii_case("Chart.yaml") {
+            chart_yaml_seen += 1;
+            if chart_yaml_seen > 1 {
+                // Two members the loader would both call the metadata:
+                // which one wins is the loader's order, not this walk's
+                // guess.
+                return Err(refused());
+            }
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).map_err(|_| refused())?;
+            chart_yaml = Some(data);
+        }
     }
-    // What the crate left unread is the padding after the end blocks: only
-    // zero may follow, or the bytes were not an end.
+    // What the crate left unread is what followed the zero block it
+    // stopped on: at least one more zero block, and only zero bytes after,
+    // or the walk never saw a real end of archive.
     let rest = reader.into_inner();
-    if rest.iter().any(|byte| *byte != 0) {
+    if rest.len() < 512 || rest.iter().any(|byte| *byte != 0) {
         return Err(refused());
     }
-    charts
-        .into_iter()
-        .find(|(name, _)| is_chart_yaml_name(name))
-        .map(|(_, data)| data)
-        .ok_or(ChartReadError::NoChartYaml)
+    chart_yaml.ok_or(ChartReadError::NoChartYaml)
 }
 
 /// The inflated tar of an archive: gunzipped when the magic says gzip, with
@@ -928,18 +953,6 @@ fn the_inflated(archive: &[u8]) -> Result<Vec<u8>, ChartReadError> {
         Ok(tar)
     } else {
         Err(ChartReadError::NotGzip)
-    }
-}
-
-/// Whether a member name is the `Chart.yaml` of the chart root: the file at
-/// the archive root, or one directory down (`{chart}/Chart.yaml`).
-fn is_chart_yaml_name(name: &str) -> bool {
-    let name = name.strip_prefix("./").unwrap_or(name);
-    name == "Chart.yaml" || {
-        let mut components = name.split('/');
-        components.next() != Some("Chart.yaml")
-            && components.next() == Some("Chart.yaml")
-            && components.next().is_none()
     }
 }
 
@@ -1187,9 +1200,7 @@ mod tests {
             header[148..156].copy_from_slice(checksum.as_bytes());
             tar.extend_from_slice(&header);
             tar.extend_from_slice(data);
-            for _ in 0..the_padding(data.len()) {
-                tar.push(0);
-            }
+            tar.extend(std::iter::repeat_n(0, the_padding(data.len())));
         }
         tar.extend_from_slice(&[0u8; 1024]);
         tar
@@ -1234,12 +1245,18 @@ mod tests {
         assert_eq!(meta.app_version.as_deref(), Some("2.0"));
     }
 
+    /// A `Chart.yaml` at the archive root has no base directory to strip:
+    /// the loader refuses it as content outside the base directory, and so
+    /// does this walk.
     #[test]
-    fn a_chart_at_the_archive_root_is_read_too() {
+    fn a_root_level_chart_yaml_refuses_the_archive() {
         let yaml = the_chart_yaml();
         let archive = gzip(&tar_bytes(&[("Chart.yaml", yaml.as_slice(), b'0')]));
-        let meta = chart_meta_of(&archive).expect("the root archive is read");
-        assert_eq!(meta.name, "demo");
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "content outside the base directory is refused"
+        );
     }
 
     #[test]
@@ -1250,7 +1267,6 @@ mod tests {
         // whole instead of guessed at.
         let yaml = the_chart_yaml();
         let archive = gzip(&tar_bytes(&[
-            ("demo/", &[][..], b'5'),
             ("PaxHeader/Chart.yaml", b"mtime=1700000000.0\n", b'x'),
             ("demo/Chart.yaml", yaml.as_slice(), b'0'),
         ]));
@@ -1284,6 +1300,7 @@ mod tests {
         header[..name.len()].copy_from_slice(name.as_bytes());
         header[156] = kind;
         header[157..157 + linkname.len()].copy_from_slice(linkname.as_bytes());
+        header[124..135].copy_from_slice(b"00000000000");
         header[257..263].copy_from_slice(b"ustar\0");
         header[263..265].copy_from_slice(b"00");
         header[148..156].copy_from_slice(b"        ");
@@ -1293,15 +1310,20 @@ mod tests {
         header.to_vec()
     }
 
-    /// A PAX extended record that renames the member that follows. The
-    /// reader reads the pairs off the lines; the length prefix travels as
-    /// the format writes it.
+    /// A PAX extended record as the format frames it: `<length>
+    /// <keyword>=<value>\n`, where the length counts the digits, the space
+    /// and the record itself.
     fn the_pax_entry(keyword: &str, value: &str) -> Vec<u8> {
-        let entry = format!("{keyword}={value}\n");
-        let prefix = format!("{} ", entry.len());
-        let mut data = prefix.into_bytes();
-        data.extend_from_slice(entry.as_bytes());
-        data
+        let record = format!("{keyword}={value}\n");
+        let mut length = record.len() + 1;
+        loop {
+            let framed = length.to_string().len() + 1 + record.len();
+            if framed == length {
+                break;
+            }
+            length = framed;
+        }
+        format!("{length} {record}").into_bytes()
     }
 
     #[test]
@@ -1309,7 +1331,6 @@ mod tests {
         let yaml = the_chart_yaml();
         // The ustar record is innocent; the PAX header renames it outside.
         let archive = gzip(&tar_bytes(&[
-            ("demo/", &[][..], b'5'),
             ("innocent", &the_pax_entry("path", "../../evil.txt"), b'x'),
             ("demo/Chart.yaml", yaml.as_slice(), b'0'),
         ]));
@@ -1326,7 +1347,6 @@ mod tests {
         let mut long = b"../../evil.txt".to_vec();
         long.push(0);
         let archive = gzip(&tar_bytes(&[
-            ("demo/", &[][..], b'5'),
             ("LongName", long.as_slice(), b'L'),
             ("demo/Chart.yaml", yaml.as_slice(), b'0'),
         ]));
@@ -1408,6 +1428,7 @@ mod tests {
         let mut header = [0u8; 512];
         header[..name.len()].copy_from_slice(name.as_bytes());
         header[156] = b'0';
+        header[124..135].copy_from_slice(b"00000000000");
         // GNU old-format magic: `ustar` plus two spaces, not `ustar\0`+`00`.
         header[257..265].copy_from_slice(b"ustar  \0");
         // Where plain ustar keeps the `prefix` field, GNU keeps atime.
@@ -1448,7 +1469,6 @@ mod tests {
     fn a_pax_linkpath_override_refuses_the_archive() {
         let yaml = the_chart_yaml();
         let archive = gzip(&tar_bytes(&[
-            ("demo/", &[][..], b'5'),
             (
                 "innocent",
                 &the_pax_entry("linkpath", "../../etc/evil"),
@@ -1472,7 +1492,6 @@ mod tests {
         // (A) size=1024 with a zero-size member and 1024 bytes of zeros
         // where an extractor would keep reading headers.
         let archive = gzip(&tar_bytes(&[
-            ("demo/", &[][..], b'5'),
             ("innocent", &the_pax_entry("size", "1024"), b'x'),
             ("demo/Chart.yaml", &[][..], b'0'),
             ("zeros", &vec![0u8; 1024][..], b'0'),
@@ -1486,7 +1505,6 @@ mod tests {
         // (B) size=0 with a member whose data is 512 bytes that are another
         // header: this walk reads no data at all past the refused record.
         let archive = gzip(&tar_bytes(&[
-            ("demo/", &[][..], b'5'),
             ("innocent", &the_pax_entry("size", "0"), b'x'),
             ("demo/Chart.yaml", &vec![b'a'; 512][..], b'0'),
         ]));
@@ -1498,7 +1516,6 @@ mod tests {
         // And the well-formed archive behind the malicious record is not
         // accepted either: the refusal is whole, not partial.
         let archive = gzip(&tar_bytes(&[
-            ("demo/", &[][..], b'5'),
             ("innocent", &the_pax_entry("size", "1024"), b'x'),
             ("demo/Chart.yaml", yaml.as_slice(), b'0'),
         ]));
@@ -1519,7 +1536,6 @@ mod tests {
         let mut pax = payload;
         pax.extend_from_slice(&the_pax_entry("path", "../../evil.txt"));
         let archive = gzip(&tar_bytes(&[
-            ("demo/", &[][..], b'5'),
             ("innocent", &pax, b'x'),
             ("demo/Chart.yaml", yaml.as_slice(), b'0'),
         ]));
@@ -1537,7 +1553,6 @@ mod tests {
     fn a_pax_value_with_a_newline_refuses_the_archive() {
         let yaml = the_chart_yaml();
         let archive = gzip(&tar_bytes(&[
-            ("demo/", &[][..], b'5'),
             ("innocent", &the_pax_entry("path", "demo/x\ny.txt"), b'x'),
             ("demo/Chart.yaml", yaml.as_slice(), b'0'),
         ]));
@@ -1557,7 +1572,6 @@ mod tests {
         let mut long = b"demo/safe.txt".to_vec();
         long.push(0);
         let archive = gzip(&tar_bytes(&[
-            ("demo/", &[][..], b'5'),
             ("innocent", &the_pax_entry("path", "../../evil.txt"), b'x'),
             ("LongName", long.as_slice(), b'L'),
             ("demo/Chart.yaml", yaml.as_slice(), b'0'),
@@ -1629,11 +1643,17 @@ mod tests {
     #[test]
     fn a_star_format_header_refuses_the_archive() {
         let yaml = the_chart_yaml();
+        // The header is written the way a real writer would: stamp the STAR
+        // mark and hide the traversal in the access-time area FIRST, then
+        // checksum the mutated bytes, or the crate would refuse the header
+        // on its checksum before this walk's STAR policy is ever reached.
         let mut star = tar_bytes(&[("demo/Chart.yaml", yaml.as_slice(), b'0')]);
-        // Stamp the first member's header as STAR.
         star[508..512].copy_from_slice(b"tar\0");
-        // And hide a traversal in the area STAR does not use for names.
         star[476..500].copy_from_slice(b"../../evil/evil/evil/evi");
+        star[148..156].copy_from_slice(b"        ");
+        let checksum = star.iter().map(|byte| *byte as u64).sum::<u64>();
+        let checksum = format!("{:06o}\0 ", checksum);
+        star[148..156].copy_from_slice(checksum.as_bytes());
         let archive = gzip(&star);
         assert_eq!(
             chart_meta_of(&archive),
@@ -1710,7 +1730,7 @@ mod tests {
     fn the_end_of_the_archive_is_two_zero_blocks_and_only_zero_after() {
         let yaml = the_chart_yaml();
         // Truncated: the end blocks are missing.
-        let mut tar = tar_bytes(&[("demo/Chart.yaml", yaml.as_slice(), b'0')]);
+        let tar = tar_bytes(&[("demo/Chart.yaml", yaml.as_slice(), b'0')]);
         let truncated = tar[..tar.len() - 1024].to_vec();
         let archive = gzip(&truncated);
         assert_eq!(
@@ -1734,6 +1754,100 @@ mod tests {
         let meta = chart_meta_of(&archive).expect("zero padding past the end is read");
         assert_eq!(meta.name, "demo");
         let _ = &mut tar;
+    }
+
+    /// A ustar header whose version bytes are not `00`: the crate's
+    /// `path_bytes` would fall back to the old-header layout and ignore the
+    /// prefix, while a reader that honors the prefix would see another
+    /// name. The policy requires `as_ustar()` — exact magic and version —
+    /// so no field is read off a header of an unknown dialect.
+    #[test]
+    fn a_ustar_header_with_a_foreign_version_refuses_the_archive() {
+        let yaml = the_chart_yaml();
+        let mut tar = tar_bytes(&[
+            ("innocent.txt", b"payload", b'0'),
+            ("demo/Chart.yaml", yaml.as_slice(), b'0'),
+        ]);
+        // Version "01" on the first header, and a prefix that only a
+        // prefix-honoring reader would apply.
+        tar[263..265].copy_from_slice(b"01");
+        tar[345..345 + 14].copy_from_slice(b"../../evil/txt");
+        tar[148..156].copy_from_slice(b"        ");
+        let checksum = tar.iter().map(|byte| *byte as u64).sum::<u64>();
+        let checksum = format!("{:06o}\0 ", checksum);
+        tar[148..156].copy_from_slice(checksum.as_bytes());
+        let archive = gzip(&tar);
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "a foreign version byte refuses the header before its prefix is read"
+        );
+    }
+
+    /// A GNU old-format header carrying a name in the area plain ustar
+    /// reads as a prefix: the pre-1.8 Go fallback would prepend those
+    /// bytes. The policy refuses every GNU header on its magic, so the
+    /// fallback bytes are never read as a name.
+    #[test]
+    fn a_gnu_header_with_prefix_bytes_refuses_the_archive() {
+        let archive = gzip(&tar_bytes_gnu("innocent.txt", "../../evil/evil/evi"));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "GNU headers are refused before their atime area is ever read as a prefix"
+        );
+    }
+
+    /// Two base directories with a single `Chart.yaml`: only the
+    /// single-root gate sees this. The loader strips the first segment,
+    /// so `b/values.yaml` would load as if it belonged to `a`'s chart.
+    #[test]
+    fn a_second_base_directory_refuses_the_archive() {
+        let good = the_chart_yaml();
+        let archive = gzip(&tar_bytes(&[
+            ("a/Chart.yaml", good.as_slice(), b'0'),
+            ("a/values.yaml", b"replicaCount: 1", b'0'),
+            ("b/values.yaml", b"replicaCount: 9", b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "b/ is a second base directory even with a single Chart.yaml"
+        );
+    }
+
+    /// Two base directories: `helm` strips the first segment and would
+    /// find two members at `Chart.yaml`. The policy refuses the archive
+    /// instead of picking.
+    #[test]
+    fn two_base_directories_refuse_the_archive() {
+        let good = the_chart_yaml();
+        let archive = gzip(&tar_bytes(&[
+            ("a/Chart.yaml", good.as_slice(), b'0'),
+            ("b/Chart.yaml", good.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "a/ and b/ are two base directories, so there are two Chart.yaml"
+        );
+    }
+
+    /// The same collision through case: after stripping, the loader
+    /// compares `Chart.yaml` without case, so `demo/` and `DEMO/` both
+    /// present metadata. One root per archive, or refusal.
+    #[test]
+    fn case_differing_base_directories_refuse_the_archive() {
+        let good = the_chart_yaml();
+        let archive = gzip(&tar_bytes(&[
+            ("demo/Chart.yaml", good.as_slice(), b'0'),
+            ("DEMO/Chart.yaml", good.as_slice(), b'0'),
+        ]));
+        assert_eq!(
+            chart_meta_of(&archive),
+            Err(ChartReadError::UnsupportedRecord),
+            "demo/ and DEMO/ are not one root, whatever the case of the name"
+        );
     }
 
     #[test]
