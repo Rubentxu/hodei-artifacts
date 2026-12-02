@@ -1505,12 +1505,12 @@ fn without_comments(text: &str) -> String {
             index += length;
             continue;
         }
-        if character == '\'' {
-            if let Some(length) = char_literal_len(rest) {
-                out.extend(&chars[index..index + length]);
-                index += length;
-                continue;
-            }
+        if character == '\''
+            && let Some(length) = char_literal_len(rest)
+        {
+            out.extend(&chars[index..index + length]);
+            index += length;
+            continue;
         }
         out.push(character);
         index += 1;
@@ -1712,7 +1712,7 @@ pub fn verify_case(
         // The body and its helpers are judged as code, not as text: the
         // comments come out first, so a client mentioned only inside
         // `// ...` or `/* ... */` is a client that is never invoked.
-        let stripped_body = without_comments(&body);
+        let stripped_body = without_comments(body);
         let stripped_content = without_comments(content);
         let texts = the_case_and_its_helpers(&stripped_body, &stripped_content);
         invokes_the_client(&texts, case.client)?;
