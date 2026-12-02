@@ -629,8 +629,8 @@ async fn the_capabilities_say_what_can_be_created() {
     );
     assert_eq!(
         of("helm")["modes"],
-        json!(["hosted"]),
-        "the helm classic surface serves the hosted index the helm client reads"
+        json!(["hosted", "proxy"]),
+        "the helm classic surface serves hosted and proxy index repositories the helm client reads"
     );
     assert!(
         formats.iter().all(|format| format["name"] != "hf"),

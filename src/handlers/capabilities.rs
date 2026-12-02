@@ -680,18 +680,18 @@ mod tests {
             Some("https://artifacts.example.com")
         );
 
-        // Classic helm is offered as creatable in `formats` in its hosted
-        // modality; hf is not offered anywhere (read-only seeded content).
+        // Classic helm is offered as creatable in `formats` in its hosted and
+        // proxy modalities; hf is not offered anywhere (read-only seeded content).
         assert!(caps.formats.iter().all(|f| f.name != "hf"));
 
-        // The classic helm hosted cell is the dialect the helm client reads;
-        // the rest of its modalities stay refused.
+        // The classic helm hosted and proxy cells speak the helm-classic-index
+        // dialect; group stays refused.
         let helm = caps
             .formats
             .iter()
             .find(|f| f.name == "helm")
             .expect("helm served");
-        assert_eq!(helm.modes, vec!["hosted"]);
+        assert_eq!(helm.modes, vec!["hosted", "proxy"]);
         let helm_hosted = helm
             .operations
             .iter()
@@ -699,6 +699,14 @@ mod tests {
             .expect("helm hosted");
         assert!(helm_hosted.declarable && helm_hosted.served);
         assert_eq!(helm_hosted.dialect, "helm-classic-index");
+        let helm_proxy = helm
+            .operations
+            .iter()
+            .find(|op| op.mode == "proxy")
+            .expect("helm proxy");
+        assert!(helm_proxy.declarable && helm_proxy.served);
+        assert_eq!(helm_proxy.dialect, "helm-classic-index");
+        assert_eq!(helm_proxy.requires, vec!["proxy"]);
 
         // `declared_formats` still accounts for the refused modalities honestly.
         let helm_declared = caps
@@ -707,7 +715,7 @@ mod tests {
             .find(|f| f.name == "helm")
             .expect("helm declared");
         assert!(helm_declared.operations.iter().all(|op| {
-            if op.mode == "hosted" {
+            if matches!(op.mode, "hosted" | "proxy") {
                 op.declarable && op.served
             } else {
                 !op.declarable && !op.served && op.dialect == "helm-classic-unsupported"

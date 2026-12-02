@@ -54,12 +54,14 @@ pub enum RepositoryFormat {
     Go,
     /// Helm classic chart index repository (`index.yaml`).
     ///
-    /// The served modality is the hosted one: `helm repo add` / `helm repo
-    /// update` / `helm pull` read a derived `index.yaml`, and charts are
-    /// published through Hodei's publication API (there is no classic
-    /// `helm push`). Helm charts over OCI keep riding the `oci` surface
-    /// (`helm push` / `helm pull` with `oci://`), which is a different
-    /// dialect announced apart.
+    /// Served in `hosted` and `proxy` modalities: `helm repo add` / `helm repo
+    /// update` / `helm pull` read either a derived `index.yaml` (hosted, with
+    /// publication via Hodei's API — there is no classic `helm push`) or a
+    /// verified mirror of an upstream `index.yaml` (proxy, with egress
+    /// allowlist/SSRF validation, digest and `.prov` verification, offline
+    /// cache, and publication refused). Helm charts over OCI keep riding the
+    /// `oci` surface (`helm push` / `helm pull` with `oci://`), which is a
+    /// different dialect announced apart.
     Helm,
     /// APT, with indexes and signatures.
     Apt,
@@ -239,11 +241,11 @@ impl RepositoryFormat {
             // group either. Reading the seeded content exists and is
             // proven with a real client, but it is not a modality.
             RepositoryFormat::Hf => &[],
-            // Helm classic serves the hosted one: the `index.yaml` and the
-            // charts are derived from what is published, and the publication
-            // is Hodei's own. The proxy and the group wait for real-client
-            // validation, as conan and galaxy do.
-            RepositoryFormat::Helm => &[RepositoryMode::Hosted],
+            // Helm classic serves hosted and proxy: hosted derives `index.yaml`
+            // from committed assets, and proxy mirrors an upstream `index.yaml`
+            // and its charts with egress/digest/.prov verification and offline
+            // cache. Group waits for real-client validation.
+            RepositoryFormat::Helm => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
         }
     }
 
@@ -294,7 +296,9 @@ impl RepositoryFormat {
             }
             (RepositoryFormat::Conan, RepositoryMode::Hosted) => "conan-v2",
             (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => "ansible-galaxy-v3",
-            (RepositoryFormat::Helm, RepositoryMode::Hosted) => "helm-classic-index",
+            (RepositoryFormat::Helm, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
+                "helm-classic-index"
+            }
             _ => "unsupported",
         }
     }
@@ -1036,7 +1040,7 @@ mod tests {
             "unsupported"
         );
         for &mode in RepositoryMode::all() {
-            if mode == RepositoryMode::Hosted {
+            if matches!(mode, RepositoryMode::Hosted | RepositoryMode::Proxy) {
                 assert_eq!(
                     RepositoryFormat::Helm.dialect_for(mode),
                     "helm-classic-index"
