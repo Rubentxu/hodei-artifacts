@@ -169,6 +169,7 @@ impl Failure {
                     (StatusCode::METHOD_NOT_ALLOWED, (*reason).into())
                 }
                 RawApiError::BadGateway(reason) => (StatusCode::BAD_GATEWAY, (*reason).into()),
+                RawApiError::Untrustworthy(reason) => (StatusCode::BAD_GATEWAY, (*reason).into()),
                 RawApiError::GatewayTimeout => (
                     StatusCode::GATEWAY_TIMEOUT,
                     "the upstream did not answer in time".into(),

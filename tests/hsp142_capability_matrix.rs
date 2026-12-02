@@ -743,21 +743,24 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
 /// content fails the real rule.
 #[test]
 fn a_fraudulent_declaration_fails_the_client() {
-    // A cell accredited without a single case that drives a client: the
-    // fraud used to be credible when the cell was not served, and it is
-    // still refused now that the cargo group is.
+    // A cell accredited for a modality the release does not serve: the
+    // declaration says conan group is accredited, and the release does
+    // not serve conan group at all.
     let mut matrix = hodei_catalog::conformance_matrix();
     for cell in matrix.iter_mut() {
-        if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Group {
-            cell.evidence = &["hsp106_proxy_e2e"];
+        if cell.format == RepositoryFormat::Conan && cell.mode == RepositoryMode::Group {
+            cell.declarable = true;
+            cell.served = true;
+            cell.status = Accreditation::NativeClient;
+            cell.evidence = &["hsp159_conan_group"];
             cell.cases = &[];
             cell.note = "";
         }
     }
     let failure = audit(&matrix, RepositoryFormat::declared(), &served_pairs())
-        .expect_err("a native client accreditation without a client case is a fraud");
+        .expect_err("conan group is not served: the accreditation is a fraud");
     assert!(
-        failure.to_string().contains("cargo") && failure.to_string().contains("group"),
+        failure.to_string().contains("conan") && failure.to_string().contains("group"),
         "the explanation names the cell: {failure}"
     );
 

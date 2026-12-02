@@ -290,17 +290,23 @@ struct Upstream {
 /// Starts an upstream: it binds first, tells its **real** port to the
 /// builder — the port its `config.json` has to name — and serves what the
 /// builder returned, recording every path it is asked for. A path without
-/// a page answers 404.
-fn start_upstream(build: impl FnOnce(u16) -> HashMap<String, Vec<u8>>) -> Upstream {
+/// a page answers 404. The `hostile` entries are **whole responses** the
+/// upstream answers verbatim: a wire an honest server would never send,
+/// for the suites that prove an integrity verdict stops the group.
+fn start_upstream(
+    build: impl FnOnce(u16) -> (HashMap<String, Vec<u8>>, Vec<(String, String)>),
+) -> Upstream {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the upstream binds");
     let port = listener.local_addr().expect("the address").port();
-    let pages = build(port);
+    let (pages, hostile_pages) = build(port);
+    let hostile: HashMap<String, String> = hostile_pages.into_iter().collect();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let memory = Arc::clone(&asked);
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { continue };
             let pages = pages.clone();
+            let hostile = hostile.clone();
             let memory = Arc::clone(&memory);
             std::thread::spawn(move || {
                 let mut buffer = [0u8; 8192];
@@ -326,7 +332,9 @@ fn start_upstream(build: impl FnOnce(u16) -> HashMap<String, Vec<u8>>) -> Upstre
                     return;
                 };
                 memory.lock().expect("the log").push(path.to_string());
-                let answer = match pages.get(path) {
+                let answer = match hostile.get(path) {
+                    Some(wire) => wire.clone().into_bytes(),
+                    None => match pages.get(path) {
                     Some(body) => format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         body.len()
@@ -335,8 +343,9 @@ fn start_upstream(build: impl FnOnce(u16) -> HashMap<String, Vec<u8>>) -> Upstre
                     .into_iter()
                     .chain(body.iter().copied())
                     .collect::<Vec<u8>>(),
-                    None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                        .to_vec(),
+                        None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_vec(),
+                    },
                 };
                 let _ = stream.write_all(&answer);
                 let _ = stream.flush();
@@ -464,8 +473,13 @@ fn cargo_fetches_and_builds_through_the_group_from_both_members() {
     let own_cksum = the_cksum(&own_bytes);
     // The crate only the MIRROR member brings: served by a minimal sparse
     // upstream, with a second version the upstream declares **yanked**.
+    // The yanked version is INSIDE the client's requirement (`1.0.0`
+    // means `^1.0.0`, and `1.1.0` satisfies it): if the group did not
+    // carry the yank of the origin, the client would pick it.
     let mirrored_bytes = the_packed_bytes(root, "hodei-group-mirror", "1.0.0");
     let mirrored_cksum = the_cksum(&mirrored_bytes);
+    let yanked_bytes = the_packed_bytes(root, "hodei-group-mirror", "1.1.0");
+    let yanked_cksum = the_cksum(&yanked_bytes);
 
     let upstream = start_upstream(|port| {
         let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
@@ -475,14 +489,18 @@ fn cargo_fetches_and_builds_through_the_group_from_both_members() {
             format!("/{prefix}"),
             an_index_document(&[
                 an_index_line("hodei-group-mirror", "1.0.0", &mirrored_cksum, false),
-                an_index_line("hodei-group-mirror", "2.0.0", &"f".repeat(64), true),
+                an_index_line("hodei-group-mirror", "1.1.0", &yanked_cksum, true),
             ]),
         );
         pages.insert(
             "/files/hodei-group-mirror/1.0.0.crate".to_string(),
             mirrored_bytes.clone(),
         );
-        pages
+        pages.insert(
+            "/files/hodei-group-mirror/1.1.0.crate".to_string(),
+            yanked_bytes,
+        );
+        (pages, Vec::new())
     });
 
     deployment.seed_cargo(&[("cargo-hosted", serde_json::Value::Null)]);
@@ -563,7 +581,7 @@ fn cargo_fetches_and_builds_through_the_group_from_both_members() {
         "the mirrored line does not carry the checksum its origin declared:\n{mirrored_body}"
     );
     assert!(
-        mirrored_body.contains("\"vers\":\"2.0.0\"") && mirrored_body.contains("\"yanked\":true"),
+        mirrored_body.contains("\"vers\":\"1.1.0\"") && mirrored_body.contains("\"yanked\":true"),
         "the yanked version is not composed as its origin declared:\n{mirrored_body}"
     );
     assert_eq!(
@@ -626,8 +644,12 @@ fn cargo_fetches_and_builds_through_the_group_from_both_members() {
     );
     let lock = std::fs::read_to_string(consumer.join("Cargo.lock")).expect("the lock");
     assert!(
-        !lock.contains("version = \"2.0.0\""),
-        "the client picked the yanked version:\n{lock}"
+        !lock.contains("version = \"1.1.0\""),
+        "the client picked the yanked version the requirement allows:\n{lock}"
+    );
+    assert!(
+        lock.contains("version = \"1.0.0\""),
+        "the client did not resolve the version it needs:\n{lock}"
     );
     support::stop(&mut service);
 }
@@ -656,7 +678,7 @@ fn the_member_order_of_the_config_is_the_precedence() {
             false,
             bytes.clone(),
         );
-        pages
+        (pages, Vec::new())
     };
     let first = start_upstream(mirrored);
     let second = start_upstream(mirrored);
@@ -772,7 +794,7 @@ fn a_version_declared_with_other_bytes_by_two_members_is_a_conflict() {
             false,
             vec![1u8; 32],
         );
-        pages
+        (pages, Vec::new())
     });
     let forged = start_upstream(|port| {
         let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
@@ -785,7 +807,7 @@ fn a_version_declared_with_other_bytes_by_two_members_is_a_conflict() {
             false,
             vec![2u8; 32],
         );
-        pages
+        (pages, Vec::new())
     });
 
     deployment.seed_cargo_proxies(&[
@@ -882,7 +904,7 @@ fn a_name_the_hosted_knows_is_reserved_and_the_upstream_is_never_asked() {
             false,
             vec![1u8; 8],
         );
-        pages
+        (pages, Vec::new())
     });
 
     deployment.seed_cargo(&[
@@ -1022,7 +1044,7 @@ fn a_failing_member_does_not_stop_the_group_and_the_offline_is_honest() {
             false,
             bytes,
         );
-        pages
+        (pages, Vec::new())
     });
 
     deployment.seed_cargo(&[("cargo-hosted", serde_json::Value::Null)]);
@@ -1190,7 +1212,7 @@ fn the_proxy_cache_of_a_member_serves_the_offline_reinstall() {
             false,
             fresh,
         );
-        pages
+        (pages, Vec::new())
     });
 
     deployment.seed_cargo(&[("cargo-hosted", serde_json::Value::Null)]);
@@ -1283,7 +1305,7 @@ fn a_member_the_principal_cannot_read_is_omitted_from_the_group() {
             false,
             bytes,
         );
-        pages
+        (pages, Vec::new())
     });
 
     deployment.seed_cargo(&[("cargo-hosted", serde_json::Value::Null)]);
@@ -1380,10 +1402,470 @@ fn a_member_the_principal_cannot_read_is_omitted_from_the_group() {
         &format!("/cargo/cargo-mirror/{mirror_prefix}"),
         &token,
     );
-    assert!(
-        [403, 404].contains(&direct.status),
-        "the direct path of the hidden member answers {}: the group granted what the direct path refuses",
+    assert_eq!(
+        direct.status, 403,
+        "the direct path of the hidden member answers {}: Cedar's denial is a 403",
         direct.status
+    );
+    support::stop(&mut service);
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: an integrity or security verdict STOPS the group — typed, never
+// guessed from a message, never walked past
+// ---------------------------------------------------------------------------
+
+#[test]
+fn an_upstream_with_an_unusable_response_stops_the_group_and_is_not_walked_past() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // The BAD mirror's upstream declares a checksum that is not a sha256:
+    // an integrity verdict about its transport — the same failure class
+    // as a body that carries more bytes than it announced, which the
+    // guard refuses on its own (the unit proof lives next to the guard).
+    // The good mirror holds the same crate: if the group walked the
+    // verdict past as a miss, the client would resolve from another
+    // member whose origin just failed a rule — and never know.
+    let bytes = the_packed_bytes(root, "hodei-group-excess", "1.0.0");
+    let cksum = the_cksum(&bytes);
+    let bad = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        let prefix = hodei_catalog::cargo::Route::index_path("hodei-group-excess").expect("a name");
+        let document =
+            an_index_document(&[an_index_line("hodei-group-excess", "1.0.0", &cksum, false)]);
+        // The hostile answer carries the body too: a document whose
+        // declared checksum is not a sha256.
+        let hostile = vec![(
+            format!("/{prefix}"),
+            format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\
+                 x-checksum-sha256: not-a-sha256\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{}",
+                document.len(),
+                String::from_utf8_lossy(&document)
+            ),
+        )];
+        (pages, hostile)
+    });
+    let good = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        a_version_on(
+            &mut pages,
+            "hodei-group-excess",
+            "1.0.0",
+            &cksum,
+            false,
+            bytes,
+        );
+        (pages, Vec::new())
+    });
+
+    deployment.seed_cargo_proxies(&[
+        ("cargo-mirror-bad", a_proxy(bad.port)),
+        ("cargo-mirror-ok", a_proxy(good.port)),
+    ]);
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-mirror-bad", "cargo-mirror-ok"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[bad.port, good.port]),
+    )]);
+    let port = service.port;
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-group-excess").expect("a name");
+
+    let index = get(port, root, &format!("/cargo/cargo-group/{prefix}"), &token);
+    assert_eq!(
+        index.status, 502,
+        "the integrity verdict did not stop the walk: {}",
+        index.status
+    );
+    let body = String::from_utf8_lossy(&index.body).into_owned();
+    assert!(
+        body.contains("is not a sha256"),
+        "the refusal does not say the declared checksum is unusable:\n{body}"
+    );
+    // And the walk never continued: the good mirror was not asked for
+    // the crate the bad one failed a rule about.
+    assert!(
+        good.asked_paths().is_empty(),
+        "the group resolved from the other member past an integrity verdict:\n{:?}",
+        good.asked_paths()
+    );
+    support::stop(&mut service);
+}
+
+#[test]
+fn an_upstream_the_egress_policy_forbids_stops_the_group_and_is_not_walked_past() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // The VEILED mirror's upstream is deliberately outside the egress
+    // policy: a security verdict about the route, not an outage. The
+    // open mirror holds the crate.
+    let veiled_port = a_free_port();
+    let bytes = vec![8u8; 32];
+    let cksum = the_cksum(&bytes);
+    let open = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        a_version_on(
+            &mut pages,
+            "hodei-group-veiled",
+            "1.0.0",
+            &cksum,
+            false,
+            bytes,
+        );
+        (pages, Vec::new())
+    });
+
+    deployment.seed_cargo_proxies(&[
+        ("cargo-mirror-veiled", a_proxy(veiled_port)),
+        ("cargo-mirror-open", a_proxy(open.port)),
+    ]);
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-mirror-veiled", "cargo-mirror-open"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        // The VEILED port is NOT here: the egress policy forbids it.
+        &allowed_hosts(&[open.port]),
+    )]);
+    let port = service.port;
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-group-veiled").expect("a name");
+
+    let index = get(port, root, &format!("/cargo/cargo-group/{prefix}"), &token);
+    assert_eq!(
+        index.status, 502,
+        "the egress verdict did not stop the walk: {}",
+        index.status
+    );
+    let body = String::from_utf8_lossy(&index.body).into_owned();
+    assert!(
+        body.contains("the egress policy does not allow that upstream"),
+        "the refusal does not say the route is forbidden:\n{body}"
+    );
+    assert!(
+        open.asked_paths().is_empty(),
+        "the group resolved from the other member past an egress verdict:\n{:?}",
+        open.asked_paths()
+    );
+    support::stop(&mut service);
+}
+
+#[test]
+fn a_member_with_a_corrupted_cache_stops_the_group_and_is_not_walked_past() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // Two mirrors of the same version; the documents differ in one
+    // trailing byte so each member holds its OWN blob. Mirror A's cached
+    // blob is corrupted the way bit rot would: offline, the integrity
+    // check of its cache fails, and that is a verdict about the member,
+    // not an outage — the walk stops instead of silently serving from B.
+    let bytes = the_packed_bytes(root, "hodei-group-shadow", "1.0.0");
+    let cksum = the_cksum(&bytes);
+    let shadow = |port: u16, trailing: &[u8]| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        let prefix = hodei_catalog::cargo::Route::index_path("hodei-group-shadow").expect("a name");
+        let mut document =
+            an_index_document(&[an_index_line("hodei-group-shadow", "1.0.0", &cksum, false)]);
+        document.extend_from_slice(trailing);
+        pages.insert(format!("/{prefix}"), document.clone());
+        pages.insert(
+            "/files/hodei-group-shadow/1.0.0.crate".to_string(),
+            bytes.clone(),
+        );
+        (pages, Vec::new())
+    };
+    let first = start_upstream(|port| shadow(port, b""));
+    let second = start_upstream(|port| shadow(port, b"\n"));
+
+    deployment.seed_cargo_proxies(&[
+        ("cargo-mirror-a", a_proxy(first.port)),
+        ("cargo-mirror-b", a_proxy(second.port)),
+    ]);
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-mirror-a", "cargo-mirror-b"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[first.port, second.port]),
+    )]);
+    let port = service.port;
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-group-shadow").expect("a name");
+
+    // One composed read: both members are walked and both keep a
+    // verified copy of their document.
+    let warm = get(port, root, &format!("/cargo/cargo-group/{prefix}"), &token);
+    assert_eq!(warm.status, 200, "{}", warm.status);
+
+    // The upstream of mirror A goes dark for the proxy plane, and its
+    // cached blob rots: the bytes on disk are no longer its digest.
+    support::stop(&mut service);
+    let document = {
+        let mut document =
+            an_index_document(&[an_index_line("hodei-group-shadow", "1.0.0", &cksum, false)]);
+        document.extend_from_slice(b"");
+        document
+    };
+    the_blob_is_corrupted(&deployment, &document);
+    let mut again = deployment.start_on(
+        port,
+        &[
+            (
+                "HODEI_PROXY__ALLOWED_HOSTS",
+                &allowed_hosts(&[first.port, second.port]),
+            ),
+            ("HODEI_PROXY__OFFLINE", "true"),
+        ],
+    );
+
+    let index = get(port, root, &format!("/cargo/cargo-group/{prefix}"), &token);
+    assert_eq!(
+        index.status, 502,
+        "the corrupted cache of a member was walked past: {}",
+        index.status
+    );
+    let body = String::from_utf8_lossy(&index.body).into_owned();
+    assert!(
+        body.contains("integrity check") || body.contains("expected digest"),
+        "the refusal does not say the cache rotted:\n{body}"
+    );
+    support::stop(&mut again);
+}
+
+/// Breaks the blob that holds exactly these bytes, the way bit rot
+/// would: the bytes on disk stop being their digest.
+fn the_blob_is_corrupted(deployment: &Deployment, content: &[u8]) {
+    fn blobs(directory: &Path, found: &mut Vec<PathBuf>) {
+        let Ok(entries) = std::fs::read_dir(directory) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                blobs(&path, found);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    let mut every = Vec::new();
+    blobs(Path::new(&deployment.cas), &mut every);
+    let holder = every
+        .into_iter()
+        .find(|path| std::fs::read(path).is_ok_and(|bytes| bytes == content))
+        .expect("the cached blob is in the content store");
+    let mut bytes = std::fs::read(&holder).expect("the blob reads");
+    for byte in bytes.iter_mut().take(16) {
+        *byte = byte.wrapping_add(0xA5);
+    }
+    std::fs::write(&holder, bytes).expect("the blob is corrupted");
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: a member that disagrees with ITSELF is a conflict for the
+// download too — the first line is never a silent pick
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_member_that_disagrees_with_itself_is_a_conflict_for_the_download_too() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // One mirror whose upstream index declares the SAME version twice
+    // with different checksums: the member disagrees with itself, and
+    // both the composed index and the download refuse it.
+    let honest = the_cksum(&[1u8; 32]);
+    let other = the_cksum(&[2u8; 32]);
+    let upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        let prefix = hodei_catalog::cargo::Route::index_path("hodei-group-twin").expect("a name");
+        pages.insert(
+            format!("/{prefix}"),
+            an_index_document(&[
+                an_index_line("hodei-group-twin", "1.0.0", &honest, false),
+                an_index_line("hodei-group-twin", "1.0.0", &other, false),
+            ]),
+        );
+        (pages, Vec::new())
+    });
+
+    deployment.seed_cargo_proxies(&[("cargo-mirror-dup", a_proxy(upstream.port))]);
+    the_group(&deployment, "cargo-group", &["cargo-mirror-dup"]);
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[upstream.port]),
+    )]);
+    let port = service.port;
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-group-twin").expect("a name");
+
+    let index = get(port, root, &format!("/cargo/cargo-group/{prefix}"), &token);
+    assert_eq!(
+        index.status, 409,
+        "the self-disagreement was not refused on the index: {}",
+        index.status
+    );
+    let body = String::from_utf8_lossy(&index.body).into_owned();
+    assert!(
+        body.contains("cargo-mirror-dup")
+            && body.contains(&honest[..12])
+            && body.contains(&other[..12]),
+        "the conflict does not name the member and its two checksums:\n{body}"
+    );
+
+    // The download hits the same rejection: taking the first line would
+    // be a silent pick of bytes nobody agreed on.
+    let download = get(
+        port,
+        root,
+        "/cargo/cargo-group/api/v1/crates/hodei-group-twin/1.0.0/download",
+        &token,
+    );
+    assert_eq!(
+        download.status, 409,
+        "the download picked the first line of a self-disagreeing member: {}",
+        download.status
+    );
+    support::stop(&mut service);
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: a reservation whose holder the caller cannot read is never named
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_reservation_the_caller_cannot_read_is_never_named() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // The mirror-first group of the account; the upstream impersonates
+    // the name the hosted member will hold.
+    let upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        a_version_on(
+            &mut pages,
+            "hodei-private",
+            "9.9.9",
+            &"9".repeat(64),
+            false,
+            vec![1u8; 8],
+        );
+        (pages, Vec::new())
+    });
+
+    deployment.seed_cargo(&[("cargo-hosted", serde_json::Value::Null)]);
+    deployment.seed_cargo_proxies(&[("cargo-mirror", a_proxy(upstream.port))]);
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-mirror", "cargo-hosted"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[upstream.port]),
+    )]);
+    let port = service.port;
+    publish_through_the_client(
+        root,
+        port,
+        "cargo-hosted",
+        &token,
+        "hodei-private",
+        "1.0.0",
+        "pub fn the_answer() -> i32 {\n    42\n}\n",
+    );
+
+    // From now on alice cannot READ the hosted member: it still holds
+    // the name — the reservation is a fact of the account — but its
+    // existence is not hers to learn.
+    let mut policy = String::new();
+    policy.push_str(&format!(
+        "permit(principal == Iam::User::\"hrn:hodei:iam::{FIRST_ACCOUNT}:User/alice\", action == Artifacts::Action::\"UploadAsset\", resource);\n"
+    ));
+    for key in ["cargo-group", "cargo-mirror"] {
+        policy.push_str(&format!(
+            "permit(principal == Iam::User::\"hrn:hodei:iam::{FIRST_ACCOUNT}:User/alice\", action == Artifacts::Action::\"DownloadAsset\", resource == Artifacts::Repository::\"hrn:hodei:artifacts:eu:{FIRST_ACCOUNT}:repository/{key}\");\n"
+        ));
+    }
+    deployment.write_policy(&policy);
+    support::stop(&mut service);
+    let mut service = deployment.start_on(
+        port,
+        &[(
+            "HODEI_PROXY__ALLOWED_HOSTS",
+            &allowed_hosts(&[upstream.port]),
+        )],
+    );
+
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-private").expect("a name");
+    let index = get(port, root, &format!("/cargo/cargo-group/{prefix}"), &token);
+    assert_eq!(
+        index.status, 404,
+        "the hidden reservation answered {}: it must be indistinguishable from unserved",
+        index.status
+    );
+    let body = String::from_utf8_lossy(&index.body).into_owned();
+    assert!(
+        !body.contains("cargo-hosted"),
+        "the refusal names the holder the caller cannot read:\n{body}"
+    );
+    let download = get(
+        port,
+        root,
+        "/cargo/cargo-group/api/v1/crates/hodei-private/1.0.0/download",
+        &token,
+    );
+    assert_eq!(download.status, 404, "{}", download.status);
+    let download_body = String::from_utf8_lossy(&download.body).into_owned();
+    assert!(
+        !download_body.contains("cargo-hosted"),
+        "the download refusal names the hidden holder:\n{download_body}"
+    );
+
+    // The direct proxy path is bound by the same rule: the name is
+    // blocked — the impersonation is not served — and the holder is not
+    // named.
+    let direct = get(port, root, &format!("/cargo/cargo-mirror/{prefix}"), &token);
+    assert_eq!(direct.status, 404, "{}", direct.status);
+    let direct_body = String::from_utf8_lossy(&direct.body).into_owned();
+    assert!(
+        !direct_body.contains("cargo-hosted"),
+        "the direct refusal names the hidden holder:\n{direct_body}"
+    );
+
+    // And the impersonation was never consulted, whoever asks.
+    assert!(
+        !upstream.was_asked_about("hodei-private"),
+        "the hidden reservation leaked the name to the upstream:\n{:?}",
+        upstream.asked_paths()
     );
     support::stop(&mut service);
 }

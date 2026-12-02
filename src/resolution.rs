@@ -78,6 +78,11 @@ pub enum ResolutionError {
     GatewayTimeout,
     /// Proxy is offline and holds no verified cached copy.
     Offline(&'static str),
+    /// The content cannot be trusted: an integrity or security rule failed
+    /// on what the upstream delivered or on what the cache holds. This is
+    /// never an availability problem: whoever composes across origins must
+    /// stop here instead of walking past to another member.
+    Untrustworthy(&'static str),
     /// Path falls under a reserved namespace and is blocked from public upstreams.
     ReservedNamespace(String),
     /// The admission pipeline refused to publish the digest (HSP-153).
@@ -141,6 +146,7 @@ impl ResolutionError {
             Self::NotImplemented(reason) => (StatusCode::NOT_IMPLEMENTED, reason.to_string()),
             Self::MethodNotAllowed(reason) => (StatusCode::METHOD_NOT_ALLOWED, reason.to_string()),
             Self::BadGateway(reason) => (StatusCode::BAD_GATEWAY, reason.to_string()),
+            Self::Untrustworthy(reason) => (StatusCode::BAD_GATEWAY, reason.to_string()),
             Self::GatewayTimeout => (
                 StatusCode::GATEWAY_TIMEOUT,
                 "the upstream did not answer in time".to_string(),
@@ -798,7 +804,10 @@ pub(crate) async fn the_proxy_asset_as_verified(
             let asset = current.ok_or(ResolutionError::Internal)?;
             if digest_mismatch {
                 plane.metrics.record_offline_miss();
-                return Err(ResolutionError::Offline(
+                // The copy is corrupt: an integrity failure, not an
+                // outage. Whoever composes across origins must not treat
+                // it as "this member does not have it".
+                return Err(ResolutionError::Untrustworthy(
                     "the cached content does not match the expected digest",
                 ));
             }
@@ -810,7 +819,7 @@ pub(crate) async fn the_proxy_asset_as_verified(
                     "the cached content failed its integrity check"
                 );
                 plane.metrics.record_offline_miss();
-                return Err(ResolutionError::Offline(
+                return Err(ResolutionError::Untrustworthy(
                     "the cached content failed its integrity check",
                 ));
             }
@@ -829,7 +838,9 @@ pub(crate) async fn the_proxy_asset_as_verified(
         CacheDecision::Quarantined if digest_mismatch || force_fetch => None,
         CacheDecision::Quarantined => {
             plane.metrics.record_quarantined();
-            return Err(ResolutionError::BadGateway(
+            // The refusal of the admission pipeline is a security verdict,
+            // not an outage: it stops whoever composes across origins.
+            return Err(ResolutionError::Untrustworthy(
                 "the upstream content is withheld pending review",
             ));
         }
@@ -1060,7 +1071,14 @@ fn the_proxy_failure(
         ResolveError::Fetch(FetchError::Timeout) => ProxyFailure::Timeout,
         ResolveError::Fetch(FetchError::OutOfScope) => ProxyFailure::OutOfScope,
         ResolveError::Fetch(FetchError::Offline) => ProxyFailure::Offline,
-        ResolveError::Fetch(FetchError::Egress(_)) => ProxyFailure::NotReachable,
+        // The egress policy, a refused redirect and a malformed response
+        // are integrity or security verdicts about the upstream: they
+        // travel typed, never as an availability failure.
+        ResolveError::Fetch(FetchError::Egress(_)) => {
+            ProxyFailure::Untrustworthy("the egress policy does not allow that upstream")
+        }
+        ResolveError::Fetch(FetchError::Redirect(reason)) => ProxyFailure::Untrustworthy(reason),
+        ResolveError::Fetch(FetchError::BadResponse(reason)) => ProxyFailure::Untrustworthy(reason),
         ResolveError::Fetch(FetchError::ChecksumMismatch | FetchError::ChecksumMissing) => {
             ProxyFailure::Unverified
         }
@@ -1095,15 +1113,18 @@ fn the_proxy_error(failure: &crate::proxy::cache::ProxyFailure) -> ResolutionErr
         ProxyFailure::NotFound | ProxyFailure::OutOfScope => ResolutionError::NotFound,
         ProxyFailure::Busy => ResolutionError::Unavailable,
         ProxyFailure::Timeout => ResolutionError::GatewayTimeout,
+        // The egress policy is a security verdict: typed, never an
+        // availability failure a composer could walk past.
         ProxyFailure::NotReachable => {
-            ResolutionError::BadGateway("the upstream is not reachable from this service")
+            ResolutionError::Untrustworthy("the upstream is not reachable from this service")
         }
         ProxyFailure::Unverified => {
-            ResolutionError::BadGateway("the upstream content could not be verified")
+            ResolutionError::Untrustworthy("the upstream content could not be verified")
         }
         ProxyFailure::Incomplete => {
-            ResolutionError::BadGateway("the upstream content is incomplete or too large")
+            ResolutionError::Untrustworthy("the upstream content is incomplete or too large")
         }
+        ProxyFailure::Untrustworthy(reason) => ResolutionError::Untrustworthy(reason),
         ProxyFailure::UpstreamFailed => ResolutionError::BadGateway("the upstream did not deliver"),
         ProxyFailure::Offline => ResolutionError::Offline(
             "the proxy is offline and does not hold a verified copy of that content",

@@ -401,6 +401,10 @@ pub enum ProxyFailure {
     /// The upstream did not deliver (network error, unexpected status, credential).
     #[error("the upstream did not deliver")]
     UpstreamFailed,
+    /// The content cannot be trusted: an integrity or security rule failed
+    /// on what the upstream delivered. Never an availability failure.
+    #[error("the upstream content cannot be trusted: {0}")]
+    Untrustworthy(&'static str),
     /// The service does not go out to the network.
     #[error("the service is offline")]
     Offline,
@@ -436,6 +440,7 @@ impl ProxyFailure {
                 | Self::NotReachable
                 | Self::Unverified
                 | Self::Incomplete
+                | Self::Untrustworthy(_)
                 | Self::UpstreamFailed
         )
     }
@@ -665,6 +670,7 @@ mod tests {
             ProxyFailure::NotReachable,
             ProxyFailure::Unverified,
             ProxyFailure::Incomplete,
+            ProxyFailure::Untrustworthy("test"),
             ProxyFailure::UpstreamFailed,
         ] {
             assert!(failure.is_upstream_error(), "{failure:?}");

@@ -2113,23 +2113,27 @@ mod tests {
         );
     }
 
-    /// A cell accredited with no case that drives a client: the cargo
-    /// group cell is doctored to claim a native client its cases do not
-    /// exercise, and the audit refuses the claim.
+    /// A cell accredited for a modality the release does not serve: the
+    /// declaration says conan group is accredited, and the release does
+    /// not serve conan group at all. The audit refuses the accreditation
+    /// of what it does not serve.
     #[test]
     fn a_cell_accredited_outside_the_service_is_refused() {
         let mut matrix = matrix();
         for cell in matrix.iter_mut() {
-            if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Group {
-                cell.evidence = &["hsp106_proxy_e2e"];
+            if cell.format == RepositoryFormat::Conan && cell.mode == RepositoryMode::Group {
+                cell.declarable = true;
+                cell.served = true;
+                cell.status = Accreditation::NativeClient;
+                cell.evidence = &["hsp159_conan_group"];
                 cell.cases = &[];
                 cell.note = "";
             }
         }
         let failure = audit(&matrix, RepositoryFormat::declared(), &served_pairs())
-            .expect_err("a native client accreditation without a client case is a fraud");
+            .expect_err("conan group is not served: the accreditation is a fraud");
         assert!(
-            failure.to_string().contains("cargo") && failure.to_string().contains("group"),
+            failure.to_string().contains("conan") && failure.to_string().contains("group"),
             "the explanation names the cell: {failure}"
         );
     }

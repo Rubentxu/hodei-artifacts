@@ -482,9 +482,19 @@ pub fn same_checksum(left: &str, right: &str) -> bool {
     left.eq_ignore_ascii_case(right)
 }
 
+/// Whether a checksum is a sha256: exactly 64 hexadecimal digits. The
+/// comparison later is by value, so the case is normalized here.
+fn is_sha256_hex(cksum: &str) -> bool {
+    cksum.len() == 64 && cksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 /// The offered line inside a member's index line, already parsed as JSON.
+///
+/// `name` is the crate the document is about: a line for another crate is
+/// not a line of this index, and a checksum that is not a sha256 commits
+/// nothing. Both are unusable, never silently skipped.
 #[allow(clippy::result_large_err)]
-pub fn offered_line(line: &Value) -> Result<OfferedLine, CompositionError> {
+pub fn offered_line(name: &str, line: &Value) -> Result<OfferedLine, CompositionError> {
     let declared = line["vers"]
         .as_str()
         .ok_or(CompositionError::UnusableLine("the line has no version"))?;
@@ -492,8 +502,15 @@ pub fn offered_line(line: &Value) -> Result<OfferedLine, CompositionError> {
         .map_err(|_| CompositionError::UnusableLine("the version is not strict semver"))?;
     let cksum = line["cksum"]
         .as_str()
-        .filter(|cksum| !cksum.is_empty())
-        .ok_or(CompositionError::UnusableLine("the line has no checksum"))?;
+        .filter(|cksum| is_sha256_hex(cksum))
+        .ok_or(CompositionError::UnusableLine(
+            "the line has no sha256 checksum",
+        ))?;
+    if line["name"].as_str() != Some(name) {
+        return Err(CompositionError::UnusableLine(
+            "the line is for another crate",
+        ));
+    }
     Ok(OfferedLine {
         version,
         line: line.clone(),
@@ -506,7 +523,7 @@ pub fn offered_line(line: &Value) -> Result<OfferedLine, CompositionError> {
 /// documents. An empty document offers nothing; a line that cannot be read
 /// is an error, never a silent skip.
 #[allow(clippy::result_large_err)]
-pub fn parse_index_document(text: &str) -> Result<Vec<OfferedLine>, CompositionError> {
+pub fn parse_index_document(name: &str, text: &str) -> Result<Vec<OfferedLine>, CompositionError> {
     let mut lines = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() {
@@ -514,7 +531,7 @@ pub fn parse_index_document(text: &str) -> Result<Vec<OfferedLine>, CompositionE
         }
         let parsed: Value = serde_json::from_str(line)
             .map_err(|_| CompositionError::UnusableLine("the line is not JSON"))?;
-        lines.push(offered_line(&parsed)?);
+        lines.push(offered_line(name, &parsed)?);
     }
     Ok(lines)
 }
@@ -748,16 +765,29 @@ mod tests {
         assert!(!valid_version("two"));
     }
 
+    /// A checksum that IS a sha256, derived from a short tag so the tests
+    /// can still tell two checksums apart by their first characters.
+    fn the_hex(tag: &str) -> String {
+        let mut cksum = String::from(tag);
+        while cksum.len() < 64 {
+            cksum.push('0');
+        }
+        cksum
+    }
+
     fn a_line(name: &str, version: &str, cksum: &str) -> OfferedLine {
-        offered_line(&json!({
-            "name": name,
-            "vers": version,
-            "deps": [],
-            "cksum": cksum,
-            "features": {},
-            "yanked": false,
-            "v": 2,
-        }))
+        offered_line(
+            name,
+            &json!({
+                "name": name,
+                "vers": version,
+                "deps": [],
+                "cksum": the_hex(cksum),
+                "features": {},
+                "yanked": false,
+                "v": 2,
+            }),
+        )
         .expect("a usable line")
     }
 
@@ -765,24 +795,67 @@ mod tests {
     fn the_index_document_is_ndjson_and_a_bad_line_is_an_error() {
         let doc = format!(
             "{}\n{}\n",
-            json!({"name": "pkg", "vers": "1.0.0", "deps": [], "cksum": "aa", "features": {}}),
-            json!({"name": "pkg", "vers": "2.0.0", "deps": [], "cksum": "bb", "features": {}})
+            json!({"name": "pkg", "vers": "1.0.0", "deps": [], "cksum": the_hex("aa"), "features": {}}),
+            json!({"name": "pkg", "vers": "2.0.0", "deps": [], "cksum": the_hex("bb"), "features": {}})
         );
-        let lines = parse_index_document(&doc).expect("usable");
+        let lines = parse_index_document("pkg", &doc).expect("usable");
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].version.to_string(), "1.0.0");
-        assert_eq!(lines[1].cksum, "bb");
-        assert_eq!(parse_index_document("").expect("empty"), Vec::new());
+        assert_eq!(lines[1].cksum, the_hex("bb"));
+        assert_eq!(parse_index_document("pkg", "").expect("empty"), Vec::new());
         assert_eq!(
-            parse_index_document("\n \n").expect("blank lines offer nothing"),
+            parse_index_document("pkg", "\n \n").expect("blank lines offer nothing"),
             Vec::new()
         );
-        let unusable = parse_index_document("{\"vers\": \"1.0.0\"}\nnot json\n");
+        // A usable line followed by a line that is not JSON: the error the
+        // document ends with is THE NOT-JSON one, so the parse really
+        // reached the second line.
+        let unusable = parse_index_document(
+            "pkg",
+            &format!(
+                "{}\nnot json\n",
+                json!({"name": "pkg", "vers": "1.0.0", "deps": [], "cksum": the_hex("aa"), "features": {}})
+            ),
+        );
         assert!(matches!(unusable, Err(CompositionError::UnusableLine(_))));
-        let no_cksum = parse_index_document("{\"vers\": \"1.0.0\"}");
+        let no_cksum = parse_index_document("pkg", "{\"vers\": \"1.0.0\"}");
         assert!(matches!(no_cksum, Err(CompositionError::UnusableLine(_))));
-        let no_semver = parse_index_document("{\"vers\": \"1.0\", \"cksum\": \"aa\"}");
+        let no_semver = parse_index_document(
+            "pkg",
+            &format!("{{\"vers\": \"1.0\", \"cksum\": \"{}\"}}", the_hex("aa")),
+        );
         assert!(matches!(no_semver, Err(CompositionError::UnusableLine(_))));
+    }
+
+    #[test]
+    fn a_checksum_that_is_not_a_sha256_and_a_line_for_another_crate_are_unusable() {
+        let short = offered_line(
+            "pkg",
+            &json!({"name": "pkg", "vers": "1.0.0", "deps": [], "cksum": "aa", "features": {}}),
+        );
+        assert!(matches!(short, Err(CompositionError::UnusableLine(_))));
+        let not_hex = offered_line(
+            "pkg",
+            &json!({"name": "pkg", "vers": "1.0.0", "deps": [], "cksum": the_hex("zz"), "features": {}}),
+        );
+        assert!(matches!(not_hex, Err(CompositionError::UnusableLine(_))));
+        let other_crate = offered_line(
+            "pkg",
+            &json!({"name": "other", "vers": "1.0.0", "deps": [], "cksum": the_hex("aa"), "features": {}}),
+        );
+        assert!(matches!(
+            other_crate,
+            Err(CompositionError::UnusableLine(_))
+        ));
+        // The same line, asked by its own crate, is usable — and the case
+        // of the checksum is normalized, because the comparison later is
+        // by value.
+        let usable = offered_line(
+            "pkg",
+            &json!({"name": "pkg", "vers": "1.0.0", "deps": [], "cksum": the_hex("aa").to_uppercase(), "features": {}}),
+        )
+        .expect("usable");
+        assert_eq!(usable.cksum, the_hex("aa"));
     }
 
     #[test]
@@ -827,8 +900,14 @@ mod tests {
         };
         assert_eq!(name, "pkg");
         assert_eq!(version, "1.0.0");
-        assert_eq!((first.as_str(), first_cksum.as_str()), ("hosted", "aa"));
-        assert_eq!((second.as_str(), second_cksum.as_str()), ("mirror", "bb"));
+        assert_eq!(
+            (first.as_str(), first_cksum.as_str()),
+            ("hosted", the_hex("aa").as_str())
+        );
+        assert_eq!(
+            (second.as_str(), second_cksum.as_str()),
+            ("mirror", the_hex("bb").as_str())
+        );
     }
 
     #[test]
