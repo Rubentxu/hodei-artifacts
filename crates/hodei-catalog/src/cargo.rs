@@ -416,6 +416,158 @@ pub fn valid_version(version: &str) -> bool {
     semver::Version::parse(version).is_ok()
 }
 
+// ---------------------------------------------------------------------------
+// Group composition
+// ---------------------------------------------------------------------------
+
+/// One version a member of a group offers for a crate: the index line, the
+/// version it declares and the checksum the bytes of that version must have.
+///
+/// The provenance of a version in a composed index is the member that
+/// contributed its line: the line says the checksum and the member says where
+/// the bytes come from, and they never come from different origins.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OfferedLine {
+    /// The version the line declares, parsed: the composition sorts by it.
+    pub version: semver::Version,
+    /// The index line, as the member holds it.
+    pub line: Value,
+    /// The checksum the line declares, in lowercase.
+    pub cksum: String,
+}
+
+/// Why the sparse index of a crate cannot be composed across the members of
+/// a group.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum CompositionError {
+    /// Two members declare the same version and disagree about its bytes.
+    /// Nobody is served: picking one would be a decision made without
+    /// evidence, and the client would build against bytes nobody can vouch
+    /// for together.
+    #[error(
+        "the version {version} of {name} is declared by {first} with checksum \
+         {first_cksum} and by {second} with checksum {second_cksum}: the members \
+         disagree about the bytes of the same version"
+    )]
+    VersionConflict {
+        /// The normalized crate name.
+        name: String,
+        /// The version both members declare.
+        version: String,
+        /// The first member in precedence order.
+        first: String,
+        /// The checksum the first member declares.
+        first_cksum: String,
+        /// The second member.
+        second: String,
+        /// The checksum the second member declares.
+        second_cksum: String,
+    },
+    /// A line of a member's index cannot be read: no line is invented in
+    /// its place.
+    #[error("the index of a member holds an unusable line: {0}")]
+    UnusableLine(&'static str),
+}
+
+impl CompositionError {
+    /// The reason, as it is told to the client.
+    pub fn message(&self) -> String {
+        self.to_string()
+    }
+}
+
+/// Whether two checksums name the same bytes: the comparison is by the
+/// value, never by who wrote it.
+pub fn same_checksum(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+/// The offered line inside a member's index line, already parsed as JSON.
+#[allow(clippy::result_large_err)]
+pub fn offered_line(line: &Value) -> Result<OfferedLine, CompositionError> {
+    let declared = line["vers"]
+        .as_str()
+        .ok_or(CompositionError::UnusableLine("the line has no version"))?;
+    let version = semver::Version::parse(declared)
+        .map_err(|_| CompositionError::UnusableLine("the version is not strict semver"))?;
+    let cksum = line["cksum"]
+        .as_str()
+        .filter(|cksum| !cksum.is_empty())
+        .ok_or(CompositionError::UnusableLine("the line has no checksum"))?;
+    Ok(OfferedLine {
+        version,
+        line: line.clone(),
+        cksum: cksum.to_lowercase(),
+    })
+}
+
+/// The versions an index document offers: NDJSON, one version per line, the
+/// way an upstream writes it and the way a hosted member stores its
+/// documents. An empty document offers nothing; a line that cannot be read
+/// is an error, never a silent skip.
+#[allow(clippy::result_large_err)]
+pub fn parse_index_document(text: &str) -> Result<Vec<OfferedLine>, CompositionError> {
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let parsed: Value = serde_json::from_str(line)
+            .map_err(|_| CompositionError::UnusableLine("the line is not JSON"))?;
+        lines.push(offered_line(&parsed)?);
+    }
+    Ok(lines)
+}
+
+/// The composed sparse index of a crate across the members of a group.
+///
+/// `contributions` are the members **in precedence order**, each with the
+/// lines it offers. The rule is per crate and version, and it is the same
+/// for the index and for the download:
+///
+/// - the first member that offers a version **owns** it: its line, its
+///   checksum and its bytes are the ones served;
+/// - a later member that offers the same version with the **same** checksum
+///   adds nothing: one line, one origin;
+/// - a later member that offers the same version with a **different**
+///   checksum stops the composition with an explicit conflict: the members
+///   disagree about the bytes of one version, and serving the first
+///   arbitrarily would hide a disagreement the operator has to resolve.
+///
+/// The composed lines come out ordered by version, the order the protocol
+/// expects.
+#[allow(clippy::result_large_err)]
+pub fn compose_index(
+    name: &str,
+    contributions: &[(&str, &[OfferedLine])],
+) -> Result<Vec<(OfferedLine, String)>, CompositionError> {
+    let mut composed: Vec<(OfferedLine, String)> = Vec::new();
+    for (member, lines) in contributions {
+        for offered in *lines {
+            match composed
+                .iter()
+                .find(|(known, _)| known.version == offered.version)
+            {
+                Some((known, owner)) => {
+                    if !same_checksum(&known.cksum, &offered.cksum) {
+                        return Err(CompositionError::VersionConflict {
+                            name: name.to_string(),
+                            version: offered.version.to_string(),
+                            first: owner.clone(),
+                            first_cksum: known.cksum.clone(),
+                            second: (*member).to_string(),
+                            second_cksum: offered.cksum.clone(),
+                        });
+                    }
+                }
+                None => composed.push((offered.clone(), (*member).to_string())),
+            }
+        }
+    }
+    composed.sort_by(|left, right| left.0.version.cmp(&right.0.version));
+    Ok(composed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -594,5 +746,94 @@ mod tests {
         assert!(valid_version("0.1.0-alpha.1"));
         assert!(!valid_version("1.0"));
         assert!(!valid_version("two"));
+    }
+
+    fn a_line(name: &str, version: &str, cksum: &str) -> OfferedLine {
+        offered_line(&json!({
+            "name": name,
+            "vers": version,
+            "deps": [],
+            "cksum": cksum,
+            "features": {},
+            "yanked": false,
+            "v": 2,
+        }))
+        .expect("a usable line")
+    }
+
+    #[test]
+    fn the_index_document_is_ndjson_and_a_bad_line_is_an_error() {
+        let doc = format!(
+            "{}\n{}\n",
+            json!({"name": "pkg", "vers": "1.0.0", "deps": [], "cksum": "aa", "features": {}}),
+            json!({"name": "pkg", "vers": "2.0.0", "deps": [], "cksum": "bb", "features": {}})
+        );
+        let lines = parse_index_document(&doc).expect("usable");
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].version.to_string(), "1.0.0");
+        assert_eq!(lines[1].cksum, "bb");
+        assert_eq!(parse_index_document("").expect("empty"), Vec::new());
+        assert_eq!(
+            parse_index_document("\n \n").expect("blank lines offer nothing"),
+            Vec::new()
+        );
+        let unusable = parse_index_document("{\"vers\": \"1.0.0\"}\nnot json\n");
+        assert!(matches!(unusable, Err(CompositionError::UnusableLine(_))));
+        let no_cksum = parse_index_document("{\"vers\": \"1.0.0\"}");
+        assert!(matches!(no_cksum, Err(CompositionError::UnusableLine(_))));
+        let no_semver = parse_index_document("{\"vers\": \"1.0\", \"cksum\": \"aa\"}");
+        assert!(matches!(no_semver, Err(CompositionError::UnusableLine(_))));
+    }
+
+    #[test]
+    fn the_composition_gives_each_version_to_its_first_member_in_order() {
+        let first = vec![a_line("pkg", "1.0.0", "aa"), a_line("pkg", "2.0.0", "cc")];
+        let second = vec![a_line("pkg", "2.0.0", "cc"), a_line("pkg", "3.0.0", "dd")];
+        let composed =
+            compose_index("pkg", &[("hosted", &first), ("mirror", &second)]).expect("composed");
+        assert_eq!(composed.len(), 3, "the repeated version counts once");
+        assert_eq!(composed[0].0.version.to_string(), "1.0.0");
+        assert_eq!(composed[0].1, "hosted");
+        assert_eq!(composed[1].0.version.to_string(), "2.0.0");
+        assert_eq!(composed[1].1, "hosted", "the first member owns the version");
+        assert_eq!(composed[2].0.version.to_string(), "3.0.0");
+        assert_eq!(composed[2].1, "mirror");
+        assert!(
+            composed
+                .windows(2)
+                .all(|window| window[0].0.version < window[1].0.version),
+            "the composed index is ordered by version"
+        );
+    }
+
+    #[test]
+    fn a_version_declared_twice_with_other_bytes_stops_the_composition() {
+        let first = vec![a_line("pkg", "1.0.0", "aa")];
+        let second = vec![a_line("pkg", "1.0.0", "bb")];
+        let error = compose_index("pkg", &[("hosted", &first), ("mirror", &second)])
+            .expect_err("the conflict stops the composition");
+        let explained = error.message();
+        assert!(explained.contains("hosted") && explained.contains("mirror"));
+        let CompositionError::VersionConflict {
+            name,
+            version,
+            first,
+            first_cksum,
+            second,
+            second_cksum,
+        } = error
+        else {
+            panic!("expected a version conflict");
+        };
+        assert_eq!(name, "pkg");
+        assert_eq!(version, "1.0.0");
+        assert_eq!((first.as_str(), first_cksum.as_str()), ("hosted", "aa"));
+        assert_eq!((second.as_str(), second_cksum.as_str()), ("mirror", "bb"));
+    }
+
+    #[test]
+    fn the_checksums_agree_without_caring_about_the_case() {
+        assert!(same_checksum("AA12", "aa12"));
+        assert!(!same_checksum("aa12", "bb34"));
     }
 }

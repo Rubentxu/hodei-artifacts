@@ -30,6 +30,36 @@
 //! reserved: the proxy blocks it and does not fall through to the upstream,
 //! neither from cache nor live: the upstream cannot impersonate what the
 //! hosted one already published.
+//!
+//! # Group
+//!
+//! A **group** cargo repository is an ordered list of members (hosted and
+//! proxy) behind one sparse index. The composition is per crate and version,
+//! and the download follows the line that won:
+//!
+//! - The members are walked in the order their configuration declares, and
+//!   that order is the precedence: the first member that offers a version
+//!   owns it — its index line, its checksum and its bytes. A later member
+//!   that offers the same version with the same checksum adds nothing; with
+//!   a **different** checksum the composition stops with an explicit 409:
+//!   the members disagree about the bytes of one version, and serving the
+//!   first arbitrarily would hide a disagreement the operator has to
+//!   resolve.
+//! - A name a **hosted** repository of the account already knows is
+//!   reserved, exactly as it is for a standalone proxy: the proxy members of
+//!   the group do not contribute anything for that crate (neither live nor
+//!   from the cache), the hosted members still contribute theirs, and a
+//!   group with no hosted answer for it answers 409.
+//! - Cedar decides on the group **and** on each member: a member the
+//!   principal cannot read is omitted from the walk, and the group never
+//!   grants what the direct path would refuse.
+//! - A proxy member that cannot reach its upstream without a verified copy
+//!   is a miss, not a failure: the next member is tried, and if nobody
+//!   served what was asked the offline error is answered. What a proxy
+//!   member already holds in its cache keeps being served without network.
+//! - The `config.json` of the group is this service's: the client reads the
+//!   composed index and downloads every version here, whatever member
+//!   backs it. The group never publishes.
 
 use axum::{
     body::Body,
@@ -40,7 +70,7 @@ use axum::{
 use hodei_catalog::{
     CatalogError, PackageCoordinates, Publication, RepositoryDescriptor, RepositoryFormat,
     RepositoryMode,
-    cargo::{self, CargoError, Route},
+    cargo::{self, CargoError, CompositionError, OfferedLine, Route},
 };
 use hodei_evidence::ContentDigest;
 use serde_json::{Value, json};
@@ -51,6 +81,7 @@ use super::raw::{
     the_blob_error, the_catalog, the_content_store, the_context, the_decision, the_proxy_asset,
     the_proxy_asset_at, the_publication_error, the_repository_in, write_the_content,
 };
+use super::raw_group::{Step, global_only, record_resolution, the_governed_leaves, trail_text};
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
 use crate::handlers::{correlation_id, record_audit};
@@ -195,27 +226,42 @@ pub async fn handle(
             Ok(json_response(StatusCode::OK, &body, None, &correlation))
         }
         (Route::Index { name }, true, _) => {
-            let outcome = if repository.mode == RepositoryMode::Proxy {
-                read_proxy_index(
-                    &state,
-                    &context,
-                    &repository,
-                    name,
-                    method == Method::HEAD,
-                    &correlation,
-                )
-                .await
-            } else {
-                read_index(
-                    &state,
-                    &context,
-                    &repository,
-                    name,
-                    method == Method::HEAD,
-                    &headers,
-                    &correlation,
-                )
-                .await
+            let outcome = match repository.mode {
+                RepositoryMode::Proxy => {
+                    read_proxy_index(
+                        &state,
+                        &context,
+                        &repository,
+                        name,
+                        method == Method::HEAD,
+                        &correlation,
+                    )
+                    .await
+                }
+                RepositoryMode::Group => {
+                    read_group_index(
+                        &state,
+                        &context,
+                        &repository,
+                        name,
+                        method == Method::HEAD,
+                        &headers,
+                        &correlation,
+                    )
+                    .await
+                }
+                _ => {
+                    read_index(
+                        &state,
+                        &context,
+                        &repository,
+                        name,
+                        method == Method::HEAD,
+                        &headers,
+                        &correlation,
+                    )
+                    .await
+                }
             };
             record_outcome(
                 &state,
@@ -228,28 +274,43 @@ pub async fn handle(
             outcome
         }
         (Route::Download { name, version }, true, _) => {
-            let outcome = if repository.mode == RepositoryMode::Proxy {
-                read_proxy_download(
-                    &state,
-                    &context,
-                    &repository,
-                    name,
-                    version,
-                    method == Method::HEAD,
-                    &correlation,
-                )
-                .await
-            } else {
-                let asset_path = format!("{name}/-/{name}-{version}.crate");
-                read_crate(
-                    &state,
-                    &context,
-                    repository.clone(),
-                    &asset_path,
-                    method == Method::HEAD,
-                    &correlation,
-                )
-                .await
+            let outcome = match repository.mode {
+                RepositoryMode::Proxy => {
+                    read_proxy_download(
+                        &state,
+                        &context,
+                        &repository,
+                        name,
+                        version,
+                        method == Method::HEAD,
+                        &correlation,
+                    )
+                    .await
+                }
+                RepositoryMode::Group => {
+                    read_group_download(
+                        &state,
+                        &context,
+                        &repository,
+                        name,
+                        version,
+                        method == Method::HEAD,
+                        &correlation,
+                    )
+                    .await
+                }
+                _ => {
+                    let asset_path = format!("{name}/-/{name}-{version}.crate");
+                    read_crate(
+                        &state,
+                        &context,
+                        repository.clone(),
+                        &asset_path,
+                        method == Method::HEAD,
+                        &correlation,
+                    )
+                    .await
+                }
             };
             record_outcome(
                 &state,
@@ -262,10 +323,11 @@ pub async fn handle(
             outcome
         }
         (Route::Publish, false, true) => {
-            if repository.mode == RepositoryMode::Proxy {
+            if repository.mode != RepositoryMode::Hosted {
                 return Err(Failure::plain(
                     StatusCode::METHOD_NOT_ALLOWED,
-                    "a proxy does not publish: the upstream is the only writer",
+                    "only a hosted cargo repository publishes: the upstream of a proxy is the \
+                     only writer there, and a group has no bytes of its own",
                 ));
             }
             publish(&state, &context, &repository, request, &correlation).await
@@ -967,4 +1029,400 @@ async fn serve_proxy_document(
         }
     }
     Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// Group
+// ---------------------------------------------------------------------------
+
+/// What one member of a group answers for a crate.
+enum Offering {
+    /// The lines of the crate's index the member holds.
+    Lines(Vec<OfferedLine>),
+    /// The member says with certainty that it does not have the crate.
+    Missing,
+    /// The member cannot reach its upstream and holds no verified copy:
+    /// the next member is tried, and the error is remembered in case nobody
+    /// serves anything.
+    Offline(RawApiError),
+}
+
+/// The index lines of a crate as one member holds them.
+///
+/// A hosted member assembles its own published documents; a proxy member
+/// brings the document of its upstream, byte for byte, whose lines are the
+/// checksums its own downloads verify. A line nobody can read stops the
+/// resolution: an index with a hole is not an index.
+async fn the_member_offering(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    member: &RepositoryDescriptor,
+    normalized: &str,
+    correlation: &str,
+) -> Result<Offering, Failure> {
+    match member.mode {
+        RepositoryMode::Proxy => {
+            let index_path = Route::index_path(normalized)?;
+            match the_proxy_asset(state, context, member, &index_path, correlation).await {
+                Ok(served) => {
+                    let bytes = proxy_bytes(state, &served.asset, false).await?;
+                    let text = std::str::from_utf8(&bytes).map_err(|_| {
+                        Failure::plain(
+                            StatusCode::BAD_GATEWAY,
+                            "the index of the upstream is not text",
+                        )
+                    })?;
+                    cargo::parse_index_document(text)
+                        .map(Offering::Lines)
+                        .map_err(|error| Failure::plain(StatusCode::BAD_GATEWAY, &error.message()))
+                }
+                Err(RawApiError::NotFound) => Ok(Offering::Missing),
+                Err(error @ RawApiError::Offline(_)) => Ok(Offering::Offline(error)),
+                // A member that cannot deliver from its upstream —
+                // unreachable, timed out or failed — is a miss, not a
+                // failure: the next member is tried, and the failure is
+                // remembered in case nobody serves what was asked. A
+                // member whose upstream delivers content that does not
+                // VERIFY, or that arrives incomplete, is not an
+                // availability problem: the resolution stops there and
+                // says so.
+                Err(RawApiError::GatewayTimeout) => Ok(Offering::Offline(RawApiError::Offline(
+                    "the upstream of the member did not answer in time",
+                ))),
+                Err(RawApiError::BadGateway(reason))
+                    if reason.contains("not reachable") || reason.contains("did not deliver") =>
+                {
+                    Ok(Offering::Offline(RawApiError::Offline(reason)))
+                }
+                Err(other) => Err(other.into()),
+            }
+        }
+        _ => {
+            let (reader, _) = the_catalog(state)?;
+            let store = the_content_store(state)?;
+            let records = reader
+                .assets_under(
+                    context.account().as_str(),
+                    &member.repo_key,
+                    &Route::version_prefix(normalized),
+                )
+                .await
+                .map_err(|error| Failure::from(the_publication_error_ref(&error)))?;
+            let mut lines = Vec::with_capacity(records.len());
+            for record in records {
+                let bytes = store
+                    .get(&record.digest)
+                    .await
+                    .map_err(|error| the_blob_error(&error))?;
+                let line: serde_json::Value = serde_json::from_slice(&bytes).map_err(|_| {
+                    Failure::plain(
+                        StatusCode::BAD_GATEWAY,
+                        "a stored index document is not a valid line",
+                    )
+                })?;
+                lines.push(
+                    cargo::offered_line(&line).map_err(|error| {
+                        Failure::plain(StatusCode::BAD_GATEWAY, &error.message())
+                    })?,
+                );
+            }
+            Ok(Offering::Lines(lines))
+        }
+    }
+}
+
+/// The leaves of a group for one crate, with the members the group's
+/// namespace reservation left out and the judgement that denied them.
+async fn the_group_leaves(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    group: &RepositoryDescriptor,
+    normalized: &str,
+    trail: &mut Vec<(String, Step)>,
+) -> Result<
+    (
+        Vec<RepositoryDescriptor>,
+        Vec<String>,
+        Option<hodei_catalog::Judgement>,
+    ),
+    Failure,
+> {
+    let (leaves, denied, judgement) = the_governed_leaves(state, context, group, normalized)
+        .await
+        .map_err(Failure::from)?;
+    for key in &denied {
+        trail.push((key.clone(), Step::Deny));
+    }
+    Ok((leaves, denied, judgement))
+}
+
+/// Why nobody served a crate, when nobody did.
+///
+/// The offline error is answered only when there is nothing else to say: a
+/// member that is down is not the reason a reserved name is refused.
+fn the_unserved_error(
+    group: &RepositoryDescriptor,
+    reserved_by: Option<&str>,
+    offline: Option<RawApiError>,
+    denied: &[String],
+    judgement: Option<&hodei_catalog::Judgement>,
+) -> Failure {
+    if let Some(error) = offline {
+        return error.into();
+    }
+    if let Some(reserved_by) = reserved_by {
+        return Failure::plain(
+            StatusCode::CONFLICT,
+            &format!(
+                "the crate is reserved by the hosted repository {reserved_by}: the group does \
+                 not resolve it from its proxy members"
+            ),
+        );
+    }
+    if let Some(judgement) = judgement
+        && !denied.is_empty()
+    {
+        return super::raw_group::the_group_reservation_explanation(group, judgement, denied)
+            .into();
+    }
+    Failure::plain(
+        StatusCode::NOT_FOUND,
+        "there is no crate of that name in this group",
+    )
+}
+
+/// The sparse index of a crate on a group: the composition of what its
+/// members offer, each version owned by the first member in precedence that
+/// declared it, in the order of the versions.
+async fn read_group_index(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    group: &RepositoryDescriptor,
+    name: &str,
+    head: bool,
+    headers: &HeaderMap,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    the_decision(state, context, crate::actions::download_asset(), group)?;
+    let normalized = cargo::normalize(name)?;
+    let reserved_by = the_hosted_collision(state, context.account().as_str(), &normalized).await?;
+    let mut trail: Vec<(String, Step)> = Vec::new();
+    let (leaves, denied, judgement) =
+        the_group_leaves(state, context, group, &normalized, &mut trail).await?;
+
+    let mut holdings: Vec<(String, Vec<OfferedLine>)> = Vec::new();
+    let mut offline: Option<RawApiError> = None;
+    for member in &leaves {
+        let key = member.repo_key.clone();
+        global_only(member).map_err(Failure::from)?;
+        if reserved_by.is_some() && member.mode == RepositoryMode::Proxy {
+            // What a hosted repository of the account already published is
+            // never asked of an upstream: the reservation outranks the
+            // precedence of every proxy member.
+            trail.push((key, Step::Deny));
+            continue;
+        }
+        match the_member_offering(state, context, member, &normalized, correlation).await? {
+            Offering::Lines(lines) => {
+                trail.push((key.clone(), Step::Hit));
+                holdings.push((key, lines));
+            }
+            Offering::Missing => trail.push((key, Step::Miss)),
+            Offering::Offline(error) => {
+                trail.push((key, Step::Miss));
+                offline = Some(error);
+            }
+        }
+    }
+
+    let contributions: Vec<(&str, &[OfferedLine])> = holdings
+        .iter()
+        .map(|(key, lines)| (key.as_str(), lines.as_slice()))
+        .collect();
+    let composed = match cargo::compose_index(&normalized, &contributions) {
+        Ok(composed) => composed,
+        Err(error @ CompositionError::VersionConflict { .. }) => {
+            record_resolution(
+                state,
+                context,
+                group,
+                &normalized,
+                &trail_text(&trail),
+                false,
+                correlation,
+            );
+            return Err(Failure::plain(StatusCode::CONFLICT, &error.message()));
+        }
+        Err(error) => return Err(Failure::plain(StatusCode::BAD_GATEWAY, &error.message())),
+    };
+    record_resolution(
+        state,
+        context,
+        group,
+        &normalized,
+        &trail_text(&trail),
+        !composed.is_empty(),
+        correlation,
+    );
+    if composed.is_empty() {
+        return Err(the_unserved_error(
+            group,
+            reserved_by.as_deref(),
+            offline,
+            &denied,
+            judgement.as_ref(),
+        ));
+    }
+
+    let mut body = String::new();
+    let mut contributors: Vec<String> = Vec::new();
+    for (offered, member) in &composed {
+        body.push_str(&serde_json::to_string(&offered.line).expect("a line serializes"));
+        body.push('\n');
+        if !contributors.iter().any(|known| known == member) {
+            contributors.push(member.clone());
+        }
+    }
+    let digest = ContentDigest::of_bytes(body.as_bytes());
+    let etag = conditional::the_etag(&digest);
+    if let Some(response) = conditional_read(&etag, headers, correlation, head, body.as_bytes())? {
+        return Ok(response);
+    }
+    let mut response = body_response(
+        StatusCode::OK,
+        body.into_bytes(),
+        "application/json",
+        &etag,
+        correlation,
+    );
+    let resolved_by = (contributors.join(","), group.config.version);
+    crate::resolution::apply_group_headers(&mut response, &Some(resolved_by));
+    Ok(response)
+}
+
+/// The download of a version on a group: the members are walked in
+/// precedence, and the version is served by the first member that declares
+/// it — through that member's own path, so the bytes, their checksum and
+/// their provenance come from the same origin the index line names.
+///
+/// A version that a later member declares with other bytes is a conflict:
+/// the download is refused with the same explicitness the index refuses it.
+async fn read_group_download(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    group: &RepositoryDescriptor,
+    name: &str,
+    version: &str,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    the_decision(state, context, crate::actions::download_asset(), group)?;
+    let normalized = cargo::normalize(name)?;
+    let requested = semver::Version::parse(version).map_err(|_| {
+        Failure::plain(
+            StatusCode::NOT_FOUND,
+            "the version is not a strict semver this registry knows",
+        )
+    })?;
+    let reserved_by = the_hosted_collision(state, context.account().as_str(), &normalized).await?;
+    let mut trail: Vec<(String, Step)> = Vec::new();
+    let (leaves, denied, judgement) =
+        the_group_leaves(state, context, group, &normalized, &mut trail).await?;
+
+    let mut offline: Option<RawApiError> = None;
+    let mut owner: Option<(RepositoryDescriptor, String)> = None;
+    for member in &leaves {
+        let key = member.repo_key.clone();
+        global_only(member).map_err(Failure::from)?;
+        if reserved_by.is_some() && member.mode == RepositoryMode::Proxy {
+            trail.push((key, Step::Deny));
+            continue;
+        }
+        match the_member_offering(state, context, member, &normalized, correlation).await? {
+            Offering::Lines(lines) => match lines.iter().find(|line| line.version == requested) {
+                Some(line) => match &owner {
+                    None => {
+                        trail.push((key.clone(), Step::Hit));
+                        owner = Some((member.clone(), line.cksum.clone()));
+                    }
+                    Some((first, held)) => {
+                        if !cargo::same_checksum(held, &line.cksum) {
+                            let conflict = CompositionError::VersionConflict {
+                                name: normalized.clone(),
+                                version: requested.to_string(),
+                                first: first.repo_key.clone(),
+                                first_cksum: held.clone(),
+                                second: key.clone(),
+                                second_cksum: line.cksum.clone(),
+                            };
+                            record_resolution(
+                                state,
+                                context,
+                                group,
+                                &normalized,
+                                &trail_text(&trail),
+                                false,
+                                correlation,
+                            );
+                            return Err(Failure::plain(StatusCode::CONFLICT, &conflict.message()));
+                        }
+                        trail.push((key, Step::Miss));
+                    }
+                },
+                None => trail.push((key, Step::Miss)),
+            },
+            Offering::Missing => trail.push((key, Step::Miss)),
+            Offering::Offline(error) => {
+                trail.push((key, Step::Miss));
+                offline = Some(error);
+            }
+        }
+    }
+
+    let Some((member, _)) = owner else {
+        record_resolution(
+            state,
+            context,
+            group,
+            &normalized,
+            &trail_text(&trail),
+            false,
+            correlation,
+        );
+        return Err(the_unserved_error(
+            group,
+            reserved_by.as_deref(),
+            offline,
+            &denied,
+            judgement.as_ref(),
+        ));
+    };
+    record_resolution(
+        state,
+        context,
+        group,
+        &normalized,
+        &trail_text(&trail),
+        true,
+        correlation,
+    );
+    let asset_path = format!("{normalized}/-/{normalized}-{version}.crate");
+    if member.mode == RepositoryMode::Proxy {
+        // The member's own download path: the line of its upstream states
+        // the checksum and its template states where the bytes come from,
+        // and the bytes are verified against that line before they are
+        // served.
+        read_proxy_download(
+            state,
+            context,
+            &member,
+            &normalized,
+            version,
+            head,
+            correlation,
+        )
+        .await
+    } else {
+        read_crate(state, context, member, &asset_path, head, correlation).await
+    }
 }

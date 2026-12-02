@@ -160,8 +160,8 @@ impl RepositoryFormat {
     ///
     /// - `raw`, `maven2`, `npm`, `pypi`, `oci`, `go`, `nuget`, `apt`, and `rpm`
     ///   serve `hosted`, `proxy`, and `group`.
-    /// - `cargo` serves `hosted` and `proxy`; `group` is refused until sparse
-    ///   index composition across members is verified with a real client.
+    /// - `cargo` serves `hosted`, `proxy`, and `group`: the composed sparse
+    ///   index across members is verified with the real client (HSP-363).
     /// - `terraform` serves `proxy` (provider network mirror; not a provider
     ///   origin) and `hosted` (private module registry); `group` is refused.
     /// - `conan` and `galaxy` serve `hosted` only; `proxy` and `group` are
@@ -190,7 +190,11 @@ impl RepositoryFormat {
                 RepositoryMode::Proxy,
                 RepositoryMode::Group,
             ],
-            RepositoryFormat::Cargo => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
+            RepositoryFormat::Cargo => &[
+                RepositoryMode::Hosted,
+                RepositoryMode::Proxy,
+                RepositoryMode::Group,
+            ],
             RepositoryFormat::Apt => &[
                 RepositoryMode::Hosted,
                 RepositoryMode::Proxy,

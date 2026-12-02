@@ -1,0 +1,1389 @@
+//! The cargo **group** of HSP-363 against the real client (`cargo`).
+//!
+//! A group cargo repository is an ordered list of members (hosted and
+//! proxy) behind one sparse index. What the suites here demonstrate,
+//! with the **real** `cargo` resolving through source replacement:
+//!
+//! # Precedence (the behavior the group documents)
+//!
+//! - The members are walked in the order the group's configuration
+//!   declares, and that order **is the precedence**: the first member
+//!   that offers a version owns it — its index line, its checksum and
+//!   its bytes. A later member that offers the same version with the
+//!   **same** checksum adds nothing: one line, one origin.
+//! - A later member that offers the same version with a **different**
+//!   checksum stops the resolution with an explicit **409**: the members
+//!   disagree about the bytes of one version, and serving the first
+//!   arbitrarily would hide a disagreement the operator has to resolve.
+//!   Nothing is served.
+//! - A crate name a **hosted** repository of the account already knows is
+//!   **reserved**: the proxy members of the group contribute nothing for
+//!   it (neither live nor from the cache), the hosted members still do,
+//!   and a group with no hosted answer for it answers **409**. The
+//!   reservation outranks the precedence of every proxy member.
+//! - A member the principal **cannot read** (Cedar denies it) is omitted
+//!   from the walk: no line of it is served, its name is not leaked, and
+//!   the group never grants what the direct path would refuse.
+//! - A member that cannot reach its upstream without a verified copy is
+//!   a **miss**, not a failure: the next member is tried, and the offline
+//!   error only comes out when **nobody** serves what was asked.
+//! - The `config.json` of the group is **this service's**: the client
+//!   reads the composed index and downloads every version here, whatever
+//!   member backs it. The group never publishes.
+//!
+//! # What the client itself decides
+//!
+//! `cargo` reads the sparse index, downloads the `.crate` and verifies
+//! the `cksum` its line declares: the suite never re-implements the
+//! client. The `cargo` binary is required in the PATH: without it, the
+//! suite **fails** saying it is missing. The credential travels in the
+//! environment, never in argv.
+
+mod support;
+
+use std::collections::HashMap;
+use std::io::{Read as _, Write as _};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use sha2::{Digest as _, Sha256};
+use support::{Answer, Curl, Deployment, FIRST_ACCOUNT};
+
+/// The catalog seeder.
+#[test]
+fn the_catalog_can_be_seeded() {
+    support::seed_if_asked();
+}
+
+/// Requires the `cargo` command line.
+fn require_cargo() {
+    let found = Command::new("cargo")
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    assert!(
+        found,
+        "the cargo CLI is not installed: the Cargo suite needs `cargo` in the PATH"
+    );
+}
+
+/// The sha256 in lowercase hex: the `cksum` of the index.
+fn the_cksum(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// The result of one run of the client.
+struct Run {
+    ok: bool,
+    output: String,
+}
+
+/// An isolated `cargo`: its `CARGO_HOME`, its registry config and its
+/// credential.
+struct Client {
+    root: PathBuf,
+    cargo_home: PathBuf,
+    token: String,
+}
+
+impl Client {
+    /// A client whose `crates-io` source is **replaced** with a registry of
+    /// the service: every resolution — index, download, cksum — is the
+    /// client's own work against that one registry.
+    fn consumer(root: &Path, name: &str, port: u16, repository: &str, token: &str) -> Self {
+        let cargo_home = root.join(format!("cargo-home-{name}"));
+        std::fs::create_dir_all(&cargo_home).expect("the cargo home");
+        std::fs::write(
+            cargo_home.join("config.toml"),
+            format!(
+                "[source.crates-io]\nreplace-with = \"hodei\"\n\n\
+                 [registries.hodei]\nindex = \"sparse+http://127.0.0.1:{port}/cargo/{repository}/\"\n\n\
+                 [registry]\nglobal-credential-providers = [\"cargo:token\"]\n"
+            ),
+        )
+        .expect("the source replacement is written");
+        Self::with_credentials(root, cargo_home, token)
+    }
+
+    /// A client that talks to **one registry by name** (no replacement):
+    /// the way a producer publishes to the hosted member directly, the
+    /// group never being a publish surface.
+    fn publisher(root: &Path, name: &str, port: u16, repository: &str, token: &str) -> Self {
+        let cargo_home = root.join(format!("cargo-home-{name}"));
+        std::fs::create_dir_all(&cargo_home).expect("the cargo home");
+        std::fs::write(
+            cargo_home.join("config.toml"),
+            format!(
+                "[registries.hodei]\nindex = \"sparse+http://127.0.0.1:{port}/cargo/{repository}/\"\n\n\
+                 [registry]\nglobal-credential-providers = [\"cargo:token\"]\n"
+            ),
+        )
+        .expect("the registry config is written");
+        Self::with_credentials(root, cargo_home, token)
+    }
+
+    fn with_credentials(root: &Path, cargo_home: PathBuf, token: &str) -> Self {
+        std::fs::write(
+            cargo_home.join("credentials.toml"),
+            format!("[registry.hodei]\ntoken = \"{token}\"\n"),
+        )
+        .expect("the credentials are written");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(
+                cargo_home.join("credentials.toml"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .expect("the credentials are private");
+        }
+        Self {
+            root: root.to_path_buf(),
+            cargo_home,
+            token: token.to_string(),
+        }
+    }
+
+    /// Runs the `cargo` with its home and its credential in the
+    /// environment.
+    fn run(&self, directory: &Path, args: &[&str]) -> Run {
+        let output = Command::new("cargo")
+            .args(args)
+            .current_dir(directory)
+            .env("CARGO_HOME", &self.cargo_home)
+            .env("HOME", &self.root)
+            .env("CARGO_REGISTRIES_HODEI_TOKEN", &self.token)
+            .env("CARGO_NET_OFFLINE", "false")
+            // The client writes into the target of the project it runs,
+            // not into the one of the harness that executes it.
+            .env("CARGO_TARGET_DIR", directory.join("target"))
+            .output()
+            .expect("cargo runs");
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        Run {
+            ok: output.status.success(),
+            output: text,
+        }
+    }
+}
+
+/// The project of a crate, written to disk with the version it declares.
+fn a_crate(root: &Path, name: &str, version: &str, body: &str) -> PathBuf {
+    let directory = root.join(format!("{name}-{version}-src"));
+    std::fs::create_dir_all(directory.join("src")).expect("the crate skeleton");
+    std::fs::write(
+        directory.join("Cargo.toml"),
+        format!(
+            "[package]\nname = \"{name}\"\nversion = \"{version}\"\nedition = \"2021\"\ndescription = \"a crate served through the cargo group\"\nlicense = \"MIT\"\n"
+        ),
+    )
+    .expect("the manifest is written");
+    std::fs::write(directory.join("src/lib.rs"), body).expect("the library is written");
+    directory
+}
+
+/// Packs a crate the way the registry packs it and returns the bytes of
+/// the `.crate`: the checksum every index line about this version has to
+/// declare.
+fn the_packed_bytes(root: &Path, name: &str, version: &str) -> Vec<u8> {
+    let directory = a_crate(
+        root,
+        name,
+        version,
+        "pub fn the_answer() -> i32 {\n    42\n}\n",
+    );
+    let packed = Command::new("cargo")
+        .args(["package", "--allow-dirty", "--no-verify", "--offline"])
+        .current_dir(&directory)
+        .env("CARGO_HOME", root.join("cargo-home-packager"))
+        .env("HOME", root)
+        .env("CARGO_TARGET_DIR", directory.join("target"))
+        .output()
+        .expect("cargo package runs");
+    assert!(
+        packed.status.success(),
+        "cargo package of {name} failed:\n{}{}",
+        String::from_utf8_lossy(&packed.stdout),
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    let bytes = std::fs::read(directory.join(format!("target/package/{name}-{version}.crate")))
+        .expect("the packaged crate");
+    assert!(!bytes.is_empty(), "the packaged crate of {name} is empty");
+    bytes
+}
+
+/// Publishes with the real client to a hosted member: the group is never
+/// a publish surface, the member is.
+fn publish_through_the_client(
+    root: &Path,
+    port: u16,
+    repository: &str,
+    token: &str,
+    name: &str,
+    version: &str,
+    body: &str,
+) {
+    let producer = a_crate(root, name, version, body);
+    let client = Client::publisher(root, "publish", port, repository, token);
+    let published = client.run(
+        &producer,
+        &["publish", "--registry", "hodei", "--allow-dirty"],
+    );
+    assert!(
+        published.ok,
+        "cargo publish of {name} to {repository} failed:\n{}",
+        published.output
+    );
+}
+
+/// The consumer project of a suite: its dependencies are the arguments,
+/// its main prints what the served crates answer.
+fn a_consumer(root: &Path, name: &str, dependencies: &[(&str, &str)]) -> PathBuf {
+    let directory = root.join(name);
+    std::fs::create_dir_all(directory.join("src")).expect("the consumer skeleton");
+    let mut manifest = String::from(
+        "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[dependencies]\n",
+    );
+    for (dependency, version) in dependencies {
+        manifest.push_str(&format!("{dependency} = \"{version}\"\n"));
+    }
+    std::fs::write(directory.join("Cargo.toml"), manifest).expect("the manifest is written");
+    let calls: Vec<String> = dependencies
+        .iter()
+        .map(|(dependency, _)| {
+            let module = dependency.replace('-', "_");
+            format!("    println!(\"{{}}\", {module}::the_answer());")
+        })
+        .collect();
+    std::fs::write(
+        directory.join("src/main.rs"),
+        format!("fn main() {{\n{}\n}}\n", calls.join("\n")),
+    )
+    .expect("the main is written");
+    directory
+}
+
+/// A port with nothing listening on it: the upstream of a member that is
+/// down.
+fn a_free_port() -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the port probe");
+    let port = listener.local_addr().expect("the address").port();
+    drop(listener);
+    port
+}
+
+/// A minimal sparse upstream with a **memory of what it was asked**: the
+/// log is how the suite proves which origin the bytes of a version came
+/// from, and that a reserved name never leaked to it.
+struct Upstream {
+    port: u16,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+/// Starts an upstream: it binds first, tells its **real** port to the
+/// builder — the port its `config.json` has to name — and serves what the
+/// builder returned, recording every path it is asked for. A path without
+/// a page answers 404.
+fn start_upstream(build: impl FnOnce(u16) -> HashMap<String, Vec<u8>>) -> Upstream {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the upstream binds");
+    let port = listener.local_addr().expect("the address").port();
+    let pages = build(port);
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let memory = Arc::clone(&asked);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let pages = pages.clone();
+            let memory = Arc::clone(&memory);
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 8192];
+                let mut read = Vec::new();
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            read.extend_from_slice(&buffer[..n]);
+                            if read.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let request = String::from_utf8_lossy(&read).into_owned();
+                let Some(path) = request
+                    .lines()
+                    .next()
+                    .and_then(|line| line.split_whitespace().nth(1))
+                else {
+                    return;
+                };
+                memory.lock().expect("the log").push(path.to_string());
+                let answer = match pages.get(path) {
+                    Some(body) => format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes()
+                    .into_iter()
+                    .chain(body.iter().copied())
+                    .collect::<Vec<u8>>(),
+                    None => b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec(),
+                };
+                let _ = stream.write_all(&answer);
+                let _ = stream.flush();
+            });
+        }
+    });
+    Upstream { port, asked }
+}
+
+impl Upstream {
+    /// The paths it was asked for, in order.
+    fn asked_paths(&self) -> Vec<String> {
+        self.asked.lock().expect("the log").clone()
+    }
+
+    /// Whether it was ever asked for a path that mentions `needle`.
+    fn was_asked_about(&self, needle: &str) -> bool {
+        self.asked_paths().iter().any(|path| path.contains(needle))
+    }
+}
+
+/// The pages of a cargo upstream: the `config.json` that declares where
+/// the `.crate` files live, already pointed at its own port.
+fn a_cargo_upstream(pages: &mut HashMap<String, Vec<u8>>, port: u16) {
+    pages.insert(
+        "/config.json".to_string(),
+        serde_json::json!({
+            "dl": format!("http://127.0.0.1:{port}/files/{{crate}}/{{version}}.crate")
+        })
+        .to_string()
+        .into_bytes(),
+    );
+}
+
+/// The index line of one version, the way an upstream writes it.
+fn an_index_line(name: &str, version: &str, cksum: &str, yanked: bool) -> String {
+    serde_json::json!({
+        "name": name,
+        "vers": version,
+        "deps": [],
+        "cksum": cksum,
+        "features": {},
+        "yanked": yanked,
+        "v": 2,
+    })
+    .to_string()
+}
+
+/// The sparse index document of a crate: one JSON per line.
+fn an_index_document(lines: &[String]) -> Vec<u8> {
+    lines.join("\n").into_bytes()
+}
+
+/// The index page and the file page of one version, as an upstream holds
+/// them.
+fn a_version_on(
+    pages: &mut HashMap<String, Vec<u8>>,
+    name: &str,
+    version: &str,
+    cksum: &str,
+    yanked: bool,
+    bytes: Vec<u8>,
+) {
+    let prefix = hodei_catalog::cargo::Route::index_path(name).expect("a valid name");
+    pages.insert(
+        format!("/{prefix}"),
+        an_index_document(&[an_index_line(name, version, cksum, yanked)]),
+    );
+    pages.insert(format!("/files/{name}/{version}.crate"), bytes);
+}
+
+/// A `GET` on the cargo surface of the service: the body lands in a file
+/// of the deployment, because an answer whose bytes are not captured says
+/// a code and nothing else.
+fn get(port: u16, root: &Path, path: &str, token: &str) -> Answer {
+    let into = root.join("the-answer");
+    let answer = Curl::call(port, "GET", path, token, None, None, Some(&into)).run();
+    std::fs::remove_file(&into).ok();
+    answer
+}
+
+/// The members of the group of a suite, in the order its configuration
+/// declares.
+fn the_group(deployment: &Deployment, key: &str, members: &[&str]) {
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": key,
+        "members": members,
+        "format": "cargo",
+    })]);
+}
+
+/// The proxy configuration a member carries: its upstream and its cache.
+fn a_proxy(upstream_port: u16) -> serde_json::Value {
+    serde_json::json!({
+        "upstream": {
+            "id": "lab",
+            "url": format!("http://127.0.0.1:{upstream_port}/"),
+            "scopes": ["/"],
+            "max_bytes": 4_194_304,
+        },
+    })
+}
+
+/// Whether the principal may reach the upstreams of these ports.
+fn allowed_hosts(ports: &[u16]) -> String {
+    ports
+        .iter()
+        .map(|port| format!("127.0.0.1:{port};private;http"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// ---------------------------------------------------------------------------
+// AC#1: the real client resolves hosted and proxy content through the group
+// ---------------------------------------------------------------------------
+
+#[test]
+fn cargo_fetches_and_builds_through_the_group_from_both_members() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // The crate the HOSTED member owns: published with the real client.
+    let own_bytes = the_packed_bytes(root, "hodei-group-own", "1.0.0");
+    let own_cksum = the_cksum(&own_bytes);
+    // The crate only the MIRROR member brings: served by a minimal sparse
+    // upstream, with a second version the upstream declares **yanked**.
+    let mirrored_bytes = the_packed_bytes(root, "hodei-group-mirror", "1.0.0");
+    let mirrored_cksum = the_cksum(&mirrored_bytes);
+
+    let upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        let prefix = hodei_catalog::cargo::Route::index_path("hodei-group-mirror").expect("a name");
+        pages.insert(
+            format!("/{prefix}"),
+            an_index_document(&[
+                an_index_line("hodei-group-mirror", "1.0.0", &mirrored_cksum, false),
+                an_index_line("hodei-group-mirror", "2.0.0", &"f".repeat(64), true),
+            ]),
+        );
+        pages.insert(
+            "/files/hodei-group-mirror/1.0.0.crate".to_string(),
+            mirrored_bytes.clone(),
+        );
+        pages
+    });
+
+    deployment.seed_cargo(&[("cargo-hosted", serde_json::Value::Null)]);
+    deployment.seed_cargo_proxies(&[("cargo-mirror", a_proxy(upstream.port))]);
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-hosted", "cargo-mirror"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[upstream.port]),
+    )]);
+    let port = service.port;
+
+    // The hosted member receives its crate through the real client: the
+    // group is never a publish surface, the member is.
+    publish_through_the_client(
+        root,
+        port,
+        "cargo-hosted",
+        &token,
+        "hodei-group-own",
+        "1.0.0",
+        "pub fn the_answer() -> i32 {\n    42\n}\n",
+    );
+
+    // The config.json of the group is THIS service's: the client downloads
+    // every version here, whatever member backs it.
+    let config = get(port, root, "/cargo/cargo-group/config.json", &token);
+    assert_eq!(config.status, 200, "the group config.json is not served");
+    let config_body = String::from_utf8_lossy(&config.body).into_owned();
+    assert!(
+        config_body.contains(&format!("http://127.0.0.1:{port}/cargo/cargo-group")),
+        "the dl of the group is not this service:\n{config_body}"
+    );
+
+    // The composed index of the hosted crate: the published line, with the
+    // checksum of the bytes the client packed, and the member that owns it.
+    let own_prefix = hodei_catalog::cargo::Route::index_path("hodei-group-own").expect("a name");
+    let own_index = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{own_prefix}"),
+        &token,
+    );
+    assert_eq!(own_index.status, 200, "{}", own_index.status);
+    assert!(
+        own_index
+            .body
+            .windows(own_cksum.len())
+            .any(|window| window == own_cksum.as_bytes()),
+        "the composed line does not carry the checksum of the published bytes"
+    );
+    assert_eq!(
+        own_index.header("x-hodei-resolved-from").as_deref(),
+        Some("cargo-hosted"),
+        "the hosted member is the origin of its own crate"
+    );
+
+    // The composed index of the mirrored crate: the upstream's lines,
+    // byte for byte — the yanked version keeps the yank its origin
+    // declared.
+    let mirror_prefix =
+        hodei_catalog::cargo::Route::index_path("hodei-group-mirror").expect("a name");
+    let mirror_index = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{mirror_prefix}"),
+        &token,
+    );
+    assert_eq!(mirror_index.status, 200, "{}", mirror_index.status);
+    let mirrored_body = String::from_utf8_lossy(&mirror_index.body).into_owned();
+    assert!(
+        mirrored_body.contains(&format!("\"cksum\":\"{mirrored_cksum}\"")),
+        "the mirrored line does not carry the checksum its origin declared:\n{mirrored_body}"
+    );
+    assert!(
+        mirrored_body.contains("\"vers\":\"2.0.0\"") && mirrored_body.contains("\"yanked\":true"),
+        "the yanked version is not composed as its origin declared:\n{mirrored_body}"
+    );
+    assert_eq!(
+        mirror_index.header("x-hodei-resolved-from").as_deref(),
+        Some("cargo-mirror"),
+        "the proxy member is the origin of the mirrored crate"
+    );
+
+    // The real client resolves BOTH dependencies through the group: it
+    // reads the composed index, downloads each `.crate` and verifies the
+    // cksum its own line declares.
+    let client = Client::consumer(root, "consumer", port, "cargo-group", &token);
+    let consumer = a_consumer(
+        root,
+        "consumer",
+        &[
+            ("hodei-group-own", "1.0.0"),
+            ("hodei-group-mirror", "1.0.0"),
+        ],
+    );
+    let fetched = client.run(&consumer, &["fetch"]);
+    assert!(
+        fetched.ok,
+        "cargo fetch through the group failed:\n{}",
+        fetched.output
+    );
+
+    // The download followed the winning line: the mirrored bytes were
+    // asked of THEIR origin (the upstream of the mirror), and the bytes of
+    // the hosted crate never leaked to any upstream.
+    assert!(
+        upstream.was_asked_about("/files/hodei-group-mirror/1.0.0.crate"),
+        "the mirrored crate was not downloaded from its origin:\n{:?}",
+        upstream.asked_paths()
+    );
+    assert!(
+        !upstream.was_asked_about("hodei-group-own"),
+        "the hosted crate leaked to the upstream:\n{:?}",
+        upstream.asked_paths()
+    );
+
+    // And what compiles is what both members serve: the program prints the
+    // answer of each dependency, and the yanked version was not picked.
+    let built = client.run(&consumer, &["build"]);
+    assert!(
+        built.ok,
+        "cargo build through the group failed:\n{}",
+        built.output
+    );
+    let ran = client.run(&consumer, &["run", "--quiet"]);
+    assert!(ran.ok, "cargo run failed:\n{}", ran.output);
+    assert_eq!(
+        ran.output
+            .lines()
+            .filter(|line| line.trim() == "42")
+            .count(),
+        2,
+        "the built program is not the crates the members serve:\n{}",
+        ran.output
+    );
+    let lock = std::fs::read_to_string(consumer.join("Cargo.lock")).expect("the lock");
+    assert!(
+        !lock.contains("version = \"2.0.0\""),
+        "the client picked the yanked version:\n{lock}"
+    );
+    support::stop(&mut service);
+}
+
+// ---------------------------------------------------------------------------
+// Precedence: the order of the configuration decides who owns a version
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_member_order_of_the_config_is_the_precedence() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // Two mirrors of the SAME bytes: one version, two members that agree.
+    let bytes = the_packed_bytes(root, "hodei-mirrored-twice", "1.0.0");
+    let cksum = the_cksum(&bytes);
+    let mirrored = |port: u16| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        a_version_on(
+            &mut pages,
+            "hodei-mirrored-twice",
+            "1.0.0",
+            &cksum,
+            false,
+            bytes.clone(),
+        );
+        pages
+    };
+    let first = start_upstream(mirrored);
+    let second = start_upstream(mirrored);
+
+    deployment.seed_cargo_proxies(&[
+        ("cargo-mirror-a", a_proxy(first.port)),
+        ("cargo-mirror-b", a_proxy(second.port)),
+    ]);
+    the_group(
+        &deployment,
+        "cargo-group-ab",
+        &["cargo-mirror-a", "cargo-mirror-b"],
+    );
+    the_group(
+        &deployment,
+        "cargo-group-ba",
+        &["cargo-mirror-b", "cargo-mirror-a"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[first.port, second.port]),
+    )]);
+    let port = service.port;
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-mirrored-twice").expect("a name");
+
+    // The members agree about the bytes: one composed line, owned by the
+    // FIRST member of each configuration.
+    let ab = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group-ab/{prefix}"),
+        &token,
+    );
+    assert_eq!(ab.status, 200, "{}", ab.status);
+    assert_eq!(
+        ab.header("x-hodei-resolved-from").as_deref(),
+        Some("cargo-mirror-a"),
+        "the first member of the configuration is not the owner"
+    );
+    let ba = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group-ba/{prefix}"),
+        &token,
+    );
+    assert_eq!(ba.status, 200, "{}", ba.status);
+    assert_eq!(
+        ba.header("x-hodei-resolved-from").as_deref(),
+        Some("cargo-mirror-b"),
+        "the order of the configuration did not change the owner"
+    );
+    assert_eq!(ab.body, ba.body, "the composed line is not the same one");
+
+    // And the download follows the winning line: the bytes come from the
+    // origin the owner backs, never from the other member.
+    let download = |group: &str| {
+        get(
+            port,
+            root,
+            &format!("/cargo/{group}/api/v1/crates/hodei-mirrored-twice/1.0.0/download"),
+            &token,
+        )
+    };
+    let from_a = download("cargo-group-ab");
+    assert_eq!(from_a.status, 200, "{}", from_a.status);
+    let from_b = download("cargo-group-ba");
+    assert_eq!(from_b.status, 200, "{}", from_b.status);
+    assert!(
+        first.was_asked_about("/files/hodei-mirrored-twice/1.0.0.crate")
+            && second.was_asked_about("/files/hodei-mirrored-twice/1.0.0.crate"),
+        "each group did not download from the origin of its owner:\n{:?} {:?}",
+        first.asked_paths(),
+        second.asked_paths()
+    );
+    assert_eq!(
+        from_a.body, bytes,
+        "the served bytes are not the agreed ones"
+    );
+    assert_eq!(
+        from_b.body, bytes,
+        "the served bytes are not the agreed ones"
+    );
+    support::stop(&mut service);
+}
+
+// ---------------------------------------------------------------------------
+// AC#2a: the same version with other bytes is an explicit conflict
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_version_declared_with_other_bytes_by_two_members_is_a_conflict() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // Two MIRROR members that declare the same version with different
+    // checksums: the members disagree about the bytes of one version.
+    // (A name a hosted member knows is reserved before this can happen:
+    // the disagreement is between the members that can both contribute.)
+    let honest_cksum = the_cksum(&[1u8; 32]);
+    let forged_cksum = the_cksum(&[2u8; 32]);
+
+    let honest = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        a_version_on(
+            &mut pages,
+            "hodei-group-clash",
+            "1.0.0",
+            &honest_cksum,
+            false,
+            vec![1u8; 32],
+        );
+        pages
+    });
+    let forged = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        a_version_on(
+            &mut pages,
+            "hodei-group-clash",
+            "1.0.0",
+            &forged_cksum,
+            false,
+            vec![2u8; 32],
+        );
+        pages
+    });
+
+    deployment.seed_cargo_proxies(&[
+        ("cargo-mirror-a", a_proxy(honest.port)),
+        ("cargo-mirror-b", a_proxy(forged.port)),
+    ]);
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-mirror-a", "cargo-mirror-b"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[honest.port, forged.port]),
+    )]);
+    let port = service.port;
+
+    // Nothing is served: the conflict is a 409 that names the two members
+    // and their two checksums, never a silent pick of the first.
+    let prefix = hodei_catalog::cargo::Route::index_path("hodei-group-clash").expect("a name");
+    let index = get(port, root, &format!("/cargo/cargo-group/{prefix}"), &token);
+    assert_eq!(
+        index.status, 409,
+        "the disagreement was not refused: {}",
+        index.status
+    );
+    let body = String::from_utf8_lossy(&index.body).into_owned();
+    assert!(
+        body.contains("cargo-mirror-a") && body.contains("cargo-mirror-b"),
+        "the conflict does not name the two members:\n{body}"
+    );
+    assert!(
+        body.contains(&honest_cksum[..12]) && body.contains(&forged_cksum[..12]),
+        "the conflict does not show the two checksums:\n{body}"
+    );
+
+    // The download of the disputed version is refused the same way.
+    let download = get(
+        port,
+        root,
+        "/cargo/cargo-group/api/v1/crates/hodei-group-clash/1.0.0/download",
+        &token,
+    );
+    assert_eq!(
+        download.status, 409,
+        "the disputed version was downloaded: {}",
+        download.status
+    );
+
+    // And the real client does not build against bytes nobody can vouch
+    // for together.
+    let client = Client::consumer(root, "consumer", port, "cargo-group", &token);
+    let consumer = a_consumer(root, "consumer", &[("hodei-group-clash", "1.0.0")]);
+    let fetched = client.run(&consumer, &["fetch"]);
+    assert!(
+        !fetched.ok,
+        "cargo fetched a version the members disagree about:\n{}",
+        fetched.output
+    );
+    support::stop(&mut service);
+}
+
+// ---------------------------------------------------------------------------
+// AC#2b: a name the hosted knows is reserved; the upstream is never asked
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_name_the_hosted_knows_is_reserved_and_the_upstream_is_never_asked() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // The mirror-first group: the reservation has to outrank the
+    // precedence of the proxy member. The upstream tries to impersonate
+    // BOTH reserved names.
+    let upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        a_version_on(
+            &mut pages,
+            "hodei-reserved",
+            "9.9.9",
+            &"9".repeat(64),
+            false,
+            vec![1u8; 8],
+        );
+        a_version_on(
+            &mut pages,
+            "hodei-keeper",
+            "9.9.9",
+            &"9".repeat(64),
+            false,
+            vec![1u8; 8],
+        );
+        pages
+    });
+
+    deployment.seed_cargo(&[
+        ("cargo-hosted", serde_json::Value::Null),
+        ("cargo-keeper", serde_json::Value::Null),
+    ]);
+    deployment.seed_cargo_proxies(&[("cargo-mirror", a_proxy(upstream.port))]);
+    // The mirror is FIRST: precedence says proxy, reservation says hosted.
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-mirror", "cargo-hosted"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[upstream.port]),
+    )]);
+    let port = service.port;
+
+    // The hosted MEMBER published the reserved crate: its own lines are
+    // what the group composes, never the upstream's forgery, whichever
+    // member is first in the configuration.
+    publish_through_the_client(
+        root,
+        port,
+        "cargo-hosted",
+        &token,
+        "hodei-reserved",
+        "1.0.0",
+        "pub fn the_answer() -> i32 {\n    42\n}\n",
+    );
+    let reserved_prefix =
+        hodei_catalog::cargo::Route::index_path("hodei-reserved").expect("a name");
+    let served = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{reserved_prefix}"),
+        &token,
+    );
+    assert_eq!(served.status, 200, "{}", served.status);
+    let body = String::from_utf8_lossy(&served.body).into_owned();
+    assert!(
+        body.contains("\"vers\":\"1.0.0\"") && !body.contains("9.9.9"),
+        "the group did not serve the hosted lines of the reserved crate:\n{body}"
+    );
+    assert_eq!(
+        served.header("x-hodei-resolved-from").as_deref(),
+        Some("cargo-hosted"),
+        "the reservation did not keep the resolution inside the account"
+    );
+
+    // The keeper repository is NOT a member of the group, but it is a
+    // hosted repository of the account: its name is reserved all the same,
+    // and with no hosted answer in the group the answer is a 409 that says
+    // who holds the name — not the upstream's lines, not a 404 that would
+    // invite the client somewhere else.
+    publish_through_the_client(
+        root,
+        port,
+        "cargo-keeper",
+        &token,
+        "hodei-keeper",
+        "1.0.0",
+        "pub fn the_answer() -> i32 {\n    42\n}\n",
+    );
+    let keeper_prefix = hodei_catalog::cargo::Route::index_path("hodei-keeper").expect("a name");
+    let refused = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{keeper_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        refused.status, 409,
+        "the reserved name was served: {}",
+        refused.status
+    );
+    let refusal = String::from_utf8_lossy(&refused.body).into_owned();
+    assert!(
+        refusal.contains("cargo-keeper"),
+        "the refusal does not say who holds the name:\n{refusal}"
+    );
+    assert!(
+        !refusal.contains("9.9.9"),
+        "the refusal leaked the upstream's content:\n{refusal}"
+    );
+    let download = get(
+        port,
+        root,
+        "/cargo/cargo-group/api/v1/crates/hodei-keeper/1.0.0/download",
+        &token,
+    );
+    assert_eq!(
+        download.status, 409,
+        "the reserved version was downloaded: {}",
+        download.status
+    );
+
+    // And the upstream was NEVER asked about either name: a reservation is
+    // not a question the group turns into a leak.
+    assert!(
+        !upstream.was_asked_about("hodei-reserved") && !upstream.was_asked_about("hodei-keeper"),
+        "the reserved names leaked to the upstream:\n{:?}",
+        upstream.asked_paths()
+    );
+    support::stop(&mut service);
+}
+
+// ---------------------------------------------------------------------------
+// AC#2c: a failing member does not stop the group; the offline is honest
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_failing_member_does_not_stop_the_group_and_the_offline_is_honest() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    // A proxy member whose upstream port is CLOSED: it cannot reach its
+    // origin and holds no verified copy.
+    let dead_port = a_free_port();
+
+    // A live mirror, and the hosted member with its own crate.
+    let own_bytes = the_packed_bytes(root, "hodei-group-own", "1.0.0");
+    let own_cksum = the_cksum(&own_bytes);
+    let upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        let bytes = vec![3u8; 16];
+        a_version_on(
+            &mut pages,
+            "hodei-mirror-only",
+            "1.0.0",
+            &the_cksum(&bytes),
+            false,
+            bytes,
+        );
+        pages
+    });
+
+    deployment.seed_cargo(&[("cargo-hosted", serde_json::Value::Null)]);
+    deployment.seed_cargo_proxies(&[
+        ("cargo-dead", a_proxy(dead_port)),
+        ("cargo-mirror", a_proxy(upstream.port)),
+    ]);
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-dead", "cargo-hosted", "cargo-mirror"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let allowed = allowed_hosts(&[dead_port, upstream.port]);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", &allowed)]);
+    let port = service.port;
+    publish_through_the_client(
+        root,
+        port,
+        "cargo-hosted",
+        &token,
+        "hodei-group-own",
+        "1.0.0",
+        "pub fn the_answer() -> i32 {\n    42\n}\n",
+    );
+
+    let own_prefix = hodei_catalog::cargo::Route::index_path("hodei-group-own").expect("a name");
+    // The dead member is FIRST in the configuration: the hosted crate is
+    // served all the same, by the member that owns it.
+    let own = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{own_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        own.status, 200,
+        "the dead member stopped the resolution of the hosted crate: {}",
+        own.status
+    );
+    assert!(
+        own.body
+            .windows(own_cksum.len())
+            .any(|window| window == own_cksum.as_bytes()),
+        "the served line is not the hosted one"
+    );
+
+    // The crate only the live mirror has: the dead member is a miss and
+    // the walk continues.
+    let mirror_prefix =
+        hodei_catalog::cargo::Route::index_path("hodei-mirror-only").expect("a name");
+    let mirrored = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{mirror_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        mirrored.status, 200,
+        "the live mirror after the dead member was not tried: {}",
+        mirrored.status
+    );
+
+    // A crate NOBODY has: the honest answer is the offline of the failing
+    // member, not a 404 that would mean "this group does not know it".
+    let nowhere_prefix = hodei_catalog::cargo::Route::index_path("hodei-nowhere").expect("a name");
+    let nowhere = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{nowhere_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        nowhere.status, 503,
+        "a group with a down member answered {} for a crate nobody has",
+        nowhere.status
+    );
+
+    // With the proxy plane offline, the members serve what they HOLD:
+    // the hosted crate keeps being served, and the mirrored index — a
+    // document the proxy member already verified in the first round —
+    // keeps being served from its cache. A crate nobody holds is still
+    // an honest offline, never an invented answer.
+    support::stop(&mut service);
+    let mut again = deployment.start_on(
+        port,
+        &[
+            ("HODEI_PROXY__ALLOWED_HOSTS", &allowed),
+            ("HODEI_PROXY__OFFLINE", "true"),
+        ],
+    );
+    let still = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{own_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        still.status, 200,
+        "the hosted crate stopped being served: {}",
+        still.status
+    );
+    let held = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{mirror_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        held.status, 200,
+        "the verified copy of the mirror stopped being served offline: {}",
+        held.status
+    );
+    assert_eq!(
+        held.header("x-hodei-resolved-from").as_deref(),
+        Some("cargo-mirror"),
+        "the offline copy did not come from the member that holds it"
+    );
+    let dark = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{nowhere_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        dark.status, 503,
+        "offline, a crate nobody holds answered {} instead of the honest offline",
+        dark.status
+    );
+    support::stop(&mut again);
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: the offline reinstall — a clean client cache served by the
+// proxy member's cache
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_proxy_cache_of_a_member_serves_the_offline_reinstall() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    let upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        // The bytes are REAL crates: the client verifies the checksum of
+        // the line and then unpacks what it downloaded.
+        let cached = the_packed_bytes(root, "hodei-group-mirror", "1.0.0");
+        a_version_on(
+            &mut pages,
+            "hodei-group-mirror",
+            "1.0.0",
+            &the_cksum(&cached),
+            false,
+            cached,
+        );
+        let fresh = the_packed_bytes(root, "hodei-mirror-fresh", "1.0.0");
+        a_version_on(
+            &mut pages,
+            "hodei-mirror-fresh",
+            "1.0.0",
+            &the_cksum(&fresh),
+            false,
+            fresh,
+        );
+        pages
+    });
+
+    deployment.seed_cargo(&[("cargo-hosted", serde_json::Value::Null)]);
+    deployment.seed_cargo_proxies(&[("cargo-mirror", a_proxy(upstream.port))]);
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-hosted", "cargo-mirror"],
+    );
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[upstream.port]),
+    )]);
+    let port = service.port;
+
+    // First round with network: the client fetches through the group and
+    // the proxy member keeps a verified copy of the version.
+    let warm = Client::consumer(root, "warm", port, "cargo-group", &token);
+    let warm_project = a_consumer(root, "warm", &[("hodei-group-mirror", "1.0.0")]);
+    let fetched = warm.run(&warm_project, &["fetch"]);
+    assert!(fetched.ok, "the first fetch failed:\n{}", fetched.output);
+    let online_requests = upstream.asked_paths().len();
+
+    // The upstream goes dark for the proxy plane: no member can reach it.
+    support::stop(&mut service);
+    let mut service = deployment.start_on(
+        port,
+        &[
+            (
+                "HODEI_PROXY__ALLOWED_HOSTS",
+                &allowed_hosts(&[upstream.port]),
+            ),
+            ("HODEI_PROXY__OFFLINE", "true"),
+        ],
+    );
+
+    // A CLEAN client (a fresh CARGO_HOME: no index cache, no downloads)
+    // reinstalls the version the proxy member verified before: the group
+    // answers from the member's cache, and the upstream is not contacted —
+    // the request count does not move.
+    let clean = Client::consumer(root, "clean", port, "cargo-group", &token);
+    let clean_project = a_consumer(root, "clean", &[("hodei-group-mirror", "1.0.0")]);
+    let offline = clean.run(&clean_project, &["fetch"]);
+    assert!(
+        offline.ok,
+        "the reinstall did not work from the member's cache:\n{}",
+        offline.output
+    );
+    assert_eq!(
+        upstream.asked_paths().len(),
+        online_requests,
+        "the offline reinstall leaked to the upstream:\n{:?}",
+        upstream.asked_paths()
+    );
+
+    // A version the proxy member NEVER verified is not served: the group
+    // does not invent content while offline.
+    let never = Client::consumer(root, "never", port, "cargo-group", &token);
+    let never_project = a_consumer(root, "never", &[("hodei-mirror-fresh", "1.0.0")]);
+    let refused = never.run(&never_project, &["fetch"]);
+    assert!(
+        !refused.ok,
+        "a version nobody verified was served offline:\n{}",
+        refused.output
+    );
+    support::stop(&mut service);
+}
+
+// ---------------------------------------------------------------------------
+// AC#2d: a member the principal cannot read is omitted, without leaking
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_member_the_principal_cannot_read_is_omitted_from_the_group() {
+    require_cargo();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    let upstream = start_upstream(|port| {
+        let mut pages: HashMap<String, Vec<u8>> = HashMap::new();
+        a_cargo_upstream(&mut pages, port);
+        let bytes = vec![6u8; 16];
+        a_version_on(
+            &mut pages,
+            "hodei-mirror-only",
+            "1.0.0",
+            &the_cksum(&bytes),
+            false,
+            bytes,
+        );
+        pages
+    });
+
+    deployment.seed_cargo(&[("cargo-hosted", serde_json::Value::Null)]);
+    deployment.seed_cargo_proxies(&[("cargo-mirror", a_proxy(upstream.port))]);
+    the_group(
+        &deployment,
+        "cargo-group",
+        &["cargo-hosted", "cargo-mirror"],
+    );
+
+    // alice reads the group and the hosted member, but NOT the proxy
+    // member: Cedar decides on the group AND each member.
+    let mut policy = String::new();
+    policy.push_str(&format!(
+        "permit(principal == Iam::User::\"hrn:hodei:iam::{FIRST_ACCOUNT}:User/alice\", action == Artifacts::Action::\"UploadAsset\", resource);\n"
+    ));
+    for key in ["cargo-group", "cargo-hosted"] {
+        policy.push_str(&format!(
+            "permit(principal == Iam::User::\"hrn:hodei:iam::{FIRST_ACCOUNT}:User/alice\", action == Artifacts::Action::\"DownloadAsset\", resource == Artifacts::Repository::\"hrn:hodei:artifacts:eu:{FIRST_ACCOUNT}:repository/{key}\");\n"
+        ));
+    }
+    deployment.write_policy(&policy);
+
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &allowed_hosts(&[upstream.port]),
+    )]);
+    let port = service.port;
+    publish_through_the_client(
+        root,
+        port,
+        "cargo-hosted",
+        &token,
+        "hodei-group-own",
+        "1.0.0",
+        "pub fn the_answer() -> i32 {\n    42\n}\n",
+    );
+
+    // The crate of the member she CAN read: the group composes it.
+    let own_prefix = hodei_catalog::cargo::Route::index_path("hodei-group-own").expect("a name");
+    let own = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{own_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        own.status, 200,
+        "the readable member was not used: {}",
+        own.status
+    );
+    assert_eq!(
+        own.header("x-hodei-resolved-from").as_deref(),
+        Some("cargo-hosted"),
+    );
+
+    // The crate ONLY the unreadable member has: it is not served, and the
+    // refusal neither names the member nor carries any of its content.
+    let mirror_prefix =
+        hodei_catalog::cargo::Route::index_path("hodei-mirror-only").expect("a name");
+    let hidden = get(
+        port,
+        root,
+        &format!("/cargo/cargo-group/{mirror_prefix}"),
+        &token,
+    );
+    assert_eq!(
+        hidden.status, 404,
+        "the unreadable member contributed: {}",
+        hidden.status
+    );
+    let body = String::from_utf8_lossy(&hidden.body).into_owned();
+    assert!(
+        !body.contains("cargo-mirror") && !body.contains("hodei-mirror-only"),
+        "the refusal leaks the hidden member:\n{body}"
+    );
+    let download = get(
+        port,
+        root,
+        "/cargo/cargo-group/api/v1/crates/hodei-mirror-only/1.0.0/download",
+        &token,
+    );
+    assert_eq!(
+        download.status, 404,
+        "the version of the unreadable member was downloaded: {}",
+        download.status
+    );
+
+    // And reading the group never opens the member's direct path.
+    let direct = get(
+        port,
+        root,
+        &format!("/cargo/cargo-mirror/{mirror_prefix}"),
+        &token,
+    );
+    assert!(
+        [403, 404].contains(&direct.status),
+        "the direct path of the hidden member answers {}: the group granted what the direct path refuses",
+        direct.status
+    );
+    support::stop(&mut service);
+}
