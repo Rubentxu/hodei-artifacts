@@ -273,11 +273,12 @@ fn build_backfill_page_query(
 /// Builds an atomic conditional upsert for one batch of legacy nodes.
 ///
 /// Each node is re-bound by UID under `@filter(type(...) AND NOT has(package_key)
-/// AND eq(account, ...) AND eq(repository, ...) AND eq(package_name, ...))`:
-/// - a node deleted concurrently yields an empty variable (no ghost predicate
-///   resurrected);
+/// AND eq(account, ...) AND eq(repository, ...) AND eq(package_name, ...))` and
+/// paired with its own conditional mutation block (`eq(len(var), 1)`):
+/// - a node deleted concurrently yields an empty variable and its conditional
+///   block is skipped (no ghost UID allocated and no predicate resurrected);
 /// - a node already migrated or rewritten concurrently yields an empty variable
-///   (never overwrites newer state);
+///   and its conditional block is skipped (never overwrites newer state);
 /// - all surviving legacy nodes in the batch receive their exact `package_key`
 ///   in one committed transaction.
 fn build_backfill_upsert(
@@ -285,7 +286,7 @@ fn build_backfill_upsert(
     versions: &[LegacyPackageNode],
 ) -> GraphUpsertTransaction {
     let mut query = String::from("{\n");
-    let mut set_nquads = String::new();
+    let mut blocks = Vec::with_capacity(assets.len() + versions.len());
 
     let mut append_kind = |kind: BackfillKind, items: &[LegacyPackageNode], result_block: &str| {
         if items.is_empty() {
@@ -308,12 +309,14 @@ fn build_backfill_upsert(
                 pkg = kind.package_name_pred(),
                 pkg_val = dql_string(&item.package_name),
             );
-            let _ = writeln!(
-                set_nquads,
-                "uid({var}) <{pkg_key}> {pkg_key_val} .",
-                pkg_key = kind.package_key_pred(),
-                pkg_key_val = dql_string(&item.computed_package_key),
-            );
+            blocks.push(GraphMutationBlock::set_if(
+                format!("eq(len({var}), 1)"),
+                format!(
+                    "uid({var}) <{pkg_key}> {pkg_key_val} .\n",
+                    pkg_key = kind.package_key_pred(),
+                    pkg_key_val = dql_string(&item.computed_package_key),
+                ),
+            ));
             var_names.push(var);
         }
         let _ = writeln!(
@@ -329,7 +332,7 @@ fn build_backfill_upsert(
 
     GraphUpsertTransaction {
         query,
-        blocks: vec![GraphMutationBlock::set(set_nquads)],
+        blocks,
         commit_now: true,
     }
 }
@@ -370,6 +373,24 @@ impl DgraphCatalogStore {
         batch_size: usize,
         max_batches: Option<usize>,
     ) -> Result<PackageKeyBackfillReport, CatalogError> {
+        self.backfill_package_keys_with_before_commit_hook(batch_size, max_batches, |_| async {})
+            .await
+    }
+
+    /// Internal test hook that runs `before_commit(batch_index)` after each
+    /// legacy page read and right before committing that batch's conditional
+    /// upsert, enabling deterministic concurrency tests against real Dgraph.
+    #[doc(hidden)]
+    pub async fn backfill_package_keys_with_before_commit_hook<F, Fut>(
+        &self,
+        batch_size: usize,
+        max_batches: Option<usize>,
+        mut before_commit: F,
+    ) -> Result<PackageKeyBackfillReport, CatalogError>
+    where
+        F: FnMut(usize) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         if batch_size == 0 {
             return Err(CatalogError::invalid(
                 "package_key backfill batch_size must be at least 1",
@@ -436,6 +457,8 @@ impl DgraphCatalogStore {
                 parse_legacy_page(BackfillKind::Asset, raw_assets, after_asset)?;
             let (versions, next_version_cursor) =
                 parse_legacy_page(BackfillKind::Version, raw_versions, after_version)?;
+
+            before_commit(report.batches).await;
 
             let (applied_assets, applied_versions) =
                 self.commit_backfill_batch(&assets, &versions).await?;
@@ -602,42 +625,96 @@ mod tests {
 
     #[test]
     fn build_backfill_upsert_guards_each_uid_against_concurrent_delete_or_overwrite() {
-        let assets = vec![LegacyPackageNode {
-            uid: "0x10".into(),
-            uid_num: 0x10,
-            account: "acme".into(),
-            repository: "reg".into(),
-            package_name: "pkg".into(),
-            computed_package_key: package_key("acme", "reg", "pkg"),
-        }];
-        let versions = vec![LegacyPackageNode {
-            uid: "0x20".into(),
-            uid_num: 0x20,
-            account: "acme".into(),
-            repository: "reg".into(),
-            package_name: "pkg".into(),
-            computed_package_key: package_key("acme", "reg", "pkg"),
-        }];
+        let assets = vec![
+            LegacyPackageNode {
+                uid: "0x10".into(),
+                uid_num: 0x10,
+                account: "acme".into(),
+                repository: "reg".into(),
+                package_name: "pkg".into(),
+                computed_package_key: package_key("acme", "reg", "pkg"),
+            },
+            LegacyPackageNode {
+                uid: "0x11".into(),
+                uid_num: 0x11,
+                account: "acme".into(),
+                repository: "reg".into(),
+                package_name: "pkg-two".into(),
+                computed_package_key: package_key("acme", "reg", "pkg-two"),
+            },
+        ];
+        let versions = vec![
+            LegacyPackageNode {
+                uid: "0x20".into(),
+                uid_num: 0x20,
+                account: "acme".into(),
+                repository: "reg".into(),
+                package_name: "pkg".into(),
+                computed_package_key: package_key("acme", "reg", "pkg"),
+            },
+            LegacyPackageNode {
+                uid: "0x21".into(),
+                uid_num: 0x21,
+                account: "acme".into(),
+                repository: "reg".into(),
+                package_name: "pkg-two".into(),
+                computed_package_key: package_key("acme", "reg", "pkg-two"),
+            },
+        ];
         let tx = build_backfill_upsert(&assets, &versions);
         assert!(tx.commit_now);
-        assert_eq!(tx.blocks.len(), 1);
+        assert_eq!(tx.blocks.len(), 4);
         assert!(tx.query.contains(
             "a0 as var(func: uid(0x10)) @filter(type(CatalogAsset) AND NOT has(hodei.catalog.asset.package_key)"
         ));
         assert!(tx.query.contains(
+            "a1 as var(func: uid(0x11)) @filter(type(CatalogAsset) AND NOT has(hodei.catalog.asset.package_key)"
+        ));
+        assert!(tx.query.contains(
             "v0 as var(func: uid(0x20)) @filter(type(CatalogVersion) AND NOT has(hodei.catalog.version.package_key)"
         ));
-        assert!(tx.query.contains("applied_assets(func: uid(a0)) { uid }"));
-        assert!(tx.query.contains("applied_versions(func: uid(v0)) { uid }"));
+        assert!(tx.query.contains(
+            "v1 as var(func: uid(0x21)) @filter(type(CatalogVersion) AND NOT has(hodei.catalog.version.package_key)"
+        ));
         assert!(
-            tx.blocks[0]
-                .set_nquads
-                .contains("uid(a0) <hodei.catalog.asset.package_key> \"acme|reg|p|pkg\" .")
+            tx.query
+                .contains("applied_assets(func: uid(a0, a1)) { uid }")
         );
         assert!(
-            tx.blocks[0]
-                .set_nquads
-                .contains("uid(v0) <hodei.catalog.version.package_key> \"acme|reg|p|pkg\" .")
+            tx.query
+                .contains("applied_versions(func: uid(v0, v1)) { uid }")
         );
+
+        let expected = [
+            (
+                "eq(len(a0), 1)",
+                "uid(a0) <hodei.catalog.asset.package_key> \"acme|reg|p|pkg\" .\n",
+            ),
+            (
+                "eq(len(a1), 1)",
+                "uid(a1) <hodei.catalog.asset.package_key> \"acme|reg|p|pkg-two\" .\n",
+            ),
+            (
+                "eq(len(v0), 1)",
+                "uid(v0) <hodei.catalog.version.package_key> \"acme|reg|p|pkg\" .\n",
+            ),
+            (
+                "eq(len(v1), 1)",
+                "uid(v1) <hodei.catalog.version.package_key> \"acme|reg|p|pkg-two\" .\n",
+            ),
+        ];
+        for (block, (expected_cond, expected_nquad)) in tx.blocks.iter().zip(expected) {
+            let cond = block
+                .cond
+                .as_deref()
+                .expect("every backfill mutation block must be conditional");
+            assert_eq!(cond, expected_cond);
+            assert!(
+                !cond.contains("@if"),
+                "GraphMutationBlock::set_if must not duplicate the @if wrapper"
+            );
+            assert_eq!(block.set_nquads, expected_nquad);
+            assert!(block.delete_nquads.is_empty());
+        }
     }
 }
