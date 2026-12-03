@@ -309,6 +309,22 @@ impl CachePolicy {
                     CacheKind::Metadata
                 }
             }
+            RepositoryFormat::Conan => {
+                // The bytes of a recipe and of a package are identified by
+                // their revision: a recipe revision or a package revision
+                // whose bytes change is not that revision, it is another
+                // one, and the upstream that delivers them is in breach.
+                //
+                // The documents of the dialect (the latest revision, the
+                // listing of the revisions, the snapshot of the files) are
+                // metadata: the upstream republishes them when it publishes
+                // a new revision.
+                if crate::conan::is_content_path(asset_path) {
+                    CacheKind::Content
+                } else {
+                    CacheKind::Metadata
+                }
+            }
             _ => self.kind_of(asset_path),
         }
     }

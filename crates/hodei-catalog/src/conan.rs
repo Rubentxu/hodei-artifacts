@@ -103,6 +103,24 @@ impl RecipeRef {
             self.package_revision_prefix(revision, package_id, package_revision)
         )
     }
+
+    /// The reference without the head of the dialect: its four names.
+    ///
+    /// The pieces are the ones the grammar validated: a name is not a `..`
+    /// nor carries a slash, so the path that is built with them cannot
+    /// escape the upstream it is addressed to.
+    pub fn the_identity(&self) -> String {
+        format!(
+            "{}/{}/{}/{}",
+            self.name, self.version, self.user, self.channel
+        )
+    }
+
+    /// The reference in the dialect's own space: the head of every route
+    /// that names it.
+    pub fn the_route(&self) -> String {
+        format!("v2/conans/{}", self.the_identity())
+    }
 }
 
 /// The timestamp that the remote returns in the revision
@@ -110,6 +128,35 @@ impl RecipeRef {
 /// accepts the trailing `Z`).
 pub fn the_timestamp(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Secs, true)
+}
+
+/// The prefix of the assets that hold the **bytes** of a recipe or of a
+/// package.
+///
+/// The hosted surface writes them there and the proxy writes them in the
+/// same place: the identity of a file is the recipe revision, the
+/// `package_id` and the package revision that own it, and that identity
+/// does not depend on the modality of the repository that holds it.
+pub const RECIPES_PREFIX: &str = "recipes/";
+
+/// The prefix of the assets that hold the **bytes** of a package.
+pub const PACKAGES_PREFIX: &str = "packages/";
+
+/// The prefix of the assets that hold the **documents** of the dialect.
+///
+/// The documents are the listings of the dialect (the latest revision, the
+/// revisions of a recipe, the snapshot of the files of a revision): the
+/// upstream republishes them, so they are metadata and not content.
+pub const DOCUMENTS_PREFIX: &str = "documents/conan/";
+
+/// Whether the asset path holds the bytes of a file or a document.
+///
+/// The answer is by construction and not by shape: the bytes of a recipe
+/// and of a package live under their own prefixes and the documents live
+/// under another one. A path is never both, and a file whose name is
+/// `files` does not turn a document into content.
+pub fn is_content_path(asset_path: &str) -> bool {
+    asset_path.starts_with(RECIPES_PREFIX) || asset_path.starts_with(PACKAGES_PREFIX)
 }
 
 /// What can be requested on the conan surface.
@@ -155,6 +202,130 @@ pub enum Route {
     /// `GET|PUT /v2/conans/{n}/{v}/{u}/{c}/revisions/{rrev}/packages/{pid}/revisions/{prev}/files/{path}`:
     /// a package file.
     PackageFile(RecipeRef, String, String, String, String),
+}
+
+impl Route {
+    /// The path of the route in the dialect's own space.
+    ///
+    /// This is the path the client asks for **and** the path the upstream
+    /// is asked for: a proxy does not invent a URL of its own, it asks
+    /// the upstream for the very route the client asked for. The pieces
+    /// are the ones the grammar validated, so the path cannot leave the
+    /// upstream it is addressed to.
+    ///
+    /// The search carries its pattern in the query, not in the path: the
+    /// path alone does not name what was searched.
+    pub fn the_upstream_path(&self) -> Option<String> {
+        match self {
+            Route::Ping => Some("v1/ping".to_string()),
+            Route::Authenticate => Some("v2/users/authenticate".to_string()),
+            Route::CheckCredentials => Some("v2/users/check_credentials".to_string()),
+            Route::Search => Some("v2/conans/search".to_string()),
+            Route::RecipeLatest(reference) => Some(format!("{}/latest", reference.the_route())),
+            Route::RecipeRevisions(reference) => {
+                Some(format!("{}/revisions", reference.the_route()))
+            }
+            Route::RecipeSnapshot(reference, revision) => Some(format!(
+                "{}/revisions/{revision}/files",
+                reference.the_route()
+            )),
+            Route::RecipeFile(reference, revision, file) => Some(format!(
+                "{}/revisions/{revision}/files/{file}",
+                reference.the_route()
+            )),
+            Route::PackageIds(reference, revision) => Some(format!(
+                "{}/revisions/{revision}/packages",
+                reference.the_route()
+            )),
+            Route::PackageSearch(reference, revision) => Some(format!(
+                "{}/revisions/{revision}/packages/search",
+                reference.the_route()
+            )),
+            Route::PackageLatest(reference, revision, package_id) => Some(format!(
+                "{}/revisions/{revision}/packages/{package_id}/latest",
+                reference.the_route()
+            )),
+            Route::PackageRevisions(reference, revision, package_id) => Some(format!(
+                "{}/revisions/{revision}/packages/{package_id}/revisions",
+                reference.the_route()
+            )),
+            Route::PackageSnapshot(reference, revision, package_id, package_revision) => {
+                Some(format!(
+                    "{}/revisions/{revision}/packages/{package_id}/revisions/{package_revision}/files",
+                    reference.the_route()
+                ))
+            }
+            Route::PackageFile(reference, revision, package_id, package_revision, file) => {
+                Some(format!(
+                    "{}/revisions/{revision}/packages/{package_id}/revisions/{package_revision}/files/{file}",
+                    reference.the_route()
+                ))
+            }
+        }
+    }
+
+    /// The reference and the tail of a route that names a document: what
+    /// follows the reference in the path of the dialect.
+    fn the_document(&self) -> Option<(&RecipeRef, String)> {
+        match self {
+            Route::RecipeLatest(reference) => Some((reference, "latest".to_string())),
+            Route::RecipeRevisions(reference) => Some((reference, "revisions".to_string())),
+            Route::RecipeSnapshot(reference, revision) => {
+                Some((reference, format!("revisions/{revision}/files")))
+            }
+            Route::PackageIds(reference, revision) => {
+                Some((reference, format!("revisions/{revision}/packages")))
+            }
+            Route::PackageSearch(reference, revision) => {
+                Some((reference, format!("revisions/{revision}/packages/search")))
+            }
+            Route::PackageLatest(reference, revision, package_id) => Some((
+                reference,
+                format!("revisions/{revision}/packages/{package_id}/latest"),
+            )),
+            Route::PackageRevisions(reference, revision, package_id) => Some((
+                reference,
+                format!("revisions/{revision}/packages/{package_id}/revisions"),
+            )),
+            Route::PackageSnapshot(reference, revision, package_id, package_revision) => Some((
+                reference,
+                format!(
+                    "revisions/{revision}/packages/{package_id}/revisions/{package_revision}/files"
+                ),
+            )),
+            _ => None,
+        }
+    }
+
+    /// The asset path of the route: where the proxy keeps what it
+    /// downloaded from the upstream.
+    ///
+    /// The bytes of a recipe and of a package live where the hosted
+    /// surface puts them: the identity of a file is the revision, the
+    /// `package_id` and the package revision that own it, and that
+    /// identity does not depend on the modality that holds it. The
+    /// documents live under their own prefix, because the upstream
+    /// republishes them and they are metadata.
+    ///
+    /// The search has no asset path of its own: the pattern is in the
+    /// query, and the caller says which pattern it is about.
+    pub fn the_asset_path(&self) -> Option<String> {
+        match self {
+            Route::RecipeFile(reference, revision, file) => {
+                Some(reference.recipe_file_path(revision, file))
+            }
+            Route::PackageFile(reference, revision, package_id, package_revision, file) => {
+                Some(reference.package_file_path(revision, package_id, package_revision, file))
+            }
+            _ => {
+                let (reference, tail) = self.the_document()?;
+                Some(format!(
+                    "{DOCUMENTS_PREFIX}{}/{tail}",
+                    reference.the_identity()
+                ))
+            }
+        }
+    }
 }
 
 /// A component name of the conan protocol: recipe name, version,
@@ -596,6 +767,107 @@ mod tests {
             reference.recipe_file_path("r1", "conanfile.py"),
             "recipes/hello/1.0.0/hodei/stable/r1/conanfile.py"
         );
+    }
+
+    #[test]
+    fn the_upstream_path_of_a_route_is_the_path_the_client_asks_for() {
+        for (path, expected) in [
+            (
+                "v2/conans/hello/1.0.0/hodei/stable/latest",
+                "v2/conans/hello/1.0.0/hodei/stable/latest",
+            ),
+            (
+                "v2/conans/hello/1.0.0/hodei/stable/revisions",
+                "v2/conans/hello/1.0.0/hodei/stable/revisions",
+            ),
+            (
+                "v2/conans/hello/1.0.0/hodei/stable/revisions/r1/files",
+                "v2/conans/hello/1.0.0/hodei/stable/revisions/r1/files",
+            ),
+            (
+                "v2/conans/hello/1.0.0/hodei/stable/revisions/r1/files/conanfile.py",
+                "v2/conans/hello/1.0.0/hodei/stable/revisions/r1/files/conanfile.py",
+            ),
+            (
+                "v2/conans/hello/1.0.0/hodei/stable/revisions/r1/packages/pid1/latest",
+                "v2/conans/hello/1.0.0/hodei/stable/revisions/r1/packages/pid1/latest",
+            ),
+            (
+                "v2/conans/hello/1.0.0/hodei/stable/revisions/r1/packages/pid1/revisions/prev1/files",
+                "v2/conans/hello/1.0.0/hodei/stable/revisions/r1/packages/pid1/revisions/prev1/files",
+            ),
+            (
+                "v2/conans/hello/1.0.0/hodei/stable/revisions/r1/packages/pid1/revisions/prev1/files/conan_package.tgz",
+                "v2/conans/hello/1.0.0/hodei/stable/revisions/r1/packages/pid1/revisions/prev1/files/conan_package.tgz",
+            ),
+            ("v2/conans/search", "v2/conans/search"),
+        ] {
+            let route = parse(path).expect("the route parses");
+            assert_eq!(
+                route.the_upstream_path().as_deref(),
+                Some(expected),
+                "{path} does not name the upstream path"
+            );
+        }
+    }
+
+    #[test]
+    fn the_asset_path_keeps_every_revision_apart() {
+        let recipe = parse("v2/conans/hello/1.0.0/hodei/stable/revisions/r1/files/conanfile.py")
+            .expect("the route parses");
+        assert_eq!(
+            recipe.the_asset_path().as_deref(),
+            Some("recipes/hello/1.0.0/hodei/stable/r1/conanfile.py"),
+            "the bytes of a recipe live where the hosted surface puts them"
+        );
+        let package = parse(
+            "v2/conans/hello/1.0.0/hodei/stable/revisions/r1/packages/pid1/revisions/prev1/files/conan_package.tgz",
+        )
+        .expect("the route parses");
+        assert_eq!(
+            package.the_asset_path().as_deref(),
+            Some("packages/hello/1.0.0/hodei/stable/r1/pid1/prev1/conan_package.tgz"),
+            "the bytes of a package live where the hosted surface puts them"
+        );
+        let document =
+            parse("v2/conans/hello/1.0.0/hodei/stable/latest").expect("the route parses");
+        assert_eq!(
+            document.the_asset_path().as_deref(),
+            Some("documents/conan/hello/1.0.0/hodei/stable/latest"),
+            "the documents live under their own prefix"
+        );
+        let snapshot = parse("v2/conans/hello/1.0.0/hodei/stable/revisions/r1/files")
+            .expect("the route parses");
+        assert_eq!(
+            snapshot.the_asset_path().as_deref(),
+            Some("documents/conan/hello/1.0.0/hodei/stable/revisions/r1/files"),
+            "the snapshot of the files is a document and not a file"
+        );
+        // The search has no asset of its own: the pattern is in the query.
+        assert_eq!(
+            parse("v2/conans/search")
+                .expect("the route parses")
+                .the_asset_path(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_documents_are_metadata_and_the_files_are_content() {
+        assert!(is_content_path(
+            "recipes/hello/1.0.0/hodei/stable/r1/conanfile.py"
+        ));
+        assert!(is_content_path(
+            "packages/hello/1.0.0/hodei/stable/r1/pid1/prev1/conan_package.tgz"
+        ));
+        // A file whose name is `files` is still a file.
+        assert!(is_content_path("recipes/hello/1.0.0/hodei/stable/r1/files"));
+        assert!(!is_content_path(
+            "documents/conan/hello/1.0.0/hodei/stable/latest"
+        ));
+        assert!(!is_content_path(
+            "documents/conan/hello/1.0.0/hodei/stable/revisions/r1/files"
+        ));
     }
 
     #[test]

@@ -551,7 +551,7 @@ no un simulacro.
   que la firma servida abre con la clave publicada y que ningún cliente
   que la exige instala con otra clave.
 
-## CONAN — repositorios Conan 2 hosted
+## CONAN — repositorios Conan 2 hosted y proxy
 
 ### 1. Qué afirma este contrato
 
@@ -570,6 +570,21 @@ El scoping es el del hub: la credencial del remote se verifica como
 credencial bearer del principal en el authenticate del dialecto
 (`GET /v2/users/authenticate`, Basic de entrada, token de salida), y el
 listing de un principal de otra cuenta no ve lo que no le toca.
+
+Un repositorio `conan` en modalidad **proxy** (HSP-366) resuelve contra el
+remote de Conan 2 que su configuración declara: la ruta que el cliente pide
+es la ruta que el upstream recibe, y lo que el upstream contesta es lo que
+se sirve — la `rrev`, el `package_id`, el `prev` y los manifiestos son los
+del upstream, sin reescribir ni mezclar. El servicio **no ejecuta recetas**
+(las evalúa el cliente, en su máquina) y **no publica** contra el upstream:
+un `conan upload` contra el proxy es un `405`. Los bytes de un fichero
+viven bajo la ruta que nombra su revisión
+(`recipes/{n}/{v}/{u}/{c}/{rrev}/{file}` y
+`packages/{n}/{v}/{u}/{c}/{rrev}/{pid}/{prev}/{file}`), la misma disposición
+que la modalidad hosted, de modo que una revisión que cambia sus bytes es
+una revisión distinta y no se sirve. El alcance con ConanCenter y la
+configuración del upstream están en
+[`docs/community/conan-proxy.md`](../docs/community/conan-proxy.md).
 
 ### 2. Cómo se comprueba
 
@@ -592,13 +607,22 @@ listing de un principal de otra cuenta no ve lo que no le toca.
   en `hodei_catalog::conan` (pura, con sus unitarios) y los efectos en
   `src/handlers/conan.rs`. La evidencia del spike y de la UAT está en
   `target/uat/hsp159/evidencia.md`.
+- El caso **proxy** de `tests/hsp159_conan_client.rs` (HSP-366): el mismo
+  cliente real publica la receta y sus dos binarios contra un remote de
+  Conan 2 de laboratorio que la propia suite sirve, y otro cliente con la
+  cache limpia instala el binario precompilado **a través del proxy**; se
+  comprueba que la `rrev`, el `package_id` y el `prev` instalados son los
+  del upstream, que el sha256 del `conan_package.tgz` bajado es el del
+  upstream, que con el servicio sin red la instalación se resuelve desde la
+  caché del proxy, que un upstream que cambia los bytes de una revisión no
+  los sirve (queda en quaiumbra, `502`), que una revisión que el upstream no
+  tiene responde `404` y que un `PUT` contra el proxy responde `405`.
 
 ### 3. Lo que este contrato NO promete
 
-- **No hay proxy ni group para conan.** El upstream de un proxy conan
-  necesita su dialecto validado con cliente real antes de poder
-  declararse, y la resolución compuesta de un group lo mismo. Solo la
-  hosted está probada y declarada.
+- **No hay group para conan.** La resolución compuesta de un group necesita
+  su dialecto validado con cliente real antes de poder declararse. La
+  modalidad hosted y la proxy están probadas y declaradas.
 - **No se sirve `DELETE`** (el `conan remove` contra el remote): la
   superficie hosted mínima no borra revisiones.
 - **La deduplicación `checksum_deploy` no se anuncia.** El ping declara

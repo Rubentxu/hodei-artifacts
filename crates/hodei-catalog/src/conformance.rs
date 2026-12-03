@@ -209,6 +209,10 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Rpm, RepositoryMode::Proxy) => &["hsp235_rpm_proxy"],
         (RepositoryFormat::Rpm, RepositoryMode::Group) => &["hsp236_rpm_group"],
         (RepositoryFormat::Conan, RepositoryMode::Hosted) => &["hsp159_conan_client"],
+        // The proxy is proven with the same real client: the suite installs
+        // a precompiled package through the proxy with the upstream
+        // answering, and offline with the cache of the proxy.
+        (RepositoryFormat::Conan, RepositoryMode::Proxy) => &["hsp159_conan_client"],
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
@@ -262,6 +266,9 @@ fn native_client_evidence_of(
         (RepositoryFormat::Rpm, RepositoryMode::Hosted) => &["hsp122_yum_client"],
         (RepositoryFormat::Rpm, RepositoryMode::Group) => &["hsp236_rpm_group"],
         (RepositoryFormat::Conan, RepositoryMode::Hosted) => &["hsp159_conan_client"],
+        // The conan proxy is proven with the real client too: the suite
+        // installs a precompiled package through the proxy.
+        (RepositoryFormat::Conan, RepositoryMode::Proxy) => &["hsp159_conan_client"],
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
@@ -327,8 +334,14 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         (RepositoryFormat::Terraform, RepositoryMode::Group) => {
             "terraform has no group modality: modules are hosted and providers are mirrored via proxy"
         }
-        (RepositoryFormat::Conan, RepositoryMode::Proxy | RepositoryMode::Group) => {
-            "conan serves hosted only; proxy and group wait for real-client validation"
+        (RepositoryFormat::Conan, RepositoryMode::Proxy) => {
+            "conan proxy of a Conan 2 remote: the client resolves a recipe revision, a \
+             package id and a package revision that the upstream declares, and the bytes \
+             served are the upstream's; it does not publish and it does not run recipes"
+        }
+        (RepositoryFormat::Conan, RepositoryMode::Group) => {
+            "conan has no group modality: the composition of a resolution across members \
+             is not proven with the real client"
         }
         (RepositoryFormat::Galaxy, RepositoryMode::Proxy | RepositoryMode::Group) => {
             "galaxy serves hosted only; upstream signed-redirect proxy and group wait for real-client validation"

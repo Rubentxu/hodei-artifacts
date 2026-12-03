@@ -613,8 +613,8 @@ async fn the_capabilities_say_what_can_be_created() {
     );
     assert_eq!(
         of("conan")["modes"],
-        json!(["hosted"]),
-        "the conan remote serves what conan publishes and what conan resolves"
+        json!(["hosted", "proxy"]),
+        "the conan remote serves what conan publishes, what conan resolves and what the upstream holds"
     );
     assert_eq!(
         of("galaxy")["modes"],
