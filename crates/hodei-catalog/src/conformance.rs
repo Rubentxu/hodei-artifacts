@@ -301,6 +301,7 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Rpm, RepositoryMode::Group) => &["hsp236_rpm_group"],
         (RepositoryFormat::Conan, RepositoryMode::Hosted) => &["hsp159_conan_client"],
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
+        (RepositoryFormat::Helm, RepositoryMode::Hosted) => &["hsp364_helm_client"],
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
         }
@@ -569,6 +570,12 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "ansible",
             modality: "hosted",
         }],
+        (Helm, Hosted) => &[ConformanceCase {
+            suite: "hsp364_helm_client",
+            case: "the_helm_client_publishes_reads_the_index_and_pulls_the_exact_version",
+            client: "helm",
+            modality: "hosted",
+        }],
         (Terraform, Hosted) => &[ConformanceCase {
             suite: "hsp158_terraform_modules_client",
             case: "the_terraform_client_inits_a_private_module",
@@ -672,8 +679,11 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         (RepositoryFormat::Hf, _) => {
             "hf is read-only seeded content, not a declarable repository modality: there is no API ingestion (neither hosted nor proxy); seeded downloads are verified with hf in hsp218_hf_client"
         }
-        (RepositoryFormat::Helm, _) => {
-            "classic helm chart index repositories are not served: charts ride on the OCI surface (oci / hsp121_helm_oci)"
+        (RepositoryFormat::Helm, RepositoryMode::Hosted) => {
+            "classic chart repository: the index.yaml is derived from the committed assets and the charts are published through Hodei's API (there is no classic helm push); Helm OCI rides the oci surface"
+        }
+        (RepositoryFormat::Helm, RepositoryMode::Proxy | RepositoryMode::Group) => {
+            "helm serves hosted only; proxy and group wait for real-client validation"
         }
         _ => "",
     }

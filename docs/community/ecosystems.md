@@ -37,7 +37,7 @@ expone en tiempo de ejecución en `GET /api/v1/capabilities`:
 | `terraform` | Sí | Sí | No | `/terraform/{repo}/...` | Network mirror de providers (proxy) y registry privado de módulos (hosted); el mirror solo habla con upstreams que sirvan ese protocolo, y para que `terraform init` instale providers necesita una clave en `[signing]` (URLs de zip firmadas; ver [`configuration.md`](configuration.md) §5.9) |
 | `conan` | Sí | No | No | `/conan/{repo}/...` | Conan 2: recipes y binarios por package id (solo hosted) |
 | `galaxy` | Sí | No | No | `/galaxy/{repo}/...` | Colecciones de Ansible Galaxy por API v3 (solo hosted) |
-| `helm` | No | No | No | — | Declarado pero no servido: los charts usan `oci` (`/v2/`) |
+| `helm` | Sí | No | No | `/helm/{repo}/...` | Índice clasico `index.yaml` derivado del catalogo; charts por `PUT /helm/{repo}/...` (sin `helm push` clasico); Helm OCI sigue sobre `oci` (`/v2/`) |
 
 ### Límites de tamaño y política de upstream
 
@@ -398,6 +398,47 @@ curl -sS -X POST "http://127.0.0.1:${PORT}/api/v1/catalog/repositories" \
 curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
   "http://127.0.0.1:${PORT}/yum/doc-rpm/key.asc" -o hodei-rpm.asc
 ```
+
+---
+
+### Helm clasico (`helm`)
+
+- **Estado:** acreditado con el cliente real por `hsp364_helm_client` (HSP-364, `helm` v4 sobre Dgraph real)
+- **Version de cliente:** `helm` `v4.x` (`repo add` / `repo update` / `pull` / `template` / `pull --verify`)
+- **Superficie real:** `/helm/{repo}/index.yaml` (indice derivado), `/helm/{repo}/charts/{chart}-{version}.tgz` y su `.prov`
+- **Publicacion:** la API de publicacion de Hodei, NO un `helm push` clasico (el cliente clasico no tiene push):
+  `PUT /helm/{repo}/charts/{chart}-{version}.tgz` y opcionalmente `PUT /helm/{repo}/charts/{chart}-{version}.tgz.prov`.
+  El `Chart.yaml` dentro del archivo debe coincidir con el nombre y la version del nombre de fichero; el `.prov` debe llevar en su bloque `files:` el `sha256` del chart ya publicado, y una version publicada es inmutable (republicar otros bytes es un conflicto 409).
+- **Indice:** `index.yaml` se **deriva** en cada lectura de los assets comprometidos (catalogo + CAS): el digest de cada entrada es el `sha256` de los bytes publicados, y el indice nunca anuncia una ruta cuyo contenido falta. URLs relativas que el cliente resuelve contra la URL del `helm repo add`.
+- **Credenciales seguras:** `helm repo add hodei https://artifacts.example.com/helm/{repo}/ --username <usuario> --password <token>` (en produccion siempre HTTPS; el token viaja como password Basic y se evalua por Cedar `UploadAsset`/`DownloadAsset`).
+
+**Ejemplo offline (laboratorio local `127.0.0.1`):**
+
+```bash
+# Crear el repositorio helm clasico hosted
+curl -sS -X POST "http://127.0.0.1:${PORT}/api/v1/catalog/repositories" \
+  -H "Authorization: Bearer ${HODEI_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"doc-helm","format":"helm","mode":"hosted"}'
+
+# Publicar el chart y su procedencia por la API de publicacion de Hodei
+curl -sS -X PUT --data-binary @demo-0.1.0.tgz \
+  -H "Authorization: Bearer ${HODEI_TOKEN}" \
+  -H "Content-Type: application/octet-stream" \
+  "http://127.0.0.1:${PORT}/helm/doc-helm/charts/demo-0.1.0.tgz"
+curl -sS -X PUT --data-binary @demo-0.1.0.tgz.prov \
+  -H "Authorization: Bearer ${HODEI_TOKEN}" \
+  -H "Content-Type: text/plain" \
+  "http://127.0.0.1:${PORT}/helm/doc-helm/charts/demo-0.1.0.tgz.prov"
+
+# Consumir con el cliente clasico real
+helm repo add hodei "http://127.0.0.1:${PORT}/helm/doc-helm/" --username user --password "${HODEI_TOKEN}"
+helm repo update
+helm pull hodei/demo --version 0.1.0 --verify --keyring pubring.gpg
+helm template hodei/demo --version 0.1.0
+```
+
+Los charts Helm sobre OCI (`helm push`/`helm pull` con `oci://`) siguen por la superficie `oci` en `/v2/{repo}/...` y son un dialecto distinto, anunciado aparte.
 
 ---
 

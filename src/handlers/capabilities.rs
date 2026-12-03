@@ -680,26 +680,38 @@ mod tests {
             Some("https://artifacts.example.com")
         );
 
-        // Neither classic helm nor hf is offered as creatable in `formats`.
-        assert!(
-            caps.formats
-                .iter()
-                .all(|f| f.name != "helm" && f.name != "hf")
-        );
+        // Classic helm is offered as creatable in `formats` in its hosted
+        // modality; hf is not offered anywhere (read-only seeded content).
+        assert!(caps.formats.iter().all(|f| f.name != "hf"));
 
-        // `declared_formats` still accounts for them honestly.
+        // The classic helm hosted cell is the dialect the helm client reads;
+        // the rest of its modalities stay refused.
         let helm = caps
+            .formats
+            .iter()
+            .find(|f| f.name == "helm")
+            .expect("helm served");
+        assert_eq!(helm.modes, vec!["hosted"]);
+        let helm_hosted = helm
+            .operations
+            .iter()
+            .find(|op| op.mode == "hosted")
+            .expect("helm hosted");
+        assert!(helm_hosted.declarable && helm_hosted.served);
+        assert_eq!(helm_hosted.dialect, "helm-classic-index");
+
+        // `declared_formats` still accounts for the refused modalities honestly.
+        let helm_declared = caps
             .declared_formats
             .iter()
             .find(|f| f.name == "helm")
             .expect("helm declared");
-        assert!(helm.modes.is_empty());
-        assert!(helm.operations.iter().all(|op| {
-            !op.declarable
-                && !op.served
-                && op.dialect == "helm-classic-unsupported"
-                && op.accreditation == "not_supported"
-                && !op.accredited_with_native_client
+        assert!(helm_declared.operations.iter().all(|op| {
+            if op.mode == "hosted" {
+                op.declarable && op.served
+            } else {
+                !op.declarable && !op.served && op.dialect == "helm-classic-unsupported"
+            }
         }));
 
         let hf = caps
