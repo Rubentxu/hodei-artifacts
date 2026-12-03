@@ -35,6 +35,12 @@ impl Signer {
 /// What the deployment publishes, and with which identity.
 #[derive(Clone, Default)]
 pub struct Profile {
+    /// The account the deployment publishes in.
+    ///
+    /// The profile signs **always** over this account: the lists it serves
+    /// describe the repository of the deployment and never the repository of
+    /// whoever asks. An empty account is a deployment without a profile.
+    pub account: String,
     /// The project Hodei publishes as its own tool: a host name, such as
     /// `mytool.example.com`.
     pub project: String,
@@ -60,16 +66,37 @@ impl Profile {
         }
     }
 
+    /// Whether the deployment publishes a profile at all.
+    pub fn is_enabled(&self) -> bool {
+        !self.account.is_empty()
+    }
+
     /// The profile of the configuration.
     ///
     /// # Errors
     ///
-    /// A message naming what is wrong: a project that is not a host name, a
-    /// repository without a name, or a key that is configured and cannot be
-    /// read. A deployment that cannot sign what it promises does not boot.
+    /// A message naming what is wrong: an account that is not named or not
+    /// a name, a project that is not a host name, a repository without a
+    /// name, or a key that is configured and cannot be read. A deployment
+    /// that cannot sign what it promises does not boot.
     pub fn from_config(config: &crate::config::PackslipConfig) -> Result<Self, String> {
         if !config.enabled {
             return Ok(Self::disabled());
+        }
+        let account = config.account.trim().to_string();
+        if account.is_empty() {
+            return Err(
+                "the packslip account is not named: the profile signs always over the account of \
+                 the deployment, and a deployment that does not say in which account it publishes \
+                 does not boot"
+                    .to_string(),
+            );
+        }
+        if hodei_authz::AccountId::new(account.clone()).is_err() {
+            return Err(format!(
+                "the packslip account {account} is not a name: it is the account the profile signs \
+                 over"
+            ));
         }
         let project = config.project.trim().to_string();
         if project.is_empty() {
@@ -107,6 +134,7 @@ impl Profile {
         }
         the_distinct_identities(publisher.as_ref(), stamper.as_ref(), &vendors)?;
         Ok(Self {
+            account,
             project,
             repository,
             publisher,
@@ -166,6 +194,21 @@ fn the_distinct_identities(
                  approval must never be",
                 vendor.key_id_hex()
             ));
+        }
+    }
+    // Two vendors with the same key are one vendor declared twice, and the
+    // list of approvals would name the same identity under two names: the
+    // separation of the identities is not only between the roles of Hodei
+    // and the vendors, but also between the vendors themselves.
+    for (index, vendor) in vendors.iter().enumerate() {
+        for other in &vendors[index + 1..] {
+            if vendor.is_the_same_key(other) {
+                return Err(format!(
+                    "the packslip vendor key {} is declared twice: two vendors with the same key \
+                     are one vendor, and the identities of the profile are distinct",
+                    vendor.key_id_hex()
+                ));
+            }
         }
     }
     Ok(())
@@ -260,6 +303,7 @@ mod tests {
             .expect("the vendor pair is written");
         let config = crate::config::PackslipConfig {
             enabled: true,
+            account: "acme".to_string(),
             project: "mytool.example.com".to_string(),
             repository: "packslip".to_string(),
             publisher_key_path: publisher.0.clone(),
@@ -270,6 +314,27 @@ mod tests {
             ..Default::default()
         };
         (config, publisher.0)
+    }
+
+    /// A profile that does not say in which account it publishes does not
+    /// boot: the lists it serves would describe whatever repository the
+    /// caller happens to have.
+    #[test]
+    fn a_profile_without_an_account_stops_the_boot() {
+        let tmp = tempfile::tempdir().expect("the temporary directory");
+        let (mut config, _) = the_three_identities(tmp.path());
+        config.account = String::new();
+        let error = the_error_of(&config);
+        assert!(
+            error.contains("account"),
+            "the error names the account that is missing: {error}"
+        );
+        config.account = "not a name".to_string();
+        let error = the_error_of(&config);
+        assert!(
+            error.contains("account"),
+            "the error names the account that is not a name: {error}"
+        );
     }
 
     #[test]
@@ -313,6 +378,22 @@ mod tests {
         assert!(
             error.contains("vendor") && error.contains("stamper"),
             "the error names the two roles that share a key: {error}"
+        );
+    }
+
+    /// Two vendors with the same key are one vendor declared twice, and the
+    /// deployment does not boot: the identities of the profile are
+    /// distinct, and the vendors are identities too.
+    #[test]
+    fn two_vendors_with_the_same_key_stop_the_boot() {
+        let tmp = tempfile::tempdir().expect("the temporary directory");
+        let (mut config, _) = the_three_identities(tmp.path());
+        let vendor = config.vendor_public_key_paths[0].clone();
+        config.vendor_public_key_paths = vec![vendor.clone(), vendor];
+        let error = the_error_of(&config);
+        assert!(
+            error.contains("vendor") && error.contains("twice"),
+            "the error names the two vendors that share a key: {error}"
         );
     }
 

@@ -320,4 +320,41 @@ mod tests {
         assert!(!public.verifies(b"another message", &signature));
         assert!(!public.verifies(b"the message", b"short"));
     }
+
+    /// The material decides, and not only the key id.
+    ///
+    /// The key id is what the tooling prints, and the material is what the
+    /// key **is**: a key written twice under two ids is the same key, and
+    /// the separation of the identities of the profile must not depend on
+    /// how the file happened to be written.
+    #[test]
+    fn the_same_material_under_two_ids_is_the_same_key() {
+        let public = a_public_key();
+        let other = PublicKey::of([0xAAu8; 8], public.key);
+        assert_ne!(
+            public.key_id_hex(),
+            other.key_id_hex(),
+            "the two keys carry two different ids"
+        );
+        assert!(
+            public.is_the_same_key(&other),
+            "the material is the same key, whatever the id says"
+        );
+        assert!(other.is_the_same_key(&public));
+    }
+
+    /// And the id decides too: two keys that carry the same id are the same
+    /// key for every consumer of the profile.
+    #[test]
+    fn two_keys_with_the_same_id_are_the_same_key() {
+        let public = a_public_key();
+        let other = PublicKey::of(
+            public.key_id,
+            SigningKey::from_bytes(&[7u8; 32]).verifying_key(),
+        );
+        assert!(
+            public.is_the_same_key(&other),
+            "the id is what the tooling prints, and two keys with the same id are one key"
+        );
+    }
 }

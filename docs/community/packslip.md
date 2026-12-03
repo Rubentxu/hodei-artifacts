@@ -4,7 +4,7 @@ Hodei publica y aprueba releases del perfil **Packslip**
 (`release/v1` / `releases/v1`, <https://packslip.dev/release/v1/>). Un cliente
 `mise` las lee con su backend `packslip:`.
 
-Este documento describe qué hace el despliegue, qué identities usa, cómo se
+Este documento describe qué hace el despliegue, qué identidades usa, cómo se
 mantiene el estado del perfil y qué límites tiene. No sustituye al contrato de
 la tarea HSP-378 ni al perfil publicado por el proyecto de referencia.
 
@@ -34,6 +34,29 @@ proyecto es el mismo que Hodei publica (`mytool.example.com`), y la lista de
 aprobación nombra la release del **fabricante** (2.0.0), no la que Hodei
 publica con su propia clave (1.0.0).
 
+### Las credenciales de las dos rutas
+
+Las dos rutas del perfil son **rutas conocidas** (*well-known*), y eso no las
+hace anónimas: una ruta conocida es una ruta que todo el mundo sabe, no una
+ruta que todo el mundo lee.
+
+- **Sin credencial: `401`.** Las dos rutas piden credencial, y una petición
+  sin ella no llega al perfil.
+- **Con credencial y sin permiso: `403`.** La decisión de Cedar se pide con
+  la acción `DownloadAsset` sobre el **repositorio del despliegue**, que es el
+  repositorio que la lista describe. Un `Deny` se responde con `403`, y nunca
+  degrada a `404`.
+- **Con credencial de otra cuenta: `403`.** El núcleo de la autorización no
+  autoriza a un principal sobre el recurso de otra cuenta (§ 3).
+- **Credenciales admitidas.** `Bearer <token>` en la cabecera `Authorization`,
+  o la credencial `Basic` que trae un cliente que la lleva en su `.netrc` (el
+  `mise` del laboratorio la lleva como la contraseña de la máquina). El token
+  es el de un principal del catálogo, y el `DownloadAsset` se evalúa sobre el
+  repositorio del despliegue, no sobre el del llamante.
+
+La superficie `raw` de los bundles y los artefactos tiene su propia puerta, y
+es la misma: sin credencial `401`, sin `DownloadAsset` `403`.
+
 ### La superficie y la puerta de la superficie `raw`
 
 Las dos rutas del perfil **no dependen de la superficie `raw`**: se registran
@@ -44,10 +67,10 @@ contesta `404` en ellas cuando el perfil está desactivado, porque en ese caso
 la ruta no existe. Los bundles y los artefactos que las listas señalan sí los
 sirve la superficie `raw`, y con ella se abren y se cierran.
 
-## 2. Las tres identities
+## 2. Las tres identidades
 
-Son tres claves, y el despliegue **comprueba que sean tres claves
-distintas** antes de arrancar:
+Son tres papeles, y el despliegue **comprueba que las claves configuradas
+sean tres claves distintas** antes de arrancar:
 
 - **Publisher**: firma las listas de releases del proyecto propio de Hodei.
 - **Stamper**: firma las listas de aprobación de los proyectos de otros
@@ -56,13 +79,20 @@ distintas** antes de arrancar:
   fabricante con ella **antes** de aprobarlo.
 
 La comprobación no es una aspiración del documento: el arranque falla si la
-clave del publisher y la del stamper son la misma, o si alguna clave de
-fabricante coincide con cualquiera de las dos. La comparación es por **key id**
-y por material de la clave, y **nunca** por la ruta: la misma clave escrita en
+clave del publisher y la del stamper son la misma, si alguna clave de
+fabricante coincide con cualquiera de las dos, o si **dos claves de
+fabricante son la misma** (dos fabricantes con la misma clave son un
+fabricante declarado dos veces, y las identidades del perfil son distintas
+también entre los fabricantes). La comparación es por **key id** y por
+material de la clave, y **nunca** por la ruta: la misma clave escrita en
 dos ficheros es la misma clave, y dos ficheros distintos no son dos claves
 distintas. El error de arranque nombra los dos papeles que comparten la clave
 (por ejemplo, `the packslip publisher and the packslip stamper are the same
 key (...)`).
+
+Lo que la comparación no dice es que las claves **deployed** sean tres: dice
+que las claves que la configuración declara son tres. Si el despliegue
+declara una sola clave de fabricante, esa es la que hay.
 
 Una aprobación firmada con la clave de Hodei no suplanta al fabricante: la
 firma del fabricante sigue siendo lo que acredita el bundle, y la firma de
@@ -74,12 +104,13 @@ ese fichero. Una clave configurada que no se puede leer impide el arranque.
 
 ## 3. Configuración
 
-Las nueve claves de la sección `[packslip]` y su tabla están en
+Las diez claves de la sección `[packslip]` y su tabla están en
 [`configuration.md`](configuration.md) (§ 5.12). En resumen:
 
 ```toml
 [packslip]
 enabled = true
+account = "hodei"                    # cuenta en la que publica el despliegue
 project = "mytool.example.com"      # host del proyecto propio de Hodei
 repository = "packslip"              # repositorio raw alojado
 publisher_key_path = "/etc/hodei/packslip/publisher.key"
@@ -90,10 +121,35 @@ vendor_public_key_paths = ["/etc/hodei/packslip/vendor.pub"]
 list_ttl_secs = 86400
 ```
 
+`account` es **obligatoria** cuando el perfil está activo, y un despliegue que
+no la declara no arranca. El perfil firma **siempre** sobre esa cuenta: el
+repositorio que las listas describen se resuelve en la cuenta del despliegue,
+y el del llamante no se mira. Sin esa cuenta, un principal autenticado que
+tuviera un repositorio llamado como el del perfil recibiría una lista
+**firmada con la clave del despliegue** que describiría sus propias releases,
+indistinguible de una lista de las releases del despliegue.
+
+### Quién puede leer las listas
+
+**Solo un principal de la cuenta del despliegue.** La decisión de autorización
+se pide sobre el repositorio del despliegue, y el núcleo de la autorización no
+autoriza **nunca** a un principal sobre el recurso de otra cuenta: una
+petición de otra cuenta se responde con `403`, y no con una lista. No es una
+regla del perfil, es una regla del núcleo, y el perfil la hereda: la lista
+firmada por el despliegue nunca sale de su cuenta.
+
+Esto es más restrictivo que "basta con permiso de lectura", y es
+deliberado: una lista firmada con la identidad del despliegue que describe
+las releases de otra cuenta no se distinguiría de una lista de las releases
+del propio despliegue.
+
 `project` debe ser el **host** de `public_base_url`: una lista de un proyecto
 de dominio se lee en el host del proyecto, y una lista publicada para otro host
 se leería donde el despliegue no contesta. Un `project` que no sea un nombre
-de host impide el arranque.
+de host impide el arranque. La comparación es del **host**, no de la dirección
+entera: un despliegue que sirve en un puerto (`https://mytool.example.com:8443`)
+publica la lista del mismo host, y comparar la dirección entera dejaría sin
+servir una lista que el cliente lee bien.
 
 ## 4. El estado mantenido del perfil
 
@@ -112,10 +168,36 @@ publicador que solo pudiera reescribir un fichero recibiría un conflicto
 (`409`) la segunda vez; con un fichero por valor, publicar la siguiente
 secuencia o una nueva retirada es una dirección nueva y nunca un reemplazo.
 
+### El estado mantenido es un espacio de nombres reservado
+
+`packslip/{proyecto}/withdrawn/**` y `packslip/{proyecto}/sequence/**` no son
+contenido de una release, y **no son parte de lo que compra un permiso de
+publicación**:
+
+- Una retirada no lleva firma propia, y el despliegue la lee y la firma con
+  su propia identidad. **Solo la cuenta que declara `packslip.account` puede
+  escribirlas**; cualquier otra cuenta recibe `403` con el motivo del
+  rechazo. Un permiso de `UploadAsset` no compra una retirada: quien puede
+  publicar un bundle puede, en cambio, publicar un bundle que el cliente
+  verifica contra la clave del fabricante, y una retirada no la verifica
+  nadie.
+- **Una retirada no se puede borrar.** El `DELETE` de una retirada o de una
+  secuencia se rechaza con `405` y un motivo explícito
+  (`the maintained state of the packslip profile is append-only`), no con un
+  `404` que se pudiera leer como una dirección que no está. Borrar una
+  retirada volvería a poner su release en la lista firmada **como activa**, y
+  una release activa es una release que cualquiera puede instalar.
+
+Un despliegue sin perfil reserva el espacio de nombres igualmente: no hay
+nadie que sea su dueño, y un espacio de nombres que está abierto con el
+perfil apagado es un espacio de nombres que se abre otra vez con el perfil
+encendido.
+
 Consecuencias:
 
-- **Una retirada no se puede reescribir ni borrar sin borrar el asset**, y el
-  motivo de una retirada es inmutable.
+- **Una retirada no se puede reescribir** (el `PUT` de otro contenido sobre
+  la misma dirección se rechaza con `409`) ni **borrar**, y el motivo de una
+  retirada es inmutable.
 - **La secuencia debe existir antes de la primera lista.** Si no hay ninguna
   secuencia publicada, la lista se responde con `503` en vez de firmarse con
   una secuencia inventada: la ausencia de una secuencia no prueba que nunca
@@ -127,6 +209,33 @@ Consecuencias:
   corresponde a ninguna release se avisa de ello, pero no se pierde. Una
   retirada perdida es una retirada que no ocurrió, y una release que sigue
   listada como activa es una release que cualquiera puede instalar.
+- **El número de la secuencia es el del nombre del fichero**, no el de su
+  contenido. El contenido se lee además, para saber que los bytes del
+  fichero están: una secuencia cuyos bytes han desaparecido no es una
+  secuencia publicada, y la lista se rechaza con `503`.
+
+### Lo que el estado mantenido no pasa por la puerta de confianza
+
+Los blobs de las retiradas y de las secuencias **no** se contrastan con la
+puerta de confianza del repositorio: la puerta se aplica a los bundles y a
+los artefactos de las releases, que son los que el cliente verifica. En
+consecuencia, el **motivo** de una retirada se publica dentro de la lista
+firmada aunque su blob no esté admitido por el canal. Es una consecuencia
+del diseño, y conviene saberla: el motivo de una retirada es contenido del
+despliegue, no contenido verificado por el fabricante.
+
+### La asimetría de los códigos de error
+
+Los dos fallos de contenido se cierran de dos maneras distintas, y las dos
+cierran:
+
+- Un **bundle** cuyo digest no cuadra con los bytes guardados se responde con
+  `500` (es un fallo interno del almacén).
+- Una **retirada** o una **secuencia** con los bytes ausentes o corruptos se
+  responde con `503`, que dice que el estado del publicador no se puede leer
+  ahora mismo.
+
+Ninguno de los dos firma una lista: en los dos casos la lista se niega.
 
 ### La secuencia no es una marca de agua persistente
 
@@ -137,11 +246,14 @@ consecuencia:
 
 - la secuencia **puede bajar** si el activo de la secuencia más alta se borra
   del catálogo, porque lo que se lee es lo que hay;
-- la **continuidad la comprueba el cliente**, no el despliegue: `mise`
-  recuerda la secuencia más alta que aceptó para cada proyecto y rechaza una
-  lista cuya secuencia sea menor que la ya aceptada. El despliegue no guarda
-  ninguna marca de agua: el estado que recuerda la secuencia es el del
-  cliente.
+- la **continuidad la comprueba el cliente**, no el despliegue. Lo dice la
+  especificación del perfil (`predicate.sequence`: *"A consumer refuses a list
+  whose sequence is lower than one it has accepted"*), y el cliente la
+  implementa guardando la secuencia más alta que aceptó para cada proyecto.
+  El despliegue no guarda ninguna marca de agua: el estado que recuerda la
+  secuencia es el del cliente. **Este incremento no mide ese comportamiento
+  con el cliente**: lo declara como una regla de la especificación, y no como
+  algo que la prueba haya comprobado.
 
 ### Por qué no es un formato nuevo
 
@@ -189,7 +301,7 @@ Dos precisiones que el perfil exige y que se miden, no se suponen:
   rechaza **igual con cualquier pin**: el pin no llega a compararse. Medido
   sobre el despliegue real: un pin de la clave que firmó la lista y un pin
   de otra clave producen el mismo error (`bundle has no transparency log
-  entry; pass --allow-unlogged to accept one`) y las mismas peticiones. Por
+  entry; pass --allow-unlogged to accept one`). Por
   eso la comparación del pin **no se alcanza** en el camino servido con este
   cliente, y la separación de las identidades se certifica con la
   herramienta de referencia del perfil, como se dice más abajo.
@@ -203,11 +315,20 @@ Dos precisiones que el perfil exige y que se miden, no se suponen:
 Con `packslip verify --pubkey … --allow-unlogged` sobre los bytes que el
 despliegue sirve:
 
-| Documento | Verifica bajo | No verifica bajo |
+| Documento | Verifica **la firma** bajo | No verifica **la firma** bajo |
 | --- | --- | --- |
 | Lista de releases | La clave del **publisher** | La del stamper, la del fabricante |
 | Lista de aprobación | La clave del **stamper** | La del publisher, la del fabricante |
 | Bundle del fabricante | La clave del **fabricante** | La del publisher, la del stamper |
+
+La tabla habla de **la firma**: `--allow-unlogged` **renuncia a la
+comprobación del log de transparencia**, que es precisamente la comprobación
+que el cliente `mise` **sí exige** en su modo estricto (el propio mensaje de
+la herramienta lo dice: `pass --allow-unlogged to accept one`). Por eso la
+herramienta de referencia verifica la firma donde el cliente rechaza, y las
+dos cosas miden cosas distintas. La herramienta tampoco comprueba el
+vencimiento de la lista ni compara su secuencia con la de una lista ya
+aceptada: la especificación del perfil dice que eso es tarea del consumidor.
 
 La negativa nombra la firma: `verification failed: signature does not verify
 with the pinned key <id>`. Las tres claves son reales y distintas: las dos del
@@ -224,6 +345,14 @@ que **sí** lleva entrada de log de transparencia):
   instala la release que esa lista aprueba.
 - Con el pin en otra clave, el cliente rechaza y nombra la firma de la lista
   de aprobación.
+
+**El fixture usa una sola clave para las dos listas.** La lista de releases y
+la lista de aprobación del fixture son el mismo fichero, con la misma firma, y
+el pin del publisher y el del stamper son la misma clave. La topología real
+(`publisher ≠ stamper`) **no se mide con el cliente** en este fixture: se
+mide sobre el despliegue real, con la herramienta de referencia del perfil
+(§ anterior). Lo que el fixture mide es el comportamiento del cliente ante el
+pin, y no la separación de las identidades.
 
 Lo que el despliegue firma hoy (la lista de aprobación de Hodei) no lleva
 entrada de log, y por eso el cliente lo rechaza antes de comparar el pin
@@ -270,6 +399,12 @@ Estos límites son reales y no están resueltos en este incremento:
    alcanza**. Es un límite conocido y declarado, no un comportamiento
    verificado como correcto. La política del stamper está medida con el
    cliente sobre el fixture del laboratorio (§ 6), que sí lleva esa evidencia.
+   **`--allow-unlogged` no arregla el camino servido**: es una opción del
+   *consumidor*, y lo que falta en el camino servido es del *despliegue* (la
+   entrada del log de transparencia de la lista que el despliegue firma). Con
+   esa opción el cliente aceptaría la lista que el despliegue sirve; lo que
+   el despliegue no publica es un log de transparencia, y esa es la parte que
+   este incremento no resuelve.
 3. **Sin atomicidad entre catálogo y contenido.** El escaneo de assets y las
    lecturas posteriores de contenido no son una instantánea única. Una
    publicación o una retirada concurrente puede dejar la lista a medio
@@ -297,3 +432,19 @@ Estos límites son reales y no están resueltos en este incremento:
    digest no admitido deja de servirse) **no** queda cubierto por esta
    prueba. Es un límite declarado del alcance de la prueba, no un
    comportamiento verificado aquí.
+9. **`list_ttl_secs = 0` publica una lista ya expirada.** El despliegue la
+   firma y la sirve sin error, y el consumidor la rechaza por `expires_at`
+   (así lo dice la especificación: *"A consumer refuses an expired list"*).
+   El valor por defecto es de 24 horas; un `0` es una configuración que
+   publica listas que nadie puede usar.
+10. **La continuidad de la secuencia no se ha medido con el cliente.** La regla
+    (el consumidor rechaza una lista cuya secuencia sea menor que la que ya
+    aceptó) es de la especificación del perfil (§ 4), y este incremento la
+    declara, pero no la ha comprobado contra el cliente real.
+11. **Las listas no salen de la cuenta del despliegue.** Un principal de otra
+    cuenta recibe `403` al pedirlas, porque el núcleo de la autorización no
+    autoriza a un principal sobre el recurso de otra cuenta. La consecuencia
+    es que un cliente `mise` de otro registro (o de otra cuenta del mismo
+    registro) no puede leer las listas de este despliegue: el perfil no es un
+    servicio público de listas, y por eso no se ha medido con un cliente de
+    otra cuenta.

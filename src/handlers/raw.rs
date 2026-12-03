@@ -235,6 +235,31 @@ pub async fn publish(
             "this repository does not accept uploads",
         ));
     }
+    // The maintained state of the packslip profile is a **reserved
+    // namespace**: the withdrawals and the sequences are what the profile
+    // reads to know which versions are withdrawn and which sequence the
+    // list carries, and they are not content of a release. They are signed
+    // by the identity of the deployment without any signature of their
+    // own, so they are not part of what an upload permission buys: only
+    // the account the profile signs over may write them.
+    if crate::packslip::is_maintained_state(&target.asset_path)
+        && !crate::packslip::may_maintain(&state.packslip, context.account().as_str())
+    {
+        record_audit(
+            &state,
+            context.principal().subject().as_str(),
+            context.account().as_str(),
+            "packslip.maintained_state.refused",
+            &format!("{}/{}", target.repository, target.asset_path),
+            AuditResult::Denied,
+            &correlation,
+        );
+        return Err(RawApiError::ReservedNamespace(
+            "the maintained state of the packslip profile is reserved: the withdrawals and the \
+             sequences are written by the account the profile signs over"
+                .to_string(),
+        ));
+    }
 
     // A Maven 2 repository decides here what is stored and what is only validated.
     let maven_file = if repository.format == RepositoryFormat::Maven2 {
@@ -601,6 +626,18 @@ pub async fn delete(
         audit(&resource, AuditResult::Failed);
         return Err(RawApiError::MethodNotAllowed(
             "deleting is served for hosted raw repositories only",
+        ));
+    }
+    // The maintained state of the packslip profile is **append-only**: a
+    // withdrawal that could be deleted would put the release back in the
+    // signed list as an active one, and a sequence that could be deleted
+    // would make the list go back. The refusal is explicit: it is not a
+    // deletion that cannot be found, it is a deletion that is not served.
+    if crate::packslip::is_maintained_state(&target.asset_path) {
+        audit(&resource, AuditResult::Denied);
+        return Err(RawApiError::MethodNotAllowed(
+            "the maintained state of the packslip profile is append-only: a withdrawal and a \
+             sequence cannot be deleted",
         ));
     }
     // A frozen repository refuses a deletion as it refuses a publication

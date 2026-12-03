@@ -79,3 +79,22 @@ else
         emit_lab_ownership_metadata
     } | tee "$status"
 fi
+
+# El laboratorio del perfil packslip (HSP-378): el cliente real `mise` y la
+# herramienta de referencia `packslip` viven fuera del repositorio. Su estado
+# se declara en su propio fichero, y no en el del gate: una linea NOT_RUN en
+# el fichero del gate marcaria como NO_CORRIDO un target que si se ha
+# corrido.
+packslip_status=target/uat/packslip-it-status.txt
+packslip_toolchain="${HODEI_PACKSLIP_TOOLCHAIN:-/var/mnt/DiscoAgentic/tools/packslip-toolchain}"
+if [ -x "${packslip_toolchain}/bin/mise" ] && [ -x "${packslip_toolchain}/bin/packslip" ]; then
+    {
+        echo "RUN: the packslip target runs with the client of ${packslip_toolchain}"
+    } | tee "$packslip_status"
+else
+    {
+        echo "NOT_RUN: the packslip toolchain is not there (${packslip_toolchain})."
+        echo "The packslip target FAILS in this stage, because HODEI_REQUIRE_IT=1:"
+        echo "a target that skips itself without the client real proves nothing."
+    } | tee "$packslip_status" >&2
+fi

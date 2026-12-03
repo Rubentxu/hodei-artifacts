@@ -680,6 +680,19 @@ pub struct PackslipConfig {
     /// well-known paths of the profile.
     #[serde(default)]
     pub enabled: bool,
+    /// The account the deployment publishes in.
+    ///
+    /// The profile signs **always** over this account: the lists it serves
+    /// describe the repository of the deployment and never the repository of
+    /// whoever asks. Without it the deployment would sign, with its own
+    /// publisher key, a list of whatever repository the caller happens to
+    /// have, and that list would be indistinguishable from a list of the
+    /// deployment's own releases.
+    ///
+    /// It is required when the profile is enabled: a deployment that does
+    /// not say in which account it publishes does not boot.
+    #[serde(default)]
+    pub account: String,
     /// The project Hodei publishes as its own tool: a host name, such as
     /// `mytool.example.com`.
     ///
@@ -722,6 +735,7 @@ impl Default for PackslipConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            account: String::new(),
             project: String::new(),
             repository: String::new(),
             publisher_key_path: String::new(),
@@ -2141,6 +2155,46 @@ mod tests {
             .expect("the text is valid TOML")
             .try_deserialize::<AppConfig>()
             .expect_err("the text lacks required sections")
+    }
+
+    /// Las claves de los fabricantes no se pueden dar por el entorno.
+    ///
+    /// El entorno escribe un valor por variable, y el separador de listas
+    /// solo se aplica a las claves declaradas: `vendor_public_key_paths` no
+    /// es una de ellas, y su valor llega como una cadena donde la
+    /// configuración espera una secuencia. La carga de la configuración
+    /// falla, y con ella el arranque: la lista de claves de los
+    /// fabricantes va en el fichero de configuración.
+    #[test]
+    fn the_vendor_keys_cannot_be_given_by_the_environment() {
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "HODEI_PACKSLIP__VENDOR_PUBLIC_KEY_PATHS".to_string(),
+            "/etc/hodei/vendor.pub".to_string(),
+        );
+        let environment = Environment::with_prefix("HODEI")
+            .prefix_separator("_")
+            .separator("__")
+            .try_parsing(true)
+            .list_separator(",")
+            .with_list_parse_key("security.cors_allowed_origins")
+            .with_list_parse_key("proxy.allowed_hosts")
+            .with_list_parse_key("proxy.allowed_credentials")
+            .with_list_parse_key("public_url.trusted_proxies")
+            .source(Some(map));
+        let built = Config::builder()
+            .add_source(File::with_name("config/default").required(false))
+            .add_source(environment)
+            .build()
+            .expect("the configuration is built");
+        let error = built
+            .try_deserialize::<AppConfig>()
+            .expect_err("the list of the vendor keys cannot come from the environment");
+        let text = error.to_string();
+        assert!(
+            text.contains("expected a sequence"),
+            "the failure names the type that the environment wrote: {text}"
+        );
     }
 
     #[test]

@@ -30,9 +30,15 @@
 //!
 //! There are **three** keys in the profile — the publisher, the stamper and
 //! the vendor — and the deployment refuses to boot when two of them are the
-//! same key. The separation is not an aspiration of the documentation: it is
-//! a condition of the boot, and it is checked by key id and by key material,
-//! never by path.
+//! same key, or when two vendors are declared with the same key. The
+//! separation is not an aspiration of the documentation: it is a condition of
+//! the boot, and it is checked by key id and by key material, never by path.
+//!
+//! And the profile signs **always** over its own account: the lists it
+//! serves describe the repository of the deployment and never the repository
+//! of whoever asks. A list signed with the publisher of the deployment that
+//! described the releases of somebody else would be indistinguishable from a
+//! list of the deployment's own releases.
 //!
 //! # The bytes
 //!
@@ -53,3 +59,51 @@ pub use document::{
 };
 pub use keys::{KeyError, PublicKey, SecretKey};
 pub use profile::{Profile, Signer};
+
+/// The prefix of the releases of the profile inside a raw repository.
+pub const RELEASES: &str = "packslip";
+
+/// The directory of the withdrawals of a project.
+pub const WITHDRAWN: &str = "withdrawn";
+
+/// The directory of the sequences of a project.
+pub const SEQUENCE: &str = "sequence";
+
+/// Whether the path of an asset is part of the **maintained state** of the
+/// profile: the withdrawals and the sequences.
+///
+/// The state is at `packslip/{project}/withdrawn/{version}` and
+/// `packslip/{project}/sequence/{number}`. It is not the content of a
+/// release: it is what the profile reads to know which versions are
+/// withdrawn and which sequence the list carries.
+///
+/// The state is **append-only** and it belongs to the account the profile
+/// signs over: a withdrawal that could be removed would put a withdrawn
+/// release back in the list as an active one, and a sequence that could be
+/// pushed would refuse every list that comes after it.
+pub fn is_maintained_state(path: &str) -> bool {
+    let mut segments = path.split('/');
+    let (Some(releases), Some(_project), Some(kind)) =
+        (segments.next(), segments.next(), segments.next())
+    else {
+        return false;
+    };
+    releases == RELEASES && matches!(kind, WITHDRAWN | SEQUENCE)
+}
+
+/// Whether the account may write the maintained state of the profile.
+///
+/// The withdrawals and the sequences are **not** content of a release:
+/// they carry no signature of their own, and the deployment reads them and
+/// signs what they say with the identity of the deployment. They belong to
+/// the account the profile signs over, and to nobody else: an upload
+/// permission is a permission to publish a bundle, and a bundle is
+/// verified by the client against the key of its vendor — a withdrawal is
+/// verified by nobody.
+///
+/// A deployment without a profile reserves the namespace anyway: there is
+/// nobody to own it, and a namespace that is open when the profile is
+/// closed is a namespace that opens again when the profile is on.
+pub fn may_maintain(profile: &Profile, account: &str) -> bool {
+    profile.is_enabled() && profile.account == account
+}

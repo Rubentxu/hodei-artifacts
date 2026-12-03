@@ -477,12 +477,12 @@ en [`packslip.md`](packslip.md).
 
 El perfil tiene **tres identidades y tres claves distintas**, y el arranque lo
 comprueba: si la clave del *publisher* y la del *stamper* son la misma, o si
-alguna clave de fabricante coincide con cualquiera de las dos, el despliegue
-**no arranca**. La comparación es por *key id* y por material de la clave, nunca
-por la ruta: la misma clave escrita en dos ficheros es la misma clave, y dos
-ficheros distintos no son dos claves distintas. Una aprobación firmada con la
-clave del *publisher* podría leerse como la firma del *publisher*, y una
-aprobación jamás puede ser eso.
+alguna clave de fabricante coincide con cualquiera de las dos, o si dos claves
+de fabricante son la misma, el despliegue **no arranca**. La comparación es por
+*key id* y por material de la clave, nunca por la ruta: la misma clave escrita
+en dos ficheros es la misma clave, y dos ficheros distintos no son dos claves
+distintas. Una aprobación firmada con la clave del *publisher* podría leerse
+como la firma del *publisher*, y una aprobación jamás puede ser eso.
 
 Las claves se nombran por **ruta** y nunca se escriben en la configuración: una
 clave en un fichero de configuración es una clave en cada copia de ese
@@ -492,14 +492,15 @@ que un par de clave pública y clave secreta declarado a medias.
 | Clave | Por defecto | Variable de entorno | Qué hace |
 | --- | --- | --- | --- |
 | `enabled` | `false` | `HODEI_PACKSLIP__ENABLED` | Si el despliegue publica el perfil Packslip. Con `false` no existe ninguna ruta del perfil y el despliegue responde `404` en ellas. |
+| `account` | ninguna | `HODEI_PACKSLIP__ACCOUNT` | La cuenta en la que publica el despliegue. El perfil firma **siempre** sobre esta cuenta: las listas que sirve describen el repositorio del despliegue y nunca el de quien pregunta. Sin ella, el despliegue firmaría con su clave de *publisher* una lista del repositorio que tenga el llamante, y esa lista sería indistinguible de una lista de las releases del propio despliegue. Es **obligatoria** cuando el perfil está activo: un despliegue que no dice en qué cuenta publica no arranca. Las listas solo se sirven a un principal de esta cuenta: el núcleo de la autorización no autoriza a un principal sobre el recurso de otra cuenta, y una petición de otra cuenta recibe `403`. |
 | `project` | ninguna | `HODEI_PACKSLIP__PROJECT` | El proyecto que Hodei publica como herramienta propia: un nombre de host, como `mytool.example.com`. Debe ser el **host** de `public_base_url` (sección 5.7), porque un cliente lee la lista de releases de un proyecto de dominio en el host del proyecto; si no lo es, la lista de releases no se sirve. Un `project` que no sea un nombre de host impide el arranque. |
 | `repository` | ninguna | `HODEI_PACKSLIP__REPOSITORY` | El repositorio raw **alojado** donde viven los bundles y los artefactos de las releases. Un repositorio *proxy* o *group* no es un publicador: la superficie de listas responde `404` en ellos. |
 | `publisher_key_path` | ninguna | `HODEI_PACKSLIP__PUBLISHER_KEY_PATH` | Ruta de la clave secreta con la que Hodei firma la lista de releases de su propio proyecto. |
 | `publisher_public_key_path` | ninguna | `HODEI_PACKSLIP__PUBLISHER_PUBLIC_KEY_PATH` | Ruta de la clave pública que va con `publisher_key_path`. Las dos van juntas: una sin la otra impide el arranque. |
 | `stamper_key_path` | ninguna | `HODEI_PACKSLIP__STAMPER_KEY_PATH` | Ruta de la clave secreta con la que Hodei firma las listas de aprobación de los proyectos de otros fabricantes. |
 | `stamper_public_key_path` | ninguna | `HODEI_PACKSLIP__STAMPER_PUBLIC_KEY_PATH` | Ruta de la clave pública que va con `stamper_key_path`. Las dos van juntas: una sin la otra impide el arranque. |
-| `vendor_public_key_paths` | `[]` | — (solo en el fichero) | Rutas de las claves públicas de los fabricantes. Hodei verifica el bundle de un fabricante con ellas **antes** de aprobarlo: sin esa clave, la lista de aprobación no nombra ninguna release de ese fabricante, porque una aprobación de una release que nadie verificó no es una aprobación. Es una clave de lista y no se puede fijar por variable de entorno. |
-| `list_ttl_secs` | `86400` (24 h) | `HODEI_PACKSLIP__LIST_TTL_SECS` | Validez de una lista firmada, en segundos. La lista se firma al servirse, así que este es el plazo en el que un consumidor que la leyó una vez puede actuar sobre ella. |
+| `vendor_public_key_paths` | `[]` | — (solo en el fichero) | Rutas de las claves públicas de los fabricantes. Hodei verifica el bundle de un fabricante con ellas **antes** de aprobarlo: sin esa clave, la lista de aprobación no nombra ninguna release de ese fabricante, porque una aprobación de una release que nadie verificó no es una aprobación. Es una clave de lista y **no se puede fijar por variable de entorno**: el entorno escribe un valor por variable y esa lista llegaría como una cadena donde la configuración espera una secuencia, y la carga de la configuración —y con ella el arranque— fallaría con `invalid type: string, expected a sequence`. Va en el fichero. |
+| `list_ttl_secs` | `86400` (24 h) | `HODEI_PACKSLIP__LIST_TTL_SECS` | Validez de una lista firmada, en segundos. La lista se firma al servirse, así que este es el plazo en el que un consumidor que la leyó una vez puede actuar sobre ella. Un valor de `0` publica una lista **ya expirada**: el consumidor la rechaza por `expires_at`, y el despliegue la sirve sin error. |
 
 La superficie del perfil (`/.well-known/packslip.json` y
 `/.well-known/packslip/{proyecto}.json`) **no depende de la superficie

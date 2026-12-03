@@ -26,7 +26,8 @@
 //! is what accredits the bundle, and Hodei's signature says that Hodei
 //! approved it. The separation is not a promise of the documentation: the
 //! deployment refuses to boot when the publisher, the stamper and the
-//! vendor are not three different keys.
+//! vendor are not three different keys, or when two vendors are declared
+//! with the same key.
 //!
 //! # The bytes
 //!
@@ -47,6 +48,13 @@
 //! publisher state and not the absence of state, and the lists are refused
 //! instead of being signed without it.
 //!
+//! The state is also a **reserved namespace**: the withdrawals and the
+//! sequences carry no signature of their own, and the deployment signs what
+//! they say with its own identity, so they are not part of what an upload
+//! permission buys. Only the account the profile signs over may write them,
+//! and **nobody may delete them**: a withdrawal that could be deleted would
+//! put its release back in the signed list as an active one.
+//!
 //! # The usage
 //!
 //! A publisher of the profile does three things, and all three are
@@ -65,6 +73,12 @@
 //! Hodei reads that state and signs two projections of it. It never writes
 //! what a publisher wrote: the bundle is not rewritten, and the list is
 //! signed when it is served.
+//!
+//! The publisher of all three is the account the profile signs over, and it
+//! is the only one that may write that state: the withdrawals and the
+//! sequences are read by the deployment and signed with its identity, and a
+//! withdrawal written by anybody else would be a withdrawal that the
+//! deployment signs as its own.
 //!
 //! # The rotation of the keys
 //!
@@ -101,59 +115,57 @@ use crate::handlers::raw::RawApiError;
 use crate::handlers::{correlation_id, record_audit};
 use crate::packslip::document::{self, Digest, Identity, ReleaseList, ReleaseRef, Subject};
 use crate::packslip::profile::Signer;
+use crate::packslip::{RELEASES, SEQUENCE, WITHDRAWN};
 use crate::resolution::{
     the_admission_error, the_blob_error, the_catalog, the_content_store, the_context, the_decision,
-    the_repository_in,
+    the_repository_of,
 };
 
-/// The directory of a project inside the repository.
-///
-/// The layout of a release is
-/// `packslip/{project}/{version}/packslip.sigstore.json` for the signed
-/// release document, and `packslip/{project}/{version}/{artifact}` for
-/// each artifact of the release. It is the layout of a raw repository and
-/// not a format of its own: the bundle is stored as it was given.
-const RELEASES: &str = "packslip";
+// The layout of a release is
+// `packslip/{project}/{version}/packslip.sigstore.json` for the signed
+// release document, and `packslip/{project}/{version}/{artifact}` for
+// each artifact of the release. It is the layout of a raw repository and
+// not a format of its own: the bundle is stored as it was given. The
+// prefixes live in the module of the profile, so the surface and the
+// namespace it reserves cannot drift apart.
 
 /// The name of the signed release document.
 const BUNDLE: &str = "packslip.sigstore.json";
 
-/// The maintained sequence of the list of a project.
-///
-/// The sequence is intended to never go back; this reader does not enforce
-/// monotonic updates or atomically bind the sequence to withdrawals. A derived sequence would go back
-/// when the newest release is withdrawn, and the withdrawal would then
-/// never reach the client. The sequence is therefore **maintained**: the
-/// publisher writes it next to the releases, and Hodei reads it. It must be
-/// provisioned before the first list is served; absence is not evidence that
-/// a previous sequence was never published.
-///
-/// The sequences are **append-only**: each one is a file of its own, at
-/// `packslip/{project}/sequence/{number}`, and the current sequence is the
-/// highest one published. A raw repository publishes an address once, so a
-/// publisher that could only rewrite a single file would be refused the
-/// second time with a conflict; with one file per sequence, publishing the
-/// next sequence is a new address and never a replacement.
-const SEQUENCE: &str = "sequence";
-
-/// The maintained withdrawals of a project.
-///
-/// One file per withdrawn version, named with the version, whose content is
-/// the reason of the withdrawal. A withdrawn version stays in the list,
-/// marked as withdrawn, and the client refuses it. A version that simply
-/// disappeared would look like a version that never was.
-///
-/// The name of the file is the version **as written**, and not a version
-/// that parses as semver: a withdrawal of `1.0` withdraws the release whose
-/// version is `1.0`, and a withdrawal that names no release is kept and
-/// reported rather than dropped. A withdrawal that is dropped is a
-/// withdrawal that never happens, and a release that stays listed as active
-/// is a release that anybody may install.
-///
-/// Like the sequences, the withdrawals are **append-only**: a withdrawal is
-/// published once, and its reason is never rewritten, because a withdrawal
-/// that could be rewritten could also be erased.
-const YANKED: &str = "withdrawn";
+// The maintained sequence of the list of a project.
+//
+// The sequence is intended to never go back; this reader does not enforce
+// monotonic updates or atomically bind the sequence to withdrawals. A derived sequence would go back
+// when the newest release is withdrawn, and the withdrawal would then
+// never reach the client. The sequence is therefore **maintained**: the
+// publisher writes it next to the releases, and Hodei reads it. It must be
+// provisioned before the first list is served; absence is not evidence that
+// a previous sequence was never published.
+//
+// The sequences are **append-only**: each one is a file of its own, at
+// `packslip/{project}/sequence/{number}`, and the current sequence is the
+// highest one published. A raw repository publishes an address once, so a
+// publisher that could only rewrite a single file would be refused the
+// second time with a conflict; with one file per sequence, publishing the
+// next sequence is a new address and never a replacement.
+//
+// The maintained withdrawals of a project.
+//
+// One file per withdrawn version, named with the version, whose content is
+// the reason of the withdrawal. A withdrawn version stays in the list,
+// marked as withdrawn, and the client refuses it. A version that simply
+// disappeared would look like a version that never was.
+//
+// The name of the file is the version **as written**, and not a version
+// that parses as semver: a withdrawal of `1.0` withdraws the release whose
+// version is `1.0`, and a withdrawal that names no release is kept and
+// reported rather than dropped. A withdrawal that is dropped is a
+// withdrawal that never happens, and a release that stays listed as active
+// is a release that anybody may install.
+//
+// Like the sequences, the withdrawals are **append-only**: a withdrawal is
+// published once, and its reason is never rewritten, because a withdrawal
+// that could be rewritten could also be erased.
 
 /// The media type the lists are served with.
 const CONTENT_TYPE: &str = "application/json";
@@ -203,12 +215,16 @@ async fn the_release_list_of(
     // The list of a domain project is read at the host of the project, so
     // the project and the public address of the deployment must be the same
     // host: a list published for another host would be read from a place
-    // where the deployment does not answer.
+    // where the deployment does not answer. The **host** is what is
+    // compared, and not the whole address: a deployment that serves on a
+    // port (`https://mytool.example.com:8443`) publishes the list of the
+    // same host, and a comparison of the whole address would refuse to
+    // serve a list that is read correctly.
     let origin = state
         .public_url
         .public_base_url()
         .ok_or(RawApiError::NotFound)?;
-    if !origin.ends_with(&format!("//{}", profile.project)) {
+    if !the_origin_serves_the_project(&origin, &profile.project) {
         tracing::warn!(
             target: "hodei_artifacts::packslip",
             project = %profile.project,
@@ -216,11 +232,16 @@ async fn the_release_list_of(
         );
         return Err(RawApiError::NotFound);
     }
-    let repository = the_repository(state, context, &profile.repository).await?;
+    // The repository is the one of the **deployment**, and never the one of
+    // the caller: the list is signed by the identity of the deployment, and
+    // a list that described the repository of whoever asked would be
+    // indistinguishable from a list of the deployment's own releases.
+    let repository = the_repository(state, &profile.account, &profile.repository).await?;
     the_list(
         state,
         context,
         &repository,
+        &profile.account,
         &profile.project,
         signer,
         &[signer.public_key().clone()],
@@ -286,11 +307,15 @@ async fn the_approval_list_of(
         // approval of a release nobody verified is not an approval.
         return Err(RawApiError::Unavailable);
     }
-    let repository = the_repository(state, context, &profile.repository).await?;
+    // The repository is the one of the deployment, and not the one of the
+    // caller: the approval list is signed by the identity of the deployment
+    // and describes what the deployment holds and approves.
+    let repository = the_repository(state, &profile.account, &profile.repository).await?;
     the_list(
         state,
         context,
         &repository,
+        &profile.account,
         &project,
         signer,
         &profile.vendors,
@@ -299,6 +324,20 @@ async fn the_approval_list_of(
         correlation,
     )
     .await
+}
+
+/// Whether the public address of the deployment is the host of the project.
+///
+/// The comparison is of the **host**: the port and the scheme say how the
+/// deployment is reached, and not which host the client is reading. A
+/// deployment that serves on a port publishes the list of the same host it
+/// serves, and a comparison of the whole address would refuse a list that
+/// the client reads correctly.
+fn the_origin_serves_the_project(origin: &str, project: &str) -> bool {
+    url::Url::parse(origin)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_string))
+        .is_some_and(|host| host.eq_ignore_ascii_case(project))
 }
 
 /// The project a path of the approval surface names.
@@ -315,14 +354,18 @@ fn the_project_of(path: &str) -> Option<String> {
     Some(project.to_string())
 }
 
-/// The repository of the profile, in the verified account.
+/// The repository of the profile, in the account the profile signs over.
+///
+/// The account is the one of the deployment and not the one of the caller:
+/// the profile publishes the lists of **its own** project, and the identity
+/// that signs them is the identity of the deployment.
 async fn the_repository(
     state: &AppState,
-    context: &hodei_authz::VerifiedContext,
+    account: &str,
     repository: &str,
 ) -> Result<RepositoryDescriptor, RawApiError> {
     let descriptor =
-        the_repository_in(state, context, repository, &[RepositoryFormat::Raw]).await?;
+        the_repository_of(state, account, repository, &[RepositoryFormat::Raw]).await?;
     if descriptor.mode != RepositoryMode::Hosted {
         // A proxy has an upstream to answer for its releases, and a group
         // composes what its members serve. Neither is a publisher.
@@ -342,6 +385,7 @@ async fn the_list(
     state: &AppState,
     context: &hodei_authz::VerifiedContext,
     repository: &RepositoryDescriptor,
+    account: &str,
     project: &str,
     signer: &Signer,
     trusted: &[crate::packslip::PublicKey],
@@ -353,7 +397,8 @@ async fn the_list(
         .public_url
         .public_base_url()
         .ok_or(RawApiError::NotFound)?;
-    let account = context.account().as_str();
+    // The permission is asked on the repository of the deployment: whoever
+    // reads the signed list has to be allowed to read what it describes.
     the_decision(state, context, crate::actions::download_asset(), repository)?;
     let prefix = format!("{RELEASES}/{project}/");
     let (reader, _) = the_catalog(state)?;
@@ -374,7 +419,6 @@ async fn the_list(
 
     let mut releases: Vec<ReleaseRef> = Vec::new();
     let mut subjects: Vec<Subject> = Vec::new();
-    let mut versions: Vec<String> = Vec::new();
     for asset in &assets {
         let Some(rest) = asset.asset_path.strip_prefix(&prefix) else {
             continue;
@@ -384,9 +428,6 @@ async fn the_list(
         };
         if file != BUNDLE || version.is_empty() {
             continue;
-        }
-        if !versions.contains(&version.to_string()) {
-            versions.push(version.to_string());
         }
         if !the_admitted(servable.as_ref(), &asset.digest.value) {
             continue;
@@ -591,7 +632,7 @@ async fn the_withdrawals(
     assets: &[hodei_catalog::AssetRecord],
     prefix: &str,
 ) -> Result<Vec<(String, String)>, RawApiError> {
-    let directory = format!("{prefix}{YANKED}/");
+    let directory = format!("{prefix}{WITHDRAWN}/");
     let mut withdrawals = Vec::new();
     for asset in assets {
         let Some(version) = asset.asset_path.strip_prefix(&directory) else {

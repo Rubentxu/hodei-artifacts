@@ -131,6 +131,10 @@ const VENDOR_RELEASE: &str = "2.0.0";
 /// speaks about.
 const TAMPERED_RELEASE: &str = "3.0.0";
 
+/// The release that a caller publishes in a repository **of its own** with
+/// the same name as the repository of the deployment.
+const CALLER_RELEASE: &str = "9.9.9";
+
 /// The run: one per execution, so no test meets what another left behind.
 fn nonce() -> String {
     SystemTime::now()
@@ -153,15 +157,29 @@ fn the_account() -> String {
     )
 }
 
+/// Another account of the run: the caller of a case that needs a second
+/// account, with a repository of the same name and its own releases.
+fn another_account() -> String {
+    format!(
+        "it378b{}{}",
+        &nonce()[8..],
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// The toolchain of the laboratory, or nothing: without it there is no real
 /// `mise` client to certify anything.
+///
+/// The toolchain is read from the environment, and the stage that runs
+/// this test says in which directory it is. The binaries are looked for
+/// under `bin/`, which is the layout the laboratory publishes, and under
+/// the path of the installation, which is the layout it was built with.
 fn the_toolchain() -> Option<PathBuf> {
     let root = std::env::var("HODEI_PACKSLIP_TOOLCHAIN")
         .ok()
         .unwrap_or_else(|| "/var/mnt/DiscoAgentic/tools/packslip-toolchain".to_string());
     let root = PathBuf::from(root);
     for needed in [
-        "mise/bin/mise",
         "proxy/tls/ca.pem",
         "proxy/tls/server.pem",
         "proxy/tls/server.key",
@@ -175,6 +193,10 @@ fn the_toolchain() -> Option<PathBuf> {
             return None;
         }
     }
+    if !the_mise_of(&root).exists() {
+        eprintln!("SKIP: the toolchain has no mise");
+        return None;
+    }
     if !the_packslip_cli(&root).exists() {
         eprintln!("SKIP: the toolchain has no packslip CLI");
         return None;
@@ -186,9 +208,37 @@ fn the_toolchain() -> Option<PathBuf> {
     Some(root)
 }
 
+/// The client of the laboratory: the `mise` of the toolchain.
+///
+/// The binary is looked for under `bin/`, which is the layout the
+/// laboratory publishes, and under the installation, which is the layout
+/// it was built with.
+fn the_mise_of(root: &Path) -> PathBuf {
+    for candidate in ["bin/mise", "mise/bin/mise"] {
+        let path = root.join(candidate);
+        if path.exists() {
+            return path;
+        }
+    }
+    root.join("bin/mise")
+}
+
 /// The CLI of the reference tooling of the profile.
+///
+/// It is looked for under `bin/`, which is the layout the laboratory
+/// publishes, and under the installation of the release, which is the
+/// layout it was built with.
 fn the_packslip_cli(root: &Path) -> PathBuf {
-    root.join("mise-data/installs/github-jdx-packslip/1.11.6/packslip")
+    for candidate in [
+        "bin/packslip",
+        "mise-data/installs/github-jdx-packslip/1.11.6/packslip",
+    ] {
+        let path = root.join(candidate);
+        if path.exists() {
+            return path;
+        }
+    }
+    root.join("bin/packslip")
 }
 
 /// The interpreter of the laboratory proxy.
@@ -232,11 +282,35 @@ async fn fresh_client() -> Option<std::sync::Arc<GraphClient>> {
             "HODEI_REQUIRE_IT=1 but HODEI_GRAPH_IT_ENDPOINT is not set: a skipped IT is a false green"
         );
         eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set");
-        std::process::exit(0);
+        return None;
     };
     let mut client = GraphClient::connect(config).await.expect("Dgraph connects");
     client.login().await.expect("the guardian logs in");
     Some(std::sync::Arc::new(client))
+}
+
+/// The laboratory of the test, or nothing.
+///
+/// The laboratory is the toolchain of the client and the alpha of the
+/// catalog. A test that cannot run is **skipped**: a skip is not a green,
+/// and the stage that runs it says NOT_RUN when the laboratory is not
+/// there. With `HODEI_REQUIRE_IT=1` there is no skip: the test **fails**,
+/// because a stage that declares RUN without having run anything is a
+/// stage that says nothing.
+fn the_laboratory() -> Option<PathBuf> {
+    let toolchain = the_toolchain();
+    let alpha = std::env::var("HODEI_GRAPH_IT_ENDPOINT").is_ok();
+    if toolchain.is_none() || !alpha {
+        assert_ne!(
+            std::env::var("HODEI_REQUIRE_IT").as_deref(),
+            Ok("1"),
+            "the Packslip laboratory is required: the toolchain of the client and the alpha of the \
+             catalog"
+        );
+        eprintln!("SKIP: the Packslip laboratory is not there");
+        return None;
+    }
+    toolchain
 }
 
 async fn open_store(client: std::sync::Arc<GraphClient>) -> DgraphCatalogStore {
@@ -281,18 +355,34 @@ impl PrincipalAuthenticator for ContractAuthenticator {
 }
 
 fn cedar_for(the_account: &str, repo_key: &str) -> Arc<dyn AuthorizerPort> {
-    let policy = format!(
-        r#"permit(
-        principal == Iam::User::"hrn:hodei:iam::{the_account}:User/alice",
-        action == Artifacts::Action::"UploadAsset",
-        resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:{the_account}:repository/{repo_key}"
-    );
-    permit(
-        principal == Iam::User::"hrn:hodei:iam::{the_account}:User/alice",
-        action == Artifacts::Action::"DownloadAsset",
-        resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:{the_account}:repository/{repo_key}"
-    );"#
-    );
+    let principal = the_principal(the_account);
+    let repository = the_repository_hrn(the_account, repo_key);
+    cedar_of(&[
+        (principal.as_str(), "UploadAsset", repository.as_str()),
+        (principal.as_str(), "DownloadAsset", repository.as_str()),
+        // The caller of the deployment may delete too: the case of the
+        // withdrawal that cannot be deleted is about the **state** of the
+        // profile, and not about a caller that lacks the permission.
+        (principal.as_str(), "DeleteAsset", repository.as_str()),
+    ])
+}
+
+/// The authorizer of a caller, from the permits it has.
+///
+/// Each permit names the principal, the action and the repository. The
+/// repository of a permit that reads the lists of the profile is the
+/// repository of the **deployment**: the deployment asks for the
+/// permission on the repository it signs over, and not on the repository
+/// of whoever asks.
+fn cedar_of(permits: &[(&str, &str, &str)]) -> Arc<dyn AuthorizerPort> {
+    let mut policy = String::new();
+    for (principal, action, resource) in permits {
+        policy.push_str(&format!(
+            "permit(principal == Iam::User::\"{principal}\", action == \
+             Artifacts::Action::\"{action}\", resource == \
+             Artifacts::Repository::\"{resource}\");\n"
+        ));
+    }
     Arc::new(SharedAuthorizer::new(Arc::new(
         CedarAuthorizer::from_policies_unchecked(
             &policy,
@@ -301,6 +391,16 @@ fn cedar_for(the_account: &str, repo_key: &str) -> Arc<dyn AuthorizerPort> {
         )
         .expect("authorizer"),
     )))
+}
+
+/// The principal of the caller of the deployment.
+fn the_principal(the_account: &str) -> String {
+    format!("hrn:hodei:iam::{the_account}:User/{TOKEN}")
+}
+
+/// The repository of an account, as Cedar names it.
+fn the_repository_hrn(the_account: &str, repo_key: &str) -> String {
+    format!("hrn:hodei:artifacts:eu:{the_account}:repository/{repo_key}")
 }
 
 fn a_raw_descriptor(the_account: &str, repo_key: &str) -> RepositoryDescriptor {
@@ -323,6 +423,7 @@ struct Vertical {
     tmp: TempDir,
     config: AppConfig,
     state: hodei_artifacts_api::AppState,
+    store: Arc<DgraphCatalogStore>,
 }
 
 impl Vertical {
@@ -359,6 +460,10 @@ impl Vertical {
         config.packslip.enabled = true;
         config.packslip.project = PROJECT.to_string();
         config.packslip.repository = REPOSITORY.to_string();
+        // The account the deployment publishes in: the profile signs always
+        // over it, and the lists it serves describe the repository of this
+        // account and never the repository of whoever asks.
+        config.packslip.account = the_account.to_string();
         config.packslip.publisher_key_path = toolchain
             .join("keys/release.key")
             .to_string_lossy()
@@ -410,6 +515,7 @@ impl Vertical {
             tmp,
             config,
             state,
+            store,
         }
     }
 
@@ -423,6 +529,33 @@ impl Vertical {
             .expect("the service knows its address")
             .port();
         let app = self.app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+
+    /// The same deployment, seen by **another account**.
+    ///
+    /// The caller brings a credential of its own and a policy of its own:
+    /// the point of the case is that the list the deployment serves does
+    /// not change with the caller.
+    async fn serve_as(&self, the_account: &str, authorizer: Arc<dyn AuthorizerPort>) -> u16 {
+        let state = self
+            .state
+            .clone()
+            .with_authenticator(Arc::new(ContractAuthenticator {
+                the_account: the_account.to_string(),
+            }))
+            .with_authorization(authorizer);
+        let app = build_router(state, &self.config);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the service binds a local port");
+        let port = listener
+            .local_addr()
+            .expect("the service knows its address")
+            .port();
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
@@ -562,7 +695,12 @@ fn the_manufacturer_pair(toolchain: &Path, directory: &Path) -> (PathBuf, PathBu
 
 /// Publishes a file in the repository, with its digest declared.
 fn publish(port: u16, path: &str, file: &Path, scratch: &Path) -> u16 {
-    let (status, _) = the_answer_of_publication(port, path, file, scratch);
+    publish_as(port, path, file, scratch, TOKEN)
+}
+
+/// Publishes a file with the credential of a caller.
+fn publish_as(port: u16, path: &str, file: &Path, scratch: &Path, token: &str) -> u16 {
+    let (status, _) = the_answer_of_publication_as(port, path, file, scratch, token);
     assert!(
         status == 201 || status == 200,
         "the publication of {path} answered {status}"
@@ -575,13 +713,24 @@ fn publish(port: u16, path: &str, file: &Path, scratch: &Path) -> u16 {
 /// A contract that expects a refusal has to see the refusal itself, and the
 /// reason of the refusal is part of the contract.
 fn the_answer_of_publication(port: u16, path: &str, file: &Path, scratch: &Path) -> (u16, String) {
+    the_answer_of_publication_as(port, path, file, scratch, TOKEN)
+}
+
+/// The answer of a publication made with the credential of a caller.
+fn the_answer_of_publication_as(
+    port: u16,
+    path: &str,
+    file: &Path,
+    scratch: &Path,
+    token: &str,
+) -> (u16, String) {
     let digest = sha256_of(file);
     let into = scratch.join(format!("publication-{}", nonce()));
     let answer = Curl::call_with_headers(
         port,
         "PUT",
         path,
-        TOKEN,
+        token,
         Some(file),
         &[
             ("content-type", "application/octet-stream"),
@@ -713,7 +862,7 @@ impl Mise {
         )
         .expect("the netrc is written");
         Self {
-            binary: toolchain.join("mise/bin/mise"),
+            binary: the_mise_of(toolchain),
             root,
             toolchain: toolchain.to_path_buf(),
             proxy_port,
@@ -814,13 +963,8 @@ fn the_verification_of(toolchain: &Path, document: &Path, pubkey: &Path) -> (boo
 /// The whole path, with the client that will be used in production.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest() {
-    let Some(toolchain) = the_toolchain() else {
-        assert_ne!(
-            std::env::var("HODEI_REQUIRE_IT").as_deref(),
-            Ok("1"),
-            "the Packslip toolchain is required"
-        );
-        std::process::exit(0);
+    let Some(toolchain) = the_laboratory() else {
+        return;
     };
     let the_account = the_account();
 
@@ -1413,6 +1557,119 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
         "a new withdrawal is a new address, and not a replacement:\n{body}"
     );
 
+    // The maintained state is **append-only**, and the refusal is explicit:
+    // a withdrawal that could be deleted would put the release back in the
+    // signed list as an active one. The refusal is not a 404 that could be
+    // read as a path that is not there.
+    let (status, body) = delete_as(
+        port,
+        &the_path_of_maintained("withdrawn", OWN_RELEASE),
+        &work,
+        TOKEN,
+    );
+    assert_eq!(status, 405, "a withdrawal cannot be deleted:\n{body}");
+    assert!(
+        body.contains("append-only"),
+        "the refusal names the reason:\n{body}"
+    );
+
+    // Another account, with a repository of the same name: the maintained
+    // state of the profile is a **reserved namespace**, and it is not part
+    // of what an upload permission buys. A withdrawal that anybody could
+    // publish would be a withdrawal that anybody could fabricate, and a
+    // sequence that anybody could push would refuse every list that comes
+    // after it.
+    let other_account = another_account();
+    vertical
+        .store
+        .create_repository(&other_account, a_raw_descriptor(&other_account, REPOSITORY))
+        .await
+        .expect("the repository of the other account is created");
+    let other_principal = the_principal(&other_account);
+    let other_repository = the_repository_hrn(&other_account, REPOSITORY);
+    let deployment_repository = the_repository_hrn(&the_account, REPOSITORY);
+    let other_port = vertical
+        .serve_as(
+            &other_account,
+            cedar_of(&[
+                (
+                    other_principal.as_str(),
+                    "UploadAsset",
+                    other_repository.as_str(),
+                ),
+                (
+                    other_principal.as_str(),
+                    "DownloadAsset",
+                    other_repository.as_str(),
+                ),
+                (
+                    other_principal.as_str(),
+                    "DownloadAsset",
+                    deployment_repository.as_str(),
+                ),
+            ]),
+        )
+        .await;
+    let (status, body) = the_answer_of_publication_as(
+        other_port,
+        &the_path_of_maintained("withdrawn", VENDOR_RELEASE),
+        &withdrawal_of_2,
+        &work,
+        TOKEN,
+    );
+    assert_eq!(
+        status, 403,
+        "another account cannot write a withdrawal:\n{body}"
+    );
+    assert!(
+        body.contains("reserved"),
+        "the refusal names the reason:\n{body}"
+    );
+    let (status, body) = the_answer_of_publication_as(
+        other_port,
+        &the_path_of_maintained("sequence", "9"),
+        &sequence_two,
+        &work,
+        TOKEN,
+    );
+    assert_eq!(
+        status, 403,
+        "another account cannot push the sequence:\n{body}"
+    );
+
+    // The lists of the profile are **well-known paths**, and they are not
+    // anonymous: a request without a credential is refused with 401, and a
+    // credential without the permission is refused with 403. A well-known
+    // path is a path that everybody knows, and not a path that everybody
+    // reads.
+    for path in &list_paths {
+        assert_eq!(
+            fetch_as(port, path, &work, "").0,
+            401,
+            "the list at {path} is not served without a credential"
+        );
+    }
+    // A credential of the **deployment's own account** without the
+    // permission: the scope is right and the action is not permitted, so
+    // the refusal is the one of the policy and not the one of the account.
+    let without_permission = vertical
+        .serve_as(
+            &the_account,
+            cedar_of(&[(
+                the_principal(&the_account).as_str(),
+                "UploadAsset",
+                the_repository_hrn(&the_account, REPOSITORY).as_str(),
+            )]),
+        )
+        .await;
+    for path in &list_paths {
+        assert_eq!(
+            fetch_as(without_permission, path, &work, TOKEN).0,
+            403,
+            "a credential without the permission does not read the list at {path}"
+        );
+    }
+
     let list = fetch(port, "/.well-known/packslip.json", &work);
     let statement = document::verify(&list.1, &publisher).expect("the list is signed");
     let withdrawn = statement["predicate"]["releases"]
@@ -1424,7 +1681,14 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
     assert_eq!(
         withdrawn["status"].as_str(),
         Some("yanked"),
-        "the withdrawn release is marked as withdrawn, and not hidden"
+        "the withdrawn release is marked as withdrawn, and not hidden: the deletion that was \
+         refused did not put it back as an active one"
+    );
+    assert_eq!(
+        statement["predicate"]["sequence"].as_u64(),
+        Some(2),
+        "the sequence of the list is the one the deployment published: the sequence another \
+         account tried to push was refused"
     );
     let withdrawn_request = format!("packslip:mytool.example.com@{OWN_RELEASE}");
     let (ok, text) = mise.run(&["install", &withdrawn_request, "--force"]);
@@ -1586,6 +1850,254 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
     );
 }
 
+/// The list the deployment serves is the list of the **deployment**.
+///
+/// A caller that has a repository of the same name in its own account does
+/// not receive a list of its own releases, signed with the identity of the
+/// deployment: the profile signs always over the account of the
+/// deployment, and the list it serves describes the repository of that
+/// account and of no other.
+///
+/// The two accounts are here, and they are two real accounts of the same
+/// catalog: one has the repository of the profile, the other has a
+/// repository with the same name and a release of its own in it.
+///
+/// The other account is refused with `403`, and that is the kernel of the
+/// authorization and not a rule of this profile: a principal is never
+/// authorized on the resource of another account, so the profile never
+/// signs the releases of somebody else and never serves them either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_list_served_is_the_list_of_the_deployment_and_not_the_one_of_the_caller() {
+    let Some(toolchain) = the_laboratory() else {
+        return;
+    };
+    let deployment_account = the_account();
+    let caller_account = the_account();
+    let laboratory = tempfile::tempdir().expect("the laboratory of the run");
+    let (_, manufacturer_public) = the_manufacturer_pair(&toolchain, laboratory.path());
+    let vertical = Vertical::mount(&deployment_account, &toolchain, &manufacturer_public).await;
+    let port = vertical.serve_over_tcp().await;
+    let work = vertical.tmp.path().join("work");
+    std::fs::create_dir_all(&work).expect("the work directory");
+
+    // The deployment publishes its own release and its sequence: without
+    // them there is no list to serve.
+    let artifact = the_artifact(
+        &work,
+        OWN_RELEASE,
+        "#!/bin/sh\necho 'mytool 1.0.0 - the release of the deployment'\n",
+    );
+    let bundle = the_bundle(
+        &toolchain,
+        &artifact,
+        OWN_RELEASE,
+        &work,
+        &toolchain.join("keys/release.key"),
+    );
+    publish(
+        port,
+        &the_path(
+            OWN_RELEASE,
+            &format!("mytool-{OWN_RELEASE}-linux-x64.tar.gz"),
+        ),
+        &artifact,
+        &work,
+    );
+    publish(
+        port,
+        &the_path(OWN_RELEASE, "packslip.sigstore.json"),
+        &bundle,
+        &work,
+    );
+    let sequence = work.join("sequence-1");
+    std::fs::write(&sequence, b"1\n").unwrap();
+    publish(
+        port,
+        &the_path_of_maintained("sequence", "1"),
+        &sequence,
+        &work,
+    );
+
+    // The caller has a repository **of the same name** in its own account,
+    // and it publishes a release of its own in it, signed with the key of
+    // the publisher: a release that the trust gate would admit, if the
+    // profile ever read the repository of the caller.
+    vertical
+        .store
+        .create_repository(
+            &caller_account,
+            a_raw_descriptor(&caller_account, REPOSITORY),
+        )
+        .await
+        .expect("the repository of the caller is created");
+    let caller_principal = the_principal(&caller_account);
+    let caller_repository = the_repository_hrn(&caller_account, REPOSITORY);
+    let deployment_repository = the_repository_hrn(&deployment_account, REPOSITORY);
+    // The caller may publish and read in **its own** repository, and the
+    // permit to read the list of the profile is on the repository of the
+    // deployment as well: the deployment asks for the permission on the
+    // repository it signs over.
+    let caller_port = vertical
+        .serve_as(
+            &caller_account,
+            cedar_of(&[
+                (
+                    caller_principal.as_str(),
+                    "UploadAsset",
+                    caller_repository.as_str(),
+                ),
+                (
+                    caller_principal.as_str(),
+                    "DownloadAsset",
+                    caller_repository.as_str(),
+                ),
+                (
+                    caller_principal.as_str(),
+                    "DownloadAsset",
+                    deployment_repository.as_str(),
+                ),
+            ]),
+        )
+        .await;
+    let of_the_caller = work.join("caller");
+    let caller_artifact = the_artifact(
+        &of_the_caller,
+        CALLER_RELEASE,
+        "#!/bin/sh\necho 'mytool 9.9.9 - the release of the caller'\n",
+    );
+    let caller_bundle = the_bundle(
+        &toolchain,
+        &caller_artifact,
+        CALLER_RELEASE,
+        &of_the_caller,
+        &toolchain.join("keys/release.key"),
+    );
+    publish_as(
+        caller_port,
+        &the_path(CALLER_RELEASE, "packslip.sigstore.json"),
+        &caller_bundle,
+        &work,
+        TOKEN,
+    );
+    publish_as(
+        caller_port,
+        &the_path(
+            CALLER_RELEASE,
+            &format!("mytool-{CALLER_RELEASE}-linux-x64.tar.gz"),
+        ),
+        &caller_artifact,
+        &work,
+        TOKEN,
+    );
+
+    // The list is **not served** to the other account: the deployment signs
+    // the list of its own account, and a principal of another account is
+    // never authorized on the repository of the deployment.
+    for path in &[
+        "/.well-known/packslip.json".to_string(),
+        format!("/.well-known/packslip/{PROJECT}.json"),
+    ] {
+        assert_eq!(
+            fetch_as(caller_port, path, &work, TOKEN).0,
+            403,
+            "the list at {path} is not served to another account"
+        );
+    }
+
+    // And the list the deployment serves names the releases of the
+    // deployment, and not the release the other account published in a
+    // repository of its own with the same name.
+    let publisher = keys::PublicKey::read(&toolchain.join("keys/release.pub").to_string_lossy())
+        .expect("the publisher key is read");
+    let (status, bytes) = fetch(port, "/.well-known/packslip.json", &work);
+    assert_eq!(
+        status,
+        200,
+        "the list is served to the deployment:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let statement = document::verify(&bytes, &publisher)
+        .expect("the list of the deployment is signed by the publisher of the deployment");
+    let versions: Vec<&str> = statement["predicate"]["releases"]
+        .as_array()
+        .expect("the list has releases")
+        .iter()
+        .filter_map(|release| release["version"].as_str())
+        .collect();
+    assert_eq!(
+        versions,
+        vec![OWN_RELEASE],
+        "the list names the release of the deployment, and not the release the other account \
+         published in a repository of its own"
+    );
+    assert_eq!(
+        statement["predicate"]["identity"]["key_id"].as_str(),
+        Some(publisher.key_id_hex().as_str()),
+        "the list is signed with the identity of the deployment"
+    );
+}
+
+/// The deployment does not boot with two identities that are the same key.
+///
+/// The separation of the identities is a condition of the boot and not a
+/// promise of the documentation: the boot is refused, and the refusal
+/// names the two roles that share the key.
+#[tokio::test]
+async fn the_deployment_does_not_boot_when_the_publisher_and_the_stamper_are_the_same_key() {
+    let Some(toolchain) = the_laboratory() else {
+        return;
+    };
+    let laboratory = tempfile::tempdir().expect("the laboratory of the run");
+    let (_, manufacturer_public) = the_manufacturer_pair(&toolchain, laboratory.path());
+    let scratch = tempfile::tempdir().expect("the scratch of the run");
+    let mut config = AppConfig {
+        graph: config_from_env(),
+        ..Default::default()
+    };
+    config.content.cas_path = scratch.path().join("cas").to_string_lossy().into_owned();
+    config.packslip.enabled = true;
+    config.packslip.account = the_account();
+    config.packslip.project = PROJECT.to_string();
+    config.packslip.repository = REPOSITORY.to_string();
+    config.packslip.publisher_key_path = toolchain
+        .join("keys/release.key")
+        .to_string_lossy()
+        .into_owned();
+    config.packslip.publisher_public_key_path = toolchain
+        .join("keys/release.pub")
+        .to_string_lossy()
+        .into_owned();
+    // The stamper is the **same key** as the publisher.
+    config.packslip.stamper_key_path = toolchain
+        .join("keys/release.key")
+        .to_string_lossy()
+        .into_owned();
+    config.packslip.stamper_public_key_path = toolchain
+        .join("keys/release.pub")
+        .to_string_lossy()
+        .into_owned();
+    config.packslip.vendor_public_key_paths =
+        vec![manufacturer_public.to_string_lossy().into_owned()];
+    let error = match bootstrap(
+        &config,
+        BootstrapConfig {
+            register_iam_schema: false,
+            schema_version: None,
+            validate_schemas: false,
+        },
+    )
+    .await
+    {
+        Ok(_) => panic!("the deployment must not boot with two identities that are the same key"),
+        Err(error) => error,
+    };
+    let text = error.to_string();
+    assert!(
+        text.contains("publisher") && text.contains("stamper"),
+        "the refusal names the two roles that share a key: {text}"
+    );
+}
+
 /// The bundle of the manufacturer, as the deployment serves it.
 fn served_vendor_bundle(port: u16, scratch: &Path) -> Vec<u8> {
     let (status, bytes) = fetch(
@@ -1615,19 +2127,22 @@ fn served_vendor_bundle(port: u16, scratch: &Path) -> Vec<u8> {
 /// has to satisfy, certified with the client that will read it.
 #[test]
 fn the_client_installs_the_release_the_pinned_stamper_approves_and_refuses_the_rest() {
-    let Some(toolchain) = the_toolchain() else {
-        assert_ne!(
-            std::env::var("HODEI_REQUIRE_IT").as_deref(),
-            Ok("1"),
-            "the Packslip toolchain is required"
-        );
-        std::process::exit(0);
+    let Some(toolchain) = the_laboratory() else {
+        return;
     };
     let tmp = tempfile::tempdir().expect("the work directory");
     let served = tmp.path().join("served");
     let fixture = toolchain.join("fixture");
     // The laboratory release list, served as the list of the domain and as
     // the approval list of the project: the client reads both.
+    //
+    // The fixture uses **one single key** for the two lists: the release
+    // list and the approval list are the same file, with the same
+    // signature, and the publisher and the stamper of the fixture are the
+    // same key. The real topology (publisher != stamper) is therefore
+    // **not** measured with the client here: it is measured over the real
+    // deployment with the reference tooling of the profile. What this
+    // fixture measures is the behaviour of the client before the pin.
     std::fs::create_dir_all(served.join(".well-known/packslip"))
         .expect("the well-known is created");
     std::fs::create_dir_all(served.join("v1.0.0")).expect("the version is created");
@@ -1727,11 +2242,29 @@ impl Drop for Upstream {
 
 /// Fetches a path of the deployment and returns the status and the bytes.
 fn fetch(port: u16, path: &str, scratch: &Path) -> (u16, Vec<u8>) {
+    fetch_as(port, path, scratch, TOKEN)
+}
+
+/// Fetches a path of the deployment with the credential of a caller.
+///
+/// An empty credential is a request **without** credentials: the lists of
+/// the profile are well-known paths, and a well-known path that answers
+/// without a credential is a path that is read by anybody.
+fn fetch_as(port: u16, path: &str, scratch: &Path, token: &str) -> (u16, Vec<u8>) {
     let into = scratch.join(format!("fetch-{}", nonce()));
-    let answer = Curl::call(port, "GET", path, TOKEN, None, None, Some(&into)).run();
+    let answer = Curl::call(port, "GET", path, token, None, None, Some(&into)).run();
     let bytes = std::fs::read(&into).unwrap_or_default();
     let _ = std::fs::remove_file(&into);
     (answer.status, bytes)
+}
+
+/// The answer of a deletion of a path of the deployment.
+fn delete_as(port: u16, path: &str, scratch: &Path, token: &str) -> (u16, String) {
+    let into = scratch.join(format!("deletion-{}", nonce()));
+    let answer = Curl::call(port, "DELETE", path, token, None, None, Some(&into)).run();
+    let body = std::fs::read_to_string(&into).unwrap_or_default();
+    let _ = std::fs::remove_file(&into);
+    (answer.status, body)
 }
 
 /// The digest of bytes, in lowercase hexadecimal.
