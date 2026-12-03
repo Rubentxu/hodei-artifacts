@@ -24,8 +24,10 @@
 mod support;
 
 use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 
 use flate2::write::GzEncoder;
 use sha2::Digest as _;
@@ -281,6 +283,277 @@ fn the_doctored_publish(
 #[test]
 fn the_catalog_can_be_seeded() {
     support::seed_if_asked();
+}
+
+// ---------------------------------------------------------------------------
+// The proxy
+// ---------------------------------------------------------------------------
+
+/// A Galaxy server of the lab: it speaks the collections API v3 and it
+/// delivers the artifact through a **signed redirection**, the way the
+/// real upstream does.
+///
+/// It can be turned off: an upstream that does not answer is an upstream
+/// that is gone, and what the proxy serves then is what it kept.
+struct Galaxy {
+    /// The port it listens on.
+    port: u16,
+    /// Whether it still answers.
+    alive: Arc<Mutex<bool>>,
+}
+
+/// A server of the lab that answers with the given handler.
+fn start_server(handler: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the server binds");
+    let port = listener.local_addr().expect("the address").port();
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let handler = Arc::clone(&handler);
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 8192];
+                let mut read = Vec::new();
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            read.extend_from_slice(&buffer[..n]);
+                            if read.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let request = String::from_utf8_lossy(&read).into_owned();
+                let Some((line, _rest)) = request.split_once("\r\n") else {
+                    return;
+                };
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let target = parts.next().unwrap_or_default().to_string();
+                let answer = handler(&format!("{method} {target}"));
+                let _ = stream.write_all(&answer);
+                let _ = stream.flush();
+            });
+        }
+    });
+    port
+}
+
+/// A JSON answer of the lab.
+fn json_answer(status: u16, document: &serde_json::Value) -> Vec<u8> {
+    let body = document.to_string();
+    let mut answer = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    answer.extend_from_slice(body.as_bytes());
+    answer
+}
+
+/// The bytes of an artifact answer of the lab.
+fn bytes_answer(status: u16, bytes: &[u8]) -> Vec<u8> {
+    let mut answer = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    )
+    .into_bytes();
+    answer.extend_from_slice(bytes);
+    answer
+}
+
+/// Starts the Galaxy upstream of the lab and the host where its signed
+/// redirection lands.
+///
+/// The upstream answers while it is alive; when it dies, it answers
+/// `503` to everything, which is what an upstream that is gone looks
+/// like from the outside.
+fn start_galaxy(artifact: Vec<u8>, digest: String) -> (Galaxy, u16) {
+    let alive: Arc<Mutex<bool>> = Arc::new(Mutex::new(true));
+    let serving = Arc::clone(&alive);
+    let bytes = artifact.clone();
+    let storage = start_server(move |_request| bytes_answer(200, &bytes));
+
+    let location = Arc::new(Mutex::new(String::new()));
+    let signed = Arc::clone(&location);
+    let is_alive = Arc::clone(&alive);
+    let base = Arc::new(Mutex::new(String::new()));
+    let the_base = Arc::clone(&base);
+    let size = artifact.len();
+    let port = start_server(move |request| {
+        let (method, target) = request.split_once(' ').unwrap_or(("", ""));
+        let path = target.split('?').next().unwrap_or(target);
+        if !*is_alive.lock().expect("the alive flag") {
+            return b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+        }
+        let base = the_base.lock().expect("the base").clone();
+        match (method, path) {
+            ("GET", "/api/") => json_answer(
+                200,
+                &serde_json::json!({ "available_versions": { "v3": "v3/" } }),
+            ),
+            ("GET", "/api/v3/collections/hodei/demo/") => json_answer(
+                200,
+                &serde_json::json!({
+                    "href": format!("{base}/api/v3/collections/hodei/demo/"),
+                    "namespace": { "name": "hodei" },
+                    "name": "demo",
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "updated_at": "2024-01-02T00:00:00Z",
+                }),
+            ),
+            ("GET", "/api/v3/collections/hodei/demo/versions/") => json_answer(
+                200,
+                &serde_json::json!({
+                    "meta": { "count": 1 },
+                    "links": { "next": serde_json::Value::Null },
+                    "data": [{
+                        "href": format!("{base}/api/v3/collections/hodei/demo/versions/1.0.0/"),
+                        "version": "1.0.0",
+                        "created_at": "2024-01-02T00:00:00Z",
+                    }],
+                }),
+            ),
+            ("GET", "/api/v3/collections/hodei/demo/versions/1.0.0/") => json_answer(
+                200,
+                &serde_json::json!({
+                    "href": format!("{base}/api/v3/collections/hodei/demo/versions/1.0.0/"),
+                    "namespace": { "name": "hodei" },
+                    "collection": { "name": "demo" },
+                    "version": "1.0.0",
+                    "download_url": format!("{base}/api/v3/artifacts/collections/hodei/demo/1.0.0/"),
+                    "artifact": {
+                        "filename": "hodei-demo-1.0.0.tar.gz",
+                        "sha256": digest,
+                        "size": size,
+                    },
+                    "metadata": { "dependencies": {}, "tags": [] },
+                    "signatures": [],
+                }),
+            ),
+            // The artifact is delivered through a signed redirection.
+            ("GET", "/api/v3/artifacts/collections/hodei/demo/1.0.0/") => {
+                let location = signed.lock().expect("the location").clone();
+                format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                .into_bytes()
+            }
+            _ => {
+                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+            }
+        }
+    });
+    *base.lock().expect("the base") = format!("http://127.0.0.1:{port}");
+    *location.lock().expect("the location") = format!(
+        "http://127.0.0.1:{storage}/artifact/hodei-demo-1.0.0.tar.gz?signature=SIGNED-URL-SECRET&expires=1700000000"
+    );
+    (
+        Galaxy {
+            port,
+            alive: Arc::clone(&serving),
+        },
+        storage,
+    )
+}
+
+/// The proxy configuration of the lab.
+fn the_proxy_config(port: u16) -> serde_json::Value {
+    serde_json::json!({
+        "upstream": {
+            "id": "lab",
+            "url": format!("http://127.0.0.1:{port}/"),
+            "scopes": ["/"],
+            "max_bytes": 10_485_760,
+            "redirects": { "max": 3, "cross_origin": true },
+        },
+        "cache": { "ttl": { "metadata_secs": 300 }, "negative_secs": 0 },
+    })
+}
+
+#[test]
+fn the_galaxy_client_installs_through_the_proxy_and_again_without_the_upstream() {
+    require_galaxy();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    // The artifact is the one the client itself builds: the proxy serves
+    // the very bytes of a collection that the client can install.
+    let author = Client::new(&root, "author");
+    let artifact = author.build(&the_collection_source(&root), &root.join("dist"));
+    let bytes = std::fs::read(&artifact).expect("the artifact bytes");
+    let digest = sha256_of(&artifact);
+
+    // The upstream of the lab delivers the artifact through a signed
+    // redirection, the way the real one does.
+    let (galaxy, storage) = start_galaxy(bytes.clone(), digest.clone());
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "galaxy-proxy",
+        "format": "galaxy",
+        "proxy": the_proxy_config(galaxy.port),
+    })]);
+    let allowed = format!(
+        "127.0.0.1:{};private;http,127.0.0.1:{};private;http",
+        galaxy.port, storage
+    );
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+    let server = format!("http://127.0.0.1:{port}/galaxy/galaxy-proxy");
+
+    // AC1: the real install through the proxy. The client asks for the
+    // discovery, the collection, its versions and the version, and it
+    // downloads the artifact from the proxy, which resolved it through
+    // the signed redirection of the upstream.
+    let consumer = Client::new(&root, "consumer");
+    consumer
+        .install("hodei.demo:1.0.0", &server, &token)
+        .expect("the install through the proxy");
+    let manifest = consumer.installed().join("MANIFEST.json");
+    assert!(
+        manifest.is_file(),
+        "the install through the proxy left the collection in place: {}",
+        consumer.installed().display()
+    );
+
+    // The verify compares what is installed with what the surface
+    // serves: the artifact is the upstream's, byte for byte.
+    let verified = consumer.verify("hodei.demo:1.0.0", &server, &token);
+    assert!(
+        verified.ok && verified.output.contains("Successfully verified"),
+        "the verify of the install through the proxy passes: {}",
+        verified.output
+    );
+
+    // The upstream is gone: the proxy serves what it kept, and the
+    // install of a client with a cold cache succeeds all the same.
+    *galaxy.alive.lock().expect("the alive flag") = false;
+    let cold = Client::new(&root, "cold");
+    let installed = cold.install("hodei.demo:1.0.0", &server, &token);
+    assert!(
+        installed.ok,
+        "the second download is served by the proxy without the upstream: {}",
+        installed.output
+    );
+    assert!(
+        cold.installed().join("MANIFEST.json").is_file(),
+        "the second install left the collection in place: {}",
+        cold.installed().display()
+    );
+
+    // The proxy does not publish: the client cannot upload into it.
+    let published = author.publish(&artifact, &server, &token);
+    assert!(
+        !published.ok,
+        "a proxy does not publish: {}",
+        published.output
+    );
+
+    support::stop(&mut service);
+    println!("HSP-367 artifact sha256 through the proxy: {digest}");
 }
 
 #[test]

@@ -335,6 +335,20 @@ impl CachePolicy {
                     CacheKind::Metadata
                 }
             }
+            RepositoryFormat::Galaxy => {
+                // The bytes of a collection are identified by the sha256
+                // the version document declares and do not change: a
+                // version that arrives with other bytes is not an update
+                // of that version. The documents of the collections API v3
+                // (the collection, its versions and one version) are
+                // metadata the upstream republishes when it publishes a
+                // version.
+                if crate::galaxy::is_content_path(asset_path) {
+                    CacheKind::Content
+                } else {
+                    CacheKind::Metadata
+                }
+            }
             _ => self.kind_of(asset_path),
         }
     }

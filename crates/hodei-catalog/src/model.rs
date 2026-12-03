@@ -185,11 +185,11 @@ impl RepositoryFormat {
     ///   origin) and `hosted` (private module registry); `group` is refused.
     /// - `conan` serves `hosted` and `proxy`; `group` is refused until a
     ///   composed resolution across members is proven with a real client.
-    /// - `galaxy` serves `hosted` only; `proxy` and `group` are
-    ///   refused until proven with real clients.
-    /// - `helm` (classic chart index) serves `hosted` only: the index and the
-    ///   charts are read by the real `helm` client, and the publication is
-    ///   Hodei's own, not a classic `helm push`. `proxy` and `group` are
+    /// - `galaxy` serves `hosted` and `proxy` (the collections API v3 of a
+    ///   Galaxy server); `group` is refused until proven with a real client.
+    /// - `helm` (classic chart index) serves `hosted` and `proxy`: the hosted
+    ///   index is derived from the committed assets and the proxy mirrors an
+    ///   upstream index.yaml with digest and .prov verification; `group` is
     ///   refused until proven with a real client.
     /// - `hf` (operator-seeded read-only hub) serves no creatable repository
     ///   modality (`&[]`) and is refused on creation.
@@ -252,10 +252,13 @@ impl RepositoryFormat {
             // a composed resolution proven, before it can be promised.
             RepositoryFormat::Conan => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
             // Galaxy serves the hosted one: the client publishes with `collection
-            // publish` and resolves with `collection install`/`verify`. The
-            // proxy is not declared: the real upstream delivers through signed
-            // redirects, a dialect that has not been proven with a client.
-            RepositoryFormat::Galaxy => &[RepositoryMode::Hosted],
+            // publish` and resolves with `collection install`/`verify`. It also
+            // serves the proxy one: the client resolves a collection version
+            // against the upstream and the service keeps what it downloaded,
+            // following the signed redirections of the upstream under its own
+            // egress policy and without publishing anything. The group needs a
+            // composed resolution proven, before it can be promised.
+            RepositoryFormat::Galaxy => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
             // Hf serves no modality: without API ingestion (the
             // handler only reads and the content is seeded by the operator) there
             // is no hosted to promise, and without writes there is no proxy or
@@ -338,7 +341,12 @@ impl RepositoryFormat {
                 "terraform-provider-network-mirror"
             }
             (RepositoryFormat::Conan, RepositoryMode::Hosted | RepositoryMode::Proxy) => "conan-v2",
-            (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => "ansible-galaxy-v3",
+            // The dialect is the collections API v3 in both modalities:
+            // the proxy speaks the same v3 collections the hosted one
+            // speaks. The legacy roles API is not served in any of them.
+            (RepositoryFormat::Galaxy, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
+                "ansible-galaxy-v3"
+            }
             // The hosted cell speaks the APM Registry HTTP API v1, the
             // name the client fixes; the modalities that are not
             // declarable answer above with the same name, as what is
@@ -346,6 +354,7 @@ impl RepositoryFormat {
             (RepositoryFormat::Apm, RepositoryMode::Hosted) => "apm-registry",
             (RepositoryFormat::Helm, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
                 "helm-classic-index"
+            }
             }
             _ => "unsupported",
         }

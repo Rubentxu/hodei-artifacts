@@ -309,6 +309,14 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Helm, RepositoryMode::Hosted) => &["hsp364_helm_client"],
         (RepositoryFormat::Helm, RepositoryMode::Proxy) => &["hsp365_helm_proxy"],
         (RepositoryFormat::Apm, RepositoryMode::Hosted) => &["hsp371_apm_hosted_it"],
+        // The proxy is proven with the same real client: the suite
+        // installs a collection through the proxy against a Galaxy
+        // upstream that delivers the artifact through a signed
+        // redirection, and again with the upstream gone. The protocol
+        // suite is the one that proves the refusals of AC-2.
+        (RepositoryFormat::Galaxy, RepositoryMode::Proxy) => {
+            &["hsp217_galaxy_client", "hsp367_galaxy_proxy"]
+        }
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
         }
@@ -591,6 +599,16 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "ansible",
             modality: "hosted",
         }],
+        // The galaxy proxy is proven with the real client too: the suite
+        // installs a collection through the proxy against an upstream that
+        // answers with a signed redirection, and again with the upstream
+        // gone.
+        (Galaxy, Proxy) => &[ConformanceCase {
+            suite: "hsp217_galaxy_client",
+            case: "the_galaxy_client_installs_through_the_proxy_and_again_without_the_upstream",
+            client: "ansible",
+            modality: "proxy",
+        }],
         (Helm, Hosted) => &[ConformanceCase {
             suite: "hsp364_helm_client",
             case: "the_helm_client_publishes_reads_the_index_and_pulls_the_exact_version",
@@ -728,8 +746,20 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
             "conan has no group modality: the composition of a resolution across members \
              is not proven with the real client"
         }
-        (RepositoryFormat::Galaxy, RepositoryMode::Proxy | RepositoryMode::Group) => {
-            "galaxy serves hosted only; upstream signed-redirect proxy and group wait for real-client validation"
+        (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => {
+            "galaxy hosted of the collections API v3: the client publishes and installs \
+             collections; the legacy roles API is not served"
+        }
+        (RepositoryFormat::Galaxy, RepositoryMode::Proxy) => {
+            "galaxy proxy of the collections API v3 of a Galaxy server: the client resolves a \
+             collection version that the upstream declares and the bytes served are the \
+             upstream's, checked against the sha256 it declared; the signed redirections are \
+             followed here and the client never sees them; it does not publish, and the legacy \
+             roles API is not served"
+        }
+        (RepositoryFormat::Galaxy, RepositoryMode::Group) => {
+            "galaxy has no group modality: the composition of a resolution across members is \
+             not proven with the real client"
         }
         (RepositoryFormat::Hf, _) => {
             "hf is read-only seeded content, not a declarable repository modality: there is no API ingestion (neither hosted nor proxy); seeded downloads are verified with hf in hsp218_hf_client"

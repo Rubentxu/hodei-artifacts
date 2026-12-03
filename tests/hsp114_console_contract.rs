@@ -624,8 +624,9 @@ async fn the_capabilities_say_what_can_be_created() {
     );
     assert_eq!(
         of("galaxy")["modes"],
-        json!(["hosted"]),
-        "the galaxy surface serves what ansible-galaxy publishes and what it resolves"
+        json!(["hosted", "proxy"]),
+        "the galaxy surface serves what ansible-galaxy publishes and what it resolves, \
+         hosted and proxy"
     );
     assert_eq!(
         of("helm")["modes"],

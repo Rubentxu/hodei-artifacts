@@ -19,6 +19,28 @@
 //! the archive carries the identity — the server reads it on publish and
 //! keeps the artifact bytes immutable, so the sha256 the client verified
 //! on install is the sha256 of what was published.
+//!
+//! # The proxy
+//!
+//! A **proxy** galaxy repository resolves against the Galaxy server that
+//! its configuration declares, and it speaks the **collections** dialect
+//! of the API v3: the legacy **roles** API is not served here, and a
+//! client that asks for it gets nothing.
+//!
+//! Three things are rewritten on the way, and they are the three that
+//! matter:
+//!
+//! - The **links** are the proxy's. The client follows `links.next` and
+//!   the `href` of every version: it must follow them here, not in the
+//!   upstream.
+//! - The **`download_url`** is the proxy's. The URL the upstream declares
+//!   may be a temporary signed URL, and a client that follows it leaves
+//!   the egress policy of the service and shows the client a URL that
+//!   was never meant for it.
+//! - The **sha256** is the upstream's, and the bytes are checked against
+//!   it before they are served: the client verifies the artifact against
+//!   the very digest the upstream declared, and neither the checksum nor
+//!   the signatures of the collection are degraded on the way.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
@@ -217,6 +239,90 @@ pub enum Route {
     Artifact(String, CollectionRef, String),
 }
 
+impl Route {
+    /// The path of the route in the upstream's space: the collections API
+    /// v3 of the dialect.
+    ///
+    /// The path is the one the client asks for: a proxy does not invent a
+    /// URL of its own, it asks the upstream for the very route the client
+    /// asked for. The pieces are the ones the grammar validated, so the
+    /// path cannot leave the upstream it is addressed to.
+    ///
+    /// The artifact is not one of them: the URL of an artifact is the one
+    /// the upstream's version document declares, and that URL is
+    /// temporary and signed.
+    pub fn the_upstream_path(&self) -> Option<String> {
+        match self {
+            Route::CollectionDetail(reference) => Some(format!(
+                "api/v3/collections/{}/{}/",
+                reference.namespace, reference.name
+            )),
+            Route::CollectionVersions(reference) => Some(format!(
+                "api/v3/collections/{}/{}/versions/",
+                reference.namespace, reference.name
+            )),
+            Route::CollectionVersion(reference, version) => Some(format!(
+                "api/v3/collections/{}/{}/versions/{version}/",
+                reference.namespace, reference.name
+            )),
+            _ => None,
+        }
+    }
+
+    /// The asset path of the route: where the proxy keeps what it
+    /// downloaded from the upstream.
+    ///
+    /// The bytes of an artifact live where the hosted surface puts them;
+    /// the documents live under their own prefix, because the upstream
+    /// republishes them: they are metadata and not content.
+    ///
+    /// The listing of the versions is not one of them: which page it is
+    /// depends on the query the client asked with, and
+    /// [`the_versions_asset_path`] names the one.
+    pub fn the_asset_path(&self) -> Option<String> {
+        match self {
+            Route::CollectionDetail(reference) => Some(format!(
+                "{DOCUMENTS_PREFIX}collection/{}/{}",
+                reference.namespace, reference.name
+            )),
+            Route::CollectionVersion(reference, version) => Some(format!(
+                "{DOCUMENTS_PREFIX}version/{}/{}/{version}/",
+                reference.namespace, reference.name
+            )),
+            Route::Artifact(_, reference, version) => Some(reference.asset_path(version)),
+            _ => None,
+        }
+    }
+}
+
+/// The asset path of a page of versions.
+///
+/// Which page it is depends on the query the client asked with: two pages
+/// are two documents, and one document cannot be the other.
+pub fn the_versions_asset_path(reference: &CollectionRef, page: Page) -> String {
+    format!(
+        "{DOCUMENTS_PREFIX}versions/{}/{}/limit-{}-offset-{}",
+        reference.namespace, reference.name, page.limit, page.offset
+    )
+}
+
+/// The prefix of the assets that hold the **documents** of the dialect.
+///
+/// The documents are the collection, the listing of its versions and the
+/// version itself: the upstream republishes them when it publishes a
+/// version, so they are metadata and not content.
+pub const DOCUMENTS_PREFIX: &str = "documents/galaxy/";
+
+/// Whether the asset path holds the bytes of a collection artifact.
+///
+/// The artifact lives where the hosted surface puts it,
+/// `artifacts/{ns}/{name}/{version}.tar.gz`: the identity of an artifact
+/// is the collection and the version that own it, and that identity does
+/// not depend on the modality of the repository that holds it.
+pub fn is_content_path(asset_path: &str) -> bool {
+    asset_path.starts_with("artifacts/") && asset_path.ends_with(".tar.gz")
+}
+
 /// The route asked, already interpreted.
 ///
 /// The input is what remains of `/galaxy/{repository}/` in the URI, without
@@ -411,6 +517,217 @@ pub fn version_document(
         "metadata": { "dependencies": dependencies, "tags": [] },
         "signatures": [],
     })
+}
+
+/// The versions the upstream's page of a collection declares.
+///
+/// The page is read in the two shapes the protocol knows: the DRF one
+/// (`results`) and the one of the collections API v3 (`data`). The client
+/// reads both, and so does this release.
+pub fn the_upstream_versions(document: &Value) -> Option<&[Value]> {
+    document
+        .get("data")
+        .and_then(Value::as_array)
+        .or_else(|| document.get("results").and_then(Value::as_array))
+        .map(Vec::as_slice)
+}
+
+/// How many versions the upstream's page says there are in all.
+pub fn the_upstream_count(document: &Value) -> Option<usize> {
+    document
+        .get("meta")
+        .and_then(|meta| meta.get("count"))
+        .or_else(|| document.get("count"))
+        .and_then(Value::as_u64)
+        .map(|count| count as usize)
+}
+
+/// The link to the page that follows, as the upstream states it.
+pub fn the_upstream_next(document: &Value) -> Option<&str> {
+    document
+        .get("links")
+        .and_then(|links| links.get("next"))
+        .or_else(|| document.get("next"))
+        .and_then(Value::as_str)
+}
+
+/// The page that the upstream's next link names.
+///
+/// The link is the upstream's: only the pagination it states is read
+/// (`limit` and `offset`), and a link that states none is not a page of
+/// this dialect.
+pub fn the_next_page_of(link: &str) -> Option<Page> {
+    let (_, query) = link.split_once('?')?;
+    if !query.contains("limit=") && !query.contains("offset=") {
+        return None;
+    }
+    Some(the_page_of(query))
+}
+
+/// The sha256 the upstream declares for the artifact of a version.
+///
+/// The digest is the identity of the artifact: without it there is
+/// nothing to check the bytes against, and the proxy does not serve what
+/// it cannot check.
+pub fn the_upstream_digest(upstream: &Value) -> Option<String> {
+    let digest = upstream
+        .pointer("/artifact/sha256")
+        .and_then(Value::as_str)?;
+    valid_sha256(digest).then(|| digest.to_string())
+}
+
+/// The URL the upstream declares for the artifact of a version.
+///
+/// It may be a temporary signed URL: the proxy asks for it and never
+/// hands it to the client.
+pub fn the_upstream_download_url(upstream: &Value) -> Option<&str> {
+    upstream
+        .get("download_url")
+        .and_then(Value::as_str)
+        .filter(|url| !url.is_empty())
+}
+
+/// The document of a collection, as the proxy serves it.
+///
+/// The identity and the history are the upstream's: the client reads the
+/// `updated_at` to decide whether its cached listing is stale, and the
+/// upstream is the one that publishes versions. The `href` is the
+/// proxy's: the client must not leave the proxy to follow a link.
+pub fn the_proxy_collection_document(
+    base: &str,
+    reference: &CollectionRef,
+    upstream: &Value,
+) -> Value {
+    json!({
+        "href": format!("{base}/api/v3/collections/{}/{}/", reference.namespace, reference.name),
+        "namespace": { "name": reference.namespace },
+        "name": reference.name,
+        "created_at": upstream.get("created_at").cloned().unwrap_or(Value::Null),
+        "updated_at": upstream.get("updated_at").cloned().unwrap_or(Value::Null),
+    })
+}
+
+/// The page of versions, as the proxy serves it.
+///
+/// The versions are the upstream's and their order is the upstream's: the
+/// proxy does not sort what it did not read. The links are the proxy's:
+/// the client follows `links.next`, and it must follow it **here**, not
+/// in the upstream.
+pub fn the_proxy_versions_document(
+    base: &str,
+    reference: &CollectionRef,
+    upstream: &Value,
+    page: Page,
+) -> Value {
+    let entries = the_upstream_versions(upstream).unwrap_or(&[]);
+    let data: Vec<Value> = entries
+        .iter()
+        .filter_map(|entry| {
+            let version = entry.get("version").and_then(Value::as_str)?;
+            Some(json!({
+                "href": format!(
+                    "{base}/api/v3/collections/{}/{}/versions/{version}/",
+                    reference.namespace, reference.name
+                ),
+                "version": version,
+                "created_at": entry.get("created_at").cloned().unwrap_or(Value::Null),
+            }))
+        })
+        .collect();
+    let count = the_upstream_count(upstream).unwrap_or(data.len());
+    let next = the_next_page(base, reference, upstream, page, data.len());
+    json!({
+        "meta": { "count": count },
+        "links": {
+            "first": the_next_link(base, reference, Page { limit: page.limit, offset: 0 }),
+            "previous": Value::Null,
+            "next": next.map(Value::from).unwrap_or(Value::Null),
+        },
+        "data": data,
+    })
+}
+
+/// The page that follows, if one follows.
+///
+/// The upstream says which one when it says it (`links.next`): its
+/// pagination is read and the page is named with the proxy's own URL.
+/// When the upstream does not say it, the count it declares says whether
+/// there is more.
+fn the_next_page(
+    base: &str,
+    reference: &CollectionRef,
+    upstream: &Value,
+    page: Page,
+    served: usize,
+) -> Option<String> {
+    if let Some(link) = the_upstream_next(upstream) {
+        let next = the_next_page_of(link).unwrap_or(Page {
+            limit: page.limit,
+            offset: page.offset + served,
+        });
+        return Some(the_next_link(base, reference, next));
+    }
+    let count = the_upstream_count(upstream)?;
+    if count > page.offset + served {
+        return Some(the_next_link(
+            base,
+            reference,
+            Page {
+                limit: page.limit,
+                offset: page.offset + served,
+            },
+        ));
+    }
+    None
+}
+
+/// The document of one version, as the proxy serves it.
+///
+/// The `download_url` is the **proxy's**: the upstream's may be a
+/// temporary signed URL, and the client has no business seeing it -- the
+/// proxy follows it under its own egress policy and serves the bytes it
+/// finds. The sha256 is the upstream's, and the proxy checks the bytes
+/// against it before it serves them: the client verifies the artifact
+/// against the very digest the upstream declared, and neither the
+/// checksum nor the signatures of the collection are degraded on the way.
+pub fn the_proxy_version_document(
+    base: &str,
+    reference: &CollectionRef,
+    version: &str,
+    upstream: &Value,
+) -> Option<Value> {
+    let digest = the_upstream_digest(upstream)?;
+    let file = reference.artifact_file(version);
+    let size = upstream
+        .pointer("/artifact/size")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Some(json!({
+        "href": format!(
+            "{base}/api/v3/collections/{}/{}/versions/{version}/",
+            reference.namespace, reference.name
+        ),
+        "namespace": { "name": reference.namespace },
+        "collection": { "name": reference.name },
+        "version": version,
+        "download_url": the_download_url(base, &digest, reference, version),
+        "artifact": {
+            "filename": file,
+            "sha256": digest,
+            "size": size,
+        },
+        "metadata": {
+            "dependencies": upstream
+                .pointer("/metadata/dependencies")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+            "tags": upstream
+                .pointer("/metadata/tags")
+                .cloned()
+                .unwrap_or_else(|| json!([])),
+        },
+        "signatures": upstream.get("signatures").cloned().unwrap_or_else(|| json!([])),
+    }))
 }
 
 /// The answer of a publish: the import task the client will poll.
@@ -935,5 +1252,202 @@ mod tests {
         );
         assert_eq!(CollectionRef::from_artifact_file("hodei.tar.gz"), None);
         assert_eq!(CollectionRef::from_artifact_file("a-b-c/d.tar.gz"), None);
+    }
+
+    #[test]
+    fn the_upstream_path_of_a_route_is_the_path_the_client_asks_for() {
+        for (path, expected) in [
+            (
+                "api/v3/collections/hodei/demo/",
+                "api/v3/collections/hodei/demo/",
+            ),
+            (
+                "api/v3/collections/hodei/demo/versions/",
+                "api/v3/collections/hodei/demo/versions/",
+            ),
+            (
+                "api/v3/collections/hodei/demo/versions/1.0.0/",
+                "api/v3/collections/hodei/demo/versions/1.0.0/",
+            ),
+        ] {
+            let route = parse(path).expect("the route parses");
+            assert_eq!(route.the_upstream_path(), Some(expected.to_string()));
+        }
+        // The artifact is not one of them: its URL is the one the
+        // upstream's document declares, and that URL is temporary.
+        let artifact = parse("artifact/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/hodei-demo-1.0.0.tar.gz")
+            .expect("the route parses");
+        assert_eq!(artifact.the_upstream_path(), None);
+    }
+
+    #[test]
+    fn the_asset_paths_of_a_proxy_are_the_identity_of_what_they_hold() {
+        let detail = parse("api/v3/collections/hodei/demo/").expect("the route");
+        assert_eq!(
+            detail.the_asset_path(),
+            Some("documents/galaxy/collection/hodei/demo".to_string())
+        );
+        let version = parse("api/v3/collections/hodei/demo/versions/1.0.0/").expect("the route");
+        assert_eq!(
+            version.the_asset_path(),
+            Some("documents/galaxy/version/hodei/demo/1.0.0/".to_string())
+        );
+        // The bytes of an artifact live where the hosted surface puts
+        // them: the identity of an artifact does not depend on the
+        // modality of the repository that holds it.
+        let artifact = parse("artifact/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/hodei-demo-1.0.0.tar.gz")
+            .expect("the route");
+        assert_eq!(
+            artifact.the_asset_path(),
+            Some("artifacts/hodei/demo/1.0.0.tar.gz".to_string())
+        );
+        // Two pages of versions are two documents.
+        let page = the_page_of("limit=100&offset=100");
+        assert_eq!(
+            the_versions_asset_path(&the_ref(), page),
+            "documents/galaxy/versions/hodei/demo/limit-100-offset-100"
+        );
+        assert_ne!(
+            the_versions_asset_path(&the_ref(), page),
+            the_versions_asset_path(&the_ref(), the_page_of("limit=100")),
+        );
+    }
+
+    #[test]
+    fn the_content_of_a_proxy_is_the_artifact_and_not_the_documents() {
+        assert!(is_content_path("artifacts/hodei/demo/1.0.0.tar.gz"));
+        assert!(!is_content_path(
+            "documents/galaxy/version/hodei/demo/1.0.0/"
+        ));
+        assert!(!is_content_path("documents/galaxy/collection/hodei/demo"));
+    }
+
+    #[test]
+    fn the_proxy_serves_its_own_links_and_the_upstreams_digest() {
+        let upstream = json!({
+            "href": "https://galaxy.example/api/v3/collections/hodei/demo/versions/1.0.0/",
+            "download_url": "https://galaxy.example/api/v3/artifacts/collections/hodei/demo/1.0.0/?signature=abc",
+            "artifact": {
+                "filename": "hodei-demo-1.0.0.tar.gz",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "size": 42,
+            },
+            "metadata": { "dependencies": { "other.thing": ">=1.0.0" }, "tags": ["a"] },
+            "signatures": [{ "signature": "the signature of the collection" }],
+        });
+        let document =
+            the_proxy_version_document("/galaxy/galaxy-proxy", &the_ref(), "1.0.0", &upstream)
+                .expect("the document");
+        // The link and the download URL are the proxy's: the client
+        // never sees the upstream, and never sees a signed URL.
+        assert_eq!(
+            document["href"],
+            json!("/galaxy/galaxy-proxy/api/v3/collections/hodei/demo/versions/1.0.0/")
+        );
+        assert_eq!(
+            document["download_url"],
+            json!(
+                "/galaxy/galaxy-proxy/artifact/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef/hodei-demo-1.0.0.tar.gz"
+            )
+        );
+        // The digest, the dependencies and the signatures are the
+        // upstream's: the client verifies the artifact against the very
+        // digest the upstream declared.
+        assert_eq!(
+            document["artifact"]["sha256"],
+            json!("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            document["metadata"]["dependencies"],
+            json!({ "other.thing": ">=1.0.0" })
+        );
+        assert_eq!(
+            document["signatures"],
+            json!([{ "signature": "the signature of the collection" }])
+        );
+        // The upstream's URL is read, and it is not the one that is
+        // served.
+        assert_eq!(
+            the_upstream_download_url(&upstream),
+            Some(
+                "https://galaxy.example/api/v3/artifacts/collections/hodei/demo/1.0.0/?signature=abc"
+            )
+        );
+    }
+
+    #[test]
+    fn a_version_without_a_digest_is_not_served() {
+        let upstream = json!({
+            "download_url": "https://galaxy.example/artifact",
+            "artifact": { "sha256": "not a digest" },
+        });
+        assert_eq!(the_upstream_digest(&upstream), None);
+        assert!(
+            the_proxy_version_document("/galaxy/galaxy-proxy", &the_ref(), "1.0.0", &upstream)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_proxy_serves_the_page_of_the_upstream_with_its_own_links() {
+        // The DRF shape of the upstream.
+        let upstream = json!({
+            "count": 2,
+            "next": "https://galaxy.example/api/v3/collections/hodei/demo/versions/?limit=100&offset=1",
+            "results": [
+                { "version": "1.0.0", "created_at": "2024-01-01T00:00:00Z" },
+                { "version": "0.9.0", "created_at": "2023-01-01T00:00:00Z" },
+            ],
+        });
+        let page = the_page_of("limit=100");
+        let document =
+            the_proxy_versions_document("/galaxy/galaxy-proxy", &the_ref(), &upstream, page);
+        let versions: Vec<&str> = document["data"]
+            .as_array()
+            .expect("the data")
+            .iter()
+            .map(|entry| entry["version"].as_str().expect("the version"))
+            .collect();
+        // The order is the upstream's: the proxy does not sort what it
+        // did not read.
+        assert_eq!(versions, vec!["1.0.0", "0.9.0"]);
+        // The next link is the proxy's, with the pagination the upstream
+        // stated.
+        assert_eq!(
+            document["links"]["next"],
+            json!(
+                "/galaxy/galaxy-proxy/api/v3/collections/hodei/demo/versions/?limit=100&offset=1"
+            )
+        );
+        assert_eq!(document["meta"]["count"], json!(2));
+        // The shape of the collections API v3 is read too.
+        let v3 = json!({
+            "meta": { "count": 1 },
+            "links": { "next": Value::Null },
+            "data": [ { "version": "2.0.0" } ],
+        });
+        let document = the_proxy_versions_document("/galaxy/galaxy-proxy", &the_ref(), &v3, page);
+        assert_eq!(document["data"][0]["version"], json!("2.0.0"));
+        assert_eq!(document["links"]["next"], Value::Null);
+    }
+
+    #[test]
+    fn a_page_that_declares_more_versions_says_which_page_follows() {
+        let upstream = json!({
+            "meta": { "count": 3 },
+            "data": [ { "version": "1.0.0" } ],
+        });
+        let page = the_page_of("limit=1");
+        let document =
+            the_proxy_versions_document("/galaxy/galaxy-proxy", &the_ref(), &upstream, page);
+        assert_eq!(
+            document["links"]["next"],
+            json!("/galaxy/galaxy-proxy/api/v3/collections/hodei/demo/versions/?limit=1&offset=1")
+        );
+        // The last page says that nothing follows it.
+        let last = the_page_of("limit=1&offset=2");
+        let document =
+            the_proxy_versions_document("/galaxy/galaxy-proxy", &the_ref(), &upstream, last);
+        assert_eq!(document["links"]["next"], Value::Null);
     }
 }

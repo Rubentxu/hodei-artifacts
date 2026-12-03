@@ -725,6 +725,53 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
         "nuget group is accredited by its group conformance suite"
     );
 
+    // The galaxy cells speak the collections API v3, and only that one:
+    // the legacy roles API is not a dialect this release serves. The
+    // proxy is accredited with the real client, because the real client
+    // is the one that proves that the signed redirections of the
+    // upstream are resolved here and never handed to it.
+    for mode in [RepositoryMode::Hosted, RepositoryMode::Proxy] {
+        let galaxy = hodei_catalog::conformance_cell(RepositoryFormat::Galaxy, mode);
+        assert_eq!(
+            galaxy.dialect,
+            "ansible-galaxy-v3",
+            "the galaxy cell speaks the collections API v3: {}",
+            mode.as_str()
+        );
+        assert_eq!(
+            galaxy.status,
+            Accreditation::NativeClient,
+            "the galaxy cell is accredited with the real client: {}",
+            mode.as_str()
+        );
+        assert_eq!(
+            galaxy.native_client_evidence,
+            &["hsp217_galaxy_client"],
+            "the galaxy cell is proven by a real client binary: {}",
+            mode.as_str()
+        );
+    }
+    // The hosted cell is proven by the client suite; the proxy cell is
+    // proven by it too and by the protocol suite that proves the
+    // refusals of the signed redirection.
+    assert_eq!(
+        hodei_catalog::conformance_cell(RepositoryFormat::Galaxy, RepositoryMode::Hosted).evidence,
+        &["hsp217_galaxy_client"],
+        "the galaxy hosted cell is proven by the galaxy client suite"
+    );
+    assert_eq!(
+        hodei_catalog::conformance_cell(RepositoryFormat::Galaxy, RepositoryMode::Proxy).evidence,
+        &["hsp217_galaxy_client", "hsp367_galaxy_proxy"],
+        "the galaxy proxy cell is proven by the client suite and by the protocol suite"
+    );
+    let galaxy_group =
+        hodei_catalog::conformance_cell(RepositoryFormat::Galaxy, RepositoryMode::Group);
+    assert_eq!(
+        galaxy_group.status,
+        Accreditation::NotSupported,
+        "galaxy has no group modality"
+    );
+
     let commit = the_commit();
     let report = the_report(&matrix, &commit);
     let path = the_report_path();
