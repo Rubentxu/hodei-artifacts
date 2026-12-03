@@ -305,9 +305,19 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         // a precompiled package through the proxy with the upstream
         // answering, and offline with the cache of the proxy.
         (RepositoryFormat::Conan, RepositoryMode::Proxy) => &["hsp159_conan_client"],
+        // The group is proven with the same real client: the suite resolves a
+        // recipe of the account and a recipe of an upstream through one
+        // remote, and the revision, the `package_id` and the package revision
+        // of each one come from the member that owns them.
+        (RepositoryFormat::Conan, RepositoryMode::Group) => &["hsp375_conan_group"],
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
         (RepositoryFormat::Helm, RepositoryMode::Hosted) => &["hsp364_helm_client"],
         (RepositoryFormat::Helm, RepositoryMode::Proxy) => &["hsp365_helm_proxy"],
+        // The group is proven with the same real client: the suite adds the
+        // group to the repository, reads its composed index, pulls the chart
+        // of the hosted member and the chart of the proxy member, and
+        // verifies the provenance of the one that carries it.
+        (RepositoryFormat::Helm, RepositoryMode::Group) => &["hsp374_helm_group"],
         (RepositoryFormat::Apm, RepositoryMode::Hosted) => &["hsp371_apm_hosted_it"],
         // The proxy is proven with the same real client: the suite
         // installs a collection through the proxy against a Galaxy
@@ -600,6 +610,16 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "conan",
             modality: "proxy",
         }],
+        // The conan group is proven with the real client too: the suite
+        // installs a recipe of the account and a recipe of an upstream
+        // through one remote, and every revision comes from the member that
+        // owns it.
+        (Conan, Group) => &[ConformanceCase {
+            suite: "hsp375_conan_group",
+            case: "the_conan_client_resolves_own_and_external_recipes_through_the_group",
+            client: "conan",
+            modality: "group",
+        }],
         (Galaxy, Hosted) => &[ConformanceCase {
             suite: "hsp217_galaxy_client",
             case: "the_galaxy_client_publishes_installs_and_verifies",
@@ -636,6 +656,16 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             case: "the_helm_client_updates_pulls_verifies_and_uses_offline_cache_through_proxy",
             client: "helm",
             modality: "proxy",
+        }],
+        // The group is proven with the real client too: the suite adds the
+        // group to the repository, reads the index it composes, pulls the
+        // chart of the hosted member and the chart of the proxy member, and
+        // verifies the provenance of the chart that carries one.
+        (Helm, Group) => &[ConformanceCase {
+            suite: "hsp374_helm_group",
+            case: "the_helm_client_composes_a_group_of_a_hosted_and_a_proxy_repository",
+            client: "helm",
+            modality: "group",
         }],
         (Terraform, Hosted) => &[ConformanceCase {
             suite: "hsp158_terraform_modules_client",
@@ -759,8 +789,12 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
              served are the upstream's; it does not publish and it does not run recipes"
         }
         (RepositoryFormat::Conan, RepositoryMode::Group) => {
-            "conan has no group modality: the composition of a resolution across members \
-             is not proven with the real client"
+            "conan group of the members of the account: the member that declares a recipe \
+             revision owns it, with its package ids and its package revisions, so a recipe \
+             revision and a package revision never come from two members; a revision that \
+             two members declare with different files is an explicit 409, a reference a \
+             hosted repository of the account holds is never resolved from the proxy \
+             members, and the group never publishes (hsp375_conan_group)"
         }
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => {
             "galaxy hosted of the collections API v3: the client publishes and installs \
@@ -793,7 +827,7 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
             "classic chart repository proxy: mirrors upstream index.yaml with allowlisted/SSRF-checked URLs, verifies chart digests and .prov byte-for-byte, refuses publication, and serves offline cache; hosted classic also exists on /helm/ and Helm OCI rides the oci surface"
         }
         (RepositoryFormat::Helm, RepositoryMode::Group) => {
-            "helm serves hosted and proxy; group waits for real-client validation"
+            "classic chart repository group: the index.yaml is composed from the hosted and proxy members, each chart version is owned by one member, a name the account holds hosted is never served from an upstream, a version two members offer with different bytes is a conflict, and the group never publishes"
         }
         (RepositoryFormat::Apm, RepositoryMode::Hosted) => {
             "experimental format: APM Registry HTTP API v1 hosted skills distribution; protocol and client behavior may evolve before GA"
@@ -2233,26 +2267,26 @@ mod tests {
     }
 
     /// A cell accredited for a modality the release does not serve: the
-    /// declaration says conan group is accredited, and the release does
-    /// not serve conan group at all. The audit refuses the accreditation
+    /// declaration says galaxy group is accredited, and the release does
+    /// not serve galaxy group at all. The audit refuses the accreditation
     /// of what it does not serve.
     #[test]
     fn a_cell_accredited_outside_the_service_is_refused() {
         let mut matrix = matrix();
         for cell in matrix.iter_mut() {
-            if cell.format == RepositoryFormat::Conan && cell.mode == RepositoryMode::Group {
+            if cell.format == RepositoryFormat::Galaxy && cell.mode == RepositoryMode::Group {
                 cell.declarable = true;
                 cell.served = true;
                 cell.status = Accreditation::NativeClient;
-                cell.evidence = &["hsp159_conan_group"];
+                cell.evidence = &["hsp217_galaxy_group"];
                 cell.cases = &[];
                 cell.note = "";
             }
         }
         let failure = audit(&matrix, RepositoryFormat::declared(), &served_pairs())
-            .expect_err("conan group is not served: the accreditation is a fraud");
+            .expect_err("galaxy group is not served: the accreditation is a fraud");
         assert!(
-            failure.to_string().contains("conan") && failure.to_string().contains("group"),
+            failure.to_string().contains("galaxy") && failure.to_string().contains("group"),
             "the explanation names the cell: {failure}"
         );
     }
@@ -2380,28 +2414,28 @@ mod tests {
 
     /// A refusal proven in the dialect of the format: the refusal suite
     /// speaks of the format and of the modality it refuses. The subject is
-    /// a cell the release still refuses (conan has no group), because a
+    /// a cell the release still refuses (galaxy has no group), because a
     /// refusal cannot be proven on a cell the release serves.
     #[test]
     fn a_refusal_suite_must_speak_of_the_format_and_the_modality() {
-        let mut conan_group = cell(RepositoryFormat::Conan, RepositoryMode::Group);
-        conan_group.refusal_evidence = &["hsp159_conan_group"];
+        let mut galaxy_group = cell(RepositoryFormat::Galaxy, RepositoryMode::Group);
+        galaxy_group.refusal_evidence = &["hsp217_galaxy_group"];
         accredits(
-            &conan_group,
-            "hsp159_conan_group",
-            "a conan group is refused",
+            &galaxy_group,
+            "hsp217_galaxy_group",
+            "a galaxy group is refused",
         )
         .expect_err("accredits refuses what refuses is for");
         refuses(
-            &conan_group,
-            "hsp159_conan_group",
-            "a conan group is refused explicitly",
+            &galaxy_group,
+            "hsp217_galaxy_group",
+            "a galaxy group is refused explicitly",
         )
-        .expect("the suite speaks of conan and of the group it refuses");
+        .expect("the suite speaks of galaxy and of the group it refuses");
         let failure = refuses(
-            &conan_group,
-            "hsp159_conan_group",
-            "conan, refusing a composed answer without naming it",
+            &galaxy_group,
+            "hsp217_galaxy_group",
+            "galaxy, refusing a composed answer without naming it",
         )
         .expect_err("the suite does not name the modality it refuses");
         assert!(

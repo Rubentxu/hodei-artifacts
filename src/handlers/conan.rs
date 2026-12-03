@@ -68,6 +68,7 @@ use super::raw::{
 };
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
+use crate::handlers::raw_group::{Step, record_resolution, trail_text};
 use crate::handlers::{correlation_id, record_audit};
 
 /// What happens to a request that cannot be served.
@@ -318,32 +319,54 @@ async fn read_route(
     head: bool,
     correlation: &str,
 ) -> Result<Response, Failure> {
+    // A group composes its members: the identity of a revision decides
+    // which member answers, and the members never mix.
+    if repository.mode == RepositoryMode::Group {
+        return read_group(state, context, repository, route, query, head, correlation).await;
+    }
+    read_leaf(state, context, repository, route, query, head, correlation).await
+}
+
+/// The read of a repository that holds or mirrors content: the hosted and
+/// the proxy surfaces.
+///
+/// A group asks a member through this: the member answers as it would
+/// have answered alone, and the group does not translate what it says.
+async fn read_leaf(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    route: Route,
+    query: &str,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
     // A proxy resolves against its upstream: the hosted listing is not
     // consulted, because what the upstream holds is not what this
     // repository holds.
     if repository.mode == RepositoryMode::Proxy {
         return read_proxy(state, context, repository, route, query, head, correlation).await;
     }
+    read_member(state, context, repository, route, query, head, correlation).await
+}
+
+/// The read of a repository that holds the content: the hosted surface.
+///
+/// The group calls this for the member that owns the revision the client
+/// names, so that the bytes and the documents of a revision are the ones
+/// of that member and of no other.
+async fn read_member(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    route: Route,
+    query: &str,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
     match route {
         Route::Search => {
-            let records = assets_under(state, context, repository, "recipes/").await?;
-            let mut references: Vec<RecipeRef> = records
-                .iter()
-                .filter(|record| record.asset_path.ends_with("/conanfile.py"))
-                .filter_map(|record| the_recipe_of(&record.asset_path))
-                .collect();
-            references.sort_by_key(RecipeRef::render);
-            references.dedup_by_key(|reference| reference.render());
-            let pattern = conan::the_query_of(query);
-            let matched: Vec<RecipeRef> = references
-                .into_iter()
-                .filter(|reference| {
-                    pattern
-                        .as_deref()
-                        .map(|pattern| conan::the_search_matches(pattern, reference))
-                        .unwrap_or(true)
-                })
-                .collect();
+            let matched = the_hosted_search(state, context, repository, query).await?;
             Ok(json_response(
                 StatusCode::OK,
                 &conan::search_document(&matched),
@@ -961,4 +984,700 @@ async fn put_file(
         )),
         Err(error) => Err(Failure::from(the_publication_error(&error))),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Group
+// ---------------------------------------------------------------------------
+
+/// What a member of a group says about a reference.
+enum Listing {
+    /// The revisions that the member declares.
+    Revisions(Vec<(String, DateTime<Utc>)>),
+    /// The member says with certainty that it does not have the reference.
+    Missing,
+    /// The member failed: the resolution stops there.
+    Failed(Failure),
+}
+
+/// The reference that a hosted repository of the account holds, if any.
+///
+/// That the reference is held is a fact of the account — what an upstream
+/// must never impersonate, whoever asks. Who holds it is **not**: a holder
+/// the principal cannot read is invisible to the answer, which is then
+/// indistinguishable from a recipe nobody has.
+struct Reservation {
+    /// The holder, when the principal may read it.
+    holder: Option<String>,
+}
+
+/// The read of a group: the composition of what its members declare.
+///
+/// A group stores nothing: it is an ordered list of repositories of the
+/// same format and a read rule. The rule of Conan is the **identity of
+/// the revision**: the member that declares a recipe revision owns it, and
+/// its `package_id`s, its package revisions and their bytes are served by
+/// that member and by no other. A recipe revision of one member is never
+/// composed with the package revision of another.
+///
+/// The members are asked in the order of precedence and each one is asked
+/// the question it would have been asked alone: the revisions it declares
+/// for the reference. A member that **fails** stops the resolution: the
+/// answer would depend on the health of the members, and a resolution
+/// that changes with the health of a member is a resolution that mixes.
+async fn read_group(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    route: Route,
+    query: &str,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let Some(reference) = route.the_reference().cloned() else {
+        return match route {
+            Route::Search => read_group_search(state, context, group, query, correlation).await,
+            _ => Err(RawApiError::MethodNotAllowed("this conan operation is not supported").into()),
+        };
+    };
+    let identity = reference.the_identity();
+    let mut trail: Vec<(String, Step)> = Vec::new();
+    let (leaves, denied, judgement) =
+        super::raw_group::the_governed_leaves(state, context, group, &identity)
+            .await
+            .map_err(Failure::from)?;
+    for key in &denied {
+        trail.push((key.clone(), Step::Deny));
+    }
+    // A reference that a hosted repository of the account already holds is
+    // reserved: the proxy members of the group do not answer for it, so no
+    // upstream ever impersonates what the account published.
+    let reserved = the_hosted_collision(state, context, &reference).await?;
+
+    let mut contributions: Vec<(String, Vec<conan::DeclaredRevisions>)> = Vec::new();
+    for member in &leaves {
+        let key = member.repo_key.clone();
+        if reserved.is_some() && member.mode == RepositoryMode::Proxy {
+            // The reservation outranks the precedence of every proxy member,
+            // readable holder or not.
+            trail.push((key, Step::Deny));
+            continue;
+        }
+        match the_member_listing(state, context, member, &reference, correlation).await {
+            Listing::Revisions(revisions) => {
+                trail.push((key.clone(), Step::Hit));
+                contributions.push((key, revisions));
+            }
+            Listing::Missing => trail.push((key, Step::Miss)),
+            Listing::Failed(error) => {
+                trail.push((key, Step::Error));
+                record_resolution(
+                    state,
+                    context,
+                    group,
+                    &identity,
+                    &trail_text(&trail),
+                    false,
+                    correlation,
+                );
+                return Err(error);
+            }
+        }
+    }
+    let offered: Vec<conan::RevisionsOfMember<'_>> = contributions
+        .iter()
+        .map(|(key, revisions)| (key.as_str(), revisions.as_slice()))
+        .collect();
+    let composed = conan::compose_revisions(&offered);
+
+    // The revision that the client names: the member that declares it owns
+    // it, and the whole package space of that revision is served by it.
+    if let Some(revision) = route.the_revision().map(str::to_string) {
+        let Some(owner) = composed.the_owner(&revision).map(str::to_string) else {
+            record_resolution(
+                state,
+                context,
+                group,
+                &identity,
+                &trail_text(&trail),
+                false,
+                correlation,
+            );
+            return Err(the_unserved(
+                group,
+                &reference,
+                reserved.as_ref(),
+                &denied,
+                judgement.as_ref(),
+            ));
+        };
+        // A revision that two members declare is contested: its identity is
+        // checked before it is served, because two members that declare the
+        // same revision with different content are a collision of identity
+        // and not a revision.
+        if composed.the_contested(&revision) {
+            the_check_the_identity(
+                state,
+                context,
+                &leaves,
+                reserved.is_some(),
+                &reference,
+                &revision,
+                correlation,
+            )
+            .await?;
+        }
+        let Some(owner) = leaves.iter().find(|member| member.repo_key == owner) else {
+            record_resolution(
+                state,
+                context,
+                group,
+                &identity,
+                &trail_text(&trail),
+                false,
+                correlation,
+            );
+            return Err(RawApiError::Unavailable.into());
+        };
+        let outcome = read_leaf(state, context, owner, route, query, head, correlation).await;
+        record_resolution(
+            state,
+            context,
+            group,
+            &identity,
+            &trail_text(&trail),
+            outcome.is_ok(),
+            correlation,
+        );
+        return outcome;
+    }
+
+    // The routes that answer with the listing or with the latest revision:
+    // the composition of what the members declare.
+    let document = match route {
+        Route::RecipeRevisions(_) => {
+            // A listing of nothing is not a listing: the answer is the
+            // one that says why nobody has the reference.
+            if composed.revisions.is_empty() {
+                record_resolution(
+                    state,
+                    context,
+                    group,
+                    &identity,
+                    &trail_text(&trail),
+                    false,
+                    correlation,
+                );
+                return Err(the_unserved(
+                    group,
+                    &reference,
+                    reserved.as_ref(),
+                    &denied,
+                    judgement.as_ref(),
+                ));
+            }
+            conan::revisions_document(&composed.revisions)
+        }
+        Route::RecipeLatest(_) => {
+            let Some((revision, time)) = composed.revisions.last() else {
+                record_resolution(
+                    state,
+                    context,
+                    group,
+                    &identity,
+                    &trail_text(&trail),
+                    false,
+                    correlation,
+                );
+                return Err(the_unserved(
+                    group,
+                    &reference,
+                    reserved.as_ref(),
+                    &denied,
+                    judgement.as_ref(),
+                ));
+            };
+            conan::revision_document(revision, *time)
+        }
+        _ => {
+            return Err(
+                RawApiError::MethodNotAllowed("this conan operation is not supported").into(),
+            );
+        }
+    };
+    record_resolution(
+        state,
+        context,
+        group,
+        &identity,
+        &trail_text(&trail),
+        true,
+        correlation,
+    );
+    let contributors: Vec<String> = contributions.iter().map(|(key, _)| key.clone()).collect();
+    let mut response = json_response(StatusCode::OK, &document, correlation);
+    crate::resolution::apply_group_headers(
+        &mut response,
+        &Some((contributors.join(","), group.config.version)),
+    );
+    Ok(response)
+}
+
+/// The search of a group: the union of what its members know.
+///
+/// The pattern is the client's and the answer is the group's: a recipe
+/// that a member holds is in the listing, and a recipe that no member
+/// holds is not.
+async fn read_group_search(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    query: &str,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let mut trail: Vec<(String, Step)> = Vec::new();
+    let (leaves, denied, _judgement) =
+        super::raw_group::the_governed_leaves(state, context, group, "v2/conans/search")
+            .await
+            .map_err(Failure::from)?;
+    for key in &denied {
+        trail.push((key.clone(), Step::Deny));
+    }
+    // The references that a hosted repository of the account holds: they
+    // are reserved, and the upstream that declares them does not get to
+    // announce them in the listing of the group.
+    let reserved = the_held_references(state, context).await?;
+    let mut found: Vec<RecipeRef> = Vec::new();
+    for member in &leaves {
+        let key = member.repo_key.clone();
+        let offered = match member.mode {
+            RepositoryMode::Proxy => {
+                let route = Route::Search;
+                match the_member_document(state, context, member, &route, query, correlation)
+                    .await?
+                {
+                    Some(bytes) => {
+                        let document: Value = serde_json::from_slice(&bytes).map_err(|_| {
+                            Failure::plain(
+                                StatusCode::BAD_GATEWAY,
+                                "the search of the upstream is not a document",
+                            )
+                        })?;
+                        let results = document
+                            .get("results")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        results
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter_map(conan::the_reference_of)
+                            .filter(|reference| !reserved.contains(reference))
+                            .collect::<Vec<_>>()
+                    }
+                    None => Vec::new(),
+                }
+            }
+            _ => the_hosted_recipes(state, context, member).await?,
+        };
+        if offered.is_empty() {
+            trail.push((key, Step::Miss));
+            continue;
+        }
+        trail.push((key.clone(), Step::Hit));
+        for reference in offered {
+            if !found.contains(&reference) {
+                found.push(reference);
+            }
+        }
+    }
+    let pattern = conan::the_query_of(query);
+    let matched: Vec<RecipeRef> = found
+        .into_iter()
+        .filter(|reference| {
+            pattern
+                .as_deref()
+                .map(|pattern| conan::the_search_matches(pattern, reference))
+                .unwrap_or(true)
+        })
+        .collect();
+    record_resolution(
+        state,
+        context,
+        group,
+        "v2/conans/search",
+        &trail_text(&trail),
+        !matched.is_empty(),
+        correlation,
+    );
+    let mut response = json_response(
+        StatusCode::OK,
+        &conan::search_document(&matched),
+        correlation,
+    );
+    crate::resolution::apply_group_headers(
+        &mut response,
+        &Some((trail_text(&trail), group.config.version)),
+    );
+    Ok(response)
+}
+
+/// The revisions that a member declares for a reference.
+///
+/// A hosted member answers with what it holds; a proxy member answers with
+/// what its upstream declares, and the group does not translate the
+/// dialect: it asks the member the question it would have asked alone.
+async fn the_member_listing(
+    state: &AppState,
+    context: &VerifiedContext,
+    member: &RepositoryDescriptor,
+    reference: &RecipeRef,
+    correlation: &str,
+) -> Listing {
+    match member.mode {
+        RepositoryMode::Proxy => {
+            let route = Route::RecipeRevisions(reference.clone());
+            match the_member_document(state, context, member, &route, "", correlation).await {
+                Ok(Some(bytes)) => {
+                    let document: Value = match serde_json::from_slice(&bytes) {
+                        Ok(document) => document,
+                        Err(_) => {
+                            return Listing::Failed(Failure::plain(
+                                StatusCode::BAD_GATEWAY,
+                                "the revisions of the upstream are not a document",
+                            ));
+                        }
+                    };
+                    match conan::the_revisions_declared(&document) {
+                        Some(revisions) if !revisions.is_empty() => Listing::Revisions(revisions),
+                        _ => Listing::Missing,
+                    }
+                }
+                Ok(None) => Listing::Missing,
+                Err(error) => Listing::Failed(error),
+            }
+        }
+        _ => match recipe_revisions(state, context, member, reference).await {
+            Ok(revisions) if !revisions.is_empty() => Listing::Revisions(revisions),
+            Ok(_) => Listing::Missing,
+            Err(error) => Listing::Failed(error),
+        },
+    }
+}
+
+/// The files that a member declares for a revision.
+async fn the_member_snapshot(
+    state: &AppState,
+    context: &VerifiedContext,
+    member: &RepositoryDescriptor,
+    reference: &RecipeRef,
+    revision: &str,
+    correlation: &str,
+) -> Result<Option<Vec<(String, u64)>>, Failure> {
+    match member.mode {
+        RepositoryMode::Proxy => {
+            let route = Route::RecipeSnapshot(reference.clone(), revision.to_string());
+            match the_member_document(state, context, member, &route, "", correlation).await? {
+                Some(bytes) => {
+                    let document: Value = serde_json::from_slice(&bytes).map_err(|_| {
+                        Failure::plain(
+                            StatusCode::BAD_GATEWAY,
+                            "the snapshot of the upstream is not a document",
+                        )
+                    })?;
+                    Ok(conan::the_files_declared(&document))
+                }
+                None => Ok(None),
+            }
+        }
+        _ => {
+            let files = recipe_files(state, context, member, reference, revision).await?;
+            Ok(if files.is_empty() { None } else { Some(files) })
+        }
+    }
+}
+
+/// The document that a proxy member holds for a route of the dialect.
+///
+/// The route the client asked for is the route the upstream is asked for:
+/// the group does not invent a URL of its own. What the upstream answered
+/// is what the member serves, and the trust channel decides whether that
+/// digest may be served at all.
+async fn the_member_document(
+    state: &AppState,
+    context: &VerifiedContext,
+    member: &RepositoryDescriptor,
+    route: &Route,
+    query: &str,
+    correlation: &str,
+) -> Result<Option<Vec<u8>>, Failure> {
+    let upstream = UpstreamConfig::of(&member.config)
+        .ok()
+        .flatten()
+        .ok_or_else(|| Failure::plain(StatusCode::BAD_GATEWAY, "the proxy is not configured"))?;
+    let (asset_path, url) = the_upstream_target(&upstream, route, query)?;
+    let served = match the_proxy_asset_at(
+        state,
+        context,
+        member,
+        &asset_path,
+        Some(url),
+        Some("application/json"),
+        correlation,
+    )
+    .await
+    {
+        Ok(served) => served,
+        // A 404 from a proxy means that the upstream does not have it: it
+        // is a MISS, not a failure.
+        Err(RawApiError::NotFound) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    match crate::trust::admit(
+        state,
+        context.account().as_str(),
+        member,
+        &served.asset.digest,
+    )
+    .await
+    {
+        Ok(()) => {}
+        // What the trust channel hides is not in the listing of the member.
+        Err(crate::trust::Admission::Hidden) => return Ok(None),
+        Err(error) => return Err(the_admission_error(error).into()),
+    }
+    let store = the_content_store(state)?;
+    let bytes = store
+        .get(&served.asset.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?
+        .to_vec();
+    Ok(Some(bytes))
+}
+
+/// The check of the identity of a revision that two members declare.
+///
+/// A revision is an identity and not a name: two members that declare the
+/// same revision have to declare the same recipe, and the files they
+/// declare are what says it. When they do not, the group refuses instead
+/// of composing one identity out of two: the bytes of a revision would
+/// depend on which member answered, and a revision whose bytes move is
+/// not a revision.
+async fn the_check_the_identity(
+    state: &AppState,
+    context: &VerifiedContext,
+    leaves: &[RepositoryDescriptor],
+    reserved: bool,
+    reference: &RecipeRef,
+    revision: &str,
+    correlation: &str,
+) -> Result<(), Failure> {
+    let mut identity: Option<Vec<(String, u64)>> = None;
+    let mut holder: Option<String> = None;
+    for member in leaves {
+        if reserved && member.mode == RepositoryMode::Proxy {
+            continue;
+        }
+        let Some(files) =
+            the_member_snapshot(state, context, member, reference, revision, correlation).await?
+        else {
+            continue;
+        };
+        match &identity {
+            None => {
+                identity = Some(files);
+                holder = Some(member.repo_key.clone());
+            }
+            Some(known) if *known == files => {}
+            Some(_) => {
+                return Err(Failure::plain(
+                    StatusCode::CONFLICT,
+                    &format!(
+                        "the revision {revision} of {} is declared with different files by {} and \
+                         by {}: the group does not compose one identity out of two",
+                        reference.render(),
+                        holder.as_deref().unwrap_or("a member"),
+                        member.repo_key,
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Why nobody served a reference, when nobody did.
+///
+/// The order is the order of the explanations: the reservation that can be
+/// named, the namespace rule that denied the members, and only then the
+/// absence: a recipe that nobody holds, a holder the caller cannot read
+/// and a holder the trust channel hides answer byte for byte the same
+/// verdict.
+fn the_unserved(
+    group: &RepositoryDescriptor,
+    reference: &RecipeRef,
+    reserved: Option<&Reservation>,
+    denied: &[String],
+    judgement: Option<&hodei_catalog::Judgement>,
+) -> Failure {
+    if let Some(Reservation {
+        holder: Some(holder),
+    }) = reserved
+    {
+        return Failure::plain(
+            StatusCode::CONFLICT,
+            &format!(
+                "the recipe {} is reserved by the hosted repository {holder}: the group does \
+                 not resolve it from its proxy members",
+                reference.render()
+            ),
+        );
+    }
+    if let Some(judgement) = judgement
+        && !denied.is_empty()
+    {
+        return super::raw_group::the_group_reservation_explanation(group, judgement, denied)
+            .into();
+    }
+    RawApiError::NotFound.into()
+}
+
+/// The reference that a hosted repository of the account holds, if any.
+///
+/// A recipe that a **hosted** conan repository of the same account already
+/// knows is reserved: the proxy members of the group resolve neither its
+/// recipe nor its binaries against the upstream, neither live nor from the
+/// cache. An upstream that answered for a reference the hosted one already
+/// published would be an impersonation.
+///
+/// Cedar decides whether the holder may be **named**: the walk discovers
+/// every holder of the account, and a repository the principal cannot read
+/// still reserves the reference — but the answer never says it exists.
+async fn the_hosted_collision(
+    state: &AppState,
+    context: &VerifiedContext,
+    reference: &RecipeRef,
+) -> Result<Option<Reservation>, Failure> {
+    let search = state
+        .catalog_search
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let reader = state
+        .catalog_reader
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let account = context.account().as_str();
+    let repositories = search
+        .repositories(account)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    let prefix = format!("{}/", reference.recipe_prefix());
+    let mut invisible = false;
+    for repository in repositories {
+        if repository.format != RepositoryFormat::Conan || repository.mode != RepositoryMode::Hosted
+        {
+            continue;
+        }
+        let known = reader
+            .assets_under(account, &repository.repo_key, &prefix)
+            .await
+            .map_err(|error| Failure::from(the_publication_error(&error)))?;
+        if known.is_empty() {
+            continue;
+        }
+        let readable =
+            super::raw_group::can_read(state, context, &repository).map_err(Failure::from)?;
+        if !readable {
+            invisible = true;
+            continue;
+        }
+        return Ok(Some(Reservation {
+            holder: Some(repository.repo_key),
+        }));
+    }
+    Ok(invisible.then_some(Reservation { holder: None }))
+}
+
+/// The references that a hosted repository of the account holds.
+///
+/// The reservation is a fact of the account: a reference that one of its
+/// hosted repositories knows is not announced by the upstream that
+/// declares it, ni se resuelve desde él.
+async fn the_held_references(
+    state: &AppState,
+    context: &VerifiedContext,
+) -> Result<Vec<RecipeRef>, Failure> {
+    let search = state
+        .catalog_search
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let reader = state
+        .catalog_reader
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let account = context.account().as_str();
+    let repositories = search
+        .repositories(account)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    let mut held: Vec<RecipeRef> = Vec::new();
+    for repository in repositories {
+        if repository.format != RepositoryFormat::Conan || repository.mode != RepositoryMode::Hosted
+        {
+            continue;
+        }
+        let records = reader
+            .assets_under(account, &repository.repo_key, "recipes/")
+            .await
+            .map_err(|error| Failure::from(the_publication_error(&error)))?;
+        for record in records {
+            if !record.asset_path.ends_with("/conanfile.py") {
+                continue;
+            }
+            if let Some(reference) = the_recipe_of(&record.asset_path)
+                && !held.contains(&reference)
+            {
+                held.push(reference);
+            }
+        }
+    }
+    held.sort_by_key(RecipeRef::render);
+    Ok(held)
+}
+
+/// The recipes that a hosted repository holds.
+async fn the_hosted_recipes(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+) -> Result<Vec<RecipeRef>, Failure> {
+    let records = assets_under(state, context, repository, "recipes/").await?;
+    let mut references: Vec<RecipeRef> = records
+        .iter()
+        .filter(|record| record.asset_path.ends_with("/conanfile.py"))
+        .filter_map(|record| the_recipe_of(&record.asset_path))
+        .collect();
+    references.sort_by_key(RecipeRef::render);
+    references.dedup_by_key(|reference| reference.render());
+    Ok(references)
+}
+
+/// The recipes of a hosted repository that a pattern selects.
+async fn the_hosted_search(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    query: &str,
+) -> Result<Vec<RecipeRef>, Failure> {
+    let references = the_hosted_recipes(state, context, repository).await?;
+    let pattern = conan::the_query_of(query);
+    Ok(references
+        .into_iter()
+        .filter(|reference| {
+            pattern
+                .as_deref()
+                .map(|pattern| conan::the_search_matches(pattern, reference))
+                .unwrap_or(true)
+        })
+        .collect())
 }

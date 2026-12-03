@@ -73,10 +73,10 @@ Derived from [`RepositoryFormat::served()`](crates/hodei-catalog/src/model.rs), 
 | `apt` | Yes | Yes | Yes | `/apt/{repo}/...` |
 | `rpm` | Yes | Yes | Yes | `/yum/{repo}/...` |
 | `terraform` | Yes | Yes | No | `/terraform/{repo}/...` |
-| `conan` | Yes | Yes | No | `/conan/{repo}/...` |
+| `conan` | Yes | Yes | Yes | `/conan/{repo}/...` |
 | `galaxy` | Yes | Yes | No | `/galaxy/{repo}/...` |
 | `apm` | Yes | No | No | `/apm/{repo}/...` |
-| `helm` | Yes | Yes | No | `/helm/{repo}/...` classic `index.yaml` (hosted derived index via `PUT /helm/{repo}/...` and proxy mirror with egress/digest/.prov verification & offline cache; no classic `helm push`); Helm OCI keeps riding `oci` (`/v2/`) |
+| `helm` | Yes | Yes | Yes | `/helm/{repo}/...` classic `index.yaml` (hosted derived index via `PUT /helm/{repo}/...` and proxy mirror with egress/digest/.prov verification & offline cache; the group composes both into one index whose chart versions each belong to one member, never publishes; no classic `helm push`); Helm OCI keeps riding `oci` (`/v2/`) |
 | `hf` | No | Yes | No | `/hf/{repo}/...` read-only hub dialect: the proxy of models resolves a revision against the upstream hub and pins the commit it resolves to; the seeded read-only hub is not a modality that can be created |
 
 APM Registry HTTP API v1 is an experimental hosted dialect. Its immutable ZIP packages use the existing CAS and are validated without executing their contents.

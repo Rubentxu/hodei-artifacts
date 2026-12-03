@@ -2,11 +2,13 @@
  * The capability explorer against the answer of the API.
  *
  * The fixture mirrors what `GET /api/v1/capabilities` declares today:
- * the complete matrix of declared formats and modalities, with one
- * unsupported format (helm, refused by the release) and one degraded
- * cell (the terraform provider mirror without signing keys). Everything
- * the view shows is derived from the fixture, so a format the API adds
- * is a change of the fixture — never of the component.
+ * the complete matrix of declared formats and modalities, with the cells
+ * the release refuses (the seeded hub of hf, the group of terraform and
+ * of galaxy, and the proxy and the group of the experimental apm) and
+ * one degraded cell (the terraform provider mirror without signing
+ * keys). Everything the view shows is derived from the fixture, so a
+ * format the API adds is a change of the fixture — never of the
+ * component.
  */
 
 import { http, HttpResponse } from 'msw';
@@ -36,36 +38,25 @@ const DECLARED_FORMATS = [
   'conan',
   'galaxy',
   'hf',
+  'apm',
 ] as const;
 
 const MODES = ['hosted', 'proxy', 'group'] as const;
 
 /** The cells this release refuses to declare, with the refusal note. */
 const UNSUPPORTED_NOTES: Record<string, string> = {
-  'helm:hosted':
-    'classic helm chart index repositories are not served: charts ride on the OCI surface (oci / hsp121_helm_oci)',
-  'helm:proxy':
-    'classic helm chart index repositories are not served: charts ride on the OCI surface (oci / hsp121_helm_oci)',
-  'helm:group':
-    'classic helm chart index repositories are not served: charts ride on the OCI surface (oci / hsp121_helm_oci)',
   'hf:hosted':
-    'hf is read-only seeded content, not a declarable repository modality: there is no API ingestion (neither hosted nor proxy)',
-  'hf:proxy':
-    'hf is read-only seeded content, not a declarable repository modality: there is no API ingestion (neither hosted nor proxy)',
+    'hf is read-only seeded content, not a declarable repository modality: there is no API ingestion (the proxy is the only modality that can be created)',
   'hf:group':
-    'hf is read-only seeded content, not a declarable repository modality: there is no API ingestion (neither hosted nor proxy)',
-  'cargo:group':
-    'cargo serves hosted and proxy; group waits for real-client validation',
+    'hf has no group modality: the composition of a resolution across members is not proven with the real client',
   'terraform:group':
     'terraform has no group modality: modules are hosted and providers are mirrored via proxy',
-  'conan:proxy':
-    'conan serves hosted only; proxy and group wait for real-client validation',
-  'conan:group':
-    'conan serves hosted only; proxy and group wait for real-client validation',
-  'galaxy:proxy':
-    'galaxy serves hosted only; upstream signed-redirect proxy and group wait for real-client validation',
   'galaxy:group':
-    'galaxy serves hosted only; upstream signed-redirect proxy and group wait for real-client validation',
+    'galaxy serves hosted and proxy; the group waits for real-client validation',
+  'apm:proxy':
+    'experimental format: apm serves hosted only; proxy and group wait for real-client validation',
+  'apm:group':
+    'experimental format: apm serves hosted only; proxy and group wait for real-client validation',
 };
 
 /** Cells accredited by protocol-level suites only. */
@@ -87,10 +78,24 @@ const DIALECTS: Record<string, string> = {
   cargo: 'cargo-sparse-index',
   nuget: 'nuget-v3',
   go: 'goproxy',
+  helm: 'helm-classic-index',
   apt: 'debian-apt',
   rpm: 'rpm-repomd',
   conan: 'conan-v2',
   galaxy: 'ansible-galaxy-v3',
+  hf: 'hf-hub-proxy',
+  apm: 'apm-registry',
+};
+
+/**
+ * The dialect of the cells the release refuses to declare: the refusal
+ * still names the wire the cell would have spoken.
+ */
+const REFUSED_DIALECTS: Record<string, string> = {
+  'hf:hosted': 'hf-hub-seeded-readonly',
+  'hf:group': 'hf-group-unsupported',
+  'apm:proxy': 'apm-registry',
+  'apm:group': 'apm-registry',
 };
 
 const requiresOf = (format: string, mode: string): string[] => {
@@ -165,11 +170,7 @@ const operationOf = (
       ? 'protocol_only'
       : 'native_client';
   const dialect = unsupported
-    ? format === 'helm'
-      ? 'helm-classic-unsupported'
-      : format === 'hf'
-        ? 'hf-hub-seeded-readonly'
-        : 'unsupported'
+    ? (REFUSED_DIALECTS[key] ?? 'unsupported')
     : format === 'terraform'
       ? mode === 'proxy'
         ? 'terraform-provider-network-mirror'
@@ -255,15 +256,25 @@ describe('CapabilityExplorer', () => {
 
     expect(await screen.findByRole('table')).toBeInTheDocument();
     expect(screen.getByTestId('capability-summary')).toHaveTextContent(
-      '45 cells: 33 served · 0 unavailable · 12 not supported'
+      '48 cells: 42 served · 0 unavailable · 6 not supported'
     );
-    expect(screen.getByText('Showing 45 of 45 cells')).toBeInTheDocument();
+    expect(screen.getByText('Showing 48 of 48 cells')).toBeInTheDocument();
     // One header row plus every declared cell.
     const rows = within(screen.getByRole('table')).getAllByRole('row');
-    expect(rows).toHaveLength(46);
+    expect(rows).toHaveLength(49);
     for (const format of DECLARED_FORMATS) {
       expect(rowOf(format, 'hosted')).toBeInTheDocument();
     }
+    // The conan group is served: the release composes the members of the
+    // account and every revision comes from the member that owns it.
+    const conanGroup = rowOf('conan', 'group');
+    expect(within(conanGroup).getByText('Served')).toBeInTheDocument();
+    expect(within(conanGroup).getByText('conan-v2')).toBeInTheDocument();
+    // The helm group is served too: the group composes the index of its
+    // members and every chart version belongs to one of them.
+    const helmGroup = rowOf('helm', 'group');
+    expect(within(helmGroup).getByText('Served')).toBeInTheDocument();
+    expect(within(helmGroup).getByText('helm-classic-index')).toBeInTheDocument();
   });
 
   it('keeps served, protocol-only, and observed verification apart', async () => {
@@ -308,11 +319,11 @@ describe('CapabilityExplorer', () => {
   it('names the reason of an unsupported format and ties it to its badge', async () => {
     renderExplorer();
 
-    const helmHosted = await screen.findByTestId('capability-cell-helm-hosted');
+    const hfHosted = await screen.findByTestId('capability-cell-hf-hosted');
     // The refusal is said twice in the row, as the operational state and
     // as the declared accreditation; only the state badge carries the
     // reason.
-    const notSupportedBadges = within(helmHosted).getAllByText('Not supported');
+    const notSupportedBadges = within(hfHosted).getAllByText('Not supported');
     expect(notSupportedBadges).toHaveLength(2);
     const badge = notSupportedBadges.find(
       candidate => candidate.getAttribute('aria-describedby') !== null
@@ -321,10 +332,10 @@ describe('CapabilityExplorer', () => {
     const reasonId = badge?.getAttribute('aria-describedby');
     expect(reasonId).toBeTruthy();
     expect(document.getElementById(reasonId ?? '')?.textContent).toContain(
-      'classic helm chart index repositories are not served'
+      'hf is read-only seeded content'
     );
     // A refused cell offers nothing the API would refuse back.
-    expect(within(helmHosted).queryByRole('button')).not.toBeInTheDocument();
+    expect(within(hfHosted).queryByRole('button')).not.toBeInTheDocument();
   });
 
   it('shows a degraded cell with its missing dependency and no creation offer', async () => {
@@ -338,7 +349,7 @@ describe('CapabilityExplorer', () => {
     renderExplorer();
 
     expect(await screen.findByTestId('capability-summary')).toHaveTextContent(
-      '45 cells: 32 served · 1 unavailable · 12 not supported'
+      '48 cells: 41 served · 1 unavailable · 6 not supported'
     );
 
     const terraformProxy = screen.getByTestId(
@@ -377,7 +388,7 @@ describe('CapabilityExplorer', () => {
     });
 
     await user.selectOptions(formatFilter, 'rpm');
-    expect(screen.getByText('Showing 3 of 45 cells')).toBeInTheDocument();
+    expect(screen.getByText('Showing 3 of 48 cells')).toBeInTheDocument();
     expect(rowOf('rpm', 'hosted')).toBeInTheDocument();
     expect(
       screen.queryByTestId('capability-cell-raw-hosted')
@@ -385,33 +396,34 @@ describe('CapabilityExplorer', () => {
 
     await user.selectOptions(formatFilter, 'all');
     await user.selectOptions(modeFilter, 'proxy');
-    expect(screen.getByText('Showing 15 of 45 cells')).toBeInTheDocument();
+    expect(screen.getByText('Showing 16 of 48 cells')).toBeInTheDocument();
 
     await user.selectOptions(statusFilter, 'degraded');
-    expect(screen.getByText('Showing 1 of 45 cells')).toBeInTheDocument();
+    expect(screen.getByText('Showing 1 of 48 cells')).toBeInTheDocument();
     expect(
       screen.getByTestId('capability-cell-terraform-proxy')
     ).toBeInTheDocument();
 
     // Filters combine: the only degraded terraform cell is the proxy one.
     await user.selectOptions(formatFilter, 'terraform');
-    expect(screen.getByText('Showing 1 of 45 cells')).toBeInTheDocument();
+    expect(screen.getByText('Showing 1 of 48 cells')).toBeInTheDocument();
 
     await user.selectOptions(modeFilter, 'all');
     await user.selectOptions(statusFilter, 'all');
     // With the modality filter lifted, terraform owns three cells:
     // hosted served, proxy degraded, group refused.
-    expect(screen.getByText('Showing 3 of 45 cells')).toBeInTheDocument();
+    expect(screen.getByText('Showing 3 of 48 cells')).toBeInTheDocument();
     expect(rowOf('terraform', 'hosted')).toBeInTheDocument();
     expect(rowOf('terraform', 'proxy')).toBeInTheDocument();
     expect(rowOf('terraform', 'group')).toBeInTheDocument();
 
-    await user.selectOptions(formatFilter, 'helm');
+    await user.selectOptions(formatFilter, 'hf');
     await user.selectOptions(statusFilter, 'served');
-    expect(screen.getByText('Showing 0 of 45 cells')).toBeInTheDocument();
+    expect(screen.getByText('Showing 1 of 48 cells')).toBeInTheDocument();
+    expect(rowOf('hf', 'proxy')).toBeInTheDocument();
     expect(
-      screen.getByText('No cell matches the current filters.')
-    ).toBeInTheDocument();
+      screen.queryByTestId('capability-cell-raw-hosted')
+    ).not.toBeInTheDocument();
   });
 
   it('filters every unsupported cell out with the status filter', async () => {
@@ -422,9 +434,13 @@ describe('CapabilityExplorer', () => {
       name: 'Filter by status',
     });
     await user.selectOptions(statusFilter, 'unsupported');
-    expect(screen.getByText('Showing 12 of 45 cells')).toBeInTheDocument();
-    expect(rowOf('helm', 'group')).toBeInTheDocument();
-    expect(rowOf('cargo', 'group')).toBeInTheDocument();
+    expect(screen.getByText('Showing 6 of 48 cells')).toBeInTheDocument();
+    expect(rowOf('hf', 'hosted')).toBeInTheDocument();
+    expect(rowOf('hf', 'group')).toBeInTheDocument();
+    expect(rowOf('terraform', 'group')).toBeInTheDocument();
+    expect(rowOf('galaxy', 'group')).toBeInTheDocument();
+    expect(rowOf('apm', 'proxy')).toBeInTheDocument();
+    expect(rowOf('apm', 'group')).toBeInTheDocument();
     expect(
       screen.queryByTestId('capability-cell-raw-hosted')
     ).not.toBeInTheDocument();
@@ -522,7 +538,7 @@ describe('CapabilityExplorer', () => {
     renderExplorer();
 
     expect(
-      await screen.findByText('Showing 48 of 48 cells')
+      await screen.findByText('Showing 51 of 51 cells')
     ).toBeInTheDocument();
     expect(
       screen.getByTestId('capability-cell-swift-hosted')
@@ -535,7 +551,7 @@ describe('CapabilityExplorer', () => {
       within(formatFilter).getByRole('option', { name: 'swift' })
     ).toBeInTheDocument();
     await user.selectOptions(formatFilter, 'swift');
-    expect(screen.getByText('Showing 3 of 48 cells')).toBeInTheDocument();
+    expect(screen.getByText('Showing 3 of 51 cells')).toBeInTheDocument();
   });
 
   it('says what happened when the capabilities cannot be loaded', async () => {

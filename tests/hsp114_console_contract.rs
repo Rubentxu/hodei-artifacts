@@ -619,8 +619,9 @@ async fn the_capabilities_say_what_can_be_created() {
     );
     assert_eq!(
         of("conan")["modes"],
-        json!(["hosted", "proxy"]),
-        "the conan remote serves what conan publishes, what conan resolves and what the upstream holds"
+        json!(["hosted", "proxy", "group"]),
+        "the conan remote serves what conan publishes, what conan resolves, what the upstream \
+         holds and the composition of the members of the account"
     );
     assert_eq!(
         of("galaxy")["modes"],
@@ -630,8 +631,8 @@ async fn the_capabilities_say_what_can_be_created() {
     );
     assert_eq!(
         of("helm")["modes"],
-        json!(["hosted", "proxy"]),
-        "the helm classic surface serves hosted and proxy index repositories the helm client reads"
+        json!(["hosted", "proxy", "group"]),
+        "the helm classic surface serves hosted, proxy and group index repositories the helm client reads"
     );
     assert_eq!(
         of("hf")["modes"],
