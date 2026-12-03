@@ -1,16 +1,19 @@
 //! The **helm classic** surface: `helm repo add` / `helm repo update` /
-//! `helm pull` against a hosted classic chart repository.
+//! `helm pull` against a hosted or proxy classic chart repository.
 //!
 //! Lives at `/helm/{repository}/...` and speaks the classic chart repository
-//! dialect: the client reads a derived `index.yaml` and downloads the chart
+//! dialect: the client reads an `index.yaml` and downloads the chart
 //! archives and their provenance files at the paths the index names. There
-//! is **no classic `helm push`**: the charts are published through Hodei's
+//! is **no classic `helm push`**: hosted charts are published through Hodei's
 //! publication API, a `PUT` of the `.tgz` (and its optional `.prov`) on this
 //! same surface, guarded by the same write gate as every other publication
-//! ([`crate::publication`]). Helm charts over OCI ride the `oci` surface and
-//! are a different dialect announced apart.
+//! ([`crate::publication`]). Proxy repositories refuse publication (`403` for
+//! unauthorized callers, `405` for authorized callers). Helm charts over OCI
+//! ride the `oci` surface and are a different dialect announced apart.
 //!
-//! The `index.yaml` is **derived, never stored**: each read walks the
+//! # Hosted
+//!
+//! The hosted `index.yaml` is **derived, never stored**: each read walks the
 //! committed chart assets, reads their `Chart.yaml` out of the archive in
 //! the CAS, and renders the document from what is actually there. An asset
 //! whose bytes cannot be read or parsed is skipped, never announced: a
@@ -25,6 +28,28 @@
 //! `sha256` of the chart it signs: the index's `digest` field and the
 //! provenance file the client verifies are two views of the same committed
 //! bytes.
+//!
+//! # Proxy
+//!
+//! A **proxy** classic chart repository mirrors an upstream `index.yaml` and
+//! its charts through the shared proxy engine ([`crate::resolution`],
+//! [`crate::proxy`]):
+//! - `index.yaml` is mutable metadata revalidated by TTL, parsed strictly
+//!   (malformed YAML fails closed with `502`), and filtered by the trusted
+//!   channel when active;
+//! - every chart URL in the upstream index is validated against the egress
+//!   allowlist / SSRF policy and cross-origin rules, then rewritten to a
+//!   proxy-relative path so the client always downloads from this proxy and
+//!   never directly from an upstream or external host;
+//! - `.tgz` archives are fetched on demand with `expect_digest` enforced
+//!   against the index entry's `sha256` before CAS commit (bytes pass through
+//!   byte-exact without recompression, preserving signatures), and `.tgz.prov`
+//!   files are fetched from the sibling upstream URL and verified against the
+//!   chart's index digest;
+//! - unknown paths not announced by the mirrored index are refused (`404`)
+//!   without contacting the upstream or serving unindexed cache entries.
+
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use axum::{
     body::Body,
@@ -33,8 +58,13 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use base64::Engine as _;
-use hodei_catalog::{PackageCoordinates, RepositoryDescriptor, RepositoryFormat};
+use hodei_catalog::{
+    PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode, UpstreamConfig,
+    origin_of,
+};
+use hodei_evidence::ContentDigest;
 use serde_json::json;
+use url::Url;
 
 use super::raw::{
     RawApiError, apply_cache_headers, apply_common_headers, the_admission_error, the_blob_error,
@@ -44,8 +74,10 @@ use super::raw::{
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
 use crate::handlers::{correlation_id, record_audit};
+use crate::proxy::egress::EgressDenied;
 use crate::publication::{ImmutableAssetPublication, publish_immutable_idempotent};
 use crate::raw::conditional;
+use crate::resolution::{ProxyServed, the_proxy_asset, the_proxy_asset_as_verified};
 
 /// The index document the classic client reads.
 const INDEX_PATH: &str = "index.yaml";
@@ -199,24 +231,47 @@ pub async fn handle(
     let reading = method == Method::GET || method == Method::HEAD;
     let writing = method == Method::PUT;
     let outcome = if rest == INDEX_PATH && reading {
-        read_index(
-            &state,
-            &context,
-            &repository,
-            method == Method::HEAD,
-            &correlation,
-        )
-        .await
+        if repository.mode == RepositoryMode::Proxy {
+            read_proxy_index(
+                &state,
+                &context,
+                &repository,
+                method == Method::HEAD,
+                &correlation,
+            )
+            .await
+        } else {
+            read_index(
+                &state,
+                &context,
+                &repository,
+                method == Method::HEAD,
+                &correlation,
+            )
+            .await
+        }
     } else if reading {
-        read_asset(
-            &state,
-            &context,
-            &repository,
-            rest.trim_end_matches('/'),
-            method == Method::HEAD,
-            &correlation,
-        )
-        .await
+        if repository.mode == RepositoryMode::Proxy {
+            read_proxy_asset(
+                &state,
+                &context,
+                &repository,
+                rest.trim_end_matches('/'),
+                method == Method::HEAD,
+                &correlation,
+            )
+            .await
+        } else {
+            read_asset(
+                &state,
+                &context,
+                &repository,
+                rest.trim_end_matches('/'),
+                method == Method::HEAD,
+                &correlation,
+            )
+            .await
+        }
     } else if writing {
         publish(
             &state,
@@ -412,6 +467,301 @@ async fn the_index_entries(
     // entry of a chart is its latest version.
     entries.sort_by(|left, right| compare_versions(&left.version, &right.version).reverse());
     Ok(entries)
+}
+
+// ---------------------------------------------------------------------------
+// Reads (proxy): mirror of upstream index.yaml and charts
+// ---------------------------------------------------------------------------
+
+/// The validated upstream index along with the proxy cache metadata it was
+/// resolved with.
+struct LoadedProxyIndex {
+    mirrored: MirroredIndex,
+    served: ProxyServed,
+}
+
+/// Fetches (or serves from cache / offline store) the upstream `index.yaml`,
+/// validates its YAML structure and chart URLs against the egress allowlist
+/// and SSRF policy, and filters entries by the repository's trusted channel.
+async fn load_proxy_index(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    correlation: &str,
+) -> Result<LoadedProxyIndex, Failure> {
+    let upstream = UpstreamConfig::of(&repository.config)
+        .map_err(|_| {
+            Failure::plain(
+                StatusCode::BAD_GATEWAY,
+                "the proxy configuration is invalid",
+            )
+        })?
+        .ok_or_else(|| Failure::plain(StatusCode::BAD_GATEWAY, "the proxy is not configured"))?;
+    let plane = state
+        .proxy_plane
+        .as_ref()
+        .ok_or(RawApiError::NotImplemented(
+            "this service has no egress for remote proxies",
+        ))?;
+    let served = the_proxy_asset(state, context, repository, INDEX_PATH, correlation).await?;
+    let store = the_content_store(state)?;
+    let raw = store
+        .get(&served.asset.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    let allowed = crate::trust::servable(state, context.account().as_str(), repository)
+        .await
+        .map_err(the_admission_error)?;
+    let mirrored = mirror_index(
+        raw.as_ref(),
+        &upstream,
+        &|url| plane.fetcher.check_destination(url),
+        allowed.as_ref(),
+    )
+    .map_err(|error| {
+        tracing::warn!(
+            target: "hodei_artifacts::helm_proxy",
+            repository = %repository.repo_key,
+            error = %error,
+            "the upstream helm index.yaml could not be mirrored"
+        );
+        Failure::plain(StatusCode::BAD_GATEWAY, error.to_string())
+    })?;
+    Ok(LoadedProxyIndex { mirrored, served })
+}
+
+/// `GET /helm/{repository}/index.yaml` on a proxy repository: mirrors the
+/// upstream index with validated, proxy-relative chart URLs, original digests
+/// preserved, and trusted-channel filtering applied.
+async fn read_proxy_index(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    crate::resolution::the_decision(state, context, crate::actions::download_asset(), repository)?;
+    let loaded = load_proxy_index(state, context, repository, correlation).await?;
+    let body = serde_yaml::to_string(&serde_yaml::Value::Mapping(loaded.mirrored.document))
+        .map_err(|_| {
+            Failure::plain(
+                StatusCode::BAD_GATEWAY,
+                "the mirrored helm index could not be serialized",
+            )
+        })?;
+    let digest = ContentDigest::of_bytes(body.as_bytes());
+    let etag = conditional::the_etag(&digest);
+    let length = body.len();
+    let mut response = body_response(
+        StatusCode::OK,
+        if head { Vec::new() } else { body.into_bytes() },
+        "application/x-yaml",
+        &etag,
+        correlation,
+    );
+    apply_cache_headers(
+        &mut response,
+        &Some((loaded.served.status, loaded.served.provenance)),
+    );
+    if head && let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    Ok(response)
+}
+
+/// `GET /helm/{repository}/{path}` on a proxy repository: a chart archive
+/// (`.tgz`) or its provenance file (`.tgz.prov`) announced by the mirrored
+/// `index.yaml`.
+///
+/// Unknown paths not present in the mirrored index are refused (`404`) without
+/// contacting the upstream or serving unindexed cache entries. Chart bytes are
+/// verified against the index's declared sha256 digest before CAS commit and
+/// served byte-for-byte without alteration so `helm pull --verify` continues
+/// to validate signatures.
+async fn read_proxy_asset(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    repository: &RepositoryDescriptor,
+    path: &str,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    crate::resolution::the_decision(state, context, crate::actions::download_asset(), repository)?;
+    let (chart_path, is_prov) = if let Some(stripped) = path.strip_suffix(".prov") {
+        if !is_chart_archive(stripped) {
+            return Err(RawApiError::NotFound.into());
+        }
+        (stripped, true)
+    } else if is_chart_archive(path) {
+        (path, false)
+    } else {
+        return Err(RawApiError::NotFound.into());
+    };
+
+    let loaded = load_proxy_index(state, context, repository, correlation).await?;
+    let chart = loaded
+        .mirrored
+        .charts
+        .get(chart_path)
+        .ok_or(RawApiError::NotFound)?;
+
+    // Trusted channel gate on the chart digest BEFORE touching upstream or
+    // serving cached/offline bytes: a revoked or ungranted digest is hidden
+    // (404) together with its sibling `.prov`.
+    let declared_digest = ContentDigest::sha256(&chart.digest);
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &declared_digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
+
+    if !is_prov {
+        let served = the_proxy_asset_as_verified(
+            state,
+            context.account().as_str(),
+            context.principal().subject().as_str(),
+            repository,
+            path,
+            Some(chart.upstream_url.clone()),
+            Some("application/x-tgz, application/octet-stream, */*;q=0.8"),
+            Some(&chart.digest),
+            false,
+            correlation,
+        )
+        .await?;
+        if served.asset.digest.value != chart.digest {
+            tracing::warn!(
+                target: "hodei_artifacts::helm_proxy",
+                repository = %repository.repo_key,
+                path = path,
+                declared = %chart.digest,
+                got = %served.asset.digest.value,
+                "the proxied helm chart does not match the digest declared by index.yaml"
+            );
+            return Err(Failure::plain(
+                StatusCode::BAD_GATEWAY,
+                "the upstream chart does not match the digest declared by index.yaml",
+            ));
+        }
+        crate::trust::admit(
+            state,
+            context.account().as_str(),
+            repository,
+            &served.asset.digest,
+        )
+        .await
+        .map_err(the_admission_error)?;
+
+        let etag = conditional::the_etag(&served.asset.digest);
+        let bytes = if head {
+            Vec::new()
+        } else {
+            let store = the_content_store(state)?;
+            store
+                .get(&served.asset.digest)
+                .await
+                .map_err(|error| the_blob_error(&error))?
+                .to_vec()
+        };
+        let length = if head {
+            served.asset.size_bytes as usize
+        } else {
+            bytes.len()
+        };
+        let mut response = body_response(
+            StatusCode::OK,
+            bytes,
+            "application/x-tgz",
+            &etag,
+            correlation,
+        );
+        apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+        if head && let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+            response.headers_mut().insert(header::CONTENT_LENGTH, value);
+        }
+        return Ok(response);
+    }
+
+    // Provenance file (`.tgz.prov`): fetched from the sibling upstream URL,
+    // validated against the egress allowlist, and verified to bind to the
+    // chart's index digest before serving.
+    let plane = state
+        .proxy_plane
+        .as_ref()
+        .ok_or(RawApiError::NotImplemented(
+            "this service has no egress for remote proxies",
+        ))?;
+    let prov_url = upstream_prov_url(&chart.upstream_url).ok_or_else(|| {
+        Failure::plain(
+            StatusCode::BAD_GATEWAY,
+            "the upstream provenance URL could not be derived",
+        )
+    })?;
+    if let Err(denied) = plane.fetcher.check_destination(&prov_url) {
+        tracing::warn!(
+            target: "hodei_artifacts::helm_proxy",
+            repository = %repository.repo_key,
+            path = path,
+            reason = %denied,
+            "the upstream provenance URL was refused by egress policy"
+        );
+        return Err(Failure::plain(
+            StatusCode::BAD_GATEWAY,
+            "the upstream provenance destination is not allowed",
+        ));
+    }
+    let served = the_proxy_asset_as_verified(
+        state,
+        context.account().as_str(),
+        context.principal().subject().as_str(),
+        repository,
+        path,
+        Some(prov_url),
+        Some("text/plain, application/octet-stream, */*;q=0.8"),
+        None,
+        false,
+        correlation,
+    )
+    .await?;
+    let store = the_content_store(state)?;
+    let prov_bytes = store
+        .get(&served.asset.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?
+        .to_vec();
+    let checksum = the_prov_checksum(&prov_bytes, &chart.chart_file);
+    if checksum.as_deref() != Some(chart.digest.as_str()) {
+        tracing::warn!(
+            target: "hodei_artifacts::helm_proxy",
+            repository = %repository.repo_key,
+            path = path,
+            declared = %chart.digest,
+            got = ?checksum,
+            "the upstream provenance checksum does not match the chart index digest"
+        );
+        return Err(Failure::plain(
+            StatusCode::BAD_GATEWAY,
+            "the upstream provenance checksum does not match the chart index digest",
+        ));
+    }
+
+    let etag = conditional::the_etag(&served.asset.digest);
+    let length = prov_bytes.len();
+    let mut response = body_response(
+        StatusCode::OK,
+        if head { Vec::new() } else { prov_bytes },
+        "text/plain",
+        &etag,
+        correlation,
+    );
+    apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+    if head && let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    Ok(response)
 }
 
 // ---------------------------------------------------------------------------
@@ -1110,6 +1460,357 @@ fn compare_versions(left: &str, right: &str) -> std::cmp::Ordering {
         (Err(_), Ok(_)) => std::cmp::Ordering::Less,
         (Err(_), Err(_)) => left.cmp(right),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Proxy index mirror: pure URL/digest validation and rewriting
+// ---------------------------------------------------------------------------
+
+/// One chart version entry admitted into the mirrored proxy index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirroredChart {
+    /// Chart name from the upstream index entry.
+    pub name: String,
+    /// Chart version from the upstream index entry.
+    pub version: String,
+    /// Lowercase 64-hex sha256 digest declared by the upstream index entry.
+    pub digest: String,
+    /// Proxy-relative path written into the rewritten `index.yaml`
+    /// (e.g. `charts/demo-0.1.0.tgz`).
+    pub proxy_path: String,
+    /// Archive basename (e.g. `demo-0.1.0.tgz`), matched against `.prov` `files:`.
+    pub chart_file: String,
+    /// Validated upstream URL from which this proxy fetches the chart bytes.
+    pub upstream_url: Url,
+}
+
+/// A mirrored upstream `index.yaml`, rewritten so every chart downloads through
+/// the proxy and indexed by proxy-relative path for on-demand resolution.
+#[derive(Debug, Clone)]
+pub struct MirroredIndex {
+    /// The rewritten YAML document ready to serve to `helm`.
+    pub document: serde_yaml::Mapping,
+    /// Admitted charts keyed by `proxy_path`.
+    pub charts: BTreeMap<String, MirroredChart>,
+}
+
+/// Why an upstream `index.yaml` could not be mirrored (fail closed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IndexMirrorError {
+    /// The upstream index document is malformed or missing mandatory structure.
+    Malformed(&'static str),
+}
+
+impl std::fmt::Display for IndexMirrorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Malformed(reason) => f.write_str(reason),
+        }
+    }
+}
+
+/// Normalizes an index entry's `digest` field to lowercase 64-hex sha256.
+///
+/// Accepts bare 64-hex (standard `helm repo index`) or `sha256:<64-hex>`.
+/// Anything else is rejected so unverified bytes can never be admitted.
+pub fn normalize_index_digest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let hex = match trimmed.split_once(':') {
+        Some((alg, rest)) if alg.eq_ignore_ascii_case("sha256") => rest.trim(),
+        Some(_) => return None,
+        None => trimmed,
+    };
+    if hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(hex.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// Derives the sibling `.prov` URL for a validated upstream chart URL.
+pub fn upstream_prov_url(chart_url: &Url) -> Option<Url> {
+    let mut url = chart_url.clone();
+    url.set_fragment(None);
+    let path = format!("{}.prov", url.path());
+    url.set_path(&path);
+    Some(url)
+}
+
+/// Picks a safe proxy-relative path for a chart whose upstream URL is not a
+/// clean relative path under `upstream.base`, preserving the archive basename
+/// so `helm pull --verify` finds it in `.prov`.
+fn assign_proxy_path(
+    target: &Url,
+    name: &str,
+    version: &str,
+    taken_paths: &BTreeSet<String>,
+) -> Option<String> {
+    let basename = target
+        .path()
+        .rsplit('/')
+        .next()
+        .filter(|seg| !seg.is_empty() && valid_asset_path(seg) && is_chart_archive(seg))
+        .map(str::to_string)
+        .unwrap_or_else(|| chart_file_name(name, version));
+    let primary = format!("charts/{basename}");
+    if valid_asset_path(&primary) && !taken_paths.contains(&primary) {
+        return Some(primary);
+    }
+    let disambiguated = format!("charts/{name}/{version}/{basename}");
+    if valid_asset_path(&disambiguated) && !taken_paths.contains(&disambiguated) {
+        return Some(disambiguated);
+    }
+    None
+}
+
+/// Validates a single raw chart URL from an upstream `index.yaml` against the
+/// upstream origin, cross-origin decision, path-traversal rules, and service
+/// egress allowlist / SSRF policy, returning `(validated_upstream_url, proxy_relative_path)`.
+pub fn resolve_chart_url<F>(
+    raw_url: &str,
+    name: &str,
+    version: &str,
+    upstream: &UpstreamConfig,
+    egress_check: &F,
+    taken_paths: &BTreeSet<String>,
+) -> Option<(Url, String)>
+where
+    F: Fn(&Url) -> Result<(), EgressDenied>,
+{
+    if raw_url.is_empty()
+        || raw_url.len() > 2048
+        || raw_url.contains('\\')
+        || raw_url.starts_with("//")
+        || raw_url
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return None;
+    }
+
+    if let Ok(target) = Url::parse(raw_url) {
+        if !matches!(target.scheme(), "http" | "https") {
+            return None;
+        }
+        if !target.username().is_empty() || target.password().is_some() {
+            return None;
+        }
+        if target.fragment().is_some() {
+            return None;
+        }
+        // Never downgrade an HTTPS upstream to plaintext HTTP.
+        if upstream.base.scheme() == "https" && target.scheme() != "https" {
+            return None;
+        }
+        let same_origin = origin_of(&target) == upstream.origin();
+        // Nothing leaves the mirror's origin without an explicit cross-origin decision.
+        if !same_origin && !upstream.cross_origin_redirects {
+            return None;
+        }
+        egress_check(&target).ok()?;
+
+        if same_origin
+            && target.query().is_none()
+            && let Some(rel) = target.path().strip_prefix(upstream.base.path())
+            && valid_asset_path(rel)
+            && is_chart_archive(rel)
+            && !taken_paths.contains(rel)
+        {
+            let proxy_path = rel.to_string();
+            return Some((target, proxy_path));
+        }
+        let proxy_path = assign_proxy_path(&target, name, version, taken_paths)?;
+        return Some((target, proxy_path));
+    }
+
+    // Relative URL: refuse traversal segments (`..`) before joining.
+    let path_part = raw_url.split(['?', '#']).next().unwrap_or("");
+    if path_part.split('/').any(|segment| segment == "..") {
+        return None;
+    }
+    let target = upstream.base.join(raw_url).ok()?;
+    if target.fragment().is_some() {
+        return None;
+    }
+    if origin_of(&target) != upstream.origin() {
+        return None;
+    }
+    let rel = target.path().strip_prefix(upstream.base.path())?;
+    egress_check(&target).ok()?;
+    if !valid_asset_path(rel) || !is_chart_archive(rel) {
+        return None;
+    }
+    if !taken_paths.contains(rel) {
+        let proxy_path = rel.to_string();
+        return Some((target, proxy_path));
+    }
+    let proxy_path = assign_proxy_path(&target, name, version, taken_paths)?;
+    Some((target, proxy_path))
+}
+
+/// Parses, validates, filters, and rewrites an upstream Helm `index.yaml`.
+///
+/// - Structural YAML violations fail closed (`IndexMirrorError::Malformed`).
+/// - Entries without a valid sha256 digest or without any URL admitted by the
+///   egress allowlist / SSRF / cross-origin policy are omitted (never exposed
+///   to clients and never fetched).
+/// - When `allowed_digests` is `Some` (trusted channel), entries whose digest
+///   has no active grant are hidden.
+/// - Every admitted entry keeps its original metadata and `digest`, with `urls`
+///   rewritten to a single proxy-relative path so clients always download
+///   through Hodei.
+pub fn mirror_index<F>(
+    raw: &[u8],
+    upstream: &UpstreamConfig,
+    egress_check: &F,
+    allowed_digests: Option<&HashSet<String>>,
+) -> Result<MirroredIndex, IndexMirrorError>
+where
+    F: Fn(&Url) -> Result<(), EgressDenied>,
+{
+    use serde_yaml::Value as Yaml;
+
+    if raw.is_empty() {
+        return Err(IndexMirrorError::Malformed(
+            "the upstream index.yaml is empty",
+        ));
+    }
+    let parsed: Yaml = serde_yaml::from_slice(raw)
+        .map_err(|_| IndexMirrorError::Malformed("the upstream index.yaml is not valid YAML"))?;
+    let root = parsed.as_mapping().ok_or(IndexMirrorError::Malformed(
+        "the upstream index.yaml root must be a YAML mapping",
+    ))?;
+
+    let api_version = root
+        .get(Yaml::from("apiVersion"))
+        .and_then(Yaml::as_str)
+        .filter(|value| !value.is_empty())
+        .ok_or(IndexMirrorError::Malformed(
+            "the upstream index.yaml is missing apiVersion",
+        ))?;
+    let _ = api_version;
+
+    let raw_entries = root
+        .get(Yaml::from("entries"))
+        .and_then(Yaml::as_mapping)
+        .ok_or(IndexMirrorError::Malformed(
+            "the upstream index.yaml is missing an entries mapping",
+        ))?;
+
+    let mut mirrored_entries = serde_yaml::Mapping::new();
+    let mut charts: BTreeMap<String, MirroredChart> = BTreeMap::new();
+    let mut taken_paths: BTreeSet<String> = BTreeSet::new();
+
+    for (chart_key, versions_val) in raw_entries {
+        let chart_name_key = chart_key.as_str().filter(|name| !name.is_empty()).ok_or(
+            IndexMirrorError::Malformed("an entry key in upstream index.yaml is not a chart name"),
+        )?;
+        let versions = versions_val
+            .as_sequence()
+            .ok_or(IndexMirrorError::Malformed(
+                "chart versions in upstream index.yaml must be a sequence",
+            ))?;
+
+        let mut kept_versions = Vec::new();
+        for entry_val in versions {
+            let entry_map = entry_val.as_mapping().ok_or(IndexMirrorError::Malformed(
+                "a chart entry in upstream index.yaml must be a mapping",
+            ))?;
+            let name = entry_map
+                .get(Yaml::from("name"))
+                .and_then(Yaml::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or(IndexMirrorError::Malformed(
+                    "a chart entry in upstream index.yaml is missing name",
+                ))?;
+            let version = entry_map
+                .get(Yaml::from("version"))
+                .and_then(Yaml::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or(IndexMirrorError::Malformed(
+                    "a chart entry in upstream index.yaml is missing version",
+                ))?;
+
+            let digest_val = entry_map.get(Yaml::from("digest"));
+            let Some(digest) = digest_val
+                .and_then(Yaml::as_str)
+                .and_then(normalize_index_digest)
+            else {
+                tracing::warn!(
+                    target: "hodei_artifacts::helm_proxy",
+                    chart = name,
+                    version = version,
+                    "omitting upstream helm chart entry without a valid sha256 digest"
+                );
+                continue;
+            };
+
+            if let Some(allowed) = allowed_digests
+                && !allowed.contains(&digest)
+            {
+                continue;
+            }
+
+            let raw_urls = entry_map
+                .get(Yaml::from("urls"))
+                .and_then(Yaml::as_sequence)
+                .ok_or(IndexMirrorError::Malformed(
+                    "a chart entry in upstream index.yaml is missing urls",
+                ))?;
+            let mut chosen: Option<(Url, String)> = None;
+            for url_val in raw_urls {
+                let raw_url = url_val.as_str().ok_or(IndexMirrorError::Malformed(
+                    "a chart url in upstream index.yaml is not a string",
+                ))?;
+                if let Some(resolved) =
+                    resolve_chart_url(raw_url, name, version, upstream, egress_check, &taken_paths)
+                {
+                    chosen = Some(resolved);
+                    break;
+                }
+            }
+            let Some((upstream_url, proxy_path)) = chosen else {
+                tracing::warn!(
+                    target: "hodei_artifacts::helm_proxy",
+                    chart = name,
+                    version = version,
+                    "omitting upstream helm chart entry: no URL admitted by egress/mirror policy"
+                );
+                continue;
+            };
+
+            let chart_file = proxy_path
+                .rsplit('/')
+                .next()
+                .unwrap_or(&proxy_path)
+                .to_string();
+            taken_paths.insert(proxy_path.clone());
+            charts.insert(
+                proxy_path.clone(),
+                MirroredChart {
+                    name: name.to_string(),
+                    version: version.to_string(),
+                    digest: digest.clone(),
+                    proxy_path: proxy_path.clone(),
+                    chart_file,
+                    upstream_url,
+                },
+            );
+
+            let mut rewritten = entry_map.clone();
+            rewritten.insert(Yaml::from("digest"), Yaml::from(digest));
+            rewritten.insert(Yaml::from("urls"), Yaml::from(vec![Yaml::from(proxy_path)]));
+            kept_versions.push(Yaml::Mapping(rewritten));
+        }
+
+        if !kept_versions.is_empty() {
+            mirrored_entries.insert(Yaml::from(chart_name_key), Yaml::Sequence(kept_versions));
+        }
+    }
+
+    let mut document = root.clone();
+    document.insert(Yaml::from("entries"), Yaml::Mapping(mirrored_entries));
+    Ok(MirroredIndex { document, charts })
 }
 
 // ---------------------------------------------------------------------------
@@ -1994,5 +2695,327 @@ mod tests {
             std::cmp::Ordering::Greater
         );
         assert_eq!(compare_versions("abc", "abd"), std::cmp::Ordering::Less);
+    }
+
+    // -----------------------------------------------------------------------
+    // Proxy index mirror unit tests
+    // -----------------------------------------------------------------------
+
+    fn test_upstream(url: &str, cross_origin: bool) -> UpstreamConfig {
+        UpstreamConfig::parse(&serde_json::json!({
+            "id": "helm-up",
+            "url": url,
+            "scopes": ["/"],
+            "redirects": { "max": 3, "cross_origin": cross_origin }
+        }))
+        .expect("valid test upstream")
+    }
+
+    fn test_policy(specs: &[&str]) -> crate::proxy::egress::EgressPolicy {
+        let hosts = specs
+            .iter()
+            .map(|spec| crate::proxy::egress::AllowedHost::from_spec(spec).expect("valid host"))
+            .collect();
+        crate::proxy::egress::EgressPolicy::new(hosts).expect("valid egress policy")
+    }
+
+    #[test]
+    fn normalize_index_digest_accepts_sha256_and_rejects_garbage() {
+        let upper = "AA".repeat(32);
+        let lower = "aa".repeat(32);
+        assert_eq!(normalize_index_digest(&upper), Some(lower.clone()));
+        assert_eq!(
+            normalize_index_digest(&format!("sha256:{upper}")),
+            Some(lower.clone())
+        );
+        assert_eq!(
+            normalize_index_digest(&format!("SHA256:{lower}")),
+            Some(lower)
+        );
+        assert_eq!(normalize_index_digest(""), None);
+        assert_eq!(normalize_index_digest("deadbeef"), None);
+        assert_eq!(
+            normalize_index_digest(&format!("md5:{}", "aa".repeat(16))),
+            None
+        );
+        assert_eq!(normalize_index_digest(&"zz".repeat(32)), None);
+    }
+
+    #[test]
+    fn mirror_index_rewrites_relative_and_allowed_absolute_urls_to_proxy_relative() {
+        let upstream = test_upstream("https://charts.example.com/repo/", true);
+        let policy = test_policy(&["charts.example.com", "cdn.example.com"]);
+        let d1 = "11".repeat(32);
+        let d2 = "22".repeat(32);
+        let d3 = "33".repeat(32);
+        let raw = format!(
+            r#"apiVersion: v1
+generated: "2026-12-02T00:00:00Z"
+entries:
+  relchart:
+    - apiVersion: v2
+      name: relchart
+      version: 0.1.0
+      description: Relative chart
+      digest: "{d1}"
+      urls:
+        - ./charts/relchart-0.1.0.tgz
+  sameorigin:
+    - apiVersion: v2
+      name: sameorigin
+      version: 1.0.0
+      digest: "{d2}"
+      urls:
+        - https://charts.example.com/repo/charts/sameorigin-1.0.0.tgz
+  cdnchart:
+    - apiVersion: v2
+      name: cdnchart
+      version: 2.0.0
+      digest: "{d3}"
+      urls:
+        - https://cdn.example.com/releases/v2/cdnchart-2.0.0.tgz
+"#
+        );
+
+        let mirrored = mirror_index(
+            raw.as_bytes(),
+            &upstream,
+            &|url| policy.check_url(url).map(|_| ()),
+            None,
+        )
+        .expect("valid index mirrors");
+
+        assert_eq!(mirrored.charts.len(), 3);
+
+        let rel = &mirrored.charts["charts/relchart-0.1.0.tgz"];
+        assert_eq!(
+            rel.upstream_url.as_str(),
+            "https://charts.example.com/repo/charts/relchart-0.1.0.tgz"
+        );
+        assert_eq!(rel.digest, d1);
+        assert_eq!(rel.chart_file, "relchart-0.1.0.tgz");
+
+        let same = &mirrored.charts["charts/sameorigin-1.0.0.tgz"];
+        assert_eq!(
+            same.upstream_url.as_str(),
+            "https://charts.example.com/repo/charts/sameorigin-1.0.0.tgz"
+        );
+        assert_eq!(same.digest, d2);
+
+        let cdn = &mirrored.charts["charts/cdnchart-2.0.0.tgz"];
+        assert_eq!(
+            cdn.upstream_url.as_str(),
+            "https://cdn.example.com/releases/v2/cdnchart-2.0.0.tgz"
+        );
+        assert_eq!(cdn.digest, d3);
+        assert_eq!(cdn.chart_file, "cdnchart-2.0.0.tgz");
+
+        // The rendered YAML must carry ONLY proxy-relative URLs so the client
+        // never bypasses Hodei, while preserving metadata and digests.
+        let yaml = serde_yaml::to_string(&serde_yaml::Value::Mapping(mirrored.document))
+            .expect("serializes");
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("parses");
+        assert_eq!(
+            parsed["entries"]["relchart"][0]["urls"][0],
+            serde_yaml::Value::from("charts/relchart-0.1.0.tgz")
+        );
+        assert_eq!(
+            parsed["entries"]["relchart"][0]["description"],
+            serde_yaml::Value::from("Relative chart")
+        );
+        assert_eq!(
+            parsed["entries"]["sameorigin"][0]["urls"][0],
+            serde_yaml::Value::from("charts/sameorigin-1.0.0.tgz")
+        );
+        assert_eq!(
+            parsed["entries"]["cdnchart"][0]["urls"][0],
+            serde_yaml::Value::from("charts/cdnchart-2.0.0.tgz")
+        );
+        assert!(!yaml.contains("cdn.example.com"));
+        assert!(!yaml.contains("charts.example.com"));
+    }
+
+    #[test]
+    fn mirror_index_blocks_ssrf_disallowed_hosts_traversal_and_unapproved_cross_origin() {
+        let upstream = test_upstream("https://charts.example.com/repo/", false);
+        let policy = test_policy(&["charts.example.com", "cdn.example.com"]);
+        let d = "aa".repeat(32);
+        let raw = format!(
+            r#"apiVersion: v1
+entries:
+  good:
+    - name: good
+      version: 1.0.0
+      digest: "{d}"
+      urls:
+        - charts/good-1.0.0.tgz
+  ssrf_metadata:
+    - name: ssrf_metadata
+      version: 1.0.0
+      digest: "{d}"
+      urls:
+        - http://169.254.169.254/latest/meta-data/evil-1.0.0.tgz
+  evil_host:
+    - name: evil_host
+      version: 1.0.0
+      digest: "{d}"
+      urls:
+        - https://evil.invalid/charts/evil-1.0.0.tgz
+  cross_origin_denied:
+    - name: cross_origin_denied
+      version: 1.0.0
+      digest: "{d}"
+      urls:
+        - https://cdn.example.com/charts/cdn-1.0.0.tgz
+  http_downgrade:
+    - name: http_downgrade
+      version: 1.0.0
+      digest: "{d}"
+      urls:
+        - http://charts.example.com/repo/charts/down-1.0.0.tgz
+  traversal:
+    - name: traversal
+      version: 1.0.0
+      digest: "{d}"
+      urls:
+        - ../../etc/secret-1.0.0.tgz
+  proto_relative:
+    - name: proto_relative
+      version: 1.0.0
+      digest: "{d}"
+      urls:
+        - //evil.invalid/charts/proto-1.0.0.tgz
+  creds_in_url:
+    - name: creds_in_url
+      version: 1.0.0
+      digest: "{d}"
+      urls:
+        - https://user:secret@charts.example.com/repo/charts/cred-1.0.0.tgz
+  file_scheme:
+    - name: file_scheme
+      version: 1.0.0
+      digest: "{d}"
+      urls:
+        - file:///etc/passwd.tgz
+  no_digest:
+    - name: no_digest
+      version: 1.0.0
+      urls:
+        - charts/nodigest-1.0.0.tgz
+"#
+        );
+
+        let mirrored = mirror_index(
+            raw.as_bytes(),
+            &upstream,
+            &|url| policy.check_url(url).map(|_| ()),
+            None,
+        )
+        .expect("mirrors valid entries and strips refused ones");
+
+        assert_eq!(mirrored.charts.len(), 1);
+        assert!(mirrored.charts.contains_key("charts/good-1.0.0.tgz"));
+        let entries = mirrored.document[&serde_yaml::Value::from("entries")]
+            .as_mapping()
+            .expect("entries map");
+        assert_eq!(entries.len(), 1);
+        assert!(entries.contains_key(serde_yaml::Value::from("good")));
+    }
+
+    #[test]
+    fn mirror_index_fails_closed_on_malformed_yaml_and_missing_structure() {
+        let upstream = test_upstream("https://charts.example.com/repo/", false);
+        let policy = test_policy(&["charts.example.com"]);
+        let check = |url: &Url| policy.check_url(url).map(|_| ());
+
+        for bad in [
+            b"".as_slice(),
+            b":::not-yaml\t[".as_slice(),
+            b"- list-not-map\n".as_slice(),
+            b"entries: {}\n".as_slice(),
+            b"apiVersion: v1\n".as_slice(),
+            b"apiVersion: v1\nentries: not-a-map\n".as_slice(),
+            b"apiVersion: v1\nentries:\n  demo: not-a-list\n".as_slice(),
+            b"apiVersion: v1\nentries:\n  demo:\n    - version: 1.0.0\n".as_slice(),
+            b"apiVersion: v1\nentries:\n  demo:\n    - name: demo\n      version: 1.0.0\n      digest: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n".as_slice(),
+        ] {
+            assert!(
+                mirror_index(bad, &upstream, &check, None).is_err(),
+                "malformed index must fail closed: {:?}",
+                String::from_utf8_lossy(bad)
+            );
+        }
+    }
+
+    #[test]
+    fn mirror_index_hides_ungranted_digests_on_trusted_channel() {
+        let upstream = test_upstream("https://charts.example.com/repo/", false);
+        let policy = test_policy(&["charts.example.com"]);
+        let d_allowed = "aa".repeat(32);
+        let d_hidden = "bb".repeat(32);
+        let raw = format!(
+            r#"apiVersion: v1
+entries:
+  demo:
+    - name: demo
+      version: 1.0.0
+      digest: "{d_allowed}"
+      urls:
+        - charts/demo-1.0.0.tgz
+    - name: demo
+      version: 2.0.0
+      digest: "{d_hidden}"
+      urls:
+        - charts/demo-2.0.0.tgz
+  hidden_chart:
+    - name: hidden_chart
+      version: 0.1.0
+      digest: "{d_hidden}"
+      urls:
+        - charts/hidden_chart-0.1.0.tgz
+"#
+        );
+
+        let allowed: HashSet<String> = [d_allowed.clone()].into_iter().collect();
+        let mirrored = mirror_index(
+            raw.as_bytes(),
+            &upstream,
+            &|url| policy.check_url(url).map(|_| ()),
+            Some(&allowed),
+        )
+        .expect("trusted mirror succeeds");
+
+        assert_eq!(mirrored.charts.len(), 1);
+        assert!(mirrored.charts.contains_key("charts/demo-1.0.0.tgz"));
+        assert!(!mirrored.charts.contains_key("charts/demo-2.0.0.tgz"));
+        assert!(
+            !mirrored
+                .charts
+                .contains_key("charts/hidden_chart-0.1.0.tgz")
+        );
+
+        let entries = mirrored.document[&serde_yaml::Value::from("entries")]
+            .as_mapping()
+            .expect("entries map");
+        assert!(entries.contains_key(serde_yaml::Value::from("demo")));
+        assert!(!entries.contains_key(serde_yaml::Value::from("hidden_chart")));
+        let demo_versions = entries[&serde_yaml::Value::from("demo")]
+            .as_sequence()
+            .expect("demo versions");
+        assert_eq!(demo_versions.len(), 1);
+        assert_eq!(
+            demo_versions[0]["version"],
+            serde_yaml::Value::from("1.0.0")
+        );
+    }
+
+    #[test]
+    fn upstream_prov_url_appends_prov_suffix_to_path() {
+        let chart = Url::parse("https://cdn.example.com/releases/demo-0.1.0.tgz").expect("url");
+        let prov = upstream_prov_url(&chart).expect("prov url");
+        assert_eq!(
+            prov.as_str(),
+            "https://cdn.example.com/releases/demo-0.1.0.tgz.prov"
+        );
     }
 }

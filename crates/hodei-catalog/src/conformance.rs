@@ -302,6 +302,7 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Conan, RepositoryMode::Hosted) => &["hsp159_conan_client"],
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
         (RepositoryFormat::Helm, RepositoryMode::Hosted) => &["hsp364_helm_client"],
+        (RepositoryFormat::Helm, RepositoryMode::Proxy) => &["hsp365_helm_proxy"],
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
         }
@@ -576,6 +577,12 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "helm",
             modality: "hosted",
         }],
+        (Helm, Proxy) => &[ConformanceCase {
+            suite: "hsp365_helm_proxy",
+            case: "the_helm_client_updates_pulls_verifies_and_uses_offline_cache_through_proxy",
+            client: "helm",
+            modality: "proxy",
+        }],
         (Terraform, Hosted) => &[ConformanceCase {
             suite: "hsp158_terraform_modules_client",
             case: "the_terraform_client_inits_a_private_module",
@@ -682,8 +689,11 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         (RepositoryFormat::Helm, RepositoryMode::Hosted) => {
             "classic chart repository: the index.yaml is derived from the committed assets and the charts are published through Hodei's API (there is no classic helm push); Helm OCI rides the oci surface"
         }
-        (RepositoryFormat::Helm, RepositoryMode::Proxy | RepositoryMode::Group) => {
-            "helm serves hosted only; proxy and group wait for real-client validation"
+        (RepositoryFormat::Helm, RepositoryMode::Proxy) => {
+            "classic chart repository proxy: mirrors upstream index.yaml with allowlisted/SSRF-checked URLs, verifies chart digests and .prov byte-for-byte, refuses publication, and serves offline cache; hosted classic also exists on /helm/ and Helm OCI rides the oci surface"
+        }
+        (RepositoryFormat::Helm, RepositoryMode::Group) => {
+            "helm serves hosted and proxy; group waits for real-client validation"
         }
         _ => "",
     }

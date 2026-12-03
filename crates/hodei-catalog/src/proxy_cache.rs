@@ -309,6 +309,16 @@ impl CachePolicy {
                     CacheKind::Metadata
                 }
             }
+            RepositoryFormat::Helm => {
+                // Chart archives (`.tgz`) and their provenance files
+                // (`.tgz.prov`) are immutable content identified by digest;
+                // `index.yaml` is mutable repository metadata revalidated by TTL.
+                if asset_path.ends_with(".tgz") || asset_path.ends_with(".tgz.prov") {
+                    CacheKind::Content
+                } else {
+                    CacheKind::Metadata
+                }
+            }
             _ => self.kind_of(asset_path),
         }
     }
@@ -635,6 +645,21 @@ mod tests {
         );
         assert_eq!(
             policy.kind_in(RepositoryFormat::Raw, "lodash"),
+            CacheKind::Content
+        );
+    }
+
+    #[test]
+    fn helm_charts_and_provenance_are_content_and_index_is_metadata() {
+        let policy = CachePolicy::default();
+        let helm = RepositoryFormat::Helm;
+        assert_eq!(policy.kind_in(helm, "index.yaml"), CacheKind::Metadata);
+        assert_eq!(
+            policy.kind_in(helm, "charts/demo-0.1.0.tgz"),
+            CacheKind::Content
+        );
+        assert_eq!(
+            policy.kind_in(helm, "charts/demo-0.1.0.tgz.prov"),
             CacheKind::Content
         );
     }

@@ -1065,13 +1065,17 @@ fn ac2_helm_pull_oci_chart_through_proxy_and_group() {
         Scope::Product,
         Expectation::Succeeds,
         || {
-            // The classic Helm (index.yaml) hosted adapter exists since HSP-364;
-            // Helm OCI keeps riding `oci`, whose proxy and group are the cells
-            // this lab exercises. The classic surface refuses proxy and group.
+            // The classic Helm (index.yaml) hosted (HSP-364) and proxy (HSP-365)
+            // adapters exist on `/helm/`; Helm OCI keeps riding `oci`, whose
+            // proxy and group are the cells this lab exercises. The classic
+            // surface refuses group.
             assert!(
                 hodei_catalog::RepositoryFormat::Helm.serves_modes()
-                    == [hodei_catalog::RepositoryMode::Hosted],
-                "RepositoryFormat::Helm serves hosted only: proxy and group stay refused"
+                    == [
+                        hodei_catalog::RepositoryMode::Hosted,
+                        hodei_catalog::RepositoryMode::Proxy,
+                    ],
+                "RepositoryFormat::Helm serves hosted and proxy: group stays refused"
             );
 
             let deployment = Deployment::new();

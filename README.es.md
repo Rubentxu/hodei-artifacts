@@ -75,7 +75,7 @@ Derivada de [`RepositoryFormat::served()`](crates/hodei-catalog/src/model.rs), [
 | `terraform` | Sí | Sí | No | `/terraform/{repo}/...` |
 | `conan` | Sí | No | No | `/conan/{repo}/...` |
 | `galaxy` | Sí | No | No | `/galaxy/{repo}/...` |
-| `helm` | Sí | No | No | `/helm/{repo}/...` `index.yaml` clasico; charts publicados por `PUT /helm/{repo}/...` (no hay `helm push` clasico); Helm OCI sigue sobre `oci` (`/v2/`) |
+| `helm` | Sí | Sí | No | `/helm/{repo}/...` `index.yaml` clásico (hosted derivado por `PUT /helm/{repo}/...` y proxy espejo con verificación de egress/digest/.prov y caché offline; sin `helm push` clásico); Helm OCI sigue sobre `oci` (`/v2/`) |
 
 ---
 
