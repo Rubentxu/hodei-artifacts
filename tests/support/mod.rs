@@ -998,6 +998,8 @@ impl Deployment {
             .status()
             .map(|status| status.success())
             .unwrap_or(false)
+    }
+
     /// Creates **hf proxy** repositories of the first account: the key and
     /// its `config_settings.proxy` (the upstream and its cache).
     ///

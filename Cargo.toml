@@ -179,10 +179,6 @@ pkg-fmt = "tgz"
 
 
 [dependencies]
-# El YAML se lee en el servicio y en las pruebas: la proyeccion del
-# manifiesto Aqua curado parsea el YAML del catalogo, y el contrato de
-# OpenAPI se compara con lo que la ruta sirve.
-serde_yaml = "0.9"
 kernel = { path = "crates/kernel" }
 hodei-iam = { path = "crates/hodei-iam", default-features = false }
 hodei-policies = { path = "crates/hodei-policies" }

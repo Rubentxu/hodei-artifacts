@@ -204,6 +204,11 @@ impl RepositoryFormat {
     ///   is pinned to the commit it resolves to. The seeded read-only hub
     ///   is **not** a modality: there is no API ingestion, so the seeded
     ///   repository is provisioned by the operator and not created.
+    /// - `apm` (the APM Registry HTTP API v1 dialect, experimental) serves
+    ///   `hosted`: the native client publishes the immutable package and
+    ///   installs what the registry stores. `proxy` and `group` are refused
+    ///   until the upstream dialect and the composed resolution are proven
+    ///   with a real client.
     ///
     /// Note that whether a served modality is accredited with a real native
     /// client or only by protocol-level suites is tracked separately in
@@ -281,6 +286,18 @@ impl RepositoryFormat {
             // API ingestion, so the seeded repository is provisioned by
             // the operator and not created through the API.
             RepositoryFormat::Hf => &[RepositoryMode::Proxy],
+            // Helm serves the hosted one and the proxy one: the hosted
+            // index is derived from the committed assets and the proxy
+            // mirrors an upstream index.yaml with digest and .prov
+            // verification. The group needs a composed resolution proven,
+            // before it can be promised.
+            RepositoryFormat::Helm => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
+            // APM serves the hosted one: the client publishes with the
+            // PUT of the registry API and installs what the registry
+            // stores. Neither proxy nor group is served: the upstream
+            // dialect and the composed resolution have not been proven
+            // with a real client.
+            RepositoryFormat::Apm => &[RepositoryMode::Hosted],
         }
     }
 
@@ -343,9 +360,24 @@ impl RepositoryFormat {
             (RepositoryFormat::Terraform, RepositoryMode::Proxy) => {
                 "terraform-provider-network-mirror"
             }
-            RepositoryFormat::Helm,
-            RepositoryFormat::Apm,
-            RepositoryFormat::Hf,
+            (RepositoryFormat::Conan, RepositoryMode::Hosted | RepositoryMode::Proxy) => "conan-v2",
+            // The dialect is the collections API v3 in both modalities:
+            // the proxy speaks the same v3 collections the hosted one
+            // speaks. The legacy roles API is not served in any of them.
+            (RepositoryFormat::Galaxy, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
+                "ansible-galaxy-v3"
+            }
+            // The hosted cell speaks the APM Registry HTTP API v1, the
+            // name the client fixes; the modalities that are not
+            // declarable answer above with the same name, as what is
+            // experimental.
+            (RepositoryFormat::Apm, RepositoryMode::Hosted) => "apm-registry",
+            (RepositoryFormat::Helm, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
+                "helm-classic-index"
+            }
+            // The hub's read dialect, spoken against an upstream: the
+            // revision document and the resolve with relative redirects.
+            (RepositoryFormat::Hf, RepositoryMode::Proxy) => "hf-hub-proxy",
             _ => "unsupported",
         }
     }
@@ -371,24 +403,9 @@ impl RepositoryFormat {
             RepositoryFormat::Terraform,
             RepositoryFormat::Conan,
             RepositoryFormat::Galaxy,
-            (RepositoryFormat::Conan, RepositoryMode::Hosted | RepositoryMode::Proxy) => "conan-v2",
-            // The dialect is the collections API v3 in both modalities:
-            // the proxy speaks the same v3 collections the hosted one
-            // speaks. The legacy roles API is not served in any of them.
-            (RepositoryFormat::Galaxy, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
-                "ansible-galaxy-v3"
-            }
-            // The hosted cell speaks the APM Registry HTTP API v1, the
-            // name the client fixes; the modalities that are not
-            // declarable answer above with the same name, as what is
-            // experimental.
-            (RepositoryFormat::Apm, RepositoryMode::Hosted) => "apm-registry",
-            (RepositoryFormat::Helm, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
-                "helm-classic-index"
-            }
-            // The hub's read dialect, spoken against an upstream: the
-            // revision document and the resolve with relative redirects.
-            (RepositoryFormat::Hf, RepositoryMode::Proxy) => "hf-hub-proxy",
+            RepositoryFormat::Helm,
+            RepositoryFormat::Apm,
+            RepositoryFormat::Hf,
         ]
     }
 
