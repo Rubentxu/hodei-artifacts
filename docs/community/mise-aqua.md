@@ -10,6 +10,11 @@ se fija en `mise.toml` y `mise.lock`; el checksum SHA-256 se descarga desde
 el sidecar de la release y lo verifica `mise`. La ruta de instalación no
 necesita resolver versiones mediante GitHub.
 
+La misma proyección sirve para una herramienta **de un tercer autor**: lo que
+cambia es el `name` —la identidad real del paquete— y de dónde vienen los
+bytes. La sección «Herramienta externa real» lo recorre con
+`rhysd/actionlint`.
+
 ## Publicar catálogo y release
 
 Se publica el registro estático en `aqua/registry.yaml` y la release bajo
@@ -169,6 +174,175 @@ Las reglas son estas:
 - El manifiesto está acotado a 1 MiB: por encima de ese tamaño se rechaza
   antes de leerlo y parsearlo.
 
+## Herramienta externa real: la proyección de `rhysd/actionlint`
+
+Las recetas de arriba usan una herramienta del proyecto. La proyección de una
+herramienta **de otro autor** tiene una diferencia que conviene ver: la receta
+del upstream no es una receta `type: http`.
+
+La receta de `rhysd/actionlint` en el registro Aqua público es de tipo
+`github_release`, y lleva la identidad de GitHub del proyecto:
+
+```yaml
+packages:
+  - type: github_release
+    repo_owner: rhysd
+    repo_name: actionlint
+    asset: actionlint_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+```
+
+Esa forma **no se proyecta**: `repo_owner` y `repo_name` son claves rechazadas
+en todos los niveles, y el manifiesto responde `404`. El motivo es el mismo
+que evita el resto de las fugas: con una identidad de GitHub el cliente
+pregunta a `api.github.com` por las versiones y descarga el artefacto de
+allí. Una receta así es una puerta de salida del despliegue.
+
+La proyección de una herramienta externa es entonces la receta `type: http` de
+esa misma herramienta, con **su identidad** —`rhysd/actionlint`—, y con el
+release servido por el repositorio Raw de la cuenta:
+
+```yaml
+packages:
+  - type: http
+    name: rhysd/actionlint
+    description: Static checker for GitHub Actions workflow files
+    url: "https://artifacts.example/repository/tools/mise/rhysd/actionlint/{{.Version}}/actionlint_{{.Version}}_linux_amd64.tar.gz"
+    files:
+      - name: actionlint
+        src: "actionlint"
+    supported_envs:
+      - linux
+      - amd64
+    checksum:
+      type: http
+      url: "https://artifacts.example/repository/tools/mise/rhysd/actionlint/{{.Version}}/actionlint_{{.Version}}_linux_amd64.tar.gz.sha256"
+      algorithm: sha256
+      file_format: regexp
+      pattern:
+        checksum: '^\b([A-Fa-f0-9]{64})\b'
+        file: '^\b[A-Fa-f0-9]{64}\b\s+(\S+)$'
+```
+
+Tres cosas de esa proyección conservan el origen:
+
+- **El nombre del asset es el del upstream.** `actionlint_{{.Version}}_linux_amd64.tar.gz`
+  es el nombre con el que el autor publicó su release —para la versión `1.7.12`,
+  `actionlint_1.7.12_linux_amd64.tar.gz`— y el mirror lo conserva. El
+  artefacto que sale de Hodei se llama como lo llamó el autor.
+- **El sidecar es la línea del upstream.** El autor publica junto al release
+  un `checksums.txt` con una línea por asset, en formato `sha256sum` —no un
+  sidecar por asset—. Esa línea, **tal cual**, es el sidecar del mirror:
+  `<digest>  <nombre>`. En producción lo escribe quien publica; en la UAT lo
+  materializa el fixture a partir del `checksums.txt` del upstream.
+- **El digest es el del upstream.** El digest que Hodei declara al publicar,
+  el que el sidecar enuncia y el que `mise.lock` fija son el mismo, y es el
+  que el autor publicó.
+
+El consumidor no cambia respecto a una herramienta propia: la versión se fija
+en `mise.toml`, `mise.lock` guarda la URL de Hodei y el digest, y una máquina
+limpia reinstala con `mise install --locked`.
+
+Una advertencia sobre el `mise.lock`: la receta `type: http` de este perfil
+tiene **una sola URL**, la del asset que se sirve. El cliente escribe una
+entrada por plataforma —`linux-x64`, `linux-arm64`, `macos-x64`,
+`windows-x64`…— y en todas ellas pone **la misma URL y el mismo digest**:
+son las claves de plataforma del cliente, no assets distintos verificados en
+cada plataforma. El único artefacto verificado es el del asset de la receta
+—`linux/amd64` en el ejemplo— y las demás entradas no acreditan nada sobre
+esos sistemas.
+
+La **ruta de discovery de versiones no se presupone**: no la hay. Una receta
+de este perfil no puede llevar la identidad de GitHub que el cliente necesita
+para preguntar a la API, y por eso `mise ls-remote aqua:rhysd/actionlint` no
+devuelve ninguna versión y dice por qué:
+
+```text
+mise WARN  aqua package rhysd/actionlint does not have repo_owner and/or repo_name.
+mise WARN  No versions found for aqua:rhysd/actionlint
+```
+
+Los mismos avisos aparecen durante `mise install` y durante `mise lock`, con
+la forma `failed to fetch version tags`. **No son fallos**: son el cliente
+diciendo que no hay discovery que hacer, y la instalación continúa con la
+versión fijada.
+
+La versión fijada y el lockfile son la vía, y son suficientes: la instalación
+de este release real se ha ejecutado con la **caché del cliente vacía**.
+
+Lo que esa ejecución **demuestra**, con exactitud, es esto: al proceso `mise`
+se le impone un **proxy cerrado** (`127.0.0.1:9`), y el caso comprueba que
+**el cliente ni siquiera intenta usarlo** —la dirección del proxy no aparece
+en su salida—. Eso prueba que el camino de instalación no necesita una API
+externa; **no** es una prueba de ausencia de egreso, porque un cliente que
+ignorase las variables de proxy podría salir sin que el caso lo notara. La
+ejecución con **denegación por kernel** —un namespace de red sin salida,
+`unshare --net`, con el servicio, el guardián y el cliente dentro— sí es una
+prueba de ausencia de egreso, y se ha hecho como ejecución de laboratorio de
+este caso: **no** es una propiedad que el caso en el repositorio imponga por
+sí mismo. El fixture, por su parte, descarga los bytes del release del autor
+con red real (`curl` sin proxy impuesto); solo el proceso `mise` va con el
+proxy cerrado.
+
+Lo que esta proyección **no** hace: no sincroniza con el origen, no lo firma y
+no lo revalida por sí sola. La curación sigue siendo una **publicación manual
+en Raw**, y el origen se acredita porque el digest servido **coincide** con el
+que el autor publicó —eso lo comprueba la UAT, comparando los bytes con la
+lista de checksums del upstream en la ejecución que los descarga; en una
+ejecución cacheada, contra la lista cacheada junto a ellos—, no porque exista
+un registro de procedencia firmado. Quien publica decide, en cada release,
+qué bytes y qué digest se declaran; el gate de confianza y la inmutabilidad de
+las rutas son lo que impide cambiarlos después.
+
+La UAT que lo cubre es
+`a_real_external_tool_is_installed_locked_and_reinstalled_by_its_own_recipe`
+en `tests/raw_conformity_uat.rs`, con `mise` 2026.8.6 real —**la versión del
+cliente se comprueba, no se supone**: el caso falla si el `mise` instalado no
+es esa versión.
+
+Los bytes del release se toman **una vez** del upstream y se dejan en
+`target/uat/hsp377-aqua-upstream/` —o en el directorio que diga
+`HODEI_AQUA_UPSTREAM_DIR`— para las ejecuciones siguientes. En la ejecución
+que los descarga, el SHA-256 de los bytes se compara con el que el autor
+publicó antes de servirlos. En una ejecución que los toma **de la caché**, la
+comparación es contra la lista de checksums cacheada junto a ellos, y **no**
+contra el upstream de ese momento: la procedencia **no** queda revalidada
+contra el autor, y el informe de la UAT dice en cada ejecución si los bytes
+vinieron de la red o de la caché.
+
+### Cuándo la acreditación no se ejecuta
+
+La UAT necesita los bytes del release del upstream, y hay dos maneras de
+tenerlos: la **caché** de una ejecución anterior —`target/uat/hsp377-aqua-upstream/`,
+o el directorio que diga `HODEI_AQUA_UPSTREAM_DIR`— o la **red**. En un
+entorno sin red y sin caché sembrada, la acreditación **no se ejecuta**: no
+es un fallo del registro —la suite no falla— y tampoco es un caso verde.
+
+Lo que queda es un `NOT_RUN` con su razón, en los tres sitios donde se
+puede mirar:
+
+- el **informe del laboratorio** (`target/uat/raw-conformity-uat.json`)
+  cuenta `not_run: 7`, `green: false` y `complete: false`: un caso omitido
+  no es un caso verde;
+- el **informe de conformidad** (`target/uat/raw-conformity.md`) lleva la
+  fila de cada caso con `NOT RUN` y el motivo. Ese informe solo tiene dos
+  palabras —`PASS` y `FALLO`— y `FALLO` es su manera de decir *no
+  acreditado*: la fila dice que lo que pasó es que el caso **no corrió**;
+- la **salida** de la suite imprime la misma línea.
+
+Para ejercitarlo, siembra la caché:
+
+```sh
+mkdir -p target/uat/hsp377-aqua-upstream
+curl -fsSL -o target/uat/hsp377-aqua-upstream/actionlint_1.7.12_linux_amd64.tar.gz \
+  https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz
+curl -fsSL -o target/uat/hsp377-aqua-upstream/actionlint_1.7.12_checksums.txt \
+  https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_checksums.txt
+```
+
+Un directorio equivalente en `HODEI_AQUA_UPSTREAM_DIR` sirve igual. Con la
+caché sembrada —o con red— el caso corre entero y el informe del laboratorio
+vuelve a estar verde.
+
 ## Configurar mise
 
 Fija la raíz del registro —el directorio que contiene `registry.yaml`, no la
@@ -305,7 +479,17 @@ a escribirse**: es la forma que el cliente espera.
 - La proyección comprueba además que el sidecar **corresponde con el
   artefacto** por contenido: el digest que declara es el del tarball que se
   sirve a su lado. Un sidecar que describe otro fichero hace que su release
-  no se sirva, aunque el manifiesto se siga sirviendo.
+  no se sirva, aunque el manifiesto se siga sirviendo; y si ninguna release
+  de la receta es servible, la receta **sale del manifiesto proyectado** y el
+  cliente recibe un catálogo sin esa herramienta.
+- La curación es una **publicación manual en Raw**: no hay sincronización con
+  el origen, ni firma de origen, ni revalidación automática. El origen de un
+  release ajeno se acredita porque el digest servido **coincide** con el que
+  el autor publicó, y esa comprobación la hace quien publica —o la UAT—, no el
+  servicio. Hodei garantiza la **correspondencia** entre artefacto y sidecar,
+  y la **inmutabilidad** de lo publicado; no garantiza que el upstream siga
+  publicando lo mismo, ni que el digest publicado sea el que el upstream
+  publicaría hoy.
 - La proyección es una **allowlist de claves y una contención de URL**, no un
   filtro de palabras: una receta con una clave que el cliente no conoce hoy
   no se proyecta, y una URL escondida tres niveles dentro no llega al
