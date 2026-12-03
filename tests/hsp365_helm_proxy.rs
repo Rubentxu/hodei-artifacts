@@ -5,6 +5,7 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use hodei_catalog::{CatalogReader as _, CatalogWriter as _};
 use sha2::{Digest as _, Sha256};
 use support::lab::{Doc, Upstream};
 use support::{Curl, Deployment, FIRST_ACCOUNT};
@@ -418,5 +419,405 @@ fn the_helm_client_updates_pulls_verifies_and_uses_offline_cache_through_proxy()
         pulled.to_str().expect("pull destination path"),
     ])
     .expect("the cached mirror serves a verified pull while the upstream is offline");
+    support::stop(&mut service);
+}
+
+#[test]
+fn cached_helm_content_obeys_ttl_trust_revocation_and_offline() {
+    let deployment = Deployment::new();
+    let upstream = Upstream::start();
+    let chart = b"controlled chart bytes";
+    let digest = sha256(chart);
+    let chart_path = format!("charts/demo-{VERSION}.tgz");
+    upstream.put(
+        "index.yaml",
+        &the_index(&digest, &digest, &"0".repeat(64)),
+        Some("\"index-1\""),
+    );
+    upstream.put(&chart_path, chart, Some("\"chart-1\""));
+    let prov_path = format!("{chart_path}.prov");
+    let prov = format!(
+        "-----BEGIN PGP SIGNED MESSAGE-----\nfiles:\n  demo-{VERSION}.tgz: sha256:{digest}\n"
+    );
+    upstream.put(&prov_path, prov.as_bytes(), None);
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": REPOSITORY, "format": "helm",
+        "proxy": {
+            "upstream": { "id": "helm-fixture", "url": upstream.base(), "scopes": ["/"], "max_bytes": 4194304 },
+            "cache": { "ttl": { "metadata_secs": 0, "content_secs": 0 }, "stale_if_error_secs": 3600 }
+        }
+    })]);
+    let policy_path = deployment.directory.path().join("trust-policy.json");
+    std::fs::write(
+        &policy_path,
+        serde_json::to_vec(&hodei_trust_policy::TrustPolicy::new(
+            "default",
+            "1",
+            Vec::new(),
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let policy = policy_path.to_str().unwrap();
+    let allowed = the_allowed_hosts(&[upstream.port()]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let get = |port, path: &str| {
+        let response_dir = tempfile::tempdir_in(deployment.directory.path())
+            .expect("a unique response directory is created");
+        let output = response_dir.path().join("body");
+        let response = Curl::call(
+            port,
+            "GET",
+            &format!("/helm/{REPOSITORY}/{path}"),
+            &token,
+            None,
+            None,
+            Some(&output),
+        )
+        .run();
+        let body = std::fs::read(&output).expect("curl wrote the response body");
+        (response.status, response.header("x-hodei-cache"), body)
+    };
+    let index_contains_demo = |bytes: &[u8]| {
+        let document: serde_yaml::Value =
+            serde_yaml::from_slice(bytes).expect("valid mirrored YAML");
+        let entries = document
+            .get("entries")
+            .and_then(serde_yaml::Value::as_mapping)
+            .expect("the index has an entries mapping");
+        let demo = entries.get(serde_yaml::Value::String("demo".to_string()));
+        let mut matching_digests = 0;
+        for versions in entries.values() {
+            for version in versions
+                .as_sequence()
+                .expect("each entry has a version sequence")
+            {
+                let indexed_digest = version
+                    .get("digest")
+                    .and_then(serde_yaml::Value::as_str)
+                    .expect("each chart version declares a digest");
+                if indexed_digest.trim_start_matches("sha256:") == digest {
+                    matching_digests += 1;
+                }
+            }
+        }
+        if let Some(versions) = demo {
+            let versions = versions
+                .as_sequence()
+                .expect("demo versions are a sequence");
+            assert_eq!(versions.len(), 1);
+            assert_eq!(
+                versions[0]
+                    .get("digest")
+                    .and_then(serde_yaml::Value::as_str),
+                Some(digest.as_str())
+            );
+            assert!(matching_digests > 0);
+            true
+        } else {
+            assert_eq!(
+                matching_digests, 0,
+                "the withheld digest remains in another entry"
+            );
+            false
+        }
+    };
+    let post = |port, path: &str, body: serde_json::Value| {
+        let input = deployment.directory.path().join("request.json");
+        std::fs::write(&input, body.to_string()).unwrap();
+        Curl::call(
+            port,
+            "POST",
+            path,
+            &token,
+            Some(&input),
+            Some("application/json"),
+            None,
+        )
+        .run()
+        .status
+    };
+    let env = [
+        ("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str()),
+        ("HODEI_TRUST__POLICY_FILE", policy),
+    ];
+    let mut service = deployment.start(&env);
+    let first = get(service.port, &chart_path);
+    assert_eq!(first.0, 200, "{}", String::from_utf8_lossy(&first.2));
+    assert_eq!(first.1.as_deref(), Some("miss"));
+    assert_eq!(first.2, chart);
+    let second = get(service.port, &chart_path);
+    assert_eq!(second.0, 200);
+    assert_eq!(second.1.as_deref(), Some("revalidated"));
+    assert_eq!(second.2, chart);
+    assert_eq!(upstream.hits(&chart_path), 2);
+    assert!(
+        upstream
+            .requests()
+            .iter()
+            .any(|r| r.path == chart_path && r.if_none_match.as_deref() == Some("\"chart-1\"")),
+        "expired chart was not conditionally revalidated"
+    );
+    assert!(
+        upstream
+            .requests()
+            .iter()
+            .any(|r| r.path == "index.yaml" && r.if_none_match.as_deref() == Some("\"index-1\"")),
+        "expired index was not conditionally revalidated"
+    );
+    support::stop(&mut service);
+
+    let tenant = deployment.graph.as_ref().expect("the test requires Dgraph");
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let store = tenant.catalog_store().await;
+        let mut config = store
+            .repository(FIRST_ACCOUNT, REPOSITORY)
+            .await
+            .unwrap()
+            .config;
+        config.config_settings["trust"] = serde_json::json!({"serve": "trusted"});
+        store
+            .update_config(FIRST_ACCOUNT, REPOSITORY, config)
+            .await
+            .unwrap();
+    });
+    let mut service = deployment.start(&env);
+    let unknown = get(service.port, &chart_path);
+    assert_eq!(unknown.0, 404, "ungranted cached chart must be hidden");
+    let unknown_index = get(service.port, "index.yaml");
+    assert_eq!(unknown_index.0, 200);
+    assert!(!index_contains_demo(&unknown_index.2));
+    assert_eq!(get(service.port, &prov_path).0, 404);
+    assert_eq!(upstream.hits(&chart_path), 2);
+    support::stop(&mut service);
+    let before_unknown_offline = upstream.total();
+    let mut service = deployment.start(&[
+        ("HODEI_PROXY__ALLOWED_HOSTS", &allowed),
+        ("HODEI_TRUST__POLICY_FILE", policy),
+        ("HODEI_PROXY__OFFLINE", "true"),
+    ]);
+    assert_eq!(
+        get(service.port, &chart_path).0,
+        404,
+        "ungranted chart was served offline"
+    );
+    assert_eq!(
+        get(service.port, &prov_path).0,
+        404,
+        "ungranted provenance was served offline"
+    );
+    let unknown_offline_index = get(service.port, "index.yaml");
+    assert_eq!(unknown_offline_index.0, 200);
+    assert_eq!(unknown_offline_index.1.as_deref(), Some("offline"));
+    assert!(!index_contains_demo(&unknown_offline_index.2));
+    assert_eq!(upstream.total(), before_unknown_offline);
+    support::stop(&mut service);
+    let mut service = deployment.start(&env);
+    let promotion = serde_json::json!({"repository": REPOSITORY, "path": chart_path, "digest": format!("sha256:{digest}")});
+    assert_eq!(post(service.port, "/api/v1/promotions", promotion), 200);
+    let granted = get(service.port, &chart_path);
+    assert_eq!(granted.0, 200, "{}", String::from_utf8_lossy(&granted.2));
+    assert_eq!(granted.2, chart);
+    let granted_index = get(service.port, "index.yaml");
+    assert_eq!(granted_index.0, 200);
+    assert!(index_contains_demo(&granted_index.2));
+    let cached = get(service.port, &chart_path);
+    assert_eq!(cached.0, 200);
+    assert_eq!(cached.1.as_deref(), Some("revalidated"));
+    let provenance = get(service.port, &prov_path);
+    assert_eq!(provenance.0, 200);
+    assert_eq!(provenance.2, prov.as_bytes());
+    upstream.fail(true);
+    let stale_index = get(service.port, "index.yaml");
+    assert_eq!(stale_index.0, 200);
+    assert_eq!(stale_index.1.as_deref(), Some("stale"));
+    let stale_chart = get(service.port, &chart_path);
+    assert_eq!(stale_chart.0, 200);
+    assert_eq!(stale_chart.1.as_deref(), Some("stale"));
+    assert_eq!(stale_chart.2, chart);
+    let stale_prov = get(service.port, &prov_path);
+    assert_eq!(stale_prov.0, 200);
+    assert_eq!(stale_prov.1.as_deref(), Some("stale"));
+    assert_eq!(stale_prov.2, prov.as_bytes());
+    upstream.fail(false);
+    support::stop(&mut service);
+    let before_offline = upstream.total();
+    let mut service = deployment.start(&[
+        ("HODEI_PROXY__ALLOWED_HOSTS", &allowed),
+        ("HODEI_TRUST__POLICY_FILE", policy),
+        ("HODEI_PROXY__OFFLINE", "true"),
+    ]);
+    let offline_granted = get(service.port, &chart_path);
+    assert_eq!(offline_granted.0, 200);
+    assert_eq!(offline_granted.1.as_deref(), Some("offline"));
+    assert_eq!(offline_granted.2, chart);
+    let offline_prov = get(service.port, &prov_path);
+    assert_eq!(offline_prov.0, 200);
+    assert_eq!(offline_prov.1.as_deref(), Some("offline"));
+    assert_eq!(offline_prov.2, prov.as_bytes());
+    assert_eq!(upstream.total(), before_offline);
+    support::stop(&mut service);
+    let mut service = deployment.start(&env);
+    let chart_hits_before_revoke = upstream.hits(&chart_path);
+    let prov_hits_before_revoke = upstream.hits(&prov_path);
+    let revocation = serde_json::json!({"repository": REPOSITORY, "digest": format!("sha256:{digest}"), "reason": "withdrawn"});
+    assert_eq!(
+        post(service.port, "/api/v1/promotions/revoke", revocation),
+        200
+    );
+    assert_eq!(
+        get(service.port, &chart_path).0,
+        404,
+        "revoked chart was served"
+    );
+    assert_eq!(get(service.port, &prov_path).0, 404);
+    let revoked_index = get(service.port, "index.yaml");
+    assert_eq!(revoked_index.0, 200);
+    assert!(!index_contains_demo(&revoked_index.2));
+    upstream.fail(true);
+    assert_eq!(
+        get(service.port, &chart_path).0,
+        404,
+        "revoked chart was served stale"
+    );
+    assert_eq!(
+        get(service.port, &prov_path).0,
+        404,
+        "revoked provenance was served stale"
+    );
+    let stale_revoked_index = get(service.port, "index.yaml");
+    assert_eq!(stale_revoked_index.0, 200);
+    assert_eq!(stale_revoked_index.1.as_deref(), Some("stale"));
+    assert!(!index_contains_demo(&stale_revoked_index.2));
+    assert_eq!(
+        upstream.hits(&chart_path),
+        chart_hits_before_revoke,
+        "revoked chart reached the upstream"
+    );
+    assert_eq!(
+        upstream.hits(&prov_path),
+        prov_hits_before_revoke,
+        "revoked provenance reached the upstream"
+    );
+    support::stop(&mut service);
+    let before = upstream.total();
+    let mut service = deployment.start(&[
+        ("HODEI_PROXY__ALLOWED_HOSTS", &allowed),
+        ("HODEI_TRUST__POLICY_FILE", policy),
+        ("HODEI_PROXY__OFFLINE", "true"),
+    ]);
+    assert_eq!(
+        get(service.port, &chart_path).0,
+        404,
+        "revoked chart was served offline"
+    );
+    assert_eq!(
+        get(service.port, &prov_path).0,
+        404,
+        "revoked provenance was served offline"
+    );
+    let offline_revoked_index = get(service.port, "index.yaml");
+    assert_eq!(offline_revoked_index.0, 200);
+    assert_eq!(offline_revoked_index.1.as_deref(), Some("offline"));
+    assert!(!index_contains_demo(&offline_revoked_index.2));
+    assert_eq!(get(service.port, "charts/not-indexed-0.1.0.tgz").0, 404);
+    assert_eq!(upstream.total(), before, "offline contacted upstream");
+    support::stop(&mut service);
+}
+
+#[test]
+fn expired_helm_content_revalidates_while_metadata_is_fresh() {
+    let deployment = Deployment::new();
+    let upstream = Upstream::start();
+    let chart = b"content with a zero TTL";
+    let digest = sha256(chart);
+    let chart_path = format!("charts/demo-{VERSION}.tgz");
+    let prov_path = format!("{chart_path}.prov");
+    let prov = format!(
+        "-----BEGIN PGP SIGNED MESSAGE-----\nfiles:\n  demo-{VERSION}.tgz: sha256:{digest}\n"
+    );
+    upstream.put(
+        "index.yaml",
+        &the_index(&digest, &digest, &"0".repeat(64)),
+        Some("\"metadata\""),
+    );
+    upstream.put(&chart_path, chart, Some("\"chart\""));
+    upstream.put(&prov_path, prov.as_bytes(), Some("\"provenance\""));
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": REPOSITORY, "format": "helm",
+        "proxy": {
+            "upstream": { "id": "helm-fixture", "url": upstream.base(), "scopes": ["/"], "max_bytes": 4194304 },
+            "cache": { "ttl": { "metadata_secs": 3600, "content_secs": 0 }, "stale_if_error_secs": 3600 }
+        }
+    })]);
+    let allowed = the_allowed_hosts(&[upstream.port()]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let get = |port, path: &str| {
+        let response_dir =
+            tempfile::tempdir_in(deployment.directory.path()).expect("unique response directory");
+        let output = response_dir.path().join("body");
+        let response = Curl::call(
+            port,
+            "GET",
+            &format!("/helm/{REPOSITORY}/{path}"),
+            &token,
+            None,
+            None,
+            Some(&output),
+        )
+        .run();
+        let body = std::fs::read(&output).expect("curl wrote the response body");
+        (response.status, response.header("x-hodei-cache"), body)
+    };
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", &allowed)]);
+    let initial_chart = get(service.port, &chart_path);
+    assert_eq!(initial_chart.0, 200);
+    assert_eq!(initial_chart.1.as_deref(), Some("miss"));
+    assert_eq!(initial_chart.2, chart);
+    let initial_prov = get(service.port, &prov_path);
+    assert_eq!(initial_prov.0, 200);
+    assert_eq!(initial_prov.1.as_deref(), Some("miss"));
+    assert_eq!(initial_prov.2, prov.as_bytes());
+    for (path, expected) in [
+        (&chart_path, chart.as_slice()),
+        (&prov_path, prov.as_bytes()),
+    ] {
+        let response = get(service.port, path);
+        assert_eq!(response.0, 200);
+        assert_eq!(response.1.as_deref(), Some("revalidated"));
+        assert_eq!(response.2, expected);
+        assert_eq!(upstream.hits(path), 2);
+    }
+    let requests = upstream.requests();
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.path == chart_path && r.if_none_match.as_deref() == Some("\"chart\""))
+    );
+    assert!(
+        requests
+            .iter()
+            .any(|r| r.path == prov_path && r.if_none_match.as_deref() == Some("\"provenance\""))
+    );
+    assert_eq!(
+        upstream.hits("index.yaml"),
+        1,
+        "fresh metadata was fetched again"
+    );
+    let index = get(service.port, "index.yaml");
+    assert_eq!(index.0, 200);
+    assert_eq!(index.1.as_deref(), Some("hit"));
+    upstream.fail(true);
+    for (path, expected) in [
+        (&chart_path, chart.as_slice()),
+        (&prov_path, prov.as_bytes()),
+    ] {
+        let response = get(service.port, path);
+        assert_eq!(response.0, 200);
+        assert_eq!(response.1.as_deref(), Some("stale"));
+        assert_eq!(response.2, expected);
+        assert_eq!(upstream.hits(path), 3);
+    }
+    assert_eq!(upstream.hits("index.yaml"), 1);
     support::stop(&mut service);
 }
