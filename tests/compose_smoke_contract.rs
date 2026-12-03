@@ -18,8 +18,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use support::graph_lab::{
-    Lab, current_process_start_ticks, is_valid_run_id, parse_immutable_container_id,
-    parse_proc_stat_start_ticks, resolve_run_id,
+    Lab, current_process_start_ticks, derive_exclusive_manifest_path, generate_unique_run_id,
+    is_valid_run_id, parse_immutable_container_id, parse_proc_stat_start_ticks,
+    resolve_lab_manifest_path, resolve_run_id,
 };
 
 const COMPOSE_FILES: &[&str] = &[
@@ -272,11 +273,17 @@ fn graph_lab_emits_lab_doctor_manifest_and_cleans_temp_manifest_on_drop() {
     let managed_path = {
         let mut lab = Lab::with_ownership("hsp347-test", "run-a".to_string(), None);
         assert_eq!(lab.run_id_label_arg(), "hodei.run_id=run-a");
+        assert!(lab.parent_run_id.is_none());
+        assert_eq!(lab.parent_run_id_label_arg(), None);
         lab.record_container_id(cid_zero.to_string());
         lab.record_container_id(cid_alpha.to_string());
         let manifest_text =
             fs::read_to_string(&lab.manifest_path).expect("managed manifest is readable");
         assert!(manifest_text.contains("run_id=run-a\n"));
+        assert!(
+            !manifest_text.contains("parent_run_id="),
+            "a root lab must not declare a parent_run_id line:\n{manifest_text}"
+        );
         assert!(
             manifest_text.contains(&format!("pid={} start_ticks=", std::process::id())),
             "expected pid + start_ticks line in manifest:\n{manifest_text}"
@@ -292,22 +299,171 @@ fn graph_lab_emits_lab_doctor_manifest_and_cleans_temp_manifest_on_drop() {
         "managed temporary manifest must be removed on Drop"
     );
 
-    // Caller-provided manifest path is preserved on Drop.
+    // Caller-provided manifest base is derived into an exclusive per-instance
+    // path (same parent directory, run_id embedded) and preserved on Drop.
     let external_dir = tempfile::tempdir().expect("temp dir");
-    let external_manifest = external_dir.path().join("external-manifest.txt");
-    {
+    let external_base = external_dir.path().join("external-manifest.txt");
+    let derived = {
         let mut lab = Lab::with_ownership(
             "hsp347-ext",
             "run-ab".to_string(),
-            Some(external_manifest.clone()),
+            Some(external_base.clone()),
         );
         lab.record_container_id(cid_zero.to_string());
-        lab.containers.clear();
-    }
+        assert_eq!(
+            lab.manifest_path,
+            external_dir.path().join("external-manifest.run-ab.txt"),
+            "explicit manifest base must be derived per instance"
+        );
+        lab.manifest_path.clone()
+    };
+    assert!(
+        !external_base.exists(),
+        "the shared base path must never be written by the lab"
+    );
     let ext_text =
-        fs::read_to_string(&external_manifest).expect("external manifest remains after Drop");
+        fs::read_to_string(&derived).expect("derived external manifest remains after Drop");
     assert!(ext_text.contains("run_id=run-ab\n"));
     assert!(ext_text.contains(&format!("container_id={cid_zero}\n")));
+}
+
+#[test]
+fn concurrent_labs_under_one_root_get_exclusive_manifests_and_parent_identity() {
+    let cid_a = "000000000000000000000000000000000000000000000000000000000000b001";
+    let cid_b = "000000000000000000000000000000000000000000000000000000000000b002";
+    let root = "root-execution-1";
+
+    // Two concurrent instances, identical shared manifest base: the derived
+    // paths MUST differ and each file must carry only its own ownership.
+    let shared_dir = tempfile::tempdir().expect("temp dir");
+    let shared_base = shared_dir.path().join("shared.manifest");
+    let mut lab_a = Lab::with_identity(
+        "hsp354-a",
+        "hodei-lab-a-1".to_string(),
+        Some(root.to_string()),
+        Some(shared_base.clone()),
+    );
+    let mut lab_b = Lab::with_identity(
+        "hsp354-b",
+        "hodei-lab-b-1".to_string(),
+        Some(root.to_string()),
+        Some(shared_base.clone()),
+    );
+    assert_eq!(lab_a.parent_run_id.as_deref(), Some(root));
+    assert_eq!(lab_b.parent_run_id.as_deref(), Some(root));
+    assert_eq!(
+        lab_a.parent_run_id_label_arg(),
+        Some("hodei.parent_run_id=root-execution-1".to_string())
+    );
+    assert_ne!(lab_a.manifest_path, lab_b.manifest_path);
+    assert_ne!(lab_a.manifest_path, shared_base);
+    assert_ne!(lab_b.manifest_path, shared_base);
+    assert_eq!(
+        lab_a.manifest_path,
+        shared_dir.path().join("shared.hodei-lab-a-1.manifest")
+    );
+    assert_eq!(
+        lab_b.manifest_path,
+        shared_dir.path().join("shared.hodei-lab-b-1.manifest")
+    );
+
+    lab_a.record_container_id(cid_a.to_string());
+    lab_b.record_container_id(cid_b.to_string());
+    let text_a = fs::read_to_string(&lab_a.manifest_path).expect("manifest a readable");
+    let text_b = fs::read_to_string(&lab_b.manifest_path).expect("manifest b readable");
+    assert!(text_a.contains("run_id=hodei-lab-a-1\n"));
+    assert!(text_a.contains("parent_run_id=root-execution-1\n"));
+    assert!(text_a.contains(&format!("container_id={cid_a}\n")));
+    assert!(
+        !text_a.contains("hodei-lab-b-1"),
+        "no cross-lab identity leak: {text_a}"
+    );
+    assert!(!text_a.contains(&format!("container_id={cid_b}\n")));
+    assert!(text_b.contains("run_id=hodei-lab-b-1\n"));
+    assert!(text_b.contains("parent_run_id=root-execution-1\n"));
+    assert!(text_b.contains(&format!("container_id={cid_b}\n")));
+    assert!(!text_b.contains(&format!("container_id={cid_a}\n")));
+    // The atomic writer leaves no temporary files behind.
+    for entry in fs::read_dir(shared_dir.path()).expect("dir readable") {
+        let name = entry.expect("entry readable").file_name();
+        assert!(
+            !name.to_string_lossy().ends_with(".tmp"),
+            "no temp manifest leftovers, found {name:?}"
+        );
+    }
+    lab_a.containers.clear();
+    lab_b.containers.clear();
+    assert!(!shared_base.exists(), "the shared base is never written");
+
+    // A child-only clean contract: `--run-id <CHILD>` acts exclusively on one
+    // instance, so the manifest is addressable by its own run_id too.
+    assert!(is_valid_run_id("hodei-lab-a-1"));
+
+    // Exclusive path resolution for identical environments.
+    let secret = Path::new("/secret").join("unused");
+    let manifests_root = tempfile::tempdir().expect("temp dir");
+    let dir_for = |run_id: &str| {
+        resolve_lab_manifest_path(
+            run_id,
+            manifests_root.path().to_str(),
+            manifests_root.path().to_str(),
+            &secret,
+        )
+    };
+    assert_eq!(
+        dir_for("hodei-lab-a-1"),
+        manifests_root.path().join("hodei-lab-a-1.manifest")
+    );
+    assert_ne!(dir_for("hodei-lab-a-1"), dir_for("hodei-lab-b-1"));
+    // Directory-valued HODEI_LAB_MANIFEST_PATH behaves like the dir env.
+    assert_eq!(
+        resolve_lab_manifest_path(
+            "hodei-lab-b-1",
+            None,
+            manifests_root.path().to_str(),
+            &secret
+        ),
+        manifests_root.path().join("hodei-lab-b-1.manifest")
+    );
+    // No env at all falls back to the instance-private secret_dir.
+    assert_eq!(
+        resolve_lab_manifest_path("hodei-lab-a-1", None, None, &secret),
+        secret.join("lab-manifest.txt")
+    );
+    // Explicit-file derivation is exclusive per run and reversible to the base stem.
+    let base = Path::new("/evidence/lab-manifest.txt");
+    assert_eq!(
+        derive_exclusive_manifest_path(base, "hodei-lab-a-1"),
+        Path::new("/evidence/lab-manifest.hodei-lab-a-1.txt")
+    );
+    assert_ne!(
+        derive_exclusive_manifest_path(base, "hodei-lab-a-1"),
+        derive_exclusive_manifest_path(base, "hodei-lab-b-1")
+    );
+    assert_eq!(
+        derive_exclusive_manifest_path(Path::new("/evidence/manifest"), "child"),
+        Path::new("/evidence/manifest.child")
+    );
+
+    // Child identities are always unique and valid, even for the same prefix.
+    let child_a = generate_unique_run_id("hsp354");
+    let child_b = generate_unique_run_id("hsp354");
+    assert!(is_valid_run_id(&child_a) && is_valid_run_id(&child_b));
+    assert_ne!(child_a, child_b);
+    assert!(child_a.starts_with("hodei-lab-hsp354-"));
+}
+
+#[test]
+fn a_lab_cannot_be_its_own_parent() {
+    let result = std::panic::catch_unwind(|| {
+        Lab::with_identity(
+            "hsp354-self",
+            "same-id".to_string(),
+            Some("same-id".to_string()),
+            None,
+        );
+    });
+    assert!(result.is_err(), "run_id == parent_run_id must be rejected");
 }
 
 #[test]
@@ -349,6 +505,107 @@ fn dgraph_it_gate_records_run_id_and_manifest_while_preserving_status_contract()
     assert!(!status_run.contains("NOT_RUN:"));
     assert!(status_run.contains("HODEI_LAB_RUN_ID=run-ab\n"));
     assert!(status_run.contains("HODEI_LAB_MANIFEST_PATH=/tmp/hodei-run-ab.manifest\n"));
+
+    // With a provided root identity but no manifest dir, the gate creates and
+    // exports an exclusive per-root manifest directory outside target/uat.
+    let dir_dir = tempfile::tempdir().expect("temp dir");
+    let out_dir = Command::new("bash")
+        .arg(&script)
+        .current_dir(dir_dir.path())
+        .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+        .env("HODEI_LAB_RUN_ID", "run-dir")
+        .env_remove("HODEI_LAB_MANIFEST_DIR")
+        .env_remove("HODEI_LAB_MANIFEST_PATH")
+        .output()
+        .expect("dgraph-it-gate runs");
+    assert!(out_dir.status.success());
+    let status_dir = fs::read_to_string(dir_dir.path().join("target/uat/dgraph-it-status.txt"))
+        .expect("status file written");
+    let tmp_root = std::env::var("TMPDIR").unwrap_or_else(|_| "/tmp".to_string());
+    let expected_dir = Path::new(&tmp_root)
+        .join("hodei-lab-manifests")
+        .join("run-dir");
+    assert!(
+        status_dir.contains(&format!(
+            "HODEI_LAB_MANIFEST_DIR={}",
+            expected_dir.display()
+        )),
+        "status must record the exclusive manifest dir: {status_dir}"
+    );
+    assert!(
+        expected_dir.is_dir(),
+        "the gate must create the manifest directory"
+    );
+
+    // Without any identity the gate GENERATES a unique validated root id and
+    // its own manifest directory; two runs never share an identity.
+    let generated: Vec<String> = (0..2)
+        .map(|_| {
+            let dir_gen = tempfile::tempdir().expect("temp dir");
+            let out_gen = Command::new("bash")
+                .arg(&script)
+                .current_dir(dir_gen.path())
+                .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+                .env_remove("HODEI_LAB_RUN_ID")
+                .env_remove("HODEI_LAB_MANIFEST_DIR")
+                .env_remove("HODEI_LAB_MANIFEST_PATH")
+                .output()
+                .expect("dgraph-it-gate runs");
+            assert!(out_gen.status.success());
+            let status_gen =
+                fs::read_to_string(dir_gen.path().join("target/uat/dgraph-it-status.txt"))
+                    .expect("status file written");
+            let run_line = status_gen
+                .lines()
+                .find(|line| line.starts_with("HODEI_LAB_RUN_ID="))
+                .expect("gate records the generated run id")
+                .to_string();
+            let run_id = run_line.strip_prefix("HODEI_LAB_RUN_ID=").expect("prefix");
+            assert!(run_id.starts_with("hodei-gate-"), "generated id: {run_id}");
+            assert!(
+                is_valid_run_id(run_id),
+                "generated id must be valid: {run_id}"
+            );
+            let dir_line = status_gen
+                .lines()
+                .find(|line| line.starts_with("HODEI_LAB_MANIFEST_DIR="))
+                .expect("gate records the manifest dir")
+                .to_string();
+            let manifest_dir = PathBuf::from(
+                dir_line
+                    .strip_prefix("HODEI_LAB_MANIFEST_DIR=")
+                    .expect("prefix"),
+            );
+            assert_eq!(
+                manifest_dir.parent().map(Path::to_path_buf),
+                Some(
+                    Path::new(&tmp_root)
+                        .join("hodei-lab-manifests")
+                        .to_path_buf()
+                ),
+                "manifest dir must live under the ephemeral manifests root"
+            );
+            assert!(
+                manifest_dir.is_dir(),
+                "gate must create the manifest dir: {}",
+                manifest_dir.display()
+            );
+            assert!(
+                !dir_gen
+                    .path()
+                    .join("target/uat")
+                    .join("hodei-lab-manifests")
+                    .exists(),
+                "manifests must never pollute target/uat"
+            );
+            let _ = fs::remove_dir_all(&manifest_dir);
+            format!("{run_line}\n{dir_line}")
+        })
+        .collect();
+    assert_ne!(
+        generated[0], generated[1],
+        "generated identities must differ"
+    );
 
     // Invalid HODEI_LAB_RUN_ID fails closed (exit 2)
     let dir_bad = tempfile::tempdir().expect("temp dir");
