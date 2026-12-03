@@ -210,6 +210,14 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Rpm, RepositoryMode::Group) => &["hsp236_rpm_group"],
         (RepositoryFormat::Conan, RepositoryMode::Hosted) => &["hsp159_conan_client"],
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
+        // The proxy is proven with the same real client: the suite
+        // installs a collection through the proxy against a Galaxy
+        // upstream that delivers the artifact through a signed
+        // redirection, and again with the upstream gone. The protocol
+        // suite is the one that proves the refusals of AC-2.
+        (RepositoryFormat::Galaxy, RepositoryMode::Proxy) => {
+            &["hsp217_galaxy_client", "hsp367_galaxy_proxy"]
+        }
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
         }
@@ -263,6 +271,9 @@ fn native_client_evidence_of(
         (RepositoryFormat::Rpm, RepositoryMode::Group) => &["hsp236_rpm_group"],
         (RepositoryFormat::Conan, RepositoryMode::Hosted) => &["hsp159_conan_client"],
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
+        // The galaxy proxy is proven with the real client too: the
+        // suite installs a collection through the proxy.
+        (RepositoryFormat::Galaxy, RepositoryMode::Proxy) => &["hsp217_galaxy_client"],
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
         }
@@ -330,8 +341,20 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         (RepositoryFormat::Conan, RepositoryMode::Proxy | RepositoryMode::Group) => {
             "conan serves hosted only; proxy and group wait for real-client validation"
         }
-        (RepositoryFormat::Galaxy, RepositoryMode::Proxy | RepositoryMode::Group) => {
-            "galaxy serves hosted only; upstream signed-redirect proxy and group wait for real-client validation"
+        (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => {
+            "galaxy hosted of the collections API v3: the client publishes and installs \
+             collections; the legacy roles API is not served"
+        }
+        (RepositoryFormat::Galaxy, RepositoryMode::Proxy) => {
+            "galaxy proxy of the collections API v3 of a Galaxy server: the client resolves a \
+             collection version that the upstream declares and the bytes served are the \
+             upstream's, checked against the sha256 it declared; the signed redirections are \
+             followed here and the client never sees them; it does not publish, and the legacy \
+             roles API is not served"
+        }
+        (RepositoryFormat::Galaxy, RepositoryMode::Group) => {
+            "galaxy has no group modality: the composition of a resolution across members is \
+             not proven with the real client"
         }
         (RepositoryFormat::Hf, _) => {
             "hf is read-only seeded content, not a declarable repository modality: there is no API ingestion (neither hosted nor proxy); seeded downloads are verified with hf in hsp218_hf_client"

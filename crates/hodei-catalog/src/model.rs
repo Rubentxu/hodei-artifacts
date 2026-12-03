@@ -164,8 +164,10 @@ impl RepositoryFormat {
     ///   index composition across members is verified with a real client.
     /// - `terraform` serves `proxy` (provider network mirror; not a provider
     ///   origin) and `hosted` (private module registry); `group` is refused.
-    /// - `conan` and `galaxy` serve `hosted` only; `proxy` and `group` are
+    /// - `conan` serves `hosted` only; `proxy` and `group` are
     ///   refused until proven with real clients.
+    /// - `galaxy` serves `hosted` and `proxy` (the collections API v3 of a
+    ///   Galaxy server); `group` is refused until proven with a real client.
     /// - `helm` (classic chart index) and `hf` (operator-seeded read-only hub)
     ///   serve no creatable repository modality (`&[]`) and are refused on
     ///   creation. Helm charts are served over `oci` (`helm-oci`).
@@ -223,10 +225,13 @@ impl RepositoryFormat {
             // composed resolution proven, before they can be promised.
             RepositoryFormat::Conan => &[RepositoryMode::Hosted],
             // Galaxy serves the hosted one: the client publishes with `collection
-            // publish` and resolves with `collection install`/`verify`. The
-            // proxy is not declared: the real upstream delivers through signed
-            // redirects, a dialect that has not been proven with a client.
-            RepositoryFormat::Galaxy => &[RepositoryMode::Hosted],
+            // publish` and resolves with `collection install`/`verify`. It also
+            // serves the proxy one: the client resolves a collection version
+            // against the upstream and the service keeps what it downloaded,
+            // following the signed redirections of the upstream under its own
+            // egress policy and without publishing anything. The group needs a
+            // composed resolution proven, before it can be promised.
+            RepositoryFormat::Galaxy => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
             // Hf serves no modality: without API ingestion (the
             // handler only reads and the content is seeded by the operator) there
             // is no hosted to promise, and without writes there is no proxy or
@@ -282,7 +287,12 @@ impl RepositoryFormat {
                 "terraform-provider-network-mirror"
             }
             (RepositoryFormat::Conan, RepositoryMode::Hosted) => "conan-v2",
-            (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => "ansible-galaxy-v3",
+            // The dialect is the collections API v3 in both modalities:
+            // the proxy speaks the same v3 collections the hosted one
+            // speaks. The legacy roles API is not served in any of them.
+            (RepositoryFormat::Galaxy, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
+                "ansible-galaxy-v3"
+            }
             _ => "unsupported",
         }
     }

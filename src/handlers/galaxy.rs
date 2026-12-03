@@ -17,10 +17,14 @@
 //! it downloads. The identity itself is read on publish from the
 //! `MANIFEST.json` the artifact carries inside.
 //!
-//! The modality served today is **hosted**: the galaxy proxy needs an
-//! upstream validated with a real client before it can be declared — the
-//! real upstream serves the artifacts through signed redirects, a dialect
-//! this release has not verified.
+//! The modality served today is **hosted** and **proxy**: the proxy
+//! resolves against the Galaxy server that its configuration declares, it
+//! speaks the **collections** dialect of the API v3 (the legacy roles
+//! API is not served), it never publishes and it never hands the client a
+//! URL of the upstream: the temporary signed URL that the upstream
+//! declares is followed **here**, under the egress policy of the service,
+//! and the bytes that come back are checked against the sha256 the
+//! upstream declared before they are served.
 //!
 //! The authentication is the one of the hub, mapped to the dialect: the
 //! client sends its API key as `Authorization: Token <key>`, and the hub
@@ -38,11 +42,12 @@ use chrono::Utc;
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
     AssetRecord, CatalogError, PackageCoordinates, Publication, RepositoryDescriptor,
-    RepositoryFormat,
+    RepositoryFormat, RepositoryMode, UpstreamConfig,
     galaxy::{self, CollectionRef, Route},
 };
 use hodei_evidence::domain::content::ContentDigest;
 use serde_json::{Value, json};
+use url::Url;
 
 use super::raw::{
     RawApiError, Resolved, apply_cache_headers, apply_common_headers, the_admission_error,
@@ -252,6 +257,12 @@ async fn read_route(
     read: &TheRead<'_>,
     correlation: &str,
 ) -> Result<Response, Failure> {
+    // A proxy resolves against its upstream: the hosted listing is not
+    // consulted, because what the upstream holds is not what this
+    // repository holds.
+    if repository.mode == RepositoryMode::Proxy {
+        return read_proxy(state, context, repository, route, read, correlation).await;
+    }
     let base = &read.base;
     let head = read.head;
     match route {
@@ -746,5 +757,428 @@ async fn the_publish_form(
             "invalid",
             "the publish form carries no sha256 or no file",
         )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The proxy
+// ---------------------------------------------------------------------------
+
+/// The upstream of a galaxy proxy repository.
+///
+/// A proxy without an upstream is not a proxy: there is nothing to
+/// resolve against, and the answer says so instead of pretending.
+fn the_upstream(repository: &RepositoryDescriptor) -> Result<UpstreamConfig, Failure> {
+    UpstreamConfig::of(&repository.config)
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            Failure::the_failure(
+                StatusCode::BAD_GATEWAY,
+                "not_configured",
+                "this galaxy proxy declares no upstream to resolve against",
+            )
+        })
+}
+
+/// The URL of a path in the upstream.
+///
+/// The base is the one the configuration declares and the path is the one
+/// the grammar validated: the segments are pushed one by one, so that no
+/// path can change the host, the scheme or escape the base.
+fn the_upstream_url(upstream: &UpstreamConfig, path: &str) -> Result<Url, Failure> {
+    if path
+        .split('/')
+        .any(|segment| segment == "." || segment == "..")
+    {
+        return Err(Failure::the_failure(
+            StatusCode::BAD_GATEWAY,
+            "not_configured",
+            "the upstream has no clean path to address",
+        ));
+    }
+    // The path of the base is kept and the path of the grammar is
+    // appended to it: the segments are the ones the grammar validated,
+    // so no path can change the host, the scheme or escape the base.
+    let base = upstream.base.path().trim_end_matches('/');
+    let mut url = upstream.base.clone();
+    url.set_path(&format!("{base}/{path}"));
+    Ok(url)
+}
+
+/// The URL of the artifact, as the upstream declares it.
+///
+/// The URL of the upstream may be absolute: it names the host that
+/// serves the artifact, which is not always the host that served the
+/// document, and it may carry the signature that makes it temporary.
+/// The proxy asks for it and never hands it to the client.
+///
+/// A URL with no scheme is a path of the upstream: it is joined to the
+/// base, and only its path is kept, so that it cannot change the host.
+fn the_artifact_url(upstream: &UpstreamConfig, declared: &str) -> Result<Url, Failure> {
+    let invalid = || {
+        Failure::the_failure(
+            StatusCode::BAD_GATEWAY,
+            "invalid",
+            "the upstream declares an artifact URL that is not one",
+        )
+    };
+    match Url::parse(declared) {
+        Ok(url) if url.scheme().is_empty() => upstream.base.join(url.path()).map_err(|_| invalid()),
+        Ok(url) => Ok(url),
+        Err(_) => upstream.base.join(declared).map_err(|_| invalid()),
+    }
+}
+
+/// The asset path and the URL of a document of the upstream.
+fn the_document_target(
+    upstream: &UpstreamConfig,
+    route: &Route,
+    page: galaxy::Page,
+) -> Result<(String, Url), Failure> {
+    let Some(path) = route.the_upstream_path() else {
+        return Err(Failure::the_failure(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "this galaxy route has no document in the upstream",
+        ));
+    };
+    let asset_path = match route {
+        Route::CollectionVersions(reference) => galaxy::the_versions_asset_path(reference, page),
+        _ => route.the_asset_path().ok_or_else(|| {
+            Failure::the_failure(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "this galaxy route has no document of its own",
+            )
+        })?,
+    };
+    let mut url = the_upstream_url(upstream, &path)?;
+    // The pagination is the upstream's to read: it is asked with the
+    // page the client asked for.
+    if let Route::CollectionVersions(_) = route {
+        url.set_query(Some(&format!(
+            "limit={}&offset={}",
+            page.limit, page.offset
+        )));
+    }
+    Ok((asset_path, url))
+}
+
+/// The document the upstream declares, resolved through the proxy plane.
+///
+/// The document is kept where the proxy keeps the documents of the
+/// dialect: the upstream republishes them when it publishes a version,
+/// so they are metadata and not content.
+async fn the_upstream_document(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    asset_path: &str,
+    url: Url,
+    force_fetch: bool,
+    correlation: &str,
+) -> Result<(Value, crate::resolution::ProxyServed), Failure> {
+    let served = crate::resolution::the_proxy_asset_as_verified(
+        state,
+        context.account().as_str(),
+        context.principal().subject().as_str(),
+        repository,
+        asset_path,
+        Some(url),
+        Some("application/json"),
+        None,
+        force_fetch,
+        correlation,
+    )
+    .await?;
+    // The trust gate: a proxy is a repository too, and its channel
+    // decides whether this digest may be served.
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &served.asset.digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
+    let bytes = the_content_store(state)?
+        .get(&served.asset.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?
+        .to_vec();
+    let document = serde_json::from_slice(&bytes).map_err(|_| {
+        Failure::the_failure(
+            StatusCode::BAD_GATEWAY,
+            "invalid",
+            "the upstream did not answer with a galaxy document",
+        )
+    })?;
+    Ok((document, served))
+}
+
+/// The bytes of the artifact, resolved through the proxy plane.
+///
+/// The digest the upstream declared is the digest the bytes must have:
+/// the artifact of a version is immutable, and bytes that are not the
+/// ones the upstream declared are neither published nor served.
+async fn the_artifact(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    asset_path: &str,
+    url: Url,
+    expect_digest: &str,
+    correlation: &str,
+) -> Result<crate::resolution::ProxyServed, Failure> {
+    Ok(crate::resolution::the_proxy_asset_as_verified(
+        state,
+        context.account().as_str(),
+        context.principal().subject().as_str(),
+        repository,
+        asset_path,
+        Some(url),
+        Some("application/octet-stream"),
+        Some(expect_digest),
+        false,
+        correlation,
+    )
+    .await?)
+}
+
+/// A read of a **proxy** galaxy repository.
+///
+/// The upstream is asked for the very route the client asked for, and what
+/// it answers is what the client reads: the versions are the upstream's,
+/// the sha256 of the artifact is the upstream's, and the signatures are
+/// the upstream's. What is **not** the upstream's are the links and the
+/// download URL: they are the proxy's, so that the client stays here and
+/// never sees a temporary URL of the upstream.
+async fn read_proxy(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    route: Route,
+    read: &TheRead<'_>,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let upstream = the_upstream(repository)?;
+    let base = &read.base;
+    match &route {
+        // The discovery is the proxy's: the client discovers the API it
+        // speaks, and this surface speaks the collections API v3.
+        Route::ApiRoot => Ok(json_response(
+            StatusCode::OK,
+            &galaxy::api_root_document(),
+            correlation,
+        )),
+        // A proxy holds what another one holds: there is no upload here,
+        // and there is no import task to wait for.
+        Route::Publish | Route::ImportTask(_) => Err(Failure::the_failure(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "not_supported",
+            "a galaxy proxy does not publish collections",
+        )),
+        Route::CollectionDetail(reference) => {
+            let (asset_path, url) = the_document_target(
+                &upstream,
+                &route,
+                galaxy::Page {
+                    limit: galaxy::MAX_PAGE_SIZE,
+                    offset: 0,
+                },
+            )?;
+            let (document, served) = the_upstream_document(
+                state,
+                context,
+                repository,
+                &asset_path,
+                url,
+                false,
+                correlation,
+            )
+            .await?;
+            let mut response = json_response(
+                StatusCode::OK,
+                &galaxy::the_proxy_collection_document(base, reference, &document),
+                correlation,
+            );
+            apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+            Ok(response)
+        }
+        Route::CollectionVersions(reference) => {
+            let page = galaxy::the_page_of(read.query);
+            let (asset_path, url) = the_document_target(&upstream, &route, page)?;
+            let (document, served) = the_upstream_document(
+                state,
+                context,
+                repository,
+                &asset_path,
+                url,
+                false,
+                correlation,
+            )
+            .await?;
+            let mut response = json_response(
+                StatusCode::OK,
+                &galaxy::the_proxy_versions_document(base, reference, &document, page),
+                correlation,
+            );
+            apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+            Ok(response)
+        }
+        Route::CollectionVersion(reference, version) => {
+            let (asset_path, url) = the_document_target(
+                &upstream,
+                &route,
+                galaxy::Page {
+                    limit: galaxy::MAX_PAGE_SIZE,
+                    offset: 0,
+                },
+            )?;
+            let (upstream_document, served) = the_upstream_document(
+                state,
+                context,
+                repository,
+                &asset_path,
+                url,
+                false,
+                correlation,
+            )
+            .await?;
+            let Some(document) =
+                galaxy::the_proxy_version_document(base, reference, version, &upstream_document)
+            else {
+                return Err(Failure::the_failure(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid",
+                    "the upstream does not declare the sha256 of the artifact",
+                ));
+            };
+            let mut response = json_response(StatusCode::OK, &document, correlation);
+            apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+            Ok(response)
+        }
+        Route::Artifact(digest, reference, version) => {
+            // The URL the client asks for carries the digest the
+            // upstream declared: the bytes that are served are the ones
+            // of that very version.
+            let asset_path = reference.asset_path(version);
+            let (document_path, document_url) = the_document_target(
+                &upstream,
+                &Route::CollectionVersion(reference.clone(), version.clone()),
+                galaxy::Page {
+                    limit: galaxy::MAX_PAGE_SIZE,
+                    offset: 0,
+                },
+            )?;
+            let (document, _) = the_upstream_document(
+                state,
+                context,
+                repository,
+                &document_path,
+                document_url.clone(),
+                false,
+                correlation,
+            )
+            .await?;
+            let Some(declared) = galaxy::the_upstream_digest(&document) else {
+                return Err(Failure::the_failure(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid",
+                    "the upstream does not declare the sha256 of the artifact",
+                ));
+            };
+            if declared != *digest {
+                // The URL names a content the upstream does not
+                // declare: it is a URL nobody built, not one to serve.
+                return Err(RawApiError::NotFound.into());
+            }
+            let Some(download) = galaxy::the_upstream_download_url(&document) else {
+                return Err(Failure::the_failure(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid",
+                    "the upstream does not declare where the artifact is",
+                ));
+            };
+            let url = the_artifact_url(&upstream, download)?;
+            let served = match the_artifact(
+                state,
+                context,
+                repository,
+                &asset_path,
+                url,
+                &declared,
+                correlation,
+            )
+            .await
+            {
+                Ok(served) => served,
+                Err(first) => {
+                    // The URL the upstream declares may be temporary: the
+                    // document is asked again and the artifact is asked
+                    // with the URL it declares now.
+                    let (refreshed, _) = the_upstream_document(
+                        state,
+                        context,
+                        repository,
+                        &document_path,
+                        document_url.clone(),
+                        true,
+                        correlation,
+                    )
+                    .await?;
+                    let Some(download) = galaxy::the_upstream_download_url(&refreshed) else {
+                        return Err(first);
+                    };
+                    let url = the_artifact_url(&upstream, download)?;
+                    the_artifact(
+                        state,
+                        context,
+                        repository,
+                        &asset_path,
+                        url,
+                        &declared,
+                        correlation,
+                    )
+                    .await?
+                }
+            };
+            // The trust gate: a proxy is a repository too, and its
+            // channel decides whether this digest may be served.
+            crate::trust::admit(
+                state,
+                context.account().as_str(),
+                repository,
+                &served.asset.digest,
+            )
+            .await
+            .map_err(the_admission_error)?;
+            let etag = crate::raw::conditional::the_etag(&served.asset.digest);
+            let bytes = if read.head {
+                Vec::new()
+            } else {
+                let store = the_content_store(state)?;
+                store
+                    .get(&served.asset.digest)
+                    .await
+                    .map_err(|error| the_blob_error(&error))?
+                    .to_vec()
+            };
+            let length = if read.head {
+                served.asset.size_bytes as usize
+            } else {
+                bytes.len()
+            };
+            let mut response = artifact_response(StatusCode::OK, bytes, &etag, correlation);
+            apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+            apply_common_headers(&mut response, &etag, correlation);
+            if read.head
+                && let Ok(value) = HeaderValue::from_str(&length.to_string())
+            {
+                response.headers_mut().insert(header::CONTENT_LENGTH, value);
+            }
+            Ok(response)
+        }
     }
 }

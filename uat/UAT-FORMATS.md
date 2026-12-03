@@ -753,6 +753,36 @@ de otra cuenta ni ve ni publica en un repositorio que no es suyo.
   grafo de dependencias entre collections servidas por el mismo hub no
   está ejercitado.
 
+## GALAXY PROXY — repositorios Ansible Galaxy proxy (collections v3) — HSP-367
+
+**Tarea:** HSP-367 (UNI-M16, Ansible Galaxy Proxy) · **Servicio medido:** `hodei-artifacts 0.2.0` · **Cliente fijado:** `ansible-galaxy` 2.19.15 (`ansible-core` 2.19.x, venv propio, fijado por `GALAXY_BIN`)
+
+### 1. Qué afirma este contrato
+
+Afirma que **un cliente `ansible-galaxy` real instala una collection a través de un repositorio Galaxy en modo proxy**, resolviendo la API v3 de collections contra un upstream que entrega el artefacto por una **redirección firmada**, sin que el cliente llegue a ver esa URL temporal y sin que el servicio se salte su propia política de salida.
+
+Las reglas, una por una:
+
+- **Collections v3, no roles.** La modalidad proxy habla la **API v3 de collections**, la misma que la modalidad hosted: el discovery anuncia `available_versions` con `v3` y nada más, y la API legacy de roles no se sirve. La fila de la matriz queda `Galaxy → [Hosted, Proxy]` con el mismo dialecto `ansible-galaxy-v3` en las dos modalidades.
+- **El upstream se pregunta en la misma tabla de rutas.** `GET /galaxy/{repo}/api/` (respondido por Hodei), `GET /galaxy/{repo}/api/v3/collections/{ns}/{name}/`, `.../versions/` (página DRF) y `.../versions/{version}/` se piden al upstream en `api/v3/collections/{ns}/{name}/...`.
+- **Los enlaces son del proxy.** El `href` de la colección y de cada versión, y el `links.next` de la página, son rutas de Hodei: el cliente sigue el `links.next` y no sale del proxy.
+- **El `download_url` es del proxy.** El URL que declara el upstream puede ser una URL firmada y temporal; el cliente no la ve nunca. La URL que el documento servido declara es `/galaxy/{repo}/artifact/{sha256}/{file}`.
+- **El `sha256`, las dependencias y las firmas son del upstream.** El proxy **comprueba los bytes contra el digest declarado antes de servirlos**: unos bytes que no son los declarados no se publican ni se sirven (quarentena con su recibo). El cliente verifica después el artefacto contra el mismo digest.
+- **La redirección firmada se sigue aquí.** Cada salto se juzga con la política de salida del servicio; una redirección a otro origen solo se sigue con `redirects.cross_origin`, y una redirección que baja de `https` a `http` no se sigue nunca. La credencial del upstream viaja solo a su origen, y la URL firmada no se persiste (el recibo anota origen y camino, nunca el query).
+- **El proxy no publica.** Un `collection publish` contra el proxy es un `405` y el upstream solo recibe lecturas.
+
+### 2. Cómo se comprobó
+
+- **Suite del cliente real:** `tests/hsp217_galaxy_client.rs` (`GALAXY_BIN`, fijado a `ansible-galaxy` 2.19.x). El cliente construye la collection, la instala a través del proxy contra un upstream de laboratorio que entrega el artefacto por redirección firmada, `collection verify` sale con «Successfully verified», con el upstream apagado una instalación con la caché del cliente fría se resuelve desde la caché del proxy, y el `publish` contra el proxy es rechazado.
+- **Suite de protocolo:** `tests/hsp367_galaxy_proxy.rs` contrasta los casos negativos: el documento que el cliente lee no contiene la URL firmada ni el host de la redirección; una redirección a un host no permitido no se sigue; una redirección a otro origen se rechaza sin `cross_origin`; la credencial del upstream no llega al host de la redirección; unos bytes que no son los declarados no se sirven; y el proxy no publica.
+- **Gramática:** la tabla de rutas, los documentos del proxy y la reescritura de enlaces viven en `hodei_catalog::galaxy` (pura, con sus unitarios); los efectos en `src/handlers/galaxy.rs`; el despacho por modalidad en `read_route`.
+
+### 3. Lo que este contrato NO promete
+
+- **No hay proxy de roles.** La superficie es de collections v3; `ansible-galaxy role` no la habla y el modo `group` de Galaxy sigue sin declararse (no está probado con el cliente real).
+- **No hay firma GPG por versión.** Las firmas que el upstream declara se conservan tal cual en el documento de versión, pero la suite no ejercita keyring: la verificación de la firma del lado del cliente es otro contrato.
+- **El upstream real no se ejercita en la suite.** La evidencia es contra un upstream de laboratorio que reproduce el dialecto (documentos v3, `download_url` con redirección firmada). El upstream de referencia (galaxy_ansible/Pulp) queda para el destino integrado.
+
 ## TERRAFORM — registry de módulos privado (hosted) — FMT-04
 
 **Tareas:** HSP-158 (HAE-25, registry de módulos privado) sobre el mirror de HSP-157 (HAE-24) · **Servicio medido:** `hodei-artifacts 0.2.0` · **Cliente fijado:** `terraform 1.10.1` (asdf, `.tool-versions` del worktree)
