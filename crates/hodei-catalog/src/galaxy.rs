@@ -587,6 +587,232 @@ pub fn the_upstream_download_url(upstream: &Value) -> Option<&str> {
         .filter(|url| !url.is_empty())
 }
 
+/// Which document of the dialect is being read.
+///
+/// The three documents do not carry the same fields, and what the proxy
+/// keeps of each is the set the dialect is built from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocumentKind {
+    /// The collection itself.
+    Collection,
+    /// A page of the versions of a collection.
+    Versions,
+    /// One version of a collection.
+    Version,
+}
+
+/// The document of the upstream, as the proxy keeps it.
+///
+/// The upstream's version document declares where the artifact is with a
+/// `download_url` that is a **temporary signed URL**: a credential. The
+/// proxy follows it under its own egress policy and never hands it to the
+/// client, and it never keeps it either: what it keeps is this
+/// document, which says the same thing without the credential.
+///
+/// What is kept is an **allowlist**: the fields the dialect is built
+/// from, and nothing else. The three subtrees that are **opaque** --
+/// the dependencies, the tags and the signatures-- are what the
+/// collection declares and what the client reads as they are: what is
+/// kept of them is their text, and a subtree that is not text is not
+/// kept. Their text, on the other hand, is the upstream's, and this
+/// release does not vouch for what it says.
+///
+/// The result is a function of the upstream's document alone, and it is
+/// the same function applied twice: what the proxy keeps is a
+/// representation of its own, and it is recognized as one.
+///
+/// The representation has an **identity of its own**: its digest is not
+/// the digest of the upstream's document. A concession of the trusted
+/// channel that named the upstream's document does not match it
+/// anymore, and it has to be issued again for the digest of the
+/// representation.
+pub fn the_sanitized_document(kind: DocumentKind, document: &Value) -> Value {
+    match kind {
+        DocumentKind::Collection => the_sanitized_collection(document),
+        DocumentKind::Versions => the_sanitized_versions(document),
+        DocumentKind::Version => the_sanitized_version(document),
+    }
+}
+
+/// The collection, without anything but its history.
+///
+/// The client reads the `updated_at` to decide whether its cached
+/// listing is stale: that and the `created_at` are what the proxy
+/// keeps.
+fn the_sanitized_collection(document: &Value) -> Value {
+    let mut kept = serde_json::Map::new();
+    for field in ["created_at", "updated_at"] {
+        if let Some(value) = document.get(field) {
+            kept.insert(field.to_string(), value.clone());
+        }
+    }
+    Value::Object(kept)
+}
+
+/// A page of versions, without anything but the versions and the page.
+///
+/// The entries keep their version and their date. The count and the
+/// pagination are kept in the **two shapes the protocol knows**: the one
+/// of the collections API v3 (`meta.count` and `links.next`) and the DRF
+/// one (`count` and `next`), because the readers accept both and a
+/// listing that lost one of them would be truncated or without its page.
+///
+/// The pagination keeps the page and nothing else of the upstream's
+/// link, which names the upstream's own origin.
+fn the_sanitized_versions(document: &Value) -> Value {
+    let mut kept = serde_json::Map::new();
+    if let Some(count) = document.get("meta").and_then(|meta| meta.get("count")) {
+        let mut meta = serde_json::Map::new();
+        meta.insert("count".to_string(), count.clone());
+        kept.insert("meta".to_string(), Value::Object(meta));
+    }
+    if let Some(count) = document.get("count") {
+        kept.insert("count".to_string(), count.clone());
+    }
+    if let Some(entries) = the_upstream_versions(document) {
+        let versions: Vec<Value> = entries
+            .iter()
+            .filter_map(|entry| {
+                let version = entry.get("version").and_then(Value::as_str)?;
+                let mut fields = serde_json::Map::new();
+                fields.insert("version".to_string(), Value::from(version));
+                if let Some(created_at) = entry.get("created_at") {
+                    fields.insert("created_at".to_string(), created_at.clone());
+                }
+                Some(Value::Object(fields))
+            })
+            .collect();
+        kept.insert("data".to_string(), Value::Array(versions));
+    }
+    if let Some(links) = document.get("links") {
+        let mut kept_links = serde_json::Map::new();
+        if let Some(next) = links.get("next") {
+            kept_links.insert("next".to_string(), the_pagination(next));
+        }
+        kept.insert("links".to_string(), Value::Object(kept_links));
+    }
+    if let Some(next) = document.get("next") {
+        kept.insert("next".to_string(), the_pagination(next));
+    }
+    Value::Object(kept)
+}
+
+/// The pagination of a link of the upstream, and nothing else of it.
+///
+/// The link of the upstream names its origin and carries its query: what
+/// is kept is the page it states. A link that states no page is kept as
+/// what the reader sees of it anyway: a link without a page.
+fn the_pagination(link: &Value) -> Value {
+    match link.as_str() {
+        Some(link) => match the_next_page_of(link) {
+            Some(page) => Value::from(format!("?limit={}&offset={}", page.limit, page.offset)),
+            None => Value::from("?"),
+        },
+        // A link that is not text is not a link: the reader sees no page
+        // in it, and what is kept says the same.
+        None => Value::Null,
+    }
+}
+
+/// One version, without anything but what the dialect is built from.
+///
+/// The `download_url` is not among them: it is the credential the
+/// upstream declares, and the proxy follows it without keeping it.
+fn the_sanitized_version(document: &Value) -> Value {
+    let mut kept = serde_json::Map::new();
+    if let Some(artifact) = document.get("artifact") {
+        let mut fields = serde_json::Map::new();
+        for field in ["sha256", "size"] {
+            if let Some(value) = artifact.get(field) {
+                fields.insert(field.to_string(), value.clone());
+            }
+        }
+        if !fields.is_empty() {
+            kept.insert("artifact".to_string(), Value::Object(fields));
+        }
+    }
+    if let Some(metadata) = document.get("metadata") {
+        let mut fields = serde_json::Map::new();
+        if let Some(dependencies) = metadata.get("dependencies")
+            && let Some(text) = the_dependencies(dependencies)
+        {
+            fields.insert("dependencies".to_string(), text);
+        }
+        if let Some(tags) = metadata.get("tags")
+            && let Some(text) = the_tags(tags)
+        {
+            fields.insert("tags".to_string(), text);
+        }
+        if !fields.is_empty() {
+            kept.insert("metadata".to_string(), Value::Object(fields));
+        }
+    }
+    if let Some(signatures) = document.get("signatures")
+        && let Some(text) = the_signatures(signatures)
+    {
+        kept.insert("signatures".to_string(), text);
+    }
+    Value::Object(kept)
+}
+
+/// The dependencies of the collection, as their text.
+///
+/// What the client reads of a dependency is the version it declares, and
+/// that is text: a dependency that declares something else is not kept.
+fn the_dependencies(value: &Value) -> Option<Value> {
+    let Value::Object(fields) = value else {
+        return None;
+    };
+    let mut kept = serde_json::Map::new();
+    for (name, spec) in fields {
+        if let Some(spec) = spec.as_str() {
+            kept.insert(name.clone(), Value::from(spec));
+        }
+    }
+    Some(Value::Object(kept))
+}
+
+/// The tags of the collection, as their text.
+fn the_tags(value: &Value) -> Option<Value> {
+    let Value::Array(items) = value else {
+        return None;
+    };
+    Some(Value::Array(
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(Value::from)
+            .collect(),
+    ))
+}
+
+/// The signatures of the collection, as their text.
+///
+/// A signature is a signature and a signing key, and both are text: what
+/// of a signature is not text is not kept.
+fn the_signatures(value: &Value) -> Option<Value> {
+    let Value::Array(items) = value else {
+        return None;
+    };
+    Some(Value::Array(
+        items
+            .iter()
+            .filter_map(|item| {
+                let Value::Object(fields) = item else {
+                    return None;
+                };
+                let mut kept = serde_json::Map::new();
+                for (name, leaf) in fields {
+                    if let Some(text) = leaf.as_str() {
+                        kept.insert(name.clone(), Value::from(text));
+                    }
+                }
+                (!kept.is_empty()).then_some(Value::Object(kept))
+            })
+            .collect(),
+    ))
+}
+
 /// The document of a collection, as the proxy serves it.
 ///
 /// The identity and the history are the upstream's: the client reads the
@@ -1449,5 +1675,220 @@ mod tests {
         let document =
             the_proxy_versions_document("/galaxy/galaxy-proxy", &the_ref(), &upstream, last);
         assert_eq!(document["links"]["next"], Value::Null);
+    }
+
+    #[test]
+    fn the_representation_of_a_version_does_not_carry_the_signed_url() {
+        let upstream = json!({
+            "href": "http://galaxy.example/api/v3/collections/hodei/demo/versions/1.0.0/",
+            "namespace": { "name": "hodei" },
+            "collection": { "name": "demo" },
+            "version": "1.0.0",
+            "download_url": "http://storage.example/artifact/demo.tar.gz?signature=SECRET&expires=1",
+            "artifact": {
+                "filename": "hodei-demo-1.0.0.tar.gz",
+                "sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+                "size": 42,
+            },
+            "metadata": { "dependencies": {}, "tags": [] },
+            "signatures": [{ "signature": "the signature" }],
+        });
+        let kept = the_sanitized_document(DocumentKind::Version, &upstream);
+        let text = kept.to_string();
+        assert!(
+            !text.contains("SECRET"),
+            "the signed URL is not in what is kept: {text}"
+        );
+        assert!(!text.contains("storage.example"));
+        // What the dialect is built from is kept.
+        assert_eq!(
+            kept["artifact"]["sha256"],
+            json!("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(kept["artifact"]["size"], json!(42));
+        assert_eq!(kept["signatures"][0]["signature"], json!("the signature"));
+        assert!(kept["metadata"]["dependencies"].is_object());
+    }
+
+    #[test]
+    fn the_representation_of_a_document_is_recognized_as_one() {
+        // The representation is a function of the upstream's document,
+        // and applying it again changes nothing: what the proxy keeps is
+        // recognizable as what the proxy wrote.
+        for (kind, upstream) in [
+            (
+                DocumentKind::Collection,
+                json!({
+                    "href": "http://galaxy.example/api/v3/collections/hodei/demo/",
+                    "namespace": { "name": "hodei" },
+                    "name": "demo",
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "updated_at": "2024-01-02T00:00:00Z",
+                }),
+            ),
+            (
+                DocumentKind::Versions,
+                json!({
+                    "meta": { "count": 2 },
+                    "links": { "next": "http://galaxy.example/api/v3/collections/hodei/demo/versions/?limit=100&offset=1" },
+                    "data": [{
+                        "href": "http://galaxy.example/api/v3/collections/hodei/demo/versions/1.0.0/",
+                        "version": "1.0.0",
+                        "created_at": "2024-01-02T00:00:00Z",
+                    }],
+                }),
+            ),
+            (
+                DocumentKind::Version,
+                json!({
+                    "download_url": "http://storage.example/artifact/demo.tar.gz?signature=SECRET",
+                    "artifact": { "sha256": "abc", "size": 42 },
+                    "metadata": { "dependencies": {}, "tags": [] },
+                    "signatures": [],
+                }),
+            ),
+        ] {
+            let kept = the_sanitized_document(kind, &upstream);
+            assert_eq!(
+                the_sanitized_document(kind, &kept),
+                kept,
+                "the representation of a {kind:?} is recognized as one"
+            );
+            assert_ne!(
+                kept, upstream,
+                "the upstream's own document is not a representation of this release"
+            );
+        }
+    }
+
+    #[test]
+    fn the_representation_of_a_page_keeps_the_pagination_and_nothing_else() {
+        let upstream = json!({
+            "meta": { "count": 2 },
+            "links": { "next": "http://galaxy.example/api/v3/collections/hodei/demo/versions/?limit=100&offset=1" },
+            "data": [{
+                "href": "http://galaxy.example/api/v3/collections/hodei/demo/versions/1.0.0/",
+                "version": "1.0.0",
+                "created_at": "2024-01-02T00:00:00Z",
+            }],
+        });
+        let kept = the_sanitized_document(DocumentKind::Versions, &upstream);
+        assert_eq!(kept["meta"]["count"], json!(2));
+        assert_eq!(kept["data"][0]["version"], json!("1.0.0"));
+        assert_eq!(kept["data"][0]["created_at"], json!("2024-01-02T00:00:00Z"));
+        // The link of the upstream keeps its pagination and loses its
+        // origin.
+        assert_eq!(kept["links"]["next"], json!("?limit=100&offset=1"));
+        assert!(!kept.to_string().contains("galaxy.example"));
+    }
+
+    #[test]
+    fn the_representation_of_a_page_keeps_the_drf_shape_too() {
+        // The readers accept the count and the link of the page in two
+        // shapes: the one of the collections API v3 and the DRF one. A
+        // representation that kept only one of them would serve a
+        // listing that is truncated or without its page.
+        let upstream = json!({
+            "count": 2,
+            "next": "http://galaxy.example/api/v3/collections/hodei/demo/versions/?limit=100&offset=1",
+            "results": [{
+                "href": "http://galaxy.example/api/v3/collections/hodei/demo/versions/1.0.0/",
+                "version": "1.0.0",
+                "created_at": "2024-01-02T00:00:00Z",
+            }],
+        });
+        let kept = the_sanitized_document(DocumentKind::Versions, &upstream);
+        assert_eq!(kept["count"], json!(2));
+        assert_eq!(kept["data"][0]["version"], json!("1.0.0"));
+        assert_eq!(kept["next"], json!("?limit=100&offset=1"));
+        assert!(!kept.to_string().contains("galaxy.example"));
+        // What the readers see of it is the same as what they saw of the
+        // upstream's document.
+        let page = the_page_of("limit=100");
+        let reference = the_ref();
+        let before =
+            the_proxy_versions_document("/galaxy/galaxy-proxy", &reference, &upstream, page);
+        let after = the_proxy_versions_document("/galaxy/galaxy-proxy", &reference, &kept, page);
+        assert_eq!(
+            before, after,
+            "the listing the client reads does not change"
+        );
+        assert_eq!(after["meta"]["count"], json!(2));
+        assert_eq!(
+            after["links"]["next"],
+            json!(
+                "/galaxy/galaxy-proxy/api/v3/collections/hodei/demo/versions/?limit=100&offset=1"
+            ),
+            "the DRF pagination survives the representation"
+        );
+        // And the representation is recognized as one.
+        assert_eq!(the_sanitized_document(DocumentKind::Versions, &kept), kept);
+    }
+
+    #[test]
+    fn the_representation_keeps_both_shapes_at_once() {
+        // An upstream that states the count in the two shapes keeps both
+        // of them, and the reader reads the one it reads first.
+        let upstream = json!({
+            "meta": { "count": 3 },
+            "count": 3,
+            "links": { "next": "http://galaxy.example/api/v3/collections/hodei/demo/versions/?limit=100&offset=1" },
+            "next": "http://galaxy.example/api/v3/collections/hodei/demo/versions/?limit=100&offset=1",
+            "data": [{ "version": "1.0.0" }],
+        });
+        let kept = the_sanitized_document(DocumentKind::Versions, &upstream);
+        assert_eq!(kept["meta"]["count"], json!(3));
+        assert_eq!(kept["count"], json!(3));
+        assert_eq!(kept["links"]["next"], json!("?limit=100&offset=1"));
+        assert_eq!(kept["next"], json!("?limit=100&offset=1"));
+        assert_eq!(the_sanitized_document(DocumentKind::Versions, &kept), kept);
+    }
+
+    #[test]
+    fn the_opaque_subtrees_keep_their_text_and_nothing_else() {
+        // The dependencies, the tags and the signatures are what the
+        // collection declares: their text is kept, and what is not text
+        // is not.
+        let upstream = json!({
+            "download_url": "http://storage.example/artifact/demo.tar.gz?signature=SECRET",
+            "artifact": { "sha256": "abc", "size": 42 },
+            "metadata": {
+                "dependencies": { "acme.other": ">=1.0.0" },
+                "tags": ["stable"],
+            },
+            "signatures": [{ "signature": "the signature", "signing_key": "the key" }],
+        });
+        let kept = the_sanitized_document(DocumentKind::Version, &upstream);
+        assert_eq!(
+            kept["metadata"]["dependencies"]["acme.other"],
+            json!(">=1.0.0")
+        );
+        assert_eq!(kept["metadata"]["tags"][0], json!("stable"));
+        assert_eq!(kept["signatures"][0]["signature"], json!("the signature"));
+        assert_eq!(kept["signatures"][0]["signing_key"], json!("the key"));
+        // What is not text is not kept: what is left is the text of the
+        // collection.
+        let nested = json!({
+            "metadata": {
+                "dependencies": { "acme.other": { "version": "1.0.0" } },
+                "tags": ["stable", { "name": "not text" }],
+            },
+            "signatures": [{ "signature": "the signature", "key": { "nested": 1 } }],
+        });
+        let kept = the_sanitized_document(DocumentKind::Version, &nested);
+        assert!(
+            kept["metadata"]["dependencies"]
+                .as_object()
+                .expect("the dependencies")
+                .is_empty(),
+            "a dependency that is not text is not kept"
+        );
+        assert_eq!(
+            kept["metadata"]["tags"].as_array().expect("the tags").len(),
+            1
+        );
+        assert_eq!(kept["signatures"][0]["signature"], json!("the signature"));
+        assert!(kept["signatures"][0]["key"].is_null());
+        assert_eq!(the_sanitized_document(DocumentKind::Version, &kept), kept);
     }
 }
