@@ -694,7 +694,11 @@ mod tests {
         // Classic helm is offered as creatable in `formats` in its hosted and
         // proxy modalities, and hf is offered in its proxy modality; the
         // seeded hub of hf is not a creatable modality.
-        assert!(caps.formats.iter().all(|f| f.name != "hf" || f.modes == ["proxy"]));
+        assert!(
+            caps.formats
+                .iter()
+                .all(|f| f.name != "hf" || f.modes == ["proxy"])
+        );
         assert!(
             caps.formats
                 .iter()

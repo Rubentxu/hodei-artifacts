@@ -590,10 +590,10 @@ async fn the_capabilities_say_what_can_be_created() {
     assert_eq!(of("npm")["modes"], json!(["hosted", "proxy", "group"]));
     assert_eq!(
         of("cargo")["modes"],
-        json!(["hosted", "proxy"]),
+        json!(["hosted", "proxy", "group"]),
         "the sparse index serves what cargo reads, what cargo publishes \
-         and what the upstream brings; the group waits for a proven \
-         index composition"
+         and what the upstream brings, and composes the group across its \
+         members with the real client (HSP-363)"
     );
     assert_eq!(
         of("go")["modes"],

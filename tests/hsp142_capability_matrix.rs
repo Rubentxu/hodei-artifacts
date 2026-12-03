@@ -745,8 +745,8 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
             mode.as_str()
         );
         assert_eq!(
-            galaxy.native_client_evidence,
-            &["hsp217_galaxy_client"],
+            galaxy.native_client_evidence(),
+            vec!["hsp217_galaxy_client"],
             "the galaxy cell is proven by a real client binary: {}",
             mode.as_str()
         );
@@ -777,7 +777,7 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
     let hf_proxy = hodei_catalog::conformance_cell(RepositoryFormat::Hf, RepositoryMode::Proxy);
     assert_eq!(hf_proxy.dialect, "hf-hub-proxy");
     assert_eq!(hf_proxy.evidence, &["hsp368_hf_proxy"]);
-    assert_eq!(hf_proxy.native_client_evidence, &["hsp368_hf_proxy"]);
+    assert_eq!(hf_proxy.native_client_evidence(), vec!["hsp368_hf_proxy"]);
     assert_eq!(hf_proxy.status, Accreditation::NativeClient);
     let hf_hosted = hodei_catalog::conformance_cell(RepositoryFormat::Hf, RepositoryMode::Hosted);
     assert_eq!(hf_hosted.dialect, "hf-hub-seeded-readonly");
