@@ -45,6 +45,9 @@ fn the_catalog_can_be_seeded() {
 // The lab
 // ---------------------------------------------------------------------------
 
+/// The bodies a server served, with the path they were served for.
+type ServedBodies = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+
 /// A server of the lab: it answers over the socket, counts what it was
 /// asked and remembers the credential it was given.
 struct Server {
@@ -56,6 +59,11 @@ struct Server {
     credentials: Arc<Mutex<HashMap<String, Option<String>>>>,
     /// The methods each path received.
     methods: Arc<Mutex<HashMap<String, Vec<String>>>>,
+    /// The bodies the server served, with the path they were served for.
+    ///
+    /// They are what the upstream really said: a case that sweeps for a
+    /// credential proves nothing if the upstream never sent one.
+    served: ServedBodies,
 }
 
 impl Server {
@@ -72,15 +80,18 @@ impl Server {
             Arc::new(Mutex::new(HashMap::new()));
         let methods: Arc<Mutex<HashMap<String, Vec<String>>>> =
             Arc::new(Mutex::new(HashMap::new()));
+        let served: ServedBodies = Arc::new(Mutex::new(Vec::new()));
         let counted = Arc::clone(&asked);
         let seen = Arc::clone(&credentials);
         let verbs = Arc::clone(&methods);
+        let bodies = Arc::clone(&served);
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
                 let counted = Arc::clone(&counted);
                 let seen = Arc::clone(&seen);
                 let verbs = Arc::clone(&verbs);
+                let bodies = Arc::clone(&bodies);
                 let handler = Arc::clone(&handler);
                 std::thread::spawn(move || {
                     let mut buffer = [0u8; 8192];
@@ -129,6 +140,10 @@ impl Server {
                         .or_default()
                         .push(method.clone());
                     let answer = handler(&format!("{method} {target}"));
+                    bodies
+                        .lock()
+                        .expect("the bodies")
+                        .push((path.clone(), answer.clone()));
                     let _ = stream.write_all(&answer);
                     let _ = stream.flush();
                 });
@@ -139,6 +154,7 @@ impl Server {
             asked,
             credentials,
             methods,
+            served,
         }
     }
 
@@ -170,6 +186,19 @@ impl Server {
             .get(path)
             .cloned()
             .unwrap_or_default()
+    }
+
+    /// The bodies the server served for a path.
+    ///
+    /// They are what the upstream really said.
+    fn served_for(&self, path: &str) -> Vec<Vec<u8>> {
+        self.served
+            .lock()
+            .expect("the bodies")
+            .iter()
+            .filter(|(served, _)| served == path)
+            .map(|(_, body)| body.clone())
+            .collect()
     }
 }
 
@@ -230,6 +259,10 @@ fn redirect(location: &str) -> Vec<u8> {
 /// Starts the lab: a Galaxy upstream, the host where its signed
 /// redirection lands and a host the egress does not allow.
 fn start_lab(artifact: &[u8], digest: &str) -> Lab {
+    start_lab_with_signed_metadata(artifact, digest, false)
+}
+
+fn start_lab_with_signed_metadata(artifact: &[u8], digest: &str, signed_metadata: bool) -> Lab {
     let served = artifact.to_vec();
     let digest = digest.to_string();
     let storage = Server::start(move |request| {
@@ -282,7 +315,11 @@ fn start_lab(artifact: &[u8], digest: &str) -> Lab {
                     "namespace": { "name": "hodei" },
                     "collection": { "name": "demo" },
                     "version": "1.0.0",
-                    "download_url": format!("{base}/api/v3/artifacts/collections/hodei/demo/1.0.0/"),
+                    "download_url": if signed_metadata {
+                        location.lock().expect("the location").clone()
+                    } else {
+                        format!("{base}/api/v3/artifacts/collections/hodei/demo/1.0.0/")
+                    },
                     "artifact": {
                         "filename": "hodei-demo-1.0.0.tar.gz",
                         "sha256": digest,
@@ -500,6 +537,138 @@ fn the_proxy_resolves_the_collection_and_serves_the_artifact_it_declared() {
         lab.storage.asked_for("/artifact/hodei-demo-1.0.0.tar.gz"),
         1,
         "the host of the redirection was asked once"
+    );
+    support::stop(&mut service);
+}
+
+#[test]
+fn signed_metadata_never_persists_credentials() {
+    use hodei_catalog::ProvenanceLedger as _;
+
+    /// The credential the upstream signs its URL with.
+    const SECRET: &[u8] = b"SIGNED-URL-SECRET";
+    /// The path of the version document in the upstream.
+    const VERSION: &str = "/api/v3/collections/hodei/demo/versions/1.0.0/";
+
+    let artifact = b"artifact";
+    let lab = start_lab_with_signed_metadata(artifact, &the_digest(artifact), true);
+    let deployment = Deployment::new();
+    deployment.seed_repositories(&[json!({
+        "key": "galaxy-proxy",
+        "format": "galaxy",
+        "proxy": the_proxy_config(lab.galaxy.port, true, false),
+    })]);
+    let allowed = the_allowed_hosts(&[lab.galaxy.port, lab.storage.port]);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let answer = get(
+        service.port,
+        &format!("{COLLECTION}/versions/1.0.0/"),
+        &token,
+    );
+    assert_eq!(answer.status, 200);
+    assert!(!answer.body.windows(SECRET.len()).any(|part| part == SECRET));
+
+    // The control of the case: the upstream really delivered a document
+    // with the credential in it. Without this the case would pass in
+    // vacuo, and it would prove nothing about the proxy.
+    let delivered = lab.galaxy.served_for(VERSION);
+    assert!(
+        delivered
+            .iter()
+            .any(|body| body.windows(SECRET.len()).any(|part| part == SECRET)),
+        "the upstream did not deliver a signed URL: the case would prove nothing"
+    );
+
+    // The artifact goes through the signed URL as well: the bytes are
+    // fetched from the host it names, and its receipt is swept too.
+    let download = the_document(&answer)["download_url"]
+        .as_str()
+        .expect("the download url")
+        .to_string();
+    let served = get(service.port, &download, &token);
+    assert_eq!(served.status, 200);
+    assert!(!served.body.windows(SECRET.len()).any(|part| part == SECRET));
+
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let ledger = runtime.block_on(async {
+        deployment
+            .graph
+            .as_ref()
+            .expect("graph")
+            .provenance_ledger()
+            .await
+    });
+    // The ledger of the document: the receipt of the representation.
+    let receipts = runtime.block_on(async {
+        ledger
+            .receipts_of(
+                FIRST_ACCOUNT,
+                "galaxy-proxy",
+                "documents/galaxy/version/hodei/demo/1.0.0/",
+            )
+            .await
+            .expect("receipts")
+    });
+    assert!(!receipts.is_empty());
+    assert!(!format!("{receipts:?}").contains("SIGNED-URL-SECRET"));
+    // The ledger of the artifact: the receipt of the bytes that came
+    // through the signed URL.
+    let artifact_receipts = runtime.block_on(async {
+        ledger
+            .receipts_of(
+                FIRST_ACCOUNT,
+                "galaxy-proxy",
+                "artifacts/hodei/demo/1.0.0.tar.gz",
+            )
+            .await
+            .expect("receipts")
+    });
+    assert!(
+        !artifact_receipts.is_empty(),
+        "the artifact was fetched and it has no receipt"
+    );
+    assert!(!format!("{artifact_receipts:?}").contains("SIGNED-URL-SECRET"));
+
+    // The store: nothing of the credential is written in it.
+    fn contains_secret(path: &Path) -> bool {
+        if path.is_dir() {
+            return std::fs::read_dir(path)
+                .expect("CAS directory")
+                .any(|entry| contains_secret(&entry.expect("CAS entry").path()));
+        }
+        std::fs::read(path)
+            .expect("CAS file")
+            .windows(b"SIGNED-URL-SECRET".len())
+            .any(|part| part == b"SIGNED-URL-SECRET")
+    }
+    assert!(
+        !contains_secret(Path::new(&deployment.cas)),
+        "signed metadata credential persisted in CAS"
+    );
+
+    // The log of the service: the credential is not traced either.
+    let log = deployment.the_log();
+    assert!(
+        !log.contains("SIGNED-URL-SECRET"),
+        "the signed URL is in the log of the service"
+    );
+
+    // The errors of the route: they do not carry the credential.
+    let refused = get(
+        service.port,
+        &format!(
+            "/galaxy/galaxy-proxy/artifact/{}/hodei-demo-1.0.0.tar.gz",
+            "0".repeat(64)
+        ),
+        &token,
+    );
+    assert_eq!(refused.status, 404);
+    assert!(
+        !refused
+            .body
+            .windows(SECRET.len())
+            .any(|part| part == SECRET)
     );
     support::stop(&mut service);
 }

@@ -41,11 +41,14 @@ use base64::Engine;
 use chrono::Utc;
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
-    AssetRecord, CatalogError, PackageCoordinates, Publication, RepositoryDescriptor,
-    RepositoryFormat, RepositoryMode, UpstreamConfig,
-    galaxy::{self, CollectionRef, Route},
+    AssetRecord, CatalogError, ChecksumEvidence, PackageCoordinates, ProvenanceReceipt,
+    Publication, ReceiptOutcome, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
+    UpstreamConfig,
+    galaxy::{self, CollectionRef, DocumentKind, Route},
+    proxy_cache::{CacheDecision, CacheEntry, Context, Known, decide, stale_allowed},
 };
 use hodei_evidence::domain::content::ContentDigest;
+use hodei_hub::blob::BlobError;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -57,6 +60,8 @@ use super::raw::{
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
 use crate::handlers::{correlation_id, record_audit};
+use crate::proxy::fetch::{FetchError, Fetched, NotModified, ProxyFetcher, Validators};
+use crate::resolution::CacheStatus;
 
 /// What happens with a request that cannot be served.
 #[derive(Debug)]
@@ -865,56 +870,743 @@ fn the_document_target(
     Ok((asset_path, url))
 }
 
-/// The document the upstream declares, resolved through the proxy plane.
+/// How many receipts are read on the hot path of the proxy.
+const RECEIPTS_READ_ON_THE_HOT_PATH: usize = 32;
+
+/// The largest document of the dialect this proxy reads in memory.
 ///
-/// The document is kept where the proxy keeps the documents of the
-/// dialect: the upstream republishes them when it publishes a version,
-/// so they are metadata and not content.
+/// The documents of the dialect are metadata: they are small, and a body
+/// that is not is not one. The body is read whole --the dialect is JSON
+/// and it is parsed as a whole-- and it is read in memory, because what
+/// the upstream sends may carry a credential and it must not reach the
+/// store.
+///
+/// The buffer is bounded twice: by this cap and by the budget the
+/// upstream declares (`max_bytes`), which the guard of the body also
+/// enforces. A body that passes neither is refused.
+const MAX_DOCUMENT_BYTES: usize = 1_048_576;
+
+/// The document of the upstream, as the proxy reads it.
+///
+/// The body is read in memory, checked and parsed, and it does not
+/// leave the function that read it: an upstream's document may carry a
+/// credential --the temporary signed URL where the artifact is-- and
+/// this release does not keep it.
+struct TheSentDocument {
+    /// The document as the upstream sent it.
+    document: Value,
+    /// Where it came from: origin and path, without query nor
+    /// credentials.
+    source_url: String,
+    /// The redirects that were followed.
+    redirects: u8,
+    /// The entity tag the upstream declared.
+    etag: Option<String>,
+    /// The `Last-Modified` the upstream declared.
+    last_modified: Option<String>,
+}
+
+/// What the upstream answered to a document.
+enum TheUpstream {
+    /// The document itself.
+    Sent(TheSentDocument),
+    /// The upstream confirms the one it sent before (`304`).
+    Confirmed(NotModified),
+}
+
+/// The document of the upstream, read in memory and verified.
+///
+/// The body is read here, checked (the size the upstream announced and
+/// the checksum it declared) and parsed here: it does not leave this
+/// function, because an upstream's document may carry a credential and
+/// this release does not keep it.
 async fn the_upstream_document(
-    state: &AppState,
-    context: &VerifiedContext,
-    repository: &RepositoryDescriptor,
-    asset_path: &str,
+    fetcher: &ProxyFetcher,
+    upstream: &UpstreamConfig,
     url: Url,
-    force_fetch: bool,
-    correlation: &str,
-) -> Result<(Value, crate::resolution::ProxyServed), Failure> {
-    let served = crate::resolution::the_proxy_asset_as_verified(
-        state,
-        context.account().as_str(),
-        context.principal().subject().as_str(),
-        repository,
-        asset_path,
-        Some(url),
-        Some("application/json"),
-        None,
-        force_fetch,
-        correlation,
-    )
-    .await?;
-    // The trust gate: a proxy is a repository too, and its channel
-    // decides whether this digest may be served.
-    crate::trust::admit(
-        state,
-        context.account().as_str(),
-        repository,
-        &served.asset.digest,
-    )
-    .await
-    .map_err(the_admission_error)?;
-    let bytes = the_content_store(state)?
-        .get(&served.asset.digest)
+    validators: Option<&Validators>,
+) -> Result<TheUpstream, Failure> {
+    let fetched = fetcher
+        .open_conditional_with_token(upstream, url, Some("application/json"), validators, None)
         .await
-        .map_err(|error| the_blob_error(&error))?
-        .to_vec();
-    let document = serde_json::from_slice(&bytes).map_err(|_| {
+        .map_err(|error| Failure::from(the_fetch_failure(error)))?;
+    let mut opened = match fetched {
+        Fetched::Content(opened) => *opened,
+        Fetched::Unauthorized { challenge } => {
+            return Err(Failure::from(the_fetch_failure(FetchError::Unauthorized(
+                challenge.unwrap_or_default(),
+            ))));
+        }
+        Fetched::NotModified(confirmation) => return Ok(TheUpstream::Confirmed(confirmation)),
+    };
+    // The bytes are checked before anything is done with them: the size
+    // the upstream announced and the checksum it declared.
+    let mut guard = opened.guard(upstream.require_checksum);
+    let mut body = Vec::new();
+    while let Some(chunk) = opened.chunk().await.map_err(the_fetch_failure)? {
+        if body.len().saturating_add(chunk.len()) > MAX_DOCUMENT_BYTES {
+            return Err(Failure::from(RawApiError::Untrustworthy(
+                "the upstream document is larger than this proxy reads",
+            )));
+        }
+        guard.push(chunk.len()).map_err(the_fetch_failure)?;
+        body.extend_from_slice(&chunk);
+    }
+    let computed = ContentDigest::of_bytes(&body);
+    guard.finish(&computed.value).map_err(the_fetch_failure)?;
+    let document = serde_json::from_slice(&body).map_err(|_| {
         Failure::the_failure(
             StatusCode::BAD_GATEWAY,
             "invalid",
             "the upstream did not answer with a galaxy document",
         )
     })?;
-    Ok((document, served))
+    Ok(TheUpstream::Sent(TheSentDocument {
+        document,
+        source_url: opened.source_url(),
+        redirects: opened.redirects(),
+        etag: opened.etag().map(str::to_string),
+        last_modified: opened.last_modified().map(str::to_string),
+    }))
+}
+
+/// What a failure of the egress means for the answer.
+///
+/// The same reading the shared seam gives: what is a verdict about the
+/// upstream is never an availability failure, and what is only an
+/// availability failure is never a verdict.
+///
+/// Only the unreachability, the rate limiting (`429`) and the server
+/// errors (`5xx`) of the upstream are delivery failures. Every other
+/// status (`403`, `407`, an unsolicited `304`, anything else) is a
+/// **refusal** of the upstream, and it fails closed as a verdict: a
+/// composer across origins must stop there instead of walking past it
+/// to a less trusted member.
+fn the_fetch_failure(error: FetchError) -> RawApiError {
+    match error {
+        FetchError::NotFound | FetchError::OutOfScope => RawApiError::NotFound,
+        FetchError::Busy => RawApiError::Unavailable,
+        FetchError::Timeout => RawApiError::GatewayTimeout,
+        FetchError::Offline => {
+            RawApiError::Offline("the proxy is offline and does not reach any upstream")
+        }
+        FetchError::Egress(_)
+        | FetchError::Redirect(_)
+        | FetchError::BadResponse(_)
+        | FetchError::Credential
+        | FetchError::Unauthorized(_) => {
+            RawApiError::Untrustworthy("the upstream could not be asked the way this service asks")
+        }
+        FetchError::ChecksumMismatch | FetchError::ChecksumMissing => {
+            RawApiError::Untrustworthy("the upstream content could not be verified")
+        }
+        FetchError::Truncated | FetchError::TooLarge => {
+            RawApiError::Untrustworthy("the upstream content is incomplete or too large")
+        }
+        FetchError::Unreachable | FetchError::Status(429 | 500..=599) => {
+            RawApiError::BadGateway("the upstream did not deliver")
+        }
+        FetchError::Status(403 | 407) => {
+            RawApiError::Untrustworthy("the upstream refused the request")
+        }
+        FetchError::Status(304) => {
+            RawApiError::Untrustworthy("the upstream answered an unsolicited 304")
+        }
+        FetchError::Status(_) => {
+            RawApiError::Untrustworthy("the upstream refused the request with an unexpected status")
+        }
+    }
+}
+
+/// The document of the upstream, kept by the proxy.
+///
+/// It is the **representation** the proxy writes: the fields the
+/// dialect is built from, and nothing else. The upstream's document
+/// carries a temporary signed URL where the artifact is, and that URL is
+/// a credential: it is followed here and it is never written.
+struct TheKeptDocument {
+    /// The document as the proxy keeps and serves it.
+    document: Value,
+    /// The temporary URL the upstream declared, when it was asked just
+    /// now.
+    ///
+    /// It is a credential: it lives in the request that needs it, and it
+    /// is never written anywhere.
+    download: Option<String>,
+    /// How it was served.
+    status: CacheStatus,
+    /// The upstream and the moment it confirmed it, when the document
+    /// was served from the cache without asking the upstream.
+    provenance: Option<(String, String)>,
+}
+
+/// The trust gate of the proxy: a proxy is a repository too, and its
+/// channel decides whether this digest may be served.
+///
+/// The gate is asked about the digest that is **served**: the
+/// representation the proxy keeps, and not the upstream's document,
+/// which is not kept at all.
+///
+/// The digest of the representation is **not** the digest of the
+/// upstream's document: a concession of the trusted channel that named
+/// the upstream's document does not match the representation, and it
+/// has to be issued again for the digest of the representation. The
+/// concession of the artifact --the sha256 the upstream declared-- is
+/// not affected: the artifact is the upstream's, byte for byte.
+async fn the_admitted(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    digest: &ContentDigest,
+) -> Result<(), Failure> {
+    crate::trust::admit(state, context.account().as_str(), repository, digest)
+        .await
+        .map_err(the_admission_error)?;
+    Ok(())
+}
+
+/// The document the cache holds, if it holds one this release wrote.
+///
+/// What is served from the cache is a representation of the proxy's own:
+/// a document the upstream sent may carry a credential, and this
+/// release does not serve it from there.
+///
+/// An entry that is not one is **not deleted**: it stays in the store
+/// and in the ledger, and it is replaced in place when the document is
+/// asked again. Deleting what a deployment wrote before is not this
+/// release's affair.
+async fn the_kept_document(
+    state: &AppState,
+    kind: DocumentKind,
+    asset: &AssetRecord,
+) -> Result<Option<Value>, Failure> {
+    let store = the_content_store(state)?;
+    let bytes = match store.get(&asset.digest).await {
+        Ok(bytes) => bytes.to_vec(),
+        // An entry whose bytes are not there is not a representation:
+        // the document is asked again.
+        Err(BlobError::NotFound) => return Ok(None),
+        Err(error) => return Err(the_blob_error(&error).into()),
+    };
+    let Ok(document) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(None);
+    };
+    // A representation is a function of the upstream's document, and
+    // applying it again changes nothing: what the proxy wrote is
+    // recognized as what the proxy wrote.
+    if galaxy::the_sanitized_document(kind, &document) != document {
+        return Ok(None);
+    }
+    Ok(Some(document))
+}
+
+/// The document of the upstream, resolved for the proxy.
+///
+/// The upstream is asked only when the cache does not hold the
+/// document, and what it sends is read in memory: its bytes are
+/// verified (the size it announced and the checksum it declared) and
+/// parsed, and only the **representation** the proxy writes is kept.
+/// The upstream's own document --which carries the temporary signed URL
+/// of the artifact-- is never written to the store.
+///
+/// What is kept has an identity of its own: the digest of the
+/// representation, which is not the digest of the upstream's document,
+/// and the receipt that backs it says that the checksum was computed
+/// here --never that the upstream declared it-- because the bytes that
+/// are kept are not the bytes the upstream sent.
+///
+/// **What a deployment before this release left behind** is not deleted:
+/// the document the upstream sent, that it kept in the store and in the
+/// ledger, stays there. It is not served --the cache only serves a
+/// representation of this release-- and it is replaced in place when
+/// the document is asked again, and the question is then made
+/// unconditionally so that the upstream's confirmation cannot keep it.
+#[allow(clippy::too_many_arguments)]
+async fn the_document(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    upstream: &UpstreamConfig,
+    kind: DocumentKind,
+    asset_path: &str,
+    url: Url,
+    correlation: &str,
+) -> Result<TheKeptDocument, Failure> {
+    let plane = state.proxy_plane.as_ref().ok_or_else(|| {
+        Failure::from(RawApiError::NotImplemented(
+            "this service has no egress for remote proxies",
+        ))
+    })?;
+    // What the repository reserved for itself is never served from an
+    // upstream.
+    if let Some(policy) = crate::resolution::the_namespace_policy(&repository.config)? {
+        let judgement = policy.judge(repository.format, asset_path);
+        if judgement.is_reserved() {
+            return Err(RawApiError::ReservedNamespace(
+                crate::resolution::the_reservation_explanation(
+                    &judgement,
+                    &crate::resolution::the_upstream_names(&repository.config),
+                ),
+            )
+            .into());
+        }
+    }
+    let account = context.account().as_str();
+    let current =
+        crate::resolution::the_current_asset_in(state, account, &repository.repo_key, asset_path)
+            .await?;
+    let receipts = match &current {
+        Some(_) => plane
+            .ledger
+            .latest_receipts(
+                account,
+                &repository.repo_key,
+                asset_path,
+                RECEIPTS_READ_ON_THE_HOT_PATH,
+            )
+            .await
+            .map_err(|error| the_publication_error(&error))?,
+        None => Vec::new(),
+    };
+    let entry = current
+        .as_ref()
+        .map(|asset| CacheEntry::of(&asset.digest, asset.size_bytes, &receipts));
+    // Whether there was something at the path: what is there may be
+    // replaced, and it is not deleted.
+    let had_content = current.is_some();
+    let config_version = repository.config.version;
+    let policy = Context {
+        format: repository.format,
+        policy: &upstream.cache,
+        asset_path,
+        upstream_id: &upstream.id,
+        in_scope: upstream.in_scope(asset_path),
+        config_version,
+        offline: upstream.cache.offline || plane.is_offline(),
+        now: Utc::now(),
+        kind: None,
+    };
+    let decision = decide(&policy, entry.as_ref());
+    let confirmed = |entry: Option<&CacheEntry>| {
+        entry
+            .and_then(|entry| entry.confirmation.as_ref())
+            .map(|confirmation| {
+                (
+                    confirmation.upstream_id.clone(),
+                    confirmation.at.to_rfc3339(),
+                )
+            })
+    };
+
+    // What the cache holds is served only when it is a representation
+    // this release wrote: a document the upstream sent may carry a
+    // credential, and it is not served from there.
+    let mut known: Option<Known> = None;
+    match decision {
+        CacheDecision::OutOfScope => return Err(RawApiError::NotFound.into()),
+        CacheDecision::Fresh => {
+            let Some(asset) = current.as_ref() else {
+                return Err(RawApiError::Internal.into());
+            };
+            if let Some(document) = the_kept_document(state, kind, asset).await? {
+                plane.metrics.record_hit();
+                the_admitted(state, context, repository, &asset.digest).await?;
+                return Ok(TheKeptDocument {
+                    document,
+                    download: None,
+                    status: CacheStatus::Hit,
+                    provenance: None,
+                });
+            }
+            // What is there is not a representation of this release: it
+            // is asked again, and what comes is written over it.
+        }
+        CacheDecision::OfflineServe => {
+            let Some(asset) = current.as_ref() else {
+                return Err(RawApiError::Internal.into());
+            };
+            // The copy is checked before it is served: what is served
+            // offline is what was verified.
+            let store = the_content_store(state)?;
+            if let Err(error) = store.verify(&asset.digest).await {
+                tracing::error!(
+                    target: "hodei_artifacts::proxy",
+                    repository = %repository.repo_key,
+                    path = asset_path,
+                    error = %error,
+                    "the cached document failed its integrity check"
+                );
+                plane.metrics.record_offline_miss();
+                return Err(RawApiError::Untrustworthy(
+                    "the cached content failed its integrity check",
+                )
+                .into());
+            }
+            match the_kept_document(state, kind, asset).await? {
+                Some(document) => {
+                    plane.metrics.record_offline_hit();
+                    the_admitted(state, context, repository, &asset.digest).await?;
+                    return Ok(TheKeptDocument {
+                        document,
+                        download: None,
+                        status: CacheStatus::Offline,
+                        provenance: confirmed(entry.as_ref()),
+                    });
+                }
+                None => {
+                    plane.metrics.record_offline_miss();
+                    return Err(RawApiError::Offline(
+                        "the proxy is offline and does not hold a verified copy of that content",
+                    )
+                    .into());
+                }
+            }
+        }
+        CacheDecision::OfflineMiss => {
+            plane.metrics.record_offline_miss();
+            return Err(RawApiError::Offline(
+                "the proxy is offline and does not hold a verified copy of that content",
+            )
+            .into());
+        }
+        CacheDecision::Quarantined => {
+            plane.metrics.record_quarantined();
+            return Err(RawApiError::Untrustworthy(
+                "the upstream content is withheld pending review",
+            )
+            .into());
+        }
+        CacheDecision::Fetch => {}
+        CacheDecision::Revalidate(revalidation) => {
+            // What is held is asked again, and it is asked again
+            // **conditionally** only when what is held is a
+            // representation of this release. An entry that is not one
+            // --a document the upstream sent, that a deployment before
+            // this release kept-- is asked **unconditionally**: a
+            // confirmation would keep the entry that is not one.
+            let kept = match current.as_ref() {
+                Some(asset) => the_kept_document(state, kind, asset).await?,
+                None => None,
+            };
+            if kept.is_some() {
+                known = Some(revalidation);
+            }
+        }
+    }
+
+    // The upstream is asked for the document: its answer is read in
+    // memory and verified, and only the representation of it is kept.
+    let validators = known.as_ref().and_then(|known| {
+        let validators = Validators {
+            etag: known.etag.clone(),
+            last_modified: known.last_modified.clone(),
+        };
+        (!validators.is_empty()).then_some(validators)
+    });
+    plane.metrics.record_upstream_request();
+    let sent = match the_upstream_document(&plane.fetcher, upstream, url, validators.as_ref()).await
+    {
+        Ok(TheUpstream::Sent(sent)) => sent,
+        Ok(TheUpstream::Confirmed(confirmation)) => {
+            // The upstream confirms the document it sent before. The
+            // representation is a function of that document, so it is the
+            // same one that is already there.
+            if validators.is_none() {
+                return Err(Failure::the_failure(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid",
+                    "the upstream answered an unsolicited confirmation",
+                ));
+            }
+            let Some(known) = known.as_ref() else {
+                return Err(RawApiError::Internal.into());
+            };
+            let Some(asset) = current.as_ref() else {
+                return Err(RawApiError::Internal.into());
+            };
+            let Some(document) = the_kept_document(state, kind, asset).await? else {
+                return Err(RawApiError::Untrustworthy(
+                    "the cached document is not one this release wrote",
+                )
+                .into());
+            };
+            let receipt = ProvenanceReceipt {
+                id: format!("prv-{}", uuid::Uuid::new_v4()),
+                account: account.to_string(),
+                repository: repository.repo_key.clone(),
+                asset_path: asset_path.to_string(),
+                upstream_id: upstream.id.clone(),
+                source_url: confirmation.source_url,
+                config_version,
+                digest: known.digest.clone(),
+                size_bytes: known.size_bytes,
+                checksum: known
+                    .checksum
+                    .clone()
+                    .unwrap_or(ChecksumEvidence::ComputedOnly),
+                status: 304,
+                redirects: confirmation.redirects,
+                etag: confirmation.etag.or_else(|| known.etag.clone()),
+                last_modified: confirmation
+                    .last_modified
+                    .or_else(|| known.last_modified.clone()),
+                outcome: ReceiptOutcome::Revalidated,
+                actor: context.principal().subject().as_str().to_string(),
+                correlation_id: correlation.to_string(),
+                fetched_at: Utc::now(),
+            };
+            plane
+                .ledger
+                .record(&receipt)
+                .await
+                .map_err(|error| the_publication_error(&error))?;
+            plane.metrics.record_revalidated();
+            the_admitted(state, context, repository, &known.digest).await?;
+            return Ok(TheKeptDocument {
+                document,
+                download: None,
+                status: CacheStatus::Revalidated,
+                provenance: None,
+            });
+        }
+        Err(error) => {
+            plane.metrics.record_upstream_error();
+            // The stale document is served when the policy allows it and
+            // the upstream failed: what is there is verified, and it is
+            // better than nothing.
+            if let Some(asset) = current.as_ref()
+                && let Some(held) = entry.as_ref()
+                && stale_allowed(&policy, held)
+                && let Some(document) = the_kept_document(state, kind, asset).await?
+            {
+                plane.metrics.record_stale();
+                the_admitted(state, context, repository, &asset.digest).await?;
+                return Ok(TheKeptDocument {
+                    document,
+                    download: None,
+                    status: CacheStatus::Stale,
+                    provenance: confirmed(entry.as_ref()),
+                });
+            }
+            return Err(error);
+        }
+    };
+
+    // The representation the proxy writes: the fields the dialect is
+    // built from, and nothing else.
+    let kept = galaxy::the_sanitized_document(kind, &sent.document);
+    let bytes = serde_json::to_vec(&kept).map_err(|_| {
+        Failure::the_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid",
+            "the representation of the document could not be written",
+        )
+    })?;
+    // Only the representation is written: the bytes the upstream sent
+    // are not, and they may carry a credential.
+    let (digest, length) = write_the_content(state, account, Body::from(bytes), None, None).await?;
+    let same = known.as_ref().is_some_and(|known| known.digest == digest);
+    if !same {
+        // The representation is published at the path of the document,
+        // with an identity of its own: the digest of the representation
+        // is not the digest of the upstream's document.
+        let (_, writer) = the_catalog(state)?;
+        let publication = Publication {
+            repository: repository.repo_key.clone(),
+            asset_path: asset_path.to_string(),
+            coordinates: PackageCoordinates {
+                package_name: asset_path.to_string(),
+                package_version: digest.value.clone(),
+            },
+            digest: digest.clone(),
+            size_bytes: length,
+            tags: Vec::new(),
+            actor: context.principal().subject().as_str().to_string(),
+            correlation_id: correlation.to_string(),
+            overwrite: current.is_some(),
+            precondition: None,
+            subject: None,
+        };
+        match writer.publish(account, publication).await {
+            Ok(_) => {}
+            Err(CatalogError::Conflict { .. }) if current.is_none() => {}
+            Err(error) => return Err(the_publication_error(&error).into()),
+        }
+    }
+    let receipt = ProvenanceReceipt {
+        id: format!("prv-{}", uuid::Uuid::new_v4()),
+        account: account.to_string(),
+        repository: repository.repo_key.clone(),
+        asset_path: asset_path.to_string(),
+        upstream_id: upstream.id.clone(),
+        // Where the document came from, without the query: a signed URL
+        // does not travel in a receipt.
+        source_url: sent.source_url,
+        config_version,
+        digest: digest.clone(),
+        size_bytes: length,
+        // The bytes that are kept are not the ones the upstream sent: the
+        // checksum it declared is of its own body, and it does not vouch
+        // for these.
+        checksum: ChecksumEvidence::ComputedOnly,
+        status: 200,
+        redirects: sent.redirects,
+        etag: sent.etag,
+        last_modified: sent.last_modified,
+        outcome: if same {
+            ReceiptOutcome::Revalidated
+        } else {
+            ReceiptOutcome::Fetched
+        },
+        actor: context.principal().subject().as_str().to_string(),
+        correlation_id: correlation.to_string(),
+        fetched_at: Utc::now(),
+    };
+    plane
+        .ledger
+        .record(&receipt)
+        .await
+        .map_err(|error| the_publication_error(&error))?;
+    let status = if same {
+        plane.metrics.record_revalidated();
+        CacheStatus::Revalidated
+    } else if had_content {
+        // There was something at the path and what came is not the same
+        // thing: it was refreshed, even when the entry that was there
+        // was not a representation and the question was unconditional.
+        plane.metrics.record_refreshed();
+        CacheStatus::Refreshed
+    } else {
+        plane.metrics.record_miss();
+        CacheStatus::Miss
+    };
+    // The trust gate: a proxy is a repository too, and its channel
+    // decides whether this digest may be served.
+    the_admitted(state, context, repository, &digest).await?;
+    Ok(TheKeptDocument {
+        document: kept,
+        // The temporary URL the upstream declares: it is read here and it
+        // is not kept anywhere.
+        download: galaxy::the_upstream_download_url(&sent.document).map(str::to_string),
+        status,
+        provenance: None,
+    })
+}
+
+/// The artifact as the cache holds it, if it holds it and may serve it.
+///
+/// The lookup does not go out: the download of an artifact that is
+/// already held works with no upstream at all --and with no temporary
+/// URL to renew-- which is what makes the second download of a
+/// collection work when the upstream is gone.
+///
+/// The bytes that are there are the ones the upstream declared for this
+/// version: other bytes are not this artifact, and they are not served.
+async fn the_cached_artifact(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    upstream: &UpstreamConfig,
+    asset_path: &str,
+    declared: &str,
+) -> Result<Option<(AssetRecord, CacheStatus, Option<(String, String)>)>, Failure> {
+    let plane = state.proxy_plane.as_ref().ok_or_else(|| {
+        Failure::from(RawApiError::NotImplemented(
+            "this service has no egress for remote proxies",
+        ))
+    })?;
+    let account = context.account().as_str();
+    let Some(current) =
+        crate::resolution::the_current_asset_in(state, account, &repository.repo_key, asset_path)
+            .await?
+    else {
+        return Ok(None);
+    };
+    if current.digest.value != declared {
+        return Ok(None);
+    }
+    let receipts = plane
+        .ledger
+        .latest_receipts(
+            account,
+            &repository.repo_key,
+            asset_path,
+            RECEIPTS_READ_ON_THE_HOT_PATH,
+        )
+        .await
+        .map_err(|error| the_publication_error(&error))?;
+    let entry = CacheEntry::of(&current.digest, current.size_bytes, &receipts);
+    let policy = Context {
+        format: repository.format,
+        policy: &upstream.cache,
+        asset_path,
+        upstream_id: &upstream.id,
+        in_scope: upstream.in_scope(asset_path),
+        config_version: repository.config.version,
+        offline: upstream.cache.offline || plane.is_offline(),
+        now: Utc::now(),
+        kind: None,
+    };
+    match decide(&policy, Some(&entry)) {
+        CacheDecision::Fresh => {
+            plane.metrics.record_hit();
+            Ok(Some((current, CacheStatus::Hit, None)))
+        }
+        CacheDecision::OfflineServe => {
+            // The copy is checked before it is served: what is served
+            // offline is what was verified.
+            let store = the_content_store(state)?;
+            if let Err(error) = store.verify(&current.digest).await {
+                tracing::error!(
+                    target: "hodei_artifacts::proxy",
+                    repository = %repository.repo_key,
+                    path = asset_path,
+                    error = %error,
+                    "the cached artifact failed its integrity check"
+                );
+                plane.metrics.record_offline_miss();
+                return Ok(None);
+            }
+            plane.metrics.record_offline_hit();
+            let provenance = entry.confirmation.as_ref().map(|confirmation| {
+                (
+                    confirmation.upstream_id.clone(),
+                    confirmation.at.to_rfc3339(),
+                )
+            });
+            Ok(Some((current, CacheStatus::Offline, provenance)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// The URL the upstream declares for the artifact, asked again.
+///
+/// The URL is temporary and it is not kept: it is read when the bytes
+/// have to be fetched, and it is read again when the one that was read
+/// has expired.
+async fn the_renewed_download(
+    fetcher: &ProxyFetcher,
+    upstream: &UpstreamConfig,
+    document_url: &Url,
+) -> Result<String, Failure> {
+    let fetched = the_upstream_document(fetcher, upstream, document_url.clone(), None).await?;
+    let TheUpstream::Sent(sent) = fetched else {
+        return Err(Failure::the_failure(
+            StatusCode::BAD_GATEWAY,
+            "invalid",
+            "the upstream did not declare where the artifact is",
+        ));
+    };
+    galaxy::the_upstream_download_url(&sent.document)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            Failure::the_failure(
+                StatusCode::BAD_GATEWAY,
+                "invalid",
+                "the upstream does not declare where the artifact is",
+            )
+        })
 }
 
 /// The bytes of the artifact, resolved through the proxy plane.
@@ -988,43 +1680,51 @@ async fn read_proxy(
                     offset: 0,
                 },
             )?;
-            let (document, served) = the_upstream_document(
+            let document = the_document(
                 state,
                 context,
                 repository,
+                &upstream,
+                DocumentKind::Collection,
                 &asset_path,
                 url,
-                false,
                 correlation,
             )
             .await?;
             let mut response = json_response(
                 StatusCode::OK,
-                &galaxy::the_proxy_collection_document(base, reference, &document),
+                &galaxy::the_proxy_collection_document(base, reference, &document.document),
                 correlation,
             );
-            apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+            apply_cache_headers(
+                &mut response,
+                &Some((document.status, document.provenance.clone())),
+            );
             Ok(response)
         }
         Route::CollectionVersions(reference) => {
             let page = galaxy::the_page_of(read.query);
             let (asset_path, url) = the_document_target(&upstream, &route, page)?;
-            let (document, served) = the_upstream_document(
+            let document = the_document(
                 state,
                 context,
                 repository,
+                &upstream,
+                DocumentKind::Versions,
                 &asset_path,
                 url,
-                false,
                 correlation,
             )
             .await?;
             let mut response = json_response(
                 StatusCode::OK,
-                &galaxy::the_proxy_versions_document(base, reference, &document, page),
+                &galaxy::the_proxy_versions_document(base, reference, &document.document, page),
                 correlation,
             );
-            apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+            apply_cache_headers(
+                &mut response,
+                &Some((document.status, document.provenance.clone())),
+            );
             Ok(response)
         }
         Route::CollectionVersion(reference, version) => {
@@ -1036,18 +1736,19 @@ async fn read_proxy(
                     offset: 0,
                 },
             )?;
-            let (upstream_document, served) = the_upstream_document(
+            let document = the_document(
                 state,
                 context,
                 repository,
+                &upstream,
+                DocumentKind::Version,
                 &asset_path,
                 url,
-                false,
                 correlation,
             )
             .await?;
-            let Some(document) =
-                galaxy::the_proxy_version_document(base, reference, version, &upstream_document)
+            let Some(kept) =
+                galaxy::the_proxy_version_document(base, reference, version, &document.document)
             else {
                 return Err(Failure::the_failure(
                     StatusCode::BAD_GATEWAY,
@@ -1055,8 +1756,11 @@ async fn read_proxy(
                     "the upstream does not declare the sha256 of the artifact",
                 ));
             };
-            let mut response = json_response(StatusCode::OK, &document, correlation);
-            apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+            let mut response = json_response(StatusCode::OK, &kept, correlation);
+            apply_cache_headers(
+                &mut response,
+                &Some((document.status, document.provenance.clone())),
+            );
             Ok(response)
         }
         Route::Artifact(digest, reference, version) => {
@@ -1072,17 +1776,21 @@ async fn read_proxy(
                     offset: 0,
                 },
             )?;
-            let (document, _) = the_upstream_document(
+            // The version document: what the upstream declared about the
+            // artifact. It is read from the cache when it is there, and
+            // the upstream is asked only when it is not.
+            let document = the_document(
                 state,
                 context,
                 repository,
+                &upstream,
+                DocumentKind::Version,
                 &document_path,
                 document_url.clone(),
-                false,
                 correlation,
             )
             .await?;
-            let Some(declared) = galaxy::the_upstream_digest(&document) else {
+            let Some(declared) = galaxy::the_upstream_digest(&document.document) else {
                 return Err(Failure::the_failure(
                     StatusCode::BAD_GATEWAY,
                     "invalid",
@@ -1094,45 +1802,33 @@ async fn read_proxy(
                 // declare: it is a URL nobody built, not one to serve.
                 return Err(RawApiError::NotFound.into());
             }
-            let Some(download) = galaxy::the_upstream_download_url(&document) else {
-                return Err(Failure::the_failure(
-                    StatusCode::BAD_GATEWAY,
-                    "invalid",
-                    "the upstream does not declare where the artifact is",
-                ));
-            };
-            let url = the_artifact_url(&upstream, download)?;
-            let served = match the_artifact(
+            // The bytes: the cache first, and the upstream only when it
+            // does not hold them. The second download of a collection
+            // works with no upstream at all.
+            let (asset, status, provenance) = match the_cached_artifact(
                 state,
                 context,
                 repository,
+                &upstream,
                 &asset_path,
-                url,
                 &declared,
-                correlation,
             )
-            .await
+            .await?
             {
-                Ok(served) => served,
-                Err(first) => {
-                    // The URL the upstream declares may be temporary: the
-                    // document is asked again and the artifact is asked
-                    // with the URL it declares now.
-                    let (refreshed, _) = the_upstream_document(
-                        state,
-                        context,
-                        repository,
-                        &document_path,
-                        document_url.clone(),
-                        true,
-                        correlation,
-                    )
-                    .await?;
-                    let Some(download) = galaxy::the_upstream_download_url(&refreshed) else {
-                        return Err(first);
+                Some(held) => held,
+                None => {
+                    // The upstream is asked for the bytes. The temporary
+                    // URL it declares is renewed here: it is not kept,
+                    // and a URL that has expired is of no use.
+                    let download = match document.download.clone() {
+                        Some(download) => download,
+                        None => {
+                            the_renewed_download(the_fetcher(state)?, &upstream, &document_url)
+                                .await?
+                        }
                     };
-                    let url = the_artifact_url(&upstream, download)?;
-                    the_artifact(
+                    let url = the_artifact_url(&upstream, &download)?;
+                    let served = match the_artifact(
                         state,
                         context,
                         repository,
@@ -1141,37 +1837,59 @@ async fn read_proxy(
                         &declared,
                         correlation,
                     )
-                    .await?
+                    .await
+                    {
+                        Ok(served) => served,
+                        Err(first) => {
+                            // The URL the upstream declares may be
+                            // temporary: it is asked again and the
+                            // artifact is asked with the URL it declares
+                            // now.
+                            let renewed =
+                                the_renewed_download(the_fetcher(state)?, &upstream, &document_url)
+                                    .await;
+                            let Ok(download) = renewed else {
+                                return Err(first);
+                            };
+                            let url = the_artifact_url(&upstream, &download)?;
+                            the_artifact(
+                                state,
+                                context,
+                                repository,
+                                &asset_path,
+                                url,
+                                &declared,
+                                correlation,
+                            )
+                            .await?
+                        }
+                    };
+                    (served.asset, served.status, served.provenance)
                 }
             };
             // The trust gate: a proxy is a repository too, and its
             // channel decides whether this digest may be served.
-            crate::trust::admit(
-                state,
-                context.account().as_str(),
-                repository,
-                &served.asset.digest,
-            )
-            .await
-            .map_err(the_admission_error)?;
-            let etag = crate::raw::conditional::the_etag(&served.asset.digest);
+            crate::trust::admit(state, context.account().as_str(), repository, &asset.digest)
+                .await
+                .map_err(the_admission_error)?;
+            let etag = crate::raw::conditional::the_etag(&asset.digest);
             let bytes = if read.head {
                 Vec::new()
             } else {
                 let store = the_content_store(state)?;
                 store
-                    .get(&served.asset.digest)
+                    .get(&asset.digest)
                     .await
                     .map_err(|error| the_blob_error(&error))?
                     .to_vec()
             };
             let length = if read.head {
-                served.asset.size_bytes as usize
+                asset.size_bytes as usize
             } else {
                 bytes.len()
             };
             let mut response = artifact_response(StatusCode::OK, bytes, &etag, correlation);
-            apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+            apply_cache_headers(&mut response, &Some((status, provenance)));
             apply_common_headers(&mut response, &etag, correlation);
             if read.head
                 && let Ok(value) = HeaderValue::from_str(&length.to_string())
@@ -1181,4 +1899,17 @@ async fn read_proxy(
             Ok(response)
         }
     }
+}
+
+/// The egress client of the proxy plane.
+fn the_fetcher(state: &AppState) -> Result<&ProxyFetcher, Failure> {
+    state
+        .proxy_plane
+        .as_ref()
+        .map(|plane| &plane.fetcher)
+        .ok_or_else(|| {
+            Failure::from(RawApiError::NotImplemented(
+                "this service has no egress for remote proxies",
+            ))
+        })
 }
