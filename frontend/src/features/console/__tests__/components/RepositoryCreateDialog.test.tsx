@@ -372,7 +372,8 @@ describe('RepositoryCreateDialog', () => {
                   served: false,
                   accreditation: 'native_client',
                   accredited_with_native_client: true,
-                  unavailable_reason: 'group backend is disabled in this deployment',
+                  unavailable_reason:
+                    'group backend is disabled in this deployment',
                 },
               ],
             },
@@ -396,7 +397,9 @@ describe('RepositoryCreateDialog', () => {
 
     // Only served modes (`hosted` and `proxy`) are selectable radios; `group` is excluded and explained.
     expect(screen.getAllByRole('radio')).toHaveLength(2);
-    expect(screen.queryByRole('radio', { name: /Group/ })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('radio', { name: /Group/ })
+    ).not.toBeInTheDocument();
     expect(
       screen.getByText(/group backend is disabled in this deployment/)
     ).toBeInTheDocument();
