@@ -23,7 +23,7 @@ cuatro:
 | El descubrimiento | `GET /galaxy/{repo}/api/` | El documento `available_versions`: el proxy anuncia `v3` y solo `v3`. |
 | La colección | `GET /galaxy/{repo}/api/v3/collections/{ns}/{name}/` | La identidad de la collection y su `updated_at`, que el cliente usa para invalidar su caché. |
 | Las versiones | `GET /galaxy/{repo}/api/v3/collections/{ns}/{name}/versions/` | La página paginada (`meta`, `links.next`, `data`). |
-| La versión | `GET /galaxy/{repo}/api/v3/collections/{ns}/{name}/versions/{version}/` | El `download_url`, el `artifact.sha256`, las dependencias y las firmas. |
+| La versión | `GET /galaxy/{repo}/api/v3/collections/{ns}/{name}/versions/{version}/` | El `download_url`, el `artifact.sha256`, las dependencias y las firmas (de la representación, no del documento del upstream: ver §2). |
 | El artefacto | `GET /galaxy/{repo}/artifact/{sha256}/{file}` | Los bytes de la collection, con el digest que el documento de versión declara. |
 
 El upstream se pregunta en la **misma** tabla de rutas: el proxy pide al
@@ -47,6 +47,15 @@ Son tres cosas, y las tres importan:
   antes de servirlos**. Un artefacto cuyos bytes no son los declarados no
   se publica ni se sirve: queda en *quarentena*, con su recibo.
 
+Lo que el cliente lee de los **documentos** (la colección, la página de
+versiones y una versión) es la **representación** que el proxy guarda, no
+el documento que envió el upstream. La diferencia se ve en las **firmas**:
+de cada firma la representación conserva **solo sus hojas de texto** —la
+firma y la clave con la que se firma—, y lo que no es texto no pasa. Es
+decir, lo que se **sirve** es la representación, y el proxy **no certifica
+el contenido** de lo que el upstream escribió dentro de ella (ver el límite
+de §3).
+
 Las versiones que el upstream declara se sirven **en el orden del upstream**
 y con sus propios `created_at`: el proxy no ordena lo que no ha leído.
 
@@ -64,19 +73,56 @@ proxy las sigue **una a una y por su cuenta**:
   baja de `https` a `http` no se sigue nunca;
 - la **credencial del upstream** viaja solo al origen del upstream: el host
   al que lleva la redirección no recibe ninguna credencial;
-- la URL firmada **no se escribe en lo que el proxy guarda**: de los
+- la **credencial de la URL temporal** —la del `download_url`, que es
+  donde viaja la firma— **no se escribe en lo que el proxy guarda**: de los
   documentos del upstream el proxy guarda una **representación** —los
   campos de los que está hecho el dialecto, y nada más— sin el
   `download_url`; y el recibo anota el origen y el camino del origen
   final, nunca su query, que es donde viaja la firma.
 
+### Qué es exactamente lo que no se persiste
+
+La promesa de esta versión es **una y comprobable**: *la credencial de la
+URL temporal* (`download_url`) *no se persiste*, ni en el CAS, ni en los
+recibos, ni en el log, ni en las cabeceras, ni en los errores.
+
+La representación se construye por **allowlist de campos**, no de valores:
+se conservan los campos que el dialecto necesita y **el texto que el
+upstream escribió dentro de ellos se conserva tal cual, sin verificarlo**.
+Eso incluye los **subárboles opacos** del documento de versión —las
+dependencias, las tags y las firmas—, de los que se guarda su texto (y solo
+su texto: una hoja que no es texto no se guarda). Si el upstream escribiera
+un secreto en una tag, **quedaría guardado**, porque el proxy no puede
+saber que lo es. El proxy **no certifica** el contenido de esos textos: lo
+que certifica es el digest de los bytes que él guarda.
+
+Por eso lo que se **sirve** al cliente es la representación —con las
+firmas filtradas a sus hojas de texto—, y no el documento del upstream.
+
+### El límite: los blobs heredados no se purgan
+
 Lo que una **versión anterior** del proxy dejó en el store —el documento
-crudo del upstream, con su `download_url` dentro— **sigue ahí**: esta
-versión no borra blobs ni recibos, porque borrarlos es decisión del
-operador y no suya. Ese documento **no se sirve**: el proxy solo sirve la
-representación que él mismo escribe, y una entrada de caché que no lo es
-se vuelve a pedir al upstream de forma **incondicional** y se reemplaza en
-su sitio en la siguiente petición.
+crudo del upstream, con su `download_url` dentro— **sigue en reposo**: esta
+versión **no borra blobs ni recibos**, porque el borrado es decisión del
+operador y no suya. Ese residuo:
+
+- **no se sirve**: una entrada de caché solo se sirve si **es una
+  representación**, y la condición real de eso es un **punto fijo**: al
+  aplicar la sanitización al documento guardado tiene que devolver el
+  mismo documento. El documento crudo del upstream no es un punto fijo
+  (tiene el `download_url` de más), así que no se sirve. Una entrada que
+  no lo es se vuelve a pedir al upstream de forma **incondicional** y se
+  reemplaza en su sitio en la siguiente petición;
+- **no se regenera solo**: la entrada heredada solo desaparece cuando el
+  documento se vuelve a pedir y la representación lo reemplaza en el mismo
+  sitio;
+- **no se purga de forma automática**: quitarla del store es una operación
+  manual del operador, y hasta entonces el residuo **sigue en reposo**.
+
+La condición que resuelve el límite es **la purga manual de esos blobs**,
+decidida por el operador. Hasta que se decida, el residuo permanece en
+reposo y el proxy se comporta como se ha descrito: no lo sirve y lo
+reemplaza cuando vuelve a preguntar el documento.
 
 ## 4. Cómo se declara el repositorio
 
@@ -167,6 +213,11 @@ del artefacto se dejan como están.
   cliente real.
 - **No entrega la URL del upstream.** Ni en el documento de versión ni en
   la respuesta del artefacto: el cliente no ve el upstream.
+- **No certifica el contenido de los textos opacos.** Lo que el upstream
+  escribió en las dependencias, las tags y las firmas se guarda y se sirve
+  **tal cual**: el proxy comprueba el digest de los bytes que él guarda, no
+  lo que esos bytes dicen. La excepción es que solo sobrevive el **texto**:
+  una hoja que no es texto no se guarda.
 - **No agrupa las descargas de los documentos.** El artefacto sí pasa por
   el coalescedor del proxy (dos peticiones simultáneas del mismo artefacto
   comparten una descarga), pero los **documentos** no: dos peticiones
