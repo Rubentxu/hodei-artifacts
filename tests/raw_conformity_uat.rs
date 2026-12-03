@@ -961,7 +961,16 @@ const MISE_REPOSITORY: &str = FIRST_REPOSITORY;
 /// for. The convention is what the installer's URL template spells, and
 /// what the derived version list reads back.
 fn the_release_path(tool: &str, version: &str, file: &str) -> String {
-    the_path(MISE_REPOSITORY, &format!("mise/{tool}/{version}/{file}"))
+    the_release_path_in(MISE_REPOSITORY, tool, version, file)
+}
+
+/// The path of a release file in a **named** repository.
+///
+/// The recipe of a manifest names the repository it lives in —the URL del
+/// artefacto se comprueba contra él—, so a release that is published in
+/// another repository is published under that repository's own path.
+fn the_release_path_in(repository: &str, tool: &str, version: &str, file: &str) -> String {
+    the_path(repository, &format!("mise/{tool}/{version}/{file}"))
 }
 
 /// The **asset path** of a release file: the path inside the repository,
@@ -2467,7 +2476,7 @@ fn the_trusted_channel_hides_an_unpromoted_release_from_mise() {
     aqua_eager.write_netrc(&alice);
     aqua_eager.trust();
     let mut aqua_case = the_case(
-        "UNI-B02-04",
+        "UNI-B02-13",
         "registro Aqua y release Raw publicados pero sin promocion trusted",
         "mise no obtiene el catalogo privado ni instala una version no aprobada",
         "mise install",
@@ -2549,7 +2558,7 @@ fn the_trusted_channel_hides_an_unpromoted_release_from_mise() {
     aqua_consumer.write_netrc(&alice);
     aqua_consumer.trust();
     let mut aqua_case = the_case(
-        "UNI-B02-05",
+        "UNI-B02-14",
         "manifiesto, tarball y sidecar Aqua promocionados al canal trusted",
         "mise autentica el catalogo y ejecuta la release aprobada",
         "mise install ; mise exec aqua:hodei-hello -- hodei-hello --version",
@@ -2632,7 +2641,7 @@ fn the_trusted_channel_hides_an_unpromoted_release_from_mise() {
     aqua_late.write_netrc(&alice);
     aqua_late.trust();
     let mut aqua_revoked_case = the_case(
-        "UNI-B02-06",
+        "UNI-B02-15",
         "release Aqua aprobada cuya huella fue revocada",
         "el manifiesto proyectado retira la receta y mise no instala nada",
         "mise install",
@@ -2796,6 +2805,988 @@ fn the_path_of_a_release_is_immutable() {
         case.command
     );
     support::record(case);
+
+    support::stop(&mut service);
+}
+
+// ---------------------------------------------------------------------------
+// UNI-B02-07..12 — a REAL external tool, with a real recipe and real bytes.
+//
+// The cases above install a tool of this project: the bytes are made by
+// the test and the identity is one that belongs to nobody. This one
+// installs a tool of **another author**: `rhysd/actionlint`, with the
+// bytes of a public release and the digest that the author published with
+// them. The identity is the real one, and the recipe is the projection of
+// the upstream recipe into the private registry.
+//
+// What is measured is not "does a fixture install": it is whether the
+// private registry can serve the recipe of a real third-party tool, with
+// its real bytes and its real digest, to a real `mise`, and whether the
+// client needs to leave the machine to do it.
+// ---------------------------------------------------------------------------
+
+/// The identity of the real tool under test.
+///
+/// It is not a name invented for a test: it is the identity of a real
+/// package of a real author, and the version is a public release.
+const REAL_TOOL: &str = "rhysd/actionlint";
+
+/// The version of the public release under test.
+const REAL_VERSION: &str = "1.7.12";
+
+/// The name the **upstream** gave the asset of that release.
+///
+/// The mirror keeps it: the file that the registry serves is named as the
+/// author named it, and the recipe of the mirror spells the name of the
+/// file with the version in it.
+const REAL_ASSET: &str = "actionlint_1.7.12_linux_amd64.tar.gz";
+
+/// Where the release is published by its author.
+const REAL_UPSTREAM_RELEASE: &str = "https://github.com/rhysd/actionlint/releases/download/v1.7.12";
+
+/// The checksum list the author published next to the release.
+const REAL_UPSTREAM_CHECKSUMS: &str = "actionlint_1.7.12_checksums.txt";
+
+/// The version of the `mise` client with which this profile is certified.
+///
+/// The behaviour the cases below depend on —the shape of the Aqua
+/// registry, the notice about the name of a package, the way the client
+/// resolves a recipe that carries no GitHub identity— is the behaviour of
+/// **this** version. The client is **asserted**, not assumed.
+const REAL_MISE_VERSION: &str = "2026.8.6";
+
+/// The version of the `mise` client that is installed.
+fn the_mise_version() -> String {
+    let output = Command::new(the_mise())
+        .arg("--version")
+        .output()
+        .expect("the mise CLI answers");
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+/// Where the bytes of the release came from.
+///
+/// The distinction matters for what the evidence proves. Bytes that were
+/// **downloaded** in this run were compared with the checksum list that
+/// was downloaded with them: the comparison is against the author. Bytes
+/// that come from the **cache** are only compared with the list that was
+/// cached next to them: the origin is **not** revalidated against the
+/// author in that run, and the report says so.
+enum UpstreamSource {
+    /// Downloaded from the release of the author, in this run.
+    Downloaded,
+    /// Taken from the local cache of a previous run.
+    Cached,
+}
+
+impl std::fmt::Display for UpstreamSource {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            UpstreamSource::Downloaded => {
+                write!(
+                    formatter,
+                    "descargados del release del autor en esta ejecucion"
+                )
+            }
+            UpstreamSource::Cached => write!(
+                formatter,
+                "tomados de la cache local: el origen no se revalida contra el upstream en esta \
+                 ejecucion"
+            ),
+        }
+    }
+}
+
+/// Where the upstream bytes are kept.
+///
+/// The bytes of a public release are fetched **once** and kept: the run
+/// that denies the external network needs them at hand, and a release
+/// under a fixed version does not change. The directory can be named by
+/// `HODEI_AQUA_UPSTREAM_DIR`.
+fn the_upstream_directory() -> PathBuf {
+    if let Some(directory) = std::env::var_os("HODEI_AQUA_UPSTREAM_DIR") {
+        return PathBuf::from(directory);
+    }
+    let target = option_env!("CARGO_TARGET_DIR").unwrap_or("target");
+    PathBuf::from(target)
+        .join("uat")
+        .join("hsp377-aqua-upstream")
+}
+
+/// The bytes of the real release, the digest the upstream published, the
+/// line it published that digest in, and where the bytes came from.
+///
+/// The digest is **the upstream's**: it is read from the checksum list
+/// that the author published next to the archive, and the bytes are
+/// compared with it. A mirror that had changed one byte would not pass
+/// this, and the sidecar that the registry serves is the upstream's own
+/// line, byte for byte.
+///
+/// **The source travels with the answer.** The download happens with the
+/// real network —this fixture is not sandboxed— and the bytes are kept
+/// for the next run. In a run that takes them from the cache, the
+/// comparison is against the cached list and not against the author of
+/// that moment: the report has to say which one it was, or a cached run
+/// would read as a fresh verification.
+///
+/// When neither the cache nor the network have the release, the answer
+/// is the **reason**, and the accreditation does not run: a case that did
+/// not run has not proved anything, and it is not a failure of the
+/// product either.
+fn the_real_upstream_release() -> Result<(PathBuf, String, String, UpstreamSource), String> {
+    let directory = the_upstream_directory();
+    let asset = directory.join(REAL_ASSET);
+    let checksums = directory.join(REAL_UPSTREAM_CHECKSUMS);
+    let mut source = UpstreamSource::Cached;
+    if !asset.exists() || !checksums.exists() {
+        source = UpstreamSource::Downloaded;
+        the_download_of_the_upstream(&asset, &checksums)?;
+    }
+    let listing = std::fs::read_to_string(&checksums)
+        .map_err(|error| format!("the checksum list of the upstream is not readable: {error}"))?;
+    let line = listing
+        .lines()
+        .find(|line| line.split_whitespace().last() == Some(REAL_ASSET))
+        .unwrap_or_else(|| panic!("the upstream checksum list does not name {REAL_ASSET}"));
+    let digest = line
+        .split_whitespace()
+        .next()
+        .expect("the line states a digest")
+        .to_string();
+    assert_eq!(digest.len(), 64, "the upstream states a SHA-256");
+    assert_eq!(
+        support::sha256_of(&asset),
+        digest,
+        "the bytes are the ones the upstream published"
+    );
+    Ok((asset, digest, format!("{line}\n"), source))
+}
+
+/// Downloads the release and its checksum list from the author.
+///
+/// The download is the **real** one, with the real network: the bytes of
+/// a public release are not invented, and this fixture is not sandboxed.
+/// When the network is not there, the **reason** comes back, and the
+/// accreditation is recorded as `NOT_RUN` —never as a pass, and never as
+/// a failure of the product.
+fn the_download_of_the_upstream(asset: &Path, checksums: &Path) -> Result<(), String> {
+    let directory = the_upstream_directory();
+    if std::fs::create_dir_all(&directory).is_err() {
+        return Err(format!(
+            "the cache directory {} cannot be created",
+            directory.display()
+        ));
+    }
+    for (url, into) in [
+        (format!("{REAL_UPSTREAM_RELEASE}/{REAL_ASSET}"), asset),
+        (
+            format!("{REAL_UPSTREAM_RELEASE}/{REAL_UPSTREAM_CHECKSUMS}"),
+            checksums,
+        ),
+    ] {
+        let status = Command::new("curl")
+            .args([
+                "--silent",
+                "--show-error",
+                "--fail",
+                "--location",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "60",
+                "--output",
+            ])
+            .arg(into)
+            .arg(&url)
+            .status()
+            .map_err(|error| format!("the release {url} cannot be fetched: {error}"))?;
+        if !status.success() {
+            return Err(format!(
+                "the release {url} is not reachable from here (curl exit {})",
+                status.code().unwrap_or(-1)
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// How to seed the cache, for the run that has no network.
+///
+/// The archive and the list of checksums are public: seeding the cache
+/// is two `curl`, and it is what turns a `NOT_RUN` into a run that
+/// measures.
+fn the_seeding_of_the_cache() -> String {
+    let directory = the_upstream_directory();
+    format!(
+        "mkdir -p {directory} && curl -fsSL -o {directory}/{REAL_ASSET} \
+         {REAL_UPSTREAM_RELEASE}/{REAL_ASSET} && curl -fsSL -o \
+         {directory}/{REAL_UPSTREAM_CHECKSUMS} \
+         {REAL_UPSTREAM_RELEASE}/{REAL_UPSTREAM_CHECKSUMS}",
+        directory = directory.display()
+    )
+}
+
+/// The curated Aqua recipe of the real tool.
+///
+/// The upstream recipe of `rhysd/actionlint` is a `github_release`: it
+/// asks **GitHub** for the release, with `repo_owner` and `repo_name`,
+/// and the client discovers its versions there. The private registry
+/// does not let a client leave, so the recipe of the mirror is the same
+/// tool with the same identity, with the release served by the Raw
+/// repository of the account and with the digest the author published.
+///
+/// The name of the asset is the upstream's own, with the version in it:
+/// the file the registry serves is named as the author named it.
+///
+/// The recipe names the repository it lives in: the URL of the artefact
+/// is checked against the repository of the manifest, so a recipe of one
+/// repository cannot point at the release of another.
+fn an_aqua_registry_of_the_real_tool_in(repository: &str, port: u16) -> String {
+    let base = format!("http://127.0.0.1:{port}/repository/{repository}");
+    format!(
+        r#"packages:
+  - type: http
+    name: {REAL_TOOL}
+    description: Static checker for GitHub Actions workflow files
+    url: "{base}/mise/{REAL_TOOL}/{{{{.Version}}}}/actionlint_{{{{.Version}}}}_linux_amd64.tar.gz"
+    files:
+      - name: actionlint
+        src: "actionlint"
+    supported_envs:
+      - linux
+      - amd64
+    checksum:
+      type: http
+      url: "{base}/mise/{REAL_TOOL}/{{{{.Version}}}}/actionlint_{{{{.Version}}}}_linux_amd64.tar.gz.sha256"
+      algorithm: sha256
+      file_format: regexp
+      pattern:
+        checksum: '^\b([A-Fa-f0-9]{{64}})\b'
+        file: '^\b[A-Fa-f0-9]{{64}}\b\s+(\S+)$'
+"#
+    )
+}
+
+/// The recipe of the real tool in the repository of the walkthrough.
+fn an_aqua_registry_of_the_real_tool(port: u16) -> String {
+    an_aqua_registry_of_the_real_tool_in(MISE_REPOSITORY, port)
+}
+
+/// The upstream recipe of the real tool, **as the author publishes it**.
+///
+/// This is the shape the private registry refuses: a recipe with a GitHub
+/// identity asks the client to leave the machine, and the registry does
+/// not project it.
+fn an_upstream_aqua_registry() -> String {
+    r#"packages:
+  - type: github_release
+    repo_owner: rhysd
+    repo_name: actionlint
+    description: Static checker for GitHub Actions workflow files
+    asset: actionlint_{{trimV .Version}}_{{.OS}}_{{.Arch}}.{{.Format}}
+"#
+    .to_string()
+}
+
+/// The private Aqua registry and the fixed package declaration of a
+/// consumer of the real tool.
+fn a_mise_aqua_config_of_the_real_tool_in(repository: &str, port: u16, version: &str) -> String {
+    let registry = format!("http://127.0.0.1:{port}/repository/{repository}/aqua/");
+    format!(
+        "[settings]\n\
+         aqua.registries = [\"{registry}\"]\n\
+         aqua.baked_registry = false\n\
+         aqua.registry_cache_ttl = \"0s\"\n\
+         registry_floating = false\n\
+         [tools]\n\
+         \"aqua:{REAL_TOOL}\" = \"{version}\"\n"
+    )
+}
+
+/// The declaration of a consumer of the real tool in the repository of the
+/// walkthrough.
+fn a_mise_aqua_config_of_the_real_tool(port: u16, version: &str) -> String {
+    a_mise_aqua_config_of_the_real_tool_in(MISE_REPOSITORY, port, version)
+}
+
+/// The cases of the accreditation of the real external tool.
+///
+/// The list is **complete** and it is declared before anything runs: a
+/// run that does not reach one of these cases leaves it `NOT_RUN` in the
+/// report of the laboratory, whose summary is then **not green**. A
+/// skipped case is not a green case.
+///
+/// Each row carries the identifier of the report of conformity, the
+/// identifier of the laboratory, the title of the case there, what is
+/// given, what is done, and the command.
+const THE_REAL_TOOL_CASES: &[(&str, &str, &str, &str, &str, &str)] = &[
+    (
+        "UNI-B02-06",
+        "hsp377-aqua-real-tool-install",
+        "una herramienta externa real se instala por la URL Hodei y ejecuta el binario del upstream",
+        "receta Aqua de una herramienta externa real (rhysd/actionlint 1.7.12) con los bytes y el \
+         digest publicados por el upstream",
+        "mise instala por la URL Hodei, verifica el digest del upstream y ejecuta el binario real",
+        "mise install ; mise exec aqua:rhysd/actionlint -- actionlint --version ; mise lock",
+    ),
+    (
+        "UNI-B02-07",
+        "hsp377-aqua-real-tool-locked-reinstall",
+        "una maquina limpia reinstala el release real desde el lockfile",
+        "mise.lock con la URL Hodei y el checksum del upstream en una cache vacia",
+        "mise install --locked reinstala el binario real y lo ejecuta",
+        "mise install --locked ; mise exec aqua:rhysd/actionlint -- actionlint --version",
+    ),
+    (
+        "UNI-B02-08",
+        "hsp377-aqua-real-tool-wrong-credential",
+        "una credencial que el registro no acepta no instala nada",
+        "una .netrc con una credencial que el registro no acepta",
+        "mise install se niega con el 401 del registro y no instala nada",
+        "mise install",
+    ),
+    (
+        "UNI-B02-09",
+        "hsp377-aqua-real-tool-discovery-route",
+        "la ruta de discovery de versiones no existe y no se consulta GitHub",
+        "receta Aqua sin identidad GitHub en el registro privado",
+        "mise ls-remote no descubre versiones y no consulta GitHub: la via es la version fijada y \
+         el lock",
+        "mise ls-remote aqua:rhysd/actionlint",
+    ),
+    (
+        "UNI-B02-10",
+        "hsp377-aqua-real-tool-github-identity-refused",
+        "la receta del upstream con identidad GitHub no se proyecta",
+        "receta Aqua del upstream con repo_owner y repo_name",
+        "el manifiesto no se proyecta: el cliente no puede descubrir versiones en GitHub",
+        "GET /repository/real-tool/aqua/registry.yaml",
+    ),
+    (
+        "UNI-B02-11",
+        "hsp377-aqua-real-tool-absent-package",
+        "un paquete real ausente no cae al registro Aqua integrado",
+        "paquete real ausente en el registro privado con baked_registry deshabilitado",
+        "mise falla sin recurrir al registro Aqua integrado ni instalar nada",
+        "mise install",
+    ),
+    (
+        "UNI-B02-12",
+        "hsp377-aqua-real-tool-tampered-sidecar",
+        "un sidecar con el digest de otro fichero retira la receta de la proyeccion",
+        "receta Aqua de una release cuyo sidecar declara el digest de otro fichero",
+        "la release no es servible, la receta sale de la proyeccion y mise no instala nada",
+        "mise install",
+    ),
+];
+
+/// The report row of one of the cases of the accreditation.
+fn the_real_tool_case(index: usize) -> Case {
+    let (id, _, _, given, when, command) = THE_REAL_TOOL_CASES[index];
+    the_case(id, given, when, command)
+}
+
+/// The cases of the accreditation, as the laboratory names them.
+fn the_real_tool_lab_cases() -> Vec<(&'static str, &'static str)> {
+    THE_REAL_TOOL_CASES
+        .iter()
+        .map(|(_, laboratory, title, ..)| (*laboratory, *title))
+        .collect()
+}
+
+/// Records that the accreditation of the real tool did not run.
+///
+/// The case is **not** a pass and **not** a failure of the product: it
+/// did not run, and the report says why. The report of the laboratory
+/// keeps it apart from the passes —its summary is not green with a
+/// `NOT_RUN` in it— and the report of conformity carries the row with
+/// the reason, so that the archive says what did not happen and how to
+/// make it happen.
+///
+/// The suite **does not fail**: an environment without network and
+/// without a seeded cache is not a defect of the registry. What it must
+/// not be is a green case that measured nothing.
+fn the_real_tool_is_not_run(reason: &str) {
+    let line = format!("NOT_RUN: hsp377-aqua-real-tool: {reason}");
+    println!("{line}");
+    support::lab::expect_registry_lab_cases(&the_real_tool_lab_cases());
+    for (index, (_, laboratory, title, ..)) in THE_REAL_TOOL_CASES.iter().enumerate() {
+        support::lab::record_registry_lab(
+            support::lab::LabCase::new(laboratory, title).not_run(reason),
+        );
+        let mut case = the_real_tool_case(index);
+        case.outcome = format!(
+            "NOT RUN: {reason}. Para ejercitarlo, siembra la cache: {}",
+            the_seeding_of_the_cache()
+        );
+        support::record(case);
+    }
+    the_evidence_of_the_real_tool(&format!(
+        "state: NOT_RUN\n\
+         reason: {reason}\n\
+         seeding of the cache: {}\n",
+        the_seeding_of_the_cache()
+    ));
+}
+
+/// The evidence file of the accreditation of the real tool.
+fn the_evidence_of_the_real_tool(contents: &str) {
+    let evidence = PathBuf::from(option_env!("CARGO_TARGET_DIR").unwrap_or("target"))
+        .join("uat")
+        .join("hsp377-aqua-real-tool.txt");
+    if let Some(directory) = evidence.parent() {
+        std::fs::create_dir_all(directory).expect("the directory of the evidence");
+    }
+    std::fs::write(&evidence, contents).expect("the evidence is written");
+}
+
+/// A real external tool is installed, locked and reinstalled by its own
+/// recipe, and the client never leaves the machine to do it.
+///
+/// The tool is `rhysd/actionlint` and the version is `1.7.12`: the bytes
+/// are the ones the author published and the digest is the one the author
+/// published with them. The credential is proved in both directions: the
+/// right one installs, a wrong one installs nothing, and the recipe
+/// itself is not served to a client that does not authenticate.
+///
+/// The **discovery of versions** is measured and not presupposed: the
+/// private registry has no route to publish versions to a client, and the
+/// recipe cannot carry the GitHub identity that would give the client
+/// one. What the client has is the **fixed version** and the
+/// **lockfile**, and both are proved to work on a machine that has
+/// nothing cached.
+#[test]
+fn a_real_external_tool_is_installed_locked_and_reinstalled_by_its_own_recipe() {
+    require_mise();
+    // The client is asserted, not assumed: the behaviour these cases
+    // measure is the behaviour of this version of `mise`.
+    let client = the_mise_version();
+    assert!(
+        client.starts_with(REAL_MISE_VERSION),
+        "this profile is certified with mise {REAL_MISE_VERSION}, and the installed client is \
+         {client}"
+    );
+    let deployment = Deployment::new();
+    // Two more repositories of the same account: one for the recipe that
+    // must not be projected, and one for the release whose sidecar does
+    // not correspond.
+    deployment.seed_with(&["real-tool", "real-tool-tampered"]);
+    let port = support::free_port();
+    let public_base = format!("http://127.0.0.1:{port}");
+    let mut service =
+        deployment.start_on(port, &[("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    // The bytes of the real release, the digest the upstream published,
+    // and where those bytes came from. Without the release —no network and
+    // no seeded cache— the accreditation does **not** run: it is recorded
+    // as `NOT_RUN`, with the reason, and the suite does not fail.
+    let (archive, upstream_digest, upstream_line, upstream_source) =
+        match the_real_upstream_release() {
+            Ok(release) => release,
+            Err(reason) => {
+                the_real_tool_is_not_run(&reason);
+                return;
+            }
+        };
+    // The cases are inscribed before they run: a run that dies in the
+    // middle leaves them `NOT_RUN`, and a report with a `NOT_RUN` in it
+    // is never green.
+    support::lab::expect_registry_lab_cases(&the_real_tool_lab_cases());
+    for (laboratory, title) in the_real_tool_lab_cases() {
+        support::lab::record_registry_lab(
+            support::lab::LabCase::new(laboratory, title)
+                .not_run("the case did not run in this execution"),
+        );
+    }
+
+    // The mirror of the release: the same bytes, the same digest, under
+    // the identity of the tool and under the name the upstream gave the
+    // asset.
+    let staging = deployment.directory.path().join("real-tool");
+    std::fs::create_dir_all(&staging).expect("the staging of the real release");
+    let mirrored = staging.join(REAL_ASSET);
+    std::fs::copy(&archive, &mirrored).expect("the real bytes are copied");
+    assert_eq!(
+        support::sha256_of(&mirrored),
+        upstream_digest,
+        "the mirror carries the bytes of the upstream release"
+    );
+    // The sidecar is the upstream's own line, byte for byte: the digest
+    // the author wrote, next to the name the author gave the file. The
+    // author publishes **one list**, not a sidecar per asset: this is the
+    // line that the publisher —here the fixture— materializes from it.
+    let sidecar = staging.join(format!("{REAL_ASSET}.sha256"));
+    std::fs::write(&sidecar, upstream_line.as_bytes()).expect("the upstream sidecar is written");
+    let sidecar_digest = support::sha256_of(&sidecar);
+    for (path, file, declared) in [
+        (
+            the_release_path(REAL_TOOL, REAL_VERSION, REAL_ASSET),
+            mirrored.clone(),
+            upstream_digest.clone(),
+        ),
+        (
+            the_release_path(REAL_TOOL, REAL_VERSION, &format!("{REAL_ASSET}.sha256")),
+            sidecar,
+            sidecar_digest,
+        ),
+    ] {
+        let answer = publish_the_release(port, &token, &path, &file, &declared);
+        assert_eq!(
+            answer.status,
+            201,
+            "the publication of {path} failed:\n{}",
+            deployment.the_log()
+        );
+    }
+
+    // The curated recipe of the real tool.
+    let registry_directory = deployment.directory.path().join("aqua-real");
+    std::fs::create_dir_all(&registry_directory).expect("the directory of the recipe");
+    let registry_file = registry_directory.join("registry.yaml");
+    std::fs::write(&registry_file, an_aqua_registry_of_the_real_tool(port))
+        .expect("the recipe of the real tool is written");
+    let registry_path = the_path(MISE_REPOSITORY, "aqua/registry.yaml");
+    let published = publish_the_release(
+        port,
+        &token,
+        &registry_path,
+        &registry_file,
+        &support::sha256_of(&registry_file),
+    );
+    assert_eq!(
+        published.status,
+        201,
+        "publishing the recipe of the real tool failed:\n{}",
+        deployment.the_log()
+    );
+
+    // What the client receives is the **projection**: the same recipe with
+    // the URL of this deployment, and without a GitHub identity.
+    let projected_path = deployment
+        .directory
+        .path()
+        .join("projected-real-registry.yaml");
+    let projection =
+        support::Curl::download(port, &registry_path, &token, Some(&projected_path)).run();
+    assert_eq!(projection.status, 200, "{}", deployment.the_log());
+    let projected = std::fs::read_to_string(&projected_path).expect("the projection is saved");
+    assert!(
+        projected.contains(&format!("name: {REAL_TOOL}")),
+        "the projection names the real tool:\n{projected}"
+    );
+    assert!(
+        projected.contains("{{.Version}}"),
+        "the projection preserves the version placeholder:\n{projected}"
+    );
+    assert!(
+        projected.contains(&format!(
+            "/repository/{MISE_REPOSITORY}/mise/{REAL_TOOL}/{{{{.Version}}}}/"
+        )),
+        "the projection points to the release of this deployment:\n{projected}"
+    );
+    assert!(
+        !projected.contains("repo_owner") && !projected.contains("repo_name"),
+        "the projection carries no GitHub identity:\n{projected}"
+    );
+
+    // The credential is proved in the reading too: the recipe is not
+    // served to a client that does not authenticate.
+    let anonymous = support::Curl::download(port, &registry_path, "", None).run();
+    assert_eq!(
+        anonymous.status, 401,
+        "the recipe is not served without a credential"
+    );
+
+    // The consumer of the real tool, with its own empty cache.
+    let root = deployment.directory.path().join("real-consumers");
+    let config = a_mise_aqua_config_of_the_real_tool(port, REAL_VERSION);
+    let consumer = Mise::new(&root, "operator");
+    consumer.write_config(&config);
+    consumer.write_netrc(&token);
+    consumer.trust();
+
+    let mut case = the_real_tool_case(0);
+    support::record(case.clone());
+
+    let installed = consumer.run_ok(&["install"]);
+    // The client runs with a **closed proxy** imposed on it. What this
+    // checks is that the client did not even try to use it: the address
+    // of the proxy does not appear in its output. That is what "the
+    // install path needs no external API" looks like from here, and it
+    // is **not** a proof of absence of egress — a client that ignored
+    // the proxy variables would leave without this noticing.
+    assert!(
+        !installed.output.contains("127.0.0.1:9"),
+        "the client did not try to use the closed proxy:\n{}",
+        installed.output
+    );
+    assert!(
+        consumer.the_installs() >= 1,
+        "the real tool is the one that is installed"
+    );
+    let answer = consumer.run_ok(&[
+        "exec",
+        &format!("aqua:{REAL_TOOL}"),
+        "--",
+        "actionlint",
+        "--version",
+    ]);
+    assert!(
+        answer.stdout.contains(REAL_VERSION),
+        "the installed binary is the real upstream release:\n{}",
+        answer.output
+    );
+    assert!(
+        answer
+            .stdout
+            .contains("installed by downloading from release page"),
+        "the installed binary is the upstream build and not a fixture:\n{}",
+        answer.output
+    );
+    assert!(
+        !answer.output.contains("invalid aqua tool"),
+        "the name of a real package is the form the client expects:\n{}",
+        answer.output
+    );
+    consumer.run_ok(&["lock"]);
+    let lockfile = consumer.the_lockfile();
+    assert!(
+        lockfile.contains(&upstream_digest),
+        "the lockfile retains the digest the upstream published:\n{lockfile}"
+    );
+    assert!(
+        lockfile.contains(&format!(
+            "/repository/{MISE_REPOSITORY}/mise/{REAL_TOOL}/{REAL_VERSION}/{REAL_ASSET}"
+        )),
+        "the lockfile points to the release of this deployment:\n{lockfile}"
+    );
+    assert!(
+        !lockfile.contains(&token),
+        "the lockfile does not contain the credential"
+    );
+    assert!(
+        !config.contains(&token),
+        "the project config does not contain the credential"
+    );
+    // The lockfile names **one** artefact. The client writes an entry per
+    // platform, and every one of them carries the same URL and the same
+    // digest, because the recipe has a single URL: the entries are the
+    // platform keys of the client, not several verified artefacts.
+    let locked_urls = lockfile
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("url = \""))
+        .map(|line| line.trim_end_matches('"'))
+        .collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(
+        locked_urls.len(),
+        1,
+        "the lockfile names one artefact and one digest for every platform:\n{lockfile}"
+    );
+    case.outcome = format!(
+        "actionlint respondio {} con mise {client}; bytes: {upstream_source}; el lock nombra un \
+         solo artefacto (la URL Hodei y el SHA-256 del upstream) para todas las plataformas",
+        answer.stdout.lines().next().unwrap_or("").trim()
+    );
+    case.passed = true;
+    support::record(case);
+
+    // The clean machine: the project and the lockfile, and nothing else.
+    let clean = Mise::new(&root, "clean-machine");
+    clean.write_config(&config);
+    clean.write_lockfile(&lockfile);
+    clean.write_netrc(&token);
+    clean.trust();
+    let mut clean_case = the_real_tool_case(1);
+    support::record(clean_case.clone());
+    let clean_install = clean.run_ok(&["install", "--locked"]);
+    assert!(
+        !clean_install.output.contains("127.0.0.1:9"),
+        "the client did not try to use the closed proxy:\n{}",
+        clean_install.output
+    );
+    assert!(
+        clean.the_installs() >= 1,
+        "the empty consumer installed the locked tool"
+    );
+    let clean_answer = clean.run_ok(&[
+        "exec",
+        &format!("aqua:{REAL_TOOL}"),
+        "--",
+        "actionlint",
+        "--version",
+    ]);
+    assert!(
+        clean_answer.stdout.contains(REAL_VERSION),
+        "the clean consumer executes the pinned release:\n{}",
+        clean_answer.output
+    );
+    clean_case.outcome = format!(
+        "mise exec limpio respondio {}",
+        clean_answer.stdout.lines().next().unwrap_or("").trim()
+    );
+    clean_case.passed = true;
+    support::record(clean_case);
+
+    // The credential that the registry does not accept: nothing is
+    // installed.
+    let stranger = Mise::new(&root, "wrong-credential");
+    stranger.write_config(&config);
+    stranger.write_netrc("a-credential-that-is-not-valid");
+    stranger.trust();
+    let mut stranger_case = the_real_tool_case(2);
+    support::record(stranger_case.clone());
+    let refused = stranger.run_failed(&["install"]);
+    assert!(
+        refused.output.contains("401"),
+        "the refusal says what the registry answered:\n{}",
+        refused.output
+    );
+    assert_eq!(
+        stranger.the_installs(),
+        0,
+        "a refused credential installs nothing"
+    );
+    stranger_case.outcome = "mise install exit 1 con HTTP 401, installs vacio".to_string();
+    stranger_case.passed = true;
+    support::record(stranger_case);
+
+    // The route of the **discovery of versions**, measured and not
+    // presupposed.
+    let discovery = consumer.run(&["ls-remote", &format!("aqua:{REAL_TOOL}")]);
+    assert!(
+        discovery
+            .output
+            .contains("does not have repo_owner and/or repo_name"),
+        "the client says that the recipe has no route to discover versions:\n{}",
+        discovery.output
+    );
+    assert!(
+        discovery.output.contains("No versions found"),
+        "the private registry publishes no version to discover:\n{}",
+        discovery.output
+    );
+    assert!(
+        !discovery.output.contains("github.com"),
+        "the client did not ask GitHub for the versions:\n{}",
+        discovery.output
+    );
+    let mut discovery_case = the_real_tool_case(3);
+    support::record(discovery_case.clone());
+    discovery_case.outcome = format!(
+        "ls-remote: {} (sin consulta a github.com)",
+        discovery.output.lines().last().unwrap_or("").trim()
+    );
+    discovery_case.passed = true;
+    support::record(discovery_case);
+
+    // The upstream recipe, **as the author publishes it**, is not
+    // projected: a recipe with a GitHub identity would send the client
+    // out of the private registry.
+    let upstream_file = deployment.directory.path().join("upstream-registry.yaml");
+    std::fs::write(&upstream_file, an_upstream_aqua_registry())
+        .expect("the upstream recipe is written");
+    let upstream_path = the_path("real-tool", "aqua/registry.yaml");
+    let upstream_published = publish_the_release(
+        port,
+        &token,
+        &upstream_path,
+        &upstream_file,
+        &support::sha256_of(&upstream_file),
+    );
+    assert_eq!(
+        upstream_published.status,
+        201,
+        "publishing the upstream recipe failed:\n{}",
+        deployment.the_log()
+    );
+    let upstream_projection = support::Curl::download(port, &upstream_path, &token, None).run();
+    assert_eq!(
+        upstream_projection.status, 404,
+        "the upstream recipe, with its GitHub identity, is not projected"
+    );
+    let mut upstream_case = the_real_tool_case(4);
+    support::record(upstream_case.clone());
+    upstream_case.outcome = "404 en la proyeccion del manifiesto con identidad GitHub".to_string();
+    upstream_case.passed = true;
+    support::record(upstream_case);
+
+    // And a package that is not published: the client does not fall back
+    // to the registry that is built into it.
+    let absent_config = config.replace(
+        &format!("\"aqua:{REAL_TOOL}\" = \"{REAL_VERSION}\""),
+        "\"aqua:rhysd/never-published\" = \"1.0.0\"",
+    );
+    assert_ne!(absent_config, config, "the absent package is selected");
+    let absent = Mise::new(&root, "no-public-fallback");
+    absent.write_config(&absent_config);
+    absent.write_netrc(&token);
+    absent.trust();
+    let mut absent_case = the_real_tool_case(5);
+    support::record(absent_case.clone());
+    let absent_run = absent.run_failed(&["install"]);
+    assert_eq!(
+        absent.the_installs(),
+        0,
+        "an absent private package installs nothing"
+    );
+    assert!(
+        !absent_run.output.contains("127.0.0.1:9"),
+        "the client did not try to use the closed proxy to find the package:\n{}",
+        absent_run.output
+    );
+    absent_case.outcome =
+        "mise install fallo sin intentar el proxy cerrado y sin installs".to_string();
+    absent_case.passed = true;
+    support::record(absent_case);
+
+    // The sidecar that describes **another** file: the release is not
+    // servable, the recipe leaves the projection, and the client installs
+    // nothing. The control is in the service; this is its end-to-end
+    // proof, with the real tool.
+    let tampered_repository = "real-tool-tampered";
+    let tampered_staging = deployment.directory.path().join("real-tool-tampered");
+    std::fs::create_dir_all(&tampered_staging).expect("the staging of the tampered release");
+    let tampered_archive = tampered_staging.join(REAL_ASSET);
+    std::fs::copy(&archive, &tampered_archive).expect("the real bytes are copied");
+    // The sidecar states another digest: it describes another file.
+    let tampered_sidecar = tampered_staging.join(format!("{REAL_ASSET}.sha256"));
+    std::fs::write(
+        &tampered_sidecar,
+        the_checksum_file(REAL_ASSET, &"0".repeat(64)),
+    )
+    .expect("the tampered sidecar is written");
+    let tampered_sidecar_digest = support::sha256_of(&tampered_sidecar);
+    for (path, file, declared) in [
+        (
+            the_release_path_in(tampered_repository, REAL_TOOL, REAL_VERSION, REAL_ASSET),
+            tampered_archive,
+            upstream_digest.clone(),
+        ),
+        (
+            the_release_path_in(
+                tampered_repository,
+                REAL_TOOL,
+                REAL_VERSION,
+                &format!("{REAL_ASSET}.sha256"),
+            ),
+            tampered_sidecar,
+            tampered_sidecar_digest,
+        ),
+    ] {
+        let answer = publish_the_release(port, &token, &path, &file, &declared);
+        assert_eq!(
+            answer.status,
+            201,
+            "the publication of {path} failed:\n{}",
+            deployment.the_log()
+        );
+    }
+    let tampered_registry_file = deployment.directory.path().join("tampered-registry.yaml");
+    std::fs::write(
+        &tampered_registry_file,
+        an_aqua_registry_of_the_real_tool_in(tampered_repository, port),
+    )
+    .expect("the recipe of the tampered repository is written");
+    let tampered_registry_path = the_path(tampered_repository, "aqua/registry.yaml");
+    let tampered_published = publish_the_release(
+        port,
+        &token,
+        &tampered_registry_path,
+        &tampered_registry_file,
+        &support::sha256_of(&tampered_registry_file),
+    );
+    assert_eq!(
+        tampered_published.status,
+        201,
+        "publishing the recipe of the tampered repository failed:\n{}",
+        deployment.the_log()
+    );
+    // The manifest is served, and the recipe is **not** in it: the release
+    // is not servable because its sidecar describes another file.
+    let tampered_projection_path = deployment.directory.path().join("tampered-projection.yaml");
+    let tampered_projection = support::Curl::download(
+        port,
+        &tampered_registry_path,
+        &token,
+        Some(&tampered_projection_path),
+    )
+    .run();
+    assert_eq!(tampered_projection.status, 200, "{}", deployment.the_log());
+    let tampered_body =
+        std::fs::read_to_string(&tampered_projection_path).expect("the projection is saved");
+    assert!(
+        !tampered_body.contains(REAL_TOOL),
+        "the recipe of a release whose sidecar does not correspond is withdrawn:\n{tampered_body}"
+    );
+    // And the client of that registry installs nothing.
+    let tampered = Mise::new(&root, "tampered-sidecar");
+    tampered.write_config(&a_mise_aqua_config_of_the_real_tool_in(
+        tampered_repository,
+        port,
+        REAL_VERSION,
+    ));
+    tampered.write_netrc(&token);
+    tampered.trust();
+    let mut tampered_case = the_real_tool_case(6);
+    support::record(tampered_case.clone());
+    let tampered_run = tampered.run_failed(&["install"]);
+    assert_eq!(
+        tampered.the_installs(),
+        0,
+        "a withdrawn recipe installs nothing"
+    );
+    assert!(
+        !tampered_run.output.contains("127.0.0.1:9"),
+        "the client did not try to use the closed proxy for the withdrawn recipe:\n{}",
+        tampered_run.output
+    );
+    tampered_case.outcome = "sidecar con otro digest: la receta sale del manifiesto proyectado, \
+                             mise install falla e installs queda vacio"
+        .to_string();
+    tampered_case.passed = true;
+    support::record(tampered_case);
+
+    // What remains, written down: the origin, the digest and the lock —
+    // and **where the bytes came from**, so that a run that took them
+    // from the cache is not read as a fresh verification against the
+    // author.
+    the_evidence_of_the_real_tool(&format!(
+        "tool: {REAL_TOOL}\n\
+         version: {REAL_VERSION}\n\
+         mise client: {client}\n\
+         upstream release: {REAL_UPSTREAM_RELEASE}/{REAL_ASSET}\n\
+         upstream checksum list: {REAL_UPSTREAM_RELEASE}/{REAL_UPSTREAM_CHECKSUMS}\n\
+         upstream line: {}\n\
+         source of the bytes: {upstream_source}\n\
+         digest of the bytes: {upstream_digest}\n\
+         digest the registry serves: {upstream_digest}\n\
+         served path: /repository/{MISE_REPOSITORY}/mise/{REAL_TOOL}/{REAL_VERSION}/{REAL_ASSET}\n\
+         installed binary answers: {}\n\
+         note: the lockfile names ONE artefact; the client writes an entry per platform and \
+         all of them carry the same URL and the same digest, because the recipe has a single \
+         URL. The entries are the platform keys of the client, not verified artefacts of \
+         those systems.\n\
+         note: the sidecar is the upstream's own line, materialized by the fixture from the \
+         checksum list; the upstream publishes one list, not a sidecar per asset.\n\
+         note: the client runs with a closed proxy (127.0.0.1:9); the cases check that it did \
+         not try to use it. That is not a proof of absence of egress.\n\
+         lockfile:\n{lockfile}\n",
+        upstream_line.trim(),
+        answer.stdout.lines().next().unwrap_or("").trim()
+    ));
+
+    // The cases of the laboratory, with their result: the accreditation
+    // ran, and it proved what it was measuring.
+    for (index, (_, laboratory, title, ..)) in THE_REAL_TOOL_CASES.iter().enumerate() {
+        support::lab::record_registry_lab(
+            support::lab::LabCase::new(laboratory, title)
+                .command(THE_REAL_TOOL_CASES[index].5)
+                .origin(&format!("http://127.0.0.1:{port}"))
+                .sha256(&upstream_digest)
+                .passed(),
+        );
+    }
 
     support::stop(&mut service);
 }
