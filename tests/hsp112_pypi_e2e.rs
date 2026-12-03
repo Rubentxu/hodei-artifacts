@@ -12,10 +12,12 @@ mod support;
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener};
-use std::path::Path;
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -1778,6 +1780,492 @@ fn concurrent_same_wheel_upload_is_consistent_and_idempotent_in_dgraph() {
     support::stop(&mut service);
 }
 
+// ---------------------------------------------------------------------------
+// The real client: an isolated `pip` against the direct proxy.
+// ---------------------------------------------------------------------------
+
+/// The first line `pip` prints for `--version`, or why it is absent.
+fn pip_version() -> Result<String, String> {
+    match Command::new("pip").arg("--version").output() {
+        Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string()),
+        Ok(output) => Err(format!("`pip --version` exited with {}", output.status)),
+        Err(error) => Err(format!("`pip` is not runnable: {error}")),
+    }
+}
+
+/// An accreditation whose client is absent is not a green: it is recorded
+/// as `NOT_RUN` and it fails, unless the run accepts the `NOT_RUN`
+/// explicitly. A capacity that was never exercised is not promoted.
+fn require_pip(case_id: &str, title: &str) {
+    if let Err(reason) = pip_version() {
+        let line = format!("NOT_RUN: {case_id}: {reason}");
+        support::lab::record_registry_lab(
+            support::lab::LabCase::new(case_id, title).not_run(&line),
+        );
+        println!("{line}");
+        assert!(
+            std::env::var("HODEI_ALLOW_NOT_RUN").as_deref() == Ok("1"),
+            "{line} (set HODEI_ALLOW_NOT_RUN=1 to accept the NOT_RUN)"
+        );
+    }
+}
+
+/// The result of a `pip` run.
+struct PipRun {
+    /// Whether `pip` finished successfully.
+    ok: bool,
+    /// What it said, through stdout and stderr.
+    output: String,
+}
+
+/// An isolated `pip` client: its own `HOME`, its own cache and its netrc.
+///
+/// The credential travels in the netrc, never in argv, and the cache is
+/// the client's own: what `pip` decides, it decides on what this surface
+/// says, not on something another run left behind.
+struct PipClient {
+    /// The client's `HOME`.
+    home: PathBuf,
+    /// The client's cache (`PIP_CACHE_DIR`).
+    cache: PathBuf,
+    /// The netrc with the credential.
+    netrc: PathBuf,
+}
+
+impl PipClient {
+    /// A client whose world is `root`'s: an empty `HOME`, an empty cache
+    /// and a netrc with the credential of the run.
+    fn new(root: &Path, name: &str, token: &str) -> Self {
+        let home = root.join(format!("pip-home-{name}"));
+        std::fs::create_dir_all(&home).expect("the home of pip");
+        let cache = root.join(format!("pip-cache-{name}"));
+        std::fs::create_dir_all(&cache).expect("the cache of pip");
+        let netrc = root.join(format!("pip-netrc-{name}"));
+        // The credential is the password: the PyPI surface accepts the
+        // basic authentication of `pip`, and the user is informative.
+        std::fs::write(
+            &netrc,
+            format!("machine 127.0.0.1 login alice password {token}\n"),
+        )
+        .expect("the netrc is written");
+        // A file with a credential is only read by whoever writes it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&netrc, std::fs::Permissions::from_mode(0o600))
+                .expect("the netrc is private");
+        }
+        Self { home, cache, netrc }
+    }
+
+    /// Downloads a project through the given index into `dest`.
+    fn download(&self, index: &str, dest: &Path, project: &str) -> PipRun {
+        let output = Command::new("pip")
+            .args(["download", "--no-deps", "--disable-pip-version-check"])
+            .args(["--no-input", "--index-url", index])
+            .arg("--dest")
+            .arg(dest)
+            .arg(project)
+            // The netrc says who it is, and nobody else's configuration
+            // takes part: the run is its own world.
+            .env("HOME", &self.home)
+            .env("NETRC", &self.netrc)
+            .env("PIP_CONFIG_FILE", "/dev/null")
+            .env("PIP_CACHE_DIR", &self.cache)
+            .env("PIP_NO_INPUT", "1")
+            .output()
+            .expect("pip runs");
+        PipRun {
+            ok: output.status.success(),
+            output: format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        }
+    }
+}
+
+/// The wheels of the laboratory project, with their hashes.
+///
+/// Version `1.0` is the one `pip` has to choose: `2.0` is yanked and
+/// `3.0` asks for a Python the interpreter is not.
+fn the_three_wheels() -> (Vec<u8>, Vec<u8>, Vec<u8>, String, String, String) {
+    let one = support::a_wheel("labpkg", "1.0", Some(">=3.9"));
+    let two = support::a_wheel("labpkg", "2.0", Some(">=3.9"));
+    let three = support::a_wheel("labpkg", "3.0", Some(">=4.0"));
+    let (hash_one, hash_two, hash_three) = (the_sha256(&one), the_sha256(&two), the_sha256(&three));
+    (one, two, three, hash_one, hash_two, hash_three)
+}
+
+/// The project page of an upstream, with the three distributions.
+///
+/// The URLs point to the **upstream**: the proxy rewrites them to its own
+/// surface or the client would go there and the case would say so.
+fn the_three_wheels_page(port: u16, hashes: [&str; 3]) -> Value {
+    let name = |version: &str| format!("labpkg-{version}-py3-none-any.whl");
+    json!({
+        "meta": {"api-version": "1.0"},
+        "name": "labpkg",
+        "files": [
+            {
+                "filename": name("1.0"),
+                "url": format!("http://127.0.0.1:{port}/packages/{}", name("1.0")),
+                "hashes": {"sha256": hashes[0]},
+                "requires-python": ">=3.9",
+                "yanked": false,
+            },
+            {
+                "filename": name("2.0"),
+                "url": format!("http://127.0.0.1:{port}/packages/{}", name("2.0")),
+                "hashes": {"sha256": hashes[1]},
+                "requires-python": ">=3.9",
+                "yanked": "the wheel was broken",
+            },
+            {
+                "filename": name("3.0"),
+                "url": format!("http://127.0.0.1:{port}/packages/{}", name("3.0")),
+                "hashes": {"sha256": hashes[2]},
+                "requires-python": ">=4.0",
+                "yanked": false,
+            },
+        ],
+    })
+}
+
+/// HSP-357 AC1/AC2: a real `pip` downloads a wheel through the Simple API
+/// of the **direct proxy** (no group in between), with an isolated client
+/// cache, honoring hashes, `requires-python` and *yanked*; and a second
+/// download with an **empty client cache** and the **upstream blocked**
+/// (the port no longer accepts connections) is served from the proxy's
+/// cache: the upstream is not asked again.
+#[test]
+fn pip_downloads_a_wheel_through_the_proxy_and_its_cache_serves_when_the_upstream_dies() {
+    const CASE: &str = "hsp357-pip-download-through-the-proxy-and-its-cache";
+    const TITLE: &str = "pip descarga por la Simple API del proxy directo y la cache del proxy sirve con el upstream caido";
+    require_pip(CASE, TITLE);
+    support::lab::describe_registry_lab(
+        "PyPI proxy con cliente pip real — informe",
+        &[
+            "- **Ni upstream público real.** Lo que se ha ejecutado habla con un upstream local de laboratorio y con un `pip` real del sistema; no se ha hablado con `pypi.org`, y este informe no dice nada de él.",
+            "- **Ni la escritura de un cliente en el proxy.** El proxy no admite publicaciones (`405`), y lo que `pip` hace aquí es descargar.",
+        ],
+    );
+    let version = pip_version().expect("the pip version");
+
+    let deployment = Deployment::new();
+    let (one, two, three, hash_one, hash_two, hash_three) = the_three_wheels();
+    let upstream = start_upstream_on(|port| {
+        let page = the_three_wheels_page(
+            port,
+            [hash_one.as_str(), hash_two.as_str(), hash_three.as_str()],
+        );
+        let document = serde_json::to_vec(&page).expect("the page");
+        let mut pages: Pages = HashMap::new();
+        pages.insert("/simple/labpkg".to_string(), (document.clone(), document));
+        for (version, wheel) in [
+            ("1.0", one.clone()),
+            ("2.0", two.clone()),
+            ("3.0", three.clone()),
+        ] {
+            let path = format!("/packages/labpkg-{version}-py3-none-any.whl");
+            pages.insert(path, (wheel.clone(), wheel));
+        }
+        pages
+    });
+    let port = upstream.port;
+
+    deployment.seed_pypi_proxies(&[(
+        "pypi-central",
+        json!({
+            "upstream": {
+                "id": "central",
+                "url": format!("http://127.0.0.1:{port}/simple/"),
+                "scopes": ["/"],
+                "max_bytes": 4 * 1024 * 1024,
+            },
+        }),
+    )]);
+    let allowed = format!("127.0.0.1:{port};private;http");
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let service_port = service.port;
+    let dir = deployment.directory.path();
+
+    // The index the proxy serves is ours: the identity of the project, the
+    // hashes it announced and its links point to this surface.
+    let index = call(
+        dir,
+        service_port,
+        "GET",
+        "/pypi/pypi-central/simple/labpkg/",
+        &token,
+        &[(
+            "accept",
+            "application/vnd.pypi.simple.v1+json, application/vnd.pypi.simple.v1+html;q=0.1",
+        )],
+        None,
+    );
+    assert_eq!(index.status, 200, "{}", text_of(&index));
+    let document = json_of(&index);
+    assert_eq!(document["name"], json!("labpkg"));
+    let files = document["files"].as_array().expect("the files");
+    assert_eq!(files.len(), 3, "{document}");
+    for (file, hash, requires_python, yanked) in [
+        (&files[0], &hash_one, ">=3.9", json!(false)),
+        (&files[1], &hash_two, ">=3.9", json!("the wheel was broken")),
+        (&files[2], &hash_three, ">=4.0", json!(false)),
+    ] {
+        assert_eq!(file["hashes"]["sha256"], json!(hash));
+        assert_eq!(file["requires-python"], json!(requires_python));
+        assert_eq!(file["yanked"], yanked);
+        let url = file["url"].as_str().expect("the url");
+        assert!(
+            url.contains("/pypi/pypi-central/files/labpkg/"),
+            "the link is not ours: {url}"
+        );
+    }
+
+    // The first download: a real `pip`, its own empty cache, the proxy's
+    // index. The version it gets is `1.0`: the yanked one and the one that
+    // asks for another Python are not for it, and it says so by choosing.
+    let client = PipClient::new(dir, "first", &token);
+    let index_url = format!("http://127.0.0.1:{service_port}/pypi/pypi-central/simple/");
+    let dest = dir.join("downloads-first");
+    std::fs::create_dir_all(&dest).expect("the download directory");
+    let first = client.download(&index_url, &dest, "labpkg");
+    // The command the report shows: the client and its version, and the
+    // index it talked to. The credential traveled in the netrc, never here.
+    let shown = format!(
+        "{} download --no-deps --disable-pip-version-check \
+         --no-input --index-url {index_url} --dest <dir> labpkg",
+        version.split(" from ").next().unwrap_or("pip")
+    );
+    assert!(
+        first.ok,
+        "pip download through the proxy failed:\n{}",
+        first.output
+    );
+    let downloaded = dest.join("labpkg-1.0-py3-none-any.whl");
+    assert_eq!(
+        std::fs::read(&downloaded).expect("the downloaded wheel"),
+        one,
+        "the wheel pip got is not the one the upstream published"
+    );
+    // The upstream received one request per path: the page once, the wheel
+    // once, and the yanked and foreign-Python wheels never.
+    assert_eq!(upstream.asked_for("/simple/labpkg"), 1);
+    assert_eq!(
+        upstream.asked_for("/packages/labpkg-1.0-py3-none-any.whl"),
+        1
+    );
+    assert_eq!(
+        upstream.asked_for("/packages/labpkg-2.0-py3-none-any.whl"),
+        0,
+        "pip asked for the yanked wheel"
+    );
+    assert_eq!(
+        upstream.asked_for("/packages/labpkg-3.0-py3-none-any.whl"),
+        0,
+        "pip asked for the wheel that needs another Python"
+    );
+
+    // The upstream goes away: the port no longer accepts connections.
+    upstream.block();
+
+    // The second download, with an **empty client cache** and the upstream
+    // gone: the proxy's cache answers, and the client notices nothing.
+    let again = PipClient::new(dir, "offline", &token);
+    let dest = dir.join("downloads-offline");
+    std::fs::create_dir_all(&dest).expect("the download directory");
+    let second = again.download(&index_url, &dest, "labpkg");
+    assert!(
+        second.ok,
+        "pip download with the upstream blocked failed:\n{}",
+        second.output
+    );
+    let downloaded = dest.join("labpkg-1.0-py3-none-any.whl");
+    assert_eq!(
+        std::fs::read(&downloaded).expect("the cached wheel"),
+        one,
+        "the wheel that came from the proxy cache is not the same one"
+    );
+    assert_eq!(
+        upstream.asked_for("/simple/labpkg"),
+        1,
+        "the upstream was asked again with the proxy cache warm"
+    );
+    assert_eq!(
+        upstream.asked_for("/packages/labpkg-1.0-py3-none-any.whl"),
+        1,
+        "the wheel was fetched again with the upstream gone"
+    );
+
+    println!("VERSION hsp357: {version}");
+    println!("HSP357 endpoint: http://127.0.0.1:{service_port}/pypi/pypi-central/simple/");
+    println!("HSP357 wheel sha256: {hash_one}");
+    support::lab::record_registry_lab(
+        support::lab::LabCase::new(CASE, TITLE)
+            .command(&shown)
+            .origin(&format!(
+                "http://127.0.0.1:{service_port}/pypi/pypi-central/simple/"
+            ))
+            .sha256(&hash_one)
+            .passed(),
+    );
+}
+
+/// HSP-357 AC2: the proxy **fails closed** when the content the upstream
+/// serves is not what the upstream's own index promised: the digest does
+/// not match, nothing is served, and the real `pip` says so with its own
+/// error. A client never receives what the index did not vouch for.
+#[test]
+fn pip_fails_natively_when_the_proxy_cannot_serve_what_its_index_promises() {
+    const CASE: &str = "hsp357-pip-fails-on-tampered-upstream-content";
+    const TITLE: &str = "pip falla con error nativo cuando el contenido del upstream no es el que su indice promete";
+    require_pip(CASE, TITLE);
+    support::lab::describe_registry_lab(
+        "PyPI proxy con cliente pip real — informe",
+        &[
+            "- **Ni upstream público real.** Lo que se ha ejecutado habla con un upstream local de laboratorio y con un `pip` real del sistema; no se ha hablado con `pypi.org`, y este informe no dice nada de él.",
+            "- **Ni la escritura de un cliente en el proxy.** El proxy no admite publicaciones (`405`), y lo que `pip` hace aquí es descargar.",
+        ],
+    );
+    let version = pip_version().expect("the pip version");
+
+    let deployment = Deployment::new();
+    let wheel = support::a_wheel("labpkg", "1.0", Some(">=3.9"));
+    let hash = the_sha256(&wheel);
+    // The bytes the upstream **serves** are not the bytes its page
+    // **announces**: the same length, another content.
+    let mut tampered = wheel.clone();
+    tampered[..32].copy_from_slice(b"TAMPERED-TAMPERED-TAMPERED-TAMPE");
+    assert_ne!(the_sha256(&tampered), hash);
+    let upstream = start_upstream_on(|port| {
+        let page = serde_json::to_vec(&json!({
+            "meta": {"api-version": "1.0"},
+            "name": "labpkg",
+            "files": [{
+                "filename": "labpkg-1.0-py3-none-any.whl",
+                "url": format!("http://127.0.0.1:{port}/packages/labpkg-1.0-py3-none-any.whl"),
+                "hashes": {"sha256": hash},
+                "requires-python": ">=3.9",
+                "yanked": false,
+            }],
+        }))
+        .expect("the page");
+        let mut pages: Pages = HashMap::new();
+        pages.insert("/simple/labpkg".to_string(), (page.clone(), page.clone()));
+        pages.insert(
+            "/packages/labpkg-1.0-py3-none-any.whl".to_string(),
+            (tampered.clone(), tampered.clone()),
+        );
+        pages
+    });
+    let port = upstream.port;
+
+    deployment.seed_pypi_proxies(&[(
+        "pypi-central",
+        json!({
+            "upstream": {
+                "id": "central",
+                "url": format!("http://127.0.0.1:{port}/simple/"),
+                "scopes": ["/"],
+                "max_bytes": 4 * 1024 * 1024,
+            },
+        }),
+    )]);
+    let allowed = format!("127.0.0.1:{port};private;http");
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let service_port = service.port;
+    let dir = deployment.directory.path();
+
+    // The client asks for the wheel: what comes back cannot be served,
+    // because what arrived is not what the index promised.
+    let client = PipClient::new(dir, "tampered", &token);
+    let index_url = format!("http://127.0.0.1:{service_port}/pypi/pypi-central/simple/");
+    let dest = dir.join("downloads-tampered");
+    std::fs::create_dir_all(&dest).expect("the download directory");
+    let failed = client.download(&index_url, &dest, "labpkg");
+    assert!(
+        !failed.ok,
+        "pip downloaded content the index did not vouch for:\n{}",
+        failed.output
+    );
+    // The native error names what happened: the proxy refused to serve
+    // (`502`), or `pip` itself rejected the bytes against the announced
+    // hash. Both are the client saying the download failed.
+    let said = failed.output.to_ascii_lowercase();
+    assert!(
+        said.contains("502") || said.contains("bad gateway") || said.contains("hash"),
+        "the refusal is not the client's own error:\n{}",
+        failed.output
+    );
+    // Nothing landed: the tampered wheel was never delivered.
+    let delivered: Vec<_> = std::fs::read_dir(&dest)
+        .expect("the download directory")
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(
+        delivered.is_empty(),
+        "the tampered distribution was served: {delivered:?}"
+    );
+
+    // And the surface itself says so, without any client in between.
+    let refused = call(
+        dir,
+        service_port,
+        "GET",
+        "/pypi/pypi-central/files/labpkg/labpkg-1.0-py3-none-any.whl",
+        &token,
+        &[],
+        None,
+    );
+    assert_eq!(
+        refused.status,
+        502,
+        "the proxy served what its index did not promise: {}",
+        text_of(&refused)
+    );
+
+    let shown = format!(
+        "{} download --no-deps --disable-pip-version-check \
+         --no-input --index-url {index_url} --dest <dir> labpkg",
+        version.split(" from ").next().unwrap_or("pip")
+    );
+    // The report keeps the error, not the whole traceback: the lines that
+    // say what pip itself concluded.
+    let excerpt: String = failed
+        .output
+        .lines()
+        .filter(|line| {
+            line.starts_with("ERROR")
+                || line.contains("502")
+                || line.contains("RetryError")
+                || line.contains("Max retries exceeded")
+        })
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n");
+    println!("HSP357 pip native error:\n{excerpt}");
+    support::lab::record_registry_lab(
+        support::lab::LabCase::new(CASE, TITLE)
+            .command(&shown)
+            .origin(&format!(
+                "http://127.0.0.1:{service_port}/pypi/pypi-central/simple/"
+            ))
+            .sha256(&hash)
+            .refused(excerpt),
+    );
+}
+
 /// The pages of an upstream: the JSON one and the HTML one.
 type Pages = HashMap<String, (Vec<u8>, Vec<u8>)>;
 
@@ -1787,6 +2275,9 @@ struct Upstream {
     port: u16,
     /// How many requests it has served, by path.
     asked: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    /// Whether the upstream has been taken down: the accept loop sees it
+    /// and closes the port, the way an upstream that is gone does.
+    blocked: Arc<AtomicBool>,
 }
 
 impl Upstream {
@@ -1798,6 +2289,28 @@ impl Upstream {
             .get(path)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// **Cuts the upstream off**: the port stops accepting connections.
+    ///
+    /// This is not the same as failing: a failing upstream still receives
+    /// the request and answers with an error, and the counter grows. A
+    /// blocked upstream is gone, and the counter stays where it was.
+    /// That is what lets a case tell "the proxy cache answered" from
+    /// "the upstream answered".
+    fn block(&self) {
+        self.blocked.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            // The connection wakes the accept loop: it sees the block and
+            // closes the port.
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            std::thread::sleep(Duration::from_millis(20));
+            if TcpStream::connect(("127.0.0.1", self.port)).is_err() {
+                return;
+            }
+        }
+        panic!("the upstream did not stop accepting connections");
     }
 }
 
@@ -1817,9 +2330,16 @@ where
         Arc::new(std::sync::Mutex::new(HashMap::new()));
     let counter = Arc::clone(&asked);
     let served = Arc::new(std::sync::Mutex::new(pages(port)));
+    let blocked = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&blocked);
     std::thread::spawn(move || {
-        for stream in listener.incoming() {
-            let Ok(mut stream) = stream else { continue };
+        loop {
+            if flag.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
             let counter = Arc::clone(&counter);
             let served = Arc::clone(&served);
             std::thread::spawn(move || {
@@ -1850,5 +2370,9 @@ where
             });
         }
     });
-    Upstream { port, asked }
+    Upstream {
+        port,
+        asked,
+        blocked,
+    }
 }
