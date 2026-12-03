@@ -285,6 +285,51 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ---
 
+### APM Registry (`apm`)
+
+- **Estado:** Experimental; solo `hosted`. No se ofrecen modalidades `proxy` ni `group`.
+- **Cliente verificado:** `apm` 0.39.2; publicación, instalación y repetición con `--frozen` sobre el servicio real (`tests/hsp371_apm_hosted_it.rs`).
+- **Rutas reales:**
+  - `GET /apm/{repo}/v1/packages/{owner}/{package}/versions`
+  - `GET|HEAD /apm/{repo}/v1/packages/{owner}/{package}/versions/{version}/download`
+  - `PUT /apm/{repo}/v1/packages/{owner}/{package}/versions/{version}` (solo hosted)
+- **Paquete:** ZIP con `apm.yml` en la raíz y al menos un Agent Skill válido bajo `.apm/skills/{skill}/SKILL.md`. La identidad y versión del manifiesto deben coincidir con la URL. El servidor valida el archivo antes de almacenarlo en el CAS; nunca lo extrae a disco ni ejecuta su contenido. Los ZIP son inmutables: publicar los mismos bytes en la misma versión es idempotente y otros bytes para esa versión se rechazan con `409`; los paquetes inválidos se rechazan con `422`.
+- **Límites:** 50 MiB comprimidos; 4.096 entradas; 256 MiB descomprimidos en total y 64 MiB descomprimidos por entrada. El ratio máximo de expansión es 100×, con un suelo de 1 KiB para el tamaño comprimido. El YAML admite hasta 64 KiB, profundidad 8 y 256 claves de mapa y elementos de secuencia en total.
+- **Autenticación y TLS:** el cliente envía `Authorization: Bearer` únicamente sobre HTTPS. El servicio no termina TLS: publícalo detrás de un proxy inverso TLS y guarda el token fuera del repositorio.
+
+**Ejemplo con `apm` (cliente experimental):**
+
+```bash
+apm experimental enable registries
+apm config set registry.corp-main.url "${APM_REGISTRY_URL}" # https://artifacts.example.com/apm/agent-skills
+apm config set registry.corp-main.token "${HODEI_TOKEN}"
+
+# Publicar desde el directorio del paquete (apm.yml y .apm/skills/...)
+apm publish
+
+# Instalar en el proyecto consumidor; --frozen verifica el lockfile existente.
+apm install
+apm install --frozen
+```
+
+El manifiesto del proyecto consumidor declara el paquete y el registro:
+
+```yaml
+name: consumer/app
+version: 0.1.0
+description: consumes from the registry
+dependencies:
+  apm:
+    - registry: corp-main
+      id: acme/web-skills
+      version: 1.0.0
+registries:
+  corp-main:
+    url: https://artifacts.example.com/apm/agent-skills
+```
+
+---
+
 ### NuGet (`nuget`)
 
 - **Estado:** `NOT_RUN` (acreditado en workspace por `hsp120_nuget_e2e` y `hsp120_dotnet_client`)

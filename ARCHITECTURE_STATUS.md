@@ -100,6 +100,7 @@ de git por si una idea se promueve.
 | --- | --- |
 | Frontend (`frontend/`) | La **consola del catálogo** (`frontend/src/features/console/`) habla con la API viva y está medida de extremo a extremo contra el servicio de verdad. El resto del frontend sigue llamando a un contrato OpenAPI que describe superficies que el backend actual no expone: usuarios, búsqueda, artefactos y tokens. Su navegación no está alineada con la API viva. El tipo se comprueba sobre el programa completo del frontend (`frontend/tsconfig.app.json`), los ficheros de prueba incluidos, y también sobre la configuración del tooling: HSP-133 quitó los 138 errores de tipos que el frontend heredado arrastraba desde que dejó de comprobarse (121 en el programa de la aplicación y 17 en los ficheros de prueba, que no estaban en ningún programa). |
 | Playground de políticas | Admite varias gramáticas de acción y está por detrás de la superficie administrativa. |
+| APM Registry HTTP API v1 (`apm-registry`) | Dialecto experimental; solo modalidad `hosted`. Validado con `apm` 0.39.2 para publicar, instalar y verificar `--frozen` sobre TLS (`tests/hsp371_apm_hosted_it.rs`). No se sirven modalidades `proxy` ni `group`. |
 
 ### 3.3 Planificadas — en el roadmap, sin implementar
 
