@@ -206,9 +206,12 @@ impl RepositoryFormat {
     ///   repository is provisioned by the operator and not created.
     /// - `apm` (the APM Registry HTTP API v1 dialect, experimental) serves
     ///   `hosted`: the native client publishes the immutable package and
-    ///   installs what the registry stores. `proxy` and `group` are refused
-    ///   until the upstream dialect and the composed resolution are proven
-    ///   with a real client.
+    ///   installs what the registry stores. It also serves `proxy`: the
+    ///   client resolves the versions document and the package archive
+    ///   against the upstream registry the repository declares, and the
+    ///   service keeps the digest and the origin of what it downloaded.
+    ///   `group` is refused until the composed resolution is proven with
+    ///   a real client.
     ///
     /// Note that whether a served modality is accredited with a real native
     /// client or only by protocol-level suites is tracked separately in
@@ -304,10 +307,14 @@ impl RepositoryFormat {
             ],
             // APM serves the hosted one: the client publishes with the
             // PUT of the registry API and installs what the registry
-            // stores. Neither proxy nor group is served: the upstream
-            // dialect and the composed resolution have not been proven
-            // with a real client.
-            RepositoryFormat::Apm => &[RepositoryMode::Hosted],
+            // stores. It also serves the proxy one: the client resolves
+            // the versions document and the archive of a package against
+            // the upstream registry that the repository declares, and the
+            // service keeps the digest and the origin of what it
+            // downloaded, answering from its own cache when the upstream
+            // is gone. The group needs a composed resolution proven,
+            // before it can be promised.
+            RepositoryFormat::Apm => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
         }
     }
 
@@ -380,11 +387,13 @@ impl RepositoryFormat {
             (RepositoryFormat::Galaxy, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
                 "ansible-galaxy-v3"
             }
-            // The hosted cell speaks the APM Registry HTTP API v1, the
-            // name the client fixes; the modalities that are not
-            // declarable answer above with the same name, as what is
+            // The hosted cell and the proxy cell speak the APM Registry
+            // HTTP API v1, the name the client fixes; the modality that is
+            // not declarable answers above with the same name, as what is
             // experimental.
-            (RepositoryFormat::Apm, RepositoryMode::Hosted) => "apm-registry",
+            (RepositoryFormat::Apm, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
+                "apm-registry"
+            }
             (
                 RepositoryFormat::Helm,
                 RepositoryMode::Hosted | RepositoryMode::Proxy | RepositoryMode::Group,

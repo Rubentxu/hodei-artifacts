@@ -320,6 +320,13 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Helm, RepositoryMode::Group) => &["hsp374_helm_group"],
         (RepositoryFormat::Apm, RepositoryMode::Hosted) => &["hsp371_apm_hosted_it"],
         // The proxy is proven with the same real client: the suite
+        // installs a package and a versioned dependency through the proxy
+        // against a second Hodei that speaks the same APM Registry HTTP
+        // API v1, and installs them again with the client cache empty and
+        // the upstream gone. The protocol suite is the one that proves
+        // the refusals of AC-2.
+        (RepositoryFormat::Apm, RepositoryMode::Proxy) => &["hsp379_apm_proxy"],
+        // The proxy is proven with the same real client: the suite
         // installs a collection through the proxy against a Galaxy
         // upstream that delivers the artifact through a signed
         // redirection, and again with the upstream gone. The protocol
@@ -693,6 +700,42 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
                 modality: "hosted",
             },
         ],
+        (Apm, Proxy) => &[
+            // The proxy is accredited with the real client: the pinned
+            // `apm` 0.39.2 installs a package and a versioned dependency
+            // through the proxy against a second Hodei that speaks the
+            // same dialect, and installs them again with the client cache
+            // empty and the upstream gone.
+            ConformanceCase {
+                suite: "hsp379_apm_proxy",
+                case: "the_real_apm_client_installs_a_versioned_dependency_through_the_proxy",
+                client: "apm",
+                modality: "proxy",
+            },
+            ConformanceCase {
+                suite: "hsp379_apm_proxy",
+                case: "the_proxy_replays_the_install_with_the_client_cache_empty_and_the_upstream_gone",
+                client: "apm",
+                modality: "proxy",
+            },
+            // The refusals of the proxy are proven in the same suite:
+            // the path that is out of scope is not asked upstream, and the
+            // credential of the client never travels to the upstream.
+            // They are protocol cases: they drive the wire with the real
+            // `curl`, not with the native client.
+            ConformanceCase {
+                suite: "hsp379_apm_proxy",
+                case: "the_proxy_refuses_the_paths_outside_its_scopes_and_never_asks_the_upstream",
+                client: "curl",
+                modality: "proxy",
+            },
+            ConformanceCase {
+                suite: "hsp379_apm_proxy",
+                case: "the_proxy_never_sends_the_credential_of_the_client_to_the_upstream",
+                client: "curl",
+                modality: "proxy",
+            },
+        ],
         (Terraform, Proxy) => &[ConformanceCase {
             suite: "hsp304_terraform_init",
             case: "the_real_terraform_inits_a_provider_through_the_https_mirror",
@@ -832,8 +875,11 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         (RepositoryFormat::Apm, RepositoryMode::Hosted) => {
             "experimental format: APM Registry HTTP API v1 hosted skills distribution; protocol and client behavior may evolve before GA"
         }
-        (RepositoryFormat::Apm, RepositoryMode::Proxy | RepositoryMode::Group) => {
-            "experimental format: apm serves hosted only; proxy and group wait for real-client validation"
+        (RepositoryFormat::Apm, RepositoryMode::Proxy) => {
+            "experimental format: apm proxy resolves the versions document and the package archive against the upstream registry the repository declares, keeps the digest and the origin of what it downloaded, answers from its own cache when the upstream is gone and never publishes; the client is the pinned apm 0.39.2 and the upstream proven is a second Hodei speaking the same APM Registry HTTP API v1, not a public marketplace"
+        }
+        (RepositoryFormat::Apm, RepositoryMode::Group) => {
+            "experimental format: apm serves hosted and proxy; the group waits for real-client validation"
         }
         _ => "",
     }
