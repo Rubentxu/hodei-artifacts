@@ -268,6 +268,12 @@ fn the_answer(path: &str, cdn_port: u16) -> Vec<u8> {
         let Some(file) = files.iter().find(|file| file.name == name) else {
             return not_found();
         };
+        if owner == "hodei/slow-model" && name == "config.json" {
+            std::thread::sleep(std::time::Duration::from_secs(3));
+        }
+        if owner == "hodei/incomplete-model" && name == "model.safetensors" {
+            return not_found();
+        }
         if owner == THE_HOSTILE_MODEL {
             // A redirection to a network the egress policy does not
             // allow: it is not followed, and the client never learns
@@ -411,7 +417,7 @@ impl Lab {
     fn new(build: impl FnOnce(&str, &str) -> Vec<(String, serde_json::Value)>) -> Self {
         let cdn = Hub::start(0, false);
         let hub = Hub::start(cdn.port, false);
-        let gated = Hub::start(0, true);
+        let gated = Hub::start(cdn.port, true);
         let deployment = Deployment::new();
         let repositories = build(
             &format!("http://127.0.0.1:{}/", hub.port),
@@ -930,6 +936,187 @@ fn the_second_download_with_a_clean_client_and_without_egress_comes_from_the_cac
     support::stop(&mut service);
 }
 
+#[test]
+#[ignore = "starts an isolated Dgraph lab; run explicitly"]
+fn isolated_incomplete_revision_lab() {
+    let mut graph_lab = support::graph_lab::Lab::new("hsp368-ac2-v2");
+    let graph = support::graph_lab::start_dgraph(&mut graph_lab);
+    let output = Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--test-threads=1", "--nocapture"])
+        .env(
+            "HODEI_GRAPH_IT_ENDPOINT",
+            format!("127.0.0.1:{}", graph.grpc_port),
+        )
+        .env(
+            "HODEI_GRAPH_IT_ADMIN",
+            format!("127.0.0.1:{}", graph.http_port),
+        )
+        .env("HODEI_GRAPH_IT_USER", support::graph_lab::DGRAPH_USER)
+        .env(
+            "HODEI_GRAPH_IT_PASSWORD",
+            support::graph_lab::DGRAPH_PASSWORD,
+        )
+        .env("HODEI_REQUIRE_IT", "1")
+        .output()
+        .expect("child test runs");
+    println!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.status.success(), "child test failed");
+}
+
+#[test]
+fn revision_verification_obeys_the_process_concurrency_limit() {
+    let lab = Lab::new(|url, _| {
+        vec![(
+            "hf-proxy".into(),
+            the_upstream(url, &["hodei/"], serde_json::json!({})),
+        )]
+    });
+    let mut service = lab.start(&[("HODEI_PROXY__MAX_CONCURRENT", "1")]);
+    let port = service.port;
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let worker_token = token.clone();
+    let first = std::thread::spawn(move || {
+        the_request(
+            "GET",
+            port,
+            "/hf/hf-proxy/api/models/hodei/slow-model/revision/main",
+            &worker_token,
+            &[],
+        )
+        .0
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !lab
+        .hub
+        .requests()
+        .iter()
+        .any(|r| r.path.contains("/slow-model/resolve/") && r.path.ends_with("config.json"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "first verification did not reach the upstream"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let (status, _, body) = the_request(
+        "GET",
+        port,
+        "/hf/hf-proxy/api/models/hodei/demo-model/revision/main",
+        &token,
+        &[],
+    );
+    assert_eq!(status, 503);
+    assert!(String::from_utf8_lossy(&body).contains("retry later"));
+    assert_eq!(first.join().unwrap(), 200);
+    let (status, _, _) = the_request(
+        "GET",
+        port,
+        "/hf/hf-proxy/api/models/hodei/demo-model/revision/main",
+        &token,
+        &[],
+    );
+    assert_eq!(status, 200, "the permit is released after verification");
+    support::stop(&mut service);
+}
+
+#[test]
+fn a_real_client_does_not_complete_a_revision_with_a_missing_file() {
+    require_hf();
+    let lab = Lab::new(|url, _| {
+        vec![(
+            "hf-proxy".into(),
+            the_upstream(url, &["hodei/"], serde_json::json!({})),
+        )]
+    });
+    let mut service = lab.start(&[]);
+    let endpoint = format!("http://127.0.0.1:{}/hf/hf-proxy", service.port);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    for revision in ["main", THE_COMMIT] {
+        let path = format!("/hf/hf-proxy/api/models/hodei/incomplete-model/revision/{revision}");
+        let (status, _, _) = the_request("GET", service.port, &path, &token, &[]);
+        assert_eq!(status, 404, "missing file must prevent revision metadata");
+    }
+    let incomplete = Client::new(lab.deployment.directory.path(), "incomplete");
+    assert!(
+        !incomplete
+            .download("hodei/incomplete-model", &endpoint, &token, &[])
+            .ok
+    );
+
+    for revision in ["main", THE_COMMIT] {
+        let path = format!("/hf/hf-proxy/api/models/hodei/demo-model/revision/{revision}");
+        let (status, _, body) = the_request("GET", service.port, &path, &token, &[]);
+        assert_eq!(status, 200, "complete revision must be available");
+        let metadata: serde_json::Value = serde_json::from_slice(&body).expect("revision JSON");
+        assert_eq!(metadata["sha"], THE_COMMIT);
+        assert_eq!(metadata["siblings"].as_array().unwrap().len(), 2);
+    }
+    let complete = Client::new(lab.deployment.directory.path(), "complete");
+    complete
+        .download("hodei/demo-model", &endpoint, &token, &[])
+        .expect("complete online download");
+    for file in the_model_files() {
+        assert_eq!(
+            sha256_of_file(&complete.the_snapshot_of("hodei/demo-model").join(file.name)),
+            sha256_of(&file.bytes)
+        );
+    }
+    support::stop(&mut service);
+    lab.hub.stop();
+    lab.cdn.stop();
+    let asked = lab.hub.requests().len();
+    lab.deployment.reconfigure_proxy("hf-proxy", serde_json::json!({
+        "upstream": the_upstream_body(&lab.the_upstream_url(), &["hodei/"], serde_json::json!({})),
+        "cache": { "offline": true }
+    }));
+    let mut service = lab.start(&[]);
+    let endpoint = format!("http://127.0.0.1:{}/hf/hf-proxy", service.port);
+    for revision in ["main", THE_COMMIT] {
+        let path = format!("/hf/hf-proxy/api/models/hodei/incomplete-model/revision/{revision}");
+        let (status, _, _) = the_request("GET", service.port, &path, &token, &[]);
+        assert_eq!(
+            status, 503,
+            "offline missing file must prevent revision metadata"
+        );
+        let path = format!("/hf/hf-proxy/api/models/hodei/demo-model/revision/{revision}");
+        let (status, _, _) = the_request("GET", service.port, &path, &token, &[]);
+        assert_eq!(
+            status, 200,
+            "complete revision must remain available offline"
+        );
+    }
+    let clean = Client::new(lab.deployment.directory.path(), "incomplete-offline");
+    assert!(
+        !clean
+            .download("hodei/incomplete-model", &endpoint, &token, &[])
+            .ok
+    );
+    let clean_complete = Client::new(lab.deployment.directory.path(), "complete-offline");
+    clean_complete
+        .download("hodei/demo-model", &endpoint, &token, &[])
+        .expect("complete offline download");
+    for file in the_model_files() {
+        assert_eq!(
+            sha256_of_file(
+                &clean_complete
+                    .the_snapshot_of("hodei/demo-model")
+                    .join(file.name)
+            ),
+            sha256_of(&file.bytes)
+        );
+    }
+    assert_eq!(
+        lab.hub.requests().len(),
+        asked,
+        "offline must not contact the hub"
+    );
+    support::stop(&mut service);
+}
+
 // ---------------------------------------------------------------------------
 // AC-2: the negatives of the proxy
 // ---------------------------------------------------------------------------
@@ -960,7 +1147,7 @@ fn a_redirection_that_the_policy_does_not_allow_is_not_followed() {
         &token,
         &[],
     );
-    assert_eq!(status, 200, "the revision document is served");
+    assert_eq!(status, 502, "the incomplete revision must be refused");
 
     let (status, _, body) = the_request(
         "GET",
@@ -1058,6 +1245,12 @@ fn a_digest_or_a_size_that_does_not_match_is_not_served() {
     let port = service.port;
     let token = support::token(FIRST_ACCOUNT, "alice");
 
+    for model in ["lying-model", "short-model", "hostile-model"] {
+        let path = format!("/hf/hf-proxy/api/models/hodei/{model}/revision/main");
+        let (status, _, _) = the_request("GET", port, &path, &token, &[]);
+        assert_eq!(status, 502, "invalid file prevents successful metadata");
+    }
+
     // The upstream declares a sha256 that is not the one of the bytes it
     // serves: the bytes are neither published nor served.
     let (status, _, body) = the_request(
@@ -1135,6 +1328,18 @@ fn a_private_model_needs_the_credential_of_the_upstream() {
         200,
         "the private model is resolved with the credential of the upstream: {}",
         String::from_utf8_lossy(&body)
+    );
+
+    assert!(lab.gated.requests().iter().any(|request| {
+        request.path.contains("/resolve/")
+            && request.authorization.as_deref()
+                == Some(format!("Bearer {UPSTREAM_SECRET}").as_str())
+    }));
+    assert!(
+        lab.cdn
+            .requests()
+            .iter()
+            .all(|request| request.authorization.is_none())
     );
 
     // Without it, the upstream refuses and the answer does not say what

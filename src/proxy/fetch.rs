@@ -277,6 +277,7 @@ pub struct ProxyFetcher {
     resolver: Arc<dyn HostResolver>,
     secrets: Arc<dyn SecretSource>,
     limits: FetchLimits,
+    max_concurrent: usize,
     permits: Arc<Semaphore>,
     offline: bool,
 }
@@ -299,6 +300,7 @@ impl ProxyFetcher {
             resolver: Arc::new(SystemResolver),
             secrets: Arc::new(EnvSecrets::default()),
             limits,
+            max_concurrent: max_concurrent.max(1),
             permits: Arc::new(Semaphore::new(max_concurrent.max(1))),
             offline: false,
         }
@@ -313,6 +315,10 @@ impl ProxyFetcher {
     pub fn with_offline(mut self, offline: bool) -> Self {
         self.offline = offline;
         self
+    }
+
+    pub(crate) fn max_concurrent(&self) -> usize {
+        self.max_concurrent
     }
 
     /// Whether the client is in offline mode.

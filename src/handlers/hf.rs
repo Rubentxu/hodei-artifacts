@@ -897,6 +897,15 @@ async fn read_proxy(
         .and_then(|value| value.to_str().ok());
     match route {
         Route::ApiRevision(model, rev) => {
+            let plane = state.proxy_plane.as_ref().ok_or_else(|| {
+                Failure::the_failure(StatusCode::SERVICE_UNAVAILABLE, "the proxy is unavailable")
+            })?;
+            let _permit = plane.hf_revisions.try_acquire().map_err(|_| {
+                Failure::the_failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "revision verification is busy; retry later",
+                )
+            })?;
             let revision = the_upstream_revision(
                 state,
                 context,
@@ -907,6 +916,29 @@ async fn read_proxy(
                 correlation,
             )
             .await?;
+            for file in &revision.files {
+                let served = the_file(
+                    state,
+                    context,
+                    repository,
+                    &upstream,
+                    &model,
+                    &revision.commit,
+                    file,
+                    correlation,
+                )
+                .await?;
+                // Offline resolution already verified this same CAS object in chunks.
+                if served.status != crate::resolution::CacheStatus::Offline {
+                    crate::resolution::verify_sha256_in_chunks(
+                        the_content_store(state)?.as_ref(),
+                        &served.asset.digest,
+                        served.asset.size_bytes,
+                    )
+                    .await
+                    .map_err(|error| the_blob_error(&error))?;
+                }
+            }
             // The document declares the **commit** the name resolved
             // to: the client downloads that commit and not a name that
             // moves.
