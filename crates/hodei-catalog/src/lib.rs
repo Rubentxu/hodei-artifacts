@@ -87,8 +87,8 @@ pub use location::{LocationEntry, LocationJournal, LocationLease, Phase};
 pub use model::{
     AssetDeletion, AssetDisposition, AssetRecord, BlobLocation, BlobReference, DigestScope,
     MutableTag, PackageCoordinates, PackageVersion, Precondition, Publication, PublishOutcome,
-    ReferrerRecord, RepositoryConfig, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
-    TrustState, repository_hrn,
+    PublishPairOutcome, ReferrerRecord, RepositoryConfig, RepositoryDescriptor, RepositoryFormat,
+    RepositoryMode, TrustState, repository_hrn,
 };
 pub use namespaces::{Judgement, MAX_RESERVED, NamespacePolicy, NamespacePolicyError, OnConflict};
 pub use ports::{

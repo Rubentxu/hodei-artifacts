@@ -1611,6 +1611,173 @@ fn phase1_orphan_in_dgraph_recovers_idempotently_for_same_digest_and_rejects_dif
     support::stop(&mut service);
 }
 
+/// Concurrent PyPI uploads for the exact same distribution (both identical
+/// bytes and competing different bytes) against real Dgraph remain strictly
+/// consistent:
+/// - Identical-digest concurrent uploads all return 200 (exactly one
+///   `changed: true`, the rest `changed: false`), without deleting or
+///   corrupting the wheel.
+/// - Competing different-digest uploads yield one 200 and one 409, and the
+///   downloaded wheel's sha256 strictly matches the project index.
+#[test]
+fn concurrent_same_wheel_upload_is_consistent_and_idempotent_in_dgraph() {
+    use std::sync::{Arc, Barrier};
+
+    let deployment = Deployment::new();
+    deployment.seed_pypi(&[("pypi-hosted", Value::Null)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+    let dir = deployment.directory.path().to_path_buf();
+
+    // 1. Four concurrent uploads of the exact same wheel.
+    let wheel = support::a_wheel("racewheel", "1.0", None);
+    let hash = the_sha256(&wheel);
+    let body = the_upload(
+        "racewheel",
+        "1.0",
+        "racewheel-1.0-py3-none-any.whl",
+        &wheel,
+        &hash,
+    );
+    let barrier = Arc::new(Barrier::new(4));
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let dir = dir.clone();
+            let token = token.clone();
+            let body = body.clone();
+            let barrier = Arc::clone(&barrier);
+            std::thread::spawn(move || {
+                barrier.wait();
+                upload(&dir, port, "pypi-hosted", &token, body)
+            })
+        })
+        .collect();
+    let responses: Vec<_> = handles
+        .into_iter()
+        .map(|h| h.join().expect("uploader thread"))
+        .collect();
+    for resp in &responses {
+        assert_eq!(
+            resp.status,
+            200,
+            "identical-digest concurrent PyPI uploads must succeed idempotently: {}",
+            text_of(resp)
+        );
+    }
+    let changed_true = responses
+        .iter()
+        .filter(|resp| json_of(resp)["changed"] == json!(true))
+        .count();
+    assert_eq!(
+        changed_true, 1,
+        "exactly one concurrent PyPI upload should report changed=true"
+    );
+
+    let page = call(
+        &dir,
+        port,
+        "GET",
+        "/pypi/pypi-hosted/simple/racewheel/",
+        &token,
+        &[("accept", "application/vnd.pypi.simple.v1+json")],
+        None,
+    );
+    assert_eq!(page.status, 200, "{}", text_of(&page));
+    assert_eq!(json_of(&page)["files"][0]["hashes"]["sha256"], json!(hash));
+
+    let into = dir.join("racewheel.whl");
+    let dl = call(
+        &dir,
+        port,
+        "GET",
+        "/pypi/pypi-hosted/files/racewheel/racewheel-1.0-py3-none-any.whl",
+        &token,
+        &[],
+        Some(&into),
+    );
+    assert_eq!(dl.status, 200);
+    assert_eq!(std::fs::read(&into).expect("downloaded wheel"), wheel);
+
+    // 2. Two concurrent uploads for the same filename with DIFFERENT contents.
+    let wheel_a = support::a_wheel("conflictwheel", "1.0", None);
+    let wheel_b = support::a_big_wheel("conflictwheel", "1.0", None, 2048);
+    let hash_a = the_sha256(&wheel_a);
+    let hash_b = the_sha256(&wheel_b);
+    assert_ne!(hash_a, hash_b);
+    let body_a = the_upload(
+        "conflictwheel",
+        "1.0",
+        "conflictwheel-1.0-py3-none-any.whl",
+        &wheel_a,
+        &hash_a,
+    );
+    let body_b = the_upload(
+        "conflictwheel",
+        "1.0",
+        "conflictwheel-1.0-py3-none-any.whl",
+        &wheel_b,
+        &hash_b,
+    );
+    let barrier2 = Arc::new(Barrier::new(2));
+    let h1 = {
+        let dir = dir.clone();
+        let token = token.clone();
+        let barrier = Arc::clone(&barrier2);
+        std::thread::spawn(move || {
+            barrier.wait();
+            upload(&dir, port, "pypi-hosted", &token, body_a).status
+        })
+    };
+    let h2 = {
+        let dir = dir.clone();
+        let token = token.clone();
+        let barrier = Arc::clone(&barrier2);
+        std::thread::spawn(move || {
+            barrier.wait();
+            upload(&dir, port, "pypi-hosted", &token, body_b).status
+        })
+    };
+    let mut pair_statuses = vec![h1.join().unwrap(), h2.join().unwrap()];
+    pair_statuses.sort_unstable();
+    assert_eq!(pair_statuses, vec![200, 409]);
+
+    // Index sha256 MUST strictly match the downloaded wheel bytes.
+    let page = call(
+        &dir,
+        port,
+        "GET",
+        "/pypi/pypi-hosted/simple/conflictwheel/",
+        &token,
+        &[("accept", "application/vnd.pypi.simple.v1+json")],
+        None,
+    );
+    assert_eq!(page.status, 200, "{}", text_of(&page));
+    let announced_sha = json_of(&page)["files"][0]["hashes"]["sha256"]
+        .as_str()
+        .expect("announced sha256")
+        .to_string();
+    let into2 = dir.join("conflictwheel.whl");
+    let dl2 = call(
+        &dir,
+        port,
+        "GET",
+        "/pypi/pypi-hosted/files/conflictwheel/conflictwheel-1.0-py3-none-any.whl",
+        &token,
+        &[],
+        Some(&into2),
+    );
+    assert_eq!(dl2.status, 200);
+    let downloaded = std::fs::read(&into2).expect("downloaded wheel");
+    assert_eq!(
+        the_sha256(&downloaded),
+        announced_sha,
+        "downloaded wheel sha256 must strictly match project index"
+    );
+
+    support::stop(&mut service);
+}
+
 /// The pages of an upstream: the JSON one and the HTML one.
 type Pages = HashMap<String, (Vec<u8>, Vec<u8>)>;
 

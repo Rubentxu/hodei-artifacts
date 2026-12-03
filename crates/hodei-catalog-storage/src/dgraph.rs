@@ -48,8 +48,8 @@ use hodei_catalog::{
     BlobIntegrityProbe, BlobLocation, BlobProbeError, BlobReference, CatalogAction,
     CatalogAuthorizer, CatalogError, CatalogReader, CatalogResource, CatalogSearch, CatalogWriter,
     DigestScope, MutableTag, PackageCoordinates, PackageVersion, Precondition, Publication,
-    PublishOutcome, ReferrerRecord, RepositoryConfig, RepositoryDescriptor, RepositoryFormat,
-    RepositoryMode, RpmCasReference, RpmRepomdChecksum, RpmRepositorySnapshot,
+    PublishOutcome, PublishPairOutcome, ReferrerRecord, RepositoryConfig, RepositoryDescriptor,
+    RepositoryFormat, RepositoryMode, RpmCasReference, RpmRepomdChecksum, RpmRepositorySnapshot,
     RpmSnapshotComparisonError, RpmSnapshotKey, RpmSnapshotStore, ServeChannel, TrustLedger,
     TrustState,
 };
@@ -1293,6 +1293,138 @@ async fn read_publication_state(
     })
 }
 
+/// Snapshot of both the immutable artifact and its companion snapshot rows
+/// read in a single DQL round trip.
+struct PairPublicationState {
+    repository: Option<RepositoryRow>,
+    artifact_version: Option<VersionRow>,
+    artifact_asset: Option<AssetRow>,
+    artifact_reference: Option<ReferenceRow>,
+    artifact_event: Option<OutboxRow>,
+    snapshot_version: Option<VersionRow>,
+    snapshot_asset: Option<AssetRow>,
+    snapshot_reference: Option<ReferenceRow>,
+    snapshot_event: Option<OutboxRow>,
+}
+
+impl PairPublicationState {
+    fn artifact_state(&self) -> PublicationState {
+        PublicationState {
+            repository: self.repository.clone(),
+            version: self.artifact_version.clone(),
+            asset: self.artifact_asset.clone(),
+            reference: self.artifact_reference.clone(),
+            event: self.artifact_event.clone(),
+        }
+    }
+
+    fn snapshot_state(&self) -> PublicationState {
+        PublicationState {
+            repository: self.repository.clone(),
+            version: self.snapshot_version.clone(),
+            asset: self.snapshot_asset.clone(),
+            reference: self.snapshot_reference.clone(),
+            event: self.snapshot_event.clone(),
+        }
+    }
+}
+
+/// Reads repository, artifact, snapshot, and audit outbox rows for an atomic
+/// pair publication in a single DQL query.
+async fn read_pair_state(
+    client: &Arc<GraphClient>,
+    account: &str,
+    artifact: &Publication,
+    snapshot: &Publication,
+    art_event_id: &str,
+    snap_event_id: &str,
+) -> Result<PairPublicationState, CatalogError> {
+    let repo = repository_key(account, &artifact.repository);
+    let art_ver = version_key(
+        account,
+        &artifact.repository,
+        &artifact.coordinates.package_name,
+        &artifact.coordinates.package_version,
+    );
+    let art_asset = asset_key(account, &artifact.repository, &artifact.asset_path);
+    let snap_ver = version_key(
+        account,
+        &snapshot.repository,
+        &snapshot.coordinates.package_name,
+        &snapshot.coordinates.package_version,
+    );
+    let snap_asset = asset_key(account, &snapshot.repository, &snapshot.asset_path);
+    let query = format!(
+        "{{\n \
+         r(func: eq(hodei.catalog.repository.key, {})) {{ {REPOSITORY_FIELDS} }}\n \
+         av(func: eq(hodei.catalog.version.key, {})) {{ {VERSION_FIELDS} }}\n \
+         aa(func: eq(hodei.catalog.asset.key, {})) {{ {ASSET_FIELDS} }}\n \
+         arf(func: eq(hodei.catalog.reference.key, {})) {{ {REFERENCE_FIELDS} }}\n \
+         aev(func: eq(hodei.catalog.outbox.key, {})) {{ {OUTBOX_FIELDS} }}\n \
+         sv(func: eq(hodei.catalog.version.key, {})) {{ {VERSION_FIELDS} }}\n \
+         sa(func: eq(hodei.catalog.asset.key, {})) {{ {ASSET_FIELDS} }}\n \
+         srf(func: eq(hodei.catalog.reference.key, {})) {{ {REFERENCE_FIELDS} }}\n \
+         sev(func: eq(hodei.catalog.outbox.key, {})) {{ {OUTBOX_FIELDS} }}\n \
+         }}",
+        dql_string(&repo),
+        dql_string(&art_ver),
+        dql_string(&art_asset),
+        dql_string(&art_asset),
+        dql_string(art_event_id),
+        dql_string(&snap_ver),
+        dql_string(&snap_asset),
+        dql_string(&snap_asset),
+        dql_string(snap_event_id),
+    );
+    let response = the_path_read(client, &query).await?;
+    let node_of = |root: &str| -> Result<Option<serde_json::Value>, CatalogError> {
+        let nodes = response
+            .json
+            .get(root)
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        match nodes.len() {
+            0 => Ok(None),
+            1 => Ok(Some(nodes[0].clone())),
+            n => Err(CatalogError::corrupt(
+                "row",
+                root,
+                format!("{n} rows carry the same key"),
+            )),
+        }
+    };
+    Ok(PairPublicationState {
+        repository: node_of("r")?
+            .map(|n| RepositoryRow::from_node(&n))
+            .transpose()?,
+        artifact_version: node_of("av")?
+            .map(|n| VersionRow::from_node(&n))
+            .transpose()?,
+        artifact_asset: node_of("aa")?
+            .map(|n| AssetRow::from_node(&n))
+            .transpose()?,
+        artifact_reference: node_of("arf")?
+            .map(|n| ReferenceRow::from_node(&n))
+            .transpose()?,
+        artifact_event: node_of("aev")?
+            .map(|n| OutboxRow::from_node(&n))
+            .transpose()?,
+        snapshot_version: node_of("sv")?
+            .map(|n| VersionRow::from_node(&n))
+            .transpose()?,
+        snapshot_asset: node_of("sa")?
+            .map(|n| AssetRow::from_node(&n))
+            .transpose()?,
+        snapshot_reference: node_of("srf")?
+            .map(|n| ReferenceRow::from_node(&n))
+            .transpose()?,
+        snapshot_event: node_of("sev")?
+            .map(|n| OutboxRow::from_node(&n))
+            .transpose()?,
+    })
+}
+
 /// What the publication has to do, decided from the state: the same
 /// function before the transaction (to decide) and after the commit
 /// (to answer), because the answer comes from the state and not from the
@@ -1535,19 +1667,23 @@ fn the_recorded_result(kind: &WriteKind) -> String {
 /// The audit event as an outbox row, in the SAME transaction
 /// as the catalog rows.
 fn outbox_event_nquads(event: &AuditEvent) -> String {
+    outbox_event_nquads_as("_:evn", event)
+}
+
+fn outbox_event_nquads_as(blank: &str, event: &AuditEvent) -> String {
     format!(
-        "_:evn <dgraph.type> \"{OUTBOX_TYPE}\" .\n\
-         _:evn <hodei.catalog.outbox.key> {key} .\n\
-         _:evn <hodei.catalog.outbox.tenant> {tenant} .\n\
-         _:evn <hodei.catalog.outbox.actor> {actor} .\n\
-         _:evn <hodei.catalog.outbox.correlation_id> {correlation} .\n\
-         _:evn <hodei.catalog.outbox.action> {action} .\n\
-         _:evn <hodei.catalog.outbox.resource> {resource} .\n\
-         _:evn <hodei.catalog.outbox.digest> {digest} .\n\
-         _:evn <hodei.catalog.outbox.result> \"{result}\" .\n\
-         _:evn <hodei.catalog.outbox.occurred_at> \"{occurred}\" .\n\
-         _:evn <hodei.catalog.outbox.state> \"pending\" .\n\
-         _:evn <hodei.catalog.outbox.attempts> \"0\" .\n",
+        "{blank} <dgraph.type> \"{OUTBOX_TYPE}\" .\n\
+         {blank} <hodei.catalog.outbox.key> {key} .\n\
+         {blank} <hodei.catalog.outbox.tenant> {tenant} .\n\
+         {blank} <hodei.catalog.outbox.actor> {actor} .\n\
+         {blank} <hodei.catalog.outbox.correlation_id> {correlation} .\n\
+         {blank} <hodei.catalog.outbox.action> {action} .\n\
+         {blank} <hodei.catalog.outbox.resource> {resource} .\n\
+         {blank} <hodei.catalog.outbox.digest> {digest} .\n\
+         {blank} <hodei.catalog.outbox.result> \"{result}\" .\n\
+         {blank} <hodei.catalog.outbox.occurred_at> \"{occurred}\" .\n\
+         {blank} <hodei.catalog.outbox.state> \"pending\" .\n\
+         {blank} <hodei.catalog.outbox.attempts> \"0\" .\n",
         key = dql_string(&event.event_id),
         tenant = dql_string(event.tenant()),
         actor = dql_string(event.actor()),
@@ -1562,29 +1698,38 @@ fn outbox_event_nquads(event: &AuditEvent) -> String {
 
 /// The asset row that is born with the publication.
 fn asset_create_nquads(account: &str, publication: &Publication, now: &str) -> String {
+    asset_create_nquads_as("_:an", account, publication, now)
+}
+
+fn asset_create_nquads_as(
+    blank: &str,
+    account: &str,
+    publication: &Publication,
+    now: &str,
+) -> String {
     let subject = publication
         .subject
         .as_ref()
         .map(|digest| {
             format!(
-                "_:an <hodei.catalog.asset.subject> {} .\n",
+                "{blank} <hodei.catalog.asset.subject> {} .\n",
                 dql_string(&digest.value)
             )
         })
         .unwrap_or_default();
     format!(
-        "_:an <dgraph.type> \"{ASSET_TYPE}\" .\n\
-         _:an <hodei.catalog.asset.key> {key} .\n\
-         _:an <hodei.catalog.asset.account> {account} .\n\
-         _:an <hodei.catalog.asset.repository> {repository} .\n\
-         _:an <hodei.catalog.asset.asset_path> {path} .\n\
-         _:an <hodei.catalog.asset.package_name> {name} .\n\
-         _:an <hodei.catalog.asset.package_key> {pkg_key} .\n\
-         _:an <hodei.catalog.asset.package_version> {version} .\n\
-         _:an <hodei.catalog.asset.digest_algorithm> \"{algorithm}\" .\n\
-         _:an <hodei.catalog.asset.digest> {digest} .\n\
-         _:an <hodei.catalog.asset.size_bytes> \"{size}\" .\n\
-         _:an <hodei.catalog.asset.updated_at> \"{now}\" .\n\
+        "{blank} <dgraph.type> \"{ASSET_TYPE}\" .\n\
+         {blank} <hodei.catalog.asset.key> {key} .\n\
+         {blank} <hodei.catalog.asset.account> {account} .\n\
+         {blank} <hodei.catalog.asset.repository> {repository} .\n\
+         {blank} <hodei.catalog.asset.asset_path> {path} .\n\
+         {blank} <hodei.catalog.asset.package_name> {name} .\n\
+         {blank} <hodei.catalog.asset.package_key> {pkg_key} .\n\
+         {blank} <hodei.catalog.asset.package_version> {version} .\n\
+         {blank} <hodei.catalog.asset.digest_algorithm> \"{algorithm}\" .\n\
+         {blank} <hodei.catalog.asset.digest> {digest} .\n\
+         {blank} <hodei.catalog.asset.size_bytes> \"{size}\" .\n\
+         {blank} <hodei.catalog.asset.updated_at> \"{now}\" .\n\
          {subject}",
         key = dql_string(&asset_key(
             account,
@@ -1609,18 +1754,27 @@ fn asset_create_nquads(account: &str, publication: &Publication, now: &str) -> S
 
 /// The version row that is born with the publication.
 fn version_create_nquads(account: &str, publication: &Publication, now: &str) -> String {
+    version_create_nquads_as("_:vn", account, publication, now)
+}
+
+fn version_create_nquads_as(
+    blank: &str,
+    account: &str,
+    publication: &Publication,
+    now: &str,
+) -> String {
     format!(
-        "_:vn <dgraph.type> \"{VERSION_TYPE}\" .\n\
-         _:vn <hodei.catalog.version.key> {key} .\n\
-         _:vn <hodei.catalog.version.account> {account} .\n\
-         _:vn <hodei.catalog.version.repository> {repository} .\n\
-         _:vn <hodei.catalog.version.package_name> {name} .\n\
-         _:vn <hodei.catalog.version.package_key> {pkg_key} .\n\
-         _:vn <hodei.catalog.version.package_version> {version} .\n\
-         _:vn <hodei.catalog.version.digest_algorithm> \"{algorithm}\" .\n\
-         _:vn <hodei.catalog.version.digest> {digest} .\n\
-         _:vn <hodei.catalog.version.size_bytes> \"{size}\" .\n\
-         _:vn <hodei.catalog.version.published_at> \"{now}\" .\n",
+        "{blank} <dgraph.type> \"{VERSION_TYPE}\" .\n\
+         {blank} <hodei.catalog.version.key> {key} .\n\
+         {blank} <hodei.catalog.version.account> {account} .\n\
+         {blank} <hodei.catalog.version.repository> {repository} .\n\
+         {blank} <hodei.catalog.version.package_name> {name} .\n\
+         {blank} <hodei.catalog.version.package_key> {pkg_key} .\n\
+         {blank} <hodei.catalog.version.package_version> {version} .\n\
+         {blank} <hodei.catalog.version.digest_algorithm> \"{algorithm}\" .\n\
+         {blank} <hodei.catalog.version.digest> {digest} .\n\
+         {blank} <hodei.catalog.version.size_bytes> \"{size}\" .\n\
+         {blank} <hodei.catalog.version.published_at> \"{now}\" .\n",
         key = dql_string(&version_key(
             account,
             &publication.repository,
@@ -1651,18 +1805,28 @@ fn reference_create_nquads(
     scope: DigestScope,
     now: &str,
 ) -> String {
+    reference_create_nquads_as("_:rn", account, publication, scope, now)
+}
+
+fn reference_create_nquads_as(
+    blank: &str,
+    account: &str,
+    publication: &Publication,
+    scope: DigestScope,
+    now: &str,
+) -> String {
     format!(
-        "_:rn <dgraph.type> \"{REFERENCE_TYPE}\" .\n\
-         _:rn <hodei.catalog.reference.key> {key} .\n\
-         _:rn <hodei.catalog.reference.account> {account} .\n\
-         _:rn <hodei.catalog.reference.repository> {repository} .\n\
-         _:rn <hodei.catalog.reference.asset_path> {path} .\n\
-         _:rn <hodei.catalog.reference.digest_algorithm> \"{algorithm}\" .\n\
-         _:rn <hodei.catalog.reference.digest> {digest} .\n\
-         _:rn <hodei.catalog.reference.scope> \"{scope}\" .\n\
-         _:rn <hodei.catalog.reference.size_bytes> \"{size}\" .\n\
-         _:rn <hodei.catalog.reference.trust_state> \"quarantined\" .\n\
-         _:rn <hodei.catalog.reference.updated_at> \"{now}\" .\n",
+        "{blank} <dgraph.type> \"{REFERENCE_TYPE}\" .\n\
+         {blank} <hodei.catalog.reference.key> {key} .\n\
+         {blank} <hodei.catalog.reference.account> {account} .\n\
+         {blank} <hodei.catalog.reference.repository> {repository} .\n\
+         {blank} <hodei.catalog.reference.asset_path> {path} .\n\
+         {blank} <hodei.catalog.reference.digest_algorithm> \"{algorithm}\" .\n\
+         {blank} <hodei.catalog.reference.digest> {digest} .\n\
+         {blank} <hodei.catalog.reference.scope> \"{scope}\" .\n\
+         {blank} <hodei.catalog.reference.size_bytes> \"{size}\" .\n\
+         {blank} <hodei.catalog.reference.trust_state> \"quarantined\" .\n\
+         {blank} <hodei.catalog.reference.updated_at> \"{now}\" .\n",
         key = dql_string(&asset_key(
             account,
             &publication.repository,
@@ -1844,24 +2008,28 @@ fn the_effect_query_lines(
 /// The move of the asset's row: the pointer now points to the
 /// new content, through the uid that the query's filter bound.
 fn asset_move_nquads(account: &str, publication: &Publication, now: &str) -> String {
+    asset_move_nquads_as("am", account, publication, now)
+}
+
+fn asset_move_nquads_as(var: &str, account: &str, publication: &Publication, now: &str) -> String {
     let subject = publication
         .subject
         .as_ref()
         .map(|digest| {
             format!(
-                "uid(am) <hodei.catalog.asset.subject> {} .\n",
+                "uid({var}) <hodei.catalog.asset.subject> {} .\n",
                 dql_string(&digest.value)
             )
         })
         .unwrap_or_default();
     format!(
-        "uid(am) <hodei.catalog.asset.digest_algorithm> \"{algorithm}\" .\n\
-         uid(am) <hodei.catalog.asset.digest> {digest} .\n\
-         uid(am) <hodei.catalog.asset.size_bytes> \"{size}\" .\n\
-         uid(am) <hodei.catalog.asset.package_name> {name} .\n\
-         uid(am) <hodei.catalog.asset.package_key> {pkg_key} .\n\
-         uid(am) <hodei.catalog.asset.package_version> {version} .\n\
-         uid(am) <hodei.catalog.asset.updated_at> \"{now}\" .\n\
+        "uid({var}) <hodei.catalog.asset.digest_algorithm> \"{algorithm}\" .\n\
+         uid({var}) <hodei.catalog.asset.digest> {digest} .\n\
+         uid({var}) <hodei.catalog.asset.size_bytes> \"{size}\" .\n\
+         uid({var}) <hodei.catalog.asset.package_name> {name} .\n\
+         uid({var}) <hodei.catalog.asset.package_key> {pkg_key} .\n\
+         uid({var}) <hodei.catalog.asset.package_version> {version} .\n\
+         uid({var}) <hodei.catalog.asset.updated_at> \"{now}\" .\n\
          {subject}",
         algorithm = publication.digest.algorithm,
         digest = dql_string(&publication.digest.value),
@@ -1878,12 +2046,21 @@ fn asset_move_nquads(account: &str, publication: &Publication, now: &str) -> Str
 
 /// The move of the reference's row, which moves with the asset.
 fn reference_move_nquads(publication: &Publication, scope: DigestScope, now: &str) -> String {
+    reference_move_nquads_as("rf", publication, scope, now)
+}
+
+fn reference_move_nquads_as(
+    var: &str,
+    publication: &Publication,
+    scope: DigestScope,
+    now: &str,
+) -> String {
     format!(
-        "uid(rf) <hodei.catalog.reference.digest_algorithm> \"{algorithm}\" .\n\
-         uid(rf) <hodei.catalog.reference.digest> {digest} .\n\
-         uid(rf) <hodei.catalog.reference.scope> \"{scope}\" .\n\
-         uid(rf) <hodei.catalog.reference.size_bytes> \"{size}\" .\n\
-         uid(rf) <hodei.catalog.reference.updated_at> \"{now}\" .\n",
+        "uid({var}) <hodei.catalog.reference.digest_algorithm> \"{algorithm}\" .\n\
+         uid({var}) <hodei.catalog.reference.digest> {digest} .\n\
+         uid({var}) <hodei.catalog.reference.scope> \"{scope}\" .\n\
+         uid({var}) <hodei.catalog.reference.size_bytes> \"{size}\" .\n\
+         uid({var}) <hodei.catalog.reference.updated_at> \"{now}\" .\n",
         algorithm = publication.digest.algorithm,
         digest = dql_string(&publication.digest.value),
         scope = scope_name(scope),
@@ -1971,6 +2148,439 @@ fn the_blocks(
             ));
         }
     }
+    blocks
+}
+
+/// Planned action for the immutable artifact side of an atomic pair publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PairArtifactAction {
+    /// Artifact is already present with the exact expected digest, size, version,
+    /// and blob reference; verify its digest atomically inside the transaction.
+    SkipPresent,
+    /// Create the artifact asset (and its version unless already present with
+    /// matching digest), blob reference, and audit event.
+    Create { version_present: bool },
+    /// Artifact asset already exists with matching digest and size; repair
+    /// missing version or reference rows atomically.
+    Repair,
+}
+
+/// Planned action for the snapshot side of an atomic pair publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PairSnapshotAction {
+    /// Snapshot is already complete at the target digest; verify atomically.
+    SkipPresent,
+    /// Create the initial snapshot asset, version, reference, and audit event.
+    Create,
+    /// Atomically move the snapshot pointer from `previous` to the new digest.
+    Replace { previous: String },
+    /// Snapshot asset already points to the target digest; repair missing
+    /// version or reference rows atomically.
+    Repair,
+}
+
+/// Deterministic operation identifier for an atomic pair publication.
+///
+/// The first attempt (`attempt == 0`) produces a deterministic operation id so
+/// transport retries inside the guard replay cleanly. Subsequent retries after
+/// a skipped conditional block include the attempt counter so a skipped
+/// transaction's operation marker never blocks a fresh revalidated attempt.
+fn pair_operation_id(
+    account: &str,
+    artifact: &Publication,
+    artifact_action: &PairArtifactAction,
+    snapshot: &Publication,
+    snapshot_action: &PairSnapshotAction,
+    attempt: usize,
+) -> OperationId {
+    let mut hasher = Sha256::new();
+    hasher.update(b"pair");
+    hasher.update([0]);
+    hasher.update(account.as_bytes());
+    hasher.update([0]);
+    hasher.update(artifact.repository.as_bytes());
+    hasher.update([0]);
+    hasher.update(artifact.asset_path.as_bytes());
+    hasher.update([0]);
+    hasher.update(artifact.coordinates.package_name.as_bytes());
+    hasher.update([0]);
+    hasher.update(artifact.coordinates.package_version.as_bytes());
+    hasher.update([0]);
+    hasher.update(artifact.digest.algorithm.to_string().as_bytes());
+    hasher.update([0]);
+    hasher.update(artifact.digest.value.as_bytes());
+    hasher.update([0]);
+    hasher.update(artifact.size_bytes.to_le_bytes());
+    hasher.update([0]);
+    hasher.update(artifact.correlation_id.as_bytes());
+    hasher.update([0]);
+    match artifact_action {
+        PairArtifactAction::SkipPresent => hasher.update(b"art:skip"),
+        PairArtifactAction::Create {
+            version_present: false,
+        } => hasher.update(b"art:create"),
+        PairArtifactAction::Create {
+            version_present: true,
+        } => hasher.update(b"art:create-vpresent"),
+        PairArtifactAction::Repair => hasher.update(b"art:repair"),
+    }
+    hasher.update([0]);
+    hasher.update(snapshot.asset_path.as_bytes());
+    hasher.update([0]);
+    hasher.update(snapshot.coordinates.package_name.as_bytes());
+    hasher.update([0]);
+    hasher.update(snapshot.coordinates.package_version.as_bytes());
+    hasher.update([0]);
+    hasher.update(snapshot.digest.algorithm.to_string().as_bytes());
+    hasher.update([0]);
+    hasher.update(snapshot.digest.value.as_bytes());
+    hasher.update([0]);
+    hasher.update(snapshot.size_bytes.to_le_bytes());
+    hasher.update([0]);
+    hasher.update(snapshot.correlation_id.as_bytes());
+    hasher.update([0]);
+    match snapshot_action {
+        PairSnapshotAction::SkipPresent => hasher.update(b"snap:skip"),
+        PairSnapshotAction::Create => hasher.update(b"snap:create"),
+        PairSnapshotAction::Replace { previous } => {
+            hasher.update(b"snap:replace:");
+            hasher.update(previous.as_bytes());
+        }
+        PairSnapshotAction::Repair => hasher.update(b"snap:repair"),
+    }
+    if attempt > 0 {
+        hasher.update([0]);
+        hasher.update(b"attempt:");
+        hasher.update((attempt as u64).to_le_bytes());
+    }
+    let id = format!("pair-{:x}", hasher.finalize());
+    OperationId::new(&id).expect("a sha256-derived operation id is always valid")
+}
+
+/// Query lines for an atomic pair publication transaction.
+///
+/// Every bound variable is referenced by at least one block in `pair_blocks`
+/// so DQL never rejects an unused variable, and artifact/snapshot variables
+/// occupy disjoint namespaces (`a*` vs `s*`).
+#[allow(clippy::too_many_arguments)]
+fn pair_effect_query_lines(
+    artifact_action: &PairArtifactAction,
+    art_event: &AuditEvent,
+    art_event_said: bool,
+    artifact: &Publication,
+    snapshot_action: &PairSnapshotAction,
+    snap_event: &AuditEvent,
+    snap_event_said: bool,
+    snapshot: &Publication,
+    account: &str,
+) -> Vec<String> {
+    let art_ver = version_key(
+        account,
+        &artifact.repository,
+        &artifact.coordinates.package_name,
+        &artifact.coordinates.package_version,
+    );
+    let art_asset = asset_key(account, &artifact.repository, &artifact.asset_path);
+    let snap_ver = version_key(
+        account,
+        &snapshot.repository,
+        &snapshot.coordinates.package_name,
+        &snapshot.coordinates.package_version,
+    );
+    let snap_asset = asset_key(account, &snapshot.repository, &snapshot.asset_path);
+
+    let mut lines = Vec::new();
+    match artifact_action {
+        PairArtifactAction::SkipPresent => {
+            lines.push(format!(
+                "aok as var(func: eq(hodei.catalog.asset.key, {})) @filter(eq(hodei.catalog.asset.digest, {}) AND eq(hodei.catalog.asset.digest_algorithm, {}))",
+                dql_string(&art_asset),
+                dql_string(&artifact.digest.value),
+                dql_string(&artifact.digest.algorithm.to_string()),
+            ));
+        }
+        PairArtifactAction::Create {
+            version_present: false,
+        } => {
+            lines.push(format!(
+                "aa as var(func: eq(hodei.catalog.asset.key, {}))",
+                dql_string(&art_asset),
+            ));
+            lines.push(format!(
+                "av as var(func: eq(hodei.catalog.version.key, {}))",
+                dql_string(&art_ver),
+            ));
+            lines.push(format!(
+                "arf as var(func: eq(hodei.catalog.reference.key, {}))",
+                dql_string(&art_asset),
+            ));
+            if !art_event_said {
+                lines.push(format!(
+                    "aev as var(func: eq(hodei.catalog.outbox.key, {}))",
+                    dql_string(&art_event.event_id),
+                ));
+            }
+        }
+        PairArtifactAction::Create {
+            version_present: true,
+        } => {
+            lines.push(format!(
+                "aa as var(func: eq(hodei.catalog.asset.key, {}))",
+                dql_string(&art_asset),
+            ));
+            lines.push(format!(
+                "avok as var(func: eq(hodei.catalog.version.key, {})) @filter(eq(hodei.catalog.version.digest, {}) AND eq(hodei.catalog.version.digest_algorithm, {}))",
+                dql_string(&art_ver),
+                dql_string(&artifact.digest.value),
+                dql_string(&artifact.digest.algorithm.to_string()),
+            ));
+            lines.push(format!(
+                "arf as var(func: eq(hodei.catalog.reference.key, {}))",
+                dql_string(&art_asset),
+            ));
+            if !art_event_said {
+                lines.push(format!(
+                    "aev as var(func: eq(hodei.catalog.outbox.key, {}))",
+                    dql_string(&art_event.event_id),
+                ));
+            }
+        }
+        PairArtifactAction::Repair => {
+            lines.push(format!(
+                "aok as var(func: eq(hodei.catalog.asset.key, {})) @filter(eq(hodei.catalog.asset.digest, {}) AND eq(hodei.catalog.asset.digest_algorithm, {}))",
+                dql_string(&art_asset),
+                dql_string(&artifact.digest.value),
+                dql_string(&artifact.digest.algorithm.to_string()),
+            ));
+            lines.push(format!(
+                "av as var(func: eq(hodei.catalog.version.key, {}))",
+                dql_string(&art_ver),
+            ));
+            lines.push(format!(
+                "arf as var(func: eq(hodei.catalog.reference.key, {}))",
+                dql_string(&art_asset),
+            ));
+        }
+    }
+
+    match snapshot_action {
+        PairSnapshotAction::SkipPresent => {
+            lines.push(format!(
+                "sok as var(func: eq(hodei.catalog.asset.key, {})) @filter(eq(hodei.catalog.asset.digest, {}) AND eq(hodei.catalog.asset.digest_algorithm, {}))",
+                dql_string(&snap_asset),
+                dql_string(&snapshot.digest.value),
+                dql_string(&snapshot.digest.algorithm.to_string()),
+            ));
+        }
+        PairSnapshotAction::Create => {
+            lines.push(format!(
+                "sa as var(func: eq(hodei.catalog.asset.key, {}))",
+                dql_string(&snap_asset),
+            ));
+            lines.push(format!(
+                "sv as var(func: eq(hodei.catalog.version.key, {}))",
+                dql_string(&snap_ver),
+            ));
+            lines.push(format!(
+                "srf as var(func: eq(hodei.catalog.reference.key, {}))",
+                dql_string(&snap_asset),
+            ));
+            if !snap_event_said {
+                lines.push(format!(
+                    "sev as var(func: eq(hodei.catalog.outbox.key, {}))",
+                    dql_string(&snap_event.event_id),
+                ));
+            }
+        }
+        PairSnapshotAction::Replace { previous } => {
+            lines.push(format!(
+                "sam as var(func: eq(hodei.catalog.asset.key, {})) @filter(eq(hodei.catalog.asset.digest, {}))",
+                dql_string(&snap_asset),
+                dql_string(previous),
+            ));
+            lines.push(format!(
+                "sv as var(func: eq(hodei.catalog.version.key, {}))",
+                dql_string(&snap_ver),
+            ));
+            lines.push(format!(
+                "srf as var(func: eq(hodei.catalog.reference.key, {}))",
+                dql_string(&snap_asset),
+            ));
+            if !snap_event_said {
+                lines.push(format!(
+                    "sev as var(func: eq(hodei.catalog.outbox.key, {}))",
+                    dql_string(&snap_event.event_id),
+                ));
+            }
+        }
+        PairSnapshotAction::Repair => {
+            lines.push(format!(
+                "sok as var(func: eq(hodei.catalog.asset.key, {})) @filter(eq(hodei.catalog.asset.digest, {}) AND eq(hodei.catalog.asset.digest_algorithm, {}))",
+                dql_string(&snap_asset),
+                dql_string(&snapshot.digest.value),
+                dql_string(&snapshot.digest.algorithm.to_string()),
+            ));
+            lines.push(format!(
+                "sv as var(func: eq(hodei.catalog.version.key, {}))",
+                dql_string(&snap_ver),
+            ));
+            lines.push(format!(
+                "srf as var(func: eq(hodei.catalog.reference.key, {}))",
+                dql_string(&snap_asset),
+            ));
+        }
+    }
+
+    lines
+}
+
+/// Conditioned mutation blocks for an atomic pair publication.
+///
+/// Every artifact block and every snapshot block shares the same `joint_gate`
+/// combining the guard gate, the artifact precondition, and the snapshot
+/// precondition so either both commit atomically or neither writes a single
+/// predicate. Artifact and snapshot creations use disjoint blank node names.
+#[allow(clippy::too_many_arguments)]
+fn pair_blocks(
+    parent: &str,
+    artifact_action: &PairArtifactAction,
+    art_event: &AuditEvent,
+    art_event_said: bool,
+    artifact: &Publication,
+    snapshot_action: &PairSnapshotAction,
+    snap_event: &AuditEvent,
+    snap_event_said: bool,
+    snapshot: &Publication,
+    account: &str,
+    scope: DigestScope,
+    now: &str,
+) -> Vec<GraphMutationBlock> {
+    let art_ev_gate = if art_event_said {
+        ""
+    } else {
+        " AND eq(len(aev), 0)"
+    };
+    let snap_ev_gate = if snap_event_said {
+        ""
+    } else {
+        " AND eq(len(sev), 0)"
+    };
+
+    let art_gate = match artifact_action {
+        PairArtifactAction::SkipPresent | PairArtifactAction::Repair => {
+            "eq(len(aok), 1)".to_owned()
+        }
+        PairArtifactAction::Create {
+            version_present: false,
+        } => format!("eq(len(aa), 0) AND eq(len(av), 0){art_ev_gate}"),
+        PairArtifactAction::Create {
+            version_present: true,
+        } => format!("eq(len(aa), 0) AND eq(len(avok), 1){art_ev_gate}"),
+    };
+    let snap_gate = match snapshot_action {
+        PairSnapshotAction::SkipPresent | PairSnapshotAction::Repair => {
+            "eq(len(sok), 1)".to_owned()
+        }
+        PairSnapshotAction::Create => format!("eq(len(sa), 0){snap_ev_gate}"),
+        PairSnapshotAction::Replace { .. } => format!("eq(len(sam), 1){snap_ev_gate}"),
+    };
+    let joint_gate = format!("{parent} AND {art_gate} AND {snap_gate}");
+
+    let mut blocks = Vec::new();
+    match artifact_action {
+        PairArtifactAction::SkipPresent => {}
+        PairArtifactAction::Create { version_present } => {
+            if !art_event_said {
+                blocks.push(GraphMutationBlock::set_if(
+                    joint_gate.clone(),
+                    outbox_event_nquads_as("_:aevn", art_event),
+                ));
+            }
+            blocks.push(GraphMutationBlock::set_if(
+                joint_gate.clone(),
+                asset_create_nquads_as("_:aan", account, artifact, now),
+            ));
+            if !version_present {
+                blocks.push(GraphMutationBlock::set_if(
+                    joint_gate.clone(),
+                    version_create_nquads_as("_:avn", account, artifact, now),
+                ));
+            }
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{joint_gate} AND eq(len(arf), 0)"),
+                reference_create_nquads_as("_:arn", account, artifact, scope, now),
+            ));
+        }
+        PairArtifactAction::Repair => {
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{joint_gate} AND eq(len(av), 0)"),
+                version_create_nquads_as("_:avn", account, artifact, now),
+            ));
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{joint_gate} AND eq(len(arf), 0)"),
+                reference_create_nquads_as("_:arn", account, artifact, scope, now),
+            ));
+        }
+    }
+
+    match snapshot_action {
+        PairSnapshotAction::SkipPresent => {}
+        PairSnapshotAction::Create => {
+            if !snap_event_said {
+                blocks.push(GraphMutationBlock::set_if(
+                    joint_gate.clone(),
+                    outbox_event_nquads_as("_:sevn", snap_event),
+                ));
+            }
+            blocks.push(GraphMutationBlock::set_if(
+                joint_gate.clone(),
+                asset_create_nquads_as("_:san", account, snapshot, now),
+            ));
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{joint_gate} AND eq(len(sv), 0)"),
+                version_create_nquads_as("_:svn", account, snapshot, now),
+            ));
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{joint_gate} AND eq(len(srf), 0)"),
+                reference_create_nquads_as("_:srn", account, snapshot, scope, now),
+            ));
+        }
+        PairSnapshotAction::Replace { .. } => {
+            if !snap_event_said {
+                blocks.push(GraphMutationBlock::set_if(
+                    joint_gate.clone(),
+                    outbox_event_nquads_as("_:sevn", snap_event),
+                ));
+            }
+            blocks.push(GraphMutationBlock::set_if(
+                joint_gate.clone(),
+                asset_move_nquads_as("sam", account, snapshot, now),
+            ));
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{joint_gate} AND eq(len(sv), 0)"),
+                version_create_nquads_as("_:svn", account, snapshot, now),
+            ));
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{joint_gate} AND eq(len(srf), 1)"),
+                reference_move_nquads_as("srf", snapshot, scope, now),
+            ));
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{joint_gate} AND eq(len(srf), 0)"),
+                reference_create_nquads_as("_:srn", account, snapshot, scope, now),
+            ));
+        }
+        PairSnapshotAction::Repair => {
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{joint_gate} AND eq(len(sv), 0)"),
+                version_create_nquads_as("_:svn", account, snapshot, now),
+            ));
+            blocks.push(GraphMutationBlock::set_if(
+                format!("{joint_gate} AND eq(len(srf), 0)"),
+                reference_create_nquads_as("_:srn", account, snapshot, scope, now),
+            ));
+        }
+    }
+
     blocks
 }
 
@@ -2523,6 +3133,78 @@ impl DgraphCatalogStore {
                         event_said,
                         principal_account,
                         publication,
+                        scope,
+                        &now,
+                    )
+                },
+            )
+            .await
+            .map_err(the_guard_error)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn write_the_pair_publication(
+        &self,
+        guard: &GuardScope,
+        artifact_action: &PairArtifactAction,
+        art_event: &AuditEvent,
+        art_event_said: bool,
+        artifact: &Publication,
+        snapshot_action: &PairSnapshotAction,
+        snap_event: &AuditEvent,
+        snap_event_said: bool,
+        snapshot: &Publication,
+        principal_account: &str,
+        scope: DigestScope,
+        attempt: usize,
+    ) -> Result<hodei_graph_client::GuardedOutcome, CatalogError> {
+        let operation = pair_operation_id(
+            principal_account,
+            artifact,
+            artifact_action,
+            snapshot,
+            snapshot_action,
+            attempt,
+        );
+        let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let effect = GuardedEffect {
+            query_lines: pair_effect_query_lines(
+                artifact_action,
+                art_event,
+                art_event_said,
+                artifact,
+                snapshot_action,
+                snap_event,
+                snap_event_said,
+                snapshot,
+                principal_account,
+            ),
+            set_nquads: String::new(),
+            recorded_result: match snapshot_action {
+                PairSnapshotAction::Create => "pair_created".to_owned(),
+                PairSnapshotAction::Replace { .. } => "pair_replaced".to_owned(),
+                PairSnapshotAction::Repair => "pair_repaired".to_owned(),
+                PairSnapshotAction::SkipPresent => "pair_artifact_repaired".to_owned(),
+            },
+        };
+        self.guards
+            .execute_guarded_composite(
+                guard,
+                &operation,
+                RevisionDemand::Advance,
+                effect,
+                &|current| {
+                    pair_blocks(
+                        parent_gate(current),
+                        artifact_action,
+                        art_event,
+                        art_event_said,
+                        artifact,
+                        snapshot_action,
+                        snap_event,
+                        snap_event_said,
+                        snapshot,
+                        principal_account,
                         scope,
                         &now,
                     )
@@ -3454,6 +4136,533 @@ impl CatalogWriter for DgraphCatalogStore {
             occurred_at,
             principal_account,
             &publication,
+            AuditResult::Failed,
+        )
+        .await;
+        Err(CatalogError::unavailable(last_failure))
+    }
+
+    async fn publish_pair(
+        &self,
+        principal_account: &str,
+        artifact: Publication,
+        snapshot: Publication,
+    ) -> Result<PublishPairOutcome, CatalogError> {
+        let art_event_id = self.identity.new_id();
+        let snap_event_id = self.identity.new_id();
+        let occurred_at = self.identity.now();
+
+        // Authorize both paths fail-closed before validating fields so an
+        // unauthorized caller never learns whether inputs are well formed.
+        for publication in [&artifact, &snapshot] {
+            if let Err(error) = self
+                .decide(&AccessRequest::publish(
+                    principal_account,
+                    &publication.repository,
+                    &publication.asset_path,
+                ))
+                .await
+            {
+                let result = if matches!(error, CatalogError::Denied { .. }) {
+                    AuditResult::Denied
+                } else {
+                    AuditResult::Failed
+                };
+                self.audit_the_publication(
+                    &snap_event_id,
+                    occurred_at,
+                    principal_account,
+                    publication,
+                    result,
+                )
+                .await;
+                return Err(error);
+            }
+        }
+
+        // Validate both publications before crossing the effect boundary.
+        for (label, publication) in [("artifact", &artifact), ("snapshot", &snapshot)] {
+            if publication.repository.trim().is_empty() {
+                return Err(CatalogError::invalid(format!(
+                    "the {label} repository is empty"
+                )));
+            }
+            if publication.asset_path.trim().is_empty() {
+                return Err(CatalogError::invalid(format!(
+                    "the {label} asset path is empty"
+                )));
+            }
+            if publication.coordinates.package_name.trim().is_empty() {
+                return Err(CatalogError::invalid(format!(
+                    "the {label} package name is empty"
+                )));
+            }
+            if publication.coordinates.package_version.trim().is_empty() {
+                return Err(CatalogError::invalid(format!(
+                    "the {label} package version is empty"
+                )));
+            }
+            if !publication.digest.is_well_formed() {
+                return Err(CatalogError::invalid(format!(
+                    "the {label} digest is not well formed"
+                )));
+            }
+        }
+        if artifact.repository != snapshot.repository {
+            return Err(CatalogError::invalid(
+                "artifact and snapshot must target the same repository",
+            ));
+        }
+        if artifact.asset_path == snapshot.asset_path {
+            return Err(CatalogError::invalid(
+                "artifact and snapshot paths must differ",
+            ));
+        }
+        if artifact.overwrite {
+            return Err(CatalogError::invalid(
+                "pair publication requires an immutable artifact (overwrite=false)",
+            ));
+        }
+        if artifact.precondition.is_some() {
+            return Err(CatalogError::invalid(
+                "pair publication does not accept a separate artifact precondition",
+            ));
+        }
+        let art_ver_key = version_key(
+            principal_account,
+            &artifact.repository,
+            &artifact.coordinates.package_name,
+            &artifact.coordinates.package_version,
+        );
+        let snap_ver_key = version_key(
+            principal_account,
+            &snapshot.repository,
+            &snapshot.coordinates.package_name,
+            &snapshot.coordinates.package_version,
+        );
+        if art_ver_key == snap_ver_key {
+            return Err(CatalogError::invalid(
+                "artifact and snapshot must carry distinct version coordinates",
+            ));
+        }
+
+        // Serialize on the snapshot guard scope so all publications, dist-tag
+        // moves, deprecations, and yanks against the same package snapshot
+        // arbitrate through the exact same guard, while Dgraph's @upsert index
+        // on hodei.catalog.asset.key and hodei.catalog.version.key serializes
+        // any concurrent direct write on the artifact path.
+        let guard = asset_guard_scope(
+            principal_account,
+            &snapshot.repository,
+            &snapshot.asset_path,
+        )?;
+
+        let mut last_failure = String::new();
+        for attempt in 0..WRITE_ATTEMPTS {
+            let state = read_pair_state(
+                &self.client,
+                principal_account,
+                &artifact,
+                &snapshot,
+                &art_event_id,
+                &snap_event_id,
+            )
+            .await?;
+
+            if let Some(row) = state.artifact_event.as_ref() {
+                let planned = self.the_publication_event(
+                    &art_event_id,
+                    occurred_at,
+                    principal_account,
+                    &artifact,
+                    AuditResult::Allowed,
+                );
+                if !row.the_event().same_fact(&planned) {
+                    return Err(CatalogError::unavailable(format!(
+                        "the audit event {art_event_id} is already said with another content"
+                    )));
+                }
+            }
+            if let Some(row) = state.snapshot_event.as_ref() {
+                let planned = self.the_publication_event(
+                    &snap_event_id,
+                    occurred_at,
+                    principal_account,
+                    &snapshot,
+                    AuditResult::Allowed,
+                );
+                if !row.the_event().same_fact(&planned) {
+                    return Err(CatalogError::unavailable(format!(
+                        "the audit event {snap_event_id} is already said with another content"
+                    )));
+                }
+            }
+
+            let Some(repository_row) = state.repository.as_ref() else {
+                self.audit_the_publication(
+                    &snap_event_id,
+                    occurred_at,
+                    principal_account,
+                    &snapshot,
+                    AuditResult::Failed,
+                )
+                .await;
+                return Err(CatalogError::missing(
+                    "repository",
+                    snapshot.repository.clone(),
+                ));
+            };
+            if repository_row.account != principal_account
+                || repository_row.repo_key != snapshot.repository
+            {
+                return Err(CatalogError::corrupt(
+                    "repository",
+                    snapshot.repository.clone(),
+                    "the row does not carry the identity its key names",
+                ));
+            }
+            let mode = RepositoryMode::parse(&repository_row.mode).ok_or_else(|| {
+                CatalogError::corrupt(
+                    "repository",
+                    snapshot.repository.clone(),
+                    "the mode is not a mode",
+                )
+            })?;
+            if !mode.stores_content() {
+                self.audit_the_publication(
+                    &snap_event_id,
+                    occurred_at,
+                    principal_account,
+                    &snapshot,
+                    AuditResult::Failed,
+                )
+                .await;
+                return Err(CatalogError::ModeNotImplemented { mode });
+            }
+            let scope = match repository_row.config_scope.as_str() {
+                "global" => DigestScope::Global,
+                "account_partitioned" => DigestScope::AccountPartitioned,
+                other => {
+                    return Err(CatalogError::corrupt(
+                        "repository",
+                        snapshot.repository.clone(),
+                        format!("'{other}' is not a digest scope"),
+                    ));
+                }
+            };
+
+            if let Some(failure) = self
+                .the_probe_failure(principal_account, scope, &artifact)
+                .await
+            {
+                self.audit_the_publication(
+                    &art_event_id,
+                    occurred_at,
+                    principal_account,
+                    &artifact,
+                    AuditResult::Failed,
+                )
+                .await;
+                return Err(failure);
+            }
+            if let Some(failure) = self
+                .the_probe_failure(principal_account, scope, &snapshot)
+                .await
+            {
+                self.audit_the_publication(
+                    &snap_event_id,
+                    occurred_at,
+                    principal_account,
+                    &snapshot,
+                    AuditResult::Failed,
+                )
+                .await;
+                return Err(failure);
+            }
+
+            let art_state = state.artifact_state();
+            let snap_state = state.snapshot_state();
+            let art_plan = PublishPlan::decide(&art_state, &artifact);
+            let snap_plan = PublishPlan::decide(&snap_state, &snapshot);
+
+            if let Some(conflict) = art_plan.conflict {
+                self.audit_the_publication(
+                    &art_event_id,
+                    occurred_at,
+                    principal_account,
+                    &artifact,
+                    AuditResult::Conflict,
+                )
+                .await;
+                return Err(conflict);
+            }
+            if let Some(failure) = art_plan.precondition_failure {
+                self.audit_the_publication(
+                    &art_event_id,
+                    occurred_at,
+                    principal_account,
+                    &artifact,
+                    AuditResult::Failed,
+                )
+                .await;
+                return Err(failure);
+            }
+            if let Some(conflict) = snap_plan.conflict {
+                self.audit_the_publication(
+                    &snap_event_id,
+                    occurred_at,
+                    principal_account,
+                    &snapshot,
+                    AuditResult::Conflict,
+                )
+                .await;
+                return Err(conflict);
+            }
+            if let Some(failure) = snap_plan.precondition_failure {
+                self.audit_the_publication(
+                    &snap_event_id,
+                    occurred_at,
+                    principal_account,
+                    &snapshot,
+                    AuditResult::Failed,
+                )
+                .await;
+                return Err(failure);
+            }
+
+            if art_plan.complete && snap_plan.complete {
+                return Ok(PublishPairOutcome {
+                    artifact: the_outcome_from_state(
+                        &art_state,
+                        principal_account,
+                        &artifact,
+                        false,
+                        AssetDisposition::Unchanged,
+                    )?,
+                    snapshot: the_outcome_from_state(
+                        &snap_state,
+                        principal_account,
+                        &snapshot,
+                        false,
+                        AssetDisposition::Unchanged,
+                    )?,
+                });
+            }
+
+            let artifact_action = if art_plan.complete {
+                PairArtifactAction::SkipPresent
+            } else {
+                match art_plan.write.expect("incomplete artifact plan must write") {
+                    WriteKind::Create => PairArtifactAction::Create {
+                        version_present: state.artifact_version.is_some(),
+                    },
+                    WriteKind::Repair => PairArtifactAction::Repair,
+                    WriteKind::Replace { .. } => {
+                        return Err(CatalogError::invalid(
+                            "pair publication cannot replace an immutable artifact",
+                        ));
+                    }
+                }
+            };
+            let snapshot_action = if snap_plan.complete {
+                PairSnapshotAction::SkipPresent
+            } else {
+                match snap_plan
+                    .write
+                    .expect("incomplete snapshot plan must write")
+                {
+                    WriteKind::Create => PairSnapshotAction::Create,
+                    WriteKind::Replace { previous } => PairSnapshotAction::Replace { previous },
+                    WriteKind::Repair => PairSnapshotAction::Repair,
+                }
+            };
+
+            let art_event = self.the_publication_event(
+                &art_event_id,
+                occurred_at,
+                principal_account,
+                &artifact,
+                AuditResult::Allowed,
+            );
+            let snap_event = self.the_publication_event(
+                &snap_event_id,
+                occurred_at,
+                principal_account,
+                &snapshot,
+                AuditResult::Allowed,
+            );
+            let outcome = self
+                .write_the_pair_publication(
+                    &guard,
+                    &artifact_action,
+                    &art_event,
+                    state.artifact_event.is_some(),
+                    &artifact,
+                    &snapshot_action,
+                    &snap_event,
+                    state.snapshot_event.is_some(),
+                    &snapshot,
+                    principal_account,
+                    scope,
+                    attempt,
+                )
+                .await?;
+
+            // Re-read the committed graph state to decide the exact outcome.
+            let post = read_pair_state(
+                &self.client,
+                principal_account,
+                &artifact,
+                &snapshot,
+                &art_event_id,
+                &snap_event_id,
+            )
+            .await?;
+            let post_art_state = post.artifact_state();
+            let post_snap_state = post.snapshot_state();
+            let art_settled = PublishPlan::decide(&post_art_state, &artifact);
+            let snap_settled =
+                PublishPlan::decide(&post_snap_state, &the_settled_publication(&snapshot));
+
+            if let Some(conflict) = art_settled.conflict {
+                self.audit_the_publication(
+                    &art_event_id,
+                    occurred_at,
+                    principal_account,
+                    &artifact,
+                    AuditResult::Conflict,
+                )
+                .await;
+                return Err(conflict);
+            }
+            if let Some(conflict) = snap_settled.conflict {
+                self.audit_the_publication(
+                    &snap_event_id,
+                    occurred_at,
+                    principal_account,
+                    &snapshot,
+                    AuditResult::Conflict,
+                )
+                .await;
+                return Err(conflict);
+            }
+
+            // When this attempt planned to create or replace the snapshot, our
+            // unique audit outbox event is written atomically under the exact
+            // same joint_gate. Its presence proves OUR transaction applied the
+            // mutation (rather than skipping because a concurrent writer
+            // committed an identical snapshot first).
+            let expects_snap_event = matches!(
+                snapshot_action,
+                PairSnapshotAction::Create | PairSnapshotAction::Replace { .. }
+            );
+            let our_write_applied = !expects_snap_event || post.snapshot_event.is_some();
+
+            if art_settled.complete && snap_settled.complete && our_write_applied {
+                let (art_created, art_disposition, snap_created, snap_disposition) = if outcome
+                    .replayed
+                {
+                    (
+                        false,
+                        AssetDisposition::Unchanged,
+                        false,
+                        AssetDisposition::Unchanged,
+                    )
+                } else {
+                    let art_created = matches!(artifact_action, PairArtifactAction::Create { .. });
+                    let art_disposition = if art_created {
+                        AssetDisposition::Created
+                    } else {
+                        AssetDisposition::Unchanged
+                    };
+                    let (snap_created, snap_disposition) = match &snapshot_action {
+                        PairSnapshotAction::Create => (true, AssetDisposition::Created),
+                        PairSnapshotAction::Replace { .. } => (true, AssetDisposition::Replaced),
+                        PairSnapshotAction::Repair | PairSnapshotAction::SkipPresent => {
+                            (false, AssetDisposition::Unchanged)
+                        }
+                    };
+                    (art_created, art_disposition, snap_created, snap_disposition)
+                };
+                return Ok(PublishPairOutcome {
+                    artifact: the_outcome_from_state(
+                        &post_art_state,
+                        principal_account,
+                        &artifact,
+                        art_created,
+                        art_disposition,
+                    )?,
+                    snapshot: the_outcome_from_state(
+                        &post_snap_state,
+                        principal_account,
+                        &snapshot,
+                        snap_created,
+                        snap_disposition,
+                    )?,
+                });
+            }
+
+            last_failure = if outcome.replayed {
+                "the pair operation replayed but the state did not settle".to_owned()
+            } else {
+                "the pair write was skipped under concurrent modification".to_owned()
+            };
+        }
+
+        // Exhausted retries: re-read once more with the original preconditions
+        // so contention or conflict surfaces as a typed error rather than an
+        // opaque storage failure.
+        let state = read_pair_state(
+            &self.client,
+            principal_account,
+            &artifact,
+            &snapshot,
+            &art_event_id,
+            &snap_event_id,
+        )
+        .await?;
+        let art_state = state.artifact_state();
+        let snap_state = state.snapshot_state();
+        let art_plan = PublishPlan::decide(&art_state, &artifact);
+        if let Some(conflict) = art_plan.conflict {
+            self.audit_the_publication(
+                &art_event_id,
+                occurred_at,
+                principal_account,
+                &artifact,
+                AuditResult::Conflict,
+            )
+            .await;
+            return Err(conflict);
+        }
+        let snap_plan = PublishPlan::decide(&snap_state, &snapshot);
+        if let Some(conflict) = snap_plan.conflict {
+            self.audit_the_publication(
+                &snap_event_id,
+                occurred_at,
+                principal_account,
+                &snapshot,
+                AuditResult::Conflict,
+            )
+            .await;
+            return Err(conflict);
+        }
+        if let Some(failure) = snap_plan.precondition_failure {
+            self.audit_the_publication(
+                &snap_event_id,
+                occurred_at,
+                principal_account,
+                &snapshot,
+                AuditResult::Failed,
+            )
+            .await;
+            return Err(failure);
+        }
+        self.audit_the_publication(
+            &snap_event_id,
+            occurred_at,
+            principal_account,
+            &snapshot,
             AuditResult::Failed,
         )
         .await;
@@ -6142,6 +7351,195 @@ mod tests {
             !joined.contains("func: eq(hodei.catalog.asset.repository,"),
             "sibling asset query must not scan by repository: {joined}"
         );
+    }
+
+    #[test]
+    fn pair_query_lines_and_blocks_bind_disjoint_used_vars_and_share_joint_gate() {
+        let now = "2026-12-01T00:00:00.000Z";
+        let art_digest = ContentDigest::sha256("a".repeat(64));
+        let snap_digest = ContentDigest::sha256("b".repeat(64));
+        let prev_digest = "c".repeat(64);
+        let artifact = Publication {
+            repository: "npm-hosted".to_owned(),
+            asset_path: "pkg/-/pkg-1.0.0.tgz".to_owned(),
+            coordinates: PackageCoordinates {
+                package_name: "pkg".to_owned(),
+                package_version: "1.0.0".to_owned(),
+            },
+            digest: art_digest.clone(),
+            size_bytes: 128,
+            tags: vec![],
+            actor: "alice".to_owned(),
+            correlation_id: "corr-1".to_owned(),
+            overwrite: false,
+            precondition: None,
+            subject: None,
+        };
+        let snapshot = Publication {
+            repository: "npm-hosted".to_owned(),
+            asset_path: "pkg".to_owned(),
+            coordinates: PackageCoordinates {
+                package_name: "pkg#packument".to_owned(),
+                package_version: snap_digest.value.clone(),
+            },
+            digest: snap_digest.clone(),
+            size_bytes: 256,
+            tags: vec![],
+            actor: "alice".to_owned(),
+            correlation_id: "corr-1".to_owned(),
+            overwrite: true,
+            precondition: Some(Precondition::Absent),
+            subject: None,
+        };
+        let art_event = AuditEvent::new(
+            "ev-art".to_owned(),
+            AuditContext::new("alice".to_owned(), "acme".to_owned(), "corr-1".to_owned()),
+            Utc::now(),
+            "publish",
+            "npm-hosted/pkg/-/pkg-1.0.0.tgz",
+            Some(format!("{}:{}", art_digest.algorithm, art_digest.value)),
+            AuditResult::Allowed,
+        );
+        let snap_event = AuditEvent::new(
+            "ev-snap".to_owned(),
+            AuditContext::new("alice".to_owned(), "acme".to_owned(), "corr-1".to_owned()),
+            Utc::now(),
+            "publish",
+            "npm-hosted/pkg",
+            Some(format!("{}:{}", snap_digest.algorithm, snap_digest.value)),
+            AuditResult::Allowed,
+        );
+
+        let art_actions = [
+            PairArtifactAction::SkipPresent,
+            PairArtifactAction::Create {
+                version_present: false,
+            },
+            PairArtifactAction::Create {
+                version_present: true,
+            },
+            PairArtifactAction::Repair,
+        ];
+        let snap_actions = [
+            PairSnapshotAction::SkipPresent,
+            PairSnapshotAction::Create,
+            PairSnapshotAction::Replace {
+                previous: prev_digest.clone(),
+            },
+            PairSnapshotAction::Repair,
+        ];
+
+        for art_action in &art_actions {
+            for snap_action in &snap_actions {
+                if matches!(art_action, PairArtifactAction::SkipPresent)
+                    && matches!(snap_action, PairSnapshotAction::SkipPresent)
+                {
+                    continue;
+                }
+                let lines = pair_effect_query_lines(
+                    art_action,
+                    &art_event,
+                    false,
+                    &artifact,
+                    snap_action,
+                    &snap_event,
+                    false,
+                    &snapshot,
+                    "acme",
+                );
+                let blocks = pair_blocks(
+                    parent_gate(0),
+                    art_action,
+                    &art_event,
+                    false,
+                    &artifact,
+                    snap_action,
+                    &snap_event,
+                    false,
+                    &snapshot,
+                    "acme",
+                    DigestScope::Global,
+                    now,
+                );
+                assert!(!blocks.is_empty(), "{art_action:?} + {snap_action:?}");
+
+                // Every declared DQL variable must be referenced by at least one block.
+                let all_conds_and_nquads: String = blocks
+                    .iter()
+                    .map(|b| format!("{} {}", b.cond.as_deref().unwrap_or(""), b.set_nquads))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                for line in &lines {
+                    let var = line
+                        .split_whitespace()
+                        .next()
+                        .expect("var name at start of query line");
+                    assert!(
+                        all_conds_and_nquads.contains(&format!("({var})")),
+                        "variable `{var}` declared in `{line}` is unused for {art_action:?} + {snap_action:?}"
+                    );
+                }
+
+                // Never filter on unindexed size_bytes in DQL.
+                for line in &lines {
+                    assert!(
+                        !line.contains("size_bytes"),
+                        "unindexed size_bytes must not appear in DQL filter: {line}"
+                    );
+                }
+
+                // Disjoint blank nodes: artifact and snapshot never share _:an/_:vn/_:rn/_:evn.
+                for block in &blocks {
+                    assert!(!block.set_nquads.contains("_:an "));
+                    assert!(!block.set_nquads.contains("_:vn "));
+                    assert!(!block.set_nquads.contains("_:rn "));
+                    assert!(!block.set_nquads.contains("_:evn "));
+                }
+            }
+        }
+
+        // Operation id is deterministic for attempt 0 and distinct across actions / attempts.
+        let id_a = pair_operation_id(
+            "acme",
+            &artifact,
+            &PairArtifactAction::Create {
+                version_present: false,
+            },
+            &snapshot,
+            &PairSnapshotAction::Create,
+            0,
+        );
+        let id_a_again = pair_operation_id(
+            "acme",
+            &artifact,
+            &PairArtifactAction::Create {
+                version_present: false,
+            },
+            &snapshot,
+            &PairSnapshotAction::Create,
+            0,
+        );
+        let id_skip_art = pair_operation_id(
+            "acme",
+            &artifact,
+            &PairArtifactAction::SkipPresent,
+            &snapshot,
+            &PairSnapshotAction::Create,
+            0,
+        );
+        let id_retry = pair_operation_id(
+            "acme",
+            &artifact,
+            &PairArtifactAction::Create {
+                version_present: false,
+            },
+            &snapshot,
+            &PairSnapshotAction::Create,
+            1,
+        );
+        assert_eq!(id_a, id_a_again);
+        assert_ne!(id_a, id_skip_art);
+        assert_ne!(id_a, id_retry);
     }
 }
 

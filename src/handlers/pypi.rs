@@ -1324,12 +1324,11 @@ async fn upload(
         None => staged.commit(store.as_ref()).await?,
     };
 
-    // Consistent two-phase publication (HSP-346):
-    // - Phase 1 publishes the immutable distribution (or recovers an
-    //   identical-digest orphan from an interrupted attempt).
-    // - Phase 2 commits the updated project index snapshot.
-    // - If phase 2 fails after phase 1 created the asset, clean compensation
-    //   deletes the orphan asset from the catalog.
+    // Atomic artifact-and-snapshot publication:
+    // commits both the immutable distribution and the updated project index in
+    // one catalog transaction (recovering an identical-digest preexisting
+    // orphan idempotently and failing closed on any conflicting digest). No
+    // uncommitted orphan is exposed and no rollback deletion ever runs.
     let artifact = ImmutableAssetPublication {
         asset_path: asset_path.clone(),
         coordinates: PackageCoordinates {
@@ -1383,7 +1382,6 @@ async fn upload(
                 .map_err(|_| Failure::Raw(RawApiError::Internal))?;
             Ok(SnapshotTransition::Publish(bytes))
         },
-        |_| true,
     )
     .await
     .map_err(|error| match error {
@@ -1391,7 +1389,7 @@ async fn upload(
             pypi::PypiError::FileExists.into()
         }
         TwoPhasePublishError::Artifact(other) => other.into(),
-        TwoPhasePublishError::Snapshot { error, .. } => map_snapshot_error(error),
+        TwoPhasePublishError::Snapshot(error) => map_snapshot_error(error),
     })?;
 
     let body = serde_json::json!({
@@ -2272,18 +2270,18 @@ mod tests {
             None,
         );
 
-        // 1. Phase 2 fails -> 503 fail-closed and clean compensation removes phase-1 distribution.
+        // 1. Atomic pair commit fails -> 503 fail-closed with zero assets written and zero deletes.
         let failed = router
             .clone()
             .oneshot(upload_request(Body::from(body.clone()), Some(body.len())))
             .await
             .expect("response");
         assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(catalog.delete_calls(), 1);
+        assert_eq!(catalog.delete_calls(), 0);
         assert_eq!(
             catalog.asset_count(),
             0,
-            "clean compensation must remove the phase-1 orphan distribution"
+            "failed atomic commit must leave no orphan distribution"
         );
         assert!(harness.store.staging_entries().unwrap().is_empty());
         assert_eq!(
@@ -2336,8 +2334,9 @@ mod tests {
         use std::sync::Arc;
 
         use axum::body::to_bytes;
-        use hodei_catalog::{CatalogError, CatalogReader};
+        use hodei_catalog::{CatalogReader, CatalogWriter, PackageCoordinates, Publication};
         use hodei_evidence::domain::content::ContentDigest;
+        use hodei_hub::blob::{BlobStore, CommitExpectation};
 
         use crate::config::AppConfig;
         use crate::publication::test_support::FaultInjectingCatalog;
@@ -2357,12 +2356,6 @@ mod tests {
             RepositoryFormat::PyPi,
             serde_json::json!({}),
         );
-        // Fail both phase 2 and compensation delete to simulate a crash/outage
-        // leaving an orphan distribution without a project index entry.
-        catalog.fail_publish_on("demo", 1, || {
-            CatalogError::unavailable("injected phase-2 outage")
-        });
-        catalog.fail_next_deletes(1);
 
         let state = harness
             .state
@@ -2396,16 +2389,43 @@ mod tests {
             None,
         );
 
-        // 1. Initial upload fails in phase 2 and compensation fails -> orphan distribution remains.
-        let failed = router
-            .clone()
-            .oneshot(upload_request(
-                Body::from(body_a.clone()),
-                Some(body_a.len()),
-            ))
-            .await
-            .expect("response");
-        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // 1. Seed a preexisting orphan distribution directly into CAS + catalog (without index).
+        {
+            let mut ticket = state.quota.begin("acme", None).unwrap();
+            ticket.admit(wheel_a.len() as u64).unwrap();
+            let mut session = harness.store.begin().await.unwrap();
+            session.append(&wheel_a).await.unwrap();
+            session
+                .commit(CommitExpectation {
+                    digest: digest_a.clone(),
+                    length: wheel_a.len() as u64,
+                })
+                .await
+                .unwrap();
+            ticket.settle(wheel_a.len() as u64);
+            catalog
+                .publish(
+                    "acme",
+                    Publication {
+                        repository: "pypi-hosted".to_string(),
+                        asset_path: "demo/demo-1.0.0-py3-none-any.whl".to_string(),
+                        coordinates: PackageCoordinates {
+                            package_name: "demo/demo-1.0.0-py3-none-any.whl".to_string(),
+                            package_version: "1.0.0".to_string(),
+                        },
+                        digest: digest_a.clone(),
+                        size_bytes: wheel_a.len() as u64,
+                        tags: Vec::new(),
+                        actor: "hrn:hodei:iam::acme:User/alice".to_string(),
+                        correlation_id: "seed-orphan".to_string(),
+                        overwrite: false,
+                        precondition: None,
+                        subject: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
         assert!(catalog.has_asset("acme", "pypi-hosted", "demo/demo-1.0.0-py3-none-any.whl"));
         assert!(!catalog.has_asset("acme", "pypi-hosted", "demo"));
         let stored_after_orphan = state.quota.usage("acme").stored_bytes;
@@ -2486,6 +2506,218 @@ mod tests {
         assert_eq!(
             state.upload_budget.available_bytes(),
             state.upload_budget.max_in_flight_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn pypi_concurrent_interleaving_and_lost_response_preserve_distribution_and_recover_idempotently()
+     {
+        use std::sync::Arc;
+
+        use axum::body::to_bytes;
+        use hodei_catalog::{CatalogReader, PackageCoordinates, pypi};
+        use hodei_evidence::domain::content::ContentDigest;
+        use hodei_hub::blob::{BlobStore, CommitExpectation};
+
+        use crate::config::AppConfig;
+        use crate::publication::test_support::FaultInjectingCatalog;
+        use crate::router::build_router;
+
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::PyPi,
+            "pypi-hosted",
+            serde_json::json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        );
+        let catalog = Arc::new(FaultInjectingCatalog::default());
+        catalog.add_repository(
+            "acme",
+            "pypi-hosted",
+            RepositoryFormat::PyPi,
+            serde_json::json!({}),
+        );
+
+        let state = harness
+            .state
+            .clone()
+            .with_catalog(catalog.clone(), catalog.clone());
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.server.max_body_size = 64 * 1024;
+        config.server.request_timeout_secs = 30;
+        let router = build_router(state.clone(), &config);
+
+        // Scenario A: Writer B commits wheel + project index right before Writer A
+        // enters `publish_pair`. Writer A retries, sees the exact same sha256
+        // already announced, and resolves idempotently (200, changed=false)
+        // without deleting or corrupting the wheel.
+        let wheel = b"pypi-wheel-concurrent-interleaving".to_vec();
+        let wheel_sha = sha256_hex(&wheel);
+        let wheel_digest = ContentDigest::of_bytes(&wheel);
+        let body = multipart_body(
+            "racepkg",
+            "1.0.0",
+            "racepkg-1.0.0-py3-none-any.whl",
+            &wheel,
+            &wheel_sha,
+            &[],
+            None,
+        );
+
+        let mut doc = pypi::ProjectDocument::new("racepkg");
+        doc.add(pypi::FileEntry {
+            filename: "racepkg-1.0.0-py3-none-any.whl".to_string(),
+            sha256: wheel_sha.clone(),
+            size: Some(wheel.len() as u64),
+            requires_python: None,
+            yanked: None,
+            source: None,
+        })
+        .unwrap();
+        let index_bytes = serde_json::to_vec(&doc.to_value("/pypi/pypi-hosted/files")).unwrap();
+        let index_digest = ContentDigest::of_bytes(&index_bytes);
+        {
+            let mut session = harness.store.begin().await.unwrap();
+            session.append(&index_bytes).await.unwrap();
+            session
+                .commit(CommitExpectation {
+                    digest: index_digest.clone(),
+                    length: index_bytes.len() as u64,
+                })
+                .await
+                .unwrap();
+        }
+
+        let catalog_b = Arc::clone(&catalog);
+        let art_digest_b = wheel_digest.clone();
+        let idx_digest_b = index_digest.clone();
+        let art_len_b = wheel.len() as u64;
+        let idx_len_b = index_bytes.len() as u64;
+        catalog.on_next_publish_pair(move || {
+            catalog_b.seed_committed_pair(
+                "acme",
+                "pypi-hosted",
+                "racepkg/racepkg-1.0.0-py3-none-any.whl",
+                PackageCoordinates {
+                    package_name: "racepkg/racepkg-1.0.0-py3-none-any.whl".to_string(),
+                    package_version: "1.0.0".to_string(),
+                },
+                art_digest_b,
+                art_len_b,
+                "racepkg",
+                PackageCoordinates {
+                    package_name: "racepkg#project".to_string(),
+                    package_version: idx_digest_b.value.clone(),
+                },
+                idx_digest_b,
+                idx_len_b,
+            );
+        });
+
+        let concurrent = router
+            .clone()
+            .oneshot(upload_request(Body::from(body.clone()), Some(body.len())))
+            .await
+            .expect("response");
+        assert_eq!(concurrent.status(), StatusCode::OK);
+        let concurrent_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(concurrent.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(concurrent_json["changed"], serde_json::json!(false));
+        assert_eq!(catalog.delete_calls(), 0);
+
+        let dl = Request::builder()
+            .method(Method::GET)
+            .uri("/pypi/pypi-hosted/files/racepkg/racepkg-1.0.0-py3-none-any.whl")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let dl_resp = router.clone().oneshot(dl).await.unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(dl_resp.into_body(), 4096).await.unwrap().as_ref(),
+            wheel.as_slice()
+        );
+
+        // Scenario B: Lost response AFTER server commits wheel + project index.
+        catalog.lose_response_after_commit_on("lostpypi", 1);
+        let wheel_a = vec![b'L'; 4096];
+        let wheel_b = vec![b'M'; 4096];
+        let body_a = multipart_body(
+            "lostpypi",
+            "1.0.0",
+            "lostpypi-1.0.0-py3-none-any.whl",
+            &wheel_a,
+            &sha256_hex(&wheel_a),
+            &[],
+            None,
+        );
+        let body_b = multipart_body(
+            "lostpypi",
+            "1.0.0",
+            "lostpypi-1.0.0-py3-none-any.whl",
+            &wheel_b,
+            &sha256_hex(&wheel_b),
+            &[],
+            None,
+        );
+
+        let lost = router
+            .clone()
+            .oneshot(upload_request(
+                Body::from(body_a.clone()),
+                Some(body_a.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(lost.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(catalog.delete_calls(), 0);
+        assert!(catalog.has_asset(
+            "acme",
+            "pypi-hosted",
+            "lostpypi/lostpypi-1.0.0-py3-none-any.whl"
+        ));
+        assert!(catalog.has_asset("acme", "pypi-hosted", "lostpypi"));
+        let stored_after_lost = state.quota.usage("acme").stored_bytes;
+
+        // Retry with DIFFERENT digest fails closed with 409 without overwriting or charging quota.
+        let conflict = router
+            .clone()
+            .oneshot(upload_request(
+                Body::from(body_b.clone()),
+                Some(body_b.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(conflict.status(), StatusCode::CONFLICT);
+        assert_eq!(state.quota.usage("acme").stored_bytes, stored_after_lost);
+
+        // Retry with IDENTICAL digest recovers idempotently (200, changed=false) with ZERO extra quota.
+        let retry_ok = router
+            .clone()
+            .oneshot(upload_request(
+                Body::from(body_a.clone()),
+                Some(body_a.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(retry_ok.status(), StatusCode::OK);
+        let retry_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(retry_ok.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(retry_json["changed"], serde_json::json!(false));
+        assert_eq!(state.quota.usage("acme").stored_bytes, stored_after_lost);
+        assert_eq!(
+            catalog
+                .asset(
+                    "acme",
+                    "pypi-hosted",
+                    "lostpypi/lostpypi-1.0.0-py3-none-any.whl"
+                )
+                .await
+                .unwrap()
+                .digest,
+            ContentDigest::of_bytes(&wheel_a)
         );
     }
 }
