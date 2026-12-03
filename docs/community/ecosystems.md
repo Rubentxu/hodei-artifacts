@@ -289,9 +289,10 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### NuGet (`nuget`)
 
-- **Estado:** `NOT_RUN` (acreditado en workspace por `hsp120_nuget_e2e` y `hsp120_dotnet_client`)
-- **Versión de cliente:** `.NET SDK` `8.0+` / `dotnet nuget`
-- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`group` rechazado en dialecto NuGet)
+- **Estado:** `VERIFIED` para el proxy v3 directo y el hosted con el cliente real. El proxy directo se acredita con `dotnet` 9.0.321 en `tests/hsp120_nuget_e2e.rs`: restore de un paquete empaquetado por el propio SDK a través del proxy (service index + flat container + registration), segunda restore con caché de cliente vacía (`NUGET_PACKAGES` y HOME nuevos) y el puerto del upstream cerrado, servida por la caché del proxy sin tocar el upstream; `dotnet nuget push` contra el proxy rechazado nativamente (405); y un nupkg cuyos bytes no corresponden al digest que declara el upstream retenido por el proxy (502 con `require_checksum`) con fallo nativo de `dotnet restore` y sin instalación en la caché del cliente. La evidencia con comando exacto, versión de cliente, SHA-256, estado y endpoint queda en `target/uat/hsp120-nuget-e2e.json`. El hosted con cliente real vive en `tests/hsp120_dotnet_client.rs` y la composición group en `tests/hsp231_nuget_group.rs`.
+- **Versión de cliente:** `.NET SDK` `8.0+` (acreditado con `dotnet` 9.0.321)
+- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`id`, `url`, `scopes`, `require_checksum`). El upstream v3 se descubre por su service index (`PackageBaseAddress` y `RegistrationsBaseUrl`); con `require_checksum` el proxy retiene (502) todo lo que no verifique contra el checksum declarado por el upstream.
+- **Alcance y límite de la acreditación:** el recorrido real del cliente se ejecutó contra un upstream v3 fixture local (`127.0.0.1`), no contra `api.nuget.org`: esta acreditación no declara conformidad con el upstream público real.
 - **Rutas reales:**
   - `hosted`: `GET /nuget/{repo}/v3/index.json`, `PUT /nuget/{repo}/package/{id}/{version}`, `GET /nuget/{repo}/flatcontainer/{id}/{version}/{id}.{version}.nupkg`, `GET /nuget/{repo}/registrations/{id}/index.json`
   - `proxy`: `GET /nuget/{repo}/...`
