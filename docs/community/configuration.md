@@ -173,16 +173,26 @@ fijar con variable de entorno.
 | `oci_max_concurrent_uploads` | `64` | Sesiones de subida OCI simultáneas. |
 | `auth_jwt_secret` | ninguno | Secreto HS256 de los JWT. Excluyente con `auth_jwks_path`. Nunca se serializa y el `Debug` lo oculta. |
 | `auth_jwks_path` | ninguno | JWKS local para tokens RS256/ES256. Excluyente con `auth_jwt_secret`. |
+| `auth_jwks_allow_single_key_without_kid` | `false` | Relaja la verificación del JWKS: un token **sin** cabecera `kid` puede verificarse contra el JWKS cuando este tiene **una sola** clave. Es una relajación deliberada (el valor por defecto es fail-closed) y un `kid` desconocido se rechaza **siempre**, tenga el JWKS una clave o muchas. |
 | `auth_issuer` | ninguno | Emisor (`iss`) esperado. |
 | `auth_audience` | ninguno | Audiencia (`aud`) esperada. |
 | `authorization_policy_path` | ninguno | Paquete de políticas Cedar. |
 | `authorization_schema_path` | ninguno | Esquema Cedar que valida el paquete. |
 
 Regla del bloque de autenticación: si se define **cualquiera** de
-`auth_*` o `authorization_*`, hay que definir **juntos** exactamente uno de
-`auth_jwt_secret`/`auth_jwks_path`, más `auth_issuer`, `auth_audience`,
-`authorization_policy_path` y `authorization_schema_path`; ninguno puede estar
-vacío. Si no, el arranque falla.
+`auth_jwt_secret`, `auth_jwks_path`, `auth_issuer`, `auth_audience`,
+`authorization_policy_path` o `authorization_schema_path`, hay que definir
+**juntos** exactamente uno de `auth_jwt_secret`/`auth_jwks_path`, más
+`auth_issuer`, `auth_audience`, `authorization_policy_path` y
+`authorization_schema_path`; ninguno puede estar vacío. Si no, el arranque
+falla. `auth_jwks_allow_single_key_without_kid` queda **fuera** de esta regla:
+es un interruptor de la verificación del JWKS y, por sí solo, no obliga a
+declarar el bloque de autenticación.
+
+Como las demás claves de `[security]`,
+`auth_jwks_allow_single_key_without_kid` se fija por variable de entorno con
+el patrón `HODEI_SECURITY__<CLAVE>` en mayúsculas (sección 2.1):
+`HODEI_SECURITY__AUTH_JWKS_ALLOW_SINGLE_KEY_WITHOUT_KID`.
 
 ### 5.2 `[content]`, `[schema]`
 
@@ -376,6 +386,85 @@ cada paso espera, como mínimo, `ttl_secs` más 5 segundos):
 
 Si una clave se filtra, retírala del anillo de inmediato: las URLs firmadas con
 ella dejan de verificar en el siguiente reinicio, sin esperar al TTL.
+
+### 5.10 `[upload_budget]`
+
+El bloque `[upload_budget]` es el **presupuesto global de las subidas de
+paquetes** (npm y PyPI): separa los bytes de metadatos de los bytes del
+artefacto decodificado y acota lo que el despliegue puede tener en vuelo a la
+vez, para que un pico de subidas simultáneas no multiplique la memoria del
+proceso sin tope. Sin este bloque, los valores por defecto de la tabla son los
+que se aplican.
+
+Es un presupuesto **global del servicio**, no **por cuenta**: el límite por
+cuenta vive en `[quota]` (sección 5.6) y el tamaño del cuerpo de la petición
+en `server.max_body_size` (sección 3).
+
+| Clave | Por defecto | Variable de entorno | Qué hace |
+| --- | --- | --- | --- |
+| `max_metadata_bytes` | `262144` (256 KiB) | `HODEI_UPLOAD_BUDGET__MAX_METADATA_BYTES` | Bytes máximos de metadatos de una petición de subida: los campos de texto del formulario multipart de PyPI y las partes que se ignoran; en npm, el JSON **sin** el tarball en base64, más los cuerpos de `dist-tag` y de deprecate. Superado, la subida se rechaza con `413`. |
+| `max_payload_bytes` | ausente (hereda `server.max_body_size`) | `HODEI_UPLOAD_BUDGET__MAX_PAYLOAD_BYTES` | Bytes máximos del artefacto **decodificado** de una subida npm o PyPI. Si se declara, no puede ser `0` ni superar `server.max_body_size`; un valor incoherente detiene el arranque. |
+| `max_in_flight_bytes` | `134217728` (128 MiB) | `HODEI_UPLOAD_BUDGET__MAX_IN_FLIGHT_BYTES` | Presupuesto global de memoria en vuelo, compartido por todas las subidas npm y PyPI concurrentes. No puede ser `0`, no puede pasar de `u32::MAX` y no puede ser menor que `max_metadata_bytes`; si no, el arranque falla. El valor por defecto está elegido para que quepa una subida npm de 50 MiB con su pico de cable más decodificado. |
+| `max_concurrent_uploads` | `16` | `HODEI_UPLOAD_BUDGET__MAX_CONCURRENT_UPLOADS` | Subidas npm y PyPI en vuelo a la vez en todo el despliegue. `0` se rechaza. |
+| `acquire_timeout_ms` | `5000` (5 s) | `HODEI_UPLOAD_BUDGET__ACQUIRE_TIMEOUT_MS` | Tiempo, en milisegundos, que una subida espera por capacidad del presupuesto global antes de fallar cerrado. `0` desactiva la espera: la subida se rechaza de inmediato si el presupuesto está saturado. |
+| `retry_after_secs` | `1` | `HODEI_UPLOAD_BUDGET__RETRY_AFTER_SECS` | Segundos que anuncia la cabecera `Retry-After` cuando el presupuesto global está saturado. Mínimo 1. |
+
+Dos rechazos que no se confunden: una subida que **por sí sola** necesita más
+de lo que concede el presupuesto global entero se rechaza al instante con
+`413` (`payload too large`); una subida que espera más de `acquire_timeout_ms`
+por capacidad se rechaza con `503` (`unavailable`) y su `Retry-After`.
+
+### 5.11 `[tiering]`
+
+La clave `tiering` de la configuración es la tabla `[tiering]` del fichero: el
+**asesor de tiering de solo lectura** (HSP-326). `GET
+/api/v1/storage/tiering/advice` recomienda, por digest, el tier en el que
+viviría un blob **dados los hechos que la plataforma tiene de verdad**, y cita
+cada hecho que usó. **Nunca coloca nada**: ejecutar un movimiento es otra tarea,
+con su propia acción de Cedar. Sin este bloque el endpoint responde `501`
+(`E_TIERING_UNAVAILABLE`), porque no hay escalera que aplicar.
+
+Un blob es **elegible** para un tier cuando se cumplen todas sus condiciones:
+tiene al menos `min_age_secs` de antigüedad (si el almacén no guarda fecha, la
+edad se desconoce y solo cumple un tier con `min_age_secs = 0`), mide al menos
+`min_size_bytes` y lo nombran como mucho `max_references` raíces del
+repositorio. La recomendación es el tier elegible **más frío**; el más caliente
+no lleva condiciones, así que siempre hay uno. Los hechos que la plataforma no
+registra (frecuencia de acceso y última lectura) no se inventan: se listan en
+`missing_facts`.
+
+| Clave | Por defecto | Variable de entorno | Qué hace |
+| --- | --- | --- | --- |
+| `cost_unit` | `"USD"` | `HODEI_TIERING__COST_UNIT` | Etiqueta de las cifras de coste. De 1 a 8 caracteres alfanuméricos. |
+| `tiers` | obligatoria | — (solo en el fichero) | La escalera de tiers, **del más caliente al más frío**: entre 1 y 8 entradas (`[[tiering.tiers]]`). Ver la tabla de abajo. |
+| `max_digests` | `200` | `HODEI_TIERING__MAX_DIGESTS` | Dígests que una respuesta puede asesorar (1 a 1000). Es también el tope del parámetro `limit` de la petición. |
+| `max_rows` | `10000` | `HODEI_TIERING__MAX_ROWS` | Filas del ledger que una petición puede leer (1 a 100000). |
+| `max_response_bytes` | `262144` (256 KiB) | `HODEI_TIERING__MAX_RESPONSE_BYTES` | Bytes máximos de una respuesta (1024 a 4 MiB). |
+| `timeout_secs` | `20` | `HODEI_TIERING__TIMEOUT_SECS` | Plazo de una petición (1 a 120). Vencido, la respuesta es `504`. |
+| `max_concurrent` | `4` | `HODEI_TIERING__MAX_CONCURRENT` | Peticiones asesoradas a la vez (1 a 32). Sin sitio, la respuesta es `429` (`E_TIERING_BUSY`). |
+
+Cada entrada de la escalera (`[[tiering.tiers]]`):
+
+| Clave | Por defecto | Qué hace |
+| --- | --- | --- |
+| `name` | obligatoria | Nombre del tier: `[a-z0-9_-]{1,32}`, único en la escalera. |
+| `monthly_cost_micro_per_gib` | obligatoria | Lo que cuesta un GiB al mes en ese tier, en millonésimas de `cost_unit`. |
+| `min_age_secs` | `0` | Antigüedad mínima (segundos desde la última escritura o reutilización) que debe tener el blob. |
+| `min_size_bytes` | `0` | Tamaño mínimo (bytes) que debe tener el blob: un blob diminuto no compensa moverlo. |
+| `max_references` | ausente | Raíces del repositorio que como mucho pueden nombrar el digest: un blob muy compartido se queda caliente. |
+
+Reglas de la escalera, todas ellas comprobadas al arrancar:
+
+- El primer tier es la **base**: no lleva condiciones (`min_age_secs = 0`,
+  `min_size_bytes = 0` y sin `max_references`).
+- Los tiers van **del más caliente al más frío**: ninguno puede costar más que
+  el anterior, y la antigüedad mínima no puede bajar.
+- `min_age_secs` no puede pasar de diez años.
+
+`tiers` es una **lista de tablas** y no se puede fijar por variable de entorno:
+`HODEI_TIERING__TIERS__0__NAME` no produce una lista, y el arranque falla al
+deserializarla. La escalera va en el fichero de perfil; el resto de las claves
+de la tabla sí admiten variable de entorno.
 
 ## 6. Perfiles: laboratorio frente a producción
 
