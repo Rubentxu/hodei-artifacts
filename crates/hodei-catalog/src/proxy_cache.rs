@@ -309,6 +309,20 @@ impl CachePolicy {
                     CacheKind::Metadata
                 }
             }
+            RepositoryFormat::Hf => {
+                // The bytes of a file at a commit do not change: a commit
+                // names them and the upstream serves them as they are.
+                // The revision document of a **branch** is metadata the
+                // upstream republishes when the branch moves; the
+                // document of a commit does not move.
+                if crate::hf::is_revision_path(asset_path)
+                    && !crate::hf::is_pinned_revision(asset_path)
+                {
+                    CacheKind::Metadata
+                } else {
+                    CacheKind::Content
+                }
+            }
             _ => self.kind_of(asset_path),
         }
     }

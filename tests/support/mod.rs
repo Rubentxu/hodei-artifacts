@@ -908,6 +908,20 @@ impl Deployment {
         assert!(status.success(), "the hf repositories could not be seeded");
     }
 
+    /// Creates **hf proxy** repositories of the first account: the key and
+    /// its `config_settings.proxy` (the upstream and its cache).
+    ///
+    /// The hf proxy is a modality of its own: the repository is created
+    /// in the `hf` format and in the `proxy` modality, and the upstream
+    /// is the hub the models are resolved against.
+    pub fn seed_hf_proxies(&self, repositories: &[(&str, serde_json::Value)]) {
+        let repositories: Vec<serde_json::Value> = repositories
+            .iter()
+            .map(|(key, proxy)| serde_json::json!({ "key": key, "proxy": proxy, "format": "hf" }))
+            .collect();
+        self.run_the_seeder("HODEI_SEED_MAVEN", repositories, "the hf proxies");
+    }
+
     /// Creates **cargo proxy** repositories of the first account: the key and
     /// its `config_settings.proxy` (the upstream and its cache).
     pub fn seed_cargo_proxies(&self, repositories: &[(&str, serde_json::Value)]) {

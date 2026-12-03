@@ -90,15 +90,23 @@ pub enum RepositoryFormat {
     /// is served: the upstream delivers through signed redirects and has not
     /// been proven with a real client.
     Galaxy,
-    /// Hugging Face, models via the hub's read-only dialect for seeded content.
+    /// Hugging Face, models via the hub's read dialect.
     ///
-    /// It is a **read surface for operator-seeded content**, not a declarable
-    /// repository modality: an `hf` client (`huggingface_hub`) resolves with
-    /// `hf download` against Hodei's hub surface (JSON revision and
-    /// resolve with relative redirects to the CAS), but the release has no
-    /// API ingestion (`GET`/`HEAD` only). Therefore neither `hosted`, `proxy`
-    /// nor `group` is served (`serves_modes` is empty) and repository creation
-    /// is refused in all modalities.
+    /// Two surfaces speak it, and they are told apart:
+    ///
+    /// - **seeded** (not a modality): an `hf` client (`huggingface_hub`)
+    ///   resolves with `hf download` against a hub whose content the
+    ///   operator seeded (JSON revision and resolve with relative
+    ///   redirects to the CAS). There is no API ingestion (`GET`/`HEAD`
+    ///   only), so the repository is provisioned, not created.
+    /// - **proxy** (a modality): the client resolves a model against the
+    ///   upstream hub the repository declares, and the service keeps what
+    ///   it downloads. The revision the upstream moves is **pinned to the
+    ///   commit** it resolves to, and the bytes are checked against the
+    ///   sha256 the upstream declares before they are served.
+    ///
+    /// Neither datasets nor spaces nor inference are served: the dialect
+    /// is the read of a **model**'s revision and of its files.
     Hf,
 }
 
@@ -166,9 +174,14 @@ impl RepositoryFormat {
     ///   origin) and `hosted` (private module registry); `group` is refused.
     /// - `conan` and `galaxy` serve `hosted` only; `proxy` and `group` are
     ///   refused until proven with real clients.
-    /// - `helm` (classic chart index) and `hf` (operator-seeded read-only hub)
-    ///   serve no creatable repository modality (`&[]`) and are refused on
-    ///   creation. Helm charts are served over `oci` (`helm-oci`).
+    /// - `hf` serves `proxy`: the client resolves a model against the
+    ///   upstream hub the repository declares, and the revision that moves
+    ///   is pinned to the commit it resolves to. The seeded read-only hub
+    ///   is **not** a modality: there is no API ingestion, so the seeded
+    ///   repository is provisioned by the operator and not created.
+    /// - `helm` (classic chart index) serves no creatable repository
+    ///   modality (`&[]`) and is refused on creation. Helm charts are
+    ///   served over `oci` (`helm-oci`).
     ///
     /// Note that whether a served modality is accredited with a real native
     /// client or only by protocol-level suites is tracked separately in
@@ -227,12 +240,17 @@ impl RepositoryFormat {
             // proxy is not declared: the real upstream delivers through signed
             // redirects, a dialect that has not been proven with a client.
             RepositoryFormat::Galaxy => &[RepositoryMode::Hosted],
-            // Hf serves no modality: without API ingestion (the
-            // handler only reads and the content is seeded by the operator) there
-            // is no hosted to promise, and without writes there is no proxy or
-            // group either. Reading the seeded content exists and is
-            // proven with a real client, but it is not a modality.
-            RepositoryFormat::Hf => &[],
+            // Hf serves the proxy one: the client resolves a model against
+            // the upstream hub the repository declares and the service
+            // keeps what it downloads, checking the bytes against the
+            // sha256 the upstream declares. The revision the upstream
+            // moves is pinned to the commit it resolves to, so that what
+            // is served is a fixed revision and not a name that moves.
+            //
+            // The seeded read-only hub is **not** a modality: there is no
+            // API ingestion, so the seeded repository is provisioned by
+            // the operator and not created through the API.
+            RepositoryFormat::Hf => &[RepositoryMode::Proxy],
             RepositoryFormat::Helm => &[],
         }
     }
@@ -256,13 +274,18 @@ impl RepositoryFormat {
     /// provider network mirror dialect (`terraform-provider-network-mirror`),
     /// neither of which is a provider origin registry; classic Helm indexes
     /// (`helm`) are explicitly unsupported because Helm charts ride on
-    /// `oci-distribution`; and `hf` is a read-only seeded hub dialect rather
-    /// than a hosted or proxy repository modality.
+    /// `oci-distribution`; and the seeded `hf` hub is a read-only dialect
+    /// rather than a repository modality, while the `hf` proxy speaks the
+    /// hub's own read dialect against an upstream.
     pub fn dialect_for(&self, mode: RepositoryMode) -> &'static str {
         if !self.supports(&mode) {
-            return match self {
-                RepositoryFormat::Helm => "helm-classic-unsupported",
-                RepositoryFormat::Hf => "hf-hub-seeded-readonly",
+            return match (self, mode) {
+                (RepositoryFormat::Helm, _) => "helm-classic-unsupported",
+                // The seeded hub is served by the surface but is not a
+                // modality that can be declared: the content is seeded by
+                // the operator and there is no API ingestion.
+                (RepositoryFormat::Hf, RepositoryMode::Hosted) => "hf-hub-seeded-readonly",
+                (RepositoryFormat::Hf, _) => "hf-group-unsupported",
                 _ => "unsupported",
             };
         }
@@ -283,6 +306,9 @@ impl RepositoryFormat {
             }
             (RepositoryFormat::Conan, RepositoryMode::Hosted) => "conan-v2",
             (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => "ansible-galaxy-v3",
+            // The hub's read dialect, spoken against an upstream: the
+            // revision document and the resolve with relative redirects.
+            (RepositoryFormat::Hf, RepositoryMode::Proxy) => "hf-hub-proxy",
             _ => "unsupported",
         }
     }
@@ -308,6 +334,7 @@ impl RepositoryFormat {
             RepositoryFormat::Terraform,
             RepositoryFormat::Conan,
             RepositoryFormat::Galaxy,
+            RepositoryFormat::Hf,
         ]
     }
 
@@ -1027,12 +1054,24 @@ mod tests {
                 "helm-classic-unsupported"
             );
             assert!(!RepositoryFormat::Helm.supports(&mode));
-            assert_eq!(
-                RepositoryFormat::Hf.dialect_for(mode),
-                "hf-hub-seeded-readonly"
-            );
-            assert!(!RepositoryFormat::Hf.supports(&mode));
         }
+        // The seeded hub is not a modality, but the proxy is: the two
+        // dialects are told apart and only one of them can be declared.
+        assert_eq!(
+            RepositoryFormat::Hf.dialect_for(RepositoryMode::Hosted),
+            "hf-hub-seeded-readonly"
+        );
+        assert!(!RepositoryFormat::Hf.supports(&RepositoryMode::Hosted));
+        assert_eq!(
+            RepositoryFormat::Hf.dialect_for(RepositoryMode::Group),
+            "hf-group-unsupported"
+        );
+        assert!(!RepositoryFormat::Hf.supports(&RepositoryMode::Group));
+        assert_eq!(
+            RepositoryFormat::Hf.dialect_for(RepositoryMode::Proxy),
+            "hf-hub-proxy"
+        );
+        assert!(RepositoryFormat::Hf.supports(&RepositoryMode::Proxy));
         for &format in RepositoryFormat::served() {
             for &mode in format.serves_modes() {
                 let dialect = format.dialect_for(mode);

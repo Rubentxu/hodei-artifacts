@@ -210,6 +210,13 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Rpm, RepositoryMode::Group) => &["hsp236_rpm_group"],
         (RepositoryFormat::Conan, RepositoryMode::Hosted) => &["hsp159_conan_client"],
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
+        // The proxy of models is proven with the real client: the suite
+        // downloads a model through the proxy against an upstream hub
+        // that serves the revision document and the resolve, and again
+        // with the upstream gone. The negatives of the proxy (the
+        // redirect that is not followed, the scope that is not crossed,
+        // the digest that does not match) are inside the same case.
+        (RepositoryFormat::Hf, RepositoryMode::Proxy) => &["hsp368_hf_proxy"],
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
         }
@@ -263,6 +270,9 @@ fn native_client_evidence_of(
         (RepositoryFormat::Rpm, RepositoryMode::Group) => &["hsp236_rpm_group"],
         (RepositoryFormat::Conan, RepositoryMode::Hosted) => &["hsp159_conan_client"],
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
+        // The proxy of models is proven with the real `hf` client too:
+        // the suite downloads a model through the proxy.
+        (RepositoryFormat::Hf, RepositoryMode::Proxy) => &["hsp368_hf_proxy"],
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
         }
@@ -333,8 +343,14 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         (RepositoryFormat::Galaxy, RepositoryMode::Proxy | RepositoryMode::Group) => {
             "galaxy serves hosted only; upstream signed-redirect proxy and group wait for real-client validation"
         }
-        (RepositoryFormat::Hf, _) => {
-            "hf is read-only seeded content, not a declarable repository modality: there is no API ingestion (neither hosted nor proxy); seeded downloads are verified with hf in hsp218_hf_client"
+        (RepositoryFormat::Hf, RepositoryMode::Hosted) => {
+            "hf seeded content is read-only content that the operator seeds: there is no API ingestion, so it is not a modality that can be declared; the seeded downloads are verified with hf in hsp218_hf_client"
+        }
+        (RepositoryFormat::Hf, RepositoryMode::Proxy) => {
+            "hf proxy of models: the client resolves a model against the upstream hub the repository declares and the bytes served are the upstream's, checked against the sha256 it declares; the revision that moves is pinned to the commit it resolves to; the redirections of the upstream are followed here and the client never sees them; only models are served, and datasets, spaces, inference and the xet protocol are not"
+        }
+        (RepositoryFormat::Hf, RepositoryMode::Group) => {
+            "hf has no group modality: the composition of a resolution across members is not proven with the real client"
         }
         (RepositoryFormat::Helm, _) => {
             "classic helm chart index repositories are not served: charts ride on the OCI surface (oci / hsp121_helm_oci)"

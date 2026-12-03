@@ -621,9 +621,11 @@ async fn the_capabilities_say_what_can_be_created() {
         json!(["hosted"]),
         "the galaxy surface serves what ansible-galaxy publishes and what it resolves"
     );
-    assert!(
-        formats.iter().all(|format| format["name"] != "hf"),
-        "hf is seeded read-only content with no ingestion by API: it is not a modality to create"
+    assert_eq!(
+        of("hf")["modes"],
+        json!(["proxy"]),
+        "the hf surface serves the proxy of models; the seeded read-only hub is not a \
+         modality that can be created (HSP-368)"
     );
     assert!(
         formats.iter().all(|format| format["name"] != "helm"),
