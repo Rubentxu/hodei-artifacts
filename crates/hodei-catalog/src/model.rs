@@ -183,7 +183,9 @@ impl RepositoryFormat {
     ///   index across members is verified with the real client (HSP-363).
     /// - `terraform` serves `proxy` (provider network mirror; not a provider
     ///   origin) and `hosted` (private module registry); `group` is refused.
-    /// - `conan` and `galaxy` serve `hosted` only; `proxy` and `group` are
+    /// - `conan` serves `hosted` and `proxy`; `group` is refused until a
+    ///   composed resolution across members is proven with a real client.
+    /// - `galaxy` serves `hosted` only; `proxy` and `group` are
     ///   refused until proven with real clients.
     /// - `helm` (classic chart index) serves `hosted` only: the index and the
     ///   charts are read by the real `helm` client, and the publication is
@@ -244,10 +246,11 @@ impl RepositoryFormat {
             // published to it, versioned and immutable).
             RepositoryFormat::Terraform => &[RepositoryMode::Proxy, RepositoryMode::Hosted],
             // Conan serves the hosted one: the client publishes what it has created and
-            // resolves what the remote stores. The proxy needs the upstream
-            // dialect proven with a real client, and the group needs a
-            // composed resolution proven, before they can be promised.
-            RepositoryFormat::Conan => &[RepositoryMode::Hosted],
+            // resolves what the remote stores. It also serves the proxy one: the
+            // client resolves what the upstream holds and the service keeps
+            // what it downloaded, without publishing anything. The group needs
+            // a composed resolution proven, before it can be promised.
+            RepositoryFormat::Conan => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
             // Galaxy serves the hosted one: the client publishes with `collection
             // publish` and resolves with `collection install`/`verify`. The
             // proxy is not declared: the real upstream delivers through signed
@@ -334,7 +337,7 @@ impl RepositoryFormat {
             (RepositoryFormat::Terraform, RepositoryMode::Proxy) => {
                 "terraform-provider-network-mirror"
             }
-            (RepositoryFormat::Conan, RepositoryMode::Hosted) => "conan-v2",
+            (RepositoryFormat::Conan, RepositoryMode::Hosted | RepositoryMode::Proxy) => "conan-v2",
             (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => "ansible-galaxy-v3",
             // The hosted cell speaks the APM Registry HTTP API v1, the
             // name the client fixes; the modalities that are not
