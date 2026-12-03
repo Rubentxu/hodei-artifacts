@@ -304,6 +304,7 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
         (RepositoryFormat::Helm, RepositoryMode::Hosted) => &["hsp364_helm_client"],
         (RepositoryFormat::Helm, RepositoryMode::Proxy) => &["hsp365_helm_proxy"],
+        (RepositoryFormat::Apm, RepositoryMode::Hosted) => &["hsp371_apm_hosted_it"],
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
         }
@@ -596,6 +597,26 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "terraform",
             modality: "hosted",
         }],
+        // The apm hosted cell is accredited with the real client: the
+        // pinned `apm` 0.39.2 publishes (PUT, bearer over TLS) and
+        // installs from the registry, the lockfile is reproducible under
+        // `--frozen`, and the client's own errors carry every refusal the
+        // registry makes (Cedar denial, foreign account, invalid package,
+        // immutability, digest mismatch).
+        (Apm, Hosted) => &[
+            ConformanceCase {
+                suite: "hsp371_apm_hosted_it",
+                case: "the_real_apm_client_publishes_installs_and_reproduces_the_lockfile",
+                client: "apm",
+                modality: "hosted",
+            },
+            ConformanceCase {
+                suite: "hsp371_apm_hosted_it",
+                case: "the_native_client_refuses_what_the_registry_refuses",
+                client: "apm",
+                modality: "hosted",
+            },
+        ],
         (Terraform, Proxy) => &[ConformanceCase {
             suite: "hsp304_terraform_init",
             case: "the_real_terraform_inits_a_provider_through_the_https_mirror",
@@ -703,6 +724,12 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         }
         (RepositoryFormat::Helm, RepositoryMode::Group) => {
             "helm serves hosted and proxy; group waits for real-client validation"
+        }
+        (RepositoryFormat::Apm, RepositoryMode::Hosted) => {
+            "experimental format: APM Registry HTTP API v1 hosted skills distribution; protocol and client behavior may evolve before GA"
+        }
+        (RepositoryFormat::Apm, RepositoryMode::Proxy | RepositoryMode::Group) => {
+            "experimental format: apm serves hosted only; proxy and group wait for real-client validation"
         }
         _ => "",
     }
@@ -1235,6 +1262,7 @@ fn aliases_of(format: RepositoryFormat) -> &'static [&'static str] {
         RepositoryFormat::Conan => &["conan"],
         RepositoryFormat::Galaxy => &["galaxy", "ansible"],
         RepositoryFormat::Hf => &["hf", "huggingface"],
+        RepositoryFormat::Apm => &["apm"],
     }
 }
 
@@ -1286,6 +1314,7 @@ fn native_client_tools_of(format: RepositoryFormat) -> &'static [&'static str] {
         RepositoryFormat::Conan => &["conan"],
         RepositoryFormat::Galaxy => &["ansible"],
         RepositoryFormat::Hf => &["hf", "huggingface"],
+        RepositoryFormat::Apm => &["apm"],
     }
 }
 

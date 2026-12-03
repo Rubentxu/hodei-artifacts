@@ -13,6 +13,9 @@ kernel = { path = "../kernel" }
 serde = { workspace = true }
 semver = "1.0"
 serde_json = { workspace = true }
+# El `apm.yml` del dialecto APM (HSP-371) es YAML: el manifiesto se lee
+# aqui, en el modulo puro del dialecto, y no en el adaptador HTTP.
+serde_yaml = "0.9"
 thiserror = { workspace = true }
 url = { workspace = true }
 # El nuspec viaja comprimido dentro del nupkg: aqui si hacen falta los

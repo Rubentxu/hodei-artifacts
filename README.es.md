@@ -41,7 +41,7 @@ tar -xzf "$PKG.tar.gz" && cd "$PKG"
 
 
 - **Guía completa de Quickstart:** [`docs/community/quickstart.md`](docs/community/quickstart.md) (o desde un checkout del repositorio: `scripts/community-quickstart.sh run --archive dist/hodei-artifacts-api-<version>-<target>.tar.gz`)
-- **Guías de usuario por ecosistema:** [`docs/community/ecosystems.md`](docs/community/ecosystems.md) — [Maven 2](docs/community/ecosystems.md#maven-2-maven2) · [npm](docs/community/ecosystems.md#npm-npm) · [PyPI](docs/community/ecosystems.md#pypi-pypi) · [OCI](docs/community/ecosystems.md#oci-oci) · [Cargo](docs/community/ecosystems.md#cargo-cargo) · [NuGet](docs/community/ecosystems.md#nuget-nuget) · [Go](docs/community/ecosystems.md#go-go) · [APT](docs/community/ecosystems.md#apt-apt) · [RPM / Yum](docs/community/ecosystems.md#rpm--yum-rpm) · [Helm-OCI](docs/community/ecosystems.md#helm-oci-oci--helm)
+- **Guías de usuario por ecosistema:** [`docs/community/ecosystems.md`](docs/community/ecosystems.md) — [Maven 2](docs/community/ecosystems.md#maven-2-maven2) · [npm](docs/community/ecosystems.md#npm-npm) · [PyPI](docs/community/ecosystems.md#pypi-pypi) · [OCI](docs/community/ecosystems.md#oci-oci) · [Cargo](docs/community/ecosystems.md#cargo-cargo) · [APM](docs/community/ecosystems.md#apm-registry-apm) · [NuGet](docs/community/ecosystems.md#nuget-nuget) · [Go](docs/community/ecosystems.md#go-go) · [APT](docs/community/ecosystems.md#apt-apt) · [RPM / Yum](docs/community/ecosystems.md#rpm--yum-rpm) · [Helm-OCI](docs/community/ecosystems.md#helm-oci-oci--helm)
 
 ---
 
@@ -75,7 +75,10 @@ Derivada de [`RepositoryFormat::served()`](crates/hodei-catalog/src/model.rs), [
 | `terraform` | Sí | Sí | No | `/terraform/{repo}/...` |
 | `conan` | Sí | No | No | `/conan/{repo}/...` |
 | `galaxy` | Sí | No | No | `/galaxy/{repo}/...` |
+| `apm` | Sí | No | No | `/apm/{repo}/...` |
 | `helm` | Sí | Sí | No | `/helm/{repo}/...` `index.yaml` clásico (hosted derivado por `PUT /helm/{repo}/...` y proxy espejo con verificación de egress/digest/.prov y caché offline; sin `helm push` clásico); Helm OCI sigue sobre `oci` (`/v2/`) |
+
+APM Registry HTTP API v1 es un dialecto experimental en modalidad hosted. Sus paquetes ZIP inmutables usan el CAS existente y se validan sin ejecutar su contenido.
 
 ---
 

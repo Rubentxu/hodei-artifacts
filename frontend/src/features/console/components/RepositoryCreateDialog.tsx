@@ -293,6 +293,7 @@ export const RepositoryCreateDialog = ({
                   {formats.map(candidate => (
                     <option key={candidate.name} value={candidate.name}>
                       {formatLabel(candidate.name)}
+                      {candidate.experimental ? ' (Experimental)' : ''}
                     </option>
                   ))}
                 </select>
@@ -326,9 +327,15 @@ export const RepositoryCreateDialog = ({
                             {detail && (
                               <span className="text-xs text-gray-500">
                                 {detail.dialect}
+                                {detail.experimental ? ' · Experimental' : ''}
                                 {detail.accreditation === 'protocol_only'
                                   ? ' · Protocol verified (not native-client accredited)'
                                   : ''}
+                              </span>
+                            )}
+                            {detail?.note && (
+                              <span className="text-xs text-amber-800">
+                                {detail.note}
                               </span>
                             )}
                           </span>

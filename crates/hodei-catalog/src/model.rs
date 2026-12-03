@@ -105,6 +105,18 @@ pub enum RepositoryFormat {
     /// nor `group` is served (`serves_modes` is empty) and repository creation
     /// is refused in all modalities.
     Hf,
+    /// APM (Agent Package Manager), the Microsoft APM Registry HTTP API v1
+    /// dialect (`apm-registry`, experimental): versioned ZIP packages whose
+    /// manifest (`apm.yml`) names the package and whose content is Agent
+    /// Skills (`SKILL.md` under `.apm/skills/`).
+    ///
+    /// The served modality is the hosted one, accredited with the real
+    /// client: `apm` 0.39.2 (the pinned version) publishes (`PUT`) and
+    /// installs from the registry, and the conformance cases of
+    /// `hsp371_apm_hosted_it` are the declared evidence. Neither proxy nor
+    /// group is served: the upstream dialect and the composed resolution
+    /// have not been proven with a real client.
+    Apm,
 }
 
 impl RepositoryFormat {
@@ -126,6 +138,7 @@ impl RepositoryFormat {
             RepositoryFormat::Conan => "conan",
             RepositoryFormat::Galaxy => "galaxy",
             RepositoryFormat::Hf => "hf",
+            RepositoryFormat::Apm => "apm",
         }
     }
 
@@ -152,6 +165,7 @@ impl RepositoryFormat {
             "conan" => Some(Self::Conan),
             "galaxy" => Some(Self::Galaxy),
             "hf" => Some(Self::Hf),
+            "apm" => Some(Self::Apm),
             _ => None,
         }
     }
@@ -245,6 +259,13 @@ impl RepositoryFormat {
             // group either. Reading the seeded content exists and is
             // proven with a real client, but it is not a modality.
             RepositoryFormat::Hf => &[],
+            // Apm serves the hosted one: the native client (0.39.2, the
+            // pinned version) publishes and installs against the v1
+            // surface, and the validation of a package is fail-closed
+            // before any byte is committed. The proxy needs the upstream
+            // dialect proven with a real client, and the group a composed
+            // resolution proven, before they can be promised.
+            RepositoryFormat::Apm => &[RepositoryMode::Hosted],
             // Helm classic serves hosted and proxy: hosted derives `index.yaml`
             // from committed assets, and proxy mirrors an upstream `index.yaml`
             // and its charts with egress/digest/.prov verification and offline
@@ -260,6 +281,15 @@ impl RepositoryFormat {
     /// cannot be declared in it.
     pub fn supports(&self, mode: &RepositoryMode) -> bool {
         self.serves_modes().contains(mode)
+    }
+
+    /// Whether this format is marked experimental in this release.
+    ///
+    /// Experimental formats are advertised with `experimental: true` on
+    /// `/api/v1/capabilities` so operators and console UIs clearly distinguish
+    /// evolving wire dialects (such as APM Registry HTTP API v1) from GA ones.
+    pub const fn is_experimental(self) -> bool {
+        matches!(self, Self::Apm)
     }
 
     /// The protocol dialect that this `(format, mode)` combination speaks in
@@ -280,6 +310,12 @@ impl RepositoryFormat {
             return match self {
                 RepositoryFormat::Helm => "helm-classic-unsupported",
                 RepositoryFormat::Hf => "hf-hub-seeded-readonly",
+                // The dialect the surface speaks for the modalities that
+                // are not declarable (proxy, group): the name on the wire
+                // is the one the APM Registry HTTP API v1 fixes, and the
+                // capabilities endpoint shows it to say what is
+                // experimental, not what is served.
+                RepositoryFormat::Apm => "apm-registry",
                 _ => "unsupported",
             };
         }
@@ -300,6 +336,11 @@ impl RepositoryFormat {
             }
             (RepositoryFormat::Conan, RepositoryMode::Hosted) => "conan-v2",
             (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => "ansible-galaxy-v3",
+            // The hosted cell speaks the APM Registry HTTP API v1, the
+            // name the client fixes; the modalities that are not
+            // declarable answer above with the same name, as what is
+            // experimental.
+            (RepositoryFormat::Apm, RepositoryMode::Hosted) => "apm-registry",
             (RepositoryFormat::Helm, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
                 "helm-classic-index"
             }
@@ -329,6 +370,7 @@ impl RepositoryFormat {
             RepositoryFormat::Conan,
             RepositoryFormat::Galaxy,
             RepositoryFormat::Helm,
+            RepositoryFormat::Apm,
         ]
     }
 
@@ -358,6 +400,7 @@ impl RepositoryFormat {
             RepositoryFormat::Conan,
             RepositoryFormat::Galaxy,
             RepositoryFormat::Hf,
+            RepositoryFormat::Apm,
         ]
     }
 }
@@ -998,6 +1041,7 @@ mod tests {
             RepositoryFormat::Conan,
             RepositoryFormat::Galaxy,
             RepositoryFormat::Hf,
+            RepositoryFormat::Apm,
         ];
         // The round trip covers every declared format: a format added to the
         // registry without a line here is a format whose name nobody reads back.

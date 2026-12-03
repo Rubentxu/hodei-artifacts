@@ -90,6 +90,7 @@ export interface ModeCapability {
   served: boolean;
   accreditation: AccreditationStatus;
   accredited_with_native_client: boolean;
+  experimental?: boolean;
   requires?: string[];
   unavailable_reason?: string;
   note?: string;
@@ -100,6 +101,7 @@ export interface ModeCapability {
 /** What a format admits. */
 export interface FormatCapability {
   name: RepositoryFormat;
+  experimental?: boolean;
   modes: string[];
   operations?: ModeCapability[];
 }
