@@ -471,6 +471,11 @@ struct World {
     files: HashMap<String, Vec<u8>>,
     order: Vec<String>,
     seen: Vec<String>,
+    seen_auth: Vec<Option<String>>,
+    seen_headers: Vec<Vec<(String, String)>>,
+    redirects_sent: usize,
+    required_auth: Option<String>,
+    redirect: Option<String>,
 }
 
 impl World {
@@ -663,10 +668,25 @@ fn the_answer(
     target: &str,
     body: &[u8],
     if_none_match: Option<&str>,
+    authorization: Option<&str>,
+    all_headers: Vec<(String, String)>,
 ) -> Vec<u8> {
     let (path, _query) = target.split_once('?').unwrap_or((target, ""));
     let mut held = world.lock().expect("the world of the upstream");
     held.seen.push(format!("{method} {target}"));
+    held.seen_auth.push(authorization.map(str::to_owned));
+    held.seen_headers.push(all_headers);
+    if held
+        .required_auth
+        .as_deref()
+        .is_some_and(|expected| Some(expected) != authorization)
+    {
+        return the_http(401, "text/plain", b"upstream denied", None);
+    }
+    if let Some(location) = held.redirect.clone() {
+        held.redirects_sent += 1;
+        return format!("HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").into_bytes();
+    }
     let Some(route) = hodei_catalog::conan::parse(path.trim_start_matches('/')) else {
         return the_http(404, "text/plain", b"not found", None);
     };
@@ -863,9 +883,13 @@ fn serve(stream: &mut TcpStream, world: &Arc<Mutex<World>>) {
     let method = parts.next().unwrap_or("GET").to_string();
     let target = parts.next().unwrap_or("/").to_string();
     let mut headers: HashMap<String, String> = HashMap::new();
+    let mut all_headers = Vec::new();
     for line in lines {
         if let Some((name, value)) = line.split_once(':') {
-            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_string());
+            let name = name.trim().to_ascii_lowercase();
+            let value = value.trim().to_string();
+            all_headers.push((name.clone(), value.clone()));
+            headers.insert(name, value);
         }
     }
     let length: usize = headers
@@ -887,6 +911,8 @@ fn serve(stream: &mut TcpStream, world: &Arc<Mutex<World>>) {
         &target,
         &body,
         headers.get("if-none-match").map(String::as_str),
+        headers.get("authorization").map(String::as_str),
+        all_headers,
     );
     let _ = stream.write_all(&answer);
     let _ = stream.flush();
@@ -1241,5 +1267,430 @@ fn the_conan_client_installs_a_precompiled_package_through_the_proxy() {
         "the proxy accepted a write: {}",
         String::from_utf8_lossy(&write.body)
     );
+    support::stop(&mut service);
+}
+
+#[test]
+fn the_proxy_keeps_two_real_recipe_revisions_separate() {
+    require_conan();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let upstream = ConanRemote::start();
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "conan-proxy", "format": "conan",
+        "proxy": {
+            "upstream": { "id": "lab", "url": format!("{}/", upstream.origin()),
+                "scopes": ["recipes/", "packages/", "documents/conan/"], "max_bytes": 4_194_304 },
+            "cache": { "ttl": { "content_secs": 3600, "metadata_secs": 3600 } }
+        }
+    })]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let allowed = format!("127.0.0.1:{};private;http", upstream.port());
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", &allowed)]);
+    let author = Client::new(
+        &root,
+        "revision-author",
+        service.port,
+        "conan-proxy",
+        &token,
+    );
+    author.add_remote("upstream", &upstream.origin());
+    let recipe = the_recipe(&root);
+    let profile = the_profile(&root, "revision-profile", "1");
+    for marker in ["first", "second"] {
+        let file = recipe.join("conanfile.py");
+        let mut contents = std::fs::read_to_string(&file).unwrap();
+        contents.push_str(&format!("\n# revision {marker}\n"));
+        std::fs::write(&file, contents).unwrap();
+        author
+            .run(&[
+                "create",
+                recipe.to_str().unwrap(),
+                "-pr:a",
+                profile.to_str().unwrap(),
+                "--user=hodei",
+                "--channel=stable",
+            ])
+            .expect("create revision");
+        author
+            .run(&[
+                "upload",
+                "hello/1.0.0@hodei/stable",
+                "-r",
+                "upstream",
+                "--confirm",
+            ])
+            .expect("upload revision");
+    }
+    let base = "v2/conans/hello/1.0.0/hodei/stable";
+    let files = upstream.world.lock().unwrap().files.clone();
+    let revisions = upstream
+        .world
+        .lock()
+        .unwrap()
+        .the_segments_under(&format!("{base}/revisions/"));
+    assert_eq!(
+        revisions.len(),
+        2,
+        "two distinct real recipe revisions: {revisions:?}"
+    );
+    let mut ids = Vec::new();
+    let mut package_revisions = Vec::new();
+    let mut archives = Vec::new();
+    for (index, revision) in revisions.iter().enumerate() {
+        let prefix = format!("{base}/revisions/{revision}/packages/");
+        let world = upstream.world.lock().unwrap();
+        let packages = world.the_segments_under(&prefix);
+        assert_eq!(packages.len(), 1);
+        let id = &packages[0];
+        let prevs = world.the_segments_under(&format!("{prefix}{id}/revisions/"));
+        assert_eq!(prevs.len(), 1);
+        let prev = &prevs[0];
+        ids.push(id.clone());
+        package_revisions.push(prev.clone());
+        let package_prefix = format!("{prefix}{id}/revisions/{prev}/files/");
+        drop(world);
+        let consumer = Client::new(
+            &root,
+            &format!("revision-consumer-{index}"),
+            service.port,
+            "conan-proxy",
+            &token,
+        );
+        let install = consumer.run(&[
+            "install",
+            &format!("--requires=hello/1.0.0@hodei/stable#{revision}"),
+            "-pr:a",
+            profile.to_str().unwrap(),
+            "-r",
+            "hodei",
+        ]);
+        assert!(install.ok, "pinned revision install: {}", install.output);
+        assert!(
+            install.output.contains(revision)
+                && install.output.contains(id)
+                && install.output.contains(prev),
+            "resolved wrong identity: {}",
+            install.output
+        );
+        let downloaded = consumer.package_files();
+        assert_eq!(downloaded.len(), 1);
+        let archive = files
+            .get(&format!("{package_prefix}conan_package.tgz"))
+            .expect("upstream archive");
+        assert_eq!(std::fs::read(&downloaded[0].1).unwrap(), *archive);
+        archives.push(format!("{:x}", sha2::Sha256::digest(archive)));
+        for path in [
+            format!("{base}/revisions/{revision}/files/conanmanifest.txt"),
+            format!("{base}/revisions/{revision}/files/conanfile.py"),
+            format!("{package_prefix}conanmanifest.txt"),
+            format!("{package_prefix}conan_package.tgz"),
+        ] {
+            let expected = files
+                .get(&path)
+                .unwrap_or_else(|| panic!("missing upstream {path}"));
+            let reply = request(
+                service.port,
+                "GET",
+                &format!("/conan/conan-proxy/{path}"),
+                &format!("Bearer {token}"),
+                b"",
+            );
+            assert_eq!(reply.status, 200, "{path}");
+            assert_eq!(&reply.body, expected, "bytes differ for {path}");
+        }
+    }
+    assert_eq!(ids[0], ids[1], "same package ID under both RREVs");
+    assert_ne!(archives[0], archives[1], "revision archives must differ");
+    assert_ne!(package_revisions[0], package_revisions[1]);
+    for index in 0..2 {
+        let crossed = format!(
+            "{base}/revisions/{}/packages/{}/revisions/{}/files/conan_package.tgz",
+            revisions[index],
+            ids[index],
+            package_revisions[1 - index]
+        );
+        let reply = request(
+            service.port,
+            "GET",
+            &format!("/conan/conan-proxy/{crossed}"),
+            &format!("Bearer {token}"),
+            b"",
+        );
+        assert_eq!(
+            reply.status, 404,
+            "crossed revision must not resolve: {crossed}"
+        );
+        let original = format!(
+            "{base}/revisions/{}/packages/{}/revisions/{}/files/conan_package.tgz",
+            revisions[index], ids[index], package_revisions[index]
+        );
+        let reply = request(
+            service.port,
+            "GET",
+            &format!("/conan/conan-proxy/{original}"),
+            &format!("Bearer {token}"),
+            b"",
+        );
+        assert_eq!(reply.status, 200);
+        assert_eq!(
+            &reply.body,
+            files.get(&original).unwrap(),
+            "cached revision changed"
+        );
+    }
+
+    let port = service.port;
+    support::stop(&mut service);
+    let requests_before_offline = upstream.the_requests().len();
+    let mut service = deployment.start_on(
+        port,
+        &[
+            ("HODEI_PROXY__ALLOWED_HOSTS", &allowed),
+            ("HODEI_PROXY__OFFLINE", "true"),
+        ],
+    );
+    for index in 0..2 {
+        let consumer = Client::new(
+            &root,
+            &format!("offline-revision-{index}"),
+            port,
+            "conan-proxy",
+            &token,
+        );
+        assert!(
+            consumer.package_files().is_empty(),
+            "consumer cache must start empty"
+        );
+        let install = consumer.run(&[
+            "install",
+            &format!("--requires=hello/1.0.0@hodei/stable#{}", revisions[index]),
+            "-pr:a",
+            profile.to_str().unwrap(),
+            "-r",
+            "hodei",
+        ]);
+        assert!(install.ok, "offline pinned install: {}", install.output);
+        assert!(
+            install.output.contains(&revisions[index])
+                && install.output.contains(&ids[index])
+                && install.output.contains(&package_revisions[index]),
+            "wrong offline identity: {}",
+            install.output
+        );
+        let packages = consumer.package_files();
+        assert_eq!(packages.len(), 1);
+        assert_eq!(sha256_of(&packages[0].1), archives[index]);
+        for path in [
+            format!(
+                "{base}/revisions/{}/files/conanmanifest.txt",
+                revisions[index]
+            ),
+            format!(
+                "{base}/revisions/{}/packages/{}/revisions/{}/files/conanmanifest.txt",
+                revisions[index], ids[index], package_revisions[index]
+            ),
+        ] {
+            let reply = request(
+                port,
+                "GET",
+                &format!("/conan/conan-proxy/{path}"),
+                &format!("Bearer {token}"),
+                b"",
+            );
+            assert_eq!(reply.status, 200, "offline {path}");
+            assert_eq!(
+                &reply.body,
+                files.get(&path).unwrap(),
+                "offline manifest {path}"
+            );
+        }
+        println!(
+            "offline RREV={} package_id={} PREV={} archive_sha256={}",
+            revisions[index], ids[index], package_revisions[index], archives[index]
+        );
+    }
+    assert_eq!(
+        upstream.the_requests().len(),
+        requests_before_offline,
+        "offline resolution reached upstream"
+    );
+    support::stop(&mut service);
+}
+
+#[test]
+fn conan_proxy_rejects_upstream_auth_and_forbidden_redirects() {
+    let deployment = Deployment::new();
+    let upstream = ConanRemote::start();
+    let destination = ConanRemote::start();
+    const SECRET: &str = "conan-upstream-test-secret";
+    upstream.world.lock().unwrap().required_auth = Some(format!("Bearer {SECRET}"));
+    let repo = |key: &str, credential: bool, cross_origin: bool| {
+        let mut upstream_config = serde_json::json!({
+            "id": "lab", "url": format!("{}/", upstream.origin()),
+            "scopes": ["recipes/", "packages/", "documents/conan/"],
+            "max_bytes": 4_194_304,
+            "redirects": { "max": 3, "cross_origin": cross_origin }
+        });
+        if credential {
+            upstream_config["credential_ref"] = serde_json::json!("env:CONAN_LAB_TOKEN");
+        }
+        serde_json::json!({ "key": key, "format": "conan", "proxy": {
+            "upstream": upstream_config,
+            "cache": { "ttl": { "content_secs": 0, "metadata_secs": 0 } }
+        }})
+    };
+    deployment.seed_repositories(&[
+        repo("conan-no-auth", false, true),
+        repo("conan-auth", true, true),
+        repo("conan-no-cross", true, false),
+    ]);
+    let allowed = format!("127.0.0.1:{};private;http", upstream.port());
+    let mut service = deployment.start(&[
+        ("HODEI_PROXY__ALLOWED_HOSTS", &allowed),
+        ("HODEI_PROXY__ALLOWED_CREDENTIALS", "CONAN_LAB_TOKEN"),
+        ("CONAN_LAB_TOKEN", SECRET),
+    ]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let auth = format!("Bearer {token}");
+    let path = "/v2/conans/hello/1.0.0/hodei/stable/latest";
+    let get = |repo: &str| {
+        request(
+            service.port,
+            "GET",
+            &format!("/conan/{repo}{path}"),
+            &auth,
+            b"",
+        )
+    };
+
+    let denied = get("conan-no-auth");
+    assert_eq!(denied.status, 502, "upstream 401 must fail closed");
+    assert!(!String::from_utf8_lossy(&denied.body).contains(SECRET));
+    assert!(
+        upstream.world.lock().unwrap().seen_auth.as_slice() == [None],
+        "client credential must not reach upstream"
+    );
+    require_conan();
+    let client = Client::new(
+        deployment.directory.path(),
+        "auth-negative",
+        service.port,
+        "conan-no-auth",
+        &token,
+    );
+    let download = client.run(&["download", "hello/1.0.0@hodei/stable", "-r", "hodei"]);
+    assert!(
+        !download.ok && download.output.contains("502"),
+        "real Conan must report upstream auth failure"
+    );
+    assert!(!download.output.contains(SECRET));
+
+    let authorized = get("conan-auth");
+    assert_eq!(
+        authorized.status, 404,
+        "credential reaches upstream; missing recipe remains 404"
+    );
+    assert!(
+        upstream
+            .world
+            .lock()
+            .unwrap()
+            .seen_auth
+            .last()
+            .unwrap()
+            .as_deref()
+            == Some(format!("Bearer {SECRET}").as_str()),
+        "upstream must receive its configured credential"
+    );
+
+    upstream.world.lock().unwrap().redirect = Some(format!(
+        "{}/v2/conans/hello/1.0.0/hodei/stable/latest",
+        destination.origin()
+    ));
+    let before_egress = upstream.world.lock().unwrap().redirects_sent;
+    let blocked = get("conan-auth");
+    assert_eq!(
+        upstream.world.lock().unwrap().redirects_sent,
+        before_egress + 1,
+        "upstream must issue the 302 before the egress verdict"
+    );
+    assert_eq!(
+        blocked.status, 502,
+        "redirect to a port outside egress policy must be denied"
+    );
+    assert!(
+        destination.the_requests().is_empty(),
+        "egress policy was bypassed"
+    );
+    assert!(!String::from_utf8_lossy(&blocked.body).contains(SECRET));
+    let port = service.port;
+    support::stop(&mut service);
+    let allowed_both = format!("{allowed},127.0.0.1:{};private;http", destination.port());
+    let mut service = deployment.start_on(
+        port,
+        &[
+            ("HODEI_PROXY__ALLOWED_HOSTS", &allowed_both),
+            ("HODEI_PROXY__ALLOWED_CREDENTIALS", "CONAN_LAB_TOKEN"),
+            ("CONAN_LAB_TOKEN", SECRET),
+        ],
+    );
+    let before_cross_origin = upstream.world.lock().unwrap().redirects_sent;
+    let forbidden = request(
+        port,
+        "GET",
+        &format!("/conan/conan-no-cross{path}"),
+        &auth,
+        b"",
+    );
+    assert_eq!(
+        upstream.world.lock().unwrap().redirects_sent,
+        before_cross_origin + 1,
+        "upstream must issue the 302 before the cross-origin verdict"
+    );
+    assert_eq!(
+        forbidden.status, 502,
+        "cross-origin redirect must be denied even when both ports are allowed"
+    );
+    assert!(
+        destination.the_requests().is_empty(),
+        "cross-origin policy was bypassed"
+    );
+    let before_allowed = upstream.world.lock().unwrap().redirects_sent;
+    let followed = request(port, "GET", &format!("/conan/conan-auth{path}"), &auth, b"");
+    assert_eq!(
+        upstream.world.lock().unwrap().redirects_sent,
+        before_allowed + 1,
+        "positive control must issue the 302"
+    );
+    assert_eq!(
+        followed.status, 404,
+        "allowed redirect should reach the missing recipe"
+    );
+    let destination_world = destination.world.lock().unwrap();
+    assert_eq!(
+        destination_world.seen.len(),
+        1,
+        "positive control must reach the second origin"
+    );
+    assert!(
+        destination_world.seen[0] == format!("GET {path}"),
+        "redirect request target must contain only the intended path"
+    );
+    assert!(
+        destination_world.seen_headers[0]
+            .iter()
+            .all(|(name, value)| {
+                !matches!(
+                    name.as_str(),
+                    "authorization" | "proxy-authorization" | "cookie"
+                ) && !name.contains(SECRET)
+                    && !value.contains(SECRET)
+                    && !name.contains(&token)
+                    && !value.contains(&token)
+            }),
+        "redirect request headers must not carry credentials"
+    );
+    drop(destination_world);
     support::stop(&mut service);
 }
