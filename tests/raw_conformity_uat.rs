@@ -1057,10 +1057,111 @@ fn a_mise_config(port: u16, version: &str, checksum: &str) -> String {
     )
 }
 
+/// The private Aqua registry and fixed package declaration of a consumer.
+fn a_mise_aqua_config(port: u16, version: &str) -> String {
+    let registry = format!("http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}/aqua/");
+    format!(
+        "[settings]\n\
+         aqua.registries = [\"{registry}\"]\n\
+         aqua.baked_registry = false\n\
+         aqua.registry_cache_ttl = \"0s\"\n\
+         registry_floating = false\n\
+         [tools]\n\
+         \"aqua:{TOOL}\" = \"{version}\"\n"
+    )
+}
+
+/// The curated Aqua recipe downloads the approved Raw release and its SHA-256 sidecar.
+fn an_aqua_registry(port: u16) -> String {
+    let base = format!("http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}");
+    format!(
+        r#"packages:
+  - type: http
+    name: {TOOL}
+    description: Private Hodei UAT tool
+    url: "{base}/mise/{TOOL}/{{{{.Version}}}}/{TOOL}-{{{{.Version}}}}-linux-x64.tar.gz"
+    files:
+      - name: {TOOL}
+        src: "{TOOL}-{{{{.Version}}}}/bin/{TOOL}"
+    supported_envs:
+      - linux
+      - amd64
+    checksum:
+      type: http
+      url: "{base}/mise/{TOOL}/{{{{.Version}}}}/{TOOL}-{{{{.Version}}}}-linux-x64.tar.gz.sha256"
+      algorithm: sha256
+      file_format: regexp
+      pattern:
+        checksum: '^\b([A-Fa-f0-9]{{64}})\b'
+        file: '^\b[A-Fa-f0-9]{{64}}\b\s+(\S+)$'
+"#
+    )
+}
+
+/// The Aqua package whose name has three segments.
+///
+/// The name of a package is its **identity** in the catalogue, and not a
+/// label: `owner/repo` is how the client names a package that is not a tool
+/// of its own, and it warns —the `invalid aqua tool` notice— when the name
+/// has no `/` in it. The identity of a real package of a third party would
+/// be its own, so the name of this one is built with the domain reserved for
+/// examples: `example.com` is not anybody's host, and `hodei/hello` under
+/// it is not the identity of any published package. Publishing the binary
+/// of a tool under the identity of another one would be an impersonation,
+/// and this test does not do it.
+const AQUA_NESTED_PACKAGE: &str = "example.com/hodei/hello";
+
+/// The curated Aqua recipe of a package whose name has three segments.
+///
+/// The release is published under `mise/{name}/{version}/`, and the name
+/// carries the slashes: the directory of the release is a nested one.
+fn an_aqua_registry_of_a_nested_name(port: u16) -> String {
+    let base = format!("http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}");
+    format!(
+        r#"packages:
+  - type: http
+    name: {AQUA_NESTED_PACKAGE}
+    description: Private Hodei UAT tool with a name of three segments
+    url: "{base}/mise/{AQUA_NESTED_PACKAGE}/{{{{.Version}}}}/{TOOL}-{{{{.Version}}}}-linux-x64.tar.gz"
+    files:
+      - name: {TOOL}
+        src: "{TOOL}-{{{{.Version}}}}/bin/{TOOL}"
+    supported_envs:
+      - linux
+      - amd64
+    checksum:
+      type: http
+      url: "{base}/mise/{AQUA_NESTED_PACKAGE}/{{{{.Version}}}}/{TOOL}-{{{{.Version}}}}-linux-x64.tar.gz.sha256"
+      algorithm: sha256
+      file_format: regexp
+      pattern:
+        checksum: '^\b([A-Fa-f0-9]{{64}})\b'
+        file: '^\b[A-Fa-f0-9]{{64}}\b\s+(\S+)$'
+"#
+    )
+}
+
+/// The private Aqua registry and fixed package declaration of a consumer,
+/// for the package whose name has three segments.
+fn a_mise_aqua_config_of_a_nested_name(port: u16, version: &str) -> String {
+    let registry = format!("http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}/aqua/");
+    format!(
+        "[settings]\n\
+         aqua.registries = [\"{registry}\"]\n\
+         aqua.baked_registry = false\n\
+         aqua.registry_cache_ttl = \"0s\"\n\
+         registry_floating = false\n\
+         [tools]\n\
+         \"aqua:{AQUA_NESTED_PACKAGE}\" = \"{version}\"\n"
+    )
+}
+
 /// The result of a `mise` run.
 struct MiseRun {
     ok: bool,
     output: String,
+    stdout: String,
+    stderr: String,
 }
 
 /// An isolated `mise`: its project directory, its data, cache, config and
@@ -1149,13 +1250,26 @@ impl Mise {
             .env("MISE_CONFIG_DIR", self.root.join("config"))
             .env("MISE_STATE_DIR", self.root.join("state"))
             .env("MISE_YES", "1")
+            // Unexpected non-loopback HTTP requests fail through this closed proxy.
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("all_proxy", "http://127.0.0.1:9")
+            .env("no_proxy", "127.0.0.1,localhost")
             .output()
             .expect("mise runs");
-        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let mut text = stdout.clone();
+        text.push_str(&stderr);
         MiseRun {
             ok: output.status.success(),
             output: text,
+            stdout,
+            stderr,
         }
     }
 
@@ -1233,6 +1347,51 @@ fn the_published_releases(
             ),
             (
                 the_release_path(TOOL, version, &format!("{name}.sha256")),
+                sidecar,
+                sidecar_digest,
+            ),
+        ] {
+            let answer = publish_the_release(port, token, &path, &file, &declared);
+            assert_eq!(
+                answer.status,
+                201,
+                "the publication of {path} failed:\n{}",
+                deployment.the_log()
+            );
+        }
+        published.push((version.to_string(), digest));
+    }
+    published
+}
+
+/// The releases of the package whose name has three segments.
+///
+/// The **asset path** is nested: `mise/example.com/hodei/hello/1.0.0/`. The
+/// file it carries is the tool's own archive, and its sidecar is next to
+/// it, and the digest of the sidecar is the digest of the archive.
+fn the_published_nested_releases(
+    deployment: &Deployment,
+    port: u16,
+    token: &str,
+) -> Vec<(String, String)> {
+    let staging = deployment.directory.path().join("nested-releases");
+    std::fs::create_dir_all(&staging).expect("the staging of the nested releases");
+    let mut published = Vec::new();
+    for version in ["1.0.0"] {
+        let (archive, digest) = a_release(&staging, TOOL, version);
+        let name = the_archive_name(TOOL, version);
+        let sidecar = staging.join(format!("{name}.sha256"));
+        std::fs::write(&sidecar, the_checksum_file(&name, &digest))
+            .expect("the sidecar is written");
+        let sidecar_digest = support::sha256_of(&sidecar);
+        for (path, file, declared) in [
+            (
+                the_release_path(AQUA_NESTED_PACKAGE, version, &name),
+                archive.clone(),
+                digest.clone(),
+            ),
+            (
+                the_release_path(AQUA_NESTED_PACKAGE, version, &format!("{name}.sha256")),
                 sidecar,
                 sidecar_digest,
             ),
@@ -1385,6 +1544,585 @@ fn a_release_published_in_the_registry_is_installed_by_mise() {
     case.outcome = format!("mise exec respondio \"{answered_clean}\" con cero descargas externas");
     case.passed = true;
     support::record(case);
+
+    support::stop(&mut service);
+}
+
+/// Invalid Aqua recipes fail closed before an external or cross-repository URL is served.
+///
+/// The test carries its own **control**: the same deployment, with a valid
+/// manifest, answers `200` and the projection carries the recipe. A negative
+/// that answered `404` because the projection never worked would pass
+/// without saying anything about the recipe that was refused.
+///
+/// The repository accepts a replacement, so that the control and the
+/// negative are served by **one** deployment and by one manifest path.
+#[test]
+fn a_private_aqua_registry_rejects_external_urls_foreign_repositories_and_duplicate_names() {
+    for (case_name, transform) in [
+        (
+            "external",
+            Box::new(|registry: String, port: u16| {
+                registry.replace(
+                    &format!("http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}"),
+                    "https://outside.example/repository/other",
+                )
+            }) as Box<dyn Fn(String, u16) -> String>,
+        ),
+        (
+            "foreign-repository",
+            Box::new(|registry: String, _port: u16| {
+                registry.replace(
+                    &format!("/repository/{MISE_REPOSITORY}/mise/"),
+                    "/repository/other-repository/mise/",
+                )
+            }),
+        ),
+        (
+            "duplicate-name",
+            Box::new(|registry: String, _port: u16| {
+                let recipe_start = registry.find("  - type:").expect("recipe start");
+                let duplicate = registry[recipe_start..].to_string();
+                format!("{registry}{duplicate}")
+            }),
+        ),
+        (
+            // A key that would make the client verify the attestations of
+            // the artefact against GitHub is not admitted at all.
+            "forbidden-key",
+            Box::new(|registry: String, _port: u16| {
+                registry.replace(
+                    "    checksum:",
+                    "    github_artifact_attestations:\n      enabled: true\n    checksum:",
+                )
+            }),
+        ),
+    ] {
+        let deployment = Deployment::new();
+        deployment.seed_with_replacement(&[MISE_REPOSITORY]);
+        let port = support::free_port();
+        let public_base = format!("http://127.0.0.1:{port}");
+        let service =
+            deployment.start_on(port, &[("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base)]);
+        let token = support::token(FIRST_ACCOUNT, "alice");
+        let registry_path = the_path(MISE_REPOSITORY, "aqua/registry.yaml");
+        // The release is published: a recipe is projected only when a
+        // release of it is servable.
+        the_published_releases(&deployment, port, &token);
+
+        // The control: a valid manifest is served, and its recipe is in it.
+        let valid = deployment.directory.path().join("valid-registry.yaml");
+        std::fs::write(&valid, an_aqua_registry(port)).expect("the valid registry is saved");
+        let published = publish_the_release(
+            port,
+            &token,
+            &registry_path,
+            &valid,
+            &support::sha256_of(&valid),
+        );
+        assert_eq!(published.status, 201, "{}", deployment.the_log());
+        let projected_path = deployment.directory.path().join("control-registry.yaml");
+        let control =
+            support::Curl::download(port, &registry_path, &token, Some(&projected_path)).run();
+        assert_eq!(control.status, 200, "the control: {}", deployment.the_log());
+        let control = std::fs::read_to_string(&projected_path).expect("the control is saved");
+        assert!(
+            control.contains(TOOL),
+            "the control projects the recipe:\n{control}"
+        );
+
+        // The negative: the same deployment, with the manifest replaced.
+        let path = deployment
+            .directory
+            .path()
+            .join(format!("{case_name}.yaml"));
+        std::fs::write(&path, transform(an_aqua_registry(port), port))
+            .expect("the invalid registry is saved");
+        let published = publish_the_release(
+            port,
+            &token,
+            &registry_path,
+            &path,
+            &support::sha256_of(&path),
+        );
+        assert_eq!(
+            published.status,
+            200,
+            "the replacement of the manifest: {}",
+            deployment.the_log()
+        );
+        let response = support::Curl::download(port, &registry_path, &token, None).run();
+        assert_eq!(
+            response.status,
+            404,
+            "{case_name}: {}",
+            deployment.the_log()
+        );
+        drop(service);
+    }
+}
+
+/// Oversized Aqua manifests are rejected before parsing, regardless of their YAML shape.
+///
+/// The manifest is a **valid** one: what is refused is its size, and not
+/// its shape. A body that is not YAML at all would be refused by the parse
+/// as well, and the test would not tell the two apart.
+#[test]
+fn a_private_aqua_registry_rejects_manifests_larger_than_one_mibibyte() {
+    let deployment = a_deployment();
+    let port = support::free_port();
+    let public_base = format!("http://127.0.0.1:{port}");
+    let service = deployment.start_on(port, &[("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let oversized = deployment.directory.path().join("oversized-registry.yaml");
+    let manifest = an_aqua_registry(port).replace(
+        "    description: Private Hodei UAT tool",
+        &format!("    description: \"{}\"", "x".repeat(1024 * 1024)),
+    );
+    assert!(
+        manifest.len() > 1024 * 1024,
+        "the manifest is over the limit: {}",
+        manifest.len()
+    );
+    std::fs::write(&oversized, manifest).expect("the oversized manifest is written");
+    let published = publish_the_release(
+        port,
+        &token,
+        &the_path(MISE_REPOSITORY, "aqua/registry.yaml"),
+        &oversized,
+        &support::sha256_of(&oversized),
+    );
+    assert_eq!(published.status, 201, "{}", deployment.the_log());
+
+    let response = support::Curl::download(
+        port,
+        &the_path(MISE_REPOSITORY, "aqua/registry.yaml"),
+        &token,
+        None,
+    )
+    .run();
+    assert_eq!(response.status, 404, "{}", deployment.the_log());
+    drop(service);
+}
+
+/// A manifest just below the limit is served, and its recipe is projected.
+///
+/// The complement of the limit: the bound is a bound, and not a rule that
+/// refuses everything.
+#[test]
+fn a_private_aqua_registry_serves_a_manifest_just_below_one_mibibyte() {
+    let deployment = a_deployment();
+    let port = support::free_port();
+    let public_base = format!("http://127.0.0.1:{port}");
+    let service = deployment.start_on(port, &[("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    // The release is published: a recipe is projected only when a release
+    // of it is servable.
+    the_published_releases(&deployment, port, &token);
+    let manifest_path = deployment.directory.path().join("large-registry.yaml");
+    let manifest = an_aqua_registry(port).replace(
+        "    description: Private Hodei UAT tool",
+        &format!("    description: \"{}\"", "x".repeat(1024 * 1024 - 4096)),
+    );
+    assert!(
+        manifest.len() < 1024 * 1024,
+        "the manifest is below the limit: {}",
+        manifest.len()
+    );
+    std::fs::write(&manifest_path, manifest).expect("the manifest is written");
+    let published = publish_the_release(
+        port,
+        &token,
+        &the_path(MISE_REPOSITORY, "aqua/registry.yaml"),
+        &manifest_path,
+        &support::sha256_of(&manifest_path),
+    );
+    assert_eq!(published.status, 201, "{}", deployment.the_log());
+
+    let projected_path = deployment
+        .directory
+        .path()
+        .join("large-projected-registry.yaml");
+    let response = support::Curl::download(
+        port,
+        &the_path(MISE_REPOSITORY, "aqua/registry.yaml"),
+        &token,
+        Some(&projected_path),
+    )
+    .run();
+    assert_eq!(response.status, 200, "{}", deployment.the_log());
+    let projected = std::fs::read_to_string(&projected_path).expect("the projection is saved");
+    assert!(
+        projected.contains(TOOL),
+        "the projection carries the recipe"
+    );
+    drop(service);
+}
+
+/// The private Aqua registry serves a fixed package version from the approved Raw release.
+#[test]
+fn a_private_aqua_registry_installs_a_locked_release_from_raw() {
+    require_mise();
+    let deployment = a_deployment();
+    let port = support::free_port();
+    let public_base = format!("http://127.0.0.1:{port}");
+    let mut service =
+        deployment.start_on(port, &[("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let released = the_published_releases(&deployment, port, &token);
+    let digest = released
+        .iter()
+        .find(|(version, _)| version == "1.0.0")
+        .map(|(_, digest)| digest.clone())
+        .expect("the 1.0.0 release");
+
+    let registry_directory = deployment.directory.path().join("aqua");
+    std::fs::create_dir_all(&registry_directory).expect("the Aqua registry directory");
+    let registry_file = registry_directory.join("registry.yaml");
+    std::fs::write(&registry_file, an_aqua_registry(port)).expect("the Aqua recipe is written");
+    let registry_digest = support::sha256_of(&registry_file);
+    let registry_path = the_path(MISE_REPOSITORY, "aqua/registry.yaml");
+    let published = publish_the_release(
+        port,
+        &token,
+        &registry_path,
+        &registry_file,
+        &registry_digest,
+    );
+    assert_eq!(
+        published.status,
+        201,
+        "publishing the private Aqua registry failed:\n{}",
+        deployment.the_log()
+    );
+    let changed_registry = deployment.directory.path().join("changed-registry.yaml");
+    std::fs::write(
+        &changed_registry,
+        format!("{}# attempted replacement\\n", an_aqua_registry(port)),
+    )
+    .expect("the changed registry is written");
+    let collision = publish_the_release(
+        port,
+        &token,
+        &registry_path,
+        &changed_registry,
+        &support::sha256_of(&changed_registry),
+    );
+    assert_eq!(
+        collision.status, 409,
+        "an existing Aqua manifest is immutable"
+    );
+    let projected_path = deployment.directory.path().join("projected-registry.yaml");
+    let projection =
+        support::Curl::download(port, &registry_path, &token, Some(&projected_path)).run();
+    assert_eq!(projection.status, 200, "{}", deployment.the_log());
+    let projected = std::fs::read_to_string(&projected_path).expect("the projection is saved");
+    assert!(
+        projected.contains("{{.Version}}"),
+        "the projection preserves the version placeholder"
+    );
+    assert!(projected.contains(&format!(
+        "/repository/{MISE_REPOSITORY}/mise/{TOOL}/{{{{.Version}}}}/"
+    )));
+
+    let root = deployment.directory.path().join("aqua-consumers");
+    let config = a_mise_aqua_config(port, "1.0.0");
+    let consumer = Mise::new(&root, "operator");
+    consumer.write_config(&config);
+    consumer.write_netrc(&token);
+    consumer.trust();
+
+    let mut case = the_case(
+        "UNI-B02-01",
+        "registro Aqua privado en Raw, receta HTTP sin identidad GitHub y version 1.0.0 fijada",
+        "mise autentica el registro y descarga, verifica y ejecuta la release Raw",
+        "mise install ; mise exec aqua:hodei-hello -- hodei-hello --version ; mise lock",
+    );
+    support::record(case.clone());
+
+    consumer.run_ok(&["install"]);
+    let installed = consumer.run_ok(&["exec", &format!("aqua:{TOOL}"), "--", TOOL, "--version"]);
+    assert_eq!(
+        installed.stdout.trim(),
+        format!("{TOOL} 1.0.0"),
+        "the Aqua-installed executable is the published release"
+    );
+    consumer.run_ok(&["lock"]);
+    let lockfile = consumer.the_lockfile();
+    assert!(
+        lockfile.contains(&digest),
+        "the lockfile retains the SHA-256 of the approved Raw release: {lockfile}"
+    );
+    assert!(
+        lockfile.contains(&format!("/repository/{MISE_REPOSITORY}/mise/{TOOL}/1.0.0/")),
+        "the lockfile points to the Hodei Raw release: {lockfile}"
+    );
+    assert!(
+        !lockfile.contains(&token),
+        "the lockfile does not contain the credential"
+    );
+    assert!(
+        !config.contains(&token),
+        "the project config does not contain the credential"
+    );
+    case.outcome = format!(
+        "mise exec devolvio {} y el lock contiene URL Hodei y SHA-256",
+        installed.output.trim()
+    );
+    case.passed = true;
+    support::record(case);
+
+    let clean = Mise::new(&root, "clean-machine");
+    clean.write_config(&config);
+    clean.write_lockfile(&lockfile);
+    clean.write_netrc(&token);
+    clean.trust();
+    clean.run_ok(&["install", "--locked"]);
+    assert!(
+        clean.the_installs() >= 1,
+        "the empty consumer installed the locked tool"
+    );
+    let installed_clean = clean.run_ok(&["exec", &format!("aqua:{TOOL}"), "--", TOOL, "--version"]);
+    assert_eq!(
+        installed_clean.stdout.trim(),
+        format!("{TOOL} 1.0.0"),
+        "the clean consumer executes the pinned release"
+    );
+    let mut clean_case = the_case(
+        "UNI-B02-02",
+        "mise.lock con URLs y checksum Hodei en una cache vacia",
+        "mise install --locked reinstala y ejecuta la version Aqua aprobada",
+        "mise install --locked ; mise exec aqua:hodei-hello -- hodei-hello --version",
+    );
+    clean_case.outcome = format!(
+        "mise exec limpio respondio {}",
+        installed_clean.output.trim()
+    );
+    clean_case.passed = true;
+    support::record(clean_case);
+
+    let missing_config = config.replace(
+        &format!("\"aqua:{TOOL}\" = \"1.0.0\""),
+        "\"aqua:rhysd/actionlint\" = \"v1.7.12\"",
+    );
+    assert_ne!(missing_config, config, "the absent package is selected");
+    let missing = Mise::new(&root, "public-fallback-disabled");
+    missing.write_config(&missing_config);
+    missing.write_netrc(&token);
+    missing.trust();
+    let mut fallback_case = the_case(
+        "UNI-B02-03",
+        "paquete ausente en el registro privado con baked_registry deshabilitado",
+        "mise falla sin recurrir al registro Aqua integrado ni instalar nada",
+        "mise install",
+    );
+    support::record(fallback_case.clone());
+    let refused = missing.run_failed(&["install"]);
+    assert_eq!(
+        missing.the_installs(),
+        0,
+        "an absent private package installs nothing"
+    );
+    assert!(
+        !refused.output.contains("127.0.0.1:9"),
+        "the missing package did not try the blocked external proxy:\n{}",
+        refused.output
+    );
+    fallback_case.outcome =
+        "mise install fallo sin intentar el proxy bloqueado y sin installs".to_string();
+    fallback_case.passed = true;
+    support::record(fallback_case);
+
+    support::stop(&mut service);
+}
+
+/// A package whose name has three segments is installed, locked and
+/// reinstalled, and the client does not warn about its name.
+///
+/// The name of a package is its identity in the catalogue. When it has no
+/// `/` in it, `mise` 2026.8.6 writes `invalid aqua tool` in its `stderr`
+/// and falls back to the standard registry: the name of a package of
+/// another shape is what the notice is about, and not the recipe. A name
+/// with segments is the form the client expects, and this case walks the
+/// whole way with it: the manifest is projected, the release is downloaded
+/// from the nested path, the checksum is verified, the lockfile keeps the
+/// URL and the digest, and a clean consumer installs it from the lockfile.
+#[test]
+fn a_private_aqua_registry_installs_a_package_whose_name_has_segments() {
+    require_mise();
+    let deployment = a_deployment();
+    let port = support::free_port();
+    let public_base = format!("http://127.0.0.1:{port}");
+    let mut service =
+        deployment.start_on(port, &[("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let released = the_published_nested_releases(&deployment, port, &token);
+    let digest = released
+        .iter()
+        .find(|(version, _)| version == "1.0.0")
+        .map(|(_, digest)| digest.clone())
+        .expect("the 1.0.0 release");
+
+    // The manifest: the recipe of a package whose name has three segments.
+    let registry_directory = deployment.directory.path().join("aqua-nested");
+    std::fs::create_dir_all(&registry_directory).expect("the Aqua registry directory");
+    let registry_file = registry_directory.join("registry.yaml");
+    std::fs::write(&registry_file, an_aqua_registry_of_a_nested_name(port))
+        .expect("the Aqua recipe is written");
+    let registry_path = the_path(MISE_REPOSITORY, "aqua/registry.yaml");
+    let published = publish_the_release(
+        port,
+        &token,
+        &registry_path,
+        &registry_file,
+        &support::sha256_of(&registry_file),
+    );
+    assert_eq!(
+        published.status,
+        201,
+        "publishing the private Aqua registry failed:\n{}",
+        deployment.the_log()
+    );
+
+    // The projection: the name travels, and so does the nested path of the
+    // release. Nothing but the packages travels with it.
+    let projected_path = deployment
+        .directory
+        .path()
+        .join("projected-nested-registry.yaml");
+    let projection =
+        support::Curl::download(port, &registry_path, &token, Some(&projected_path)).run();
+    assert_eq!(projection.status, 200, "{}", deployment.the_log());
+    let projected = std::fs::read_to_string(&projected_path).expect("the projection is saved");
+    assert!(
+        projected.contains(AQUA_NESTED_PACKAGE),
+        "the projection carries the name of the package:\n{projected}"
+    );
+    assert!(
+        projected.contains(&format!(
+            "/repository/{MISE_REPOSITORY}/mise/{AQUA_NESTED_PACKAGE}/{{{{.Version}}}}/"
+        )),
+        "the projection points to the nested path of the release:\n{projected}"
+    );
+    let served: serde_yaml::Value =
+        serde_yaml::from_str(&projected).expect("the projection is a YAML document");
+    let served_keys: Vec<String> = served
+        .as_mapping()
+        .expect("the projection is a mapping")
+        .keys()
+        .filter_map(serde_yaml::Value::as_str)
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        served_keys,
+        vec![String::from("packages")],
+        "the projection travels with a single key: the packages"
+    );
+
+    // The consumer: the package is named with its three segments.
+    let root = deployment.directory.path().join("aqua-nested-consumers");
+    let config = a_mise_aqua_config_of_a_nested_name(port, "1.0.0");
+    let consumer = Mise::new(&root, "operator");
+    consumer.write_config(&config);
+    consumer.write_netrc(&token);
+    consumer.trust();
+
+    let mut case = the_case(
+        "UNI-B02-04",
+        "registro Aqua privado con un paquete de nombre de tres segmentos y version 1.0.0 fijada",
+        "mise instala el paquete sin el aviso 'invalid aqua tool' y ejecuta la release Raw",
+        "mise install ; mise exec aqua:example.com/hodei/hello -- hodei-hello --version ; mise lock",
+    );
+    support::record(case.clone());
+
+    let installed = consumer.run_ok(&["install"]);
+    assert!(
+        !installed.stderr.contains("invalid aqua tool"),
+        "the client did not warn about the name of the package:\n{}",
+        installed.stderr
+    );
+    assert!(
+        !installed.output.contains("invalid aqua tool"),
+        "the client did not warn about the name of the package:\n{}",
+        installed.output
+    );
+    let answer = consumer.run_ok(&[
+        "exec",
+        &format!("aqua:{AQUA_NESTED_PACKAGE}"),
+        "--",
+        TOOL,
+        "--version",
+    ]);
+    assert_eq!(
+        answer.stdout.trim(),
+        format!("{TOOL} 1.0.0"),
+        "the Aqua-installed executable is the published release"
+    );
+    assert!(
+        !answer.stderr.contains("invalid aqua tool"),
+        "the client did not warn about the name of the package:\n{}",
+        answer.stderr
+    );
+    consumer.run_ok(&["lock"]);
+    let lockfile = consumer.the_lockfile();
+    assert!(
+        lockfile.contains(&digest),
+        "the lockfile retains the SHA-256 of the approved Raw release: {lockfile}"
+    );
+    assert!(
+        lockfile.contains(&format!(
+            "/repository/{MISE_REPOSITORY}/mise/{AQUA_NESTED_PACKAGE}/1.0.0/"
+        )),
+        "the lockfile points to the nested Hodei Raw release: {lockfile}"
+    );
+    assert!(
+        !lockfile.contains(&token),
+        "the lockfile does not contain the credential"
+    );
+    case.outcome = format!(
+        "mise exec devolvio {} y el lock contiene URL Hodei anidada y SHA-256",
+        answer.output.trim()
+    );
+    case.passed = true;
+    support::record(case);
+
+    // A clean consumer: the lockfile alone is enough.
+    let clean = Mise::new(&root, "clean-machine");
+    clean.write_config(&config);
+    clean.write_lockfile(&lockfile);
+    clean.write_netrc(&token);
+    clean.trust();
+    clean.run_ok(&["install", "--locked"]);
+    assert!(
+        clean.the_installs() >= 1,
+        "the empty consumer installed the locked tool"
+    );
+    let answer_clean = clean.run_ok(&[
+        "exec",
+        &format!("aqua:{AQUA_NESTED_PACKAGE}"),
+        "--",
+        TOOL,
+        "--version",
+    ]);
+    assert_eq!(
+        answer_clean.stdout.trim(),
+        format!("{TOOL} 1.0.0"),
+        "the clean consumer executes the pinned release"
+    );
+    assert!(
+        !answer_clean.stderr.contains("invalid aqua tool"),
+        "the client did not warn about the name of the package:\n{}",
+        answer_clean.stderr
+    );
+    let mut clean_case = the_case(
+        "UNI-B02-05",
+        "mise.lock con la URL anidada de un paquete de nombre de tres segmentos",
+        "mise install --locked reinstala y ejecuta la version Aqua aprobada",
+        "mise install --locked ; mise exec aqua:example.com/hodei/hello -- hodei-hello --version",
+    );
+    clean_case.outcome = format!("mise exec limpio respondio {}", answer_clean.output.trim());
+    clean_case.passed = true;
+    support::record(clean_case);
 
     support::stop(&mut service);
 }
@@ -1649,8 +2387,15 @@ fn the_trusted_channel_hides_an_unpromoted_release_from_mise() {
     // channel: publishing is not serving.
     deployment.seed_trusted(&[], &[MISE_REPOSITORY]);
     let policy = trust_policy_file(&deployment, Vec::new());
-    let mut service = deployment.start(&[("HODEI_TRUST__POLICY_FILE", &policy)]);
-    let port = service.port;
+    let port = support::free_port();
+    let public_base = format!("http://127.0.0.1:{port}");
+    let mut service = deployment.start_on(
+        port,
+        &[
+            ("HODEI_TRUST__POLICY_FILE", &policy),
+            ("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base),
+        ],
+    );
     let alice = support::token(FIRST_ACCOUNT, "alice");
 
     let staging = deployment.directory.path().join("releases");
@@ -1660,6 +2405,19 @@ fn the_trusted_channel_hides_an_unpromoted_release_from_mise() {
     let sidecar = staging.join(format!("{name}.sha256"));
     std::fs::write(&sidecar, the_checksum_file(&name, &digest)).expect("the sidecar");
     let sidecar_digest = support::sha256_of(&sidecar);
+    let registry_file = staging.join("registry.yaml");
+    std::fs::write(&registry_file, an_aqua_registry(port)).expect("the Aqua registry is written");
+    let registry_digest = support::sha256_of(&registry_file);
+    let registry_path = the_path(MISE_REPOSITORY, "aqua/registry.yaml");
+    let registry_published = publish_the_release(
+        port,
+        &alice,
+        &registry_path,
+        &registry_file,
+        &registry_digest,
+    );
+    assert_eq!(registry_published.status, 201, "{}", deployment.the_log());
+
     for (path, file, declared) in [
         (
             the_release_path(TOOL, "1.0.0", &name),
@@ -1703,15 +2461,42 @@ fn the_trusted_channel_hides_an_unpromoted_release_from_mise() {
     case.passed = true;
     support::record(case);
 
-    // The operator promotes **every digest** of the release: the tarball
-    // and its sidecar, each through the asset path that names it.
-    // Promotion is what makes the software servable.
-    let promoted: [(String, &str); 2] = [
+    let aqua_config = a_mise_aqua_config(port, "1.0.0");
+    let aqua_eager = Mise::new(&root, "aqua-unpromoted");
+    aqua_eager.write_config(&aqua_config);
+    aqua_eager.write_netrc(&alice);
+    aqua_eager.trust();
+    let mut aqua_case = the_case(
+        "UNI-B02-04",
+        "registro Aqua y release Raw publicados pero sin promocion trusted",
+        "mise no obtiene el catalogo privado ni instala una version no aprobada",
+        "mise install",
+    );
+    support::record(aqua_case.clone());
+    let aqua_refused = aqua_eager.run_failed(&["install"]);
+    assert!(
+        aqua_refused.output.contains("404"),
+        "the unpromoted Aqua registry is not served:\n{}",
+        aqua_refused.output
+    );
+    assert_eq!(
+        aqua_eager.the_installs(),
+        0,
+        "an unapproved Aqua release installs nothing"
+    );
+    aqua_case.outcome =
+        "mise install recibio HTTP 404 del manifiesto y no instalo herramientas".to_string();
+    aqua_case.passed = true;
+    support::record(aqua_case);
+
+    // The operator approves the artefacts before exposing the registry manifest.
+    let promoted: [(String, &str); 3] = [
         (the_release_asset(TOOL, "1.0.0", &name), &digest),
         (
             the_release_asset(TOOL, "1.0.0", &format!("{name}.sha256")),
             &sidecar_digest,
         ),
+        ("aqua/registry.yaml".to_string(), &registry_digest),
     ];
     for (promoted_path, promoted_digest) in &promoted {
         let body = serde_json::json!({
@@ -1759,6 +2544,45 @@ fn the_trusted_channel_hides_an_unpromoted_release_from_mise() {
     case.passed = true;
     support::record(case);
 
+    let aqua_consumer = Mise::new(&root, "aqua-promoted");
+    aqua_consumer.write_config(&aqua_config);
+    aqua_consumer.write_netrc(&alice);
+    aqua_consumer.trust();
+    let mut aqua_case = the_case(
+        "UNI-B02-05",
+        "manifiesto, tarball y sidecar Aqua promocionados al canal trusted",
+        "mise autentica el catalogo y ejecuta la release aprobada",
+        "mise install ; mise exec aqua:hodei-hello -- hodei-hello --version",
+    );
+    support::record(aqua_case.clone());
+    aqua_consumer.run_ok(&["install"]);
+    let aqua_answer =
+        aqua_consumer.run_ok(&["exec", &format!("aqua:{TOOL}"), "--", TOOL, "--version"]);
+    // The **stdout** is what the installed tool answers; the stderr carries
+    // the noise of the client, not the answer of the tool.
+    assert_eq!(
+        aqua_answer.stdout.trim(),
+        format!("{TOOL} 1.0.0"),
+        "the Aqua-installed executable is the approved release"
+    );
+    // `mise` 2026.8.6 warns about a package whose name does not have the
+    // `owner/repo` shape (jdx/mise#15037, fixed in v2026.10.22). That warning
+    // is about the **shape of the name**, not about the registry: the tool
+    // resolves and installs with the Hodei URL and its digest, and the
+    // lockfile proves it. What must not appear is a real error.
+    assert!(
+        !aqua_answer.stderr.contains("ERROR"),
+        "the Aqua registry raised no error:\n{}",
+        aqua_answer.stderr
+    );
+    aqua_case.outcome = format!(
+        "mise exec Aqua respondio {} (stderr: {})",
+        aqua_answer.stdout.trim(),
+        aqua_answer.stderr.trim()
+    );
+    aqua_case.passed = true;
+    support::record(aqua_case);
+
     // Revocation closes the door on the next request: a new consumer
     // cannot install what was withdrawn.
     let body = serde_json::json!({
@@ -1802,6 +2626,66 @@ fn the_trusted_channel_hides_an_unpromoted_release_from_mise() {
     case.outcome = "mise install exit 1 con HTTP 404, installs vacio".to_string();
     case.passed = true;
     support::record(case);
+
+    let aqua_late = Mise::new(&root, "aqua-revoked");
+    aqua_late.write_config(&aqua_config);
+    aqua_late.write_netrc(&alice);
+    aqua_late.trust();
+    let mut aqua_revoked_case = the_case(
+        "UNI-B02-06",
+        "release Aqua aprobada cuya huella fue revocada",
+        "el manifiesto proyectado retira la receta y mise no instala nada",
+        "mise install",
+    );
+    support::record(aqua_revoked_case.clone());
+    // The revocation withdraws the **recipe**, not the manifest: the digest
+    // of `aqua/registry.yaml` is still promoted, so the manifest is still
+    // served, and the projection drops the recipe whose release is no longer
+    // servable. The 404 of the whole manifest is what happens when the
+    // manifest itself is not promoted (the "aqua-unpromoted" case above),
+    // and it is **not** what is expected here.
+    let served_manifest = deployment
+        .directory
+        .path()
+        .join("projected-registry-after-revocation.yaml");
+    let manifest_answer =
+        support::Curl::download(port, &registry_path, &alice, Some(&served_manifest)).run();
+    assert_eq!(
+        manifest_answer.status,
+        200,
+        "the promoted manifest is still served:\n{}",
+        deployment.the_log()
+    );
+    let projected = std::fs::read_to_string(&served_manifest).expect("the projection is saved");
+    assert!(
+        !projected.contains(TOOL),
+        "the revoked recipe is not offered in the projected manifest:\n{projected}"
+    );
+    let aqua_revoked = aqua_late.run_failed(&["install"]);
+    assert!(
+        aqua_revoked
+            .output
+            .to_lowercase()
+            .contains("failed to install"),
+        "the installer fails hard when the registry offers no package:\n{}",
+        aqua_revoked.output
+    );
+    assert_eq!(
+        aqua_late.the_installs(),
+        0,
+        "a revoked Aqua release installs nothing"
+    );
+    aqua_revoked_case.outcome = format!(
+        "el manifiesto proyectado retiro la receta y mise install fallo duro ({}), installs vacio",
+        aqua_revoked
+            .output
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or_default()
+    );
+    aqua_revoked_case.passed = true;
+    support::record(aqua_revoked_case);
 
     support::stop(&mut service);
 }

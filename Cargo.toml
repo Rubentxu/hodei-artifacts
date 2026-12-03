@@ -179,6 +179,10 @@ pkg-fmt = "tgz"
 
 
 [dependencies]
+# El YAML se lee en el servicio y en las pruebas: la proyeccion del
+# manifiesto Aqua curado parsea el YAML del catalogo, y el contrato de
+# OpenAPI se compara con lo que la ruta sirve.
+serde_yaml = "0.9"
 kernel = { path = "crates/kernel" }
 hodei-iam = { path = "crates/hodei-iam", default-features = false }
 hodei-policies = { path = "crates/hodei-policies" }
@@ -312,10 +316,6 @@ aws-credential-types = { version = "1", features = ["hardcoded-credentials"] }
 # codecs: el fixture se escribe *stored*, que no necesita ninguno.
 zip = { version = "3.0.0", default-features = false }
 flate2 = "1.1.11"
-# El contrato de OpenAPI se lee en las pruebas: una prueba que compara lo
-# que el contrato declara con lo que la ruta sirve necesita leerlo, y no
-# adivinarlo.
-serde_yaml = "0.9"
 # El IT del catálogo Dgraph (HSP-187) abre el motor de verdad: el cliente
 # autenticado y la guarda versionada viven aquí.
 hodei-graph-client = { path = "crates/hodei-graph-client" }
