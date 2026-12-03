@@ -48,12 +48,16 @@ pub struct ProxyPlane {
     pub metrics: Arc<ProxyMetrics>,
     /// The tokens of upstreams that require authentication.
     pub tokens: Arc<TokenCache>,
+    /// Per-process admission for HF revision verification, separate from fetch permits.
+    pub(crate) hf_revisions: Arc<tokio::sync::Semaphore>,
 }
 
 impl ProxyPlane {
     /// A proxy plane with an empty cache.
     pub fn new(fetcher: ProxyFetcher, ledger: Arc<dyn ProvenanceLedger>) -> Self {
+        let hf_revisions = Arc::new(tokio::sync::Semaphore::new(fetcher.max_concurrent()));
         Self {
+            hf_revisions,
             fetcher,
             ledger,
             flights: Arc::new(SingleFlight::new()),

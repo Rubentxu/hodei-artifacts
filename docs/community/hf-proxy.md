@@ -126,6 +126,33 @@ cerrado antes de hacer ninguna petición.
 | `{owner}/{name}/revision/{commit}` | content | un commit no se mueve |
 | `{owner}/{name}/file/{commit}/{fichero}` | content | los bytes de un commit son inmutables |
 
+Antes de responder con éxito al documento de revisión, el proxy resuelve y
+verifica **todos** los ficheros anunciados para el commit, tanto si se pidió
+`main` como el commit. La primera consulta puede descargar el modelo completo;
+los ficheros se procesan secuencialmente y la comprobación del CAS usa bloques
+acotados. Si falta o falla alguno, no se devuelve el documento como válido.
+Cada consulta vuelve a comprobar el contenido disponible y las políticas de
+confianza; no se guarda una marca permanente de completitud. Esto implica
+volver a leer y calcular el digest de todos los archivos también en consultas
+sucesivas: no solo en la primera. En offline se aprovecha la comprobación que
+ya hace la resolución y no se repite por archivo.
+
+La verificación de revisiones admite por proceso como máximo el valor de
+`HODEI_PROXY__MAX_CONCURRENT` (por defecto 8); cuando está ocupado responde
+`503` para que el cliente reintente. Este límite es independiente del límite
+existente de descargas simultáneas, aunque usa el mismo valor de configuración.
+`HODEI_PROXY__MAX_BYTES` limita cada descarga, no el tamaño total de un modelo;
+no hay límite específico del número de archivos ni de bytes totales por
+revisión. La lectura de cada bloque CAS usa hasta 1 MiB, pero el documento de
+revisión se carga y analiza entero y no se ha medido un límite global de RSS.
+
+La garantía cubre únicamente los archivos que **anuncia el upstream**: el
+proxy rechaza un documento sin `siblings`, pero no prueba que la lista
+recibida, incluso vacía, sea una enumeración completa del commit real. El
+documento y los bytes sin digest declarado se
+aceptan dentro de la frontera de confianza del upstream, sin verificar el
+árbol Git del commit.
+
 Con `cache.offline = true` el proxy sirve **solo** lo que ya tiene y tiene
 recibo que lo respalda, y cualquier otra ruta falla con un `503` explícito:
 no hay salida a la red.

@@ -815,7 +815,12 @@ pub(crate) async fn the_proxy_asset_as_verified(
                     "the cached content does not match the expected digest",
                 ));
             }
-            if let Err(error) = store.verify(&asset.digest).await {
+            let verification = if repository.format == RepositoryFormat::Hf {
+                verify_sha256_in_chunks(store.as_ref(), &asset.digest, asset.size_bytes).await
+            } else {
+                store.verify(&asset.digest).await
+            };
+            if let Err(error) = verification {
                 tracing::error!(
                     target: "hodei_artifacts::proxy",
                     repository = %repository.repo_key,
@@ -1251,6 +1256,47 @@ pub(crate) async fn the_resolved_asset(
         .map(Resolved::from)
 }
 
+/// Verifies a CAS object without allocating its entire contents.
+pub(crate) async fn verify_sha256_in_chunks(
+    store: &dyn BlobStore,
+    digest: &ContentDigest,
+    expected_size: u64,
+) -> Result<(), BlobError> {
+    const CHUNK_SIZE: u64 = 1024 * 1024;
+    if !store.exists(digest).await? {
+        return Err(BlobError::NotFound);
+    }
+    let size = store.length(digest).await?;
+    if size != expected_size {
+        return Err(BlobError::LengthMismatch {
+            expected: expected_size,
+            found: size,
+        });
+    }
+    let mut hasher = Sha256::new();
+    let mut offset = 0;
+    while offset < size {
+        let length = (size - offset).min(CHUNK_SIZE);
+        let chunk = store.read_range(digest, offset, length).await?;
+        if chunk.len() as u64 != length {
+            return Err(BlobError::LengthMismatch {
+                expected: length,
+                found: chunk.len() as u64,
+            });
+        }
+        hasher.update(&chunk);
+        offset += length;
+    }
+    let found = ContentDigest::sha256(hex_of(&hasher.finalize()));
+    if &found != digest {
+        return Err(BlobError::Corrupted {
+            expected: digest.clone(),
+            found,
+        });
+    }
+    Ok(())
+}
+
 /// Streams a request body into the CAS blob store while enforcing size limits,
 /// account quotas, declared digests, and immutability rules.
 pub(crate) async fn write_content(
@@ -1464,6 +1510,95 @@ mod tests {
     use super::authorize_repository;
     use super::{CacheStatus, ResolutionError, ResolutionOrigin, the_publication_error};
     use crate::authorization::{AuthorizeResourceUseCase, AuthorizerPort};
+
+    struct RangeOnlyStore {
+        length: u64,
+        exists: bool,
+        ranges: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl super::BlobStore for RangeOnlyStore {
+        async fn put(&self, _: &[u8]) -> Result<super::ContentDigest, super::BlobError> {
+            unreachable!()
+        }
+        async fn get(&self, _: &super::ContentDigest) -> Result<Vec<u8>, super::BlobError> {
+            panic!("whole-object read")
+        }
+        async fn exists(&self, _: &super::ContentDigest) -> Result<bool, super::BlobError> {
+            Ok(self.exists)
+        }
+        async fn begin(
+            &self,
+        ) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, super::BlobError> {
+            unreachable!()
+        }
+        async fn get_with(
+            &self,
+            _: &super::ContentDigest,
+            _: hodei_hub::blob::ReadPolicy,
+        ) -> Result<Vec<u8>, super::BlobError> {
+            panic!("whole-object read")
+        }
+        async fn length(&self, _: &super::ContentDigest) -> Result<u64, super::BlobError> {
+            Ok(self.length)
+        }
+        async fn read_range(
+            &self,
+            _: &super::ContentDigest,
+            _: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, super::BlobError> {
+            assert!(length <= 1024 * 1024);
+            self.ranges
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(vec![7; length as usize])
+        }
+        async fn verify(&self, _: &super::ContentDigest) -> Result<(), super::BlobError> {
+            panic!("whole-object verify")
+        }
+    }
+
+    #[tokio::test]
+    async fn hf_cas_verification_uses_bounded_ranges_and_checks_absence() {
+        use sha2::{Digest, Sha256};
+        let size = 3 * 1024 * 1024 + 17;
+        let mut hasher = Sha256::new();
+        for _ in 0..3 {
+            hasher.update(vec![7; 1024 * 1024]);
+        }
+        hasher.update([7; 17]);
+        let digest = super::ContentDigest::sha256(super::hex_of(&hasher.finalize()));
+        let store = RangeOnlyStore {
+            length: size,
+            exists: true,
+            ranges: std::sync::atomic::AtomicUsize::new(0),
+        };
+        super::verify_sha256_in_chunks(&store, &digest, size)
+            .await
+            .unwrap();
+        assert_eq!(store.ranges.load(std::sync::atomic::Ordering::Relaxed), 4);
+        assert!(
+            super::verify_sha256_in_chunks(&store, &digest, size - 1)
+                .await
+                .is_err()
+        );
+        let incorrect = super::ContentDigest::sha256("0".repeat(64));
+        assert!(matches!(
+            super::verify_sha256_in_chunks(&store, &incorrect, size).await,
+            Err(super::BlobError::Corrupted { .. })
+        ));
+        let missing = RangeOnlyStore {
+            length: 0,
+            exists: false,
+            ranges: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let empty = super::ContentDigest::sha256(super::hex_of(&Sha256::digest([])));
+        assert!(matches!(
+            super::verify_sha256_in_chunks(&missing, &empty, 0).await,
+            Err(super::BlobError::NotFound)
+        ));
+    }
 
     struct PermitAuthorizer;
     impl AuthorizerPort for PermitAuthorizer {
