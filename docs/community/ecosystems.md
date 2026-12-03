@@ -29,15 +29,17 @@ expone en tiempo de ejecución en `GET /api/v1/capabilities`:
 | `maven2` | Sí | Sí | Sí | `/repository/{repo}/...` | Releases inmutables; snapshots reemplazables |
 | `npm` | Sí | Sí | Sí | `/npm/{repo}/...` | `unpublish` rechazado; `integrity` SRI verificado |
 | `pypi` | Sí | Sí | Sí | `/pypi/{repo}/...` | PEP 503/691/592; límite `max_body_size` + 256 KiB |
-| `cargo` | Sí | No | Sí | `/cargo/{repo}/...` | Sparse registry (`config.json`); el proxy directo está rechazado |
+| `cargo` | Sí | Sí | Sí | `/cargo/{repo}/...` | Sparse registry (`config.json`); el grupo compone el índice y resuelve cada versión del primer miembro en la precedencia configurada |
 | `go` | Sí | Sí | Sí | `/go/{repo}/...` | Grupo resuelve versión completa desde un único miembro |
-| `nuget` | Sí | Sí | No | `/nuget/{repo}/...` | NuGet v3; `group` rechazado en dialecto NuGet |
+| `nuget` | Sí | Sí | Sí | `/nuget/{repo}/...` | NuGet v3; el grupo compone ids y versiones desde un único miembro |
 | `apt` | Sí | Sí | Sí | `/apt/{repo}/...` | `InRelease`/`Release` + `Release.gpg` + `by-hash` y `/key.asc` (`hosted`/`group`); proxy verificado con clave OpenPGP anclada |
 | `rpm` | Sí | Sí | Sí | `/yum/{repo}/...` | Repodata `repomd.xml` + `repomd.xml.asc` + `/key.asc` |
 | `terraform` | Sí | Sí | No | `/terraform/{repo}/...` | Network mirror de providers (proxy) y registry privado de módulos (hosted); el mirror solo habla con upstreams que sirvan ese protocolo, y para que `terraform init` instale providers necesita una clave en `[signing]` (URLs de zip firmadas; ver [`configuration.md`](configuration.md) §5.9) |
-| `conan` | Sí | No | No | `/conan/{repo}/...` | Conan 2: recipes y binarios por package id (solo hosted) |
-| `galaxy` | Sí | No | No | `/galaxy/{repo}/...` | Colecciones de Ansible Galaxy por API v3 (solo hosted) |
+| `conan` | Sí | Sí | No | `/conan/{repo}/...` | Conan 2: recipes y binarios por package id; el proxy resuelve contra el upstream y conserva lo descargado |
+| `galaxy` | Sí | Sí | No | `/galaxy/{repo}/...` | Colecciones de Ansible Galaxy por API v3; el proxy sigue la redirección firmada del upstream bajo su propia política de egress |
 | `helm` | Sí | Sí | No | `/helm/{repo}/...` | Índice clásico `index.yaml` derivado (hosted por `PUT /helm/{repo}/...`) y proxy espejo con allowlist/SSRF, verificación de digest/`.prov` y caché offline (sin `helm push` clásico); Helm OCI sigue sobre `oci` (`/v2/`) |
+| `apm` | Sí | No | No | `/apm/{repo}/...` | APM Registry HTTP API v1 (experimental): paquetes ZIP inmutables con manifiesto `apm.yml`, validados sin ejecutar su contenido |
+| `hf` | No | Sí | No | `/hf/{repo}/...` | Proxy de modelos: resuelve la revisión contra el hub upstream, fija el commit al que resuelve y comprueba el sha256; el hub sembrado de solo lectura no es una modalidad declarable |
 
 ### Límites de tamaño y política de upstream
 
@@ -265,7 +267,7 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### Cargo (`cargo`)
 
-- **Estado:** Cargo Group se probó con el cliente real en `hsp363_cargo_group_cli` (19/19 tests); la integración y aceptación en el destino autorizado siguen pendientes.
+- **Estado:** `NOT_RUN` (el grupo de Cargo se acreditó en workspace con el cliente real en `hsp363_cargo_group_cli`, 19/19 tests; la integración y aceptación en el destino autorizado siguen pendientes)
 - **Versión de cliente:** `cargo` `1.80+` (sparse registry protocol)
 - **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` se aplican a los miembros `proxy`; el proxy Cargo directo no se sirve. `group` permite componer miembros `hosted` y `proxy` detrás de un único sparse registry.
 - **Rutas reales:**
@@ -291,7 +293,7 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### APM Registry (`apm`)
 
-- **Estado:** Experimental; solo `hosted`. No se ofrecen modalidades `proxy` ni `group`.
+- **Estado:** `NOT_RUN` (experimental; solo `hosted`. No se ofrecen modalidades `proxy` ni `group`).
 - **Cliente verificado:** `apm` 0.39.2; publicación, instalación y repetición con `--frozen` sobre el servicio real (`tests/hsp371_apm_hosted_it.rs`).
 - **Rutas reales:**
   - `GET /apm/{repo}/v1/packages/{owner}/{package}/versions`
@@ -450,7 +452,7 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### Helm clásico (`helm`)
 
-- **Estado:** acreditado con el cliente real en `hosted` por `hsp364_helm_client` (HSP-364) y en `proxy` por `hsp365_helm_proxy_client` (HSP-365, `helm` v4 sobre Dgraph real)
+- **Estado:** `NOT_RUN` (acreditado con el cliente real en `hosted` por `hsp364_helm_client` (HSP-364) y en `proxy` por `hsp365_helm_proxy` (HSP-365, `helm` v4 sobre Dgraph real); la aceptación en el destino autorizado sigue pendiente)
 - **Versión de cliente:** `helm` `v4.x` (`repo add` / `repo update` / `pull` / `template` / `pull --verify`)
 - **Superficie real:** `/helm/{repo}/index.yaml`, `/helm/{repo}/charts/{chart}-{version}.tgz` y su `.prov`
 - **Hosted:** la publicación usa la API de Hodei (`PUT /helm/{repo}/charts/{chart}-{version}.tgz` y opcionalmente `.tgz.prov`; no existe `helm push` clásico). El `Chart.yaml` debe coincidir con el nombre y la versión del archivo, el `.prov` debe declarar el `sha256` del chart publicado y una versión publicada es inmutable (`409`). El `index.yaml` se deriva en cada lectura del catálogo + CAS.

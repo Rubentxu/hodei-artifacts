@@ -359,7 +359,7 @@ const INSECURE_FLAGS: [&str; 6] = [
 const ALLOWED_PROHIBITIONS: &[(&str, &str)] = &[
     (
         "docs/community/ecosystems.md",
-        "- **Credenciales seguras:** en `.npmrc` usa `//artifacts.example.com/npm/doc-npm/:_authToken=${HODEI_TOKEN}` (mantén TLS activo en producción; no uses `strict-ssl=false`).",
+        "- **Credenciales seguras:** en `.npmrc` usa `//artifacts.example.com/npm/doc-npm/:_authToken=${HODEI_TOKEN}` con permisos `600` (mantén TLS activo en producción; no uses `strict-ssl=false`).",
     ),
     (
         "docs/community/ecosystems.md",

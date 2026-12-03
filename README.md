@@ -67,16 +67,17 @@ Derived from [`RepositoryFormat::served()`](crates/hodei-catalog/src/model.rs), 
 | `maven2` | Yes | Yes | Yes | `/repository/{repo}/...` |
 | `npm` | Yes | Yes | Yes | `/npm/{repo}/...` |
 | `pypi` | Yes | Yes | Yes | `/pypi/{repo}/...` |
-| `cargo` | Yes | No | Yes | `/cargo/{repo}/...` |
+| `cargo` | Yes | Yes | Yes | `/cargo/{repo}/...` |
 | `go` | Yes | Yes | Yes | `/go/{repo}/...` |
-| `nuget` | Yes | Yes | No | `/nuget/{repo}/...` |
-| `apt` | Yes | No | No | `/apt/{repo}/...` |
-| `rpm` | Yes | No | No | `/yum/{repo}/...` |
+| `nuget` | Yes | Yes | Yes | `/nuget/{repo}/...` |
+| `apt` | Yes | Yes | Yes | `/apt/{repo}/...` |
+| `rpm` | Yes | Yes | Yes | `/yum/{repo}/...` |
 | `terraform` | Yes | Yes | No | `/terraform/{repo}/...` |
-| `conan` | Yes | No | No | `/conan/{repo}/...` |
-| `galaxy` | Yes | No | No | `/galaxy/{repo}/...` |
+| `conan` | Yes | Yes | No | `/conan/{repo}/...` |
+| `galaxy` | Yes | Yes | No | `/galaxy/{repo}/...` |
 | `apm` | Yes | No | No | `/apm/{repo}/...` |
 | `helm` | Yes | Yes | No | `/helm/{repo}/...` classic `index.yaml` (hosted derived index via `PUT /helm/{repo}/...` and proxy mirror with egress/digest/.prov verification & offline cache; no classic `helm push`); Helm OCI keeps riding `oci` (`/v2/`) |
+| `hf` | No | Yes | No | `/hf/{repo}/...` read-only hub dialect: the proxy of models resolves a revision against the upstream hub and pins the commit it resolves to; the seeded read-only hub is not a modality that can be created |
 
 APM Registry HTTP API v1 is an experimental hosted dialect. Its immutable ZIP packages use the existing CAS and are validated without executing their contents.
 
