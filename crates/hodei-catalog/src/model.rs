@@ -264,9 +264,14 @@ impl RepositoryFormat {
             // Conan serves the hosted one: the client publishes what it has created and
             // resolves what the remote stores. It also serves the proxy one: the
             // client resolves what the upstream holds and the service keeps
-            // what it downloaded, without publishing anything. The group needs
-            // a composed resolution proven, before it can be promised.
-            RepositoryFormat::Conan => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
+            // what it downloaded, without publishing anything. The group composes
+            // the members of the account: the member that declares a recipe
+            // revision owns it, with its packages and their revisions.
+            RepositoryFormat::Conan => &[
+                RepositoryMode::Hosted,
+                RepositoryMode::Proxy,
+                RepositoryMode::Group,
+            ],
             // Galaxy serves the hosted one: the client publishes with `collection
             // publish` and resolves with `collection install`/`verify`. It also
             // serves the proxy one: the client resolves a collection version
@@ -289,9 +294,14 @@ impl RepositoryFormat {
             // Helm serves the hosted one and the proxy one: the hosted
             // index is derived from the committed assets and the proxy
             // mirrors an upstream index.yaml with digest and .prov
-            // verification. The group needs a composed resolution proven,
-            // before it can be promised.
-            RepositoryFormat::Helm => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
+            // verification. The group composes both into one index whose
+            // chart versions each belong to one member, and it never
+            // publishes.
+            RepositoryFormat::Helm => &[
+                RepositoryMode::Hosted,
+                RepositoryMode::Proxy,
+                RepositoryMode::Group,
+            ],
             // APM serves the hosted one: the client publishes with the
             // PUT of the registry API and installs what the registry
             // stores. Neither proxy nor group is served: the upstream
@@ -360,7 +370,10 @@ impl RepositoryFormat {
             (RepositoryFormat::Terraform, RepositoryMode::Proxy) => {
                 "terraform-provider-network-mirror"
             }
-            (RepositoryFormat::Conan, RepositoryMode::Hosted | RepositoryMode::Proxy) => "conan-v2",
+            (
+                RepositoryFormat::Conan,
+                RepositoryMode::Hosted | RepositoryMode::Proxy | RepositoryMode::Group,
+            ) => "conan-v2",
             // The dialect is the collections API v3 in both modalities:
             // the proxy speaks the same v3 collections the hosted one
             // speaks. The legacy roles API is not served in any of them.
@@ -372,9 +385,10 @@ impl RepositoryFormat {
             // declarable answer above with the same name, as what is
             // experimental.
             (RepositoryFormat::Apm, RepositoryMode::Hosted) => "apm-registry",
-            (RepositoryFormat::Helm, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
-                "helm-classic-index"
-            }
+            (
+                RepositoryFormat::Helm,
+                RepositoryMode::Hosted | RepositoryMode::Proxy | RepositoryMode::Group,
+            ) => "helm-classic-index",
             // The hub's read dialect, spoken against an upstream: the
             // revision document and the resolve with relative redirects.
             (RepositoryFormat::Hf, RepositoryMode::Proxy) => "hf-hub-proxy",
@@ -1132,20 +1146,15 @@ mod tests {
             RepositoryFormat::Terraform.dialect_for(RepositoryMode::Group),
             "unsupported"
         );
+        // The classic chart repository speaks the same dialect in the three
+        // modalities it serves: the group composes the same index the
+        // hosted one derives and the proxy one mirrors.
         for &mode in RepositoryMode::all() {
-            if matches!(mode, RepositoryMode::Hosted | RepositoryMode::Proxy) {
-                assert_eq!(
-                    RepositoryFormat::Helm.dialect_for(mode),
-                    "helm-classic-index"
-                );
-                assert!(RepositoryFormat::Helm.supports(&mode));
-            } else {
-                assert_eq!(
-                    RepositoryFormat::Helm.dialect_for(mode),
-                    "helm-classic-unsupported"
-                );
-                assert!(!RepositoryFormat::Helm.supports(&mode));
-            }
+            assert_eq!(
+                RepositoryFormat::Helm.dialect_for(mode),
+                "helm-classic-index"
+            );
+            assert!(RepositoryFormat::Helm.supports(&mode));
             // The hf proxy is a modality of its own, and the seeded hub is
             // not: the dialect of the seeded one is the read-only hub, and
             // the group is not served at all.

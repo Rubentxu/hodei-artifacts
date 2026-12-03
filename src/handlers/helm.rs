@@ -48,8 +48,36 @@
 //!   chart's index digest;
 //! - unknown paths not announced by the mirrored index are refused (`404`)
 //!   without contacting the upstream or serving unindexed cache entries.
+//!
+//! # Group
+//!
+//! A **group** classic chart repository stores nothing: it is an ordered
+//! list of hosted and proxy chart repositories, and its `index.yaml` is the
+//! composition of what those members offer.
+//!
+//! - every chart version is owned by **one** member — the first in precedence
+//!   that offers it — and the URL the client downloads from names the chart,
+//!   its version, the bytes it is announced with and the version of the
+//!   group's configuration; the member that owns it is **not** in the URL, so
+//!   a repository the caller cannot read is never announced;
+//! - a member that offers the same version with **other bytes** is an
+//!   explicit conflict (`409`): a composition that silently chose would serve
+//!   bytes that no member is sure about;
+//! - a chart name a **hosted** repository of the account already holds is
+//!   reserved: no proxy member of the group resolves it, and the name stays
+//!   reserved even when the holder is a repository the caller cannot read —
+//!   the omission of a member never turns into a jump to a public upstream;
+//! - the group's own namespace reservation (`namespaces.reserved`) governs
+//!   the chart names the same way, and the hosted members are the internal
+//!   source the reservation does not touch;
+//! - a member that fails stops the composition: a partial document would
+//!   announce a catalog that is not the one the group serves;
+//! - the provenance file is served beside the chart it signs, from the same
+//!   member, and the bytes it carries are the bytes the index announced;
+//! - a group **never publishes**: the write gate answers `405` to an
+//!   authorized caller and `403` to an unauthorized one.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use axum::{
     body::Body,
@@ -230,7 +258,28 @@ pub async fn handle(
 
     let reading = method == Method::GET || method == Method::HEAD;
     let writing = method == Method::PUT;
-    let outcome = if rest == INDEX_PATH && reading {
+    let outcome = if repository.mode == RepositoryMode::Group && reading {
+        if rest == INDEX_PATH {
+            read_group_index(
+                &state,
+                &context,
+                &repository,
+                method == Method::HEAD,
+                &correlation,
+            )
+            .await
+        } else {
+            read_group_asset(
+                &state,
+                &context,
+                &repository,
+                &rest,
+                method == Method::HEAD,
+                &correlation,
+            )
+            .await
+        }
+    } else if rest == INDEX_PATH && reading {
         if repository.mode == RepositoryMode::Proxy {
             read_proxy_index(
                 &state,
@@ -469,6 +518,601 @@ async fn the_index_entries(
     Ok(entries)
 }
 
+// ---------------------------------------------------------------------------
+// Reads (group): the composition of what the members offer
+// ---------------------------------------------------------------------------
+
+/// A chart the group serves, and the member that owns it.
+#[derive(Clone, Debug)]
+struct GroupChart {
+    /// The name of the chart.
+    name: String,
+    /// The version of the chart.
+    version: String,
+    /// The `sha256` of the archive bytes, lowercase hex.
+    digest: String,
+    /// The path of the archive inside the owning member.
+    path: String,
+    /// The member that owns this chart version.
+    member: RepositoryDescriptor,
+    /// The metadata of the entry, as its owner announced it.
+    metadata: serde_yaml::Mapping,
+}
+
+/// The chart names the hosted repositories of the account hold.
+///
+/// That the name is held is a fact of the account — what an upstream must
+/// never impersonate, whoever asks. Who holds it is **not**: a holder the
+/// principal cannot read is invisible to the answer, which is then
+/// indistinguishable from a chart nobody has.
+#[derive(Default)]
+struct Holdings {
+    /// The holder of every held name, when the principal may read it.
+    holders: HashMap<String, Option<String>>,
+}
+
+impl Holdings {
+    /// Whether the account holds this chart name.
+    fn holds(&self, name: &str) -> bool {
+        self.holders.contains_key(name)
+    }
+}
+
+/// The chart names a hosted repository of the account holds.
+///
+/// A chart that a **hosted** helm repository of the same account already
+/// knows is reserved: no proxy member of a group resolves it, neither live
+/// nor from the cache. An upstream that answered for a name the hosted one
+/// already published would be an impersonation.
+///
+/// Cedar decides whether the holder may be **named**: the walk discovers
+/// every holder of the account, and a repository the principal cannot read
+/// still reserves the name — but the answer never says it exists.
+async fn the_hosted_holdings(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+) -> Result<Holdings, Failure> {
+    let search = state
+        .catalog_search
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let reader = state
+        .catalog_reader
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let account = context.account().as_str();
+    let repositories = search
+        .repositories(account)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    let mut holders: HashMap<String, Option<String>> = HashMap::new();
+    for repository in repositories {
+        if repository.format != RepositoryFormat::Helm || repository.mode != RepositoryMode::Hosted
+        {
+            continue;
+        }
+        let records = reader
+            .assets_under(account, &repository.repo_key, "")
+            .await
+            .map_err(|error| Failure::from(the_publication_error(&error)))?;
+        // The name a chart is known by is the one its own archive carried at
+        // publication: the coordinates the catalog committed.
+        let held: Vec<(String, String)> = records
+            .iter()
+            .filter(|record| is_chart_archive(&record.asset_path))
+            .map(|record| {
+                (
+                    record.coordinates.package_name.clone(),
+                    record.digest.value.to_lowercase(),
+                )
+            })
+            .collect();
+        if held.is_empty() {
+            continue;
+        }
+        let readable =
+            super::raw_group::can_read(state, context, &repository).map_err(Failure::from)?;
+        let admitted = the_admitted_digests(state, account, &repository).await?;
+        // Everything the holder has under this name is hidden by the trust
+        // channel: it reserves, and says nothing.
+        let visible = readable
+            && held.iter().any(|(_, digest)| match &admitted {
+                None => true,
+                Some(allowed) => allowed.contains(digest),
+            });
+        for (name, _) in held {
+            let holder = holders.entry(name).or_insert(None);
+            if visible && holder.is_none() {
+                *holder = Some(repository.repo_key.clone());
+            }
+        }
+    }
+    Ok(Holdings { holders })
+}
+
+/// The digests the trusted channel of a repository lets be served.
+///
+/// `None` is an open channel: whatever the repository holds is served.
+async fn the_admitted_digests(
+    state: &AppState,
+    account: &str,
+    repository: &RepositoryDescriptor,
+) -> Result<Option<HashSet<String>>, Failure> {
+    crate::trust::servable(state, account, repository)
+        .await
+        .map_err(|error| Failure::from(the_admission_error(error)))
+}
+
+/// The charts a member offers, with the metadata the client will read.
+async fn the_member_charts(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    member: &RepositoryDescriptor,
+    correlation: &str,
+) -> Result<Vec<GroupChart>, Failure> {
+    match member.mode {
+        RepositoryMode::Hosted => {
+            let entries = the_index_entries(state, context, member).await?;
+            Ok(entries
+                .into_iter()
+                .map(|entry| {
+                    let metadata = the_entry_metadata(&entry);
+                    GroupChart {
+                        name: entry.name,
+                        version: entry.version,
+                        digest: entry.digest,
+                        path: entry.url,
+                        member: member.clone(),
+                        metadata,
+                    }
+                })
+                .collect())
+        }
+        RepositoryMode::Proxy => {
+            let loaded = load_proxy_index(state, context, member, correlation).await?;
+            Ok(the_mirrored_charts(&loaded.mirrored, member))
+        }
+        _ => Err(RawApiError::Unavailable.into()),
+    }
+}
+
+/// The metadata of an index entry, as the document the client reads it.
+fn the_entry_metadata(entry: &IndexEntry) -> serde_yaml::Mapping {
+    use serde_yaml::Value as Yaml;
+    let mut item = serde_yaml::Mapping::new();
+    item.insert(Yaml::from("name"), Yaml::from(entry.name.clone()));
+    item.insert(Yaml::from("version"), Yaml::from(entry.version.clone()));
+    item.insert(
+        Yaml::from("description"),
+        entry
+            .description
+            .clone()
+            .map(Yaml::from)
+            .unwrap_or(Yaml::Null),
+    );
+    item.insert(
+        Yaml::from("apiVersion"),
+        Yaml::from(entry.api_version.clone()),
+    );
+    item.insert(
+        Yaml::from("appVersion"),
+        entry
+            .app_version
+            .clone()
+            .map(Yaml::from)
+            .unwrap_or(Yaml::Null),
+    );
+    item.insert(
+        Yaml::from("created"),
+        Yaml::from(
+            entry
+                .created
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ),
+    );
+    item.insert(Yaml::from("digest"), Yaml::from(entry.digest.clone()));
+    item
+}
+
+/// The charts a mirrored upstream index offers, with its own metadata.
+fn the_mirrored_charts(mirrored: &MirroredIndex, member: &RepositoryDescriptor) -> Vec<GroupChart> {
+    use serde_yaml::Value as Yaml;
+    let mut charts = Vec::new();
+    let Some(entries) = mirrored
+        .document
+        .get(Yaml::from("entries"))
+        .and_then(Yaml::as_mapping)
+    else {
+        return charts;
+    };
+    for versions in entries.values() {
+        let Some(versions) = versions.as_sequence() else {
+            continue;
+        };
+        for version in versions {
+            let Some(metadata) = version.as_mapping() else {
+                continue;
+            };
+            let Some(name) = metadata.get(Yaml::from("name")).and_then(Yaml::as_str) else {
+                continue;
+            };
+            let Some(chart_version) = metadata.get(Yaml::from("version")).and_then(Yaml::as_str)
+            else {
+                continue;
+            };
+            let Some(digest) = metadata
+                .get(Yaml::from("digest"))
+                .and_then(Yaml::as_str)
+                .and_then(normalize_index_digest)
+            else {
+                continue;
+            };
+            let Some(path) = metadata
+                .get(Yaml::from("urls"))
+                .and_then(Yaml::as_sequence)
+                .and_then(|urls| urls.first())
+                .and_then(Yaml::as_str)
+            else {
+                continue;
+            };
+            charts.push(GroupChart {
+                name: name.to_string(),
+                version: chart_version.to_string(),
+                digest,
+                path: path.to_string(),
+                member: member.clone(),
+                metadata: metadata.clone(),
+            });
+        }
+    }
+    charts
+}
+
+/// Composes the charts of the members: one origin per chart version.
+///
+/// The first member in precedence that offers a chart version owns it. A
+/// later member that offers the same version with **the same bytes** adds
+/// nothing — one origin, one set of bytes — and a later member that offers
+/// it with other bytes is an explicit conflict: a composition that silently
+/// chose would serve bytes that no member is sure about.
+fn compose_group_charts(charts: Vec<GroupChart>) -> Result<Vec<GroupChart>, Failure> {
+    let mut owners: BTreeMap<(String, String), usize> = BTreeMap::new();
+    let mut composed: Vec<GroupChart> = Vec::with_capacity(charts.len());
+    for chart in charts {
+        let identity = (chart.name.clone(), chart.version.clone());
+        match owners.get(&identity) {
+            Some(&index) => {
+                let owner = &composed[index];
+                if owner.digest != chart.digest {
+                    return Err(Failure::plain(
+                        StatusCode::CONFLICT,
+                        format!(
+                            "the chart {} {} has two sources with different bytes: {} and {}",
+                            chart.name, chart.version, owner.member.repo_key, chart.member.repo_key
+                        ),
+                    ));
+                }
+            }
+            None => {
+                owners.insert(identity, composed.len());
+                composed.push(chart);
+            }
+        }
+    }
+    Ok(composed)
+}
+
+/// Whether a name can be a segment of the URLs the group hands out.
+///
+/// The group names the charts it serves in the URL the client downloads
+/// from, and a name that cannot be a path segment cannot be named there.
+fn is_chart_identity(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && valid_asset_path(name)
+}
+
+/// The charts the group serves: what its members offer, composed.
+///
+/// The members are consulted in the order of the group's configuration. A
+/// member the principal cannot read is omitted without saying it exists,
+/// and what that member holds stays reserved: the omission never turns into
+/// a jump to a public upstream. A member that fails stops the composition:
+/// a partial document would announce a catalog that is not the one the
+/// group serves.
+async fn group_charts(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    group: &RepositoryDescriptor,
+    correlation: &str,
+) -> Result<Vec<GroupChart>, Failure> {
+    crate::resolution::the_decision(state, context, crate::actions::download_asset(), group)?;
+    let leaves = super::raw_group::the_leaves(state, context, group).await?;
+    let holdings = the_hosted_holdings(state, context).await?;
+    let policy = crate::resolution::the_namespace_policy(&group.config)?;
+    let mut candidates: Vec<GroupChart> = Vec::new();
+    let mut trail: Vec<(String, super::raw_group::Step)> = Vec::new();
+    for member in leaves {
+        super::raw_group::global_only(&member)?;
+        let charts = the_member_charts(state, context, &member, correlation).await?;
+        let mut offered = 0usize;
+        for chart in charts {
+            if !is_chart_identity(&chart.name) || !is_chart_identity(&chart.version) {
+                tracing::warn!(
+                    target: "hodei_artifacts::helm_group",
+                    member = %member.repo_key,
+                    chart = %chart.name,
+                    "a chart the group cannot name is not served by the group"
+                );
+                continue;
+            }
+            if member.mode == RepositoryMode::Proxy {
+                // What a hosted repository of the account already published
+                // is never asked of an upstream: the reservation outranks
+                // the precedence of every proxy member, readable holder or
+                // not.
+                if holdings.holds(&chart.name) {
+                    continue;
+                }
+                // The group's own reservation: a reserved chart name is not
+                // served from any public upstream of the group, and a down
+                // upstream does not turn it into a fallback.
+                if let Some(policy) = policy.as_ref()
+                    && policy
+                        .judge(RepositoryFormat::Helm, &chart.name)
+                        .is_reserved()
+                {
+                    continue;
+                }
+            }
+            offered = offered.saturating_add(1);
+            candidates.push(chart);
+        }
+        trail.push((
+            member.repo_key.clone(),
+            if offered == 0 {
+                super::raw_group::Step::Miss
+            } else {
+                super::raw_group::Step::Hit
+            },
+        ));
+    }
+    let composed = compose_group_charts(candidates)?;
+    super::raw_group::record_resolution(
+        state,
+        context,
+        group,
+        INDEX_PATH,
+        &super::raw_group::trail_text(&trail),
+        !composed.is_empty(),
+        correlation,
+    );
+    Ok(composed)
+}
+
+/// The URL of a chart of the group.
+///
+/// The URL names the chart, its version and the bytes it is announced with,
+/// and the version of the group's configuration: the URL of a snapshot that
+/// is no longer the one in force is not the URL of anything the group
+/// serves now.
+fn group_chart_url(group: &RepositoryDescriptor, chart: &GroupChart) -> String {
+    format!(
+        "_group/{}/{}/{}/{}/{}",
+        group.config.version,
+        chart.name,
+        chart.version,
+        chart.digest,
+        the_file_of(&chart.path)
+    )
+}
+
+/// The name of the file a chart lives under, as the member holds it.
+///
+/// The classic client refuses a chart whose URL does not end in `.tgz`, so
+/// the URL of the group ends with the name the file has in its member.
+fn the_file_of(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// `GET /helm/{group}/index.yaml`: the index of the group, composed from
+/// what its members offer.
+///
+/// Every chart version is owned by one member — the first in precedence that
+/// offers it — and the URL the client downloads from names that owner
+/// without naming it: the member is not part of the URL, so a repository
+/// the caller cannot read is never announced.
+async fn read_group_index(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    group: &RepositoryDescriptor,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    use serde_yaml::Value as Yaml;
+    let charts = group_charts(state, context, group, correlation).await?;
+    let mut by_name: BTreeMap<String, Vec<GroupChart>> = BTreeMap::new();
+    for chart in charts {
+        by_name.entry(chart.name.clone()).or_default().push(chart);
+    }
+    let mut entries = serde_yaml::Mapping::new();
+    for (name, mut versions) in by_name {
+        // Newest first, the order the classic client expects: the first
+        // entry of a chart is its latest version.
+        versions.sort_by(|left, right| compare_versions(&left.version, &right.version).reverse());
+        let mut list = Vec::with_capacity(versions.len());
+        for chart in versions {
+            let mut metadata = chart.metadata.clone();
+            metadata.insert(Yaml::from("name"), Yaml::from(name.clone()));
+            metadata.insert(Yaml::from("version"), Yaml::from(chart.version.clone()));
+            metadata.insert(Yaml::from("digest"), Yaml::from(chart.digest.clone()));
+            metadata.insert(
+                Yaml::from("urls"),
+                Yaml::Sequence(vec![Yaml::from(group_chart_url(group, &chart))]),
+            );
+            list.push(Yaml::Mapping(metadata));
+        }
+        entries.insert(Yaml::from(name), Yaml::Sequence(list));
+    }
+    let mut document = serde_yaml::Mapping::new();
+    document.insert(Yaml::from("apiVersion"), Yaml::from("v1"));
+    document.insert(Yaml::from("entries"), Yaml::Mapping(entries));
+    document.insert(
+        Yaml::from("generated"),
+        Yaml::from(chrono::Utc::now().to_rfc3339()),
+    );
+    let body =
+        serde_yaml::to_string(&Yaml::Mapping(document)).map_err(|_| RawApiError::Unavailable)?;
+    let length = body.len();
+    let etag = conditional::the_etag(&ContentDigest::of_bytes(body.as_bytes()));
+    let mut response = body_response(
+        StatusCode::OK,
+        if head { Vec::new() } else { body.into_bytes() },
+        "application/x-yaml",
+        &etag,
+        correlation,
+    );
+    if head && let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    Ok(response)
+}
+
+/// The chart a URL of the group names.
+struct GroupTarget {
+    /// The version of the group's configuration the URL was built with.
+    snapshot: String,
+    /// The name of the chart.
+    name: String,
+    /// The version of the chart.
+    version: String,
+    /// The digest the URL announces.
+    digest: String,
+    /// The name of the file the chart is served under.
+    file: String,
+}
+
+/// The chart a URL of the group names, when it names one.
+fn parse_group_target(path: &str) -> Option<GroupTarget> {
+    let rest = path.strip_prefix("_group/")?;
+    let mut parts = rest.split('/');
+    let snapshot = parts.next()?;
+    let name = parts.next()?;
+    let version = parts.next()?;
+    let digest = parts.next()?;
+    let file = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(GroupTarget {
+        snapshot: snapshot.to_string(),
+        name: name.to_string(),
+        version: version.to_string(),
+        digest: digest.to_string(),
+        file: file.to_string(),
+    })
+}
+
+/// `GET /helm/{group}/{url}`: the chart archive or its provenance file, at
+/// the URL the index of the group named.
+///
+/// The bytes served are the bytes the member that owns the chart version
+/// holds, and the provenance is served beside them from the same member:
+/// the two are two views of the same committed bytes, as they are in the
+/// hosted and in the proxy surface.
+async fn read_group_asset(
+    state: &AppState,
+    context: &hodei_authz::VerifiedContext,
+    group: &RepositoryDescriptor,
+    path: &str,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let (chart_path, provenance) = path
+        .strip_suffix(".prov")
+        .map_or((path, false), |chart| (chart, true));
+    let Some(target) = parse_group_target(chart_path) else {
+        return Err(RawApiError::NotFound.into());
+    };
+    // The URL of a snapshot that is no longer the one in force is not
+    // served: what it named is not what the group serves now.
+    if target.snapshot != group.config.version.to_string() {
+        return Err(RawApiError::NotFound.into());
+    }
+    let charts = group_charts(state, context, group, correlation).await?;
+    let chart = charts
+        .iter()
+        .find(|chart| chart.name == target.name && chart.version == target.version)
+        .ok_or(RawApiError::NotFound)?;
+    // The bytes the URL announces are the bytes the group serves: a digest
+    // that is not the one in force is not the chart of that URL.
+    if chart.digest != target.digest {
+        return Err(RawApiError::NotFound.into());
+    }
+    // The file the URL names is the file the member holds it under.
+    if the_file_of(&chart.path) != target.file {
+        return Err(RawApiError::NotFound.into());
+    }
+    let member_path = if provenance {
+        format!("{}.prov", chart.path)
+    } else {
+        chart.path.clone()
+    };
+    let response = match chart.member.mode {
+        RepositoryMode::Hosted => {
+            read_asset(
+                state,
+                context,
+                &chart.member,
+                &member_path,
+                false,
+                correlation,
+            )
+            .await?
+        }
+        RepositoryMode::Proxy => {
+            read_proxy_asset(
+                state,
+                context,
+                &chart.member,
+                &member_path,
+                false,
+                correlation,
+            )
+            .await?
+        }
+        _ => return Err(RawApiError::Unavailable.into()),
+    };
+    let (parts, body) = response.into_parts();
+    let bytes = axum::body::to_bytes(body, state.max_body_size.saturating_add(1024 * 1024))
+        .await
+        .map_err(|_| RawApiError::PayloadTooLarge)?;
+    // The provenance signs the chart it is served beside: the bytes the
+    // client verifies are the bytes the index announced.
+    let valid = if provenance {
+        let file = chart.path.rsplit('/').next().unwrap_or_default();
+        the_prov_checksum(&bytes, file).as_deref() == Some(chart.digest.as_str())
+    } else {
+        ContentDigest::of_bytes(&bytes).value == chart.digest
+    };
+    if !valid {
+        return Err(Failure::plain(
+            StatusCode::BAD_GATEWAY,
+            "the group content no longer matches its index",
+        ));
+    }
+    let length = bytes.len();
+    let mut response = Response::from_parts(
+        parts,
+        if head {
+            Body::empty()
+        } else {
+            Body::from(bytes)
+        },
+    );
+    if head && let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    Ok(response)
+}
 // ---------------------------------------------------------------------------
 // Reads (proxy): mirror of upstream index.yaml and charts
 // ---------------------------------------------------------------------------
@@ -1872,6 +2516,93 @@ fn the_declared_digest(
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    fn group_test_repository(key: &str, mode: RepositoryMode) -> RepositoryDescriptor {
+        RepositoryDescriptor {
+            hrn: hodei_catalog::repository_hrn("hodei", "artifacts", "local", "account", key),
+            account: "account".into(),
+            repo_key: key.into(),
+            format: RepositoryFormat::Helm,
+            mode,
+            config: hodei_catalog::RepositoryConfig::new(hodei_catalog::DigestScope::Global),
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    fn group_test_chart(member: &str, name: &str, version: &str, digest: &str) -> GroupChart {
+        GroupChart {
+            name: name.into(),
+            version: version.into(),
+            digest: digest.into(),
+            path: format!("charts/{name}-{version}.tgz"),
+            member: group_test_repository(member, RepositoryMode::Hosted),
+            metadata: serde_yaml::Mapping::new(),
+        }
+    }
+
+    /// A chart version belongs to one member: the first in precedence that
+    /// offers it. The same bytes offered twice are one origin, and other
+    /// bytes under the same identity are an explicit conflict.
+    #[test]
+    fn a_chart_version_is_owned_by_the_first_member_that_offers_it() {
+        let first = group_test_chart("hosted", "internal", "1.0.0", &"a".repeat(64));
+        let second = group_test_chart("proxy", "external", "2.0.0", &"b".repeat(64));
+        let group = group_test_repository("group", RepositoryMode::Group);
+        let charts = compose_group_charts(vec![first.clone(), second.clone()]).unwrap();
+        assert_eq!(charts.len(), 2);
+        assert_eq!(charts[0].member.repo_key, "hosted");
+        assert_eq!(charts[1].member.repo_key, "proxy");
+        // The same bytes under the same identity: one origin, the first
+        // member in precedence.
+        let mut echo = first.clone();
+        echo.member = second.member.clone();
+        let composed = compose_group_charts(vec![first.clone(), echo]).unwrap();
+        assert_eq!(composed.len(), 1);
+        assert_eq!(composed[0].member.repo_key, "hosted");
+        // Other bytes under the same identity: an explicit conflict, never a
+        // silent choice.
+        let mut conflicting = first.clone();
+        conflicting.member = second.member.clone();
+        conflicting.digest = "c".repeat(64);
+        assert!(matches!(
+            compose_group_charts(vec![first.clone(), conflicting]),
+            Err(Failure::Plain(StatusCode::CONFLICT, _))
+        ));
+        assert!(group_chart_url(&group, &charts[0]).contains(&first.digest));
+    }
+
+    /// The URL of a chart names the snapshot it was composed in and the
+    /// bytes it is announced with, and it never names the member that owns
+    /// it: a repository the caller cannot read is not announced.
+    #[test]
+    fn the_url_of_a_chart_names_the_snapshot_and_the_bytes() {
+        let mut group = group_test_repository("group", RepositoryMode::Group);
+        let mut chart = group_test_chart("source", "demo", "1.0.0", &"a".repeat(64));
+        let initial = group_chart_url(&group, &chart);
+        assert!(!initial.contains("source"), "the member is not in the URL");
+        group.config.version += 1;
+        assert_ne!(initial, group_chart_url(&group, &chart));
+        group.config.version -= 1;
+        chart.digest = "b".repeat(64);
+        assert_ne!(initial, group_chart_url(&group, &chart));
+    }
+
+    /// The URL of the group names the chart it serves, and nothing else: a
+    /// path that is not one of them is not served.
+    #[test]
+    fn only_the_urls_of_the_group_name_a_chart() {
+        let target =
+            parse_group_target("_group/3/demo/1.0.0/abcdef/demo-1.0.0.tgz").expect("a group URL");
+        assert_eq!(target.snapshot, "3");
+        assert_eq!(target.name, "demo");
+        assert_eq!(target.version, "1.0.0");
+        assert_eq!(target.digest, "abcdef");
+        assert_eq!(target.file, "demo-1.0.0.tgz");
+        assert!(parse_group_target("charts/demo-1.0.0.tgz").is_none());
+        assert!(parse_group_target("_group/3/demo/1.0.0/abcdef/demo-1.0.0.tgz/extra").is_none());
+        assert!(parse_group_target("_group/3/demo/1.0.0").is_none());
+    }
 
     /// How many padding bytes a record's data carries, for the fixtures.
     fn the_padding(size: usize) -> usize {

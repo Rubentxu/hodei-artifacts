@@ -551,7 +551,7 @@ no un simulacro.
   que la firma servida abre con la clave publicada y que ningún cliente
   que la exige instala con otra clave.
 
-## CONAN — repositorios Conan 2 hosted y proxy
+## CONAN — repositorios Conan 2 hosted, proxy y group
 
 ### 1. Qué afirma este contrato
 
@@ -617,12 +617,47 @@ configuración del upstream están en
   caché del proxy, que un upstream que cambia los bytes de una revisión no
   los sirve (queda en quaiumbra, `502`), que una revisión que el upstream no
   tiene responde `404` y que un `PUT` contra el proxy responde `405`.
+- El caso **group** de `tests/hsp375_conan_group.rs` (HSP-375): el mismo
+  cliente real resuelve por un **único remote** una receta de la cuenta (el
+  miembro hosted) y su dependencia externa (el miembro proxy, cuyo upstream
+  es un remote de Conan 2 de laboratorio que la propia suite sirve); se
+  comprueba que los dos binarios bajados son los de cada miembro y que el
+  upstream recibió las peticiones del proxy; el **lockfile** creado contra
+  el group (`conan lock create`) lleva la `rrev` que el miembro dueño
+  declara en cada receta, y el install con ese lockfile vuelve a resolver
+  esas mismas revisiones. El caso de protocolo comprueba
+  que el listado del group es el del miembro dueño de una referencia
+  reservada y que el upstream no se consulta para ella, que los bytes de
+  cada revisión son los de su miembro, que dos miembros que declaran la
+  misma revisión con ficheros distintos se responden con `409`, que un `PUT`
+  contra el group responde `405` y que un miembro caído hace que el group
+  conteste un error en vez de lo de otro miembro.
+
+Un repositorio `conan` en modalidad **group** (HSP-375) compone los miembros
+de la cuenta detrás de un solo remote: la regla de lectura es la **identidad
+de la revisión**, y una `rrev` pertenece al **primer miembro que la
+declara** —su receta, sus `package_id`, sus `prev` y sus bytes—, de modo que
+un `rrev` de un miembro nunca se compone con un `prev` de otro. El listado de
+una referencia es la unión de lo que declaran los miembros y el `latest` es
+la revisión más reciente de esa unión. El group **no publica** (un `PUT`
+contra él es un `405`), **no ejecuta recetas**, **no deja que un upstream
+impersone a la cuenta** (una referencia que un repositorio hosted de la
+cuenta tiene es reservada: los miembros proxy no aportan nada para ella y el
+upstream ni se consulta) y **no falla abierto** (un miembro que falla detiene
+la resolución: la respuesta no puede depender de la salud de los miembros).
+Dos miembros que declaran la misma revisión con ficheros distintos son una
+colisión de identidad: el group contesta `409` en lugar de elegir uno. El
+uso y el alcance están en
+[`docs/community/conan-group.md`](../docs/community/conan-group.md).
 
 ### 3. Lo que este contrato NO promete
 
-- **No hay group para conan.** La resolución compuesta de un group necesita
-  su dialecto validado con cliente real antes de poder declararse. La
-  modalidad hosted y la proxy están probadas y declaradas.
+- **El group no consulta a ConanCenter**: el upstream es el que cada miembro
+  proxy declare.
+- **La identidad de una revisión se contrasta con su instantánea de
+  ficheros** (nombres y tamaños, lo que el dialecto declara): dos miembros
+  que declaran la misma revisión con los mismos ficheros y distinto
+  contenido no se distinguen por esa vía.
 - **No se sirve `DELETE`** (el `conan remove` contra el remote): la
   superficie hosted mínima no borra revisiones.
 - **La deduplicación `checksum_deploy` no se anuncia.** El ping declara

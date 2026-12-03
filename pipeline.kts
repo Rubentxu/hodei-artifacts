@@ -429,6 +429,10 @@ pipeline {
                         // `helm` real resuelve contra el upstream y otra vez
                         // desde la cache).
                         "--test hsp365_helm_proxy",
+                        // HSP-374: el grupo clasico de Helm (el `helm` real
+                        // lee el indice compuesto de un miembro hosted y otro
+                        // proxy, y el grupo nunca publica).
+                        "--test hsp374_helm_group",
                         // HSP-367: el proxy de collections de Galaxy (la
                         // redireccion firmada se sigue aqui y nunca se le
                         // entrega al cliente).
@@ -509,6 +513,11 @@ pipeline {
                         "--test hsp122_yum_e2e",
                         "--test hsp158_terraform_modules_client",
                         "--test hsp159_conan_client",
+                        // HSP-375: el grupo de Conan 2 (el cliente `conan` real
+                        // resuelve una receta propia y una externa por un solo
+                        // remote, y cada revision viene del miembro que la
+                        // posee).
+                        "--test hsp375_conan_group",
                         "--test hsp217_galaxy_client",
                         "--test hsp232_go_group",
                         "--test hsp235_rpm_proxy",

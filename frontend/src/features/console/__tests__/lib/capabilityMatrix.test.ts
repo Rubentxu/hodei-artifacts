@@ -190,14 +190,14 @@ describe('filterCapabilityCells', () => {
         ],
       },
       {
-        name: 'helm',
+        name: 'hf',
         operations: [
           operation({
             mode: 'hosted',
             declarable: false,
             served: false,
             accreditation: 'not_supported',
-            dialect: 'helm-classic-unsupported',
+            dialect: 'hf-hub-seeded-readonly',
           }),
         ],
       },
@@ -244,7 +244,7 @@ describe('filterCapabilityCells', () => {
       mode: 'hosted',
       state: 'unsupported',
     });
-    expect(unsupportedHosted.map(cell => cell.format)).toEqual(['helm']);
+    expect(unsupportedHosted.map(cell => cell.format)).toEqual(['hf']);
   });
 
   it('counts each state exactly once', () => {

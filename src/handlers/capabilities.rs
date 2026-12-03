@@ -691,9 +691,9 @@ mod tests {
             Some("https://artifacts.example.com")
         );
 
-        // Classic helm is offered as creatable in `formats` in its hosted and
-        // proxy modalities, and hf is offered in its proxy modality; the
-        // seeded hub of hf is not a creatable modality.
+        // Classic helm is offered as creatable in `formats` in its hosted,
+        // proxy and group modalities, and hf is offered in its proxy
+        // modality; the seeded hub of hf is not a creatable modality.
         assert!(
             caps.formats
                 .iter()
@@ -702,17 +702,18 @@ mod tests {
         assert!(
             caps.formats
                 .iter()
-                .all(|f| f.name != "helm" || f.modes == ["hosted", "proxy"])
+                .all(|f| f.name != "helm" || f.modes == ["hosted", "proxy", "group"])
         );
 
-        // The classic helm hosted and proxy cells speak the helm-classic-index
-        // dialect; group stays refused.
+        // The classic helm hosted, proxy and group cells speak the
+        // helm-classic-index dialect: the group composes the same index the
+        // hosted one derives and the proxy one mirrors.
         let helm = caps
             .formats
             .iter()
             .find(|f| f.name == "helm")
             .expect("helm served");
-        assert_eq!(helm.modes, vec!["hosted", "proxy"]);
+        assert_eq!(helm.modes, vec!["hosted", "proxy", "group"]);
         let helm_hosted = helm
             .operations
             .iter()
@@ -728,6 +729,13 @@ mod tests {
         assert!(helm_proxy.declarable && helm_proxy.served);
         assert_eq!(helm_proxy.dialect, "helm-classic-index");
         assert_eq!(helm_proxy.requires, vec!["proxy"]);
+        let helm_group = helm
+            .operations
+            .iter()
+            .find(|op| op.mode == "group")
+            .expect("helm group");
+        assert!(helm_group.declarable && helm_group.served);
+        assert_eq!(helm_group.dialect, "helm-classic-index");
 
         // `declared_formats` still accounts for the refused modalities honestly.
         let helm_declared = caps
@@ -736,7 +744,7 @@ mod tests {
             .find(|f| f.name == "helm")
             .expect("helm declared");
         assert!(helm_declared.operations.iter().all(|op| {
-            if matches!(op.mode, "hosted" | "proxy") {
+            if matches!(op.mode, "hosted" | "proxy" | "group") {
                 op.declarable && op.served
             } else {
                 !op.declarable && !op.served && op.dialect == "helm-classic-unsupported"

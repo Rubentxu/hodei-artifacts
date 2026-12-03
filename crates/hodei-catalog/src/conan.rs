@@ -328,6 +328,170 @@ impl Route {
     }
 }
 
+impl Route {
+    /// The reference that the route names, when it names one.
+    ///
+    /// The routes that do not name a reference —the ping, the
+    /// authentication and the search— answer `None`: a group composes
+    /// references, and a route without one has nothing to compose.
+    pub fn the_reference(&self) -> Option<&RecipeRef> {
+        match self {
+            Route::RecipeLatest(reference)
+            | Route::RecipeRevisions(reference)
+            | Route::RecipeSnapshot(reference, _)
+            | Route::RecipeFile(reference, _, _)
+            | Route::PackageIds(reference, _)
+            | Route::PackageSearch(reference, _)
+            | Route::PackageLatest(reference, _, _)
+            | Route::PackageRevisions(reference, _, _)
+            | Route::PackageSnapshot(reference, _, _, _)
+            | Route::PackageFile(reference, _, _, _, _) => Some(reference),
+            Route::Ping | Route::Authenticate | Route::CheckCredentials | Route::Search => None,
+        }
+    }
+
+    /// The recipe revision that the route names, when it names one.
+    ///
+    /// The routes that answer with the latest revision do not name it:
+    /// the client asks for it and the group is the one that decides.
+    pub fn the_revision(&self) -> Option<&str> {
+        match self {
+            Route::RecipeSnapshot(_, revision)
+            | Route::RecipeFile(_, revision, _)
+            | Route::PackageIds(_, revision)
+            | Route::PackageSearch(_, revision)
+            | Route::PackageLatest(_, revision, _)
+            | Route::PackageRevisions(_, revision, _)
+            | Route::PackageSnapshot(_, revision, _, _)
+            | Route::PackageFile(_, revision, _, _, _) => Some(revision),
+            Route::Ping
+            | Route::Authenticate
+            | Route::CheckCredentials
+            | Route::Search
+            | Route::RecipeLatest(_)
+            | Route::RecipeRevisions(_) => None,
+        }
+    }
+}
+
+/// The composition of the recipe revisions that the members of a group declare.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revisions {
+    /// The revisions of the group, ordered by the time of their first upload.
+    pub revisions: Vec<(String, DateTime<Utc>)>,
+    /// The member that owns each revision: the revision and the key of its
+    /// member.
+    pub owners: Vec<(String, String)>,
+    /// The revisions that more than one member declares.
+    pub contested: Vec<String>,
+}
+
+impl Revisions {
+    /// The member that owns a revision, if the group has it.
+    pub fn the_owner(&self, revision: &str) -> Option<&str> {
+        self.owners
+            .iter()
+            .find(|(known, _)| known == revision)
+            .map(|(_, owner)| owner.as_str())
+    }
+
+    /// Whether a revision is declared by more than one member.
+    pub fn the_contested(&self, revision: &str) -> bool {
+        self.contested.iter().any(|known| known == revision)
+    }
+}
+
+/// The revisions that a member of a group declares for a reference: the
+/// revision and the time of its first upload.
+pub type DeclaredRevisions = (String, DateTime<Utc>);
+
+/// What a member declares of a reference: its key and its revisions.
+pub type RevisionsOfMember<'a> = (&'a str, &'a [DeclaredRevisions]);
+
+/// Composes the revisions that the members of a group declare.
+///
+/// The members come in the order of precedence and **a revision belongs
+/// to the first member that declares it**: the recipe, its `package_id`s,
+/// its package revisions and their bytes are served by that member and by
+/// no other. A recipe revision of one member is never composed with the
+/// package revision of another.
+///
+/// A revision that two members declare is **contested**: its identity has
+/// to be checked before it is served, because two members that declare
+/// the same revision with different content are a collision of identity
+/// and not a revision.
+pub fn compose_revisions(contributions: &[RevisionsOfMember<'_>]) -> Revisions {
+    let mut composed = Revisions {
+        revisions: Vec::new(),
+        owners: Vec::new(),
+        contested: Vec::new(),
+    };
+    for (member, declared) in contributions {
+        for (revision, time) in declared.iter() {
+            match composed
+                .owners
+                .iter()
+                .find(|(known, _)| known == revision)
+                .map(|(_, owner)| owner.clone())
+            {
+                Some(owner) => {
+                    if owner != *member && !composed.contested.iter().any(|known| known == revision)
+                    {
+                        composed.contested.push(revision.clone());
+                    }
+                }
+                None => {
+                    composed
+                        .owners
+                        .push((revision.clone(), (*member).to_string()));
+                    composed.revisions.push((revision.clone(), *time));
+                }
+            }
+        }
+    }
+    composed.revisions.sort_by_key(|(_, time)| *time);
+    composed
+}
+
+/// The revisions that a document of the dialect declares.
+///
+/// A document that is not the one the dialect fixes is not read as one:
+/// the answer of a member that does not speak the dialect is a miss, not
+/// a revision.
+pub fn the_revisions_declared(document: &Value) -> Option<Vec<(String, DateTime<Utc>)>> {
+    let revisions = document.get("revisions")?.as_array()?;
+    let mut declared = Vec::with_capacity(revisions.len());
+    for revision in revisions {
+        let name = revision.get("revision")?.as_str()?;
+        let time = revision.get("time")?.as_str()?;
+        let time = DateTime::parse_from_rfc3339(time).ok()?.with_timezone(&Utc);
+        declared.push((name.to_string(), time));
+    }
+    Some(declared)
+}
+
+/// The files that a snapshot document declares.
+pub fn the_files_declared(document: &Value) -> Option<Vec<(String, u64)>> {
+    let files = document.get("files")?.as_object()?;
+    let mut declared = Vec::with_capacity(files.len());
+    for (name, file) in files {
+        let size = file.get("size")?.as_u64()?;
+        declared.push((name.clone(), size));
+    }
+    declared.sort();
+    Some(declared)
+}
+
+/// The reference that a rendered reference names.
+///
+/// The rendering is the one the client prints: `name/version@user/channel`.
+pub fn the_reference_of(text: &str) -> Option<RecipeRef> {
+    let (name_and_version, user_and_channel) = text.split_once('@')?;
+    let (name, version) = name_and_version.split_once('/')?;
+    let (user, channel) = user_and_channel.split_once('/')?;
+    the_ref(name, version, user, channel)
+}
+
 /// A component name of the conan protocol: recipe name, version,
 /// user, channel, revision, package id.
 ///
@@ -661,6 +825,11 @@ fn the_glob(text: &str, pattern: &str) -> bool {
 mod tests {
     use super::*;
 
+    /// A moment of the timeline of the revisions.
+    fn the_time(seconds: i64) -> DateTime<Utc> {
+        DateTime::from_timestamp(1_767_225_600 + seconds, 0).expect("a moment")
+    }
+
     fn the_ref() -> RecipeRef {
         RecipeRef {
             name: "hello".into(),
@@ -876,6 +1045,81 @@ mod tests {
         assert_eq!(the_query_of("q=%2A"), Some("*".to_string()));
         assert_eq!(the_query_of("ignorecase=False"), None);
         assert_eq!(the_query_of(""), None);
+    }
+
+    #[test]
+    fn a_revision_belongs_to_the_first_member_that_declares_it() {
+        let earlier = vec![
+            ("r1".to_string(), the_time(1)),
+            ("r2".to_string(), the_time(2)),
+        ];
+        let later = vec![
+            ("r2".to_string(), the_time(3)),
+            ("r3".to_string(), the_time(4)),
+        ];
+        let composed =
+            compose_revisions(&[("hosted", earlier.as_slice()), ("proxy", later.as_slice())]);
+        assert_eq!(
+            composed.the_owner("r2"),
+            Some("hosted"),
+            "the first member that declares a revision owns it"
+        );
+        assert_eq!(composed.the_owner("r3"), Some("proxy"));
+        assert_eq!(composed.the_owner("r4"), None);
+        // The listing is the union, ordered by the time of the revision.
+        assert_eq!(
+            composed
+                .revisions
+                .iter()
+                .map(|(revision, _)| revision.as_str())
+                .collect::<Vec<_>>(),
+            vec!["r1", "r2", "r3"]
+        );
+        // The revision that two members declare is contested: its identity
+        // has to be checked before it is served.
+        assert!(composed.the_contested("r2"));
+        assert!(!composed.the_contested("r1"));
+    }
+
+    #[test]
+    fn a_document_that_is_not_the_dialect_declares_nothing() {
+        let document = serde_json::json!({
+            "revisions": [{ "revision": "r1", "time": "2026-01-01T00:00:00Z" }],
+        });
+        assert_eq!(
+            the_revisions_declared(&document),
+            Some(vec![("r1".to_string(), the_time(0))])
+        );
+        assert_eq!(the_revisions_declared(&serde_json::json!({})), None);
+        assert_eq!(
+            the_revisions_declared(&serde_json::json!({ "revisions": [] })),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            the_revisions_declared(&serde_json::json!({
+                "revisions": [{ "revision": "r1" }],
+            })),
+            None,
+            "a revision without a time is not a revision of the dialect"
+        );
+        let snapshot = serde_json::json!({
+            "files": { "conanfile.py": { "size": 12 } },
+        });
+        assert_eq!(
+            the_files_declared(&snapshot),
+            Some(vec![("conanfile.py".to_string(), 12)])
+        );
+        assert_eq!(the_files_declared(&serde_json::json!({})), None);
+    }
+
+    #[test]
+    fn a_rendered_reference_names_the_reference() {
+        assert_eq!(
+            the_reference_of("hello/1.0.0@hodei/stable"),
+            Some(the_ref())
+        );
+        assert_eq!(the_reference_of("hello/1.0.0"), None);
+        assert_eq!(the_reference_of(""), None);
     }
 
     #[test]

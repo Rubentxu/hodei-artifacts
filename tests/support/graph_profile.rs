@@ -633,12 +633,14 @@ pub async fn seed_groups(tenant: &GraphTenant, groups: &[serde_json::Value]) {
         }
         config.config_settings = settings;
         let format = match group["format"].as_str() {
-            // The formats that serve the group modality: `apm` is not
-            // among them (it serves `hosted` only), so a group of `apm`
-            // would be a repository the registry does not serve.
-            Some(name @ ("npm" | "maven2" | "pypi" | "go" | "nuget" | "oci" | "rpm" | "cargo")) => {
-                format_of(Some(name))
-            }
+            // The fixture preserves the formats it is told to seed, including
+            // the ones that do not serve the group modality: a negative case
+            // seeds such a group directly and verifies that the service
+            // refuses it once the authorization has been decided.
+            Some(
+                name @ ("npm" | "maven2" | "pypi" | "go" | "nuget" | "oci" | "rpm" | "cargo"
+                | "conan" | "helm" | "apm"),
+            ) => format_of(Some(name)),
             _ => RepositoryFormat::Raw,
         };
         store
