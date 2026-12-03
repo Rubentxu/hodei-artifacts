@@ -64,6 +64,25 @@ pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
     } else {
         Router::new()
     };
+    // The packslip surface: the two signed lists a `mise` client reads.
+    //
+    // It is a surface of its own, and it does **not** depend on the raw
+    // content surface: the specification of the profile says that a client
+    // looks for the lists at the well-known paths of the host, and a
+    // deployment that publishes packslip releases and closes the raw
+    // surface would otherwise answer 404 to a client that is asking for
+    // the lists of a profile it does publish. The bundles and the artifacts
+    // the lists point at are assets of a raw repository, and the raw
+    // surface serves them.
+    //
+    // The surface only exists when the profile is enabled: a deployment
+    // that does not publish packslip releases has no such path, and the
+    // answer is the 404 of a path that is not there.
+    let packslip = if config.packslip.enabled {
+        packslip_routes(app_state.clone())
+    } else {
+        Router::new()
+    };
     // The OCI distribution pull surface (`/v2`), also a surface of its
     // own: the distribution protocol and the raw content surface serve
     // different clients, and neither is under the administrative API.
@@ -100,6 +119,8 @@ pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
         .nest("/api/v1", api)
         // The raw content surface.
         .merge(raw)
+        // The packslip surface, with the lists of the profile.
+        .merge(packslip)
         // The OCI distribution pull surface.
         .merge(oci)
         // Swagger UI - serve at /swagger-ui
@@ -419,6 +440,28 @@ fn oci_routes(app_state: AppState) -> Router {
         .route(
             crate::oci::token::TOKEN_PATH,
             axum::routing::get(crate::oci::token::token).post(crate::oci::token::token),
+        )
+        .with_state(app_state)
+}
+
+/// The routes of the packslip surface.
+///
+/// The two signed lists of the profile live at the well-known paths of the
+/// host, and not under `/repository`, because that is where the
+/// specification of the profile says a client looks for them.
+///
+/// The surface does not depend on the raw content surface: the lists are
+/// signed projections of what a raw repository holds, and a deployment that
+/// publishes them answers at these paths whatever the raw surface is doing.
+fn packslip_routes(app_state: AppState) -> Router {
+    Router::new()
+        .route(
+            "/.well-known/packslip.json",
+            axum::routing::get(crate::handlers::packslip::release_list),
+        )
+        .route(
+            "/.well-known/packslip/{*project}",
+            axum::routing::get(crate::handlers::packslip::approval_list),
         )
         .with_state(app_state)
 }

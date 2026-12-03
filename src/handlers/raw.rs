@@ -78,7 +78,7 @@ fn the_target(uri: &OriginalUri) -> Result<path::RawTarget, RawApiError> {
 /// empty, travels untouched: the authenticator answers it with a `401`,
 /// as it answers any credential it does not understand. Nothing here
 /// turns a broken credential into an absent one.
-fn the_compatible_headers(headers: &HeaderMap) -> HeaderMap {
+pub(crate) fn the_compatible_headers(headers: &HeaderMap) -> HeaderMap {
     let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())

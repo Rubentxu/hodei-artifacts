@@ -322,6 +322,15 @@ async fn bootstrap_graph_profile(
     // opened to give it an answer.
     let app_state = app_state.with_investigation_limits(config.investigation.clone());
     let app_state = crate::public_url_wiring::wire_public_url_and_signing(app_state, config)?;
+    // The packslip profile: the project the deployment publishes, the
+    // repository where its releases live, and the identities it signs the
+    // lists with. A configured key that cannot be read stops the boot: a
+    // surface that cannot sign what it promises is worse than one that is
+    // absent.
+    let app_state = app_state.with_packslip(
+        crate::packslip::Profile::from_config(&config.packslip)
+            .map_err(|error| BootstrapError::Initialization(format!("packslip: {error}")))?,
+    );
     let app_state = wire_graph_publishers(app_state, config, &graph).await?;
     let app_state = crate::risk_facts::wire_graph_risk_facts(app_state, config, &graph).await?;
     let app_state = crate::evidence_dgraph::wire_graph_evidence_reader(app_state, &graph).await?;

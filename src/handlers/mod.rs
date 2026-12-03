@@ -33,6 +33,7 @@ pub mod npm;
 pub mod nuget;
 pub mod oci;
 pub mod packages;
+pub mod packslip;
 pub mod passports;
 pub mod playground;
 pub mod policies;

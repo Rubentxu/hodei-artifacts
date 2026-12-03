@@ -654,6 +654,90 @@ impl PublicUrlConfig {
     }
 }
 
+/// The packslip profile: the signed releases Hodei serves.
+///
+/// The profile is written down at <https://packslip.dev/release/v1/> and it
+/// is what a `mise` client reads through its `packslip:` backend. Hodei is
+/// two things in it, and the two have two different identities:
+///
+/// - the **publisher** of a tool of its own, whose release list is signed
+///   with the publisher key;
+/// - a **stamper**, which approves the releases of other vendors with the
+///   stamper key.
+///
+/// The two keys are two different keys on purpose: an approval signed with
+/// the key of a publisher could be read as the signature of that
+/// publisher, and an approval must never be that.
+///
+/// The keys are named by **path**, and never written here: a key in a
+/// configuration file is a key in every copy of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackslipConfig {
+    /// Whether the deployment publishes packslip releases at all.
+    ///
+    /// Default: false. A deployment without it answers 404 at the
+    /// well-known paths of the profile.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The project Hodei publishes as its own tool: a host name, such as
+    /// `mytool.example.com`.
+    ///
+    /// It must be the host of the public address of the deployment: a
+    /// client reads the release list of a domain project at
+    /// `https://<host>/.well-known/packslip.json`, and a project whose host
+    /// is another one would be read from a place where the deployment does
+    /// not answer.
+    #[serde(default)]
+    pub project: String,
+    /// The hosted raw repository where the bundles and the artifacts live.
+    #[serde(default)]
+    pub repository: String,
+    /// The secret key Hodei signs its own release lists with.
+    #[serde(default)]
+    pub publisher_key_path: String,
+    /// The public key that goes with it.
+    #[serde(default)]
+    pub publisher_public_key_path: String,
+    /// The secret key Hodei signs its approval lists with.
+    #[serde(default)]
+    pub stamper_key_path: String,
+    /// The public key that goes with it.
+    #[serde(default)]
+    pub stamper_public_key_path: String,
+    /// The public keys of the vendors whose bundles Hodei verifies before it
+    /// approves them.
+    #[serde(default)]
+    pub vendor_public_key_paths: Vec<String>,
+    /// How long a signed list is valid, in seconds.
+    ///
+    /// Default: 86400 (a day). A consumer refuses a list that expired, and
+    /// the list is signed when it is served, so the lifetime is the window
+    /// in which a consumer that read it once may act on it.
+    #[serde(default = "the_default_packslip_list_ttl_secs")]
+    pub list_ttl_secs: u64,
+}
+
+impl Default for PackslipConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            project: String::new(),
+            repository: String::new(),
+            publisher_key_path: String::new(),
+            publisher_public_key_path: String::new(),
+            stamper_key_path: String::new(),
+            stamper_public_key_path: String::new(),
+            vendor_public_key_paths: Vec::new(),
+            list_ttl_secs: the_default_packslip_list_ttl_secs(),
+        }
+    }
+}
+
+fn the_default_packslip_list_ttl_secs() -> u64 {
+    86_400
+}
+
 /// The signing of short-lived URLs.
 ///
 /// Some clients download an archive without any credential (the Terraform
@@ -1291,6 +1375,11 @@ pub struct AppConfig {
     /// told about, and the proxies whose forwarded headers are believed.
     #[serde(default)]
     pub public_url: PublicUrlConfig,
+
+    /// The packslip profile: the signed releases Hodei publishes and the
+    /// approvals it signs.
+    #[serde(default)]
+    pub packslip: PackslipConfig,
 
     /// The authority of the graph: the Dgraph deployment this service
     /// reads and writes. It is the single authority of the metadata and it

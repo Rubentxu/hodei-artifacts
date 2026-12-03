@@ -338,6 +338,12 @@ pipeline {
                         // superficie corre sobre el cableado productivo del arranque.
                         "--test hsp314_p5_search_dgraph_it",
                         "--test hsp113_search_e2e",
+                        // HSP-378: el perfil Packslip (release/v1) con el cliente real `mise`
+                        // 2026.12.1 y la herramienta de referencia `packslip` 1.11.6: la lista de
+                        // releases firmada por el publisher, la lista de aprobacion firmada por
+                        // el stamper y el bundle firmado por el fabricante, con tres claves
+                        // reales y distintas, sobre Dgraph real.
+                        "--test hsp378_packslip_e2e",
                         // HSP-314 P2: the IAM and policy circuits over the graph profile,
                         // now that the Cedar schema has a Dgraph store.
                         "--test http_contract",

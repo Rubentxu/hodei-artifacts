@@ -466,6 +466,47 @@ Reglas de la escalera, todas ellas comprobadas al arrancar:
 deserializarla. La escalera va en el fichero de perfil; el resto de las claves
 de la tabla sí admiten variable de entorno.
 
+### 5.12 `[packslip]`
+
+La sección `[packslip]` activa el **perfil Packslip** (HSP-378): las listas
+firmadas de releases y de aprobaciones que lee un cliente `mise` con su
+backend `packslip:` (<https://packslip.dev/release/v1/>). El despliegue
+publica la lista de releases de su propio proyecto y firma las listas de
+aprobación de los proyectos de otros fabricantes. El detalle del perfil está
+en [`packslip.md`](packslip.md).
+
+El perfil tiene **tres identidades y tres claves distintas**, y el arranque lo
+comprueba: si la clave del *publisher* y la del *stamper* son la misma, o si
+alguna clave de fabricante coincide con cualquiera de las dos, el despliegue
+**no arranca**. La comparación es por *key id* y por material de la clave, nunca
+por la ruta: la misma clave escrita en dos ficheros es la misma clave, y dos
+ficheros distintos no son dos claves distintas. Una aprobación firmada con la
+clave del *publisher* podría leerse como la firma del *publisher*, y una
+aprobación jamás puede ser eso.
+
+Las claves se nombran por **ruta** y nunca se escriben en la configuración: una
+clave en un fichero de configuración es una clave en cada copia de ese
+fichero. Una clave configurada que no se puede leer impide el arranque, igual
+que un par de clave pública y clave secreta declarado a medias.
+
+| Clave | Por defecto | Variable de entorno | Qué hace |
+| --- | --- | --- | --- |
+| `enabled` | `false` | `HODEI_PACKSLIP__ENABLED` | Si el despliegue publica el perfil Packslip. Con `false` no existe ninguna ruta del perfil y el despliegue responde `404` en ellas. |
+| `project` | ninguna | `HODEI_PACKSLIP__PROJECT` | El proyecto que Hodei publica como herramienta propia: un nombre de host, como `mytool.example.com`. Debe ser el **host** de `public_base_url` (sección 5.7), porque un cliente lee la lista de releases de un proyecto de dominio en el host del proyecto; si no lo es, la lista de releases no se sirve. Un `project` que no sea un nombre de host impide el arranque. |
+| `repository` | ninguna | `HODEI_PACKSLIP__REPOSITORY` | El repositorio raw **alojado** donde viven los bundles y los artefactos de las releases. Un repositorio *proxy* o *group* no es un publicador: la superficie de listas responde `404` en ellos. |
+| `publisher_key_path` | ninguna | `HODEI_PACKSLIP__PUBLISHER_KEY_PATH` | Ruta de la clave secreta con la que Hodei firma la lista de releases de su propio proyecto. |
+| `publisher_public_key_path` | ninguna | `HODEI_PACKSLIP__PUBLISHER_PUBLIC_KEY_PATH` | Ruta de la clave pública que va con `publisher_key_path`. Las dos van juntas: una sin la otra impide el arranque. |
+| `stamper_key_path` | ninguna | `HODEI_PACKSLIP__STAMPER_KEY_PATH` | Ruta de la clave secreta con la que Hodei firma las listas de aprobación de los proyectos de otros fabricantes. |
+| `stamper_public_key_path` | ninguna | `HODEI_PACKSLIP__STAMPER_PUBLIC_KEY_PATH` | Ruta de la clave pública que va con `stamper_key_path`. Las dos van juntas: una sin la otra impide el arranque. |
+| `vendor_public_key_paths` | `[]` | — (solo en el fichero) | Rutas de las claves públicas de los fabricantes. Hodei verifica el bundle de un fabricante con ellas **antes** de aprobarlo: sin esa clave, la lista de aprobación no nombra ninguna release de ese fabricante, porque una aprobación de una release que nadie verificó no es una aprobación. Es una clave de lista y no se puede fijar por variable de entorno. |
+| `list_ttl_secs` | `86400` (24 h) | `HODEI_PACKSLIP__LIST_TTL_SECS` | Validez de una lista firmada, en segundos. La lista se firma al servirse, así que este es el plazo en el que un consumidor que la leyó una vez puede actuar sobre ella. |
+
+La superficie del perfil (`/.well-known/packslip.json` y
+`/.well-known/packslip/{proyecto}.json`) **no depende de la superficie
+`raw`** (`security.raw_api_enabled`, sección 5.1): un despliegue que publica
+el perfil responde en esas rutas aunque la superficie `raw` esté cerrada, y
+responde `404` en ellas cuando el perfil está desactivado.
+
 ## 6. Perfiles: laboratorio frente a producción
 
 | Aspecto | Laboratorio | Producción |

@@ -1,0 +1,1740 @@
+//! HSP-378: the packslip profile over the real Dgraph engine, with the
+//! real `mise` client of the laboratory toolchain.
+//!
+//! The profile is written down at <https://packslip.dev/release/v1/> and a
+//! `mise` client reads it through its `packslip:` backend. This slice
+//! proves the whole path, with the client that will be used in production:
+//!
+//! - **AC1** Hodei publishes a release of a tool of its own: the signed
+//!   release document and the artifact are committed to a hosted raw
+//!   repository **unaltered**, Hodei signs the release list with its own
+//!   key, and the real `mise` client resolves the release through the
+//!   domain list of the profile and installs it. The digest the client
+//!   records is the digest of the bytes that were published.
+//! - **AC2** the identities are **three real and different keys**, and the
+//!   negatives are rejected with the cause of each refusal named: the
+//!   publisher, the stamper and the manufacturer each sign with a key of
+//!   their own, the deployment refuses to boot when two of them are the
+//!   same key, and the reference tooling of the profile confirms the
+//!   separation on the bytes the deployment serves: the approval list
+//!   verifies under the key of the stamper and under no other, and the
+//!   bundle of the manufacturer verifies under the key of the manufacturer
+//!   and under no other. An approval of Hodei never speaks for the
+//!   manufacturer.
+//! - **AC3** the policy of the stamper, measured with the client: the
+//!   client installs the release that the stamper it pins approves, and it
+//!   refuses an approval signed by another key, naming the signature. The
+//!   order of the checks of the client was measured too: the evidence of
+//!   the transparency log is asked **before** the pin is compared, so an
+//!   approval that carries no such evidence is refused whatever the pin
+//!   says.
+//! - **AC4** the state that the profile maintains is read fail-closed and
+//!   written append-only: a sequence or a withdrawal whose bytes are
+//!   missing or unreadable is refused with `503` instead of being taken
+//!   for the absence of state, an address that holds a withdrawal refuses
+//!   another content with `409`, and the next sequence or the next
+//!   withdrawal is a new address that is published without a conflict.
+//! - **AC5** the scope of the queries of the client is measured: the two
+//!   documents of the profile and the content they point at. There is no
+//!   mirror in the configuration of the client, and no endpoint of its own
+//!   for the withdrawals: they travel inside the release list, marked as
+//!   withdrawn. Everything is asked over HTTPS, and the instrument records
+//!   **every** tunnel the client opened, so "nobody else was contacted" is
+//!   a measurement and not an absence of evidence.
+//!
+//! # How to run it
+//!
+//! The test needs a Dgraph of its own and the laboratory toolchain:
+//!
+//! ```sh
+//! export HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:29080   # el alpha propio
+//! export HODEI_PACKSLIP_TOOLCHAIN=/var/mnt/DiscoAgentic/tools/packslip-toolchain
+//! export HODEI_REQUIRE_IT=1                          # un salto no es un verde
+//! cargo test --offline --test hsp378_packslip_e2e -- --nocapture
+//! ```
+//!
+//! Without the toolchain the test skips itself: without a real client
+//! there is nothing to certify.
+//!
+//! The client is the `mise` of the laboratory toolchain, and it speaks
+//! HTTPS: the test terminates the TLS of the domain of the project with
+//! the certificate of the laboratory and forwards to the deployment. The
+//! certificate and the key are of the laboratory and never reach a
+//! repository.
+//!
+//! # The three identities
+//!
+//! The keys of the laboratory are named by **path** in the configuration of
+//! the client, and the pin of the publisher and the pin of the stamper are
+//! different keys: the rotation of one of them is not the rotation of the
+//! other. The window is solapada, and it is the client that opens it: the
+//! new key is pinned by the client before the deployment stops signing
+//! with the old one. A deployment that rotates alone makes the lists that
+//! it signs unreadable for the clients that fixed the old key, and that
+//! failure is loud on purpose.
+//!
+//! The **manufacturer** key is not one of the keys of the laboratory: the
+//! test generates it, with the reference tooling of the profile, in the
+//! temporary directory of the run. A key in the repository is a key in
+//! every clone of it, and the key of the manufacturer of a release is
+//! exactly what must never be in a repository.
+
+mod support;
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use async_trait::async_trait;
+use axum::Router;
+use hodei_artifacts_api::authorization::{AuthorizerPort, SharedAuthorizer};
+use hodei_artifacts_api::blob_probe::BlobStoreProbe;
+use hodei_artifacts_api::packslip::{document, keys};
+use hodei_artifacts_api::{AppConfig, BootstrapConfig, bootstrap, router::build_router};
+use hodei_authz::cedar::CedarAuthorizer;
+use hodei_authz::hrn_mapper::HrnCedarMapper;
+use hodei_authz::{
+    AccountId, AuthenticationError, Credentials, PrincipalAuthenticator, PrincipalClaims,
+    PrincipalId,
+};
+use hodei_catalog::{
+    AllowAllAuthorizer, CatalogReader, CatalogWriter, DigestScope, RepositoryConfig,
+    RepositoryDescriptor, RepositoryFormat, RepositoryMode, repository_hrn,
+};
+use hodei_catalog_storage::DgraphCatalogStore;
+use hodei_graph_client::{GraphClient, GraphClientConfig};
+use hodei_hub::blob::FileBlobStore;
+use sha2::Digest as _;
+use support::Curl;
+use tempfile::TempDir;
+use tokio::sync::Mutex as AsyncMutex;
+
+/// The domain of the project the deployment publishes.
+const PROJECT: &str = "mytool.example.com";
+
+/// The repository where the releases live.
+const REPOSITORY: &str = "packslip";
+
+/// The credential of the caller.
+const TOKEN: &str = "alice";
+
+/// The release Hodei publishes with its **publisher** identity.
+const OWN_RELEASE: &str = "1.0.0";
+
+/// The release the **manufacturer** signs and Hodei approves with its
+/// **stamper** identity.
+const VENDOR_RELEASE: &str = "2.0.0";
+
+/// The release whose published bytes are not the bytes its signature
+/// speaks about.
+const TAMPERED_RELEASE: &str = "3.0.0";
+
+/// The run: one per execution, so no test meets what another left behind.
+fn nonce() -> String {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock")
+        .as_nanos()
+        .to_string()
+}
+
+static GRAPH_BOOTSTRAP: AsyncMutex<()> = AsyncMutex::const_new(());
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// One account per run: the Dgraph alpha is shared, and two runs never see
+/// each other's repositories.
+fn the_account() -> String {
+    format!(
+        "it378{}{}",
+        &nonce()[8..],
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The toolchain of the laboratory, or nothing: without it there is no real
+/// `mise` client to certify anything.
+fn the_toolchain() -> Option<PathBuf> {
+    let root = std::env::var("HODEI_PACKSLIP_TOOLCHAIN")
+        .ok()
+        .unwrap_or_else(|| "/var/mnt/DiscoAgentic/tools/packslip-toolchain".to_string());
+    let root = PathBuf::from(root);
+    for needed in [
+        "mise/bin/mise",
+        "proxy/tls/ca.pem",
+        "proxy/tls/server.pem",
+        "proxy/tls/server.key",
+        "keys/release.key",
+        "keys/release.pub",
+        "keys/other.key",
+        "keys/other.pub",
+    ] {
+        if !root.join(needed).exists() {
+            eprintln!("SKIP: the toolchain has no {needed}");
+            return None;
+        }
+    }
+    if !the_packslip_cli(&root).exists() {
+        eprintln!("SKIP: the toolchain has no packslip CLI");
+        return None;
+    }
+    if !the_python().exists() {
+        eprintln!("SKIP: the laboratory proxy needs python3");
+        return None;
+    }
+    Some(root)
+}
+
+/// The CLI of the reference tooling of the profile.
+fn the_packslip_cli(root: &Path) -> PathBuf {
+    root.join("mise-data/installs/github-jdx-packslip/1.11.6/packslip")
+}
+
+/// The interpreter of the laboratory proxy.
+fn the_python() -> PathBuf {
+    for candidate in ["/usr/bin/python3", "/usr/local/bin/python3"] {
+        let path = PathBuf::from(candidate);
+        if path.exists() {
+            return path;
+        }
+    }
+    PathBuf::new()
+}
+
+/// The gRPC endpoint from the environment, or nothing: without it the suite
+/// skips itself.
+fn config_from_env() -> Option<GraphClientConfig> {
+    let endpoint = std::env::var("HODEI_GRAPH_IT_ENDPOINT").ok()?;
+    let ca = std::env::var("HODEI_GRAPH_IT_CA").unwrap_or_default();
+    let server_name = std::env::var("HODEI_GRAPH_IT_SERVER_NAME").unwrap_or_default();
+    let user = std::env::var("HODEI_GRAPH_IT_USER").unwrap_or_default();
+    let password = std::env::var("HODEI_GRAPH_IT_PASSWORD").unwrap_or_default();
+    let mut text = format!(
+        "endpoint = \"{endpoint}\"\n\n[tls]\nenabled = {enabled}\nca_cert_path = \"{ca}\"\n",
+        enabled = !ca.is_empty()
+    );
+    if !server_name.is_empty() {
+        text.push_str(&format!("server_name = \"{server_name}\"\n"));
+    }
+    if !user.is_empty() {
+        text.push_str(&format!(
+            "\n[credentials]\nuserid = \"{user}\"\npassword = \"{password}\"\n"
+        ));
+    }
+    Some(GraphClientConfig::from_toml_str(&text).expect("the IT configuration validates"))
+}
+
+async fn fresh_client() -> Option<std::sync::Arc<GraphClient>> {
+    let Some(config) = config_from_env() else {
+        assert!(
+            std::env::var("HODEI_REQUIRE_IT").as_deref() != Ok("1"),
+            "HODEI_REQUIRE_IT=1 but HODEI_GRAPH_IT_ENDPOINT is not set: a skipped IT is a false green"
+        );
+        eprintln!("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set");
+        std::process::exit(0);
+    };
+    let mut client = GraphClient::connect(config).await.expect("Dgraph connects");
+    client.login().await.expect("the guardian logs in");
+    Some(std::sync::Arc::new(client))
+}
+
+async fn open_store(client: std::sync::Arc<GraphClient>) -> DgraphCatalogStore {
+    let mut last = String::new();
+    for _attempt in 0..8 {
+        match DgraphCatalogStore::open(client.clone(), Arc::new(AllowAllAuthorizer)).await {
+            Ok(store) => return store,
+            Err(error) => {
+                last = error.to_string();
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        }
+    }
+    panic!("the dgraph catalog store does not open: {last}");
+}
+
+use std::sync::Arc;
+
+// ---------------------------------------------------------------------------
+// The vertical: the hub router over the real Dgraph catalog.
+// ---------------------------------------------------------------------------
+
+struct ContractAuthenticator {
+    the_account: String,
+}
+
+#[async_trait]
+impl PrincipalAuthenticator for ContractAuthenticator {
+    async fn authenticate(
+        &self,
+        credentials: &Credentials,
+    ) -> Result<PrincipalClaims, AuthenticationError> {
+        match credentials {
+            Credentials::Bearer(token) if token == TOKEN => Ok(PrincipalClaims::new(
+                PrincipalId::new(format!("hrn:hodei:iam::{}:User/{TOKEN}", self.the_account))
+                    .unwrap(),
+                AccountId::new(self.the_account.clone()).unwrap(),
+            )),
+            _ => Err(AuthenticationError::InvalidCredentials),
+        }
+    }
+}
+
+fn cedar_for(the_account: &str, repo_key: &str) -> Arc<dyn AuthorizerPort> {
+    let policy = format!(
+        r#"permit(
+        principal == Iam::User::"hrn:hodei:iam::{the_account}:User/alice",
+        action == Artifacts::Action::"UploadAsset",
+        resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:{the_account}:repository/{repo_key}"
+    );
+    permit(
+        principal == Iam::User::"hrn:hodei:iam::{the_account}:User/alice",
+        action == Artifacts::Action::"DownloadAsset",
+        resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:{the_account}:repository/{repo_key}"
+    );"#
+    );
+    Arc::new(SharedAuthorizer::new(Arc::new(
+        CedarAuthorizer::from_policies_unchecked(
+            &policy,
+            cedar_policy::Entities::empty(),
+            Arc::new(HrnCedarMapper),
+        )
+        .expect("authorizer"),
+    )))
+}
+
+fn a_raw_descriptor(the_account: &str, repo_key: &str) -> RepositoryDescriptor {
+    RepositoryDescriptor {
+        hrn: repository_hrn("hodei", "artifacts", "eu", the_account, repo_key),
+        account: the_account.to_string(),
+        repo_key: repo_key.to_string(),
+        format: RepositoryFormat::Raw,
+        mode: RepositoryMode::Hosted,
+        config: RepositoryConfig::new(DigestScope::Global),
+        created_at: chrono::Utc::now(),
+        updated_at: chrono::Utc::now(),
+    }
+}
+
+/// The deployment under test.
+struct Vertical {
+    app: Router,
+    content: Arc<FileBlobStore>,
+    tmp: TempDir,
+    config: AppConfig,
+    state: hodei_artifacts_api::AppState,
+}
+
+impl Vertical {
+    /// Mounts the deployment with the three identities of the profile: the
+    /// publisher and the stamper are the two keys of the laboratory, and
+    /// the vendor is the key the reference tooling generated for the
+    /// manufacturer.
+    async fn mount(the_account: &str, toolchain: &Path, vendor_public_key: &Path) -> Self {
+        let client = fresh_client().await.expect("the dgraph client connects");
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let content = Arc::new(FileBlobStore::new(tmp.path().join("cas")).expect("the CAS"));
+        let store = Arc::new(
+            open_store(client)
+                .await
+                .with_probe(Arc::new(BlobStoreProbe::new(content.clone()))),
+        );
+        store
+            .create_repository(the_account, a_raw_descriptor(the_account, REPOSITORY))
+            .await
+            .expect("the raw hosted repository is created");
+
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.graph = config_from_env();
+        config.content.cas_path = tmp
+            .path()
+            .join("bootstrap-cas")
+            .to_string_lossy()
+            .into_owned();
+        // The public address of the deployment is the domain of the project:
+        // a client reads the release list of a domain project at the host
+        // of the project.
+        config.public_url.public_base_url = Some(format!("https://{PROJECT}"));
+        config.packslip.enabled = true;
+        config.packslip.project = PROJECT.to_string();
+        config.packslip.repository = REPOSITORY.to_string();
+        config.packslip.publisher_key_path = toolchain
+            .join("keys/release.key")
+            .to_string_lossy()
+            .into_owned();
+        config.packslip.publisher_public_key_path = toolchain
+            .join("keys/release.pub")
+            .to_string_lossy()
+            .into_owned();
+        config.packslip.stamper_key_path = toolchain
+            .join("keys/other.key")
+            .to_string_lossy()
+            .into_owned();
+        config.packslip.stamper_public_key_path = toolchain
+            .join("keys/other.pub")
+            .to_string_lossy()
+            .into_owned();
+        // The key of the manufacturer, and **only** it: the deployment
+        // refuses to boot when a vendor key is the key of the publisher or
+        // of the stamper.
+        config.packslip.vendor_public_key_paths =
+            vec![vendor_public_key.to_string_lossy().into_owned()];
+
+        let _bootstrap_guard = GRAPH_BOOTSTRAP.lock().await;
+        let state = bootstrap(
+            &config,
+            BootstrapConfig {
+                register_iam_schema: false,
+                schema_version: None,
+                validate_schemas: false,
+            },
+        )
+        .await
+        .expect("bootstrap must succeed");
+
+        let reader: Arc<dyn CatalogReader> = store.clone();
+        let writer: Arc<dyn CatalogWriter> = store.clone();
+        let state = state
+            .with_catalog(reader, writer)
+            .with_content_store(content.clone())
+            .with_authenticator(Arc::new(ContractAuthenticator {
+                the_account: the_account.to_string(),
+            }))
+            .with_authorization(cedar_for(the_account, REPOSITORY));
+
+        let app = build_router(state.clone(), &config);
+        Self {
+            app,
+            content,
+            tmp,
+            config,
+            state,
+        }
+    }
+
+    /// The same service on a real port: the client speaks TCP.
+    async fn serve_over_tcp(&self) -> u16 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the service binds a local port");
+        let port = listener
+            .local_addr()
+            .expect("the service knows its address")
+            .port();
+        let app = self.app.clone();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+
+    /// The same deployment with the **raw content surface closed**: the
+    /// packslip surface must answer anyway, because it does not depend on
+    /// it.
+    async fn without_raw_surface(&self) -> u16 {
+        let mut config = self.config.clone();
+        config.security.raw_api_enabled = false;
+        // The router is built again: two routers with the same paths in it
+        // would panic here, and a deployment that serves the lists twice is
+        // a deployment that answers one of the two.
+        let app = build_router(self.state.clone(), &config);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the service binds a local port");
+        let port = listener
+            .local_addr()
+            .expect("the service knows its address")
+            .port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        port
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The artifacts of the release.
+// ---------------------------------------------------------------------------
+
+/// The tarball of the release: a single executable, `mytool`.
+fn the_artifact(directory: &Path, version: &str, body: &str) -> PathBuf {
+    std::fs::create_dir_all(directory).expect("the directory of the tarball");
+    let name = format!("mytool-{version}-linux-x64.tar.gz");
+    let path = directory.join(&name);
+    let file = std::fs::File::create(&path).expect("the tarball is written");
+    let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+    let mut builder = tar::Builder::new(encoder);
+    let mut header = tar::Header::new_gnu();
+    header
+        .set_path("mytool")
+        .expect("the path of the executable");
+    header.set_mode(0o755);
+    header.set_size(body.len() as u64);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, "mytool", body.as_bytes())
+        .expect("the executable is added");
+    builder.into_inner().expect("the tarball is closed");
+    path
+}
+
+/// The digest of a file, in lowercase hexadecimal.
+fn sha256_of(path: &Path) -> String {
+    let bytes = std::fs::read(path).expect("the file is read");
+    format!("{:x}", sha2::Sha256::digest(&bytes))
+}
+
+/// The signed release document, made by the reference tooling of the
+/// profile.
+///
+/// The tooling is the vendor here: it signs the release with the key it is
+/// given, and Hodei stores what it wrote **unaltered**. The key that
+/// signs the bundle is the one that decides who the release is: the
+/// publisher for a release Hodei publishes, and the manufacturer for a
+/// release Hodei only approves.
+fn the_bundle(
+    toolchain: &Path,
+    artifact: &Path,
+    version: &str,
+    directory: &Path,
+    key: &Path,
+) -> PathBuf {
+    let out = directory.join(format!("bundle-{version}"));
+    std::fs::create_dir_all(&out).expect("the output directory is created");
+    let url_base =
+        format!("https://{PROJECT}/repository/{REPOSITORY}/packslip/{PROJECT}/{version}");
+    let output = Command::new(the_packslip_cli(toolchain))
+        .arg("create")
+        .arg("--project")
+        .arg(PROJECT)
+        .arg("--version")
+        .arg(version)
+        .arg("--bin")
+        .arg("mytool")
+        .arg("--url-base")
+        .arg(&url_base)
+        .arg("--key")
+        .arg(key)
+        .arg("--no-log")
+        .arg("--out")
+        .arg(&out)
+        .arg(artifact)
+        .output()
+        .expect("the reference tooling runs");
+    assert!(
+        output.status.success(),
+        "the reference tooling failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    out.join("packslip.sigstore.json")
+}
+
+/// The key pair of the manufacturer, generated with the reference tooling of
+/// the profile.
+///
+/// The pair is written in the temporary directory of the run and never in
+/// the repository: a key in a repository is a key in every clone of it.
+fn the_manufacturer_pair(toolchain: &Path, directory: &Path) -> (PathBuf, PathBuf) {
+    let secret = directory.join("manufacturer.key");
+    let output = Command::new(the_packslip_cli(toolchain))
+        .arg("keygen")
+        .arg("--out")
+        .arg(&secret)
+        .output()
+        .expect("the reference tooling runs");
+    assert!(
+        output.status.success(),
+        "the reference tooling cannot generate the key of the manufacturer: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let public = directory.join("manufacturer.pub");
+    assert!(
+        public.exists(),
+        "the reference tooling writes the public key beside the secret one"
+    );
+    (secret, public)
+}
+
+// ---------------------------------------------------------------------------
+// The publication.
+// ---------------------------------------------------------------------------
+
+/// Publishes a file in the repository, with its digest declared.
+fn publish(port: u16, path: &str, file: &Path, scratch: &Path) -> u16 {
+    let (status, _) = the_answer_of_publication(port, path, file, scratch);
+    assert!(
+        status == 201 || status == 200,
+        "the publication of {path} answered {status}"
+    );
+    status
+}
+
+/// The answer of a publication: the status and the body, without judging it.
+///
+/// A contract that expects a refusal has to see the refusal itself, and the
+/// reason of the refusal is part of the contract.
+fn the_answer_of_publication(port: u16, path: &str, file: &Path, scratch: &Path) -> (u16, String) {
+    let digest = sha256_of(file);
+    let into = scratch.join(format!("publication-{}", nonce()));
+    let answer = Curl::call_with_headers(
+        port,
+        "PUT",
+        path,
+        TOKEN,
+        Some(file),
+        &[
+            ("content-type", "application/octet-stream"),
+            ("x-checksum-sha256", &digest),
+        ],
+        Some(&into),
+    )
+    .run();
+    let body = std::fs::read_to_string(&into).unwrap_or_default();
+    let _ = std::fs::remove_file(&into);
+    (answer.status, body)
+}
+
+/// The path of a release inside the repository.
+fn the_path(version: &str, file: &str) -> String {
+    format!("/repository/{REPOSITORY}/packslip/{PROJECT}/{version}/{file}")
+}
+
+/// The path of a maintained file of the project: the sequences and the
+/// withdrawals are append-only, one address per value.
+fn the_path_of_maintained(directory: &str, name: &str) -> String {
+    format!("/repository/{REPOSITORY}/packslip/{PROJECT}/{directory}/{name}")
+}
+
+// ---------------------------------------------------------------------------
+// The client: the real `mise` of the laboratory, over the TLS of the proxy.
+// ---------------------------------------------------------------------------
+
+/// The proxy that terminates the TLS of the domain of the project.
+struct Proxy {
+    child: Child,
+    port: u16,
+    requests: PathBuf,
+}
+
+impl Proxy {
+    fn start(toolchain: &Path, upstream: u16, directory: &Path) -> Self {
+        let requests = directory.join("requests.log");
+        let script =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packslip_mitm_proxy.py");
+        let port = the_free_port();
+        let child = Command::new(the_python())
+            .arg(&script)
+            .arg(PROJECT)
+            .arg(upstream.to_string())
+            .arg(toolchain.join("proxy/tls/server.pem"))
+            .arg(toolchain.join("proxy/tls/server.key"))
+            .arg(port.to_string())
+            .arg(&requests)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the proxy starts");
+        // The proxy needs a moment to take the port it was given.
+        std::thread::sleep(Duration::from_millis(500));
+        Self {
+            child,
+            port,
+            requests,
+        }
+    }
+
+    /// The lines of the log, in order.
+    fn the_lines(&self) -> Vec<String> {
+        std::fs::read_to_string(&self.requests)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The hosts the client opened a tunnel to, in order.
+    ///
+    /// The instrument records **every** tunnel, including the ones for a
+    /// host other than the deployment, so "nobody else was contacted" is a
+    /// measurement of the log and not an absence of evidence in it.
+    fn the_tunnels(&self) -> Vec<String> {
+        self.the_lines()
+            .iter()
+            .filter_map(|line| line.strip_prefix("CONNECT "))
+            .map(|target| target.split(':').next().unwrap_or("").to_string())
+            .collect()
+    }
+
+    /// The documents the client asked for, in order.
+    fn the_documents(&self) -> Vec<String> {
+        self.the_lines()
+            .iter()
+            .filter(|line| !line.starts_with("CONNECT "))
+            .filter_map(|line| line.split_once(' '))
+            .map(|(_, path)| path.split('?').next().unwrap_or("").to_string())
+            .collect()
+    }
+}
+
+impl Drop for Proxy {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// A free port of the loopback.
+fn the_free_port() -> u16 {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port is taken");
+    listener.local_addr().expect("the port is known").port()
+}
+
+/// The client of the laboratory.
+struct Mise {
+    binary: PathBuf,
+    root: PathBuf,
+    toolchain: PathBuf,
+    proxy_port: u16,
+}
+
+impl Mise {
+    fn new(toolchain: &Path, proxy_port: u16, directory: &Path) -> Self {
+        let root = directory.join("mise");
+        std::fs::create_dir_all(root.join("home")).expect("the home of the client");
+        std::fs::create_dir_all(root.join("work")).expect("the work of the client");
+        // The credential of the caller travels in the netrc of the client,
+        // as the password of the machine: the client sends it as a
+        // `Basic` credential, and the raw surface reads it as the token it
+        // is.
+        std::fs::write(
+            root.join("home/.netrc"),
+            format!("machine {PROJECT} login hodei password {TOKEN}\n"),
+        )
+        .expect("the netrc is written");
+        Self {
+            binary: toolchain.join("mise/bin/mise"),
+            root,
+            toolchain: toolchain.to_path_buf(),
+            proxy_port,
+        }
+    }
+
+    /// The configuration of the client: the pin of the signer, and the
+    /// permission to read a bundle without transparency-log evidence.
+    fn the_config(&self, pubkey: &Path) {
+        self.the_config_with(pubkey, &[]);
+    }
+
+    /// The configuration of the client with the stampers it trusts.
+    ///
+    /// A stamper is written `host=PIN`: the host whose approval list is
+    /// read, and the key that must have signed it.
+    fn the_config_with(&self, pubkey: &Path, stampers: &[String]) {
+        let mut config = format!(
+            "[tools]\n\"packslip:{PROJECT}\" = {{ version = \"{OWN_RELEASE}\", pubkey = \"{}\", allow_unlogged = \"true\" }}\n",
+            pubkey.display()
+        );
+        if !stampers.is_empty() {
+            config.push_str("\n[settings.packslip]\nstampers = [\n");
+            for stamper in stampers {
+                config.push_str(&format!("  \"{}\",\n", stamper));
+            }
+            config.push_str("]\n");
+        }
+        std::fs::write(self.root.join("work/mise.toml"), config).expect("the config is written");
+    }
+
+    /// Runs the client.
+    fn run(&self, args: &[&str]) -> (bool, String) {
+        let mut command = Command::new(&self.binary);
+        command
+            .args(args)
+            .current_dir(self.root.join("work"))
+            .env("HOME", self.root.join("home"))
+            .env("MISE_DATA_DIR", self.root.join("data"))
+            .env("MISE_CONFIG_DIR", self.root.join("config"))
+            .env("MISE_CACHE_DIR", self.root.join("cache"))
+            .env("MISE_STATE_DIR", self.root.join("state"))
+            .env(
+                "HTTPS_PROXY",
+                format!("http://127.0.0.1:{}", self.proxy_port),
+            )
+            .env("SSL_CERT_FILE", self.toolchain.join("proxy/tls/ca.pem"))
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("MISE_YES", "1");
+        let output = command.output().expect("the client runs");
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        (output.status.success(), text)
+    }
+
+    /// The manifest the client wrote when it installed the release.
+    fn the_manifest(&self) -> serde_json::Value {
+        let path = self
+            .root
+            .join("data/installs")
+            .join(format!("packslip-{}", PROJECT.replace('.', "-")))
+            .join(format!("{OWN_RELEASE}/.mise-packslip.json"));
+        let text = std::fs::read_to_string(&path).expect("the manifest of the install");
+        serde_json::from_str(&text).expect("the manifest is JSON")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The reference tooling of the profile.
+// ---------------------------------------------------------------------------
+
+/// What the reference tooling says about a document under a key.
+///
+/// The document is verified with the reference tooling of the profile, and
+/// not with the reader of Hodei: the point is to certify the bytes the
+/// deployment serves with the tooling a client uses.
+fn the_verification_of(toolchain: &Path, document: &Path, pubkey: &Path) -> (bool, String) {
+    let output = Command::new(the_packslip_cli(toolchain))
+        .arg("verify")
+        .arg(document)
+        .arg("--pubkey")
+        .arg(pubkey)
+        .arg("--allow-unlogged")
+        .output()
+        .expect("the reference tooling runs");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    (output.status.success(), text)
+}
+
+// ---------------------------------------------------------------------------
+// The cases.
+// ---------------------------------------------------------------------------
+
+/// The whole path, with the client that will be used in production.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest() {
+    let Some(toolchain) = the_toolchain() else {
+        assert_ne!(
+            std::env::var("HODEI_REQUIRE_IT").as_deref(),
+            Ok("1"),
+            "the Packslip toolchain is required"
+        );
+        std::process::exit(0);
+    };
+    let the_account = the_account();
+
+    // The key of the manufacturer, generated by the reference tooling of
+    // the profile in a directory of the run.
+    let laboratory = tempfile::tempdir().expect("the laboratory of the run");
+    let (manufacturer_key, manufacturer_public) =
+        the_manufacturer_pair(&toolchain, laboratory.path());
+
+    let vertical = Vertical::mount(&the_account, &toolchain, &manufacturer_public).await;
+    let port = vertical.serve_over_tcp().await;
+    let work = vertical.tmp.path().join("work");
+    std::fs::create_dir_all(&work).expect("the work directory");
+
+    // The three identities are three different keys.
+    let publisher = keys::PublicKey::read(&toolchain.join("keys/release.pub").to_string_lossy())
+        .expect("the publisher key is read");
+    let stamper = keys::PublicKey::read(&toolchain.join("keys/other.pub").to_string_lossy())
+        .expect("the stamper key is read");
+    let manufacturer = keys::PublicKey::read(&manufacturer_public.to_string_lossy())
+        .expect("the key of the manufacturer is read");
+    assert_ne!(
+        publisher.key_id_hex(),
+        stamper.key_id_hex(),
+        "the publisher and the stamper are two different keys"
+    );
+    assert_ne!(
+        publisher.key_id_hex(),
+        manufacturer.key_id_hex(),
+        "the publisher and the manufacturer are two different keys"
+    );
+    assert_ne!(
+        stamper.key_id_hex(),
+        manufacturer.key_id_hex(),
+        "the stamper and the manufacturer are two different keys"
+    );
+
+    // The release Hodei publishes: an artifact and the signed document of
+    // the release. The document is written by the reference tooling of the
+    // profile, with the **publisher** key, and Hodei stores it as it was
+    // given.
+    let own_artifact = the_artifact(
+        &work,
+        OWN_RELEASE,
+        "#!/bin/sh\necho 'mytool 1.0.0 - packslip profile'\n",
+    );
+    let own_bundle = the_bundle(
+        &toolchain,
+        &own_artifact,
+        OWN_RELEASE,
+        &work,
+        &toolchain.join("keys/release.key"),
+    );
+    let own_artifact_digest = sha256_of(&own_artifact);
+    let own_bundle_digest = sha256_of(&own_bundle);
+
+    // The release of the manufacturer: the same tool, signed with the key
+    // of the manufacturer, and approved by Hodei as the stamper.
+    let vendor_artifact = the_artifact(
+        &work,
+        VENDOR_RELEASE,
+        "#!/bin/sh\necho 'mytool 2.0.0 - the release of the manufacturer'\n",
+    );
+    let vendor_bundle = the_bundle(
+        &toolchain,
+        &vendor_artifact,
+        VENDOR_RELEASE,
+        &work,
+        &manufacturer_key,
+    );
+    let vendor_bundle_digest = sha256_of(&vendor_bundle);
+
+    publish(
+        port,
+        &the_path(
+            OWN_RELEASE,
+            &format!("mytool-{OWN_RELEASE}-linux-x64.tar.gz"),
+        ),
+        &own_artifact,
+        &work,
+    );
+    publish(
+        port,
+        &the_path(OWN_RELEASE, "packslip.sigstore.json"),
+        &own_bundle,
+        &work,
+    );
+    publish(
+        port,
+        &the_path(
+            VENDOR_RELEASE,
+            &format!("mytool-{VENDOR_RELEASE}-linux-x64.tar.gz"),
+        ),
+        &vendor_artifact,
+        &work,
+    );
+    publish(
+        port,
+        &the_path(VENDOR_RELEASE, "packslip.sigstore.json"),
+        &vendor_bundle,
+        &work,
+    );
+
+    // Bootstrap explicitly provisions the sequence before either list is
+    // signed. The sequences are append-only: one file per number, so
+    // publishing the next one is a new address and never a replacement.
+    let list_paths = [
+        "/.well-known/packslip.json".to_string(),
+        format!("/.well-known/packslip/{PROJECT}.json"),
+    ];
+    for path in &list_paths {
+        assert_eq!(
+            fetch(port, path, &work).0,
+            503,
+            "a missing sequence fails closed at {path}"
+        );
+    }
+    let sequence_file = work.join("sequence-1");
+    std::fs::write(&sequence_file, b"1\n").unwrap();
+    publish(
+        port,
+        &the_path_of_maintained("sequence", "1"),
+        &sequence_file,
+        &work,
+    );
+
+    // The release list of the deployment, at the well-known path of the
+    // profile.
+    let list = fetch(port, "/.well-known/packslip.json", &work);
+    assert_eq!(list.0, 200, "the release list is served");
+    let statement = document::verify(&list.1, &publisher)
+        .expect("the release list is signed by the publisher of the deployment");
+    assert_eq!(
+        statement["predicate"]["project"].as_str(),
+        Some(PROJECT),
+        "the list speaks about the project of the deployment"
+    );
+    assert_eq!(
+        statement["predicate"]["identity"]["key_id"].as_str(),
+        Some(publisher.key_id_hex().as_str()),
+        "the list is signed by the publisher, and not by another identity"
+    );
+    let own_versions: Vec<&str> = statement["predicate"]["releases"]
+        .as_array()
+        .expect("the list has releases")
+        .iter()
+        .filter_map(|release| release["version"].as_str())
+        .collect();
+    assert_eq!(
+        own_versions,
+        vec![OWN_RELEASE],
+        "the release list names the release that Hodei publishes with its own key, and not the \
+         release of the manufacturer"
+    );
+    let served = statement["predicate"]["releases"][0]["packslip"].as_str();
+    assert_eq!(
+        served,
+        Some(
+            format!(
+                "https://{PROJECT}/repository/{REPOSITORY}/packslip/{PROJECT}/{OWN_RELEASE}/packslip.sigstore.json"
+            )
+            .as_str()
+        ),
+        "the list points at the bundle of the repository"
+    );
+    // The digest of the list is the digest of the bytes that were
+    // published: the bundle is served unaltered.
+    let subject = statement["subject"][0]["digest"]["sha256"].as_str();
+    assert_eq!(subject, Some(own_bundle_digest.as_str()));
+    let served_bundle = fetch(
+        port,
+        &format!(
+            "/repository/{REPOSITORY}/packslip/{PROJECT}/{OWN_RELEASE}/packslip.sigstore.json"
+        ),
+        &work,
+    );
+    assert_eq!(served_bundle.0, 200);
+    assert_eq!(
+        sha256_of_bytes(&served_bundle.1),
+        own_bundle_digest,
+        "the bundle is served byte for byte as it was published"
+    );
+
+    // The approval list: Hodei approves with **its own** identity, and the
+    // signature of the manufacturer is still what accredits the bundle.
+    let approval = fetch(
+        port,
+        &format!("/.well-known/packslip/{PROJECT}.json"),
+        &work,
+    );
+    assert_eq!(approval.0, 200, "the approval list is served");
+    let approval_statement = document::verify(&approval.1, &stamper)
+        .expect("the approval list is signed by the stamper of the deployment");
+    assert_eq!(
+        approval_statement["predicate"]["identity"]["key_id"].as_str(),
+        Some(stamper.key_id_hex().as_str()),
+        "the approval carries the identity of the stamper"
+    );
+    assert!(
+        document::verify(&approval.1, &publisher).is_err(),
+        "the approval is not signed by the publisher: an approval never speaks for the vendor"
+    );
+    assert!(
+        document::verify(&approval.1, &manufacturer).is_err(),
+        "the approval is not signed by the manufacturer: an approval never speaks for the vendor"
+    );
+    let approved_versions: Vec<&str> = approval_statement["predicate"]["releases"]
+        .as_array()
+        .expect("the approval list has releases")
+        .iter()
+        .filter_map(|release| release["version"].as_str())
+        .collect();
+    assert_eq!(
+        approved_versions,
+        vec![VENDOR_RELEASE],
+        "the approval list names the release of the manufacturer, and not the release that \
+         Hodei publishes"
+    );
+
+    // The separation of the identities, with the reference tooling of the
+    // profile: the bytes the deployment serves verify under one key each,
+    // and under no other. This is the discrimination that the stamp path
+    // of the client cannot reach today, because that path refuses the
+    // list before it compares the pin.
+    let approval_file = work.join("approval-list.json");
+    std::fs::write(&approval_file, &approval.1).expect("the approval list is written");
+    let list_file = work.join("release-list.json");
+    std::fs::write(&list_file, &list.1).expect("the release list is written");
+    let vendor_bundle_file = work.join("vendor-bundle.json");
+    std::fs::write(&vendor_bundle_file, served_vendor_bundle(port, &work))
+        .expect("the bundle of the manufacturer is written");
+
+    // The approval list verifies under the key of the stamper, and under no
+    // other key.
+    let (verified, report) = the_verification_of(
+        &toolchain,
+        &approval_file,
+        &toolchain.join("keys/other.pub"),
+    );
+    assert!(
+        verified,
+        "the reference tooling verifies the approval under the key of the stamper: {report}"
+    );
+    for (name, key) in [
+        ("the publisher", toolchain.join("keys/release.pub")),
+        ("the manufacturer", manufacturer_public.clone()),
+    ] {
+        let (verified, report) = the_verification_of(&toolchain, &approval_file, &key);
+        assert!(
+            !verified,
+            "the approval does not verify under the key of {name}: an approval never speaks for \
+             the vendor"
+        );
+        assert!(
+            report.contains("signature does not verify with the pinned key"),
+            "the refusal of the reference tooling names the signature, and not another cause: \
+             {report}"
+        );
+    }
+
+    // The release list verifies under the key of the publisher, and under
+    // no other key.
+    let (verified, report) =
+        the_verification_of(&toolchain, &list_file, &toolchain.join("keys/release.pub"));
+    assert!(
+        verified,
+        "the reference tooling verifies the release list under the key of the publisher: {report}"
+    );
+    for (name, key) in [
+        ("the stamper", toolchain.join("keys/other.pub")),
+        ("the manufacturer", manufacturer_public.clone()),
+    ] {
+        let (verified, report) = the_verification_of(&toolchain, &list_file, &key);
+        assert!(
+            !verified,
+            "the release list does not verify under the key of {name}: the list of Hodei is the \
+             list of its publisher"
+        );
+        assert!(
+            report.contains("signature does not verify with the pinned key"),
+            "the refusal of the reference tooling names the signature, and not another cause: \
+             {report}"
+        );
+    }
+
+    // The bundle of the manufacturer verifies under the key of the
+    // manufacturer, and under no other key: the signature that accredits
+    // the bundle is the one of the manufacturer, and neither the publisher
+    // nor the stamper can speak for it.
+    let (verified, report) =
+        the_verification_of(&toolchain, &vendor_bundle_file, &manufacturer_public);
+    assert!(
+        verified,
+        "the reference tooling verifies the bundle of the manufacturer under the key of the \
+         manufacturer: {report}"
+    );
+    for (name, key) in [
+        ("the publisher", toolchain.join("keys/release.pub")),
+        ("the stamper", toolchain.join("keys/other.pub")),
+    ] {
+        let (verified, report) = the_verification_of(&toolchain, &vendor_bundle_file, &key);
+        assert!(
+            !verified,
+            "the bundle of the manufacturer does not verify under the key of {name}: the \
+             signature of the vendor is the one that accredits the bundle"
+        );
+        assert!(
+            report.contains("signature does not verify with the pinned key"),
+            "the refusal of the reference tooling names the signature, and not another cause: \
+             {report}"
+        );
+    }
+    assert_eq!(
+        sha256_of(&vendor_bundle_file),
+        vendor_bundle_digest,
+        "the bundle the deployment served is the bundle the manufacturer signed"
+    );
+
+    // The client: the real `mise`, over the TLS of the laboratory.
+    let proxy = Proxy::start(&toolchain, port, &work);
+    let mise = Mise::new(&toolchain, proxy.port, &work);
+    mise.the_config(&toolchain.join("keys/release.pub"));
+
+    let (ok, text) = mise.run(&["install", "--force"]);
+    assert!(ok, "the client installs the release:\n{text}");
+    assert!(
+        text.contains("packslip:mytool.example.com@1.0.0"),
+        "the client installed the release:\n{text}"
+    );
+
+    // The digest the client records is the digest of the bytes that were
+    // published.
+    let manifest = mise.the_manifest();
+    let recorded = manifest["subject"][0]["digest"]["sha256"].as_str();
+    assert_eq!(
+        recorded,
+        Some(own_artifact_digest.as_str()),
+        "the client verified the digest of the artifact that was published"
+    );
+
+    // The installed executable runs.
+    let (ok, text) = mise.run(&["exec", "--", "mytool"]);
+    assert!(ok, "the installed tool runs:\n{text}");
+    assert!(
+        text.contains("mytool 1.0.0"),
+        "the installed tool says what it is:\n{text}"
+    );
+
+    // The cache: a second installation does not download the artifact
+    // again.
+    let before = proxy.the_documents().len();
+    let (ok, text) = mise.run(&["install"]);
+    assert!(ok, "the client installs the release again:\n{text}");
+    let again = proxy.the_documents();
+    assert!(
+        !again[before..]
+            .iter()
+            .any(|request| request.contains("mytool-1.0.0-linux-x64.tar.gz")),
+        "the artifact is not downloaded again: it comes from the cache of the client"
+    );
+
+    // The negative of a pin that is not the signer's: the client refuses
+    // the list. The client is a fresh one, without the pin of the signer
+    // it accepted before, so what refuses it is the signature and not the
+    // continuity of a signer.
+    let other = Mise::new(&toolchain, proxy.port, &work.join("other"));
+    other.the_config(&toolchain.join("keys/other.pub"));
+    let (ok, text) = other.run(&["install", "--force"]);
+    assert!(!ok, "a pin of another signer refuses the release:\n{text}");
+    assert!(
+        text.contains("signature does not verify with the pinned key"),
+        "the refusal names the signature:\n{text}"
+    );
+
+    // The stamper policy of the client, measured with the client itself.
+    //
+    // The approval list is served by the deployment under the path of the
+    // profile, `/.well-known/packslip/{project}.json`, and it is signed
+    // with the identity of the stamper. The client is told to trust a
+    // stamper, and the pin it carries is the key of the **stamper**, not
+    // the key of the vendor: the approval speaks for Hodei, and the
+    // signature of the vendor still is what accredits the bundle.
+    //
+    // What the client does with that approval list was measured, and the
+    // order of its checks is the fact that matters. The client asks first
+    // whether the approval carries transparency-log evidence, and only
+    // afterwards whether the stamper is the one it pins. The approval of
+    // Hodei is signed with its own key and Hodei runs no log, so the client
+    // refuses it for the lack of that evidence, and it does so **before** it
+    // compares the pin. This is a limit of the deployment in the face of
+    // this client, and it is declared as such in the community document; it
+    // is not a failure of the pin, and the test does not pretend that it is
+    // something else.
+    let stamper_pin = format!("{PROJECT}={}", toolchain.join("keys/other.pub").display());
+    let approved = Mise::new(&toolchain, proxy.port, &work.join("stamper"));
+    approved.the_config_with(
+        &toolchain.join("keys/release.pub"),
+        std::slice::from_ref(&stamper_pin),
+    );
+    let (ok, text) = approved.run(&["install", "--force"]);
+    assert!(
+        !ok,
+        "the client refuses an approval list without transparency-log evidence:\n{text}"
+    );
+    assert!(
+        text.contains("verifying the stamp list from mytool.example.com"),
+        "the refusal names the stamp list it consulted:\n{text}"
+    );
+    assert!(
+        text.contains("bundle has no transparency log entry; pass --allow-unlogged to accept one"),
+        "the refusal names the evidence it asks for:\n{text}"
+    );
+
+    // The client did consult the approval list of the project: the policy
+    // of the stamper is applied, and it is applied where the profile says
+    // the approval lives.
+    let requests = proxy.the_documents();
+    assert!(
+        requests
+            .iter()
+            .any(|request| request.contains(&format!("/.well-known/packslip/{PROJECT}.json"))),
+        "the client reads the approval list at the path of the profile:\n{requests:?}"
+    );
+
+    // The pin of a stamper that is not the signer of the approval: the
+    // refusal is the **same** one, because the comparison of the pin is
+    // not reached. The order of the checks of the client is thus measured,
+    // and not assumed.
+    let other_pin = format!("{PROJECT}={}", toolchain.join("keys/release.pub").display());
+    let mispinned = Mise::new(&toolchain, proxy.port, &work.join("mispinned-stamper"));
+    mispinned.the_config_with(
+        &toolchain.join("keys/release.pub"),
+        std::slice::from_ref(&other_pin),
+    );
+    let (ok, text) = mispinned.run(&["install", "--force"]);
+    assert!(
+        !ok,
+        "the client refuses the approval list with any pin:\n{text}"
+    );
+    assert!(
+        text.contains("bundle has no transparency log entry; pass --allow-unlogged to accept one"),
+        "the cause is the same: the evidence is asked before the pin:\n{text}"
+    );
+
+    // The negative of a release whose bytes are not the bytes its
+    // signature speaks about: the published artifact is not the one the
+    // signed document names. The cause is the **digest**: the trust gate
+    // compares the digest of the published artifact with the digest the
+    // document states, and they differ. The deployment fails closed
+    // there — the release is not named in the list at all — so the client
+    // finds no version to install and says so. The client never gets to
+    // compare a digest of its own, and the test does not pretend that it
+    // does.
+    let honest = the_artifact(
+        &work,
+        TAMPERED_RELEASE,
+        "#!/bin/sh\necho 'mytool 3.0.0 - the honest one'\n",
+    );
+    let bundle_of_tampered = the_bundle(
+        &toolchain,
+        &honest,
+        TAMPERED_RELEASE,
+        &work,
+        &toolchain.join("keys/release.key"),
+    );
+    let tampered = the_artifact(
+        &work.join("tampered"),
+        TAMPERED_RELEASE,
+        "#!/bin/sh\necho 'mytool 3.0.0 - the tampered one'\n",
+    );
+    assert_ne!(
+        sha256_of(&tampered),
+        sha256_of(&honest),
+        "the published bytes are not the bytes the signed document speaks about"
+    );
+    publish(
+        port,
+        &the_path(
+            TAMPERED_RELEASE,
+            &format!("mytool-{TAMPERED_RELEASE}-linux-x64.tar.gz"),
+        ),
+        &tampered,
+        &work,
+    );
+    publish(
+        port,
+        &the_path(TAMPERED_RELEASE, "packslip.sigstore.json"),
+        &bundle_of_tampered,
+        &work,
+    );
+    mise.the_config(&toolchain.join("keys/release.pub"));
+    let list = fetch(port, "/.well-known/packslip.json", &work);
+    let statement = document::verify(&list.1, &publisher).expect("the list is signed");
+    let named: Vec<&str> = statement["predicate"]["releases"]
+        .as_array()
+        .expect("the list has releases")
+        .iter()
+        .filter_map(|release| release["version"].as_str())
+        .collect();
+    assert!(
+        !named.contains(&TAMPERED_RELEASE),
+        "a release whose bytes are not the bytes it signs about is not named:\n{named:?}"
+    );
+    let tampered_request = format!("packslip:mytool.example.com@{TAMPERED_RELEASE}");
+    let (ok, text) = mise.run(&["install", &tampered_request, "--force"]);
+    assert!(
+        !ok,
+        "a release whose bytes are not the bytes it signs about is not installed:\n{text}"
+    );
+    assert!(
+        text.contains(&format!("has no version {TAMPERED_RELEASE}")),
+        "the refusal names the version that the list does not offer:\n{text}"
+    );
+
+    // The negative of a withdrawn release: the client refuses it, and it
+    // says why. The withdrawal is append-only: one address per version, so
+    // withdrawing a second version is a new address and not a replacement.
+    let withdrawal = work.join("withdrawn-1.0.0");
+    std::fs::write(&withdrawal, "withdrawn by the publisher\n").unwrap();
+    publish(
+        port,
+        &the_path_of_maintained("withdrawn", OWN_RELEASE),
+        &withdrawal,
+        &work,
+    );
+    let withdrawal_of_2 = work.join("withdrawn-2.0.0");
+    std::fs::write(&withdrawal_of_2, "withdrawn too\n").unwrap();
+    publish(
+        port,
+        &the_path_of_maintained("withdrawn", VENDOR_RELEASE),
+        &withdrawal_of_2,
+        &work,
+    );
+
+    // The contract of an address that is published once: the same content is
+    // accepted, and another content is refused, and the refusal says why.
+    // The blockage that was known — a withdrawal that could not be published
+    // again — is a property of the address and not of the profile: the
+    // layout is append-only, one address per value, so publishing the next
+    // sequence or the next withdrawal is a new address and never a
+    // replacement.
+    let rewritten = work.join("withdrawn-1.0.0-rewritten");
+    std::fs::write(&rewritten, "another reason\n").unwrap();
+    let (status, body) = the_answer_of_publication(
+        port,
+        &the_path_of_maintained("withdrawn", OWN_RELEASE),
+        &rewritten,
+        &work,
+    );
+    assert_eq!(
+        status, 409,
+        "an address that holds a withdrawal refuses another content:\n{body}"
+    );
+    assert!(
+        body.contains("the path already holds another content"),
+        "the refusal names the reason:\n{body}"
+    );
+    let (status, body) = the_answer_of_publication(
+        port,
+        &the_path_of_maintained("withdrawn", OWN_RELEASE),
+        &withdrawal,
+        &work,
+    );
+    assert_eq!(
+        status, 200,
+        "an address that holds a withdrawal accepts the same content:\n{body}"
+    );
+    let sequence_two = work.join("sequence-2");
+    std::fs::write(&sequence_two, b"2\n").unwrap();
+    let (status, body) = the_answer_of_publication(
+        port,
+        &the_path_of_maintained("sequence", "2"),
+        &sequence_two,
+        &work,
+    );
+    assert_eq!(
+        status, 201,
+        "the next sequence is a new address, and not a replacement:\n{body}"
+    );
+    let withdrawal_of_3 = work.join("withdrawn-3.0.0");
+    std::fs::write(&withdrawal_of_3, "withdrawn as well\n").unwrap();
+    let (status, body) = the_answer_of_publication(
+        port,
+        &the_path_of_maintained("withdrawn", TAMPERED_RELEASE),
+        &withdrawal_of_3,
+        &work,
+    );
+    assert_eq!(
+        status, 201,
+        "a new withdrawal is a new address, and not a replacement:\n{body}"
+    );
+
+    let list = fetch(port, "/.well-known/packslip.json", &work);
+    let statement = document::verify(&list.1, &publisher).expect("the list is signed");
+    let withdrawn = statement["predicate"]["releases"]
+        .as_array()
+        .expect("the list has releases")
+        .iter()
+        .find(|release| release["version"].as_str() == Some(OWN_RELEASE))
+        .expect("the list names the release");
+    assert_eq!(
+        withdrawn["status"].as_str(),
+        Some("yanked"),
+        "the withdrawn release is marked as withdrawn, and not hidden"
+    );
+    let withdrawn_request = format!("packslip:mytool.example.com@{OWN_RELEASE}");
+    let (ok, text) = mise.run(&["install", &withdrawn_request, "--force"]);
+    assert!(!ok, "a withdrawn release is not installed:\n{text}");
+    assert!(
+        text.contains("was withdrawn by the vendor"),
+        "the refusal names the withdrawal:\n{text}"
+    );
+    assert!(
+        text.contains("withdrawn by the publisher"),
+        "the refusal carries the reason of the withdrawal:\n{text}"
+    );
+
+    // Both signed projections must fail closed if the catalog still refers
+    // to withdrawals whose content is missing or fails CAS verification.
+    let withdrawal_bytes = std::fs::read(&withdrawal).unwrap();
+    let digest = hodei_evidence::ContentDigest::of_bytes(&withdrawal_bytes);
+    let blob = vertical.content.the_path_of(&digest);
+    let paths = [
+        "/.well-known/packslip.json".to_string(),
+        format!("/.well-known/packslip/{PROJECT}.json"),
+    ];
+    for path in &paths {
+        assert_eq!(
+            fetch(port, path, &work).0,
+            200,
+            "valid withdrawals are served at {path}"
+        );
+    }
+    std::fs::write(&blob, b"corrupt").unwrap();
+    for path in &paths {
+        assert_eq!(
+            fetch(port, path, &work).0,
+            503,
+            "corrupt withdrawals fail closed at {path}"
+        );
+    }
+    std::fs::remove_file(&blob).unwrap();
+    for path in &paths {
+        assert_eq!(
+            fetch(port, path, &work).0,
+            503,
+            "missing withdrawal content fails closed at {path}"
+        );
+    }
+    std::fs::write(&blob, &withdrawal_bytes).unwrap();
+    for path in &paths {
+        assert_eq!(
+            fetch(port, path, &work).0,
+            200,
+            "restored withdrawals are served at {path}"
+        );
+    }
+
+    let sequence_bytes = std::fs::read(&sequence_file).unwrap();
+    let sequence_blob = vertical
+        .content
+        .the_path_of(&hodei_evidence::ContentDigest::of_bytes(&sequence_bytes));
+    std::fs::write(&sequence_blob, b"corrupt").unwrap();
+    for path in &paths {
+        assert_eq!(
+            fetch(port, path, &work).0,
+            503,
+            "corrupt sequence fails closed at {path}"
+        );
+    }
+    std::fs::remove_file(&sequence_blob).unwrap();
+    for path in &paths {
+        assert_eq!(
+            fetch(port, path, &work).0,
+            503,
+            "missing sequence content fails closed at {path}"
+        );
+    }
+    std::fs::write(&sequence_blob, &sequence_bytes).unwrap();
+    for path in &paths {
+        assert_eq!(
+            fetch(port, path, &work).0,
+            200,
+            "restored sequence is served at {path}"
+        );
+    }
+
+    // The surface of the profile does not depend on the raw content
+    // surface: the same deployment answers at the well-known paths with the
+    // raw surface closed, and the raw surface itself answers 404.
+    let closed = vertical.without_raw_surface().await;
+    assert_eq!(
+        fetch(closed, "/.well-known/packslip.json", &work).0,
+        200,
+        "the release list is served with the raw content surface closed"
+    );
+    assert_eq!(
+        fetch(
+            closed,
+            &format!("/.well-known/packslip/{PROJECT}.json"),
+            &work
+        )
+        .0,
+        200,
+        "the approval list is served with the raw content surface closed"
+    );
+    assert_eq!(
+        fetch(
+            closed,
+            &format!(
+                "/repository/{REPOSITORY}/packslip/{PROJECT}/{OWN_RELEASE}/packslip.sigstore.json"
+            ),
+            &work,
+        )
+        .0,
+        404,
+        "the raw content surface is closed, and it answers 404"
+    );
+
+    // The scope of the queries of the client, measured over the whole run:
+    // the profile is read in two documents, the release list and the
+    // approval list of the project. There is no mirror in the
+    // configuration of the client, and no separate endpoint for the
+    // withdrawals: a withdrawal travels inside the release list, marked as
+    // withdrawn.
+    //
+    // The instrument records every tunnel the client opened, so the claim
+    // is a measurement: no host other than the deployment was contacted.
+    let tunnels = proxy.the_tunnels();
+    let hosts: BTreeSet<String> = tunnels.iter().cloned().collect();
+    assert_eq!(
+        hosts,
+        BTreeSet::from([PROJECT.to_string()]),
+        "the client contacted no host other than the deployment:\n{tunnels:?}"
+    );
+    let asked = proxy.the_documents();
+    let profile_documents: BTreeSet<String> = asked
+        .iter()
+        .filter(|path| path.starts_with("/.well-known/packslip"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        profile_documents,
+        BTreeSet::from([
+            "/.well-known/packslip.json".to_string(),
+            format!("/.well-known/packslip/{PROJECT}.json"),
+        ]),
+        "the client reads exactly the two documents of the profile:\n{asked:?}"
+    );
+    for path in &asked {
+        assert!(
+            path.starts_with("/.well-known/packslip") || path.starts_with("/repository/"),
+            "the client asks only for the documents of the profile and the content they point at:\n{asked:?}"
+        );
+    }
+    assert!(
+        !asked.iter().any(|path| path.contains("mirror")),
+        "the client asks no mirror:\n{asked:?}"
+    );
+    assert!(
+        !asked.iter().any(|path| path.contains("withdraw")),
+        "the client asks no endpoint of withdrawals: they travel in the release list:\n{asked:?}"
+    );
+}
+
+/// The bundle of the manufacturer, as the deployment serves it.
+fn served_vendor_bundle(port: u16, scratch: &Path) -> Vec<u8> {
+    let (status, bytes) = fetch(
+        port,
+        &format!(
+            "/repository/{REPOSITORY}/packslip/{PROJECT}/{VENDOR_RELEASE}/packslip.sigstore.json"
+        ),
+        scratch,
+    );
+    assert_eq!(status, 200, "the bundle of the manufacturer is served");
+    bytes
+}
+
+/// The policy of the stamper, measured with the client over the laboratory
+/// fixture.
+///
+/// The deployment signs its approval list with its own key and runs no
+/// transparency log, and the client refuses such an approval before it
+/// compares the pin. To measure what the client does with the pin, the
+/// approval list of the laboratory is served instead: it carries the
+/// transparency-log evidence the client asks for, and it is signed with the
+/// key of the laboratory.
+///
+/// What is measured here is the **client**: that it installs the release the
+/// pinned stamper approves, and that it refuses an approval signed by
+/// another key, naming the signature. It is the semantics the deployment
+/// has to satisfy, certified with the client that will read it.
+#[test]
+fn the_client_installs_the_release_the_pinned_stamper_approves_and_refuses_the_rest() {
+    let Some(toolchain) = the_toolchain() else {
+        assert_ne!(
+            std::env::var("HODEI_REQUIRE_IT").as_deref(),
+            Ok("1"),
+            "the Packslip toolchain is required"
+        );
+        std::process::exit(0);
+    };
+    let tmp = tempfile::tempdir().expect("the work directory");
+    let served = tmp.path().join("served");
+    let fixture = toolchain.join("fixture");
+    // The laboratory release list, served as the list of the domain and as
+    // the approval list of the project: the client reads both.
+    std::fs::create_dir_all(served.join(".well-known/packslip"))
+        .expect("the well-known is created");
+    std::fs::create_dir_all(served.join("v1.0.0")).expect("the version is created");
+    let list = fixture.join("serve/.well-known/packslip.json");
+    std::fs::copy(&list, served.join(".well-known/packslip.json")).expect("the list is copied");
+    std::fs::copy(
+        &list,
+        served.join(format!(".well-known/packslip/{PROJECT}.json")),
+    )
+    .expect("the approval list is copied");
+    std::fs::copy(
+        fixture.join("serve/v1.0.0/packslip.sigstore.json"),
+        served.join("v1.0.0/packslip.sigstore.json"),
+    )
+    .expect("the bundle is copied");
+    std::fs::copy(
+        fixture.join("mytool-1.0.0-linux-x64.tar.gz"),
+        served.join("v1.0.0/mytool-1.0.0-linux-x64.tar.gz"),
+    )
+    .expect("the artifact is copied");
+
+    // The upstream that answers the domain of the project.
+    let upstream = the_free_port();
+    let _server = Upstream::start(&the_python(), upstream, &served);
+    let proxy = Proxy::start(&toolchain, upstream, tmp.path());
+
+    // The stamper that signed the approval list is the one that is pinned:
+    // the client installs what it approves.
+    let allowed = Mise::new(&toolchain, proxy.port, &tmp.path().join("allowed"));
+    allowed.the_config_with(
+        &toolchain.join("keys/release.pub"),
+        &[format!(
+            "{PROJECT}={}",
+            toolchain.join("keys/release.pub").display()
+        )],
+    );
+    let (ok, text) = allowed.run(&["install", "--force"]);
+    assert!(
+        ok,
+        "the client installs the release the pinned stamper approves:\n{text}"
+    );
+
+    // The approval signed by another key is refused, and the client names
+    // the signature: the pin of the stamper is what is compared.
+    let refused = Mise::new(&toolchain, proxy.port, &tmp.path().join("refused"));
+    refused.the_config_with(
+        &toolchain.join("keys/release.pub"),
+        &[format!(
+            "{PROJECT}={}",
+            toolchain.join("keys/other.pub").display()
+        )],
+    );
+    let (ok, text) = refused.run(&["install", "--force"]);
+    assert!(
+        !ok,
+        "an approval that no pinned stamper signed is refused:\n{text}"
+    );
+    assert!(
+        text.contains("signature does not verify with the pinned key"),
+        "the refusal names the signature, and not another cause:\n{text}"
+    );
+}
+
+/// The upstream that serves the fixture of the laboratory.
+///
+/// It is killed when the test ends, and also when an assertion fails
+/// before that: an upstream that outlives its test would hold a port of
+/// the host for nothing.
+struct Upstream {
+    child: Child,
+}
+
+impl Upstream {
+    fn start(python: &Path, port: u16, directory: &Path) -> Self {
+        let child = Command::new(python)
+            .arg("-m")
+            .arg("http.server")
+            .arg(port.to_string())
+            .arg("--directory")
+            .arg(directory)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the upstream starts");
+        // The upstream needs a moment to take the port it was given.
+        std::thread::sleep(Duration::from_millis(500));
+        Self { child }
+    }
+}
+
+impl Drop for Upstream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Fetches a path of the deployment and returns the status and the bytes.
+fn fetch(port: u16, path: &str, scratch: &Path) -> (u16, Vec<u8>) {
+    let into = scratch.join(format!("fetch-{}", nonce()));
+    let answer = Curl::call(port, "GET", path, TOKEN, None, None, Some(&into)).run();
+    let bytes = std::fs::read(&into).unwrap_or_default();
+    let _ = std::fs::remove_file(&into);
+    (answer.status, bytes)
+}
+
+/// The digest of bytes, in lowercase hexadecimal.
+fn sha256_of_bytes(bytes: &[u8]) -> String {
+    format!("{:x}", sha2::Sha256::digest(bytes))
+}

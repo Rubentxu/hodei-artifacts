@@ -285,6 +285,9 @@ dotenvy = { workspace = true }
 url = { workspace = true }
 # HMAC-SHA256 of the signed URLs, verified in constant time.
 ring = { workspace = true }
+# The Ed25519 keys of the packslip profile, in the minisign format the
+# reference tooling of the profile uses (HSP-378).
+ed25519-dalek = { workspace = true }
 # posix_fadvise and fsync of the performance lab: the cold scene drops the
 # pages of the content from the page cache without root (HSP-140).
 libc = "0.2"
