@@ -34,10 +34,37 @@
 //! fixture, documented). Writing is not declared: the classic upload and
 //! xet are out of scope, and content enters through the hub's seeding.
 //!
+//! # The proxy of models
+//!
+//! The same dialect is served against an **upstream hub** when the
+//! repository is a `proxy`. What changes is where the bytes come from and
+//! what a revision means:
+//!
+//! - The upstream's revisions **move**: `main` is a name that the
+//!   upstream republishes. The proxy does not serve a moving name as if
+//!   it were fixed: the revision document it serves declares the
+//!   **commit** that the upstream resolved the name to, and that commit
+//!   is what names the bytes that are cached and served afterwards. A
+//!   mutable revision is pinned to a commit.
+//! - The upstream identifies its blobs by a git id (a sha1) when the file
+//!   is small and by a **sha256** when the file is in LFS. The dialect's
+//!   etag is always the sha256 of the bytes the proxy stored, and the
+//!   sha256 the upstream declares is used to **check** them before they
+//!   are served.
+//! - The upstream answers the resolve with a redirection to its CDN. That
+//!   redirection is followed **here**, under the egress policy of the
+//!   service, and the client never sees it: what the client gets is a
+//!   relative path to a blob of this surface.
+//!
+//! What the proxy does not serve: datasets, spaces, inference, Git, LFS
+//! and Xet. It is the read of a model's revision and of its files.
+//!
 //! Authentication is the hub's, mapped to the dialect: the client carries
 //! its token as `Authorization: Bearer <key>`, and the hub verifies the
 //! credential as the principal's bearer. Per-account scoping is the
-//! hub's, not the format's.
+//! hub's, not the format's. The credential of the **upstream** is the
+//! one the repository declares, and it travels only to the upstream's
+//! origin.
 
 use axum::{
     body::{Body, Bytes},
@@ -48,18 +75,19 @@ use axum::{
 use chrono::{DateTime, Utc};
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
-    AssetRecord, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
-    hf::{self, BlobMeta, ModelRef, Route},
+    AssetRecord, RepositoryDescriptor, RepositoryFormat, RepositoryMode, UpstreamConfig,
+    hf::{self, BlobMeta, ModelRef, Route, UpstreamFile, UpstreamRevision},
 };
 use hodei_evidence::domain::content::ContentDigest;
 use hodei_hub::BlobStore;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use url::Url;
 
 use super::raw::{
     RawApiError, Resolved, apply_cache_headers, apply_common_headers, the_admission_error,
-    the_catalog, the_content_store, the_decision, the_publication_error, the_repository_in,
-    the_resolved_asset,
+    the_blob_error, the_catalog, the_content_store, the_current_asset, the_decision,
+    the_publication_error, the_repository_in, the_resolved_asset,
 };
 use crate::app_state::AppState;
 use crate::handlers::{bearer_token, correlation_id};
@@ -148,12 +176,6 @@ pub async fn handle(
     let context = the_context(&state, &headers).await?;
     let repository =
         the_repository_in(&state, &context, &repository_key, &[RepositoryFormat::Hf]).await?;
-    // The mode served is hosted: a proxy of the real hub is another
-    // dialect (the upstream announces xet) that this release has not
-    // verified, and it is not declared.
-    if repository.mode != RepositoryMode::Hosted {
-        return Err(Failure::the_absence());
-    }
     let reading = method == Method::GET || method == Method::HEAD;
     if !reading {
         return Err(Failure::the_failure(
@@ -167,16 +189,41 @@ pub async fn handle(
         crate::actions::download_asset(),
         &repository,
     )?;
-    read(
-        &state,
-        &context,
-        &repository,
-        &repository_key,
-        route,
-        method == Method::HEAD,
-        &correlation,
-    )
-    .await
+    // Two modalities, one dialect: the seeded hub reads what the
+    // operator seeded, and the proxy reads what the upstream hub
+    // declares. The group is not served: composing a resolution across
+    // members is not proven.
+    match repository.mode {
+        RepositoryMode::Hosted => {
+            read(
+                &state,
+                &context,
+                &repository,
+                &repository_key,
+                route,
+                method == Method::HEAD,
+                headers
+                    .get(header::RANGE)
+                    .and_then(|value| value.to_str().ok()),
+                &correlation,
+            )
+            .await
+        }
+        RepositoryMode::Proxy => {
+            read_proxy(
+                &state,
+                &context,
+                &repository,
+                &repository_key,
+                route,
+                method == Method::HEAD,
+                &headers,
+                &correlation,
+            )
+            .await
+        }
+        RepositoryMode::Group => Err(Failure::the_absence()),
+    }
 }
 
 /// The verified principal of the client's credentials.
@@ -222,6 +269,7 @@ async fn read(
     repository_key: &str,
     route: Route,
     head: bool,
+    range: Option<&str>,
     correlation: &str,
 ) -> Result<Response, Failure> {
     match route {
@@ -274,6 +322,7 @@ async fn read(
                     &asset_path,
                     &meta,
                     false,
+                    range,
                     correlation,
                 )
                 .await
@@ -303,10 +352,15 @@ async fn read(
                 &asset_path,
                 &meta,
                 head,
+                range,
                 correlation,
             )
             .await
         }
+        // The pinned blob is the shape of a proxy: the seeded hub has
+        // no revision that a commit names, and the URL of one is not
+        // served here.
+        Route::PinnedBlob(..) => Err(Failure::the_absence()),
     }
 }
 
@@ -419,6 +473,11 @@ fn the_redirect(
 ) -> Response {
     let location =
         hf::the_download_location(&format!("/hf/{repository_key}"), model, meta, filename);
+    the_redirect_with(location, meta, correlation)
+}
+
+/// The resolve `302` with the `Location` it is given.
+fn the_redirect_with(location: String, meta: &BlobMeta, correlation: &str) -> Response {
     let mut response = (StatusCode::FOUND, Body::empty()).into_response();
     for (name, value) in meta.the_linked_headers() {
         if let Ok(value) = HeaderValue::from_str(&value) {
@@ -445,6 +504,7 @@ fn the_redirect(
 /// `Content-Length` announces to the client; a chunk that does not arrive is a
 /// transport error, not short content. A `HEAD` answers the final
 /// redirect metadata (the one the client reads) without the bytes.
+#[allow(clippy::too_many_arguments)]
 async fn the_blob(
     state: &AppState,
     context: &VerifiedContext,
@@ -452,6 +512,7 @@ async fn the_blob(
     asset_path: &str,
     meta: &BlobMeta,
     head: bool,
+    range: Option<&str>,
     correlation: &str,
 ) -> Result<Response, Failure> {
     let resolved =
@@ -471,16 +532,56 @@ async fn the_blob(
     crate::trust::admit(state, context.account().as_str(), &backing, &asset.digest)
         .await
         .map_err(the_admission_error)?;
-    let etag = crate::raw::conditional::the_etag(&asset.digest);
+    the_bytes(state, &asset, meta, head, &served, range, correlation)
+}
+
+/// The bytes of a blob, from the CAS.
+///
+/// The response carries the dialect's metadata (the commit, the etag
+/// that is the sha256 of the content and its length), the `ETag` of the
+/// classic hub and, when the client asks for a span, the `206` and the
+/// `Content-Range` that say which span it is.
+fn the_bytes(
+    state: &AppState,
+    asset: &AssetRecord,
+    meta: &BlobMeta,
+    head: bool,
+    served: &Option<(crate::resolution::CacheStatus, Option<(String, String)>)>,
+    range: Option<&str>,
+    correlation: &str,
+) -> Result<Response, Failure> {
     let length = asset.size_bytes;
+    let asked = match crate::raw::range::the_range(range, length) {
+        Ok(asked) => asked,
+        Err(_) => {
+            // A range that cannot be satisfied is answered with the
+            // length the content has, and not with a half truth.
+            let mut response = (StatusCode::RANGE_NOT_SATISFIABLE, Body::empty()).into_response();
+            if let Ok(value) =
+                HeaderValue::from_str(&crate::raw::range::the_unsatisfiable_range(length))
+            {
+                response.headers_mut().insert(header::CONTENT_RANGE, value);
+            }
+            return Ok(response);
+        }
+    };
+    let (first, last, partial) = match asked {
+        crate::raw::range::RangeRequest::Whole => (0, length.saturating_sub(1), false),
+        crate::raw::range::RangeRequest::Single { first, last } => (first, last, true),
+    };
+    let span = if length == 0 { 0 } else { last - first + 1 };
     let body = if head {
         Body::empty()
     } else {
         let store = Arc::clone(the_content_store(state)?);
         let digest = asset.digest.clone();
-        the_streamed_body(store, digest, length)
+        the_streamed_body(store, digest, span, first)
     };
-    let mut response = (StatusCode::OK, body).into_response();
+    let mut response = if partial {
+        (StatusCode::PARTIAL_CONTENT, body).into_response()
+    } else {
+        (StatusCode::OK, body).into_response()
+    };
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
@@ -488,6 +589,10 @@ async fn the_blob(
     response.headers_mut().insert(
         header::HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static("accept-ranges"),
+        HeaderValue::from_static("bytes"),
     );
     // The dialect metadata: the final `HEAD` of the redirect is where the
     // client reads it, and the `GET` repeats it out of the same honesty.
@@ -498,7 +603,8 @@ async fn the_blob(
                 .insert(header::HeaderName::from_static(name), value);
         }
     }
-    apply_cache_headers(&mut response, &served);
+    apply_cache_headers(&mut response, served);
+    let etag = crate::raw::conditional::the_etag(&asset.digest);
     apply_common_headers(&mut response, &etag, correlation);
     // The dialect's `ETag` is the quoted sha256, the form of the classic
     // hub (that of the spike fixture): the hub's conditional etag
@@ -506,34 +612,465 @@ async fn the_blob(
     if let Ok(value) = HeaderValue::from_str(&format!("\"{}\"", meta.sha256)) {
         response.headers_mut().insert(header::ETAG, value);
     }
-    if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+    if let Ok(value) = HeaderValue::from_str(&span.to_string()) {
         response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    if partial
+        && let Ok(value) =
+            HeaderValue::from_str(&crate::raw::range::the_content_range(first, last, length))
+    {
+        response.headers_mut().insert(header::CONTENT_RANGE, value);
     }
     Ok(response)
 }
 
 /// The blob bytes as a streaming body: CAS chunks that
 /// go out as they arrive.
-fn the_streamed_body(store: Arc<dyn BlobStore>, digest: ContentDigest, size: u64) -> Body {
+///
+/// `size` is how many bytes are served and `from` is where they start:
+/// a range that does not start at the beginning reads its own span and
+/// not the one that follows it.
+fn the_streamed_body(
+    store: Arc<dyn BlobStore>,
+    digest: ContentDigest,
+    size: u64,
+    from: u64,
+) -> Body {
+    let end = from.saturating_add(size);
     let stream = futures_util::stream::try_unfold(
-        (store, digest, size, 0u64),
-        |(store, digest, size, offset)| async move {
-            if offset >= size {
+        (store, digest, end, from),
+        |(store, digest, end, offset)| async move {
+            if offset >= end {
                 return Ok::<
                     Option<(Bytes, (Arc<dyn BlobStore>, ContentDigest, u64, u64))>,
                     std::io::Error,
                 >(None);
             }
-            let length = THE_CHUNK.min(size - offset);
+            let length = THE_CHUNK.min(end - offset);
             let bytes = store
                 .read_range(&digest, offset, length)
                 .await
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
             Ok(Some((
                 Bytes::from(bytes),
-                (store, digest, size, offset + length),
+                (store, digest, end, offset + length),
             )))
         },
     );
     Body::from_stream(stream)
+}
+
+// ---------------------------------------------------------------------------
+// The proxy of models
+// ---------------------------------------------------------------------------
+
+/// The upstream of an hf proxy repository.
+///
+/// A proxy without an upstream is not a proxy: there is nothing to
+/// resolve against, and the answer says so instead of pretending.
+fn the_upstream(repository: &RepositoryDescriptor) -> Result<UpstreamConfig, Failure> {
+    UpstreamConfig::of(&repository.config)
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            Failure::the_failure(
+                StatusCode::BAD_GATEWAY,
+                "this hf proxy declares no upstream to resolve against",
+            )
+        })
+}
+
+/// The URL of a path in the upstream.
+///
+/// The path is **appended** to the base segment by segment: no path can
+/// change the host, the scheme or escape the base.
+fn the_upstream_url(upstream: &UpstreamConfig, path: &str) -> Result<Url, Failure> {
+    let mut url = upstream.base.clone();
+    {
+        let mut segments = url.path_segments_mut().map_err(|()| {
+            Failure::the_failure(
+                StatusCode::BAD_GATEWAY,
+                "this hf proxy declares no upstream to resolve against",
+            )
+        })?;
+        // The base ends in `/`: the last empty segment is removed so
+        // that the path does not generate a `//`.
+        segments.pop_if_empty();
+        for segment in path.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err(Failure::the_failure(
+                    StatusCode::BAD_GATEWAY,
+                    "the upstream has no clean path to address",
+                ));
+            }
+            segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+
+/// The URL of the revision document in the upstream.
+///
+/// The upstream declares the size of the files and their sha256 only
+/// when it is asked for them: the document without them says which
+/// files exist and nothing about what they are.
+fn the_upstream_revision_url(
+    upstream: &UpstreamConfig,
+    model: &ModelRef,
+    rev: &str,
+) -> Result<Url, Failure> {
+    let mut url = the_upstream_url(upstream, &hf::the_upstream_revision_path(model, rev))?;
+    url.set_query(Some("blobs=true"));
+    Ok(url)
+}
+
+/// The URL of the bytes of a file in the upstream.
+///
+/// The commit is the one the revision resolved to: the upstream serves
+/// a commit, and a commit is the only revision whose bytes do not
+/// move.
+fn the_upstream_file_url(
+    upstream: &UpstreamConfig,
+    model: &ModelRef,
+    commit: &str,
+    filename: &str,
+) -> Result<Url, Failure> {
+    the_upstream_url(
+        upstream,
+        &hf::the_upstream_file_path(model, commit, filename),
+    )
+}
+
+/// The revision of a model, as the upstream declares it.
+///
+/// The document is resolved through the proxy plane: it is the
+/// upstream's, it is kept where the proxy keeps the documents of the
+/// dialect, and it is the upstream's own that says which commit the
+/// name resolves to.
+///
+/// A document that is not a revision is not served: what the upstream
+/// does not declare is not declared, and a revision that is half
+/// declared is not a revision.
+async fn the_upstream_revision(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    upstream: &UpstreamConfig,
+    model: &ModelRef,
+    rev: &str,
+    correlation: &str,
+) -> Result<UpstreamRevision, Failure> {
+    if rev != "main" && !hf::valid_commit(rev) {
+        return Err(Failure::the_absence());
+    }
+    let asset_path = hf::the_revision_asset_path(model, rev);
+    let url = the_upstream_revision_url(upstream, model, rev)?;
+    let served = crate::resolution::the_proxy_asset_as_verified(
+        state,
+        context.account().as_str(),
+        context.principal().subject().as_str(),
+        repository,
+        &asset_path,
+        Some(url),
+        Some("application/json"),
+        None,
+        false,
+        correlation,
+    )
+    .await?;
+    // The trust gate: a proxy is a repository too, and its channel
+    // decides whether this digest may be served.
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &served.asset.digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
+    let bytes = the_content_store(state)?
+        .get(&served.asset.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    let document: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        Failure::the_failure(
+            StatusCode::BAD_GATEWAY,
+            "the upstream did not answer with a revision document",
+        )
+    })?;
+    let revision = hf::read_upstream_revision(&document).ok_or_else(|| {
+        Failure::the_failure(
+            StatusCode::BAD_GATEWAY,
+            "the upstream did not answer with a revision document",
+        )
+    })?;
+    // The document of a commit has to be the document of that commit:
+    // an upstream that answers with another one is not answering.
+    if rev != "main" && rev != revision.commit {
+        return Err(Failure::the_failure(
+            StatusCode::BAD_GATEWAY,
+            "the upstream did not answer with the revision that was asked for",
+        ));
+    }
+    Ok(revision)
+}
+
+/// The bytes of a file of a revision, resolved through the proxy plane.
+///
+/// The digest the upstream declares is the digest the bytes must have:
+/// the file of a commit is immutable, and bytes that are not the ones
+/// the upstream declared are neither published nor served.
+#[allow(clippy::too_many_arguments)]
+async fn the_file(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    upstream: &UpstreamConfig,
+    model: &ModelRef,
+    commit: &str,
+    file: &UpstreamFile,
+    correlation: &str,
+) -> Result<crate::resolution::ProxyServed, Failure> {
+    let asset_path = hf::the_file_asset_path(model, commit, &file.filename);
+    let url = the_upstream_file_url(upstream, model, commit, &file.filename)?;
+    let served = crate::resolution::the_proxy_asset_as_verified(
+        state,
+        context.account().as_str(),
+        context.principal().subject().as_str(),
+        repository,
+        &asset_path,
+        Some(url),
+        Some("application/octet-stream"),
+        file.sha256.as_deref(),
+        false,
+        correlation,
+    )
+    .await?;
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &served.asset.digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
+    // The size the upstream declared is the size of the content: a file
+    // that arrives with other bytes is not the file the revision
+    // declared, and it is not served.
+    if let Some(size) = file.size
+        && served.asset.size_bytes != size
+    {
+        return Err(Failure::the_failure(
+            StatusCode::BAD_GATEWAY,
+            "the upstream delivered a file that is not the one the revision declared",
+        ));
+    }
+    Ok(served)
+}
+
+/// A read of a **proxy** hf repository.
+///
+/// The upstream is asked for the very revision the client asked for, and
+/// what it answers is what the client reads: the revision document is
+/// the upstream's, the commit it declares is the one the bytes are
+/// named by, and the sha256 of the file is the one the upstream
+/// declared.
+///
+/// What is **not** the upstream's is the address of the bytes: the
+/// redirection of the upstream is followed here, under the egress
+/// policy of the service, and the client only ever sees a relative
+/// path of this surface.
+#[allow(clippy::too_many_arguments)]
+async fn read_proxy(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    repository_key: &str,
+    route: Route,
+    head: bool,
+    headers: &HeaderMap,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let upstream = the_upstream(repository)?;
+    let range = headers
+        .get(header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    match route {
+        Route::ApiRevision(model, rev) => {
+            let revision = the_upstream_revision(
+                state,
+                context,
+                repository,
+                &upstream,
+                &model,
+                &rev,
+                correlation,
+            )
+            .await?;
+            // The document declares the **commit** the name resolved
+            // to: the client downloads that commit and not a name that
+            // moves.
+            let document = hf::revision_document(
+                &model,
+                &revision.commit,
+                the_moment(&revision),
+                &revision.the_filenames(),
+            );
+            Ok(json_response(StatusCode::OK, &document, correlation))
+        }
+        Route::Resolve(model, rev, filename) => {
+            let revision = the_upstream_revision(
+                state,
+                context,
+                repository,
+                &upstream,
+                &model,
+                &rev,
+                correlation,
+            )
+            .await?;
+            // A revision that is neither the branch nor the commit the
+            // upstream resolved it to is a revision the upstream never
+            // served.
+            if rev != "main" && rev != revision.commit {
+                return Err(Failure::the_absence());
+            }
+            let Some(file) = revision.the_file(&filename) else {
+                return Err(Failure::the_absence());
+            };
+            let served = the_file(
+                state,
+                context,
+                repository,
+                &upstream,
+                &model,
+                &revision.commit,
+                file,
+                correlation,
+            )
+            .await?;
+            let meta = BlobMeta {
+                commit: revision.commit.clone(),
+                sha256: served.asset.digest.value.clone(),
+                size: served.asset.size_bytes,
+            };
+            if head {
+                Ok(the_pinned_redirect(
+                    repository_key,
+                    &model,
+                    &revision.commit,
+                    &meta,
+                    &filename,
+                    correlation,
+                ))
+            } else {
+                // A resolve `GET` delivers the same bytes as the
+                // `Location`: the redirect is a way of naming the blob,
+                // not a way of changing what is served.
+                let asset_path = hf::the_file_asset_path(&model, &revision.commit, &filename);
+                the_proxy_blob(
+                    state,
+                    context,
+                    repository,
+                    &asset_path,
+                    &revision.commit,
+                    &meta.sha256,
+                    head,
+                    range,
+                    correlation,
+                )
+                .await
+            }
+        }
+        Route::PinnedBlob(model, commit, digest, filename) => {
+            // The path's digest names the content: a URL that nobody
+            // built with the sha256 of what is there is a URL that is
+            // not served.
+            let asset_path = hf::the_file_asset_path(&model, &commit, &filename);
+            the_proxy_blob(
+                state,
+                context,
+                repository,
+                &asset_path,
+                &commit,
+                &digest,
+                head,
+                range,
+                correlation,
+            )
+            .await
+        }
+        // The seeded shape names a blob without a revision: the proxy
+        // serves the pinned one, and this is not it.
+        Route::Blob(..) => Err(Failure::the_absence()),
+    }
+}
+
+/// The bytes of a blob that the proxy holds.
+///
+/// The blob is read from the catalog and from the CAS: the bytes are
+/// **ours** by now, and the upstream is not asked for them again.
+#[allow(clippy::too_many_arguments)]
+async fn the_proxy_blob(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    asset_path: &str,
+    commit: &str,
+    digest: &str,
+    head: bool,
+    range: Option<&str>,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let Some(asset) = the_current_asset(state, context, &repository.repo_key, asset_path).await?
+    else {
+        return Err(Failure::the_absence());
+    };
+    if asset.digest.value != digest {
+        return Err(Failure::the_absence());
+    }
+    crate::trust::admit(state, context.account().as_str(), repository, &asset.digest)
+        .await
+        .map_err(the_admission_error)?;
+    // The length is the one of the content that is held: the client
+    // reads it in the metadata of the blob and downloads what it says.
+    let meta = BlobMeta {
+        commit: commit.to_string(),
+        sha256: digest.to_string(),
+        size: asset.size_bytes,
+    };
+    the_bytes(state, &asset, &meta, head, &None, range, correlation)
+}
+
+/// The resolve `302` of a pinned revision.
+///
+/// The `Location` is a relative path that names the commit and the
+/// digest of the blob: the client follows it here and never sees the
+/// address of the upstream.
+fn the_pinned_redirect(
+    repository_key: &str,
+    model: &ModelRef,
+    commit: &str,
+    meta: &BlobMeta,
+    filename: &str,
+    correlation: &str,
+) -> Response {
+    let location = hf::the_pinned_download_location(
+        &format!("/hf/{repository_key}"),
+        model,
+        commit,
+        meta,
+        filename,
+    );
+    the_redirect_with(location, meta, correlation)
+}
+
+/// The moment the upstream says the revision moved.
+fn the_moment(revision: &UpstreamRevision) -> DateTime<Utc> {
+    revision
+        .last_modified
+        .as_deref()
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .map(|at| at.with_timezone(&Utc))
+        .unwrap_or_else(Utc::now)
 }

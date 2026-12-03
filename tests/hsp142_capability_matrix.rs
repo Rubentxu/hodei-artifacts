@@ -771,6 +771,21 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
         Accreditation::NotSupported,
         "galaxy has no group modality"
     );
+    // The proxy of models is accredited by the suite that exercises it
+    // with the real client, and the seeded hub is not a modality that
+    // can be declared (HSP-368).
+    let hf_proxy = hodei_catalog::conformance_cell(RepositoryFormat::Hf, RepositoryMode::Proxy);
+    assert_eq!(hf_proxy.dialect, "hf-hub-proxy");
+    assert_eq!(hf_proxy.evidence, &["hsp368_hf_proxy"]);
+    assert_eq!(hf_proxy.native_client_evidence, &["hsp368_hf_proxy"]);
+    assert_eq!(hf_proxy.status, Accreditation::NativeClient);
+    let hf_hosted = hodei_catalog::conformance_cell(RepositoryFormat::Hf, RepositoryMode::Hosted);
+    assert_eq!(hf_hosted.dialect, "hf-hub-seeded-readonly");
+    assert_eq!(hf_hosted.status, Accreditation::NotSupported);
+    assert!(!hf_hosted.declarable && !hf_hosted.served);
+    let hf_group = hodei_catalog::conformance_cell(RepositoryFormat::Hf, RepositoryMode::Group);
+    assert_eq!(hf_group.status, Accreditation::NotSupported);
+    assert!(!hf_group.declarable && !hf_group.served);
 
     let commit = the_commit();
     let report = the_report(&matrix, &commit);

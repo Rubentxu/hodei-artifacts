@@ -692,8 +692,14 @@ mod tests {
         );
 
         // Classic helm is offered as creatable in `formats` in its hosted and
-        // proxy modalities; hf is not offered anywhere (read-only seeded content).
-        assert!(caps.formats.iter().all(|f| f.name != "hf"));
+        // proxy modalities, and hf is offered in its proxy modality; the
+        // seeded hub of hf is not a creatable modality.
+        assert!(caps.formats.iter().all(|f| f.name != "hf" || f.modes == ["proxy"]));
+        assert!(
+            caps.formats
+                .iter()
+                .all(|f| f.name != "helm" || f.modes == ["hosted", "proxy"])
+        );
 
         // The classic helm hosted and proxy cells speak the helm-classic-index
         // dialect; group stays refused.
@@ -733,19 +739,49 @@ mod tests {
             }
         }));
 
+        // The hf proxy is offered: it is a modality that can be created
+        // and that this deployment serves.
+        let hf = caps
+            .formats
+            .iter()
+            .find(|f| f.name == "hf")
+            .expect("hf served");
+        assert_eq!(hf.modes, vec!["proxy"]);
+        let hf_proxy = hf
+            .operations
+            .iter()
+            .find(|op| op.mode == "proxy")
+            .expect("hf proxy operation");
+        assert_eq!(hf_proxy.dialect, "hf-hub-proxy");
+        assert!(hf_proxy.declarable && hf_proxy.served);
+        assert_eq!(hf_proxy.requires, vec!["proxy"]);
+        assert_eq!(hf_proxy.accreditation, "native_client");
+        assert!(hf_proxy.accredited_with_native_client);
+
+        // The seeded hub is not a modality: it is served by the surface
+        // but it cannot be declared, and the registry says so.
         let hf = caps
             .declared_formats
             .iter()
             .find(|f| f.name == "hf")
             .expect("hf declared");
-        assert!(hf.modes.is_empty());
-        assert!(hf.operations.iter().all(|op| {
-            !op.declarable
-                && !op.served
-                && op.dialect == "hf-hub-seeded-readonly"
-                && op.accreditation == "not_supported"
-                && !op.accredited_with_native_client
-        }));
+        assert_eq!(hf.modes, vec!["proxy"]);
+        let hf_hosted = hf
+            .operations
+            .iter()
+            .find(|op| op.mode == "hosted")
+            .expect("hf hosted operation");
+        assert!(!hf_hosted.declarable && !hf_hosted.served);
+        assert_eq!(hf_hosted.dialect, "hf-hub-seeded-readonly");
+        assert_eq!(hf_hosted.accreditation, "not_supported");
+        assert!(!hf_hosted.accredited_with_native_client);
+        let hf_group = hf
+            .operations
+            .iter()
+            .find(|op| op.mode == "group")
+            .expect("hf group operation");
+        assert!(!hf_group.declarable && !hf_group.served);
+        assert_eq!(hf_group.dialect, "hf-group-unsupported");
 
         // Terraform distinguishes module registry (hosted) vs provider mirror (proxy).
         let terraform = caps
