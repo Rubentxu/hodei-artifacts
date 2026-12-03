@@ -295,6 +295,13 @@ base64 = { workspace = true }
 # trusts it for the rest of the host.
 reqwest = { workspace = true }
 bytes = { workspace = true }
+# El Chart.yaml de un chart clasico se lee en la publicacion y en el indice
+# derivado: es el unico documento YAML que la superficie helm interpreta.
+serde_yaml = "0.9"
+# El recorrido del tar del chart lo hace el crate `tar`, no un parser
+# propio: la semantica de extractores (ustar/PAX/GNU) es la que hay que
+# imitar, y ahi el crate es la autoridad probada contra los formatos.
+tar = "0.4"
 
 # Testing utilities
 tempfile = { workspace = true }
@@ -312,10 +319,6 @@ aws-credential-types = { version = "1", features = ["hardcoded-credentials"] }
 # codecs: el fixture se escribe *stored*, que no necesita ninguno.
 zip = { version = "3.0.0", default-features = false }
 flate2 = "1.1.11"
-# El contrato de OpenAPI se lee en las pruebas: una prueba que compara lo
-# que el contrato declara con lo que la ruta sirve necesita leerlo, y no
-# adivinarlo.
-serde_yaml = "0.9"
 # El IT del catálogo Dgraph (HSP-187) abre el motor de verdad: el cliente
 # autenticado y la guarda versionada viven aquí.
 hodei-graph-client = { path = "crates/hodei-graph-client" }

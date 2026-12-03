@@ -23,9 +23,12 @@
 
 mod support;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use hodei_trust_policy::{Requirement, TrustPolicy};
 use support::{
     Case, Deployment, FIRST_ACCOUNT, FIRST_ONLY_REPOSITORY, FIRST_REPOSITORY, SECOND_ACCOUNT,
     SECOND_REPOSITORY,
@@ -849,4 +852,1950 @@ fn the_report_is_written_where_the_ci_can_read_it() {
         markdown.contains("redactad"),
         "the report does not say that the credentials are redacted:\n{markdown}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// UNI-B01 — internal binary releases installed by `mise`.
+//
+// A release of an internal tool is **content at a path**: a tarball with a
+// real executable, published through the same raw surface as any other
+// bytes, with its digest declared and the path immutable. The version list
+// the installer discovers is **derived** from what is committed, never
+// kept. And the client here is the real `mise`, which resolves, downloads,
+// verifies the checksum and installs by itself.
+// ---------------------------------------------------------------------------
+
+/// Writes a trust policy file and returns its path.
+///
+/// The requirements of the trusted channel are a matter of other suites:
+/// here the channel is exercised as a door that is closed or open, and
+/// any software satisfies the policy.
+fn trust_policy_file(deployment: &Deployment, requirements: Vec<Requirement>) -> String {
+    let policy = TrustPolicy::new("default", "1", requirements);
+    let path = deployment.directory.path().join("trust-policy.json");
+    std::fs::write(&path, serde_json::to_vec(&policy).expect("the policy")).expect("written");
+    path.to_string_lossy().into_owned()
+}
+
+/// Where `mise` is, as an **absolute** path.
+///
+/// The consumer runs `mise` in an environment of its own, whose `PATH`
+/// holds only the system directories: a bare `mise` found through the
+/// `PATH` of whoever launched the tests would not be found **there**,
+/// and the run would die looking for a command that its own harness
+/// named. That is why this lookup never returns a name: it returns the
+/// first absolute path that exists and answers `--version` — the one
+/// stated in `HODEI_MISE_BIN` (resolved through the `PATH` when it is a
+/// name), the one found in the `PATH`, or the usual place of a user
+/// install. If none of them answers, the bare name travels, and
+/// [`require_mise`] is the one that says it clearly.
+fn the_mise() -> PathBuf {
+    THE_MISE
+        .get_or_init(|| {
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            if let Some(stated) = std::env::var_os("HODEI_MISE_BIN") {
+                let stated = PathBuf::from(stated);
+                if stated.is_absolute() {
+                    candidates.push(stated);
+                } else {
+                    // A name, not a path: the `PATH` of this process
+                    // decides where it is.
+                    candidates.extend(in_the_path(&stated.to_string_lossy()));
+                }
+            }
+            candidates.extend(in_the_path("mise"));
+            if let Some(home) = std::env::var_os("HOME") {
+                candidates.push(PathBuf::from(home).join(".local/bin/mise"));
+            }
+            candidates
+                .into_iter()
+                .find(|candidate| {
+                    candidate.is_file()
+                        && Command::new(candidate)
+                            .arg("--version")
+                            .output()
+                            .is_ok_and(|output| output.status.success())
+                })
+                .unwrap_or_else(|| PathBuf::from("mise"))
+        })
+        .clone()
+}
+
+/// The absolute paths where `name` lives in the `PATH` of this process.
+fn in_the_path(name: &str) -> Vec<PathBuf> {
+    std::env::var_os("PATH")
+        .map(|paths| {
+            std::env::split_paths(&paths)
+                .map(|directory| directory.join(name))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Where `mise` is: it is looked up **once**.
+static THE_MISE: OnceLock<PathBuf> = OnceLock::new();
+
+/// Requires the command-line `mise`.
+fn require_mise() {
+    let found = Command::new(the_mise())
+        .arg("--version")
+        .output()
+        .map(|output| output.status.success())
+        .unwrap_or(false);
+    assert!(
+        found,
+        "the mise CLI is not installed: the mise suite needs `mise` in the PATH (or HODEI_MISE_BIN)"
+    );
+}
+
+/// The tool the releases carry.
+const TOOL: &str = "hodei-hello";
+
+/// The repository the releases are published to.
+const MISE_REPOSITORY: &str = FIRST_REPOSITORY;
+
+/// The path of a release archive in the registry.
+///
+/// The convention of a release: `mise/{tool}/{version}/{file}`, with the
+/// file named after the tool, the version and the platform it was built
+/// for. The convention is what the installer's URL template spells, and
+/// what the derived version list reads back.
+fn the_release_path(tool: &str, version: &str, file: &str) -> String {
+    the_path(MISE_REPOSITORY, &format!("mise/{tool}/{version}/{file}"))
+}
+
+/// The **asset path** of a release file: the path inside the repository,
+/// as the catalog and the promotion API name it.
+fn the_release_asset(tool: &str, version: &str, file: &str) -> String {
+    format!("mise/{tool}/{version}/{file}")
+}
+
+/// The name of the archive of a release.
+fn the_archive_name(tool: &str, version: &str) -> String {
+    format!("{tool}-{version}-linux-x64.tar.gz")
+}
+
+/// Builds the archive of a release: a gzip tar that carries **one real
+/// executable**.
+///
+/// The executable answers `--version` with the tool and its version, so
+/// that what the installer runs at the end is what was published. The
+/// digest is stated by `sha256sum`, a program that has nothing to do with
+/// this service.
+fn a_release(root: &Path, tool: &str, version: &str) -> (PathBuf, String) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = root.join(format!("{tool}-{version}"));
+    std::fs::create_dir_all(directory.join("bin")).expect("the skeleton of the release");
+    let binary = directory.join("bin").join(tool);
+    std::fs::write(
+        &binary,
+        format!(
+            "#!/bin/sh\ncase \"$1\" in --version) echo \"{tool} {version}\" ;; *) echo \"{tool} {version}\" ;; esac\n"
+        ),
+    )
+    .expect("the executable is written");
+    std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755))
+        .expect("the executable is executable");
+    let archive = root.join(the_archive_name(tool, version));
+    let status = Command::new("tar")
+        .arg("czf")
+        .arg(&archive)
+        .arg(format!("{tool}-{version}"))
+        .current_dir(root)
+        .status()
+        .expect("tar runs");
+    assert!(status.success(), "the release archive is built");
+    let digest = support::sha256_of(&archive);
+    (archive, digest)
+}
+
+/// The checksum sidecar of a release, as `sha256sum` writes it.
+fn the_checksum_file(archive_name: &str, digest: &str) -> Vec<u8> {
+    format!("{digest}  {archive_name}\n").into_bytes()
+}
+
+/// Publishes one file of a release, with its digest declared.
+///
+/// The declared digest is the promise of the publisher: a body that does
+/// not match it is refused, and a digest that is not declared is computed
+/// by the service. The `curl` of the report is the `curl` that runs.
+fn publish_the_release(
+    port: u16,
+    token: &str,
+    path: &str,
+    file: &Path,
+    digest: &str,
+) -> support::Answer {
+    support::Curl::call_with_headers(
+        port,
+        "PUT",
+        path,
+        token,
+        Some(file),
+        &[("x-checksum-sha256", digest)],
+        None,
+    )
+    .run()
+}
+
+/// The `mise.toml` of a consumer that pins one release.
+///
+/// The version, the URL template and the checksum are **pinned**: what is
+/// installed is what the operator wrote down, and the checksum is the
+/// digest the publisher declared. The `version_list_url` is the derived
+/// list of the registry: `latest` and `ls-remote` read it from there.
+///
+/// The credential is **not** in the file: it travels in the `.netrc`.
+fn a_mise_config(port: u16, version: &str, checksum: &str) -> String {
+    let base = format!("http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}/mise/{TOOL}");
+    format!(
+        "[tools]\n\
+         \"http:{TOOL}\" = {{ version = \"{version}\", \
+         url = \"{base}/{{{{ version }}}}/{TOOL}-{{{{ version }}}}-{{{{ os() }}}}-{{{{ arch() }}}}.tar.gz\", \
+         checksum = \"sha256:{checksum}\", \
+         version_list_url = \"{base}/versions.txt\" }}\n"
+    )
+}
+
+/// The private Aqua registry and fixed package declaration of a consumer.
+fn a_mise_aqua_config(port: u16, version: &str) -> String {
+    let registry = format!("http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}/aqua/");
+    format!(
+        "[settings]\n\
+         aqua.registries = [\"{registry}\"]\n\
+         aqua.baked_registry = false\n\
+         aqua.registry_cache_ttl = \"0s\"\n\
+         registry_floating = false\n\
+         [tools]\n\
+         \"aqua:{TOOL}\" = \"{version}\"\n"
+    )
+}
+
+/// The curated Aqua recipe downloads the approved Raw release and its SHA-256 sidecar.
+fn an_aqua_registry(port: u16) -> String {
+    let base = format!("http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}");
+    format!(
+        r#"packages:
+  - type: http
+    name: {TOOL}
+    description: Private Hodei UAT tool
+    url: "{base}/mise/{TOOL}/{{{{.Version}}}}/{TOOL}-{{{{.Version}}}}-linux-x64.tar.gz"
+    files:
+      - name: {TOOL}
+        src: "{TOOL}-{{{{.Version}}}}/bin/{TOOL}"
+    supported_envs:
+      - linux
+      - amd64
+    checksum:
+      type: http
+      url: "{base}/mise/{TOOL}/{{{{.Version}}}}/{TOOL}-{{{{.Version}}}}-linux-x64.tar.gz.sha256"
+      algorithm: sha256
+      file_format: regexp
+      pattern:
+        checksum: '^\b([A-Fa-f0-9]{{64}})\b'
+        file: '^\b[A-Fa-f0-9]{{64}}\b\s+(\S+)$'
+"#
+    )
+}
+
+/// The Aqua package whose name has three segments.
+///
+/// The name of a package is its **identity** in the catalogue, and not a
+/// label: `owner/repo` is how the client names a package that is not a tool
+/// of its own, and it warns —the `invalid aqua tool` notice— when the name
+/// has no `/` in it. The identity of a real package of a third party would
+/// be its own, so the name of this one is built with the domain reserved for
+/// examples: `example.com` is not anybody's host, and `hodei/hello` under
+/// it is not the identity of any published package. Publishing the binary
+/// of a tool under the identity of another one would be an impersonation,
+/// and this test does not do it.
+const AQUA_NESTED_PACKAGE: &str = "example.com/hodei/hello";
+
+/// The curated Aqua recipe of a package whose name has three segments.
+///
+/// The release is published under `mise/{name}/{version}/`, and the name
+/// carries the slashes: the directory of the release is a nested one.
+fn an_aqua_registry_of_a_nested_name(port: u16) -> String {
+    let base = format!("http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}");
+    format!(
+        r#"packages:
+  - type: http
+    name: {AQUA_NESTED_PACKAGE}
+    description: Private Hodei UAT tool with a name of three segments
+    url: "{base}/mise/{AQUA_NESTED_PACKAGE}/{{{{.Version}}}}/{TOOL}-{{{{.Version}}}}-linux-x64.tar.gz"
+    files:
+      - name: {TOOL}
+        src: "{TOOL}-{{{{.Version}}}}/bin/{TOOL}"
+    supported_envs:
+      - linux
+      - amd64
+    checksum:
+      type: http
+      url: "{base}/mise/{AQUA_NESTED_PACKAGE}/{{{{.Version}}}}/{TOOL}-{{{{.Version}}}}-linux-x64.tar.gz.sha256"
+      algorithm: sha256
+      file_format: regexp
+      pattern:
+        checksum: '^\b([A-Fa-f0-9]{{64}})\b'
+        file: '^\b[A-Fa-f0-9]{{64}}\b\s+(\S+)$'
+"#
+    )
+}
+
+/// The private Aqua registry and fixed package declaration of a consumer,
+/// for the package whose name has three segments.
+fn a_mise_aqua_config_of_a_nested_name(port: u16, version: &str) -> String {
+    let registry = format!("http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}/aqua/");
+    format!(
+        "[settings]\n\
+         aqua.registries = [\"{registry}\"]\n\
+         aqua.baked_registry = false\n\
+         aqua.registry_cache_ttl = \"0s\"\n\
+         registry_floating = false\n\
+         [tools]\n\
+         \"aqua:{AQUA_NESTED_PACKAGE}\" = \"{version}\"\n"
+    )
+}
+
+/// The result of a `mise` run.
+struct MiseRun {
+    ok: bool,
+    output: String,
+    stdout: String,
+    stderr: String,
+}
+
+/// An isolated `mise`: its project directory, its data, cache, config and
+/// state directories, and its credential in the `.netrc`.
+///
+/// Nothing of the machine of whoever runs the tests is read or written:
+/// the `HOME` is the project directory, and every `mise` directory of
+/// state is one of the consumer. The credential lives in the `.netrc`
+/// with `0600`, where `mise` reads it: it is never in `argv`, never in
+/// the `mise.toml` and never in the lockfile.
+struct Mise {
+    root: PathBuf,
+}
+
+impl Mise {
+    /// A consumer in its own directory.
+    fn new(root: &Path, name: &str) -> Self {
+        let root = root.join(name);
+        for directory in ["data", "cache", "config", "state"] {
+            std::fs::create_dir_all(root.join(directory)).expect("the mise directories");
+        }
+        Self { root }
+    }
+
+    /// Writes the `mise.toml` of the consumer.
+    fn write_config(&self, config: &str) {
+        std::fs::write(self.root.join("mise.toml"), config).expect("the mise.toml is written");
+    }
+
+    /// Writes the lockfile beside the `mise.toml`.
+    fn write_lockfile(&self, lockfile: &str) {
+        std::fs::write(self.root.join("mise.lock"), lockfile).expect("the mise.lock is written");
+    }
+
+    /// Writes the `.netrc` with the credential, and closes it.
+    fn write_netrc(&self, token: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let netrc = self.root.join(".netrc");
+        std::fs::write(
+            &netrc,
+            format!("machine 127.0.0.1\nlogin hodei\npassword {token}\n"),
+        )
+        .expect("the .netrc is written");
+        std::fs::set_permissions(&netrc, std::fs::Permissions::from_mode(0o600))
+            .expect("the .netrc is private");
+    }
+
+    /// The content of the lockfile, if there is one.
+    fn the_lockfile(&self) -> String {
+        std::fs::read_to_string(self.root.join("mise.lock")).unwrap_or_default()
+    }
+
+    /// How many tools the consumer has installed.
+    ///
+    /// An installer that fails must leave this at zero: the negative
+    /// cases are not "the command said no", they are "nothing was
+    /// installed".
+    fn the_installs(&self) -> usize {
+        let Ok(entries) = std::fs::read_dir(self.root.join("data/installs")) else {
+            return 0;
+        };
+        entries.flatten().count()
+    }
+
+    /// Trusts the project config: a config a consumer has not trusted is
+    /// a config `mise` refuses to read at all.
+    fn trust(&self) {
+        let outcome = self.run(&["trust", &self.root.to_string_lossy()]);
+        assert!(
+            outcome.ok,
+            "the project config is trusted:\n{}",
+            outcome.output
+        );
+    }
+
+    /// Runs `mise` with every directory of state inside the consumer.
+    fn run(&self, args: &[&str]) -> MiseRun {
+        let output = Command::new(the_mise())
+            .args(args)
+            .current_dir(&self.root)
+            .env_clear()
+            .env("PATH", "/usr/bin:/usr/sbin:/bin")
+            .env("HOME", &self.root)
+            .env("MISE_DATA_DIR", self.root.join("data"))
+            .env("MISE_CACHE_DIR", self.root.join("cache"))
+            .env("MISE_CONFIG_DIR", self.root.join("config"))
+            .env("MISE_STATE_DIR", self.root.join("state"))
+            .env("MISE_YES", "1")
+            // Unexpected non-loopback HTTP requests fail through this closed proxy.
+            .env("HTTP_PROXY", "http://127.0.0.1:9")
+            .env("HTTPS_PROXY", "http://127.0.0.1:9")
+            .env("ALL_PROXY", "http://127.0.0.1:9")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("http_proxy", "http://127.0.0.1:9")
+            .env("https_proxy", "http://127.0.0.1:9")
+            .env("all_proxy", "http://127.0.0.1:9")
+            .env("no_proxy", "127.0.0.1,localhost")
+            .output()
+            .expect("mise runs");
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        let mut text = stdout.clone();
+        text.push_str(&stderr);
+        MiseRun {
+            ok: output.status.success(),
+            output: text,
+            stdout,
+            stderr,
+        }
+    }
+
+    /// Runs `mise` and asserts it succeeded.
+    fn run_ok(&self, args: &[&str]) -> MiseRun {
+        let run = self.run(args);
+        assert!(
+            run.ok,
+            "`mise {}` did not succeed:\n{}",
+            args.join(" "),
+            run.output
+        );
+        run
+    }
+
+    /// Runs `mise` and asserts it **failed**: a negative case that does
+    /// not fail is a guarantee that is not there.
+    fn run_failed(&self, args: &[&str]) -> MiseRun {
+        let run = self.run(args);
+        assert!(
+            !run.ok,
+            "`mise {}` was expected to fail and succeeded:\n{}",
+            args.join(" "),
+            run.output
+        );
+        run
+    }
+}
+
+/// The version the installed tool answers with.
+///
+/// The verification is not "the install command exited zero": the
+/// installed binary is **executed**, and what it says is what was
+/// published.
+fn the_version_answer(consumer: &Mise) -> String {
+    let run = consumer.run_ok(&["exec", &format!("http:{TOOL}"), "--", TOOL, "--version"]);
+    let answer = run.output.trim();
+    assert_eq!(
+        answer,
+        format!("{TOOL} 1.0.0"),
+        "the installed tool answers with the version that was published"
+    );
+    answer.to_string()
+}
+
+/// The releases of the walkthrough: two versions, one platform.
+///
+/// The archive is built once per version and published with its declared
+/// digest; the sidecar carries the digest `sha256sum` wrote, so that the
+/// operator who writes the `mise.toml` copies it from the registry and
+/// not from memory.
+fn the_published_releases(
+    deployment: &Deployment,
+    port: u16,
+    token: &str,
+) -> Vec<(String, String)> {
+    let staging = deployment.directory.path().join("releases");
+    std::fs::create_dir_all(&staging).expect("the staging of the releases");
+    let mut published = Vec::new();
+    for version in ["1.0.0", "1.1.0"] {
+        let (archive, digest) = a_release(&staging, TOOL, version);
+        let name = the_archive_name(TOOL, version);
+        let sidecar = staging.join(format!("{name}.sha256"));
+        std::fs::write(&sidecar, the_checksum_file(&name, &digest))
+            .expect("the sidecar is written");
+        let sidecar_digest = support::sha256_of(&sidecar);
+        // The files go **first**: the version list is derived from what is
+        // committed, so a version cannot be listed before its files are
+        // there. There is no index to publish out of order.
+        for (path, file, declared) in [
+            (
+                the_release_path(TOOL, version, &name),
+                archive.clone(),
+                digest.clone(),
+            ),
+            (
+                the_release_path(TOOL, version, &format!("{name}.sha256")),
+                sidecar,
+                sidecar_digest,
+            ),
+        ] {
+            let answer = publish_the_release(port, token, &path, &file, &declared);
+            assert_eq!(
+                answer.status,
+                201,
+                "the publication of {path} failed:\n{}",
+                deployment.the_log()
+            );
+        }
+        published.push((version.to_string(), digest));
+    }
+    published
+}
+
+/// The releases of the package whose name has three segments.
+///
+/// The **asset path** is nested: `mise/example.com/hodei/hello/1.0.0/`. The
+/// file it carries is the tool's own archive, and its sidecar is next to
+/// it, and the digest of the sidecar is the digest of the archive.
+fn the_published_nested_releases(
+    deployment: &Deployment,
+    port: u16,
+    token: &str,
+) -> Vec<(String, String)> {
+    let staging = deployment.directory.path().join("nested-releases");
+    std::fs::create_dir_all(&staging).expect("the staging of the nested releases");
+    let mut published = Vec::new();
+    for version in ["1.0.0"] {
+        let (archive, digest) = a_release(&staging, TOOL, version);
+        let name = the_archive_name(TOOL, version);
+        let sidecar = staging.join(format!("{name}.sha256"));
+        std::fs::write(&sidecar, the_checksum_file(&name, &digest))
+            .expect("the sidecar is written");
+        let sidecar_digest = support::sha256_of(&sidecar);
+        for (path, file, declared) in [
+            (
+                the_release_path(AQUA_NESTED_PACKAGE, version, &name),
+                archive.clone(),
+                digest.clone(),
+            ),
+            (
+                the_release_path(AQUA_NESTED_PACKAGE, version, &format!("{name}.sha256")),
+                sidecar,
+                sidecar_digest,
+            ),
+        ] {
+            let answer = publish_the_release(port, token, &path, &file, &declared);
+            assert_eq!(
+                answer.status,
+                201,
+                "the publication of {path} failed:\n{}",
+                deployment.the_log()
+            );
+        }
+        published.push((version.to_string(), digest));
+    }
+    published
+}
+
+/// The walkthrough a release takes from the registry to `mise exec`.
+///
+/// Two versions are published with their digests; the version list is
+/// **derived** (there is no index asset to publish); the real `mise`
+/// resolves the versions, installs the pinned one, executes it, records
+/// the lockfile and installs it again on a clean machine from the
+/// lockfile alone.
+#[test]
+fn a_release_published_in_the_registry_is_installed_by_mise() {
+    require_mise();
+    let deployment = a_deployment();
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let released = the_published_releases(&deployment, port, &token);
+    let digest_of_100 = released
+        .iter()
+        .find(|(version, _)| version == "1.0.0")
+        .map(|(_, digest)| digest.clone())
+        .expect("the 1.0.0 release");
+
+    // The derived version list: both versions, sorted the way a person
+    // reads them, with the digest of the **document** in the ETag.
+    let list_path = the_release_path(TOOL, "versions.txt", "")
+        .trim_end_matches('/')
+        .to_string();
+    let list_file = deployment.directory.path().join("versions.txt");
+    let listed = support::Curl::download(port, &list_path, &token, Some(&list_file)).run();
+    assert_eq!(
+        listed.status,
+        200,
+        "the derived version list is served:\n{}",
+        deployment.the_log()
+    );
+    let list_body =
+        String::from_utf8_lossy(&std::fs::read(&list_file).expect("the list")).into_owned();
+    assert!(
+        list_body.lines().eq(["1.0.0", "1.1.0"]),
+        "the derived list names the versions that were committed: {list_body:?}"
+    );
+    assert!(
+        listed.header("etag").is_some(),
+        "the derived list carries the ETag of the document"
+    );
+
+    // The consumer: pins 1.0.0, reads the versions from the registry,
+    // authenticates through the `.netrc`.
+    let root = deployment.directory.path().join("consumers");
+    let consumer = Mise::new(&root, "operator");
+    consumer.write_config(&a_mise_config(port, "1.0.0", &digest_of_100));
+    consumer.write_netrc(&token);
+    consumer.trust();
+
+    let mut case = the_case(
+        "UNI-B01-01",
+        &format!("dos versiones de {TOOL} publicadas con su digest y mise 2026.8.6"),
+        "mise resuelve, instala la version fijada, la ejecuta y la bloquea en mise.lock",
+        &format!(
+            "mise install ; mise exec http:{TOOL} -- {TOOL} --version ; mise ls-remote http:{TOOL} ; mise lock"
+        ),
+    );
+    support::record(case.clone());
+
+    let installed = consumer.run_ok(&["install"]);
+    assert!(
+        installed.output.contains("installed"),
+        "the install says what it installed:\n{}",
+        installed.output
+    );
+    let answered = the_version_answer(&consumer);
+
+    // The versions the installer discovers come from the registry, and
+    // both released versions are there.
+    let remote = consumer.run_ok(&["ls-remote", &format!("http:{TOOL}")]);
+    for (version, _) in &released {
+        assert!(
+            remote.output.contains(version),
+            "`mise ls-remote` has to name {version}:\n{}",
+            remote.output
+        );
+    }
+
+    // The lockfile records the URL and the digest, and carries no
+    // credential: what it records is what was downloaded, from where, and
+    // what its bytes hashed to.
+    consumer.run_ok(&["lock"]);
+    let lockfile = consumer.the_lockfile();
+    assert!(
+        lockfile.contains(&format!("checksum = \"sha256:{digest_of_100}\"")),
+        "the lockfile records the digest: {lockfile}"
+    );
+    assert!(
+        lockfile.contains(&format!("/repository/{MISE_REPOSITORY}/mise/{TOOL}/1.0.0/")),
+        "the lockfile records the URL of the release: {lockfile}"
+    );
+    assert!(
+        !lockfile.contains(&token),
+        "the lockfile must not carry the credential"
+    );
+    let config = std::fs::read_to_string(consumer.root.join("mise.toml")).expect("the config");
+    assert!(
+        !config.contains(&token),
+        "the mise.toml must not carry the credential"
+    );
+
+    case.outcome = format!(
+        "mise exec respondio \"{answered}\", ls-remote nombro 1.0.0 y 1.1.0, mise.lock con url y checksum"
+    );
+    case.passed = true;
+    support::record(case);
+
+    // A clean machine installs from the lockfile alone: same project,
+    // empty cache, same registry. And what it installs is what was
+    // locked.
+    let clean = Mise::new(&root, "clean-machine");
+    clean.write_config(&config);
+    clean.write_lockfile(&lockfile);
+    clean.write_netrc(&token);
+    clean.trust();
+    let mut case = the_case(
+        "UNI-B01-02",
+        "un mise.lock con url y checksum y una cache vacia",
+        "mise install --locked reinstala desde el registro y verifica el checksum",
+        "mise install --locked ; mise exec http:hodei-hello -- hodei-hello --version",
+    );
+    support::record(case.clone());
+    clean.run_ok(&["install", "--locked"]);
+    assert!(
+        clean.the_installs() >= 1,
+        "the clean machine has the tool installed"
+    );
+    let answered_clean = the_version_answer(&clean);
+    case.outcome = format!("mise exec respondio \"{answered_clean}\" con cero descargas externas");
+    case.passed = true;
+    support::record(case);
+
+    support::stop(&mut service);
+}
+
+/// Invalid Aqua recipes fail closed before an external or cross-repository URL is served.
+///
+/// The test carries its own **control**: the same deployment, with a valid
+/// manifest, answers `200` and the projection carries the recipe. A negative
+/// that answered `404` because the projection never worked would pass
+/// without saying anything about the recipe that was refused.
+///
+/// The repository accepts a replacement, so that the control and the
+/// negative are served by **one** deployment and by one manifest path.
+#[test]
+fn a_private_aqua_registry_rejects_external_urls_foreign_repositories_and_duplicate_names() {
+    for (case_name, transform) in [
+        (
+            "external",
+            Box::new(|registry: String, port: u16| {
+                registry.replace(
+                    &format!("http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}"),
+                    "https://outside.example/repository/other",
+                )
+            }) as Box<dyn Fn(String, u16) -> String>,
+        ),
+        (
+            "foreign-repository",
+            Box::new(|registry: String, _port: u16| {
+                registry.replace(
+                    &format!("/repository/{MISE_REPOSITORY}/mise/"),
+                    "/repository/other-repository/mise/",
+                )
+            }),
+        ),
+        (
+            "duplicate-name",
+            Box::new(|registry: String, _port: u16| {
+                let recipe_start = registry.find("  - type:").expect("recipe start");
+                let duplicate = registry[recipe_start..].to_string();
+                format!("{registry}{duplicate}")
+            }),
+        ),
+        (
+            // A key that would make the client verify the attestations of
+            // the artefact against GitHub is not admitted at all.
+            "forbidden-key",
+            Box::new(|registry: String, _port: u16| {
+                registry.replace(
+                    "    checksum:",
+                    "    github_artifact_attestations:\n      enabled: true\n    checksum:",
+                )
+            }),
+        ),
+    ] {
+        let deployment = Deployment::new();
+        deployment.seed_with_replacement(&[MISE_REPOSITORY]);
+        let port = support::free_port();
+        let public_base = format!("http://127.0.0.1:{port}");
+        let service =
+            deployment.start_on(port, &[("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base)]);
+        let token = support::token(FIRST_ACCOUNT, "alice");
+        let registry_path = the_path(MISE_REPOSITORY, "aqua/registry.yaml");
+        // The release is published: a recipe is projected only when a
+        // release of it is servable.
+        the_published_releases(&deployment, port, &token);
+
+        // The control: a valid manifest is served, and its recipe is in it.
+        let valid = deployment.directory.path().join("valid-registry.yaml");
+        std::fs::write(&valid, an_aqua_registry(port)).expect("the valid registry is saved");
+        let published = publish_the_release(
+            port,
+            &token,
+            &registry_path,
+            &valid,
+            &support::sha256_of(&valid),
+        );
+        assert_eq!(published.status, 201, "{}", deployment.the_log());
+        let projected_path = deployment.directory.path().join("control-registry.yaml");
+        let control =
+            support::Curl::download(port, &registry_path, &token, Some(&projected_path)).run();
+        assert_eq!(control.status, 200, "the control: {}", deployment.the_log());
+        let control = std::fs::read_to_string(&projected_path).expect("the control is saved");
+        assert!(
+            control.contains(TOOL),
+            "the control projects the recipe:\n{control}"
+        );
+
+        // The negative: the same deployment, with the manifest replaced.
+        let path = deployment
+            .directory
+            .path()
+            .join(format!("{case_name}.yaml"));
+        std::fs::write(&path, transform(an_aqua_registry(port), port))
+            .expect("the invalid registry is saved");
+        let published = publish_the_release(
+            port,
+            &token,
+            &registry_path,
+            &path,
+            &support::sha256_of(&path),
+        );
+        assert_eq!(
+            published.status,
+            200,
+            "the replacement of the manifest: {}",
+            deployment.the_log()
+        );
+        let response = support::Curl::download(port, &registry_path, &token, None).run();
+        assert_eq!(
+            response.status,
+            404,
+            "{case_name}: {}",
+            deployment.the_log()
+        );
+        drop(service);
+    }
+}
+
+/// Oversized Aqua manifests are rejected before parsing, regardless of their YAML shape.
+///
+/// The manifest is a **valid** one: what is refused is its size, and not
+/// its shape. A body that is not YAML at all would be refused by the parse
+/// as well, and the test would not tell the two apart.
+#[test]
+fn a_private_aqua_registry_rejects_manifests_larger_than_one_mibibyte() {
+    let deployment = a_deployment();
+    let port = support::free_port();
+    let public_base = format!("http://127.0.0.1:{port}");
+    let service = deployment.start_on(port, &[("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let oversized = deployment.directory.path().join("oversized-registry.yaml");
+    let manifest = an_aqua_registry(port).replace(
+        "    description: Private Hodei UAT tool",
+        &format!("    description: \"{}\"", "x".repeat(1024 * 1024)),
+    );
+    assert!(
+        manifest.len() > 1024 * 1024,
+        "the manifest is over the limit: {}",
+        manifest.len()
+    );
+    std::fs::write(&oversized, manifest).expect("the oversized manifest is written");
+    let published = publish_the_release(
+        port,
+        &token,
+        &the_path(MISE_REPOSITORY, "aqua/registry.yaml"),
+        &oversized,
+        &support::sha256_of(&oversized),
+    );
+    assert_eq!(published.status, 201, "{}", deployment.the_log());
+
+    let response = support::Curl::download(
+        port,
+        &the_path(MISE_REPOSITORY, "aqua/registry.yaml"),
+        &token,
+        None,
+    )
+    .run();
+    assert_eq!(response.status, 404, "{}", deployment.the_log());
+    drop(service);
+}
+
+/// A manifest just below the limit is served, and its recipe is projected.
+///
+/// The complement of the limit: the bound is a bound, and not a rule that
+/// refuses everything.
+#[test]
+fn a_private_aqua_registry_serves_a_manifest_just_below_one_mibibyte() {
+    let deployment = a_deployment();
+    let port = support::free_port();
+    let public_base = format!("http://127.0.0.1:{port}");
+    let service = deployment.start_on(port, &[("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    // The release is published: a recipe is projected only when a release
+    // of it is servable.
+    the_published_releases(&deployment, port, &token);
+    let manifest_path = deployment.directory.path().join("large-registry.yaml");
+    let manifest = an_aqua_registry(port).replace(
+        "    description: Private Hodei UAT tool",
+        &format!("    description: \"{}\"", "x".repeat(1024 * 1024 - 4096)),
+    );
+    assert!(
+        manifest.len() < 1024 * 1024,
+        "the manifest is below the limit: {}",
+        manifest.len()
+    );
+    std::fs::write(&manifest_path, manifest).expect("the manifest is written");
+    let published = publish_the_release(
+        port,
+        &token,
+        &the_path(MISE_REPOSITORY, "aqua/registry.yaml"),
+        &manifest_path,
+        &support::sha256_of(&manifest_path),
+    );
+    assert_eq!(published.status, 201, "{}", deployment.the_log());
+
+    let projected_path = deployment
+        .directory
+        .path()
+        .join("large-projected-registry.yaml");
+    let response = support::Curl::download(
+        port,
+        &the_path(MISE_REPOSITORY, "aqua/registry.yaml"),
+        &token,
+        Some(&projected_path),
+    )
+    .run();
+    assert_eq!(response.status, 200, "{}", deployment.the_log());
+    let projected = std::fs::read_to_string(&projected_path).expect("the projection is saved");
+    assert!(
+        projected.contains(TOOL),
+        "the projection carries the recipe"
+    );
+    drop(service);
+}
+
+/// The private Aqua registry serves a fixed package version from the approved Raw release.
+#[test]
+fn a_private_aqua_registry_installs_a_locked_release_from_raw() {
+    require_mise();
+    let deployment = a_deployment();
+    let port = support::free_port();
+    let public_base = format!("http://127.0.0.1:{port}");
+    let mut service =
+        deployment.start_on(port, &[("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let released = the_published_releases(&deployment, port, &token);
+    let digest = released
+        .iter()
+        .find(|(version, _)| version == "1.0.0")
+        .map(|(_, digest)| digest.clone())
+        .expect("the 1.0.0 release");
+
+    let registry_directory = deployment.directory.path().join("aqua");
+    std::fs::create_dir_all(&registry_directory).expect("the Aqua registry directory");
+    let registry_file = registry_directory.join("registry.yaml");
+    std::fs::write(&registry_file, an_aqua_registry(port)).expect("the Aqua recipe is written");
+    let registry_digest = support::sha256_of(&registry_file);
+    let registry_path = the_path(MISE_REPOSITORY, "aqua/registry.yaml");
+    let published = publish_the_release(
+        port,
+        &token,
+        &registry_path,
+        &registry_file,
+        &registry_digest,
+    );
+    assert_eq!(
+        published.status,
+        201,
+        "publishing the private Aqua registry failed:\n{}",
+        deployment.the_log()
+    );
+    let changed_registry = deployment.directory.path().join("changed-registry.yaml");
+    std::fs::write(
+        &changed_registry,
+        format!("{}# attempted replacement\\n", an_aqua_registry(port)),
+    )
+    .expect("the changed registry is written");
+    let collision = publish_the_release(
+        port,
+        &token,
+        &registry_path,
+        &changed_registry,
+        &support::sha256_of(&changed_registry),
+    );
+    assert_eq!(
+        collision.status, 409,
+        "an existing Aqua manifest is immutable"
+    );
+    let projected_path = deployment.directory.path().join("projected-registry.yaml");
+    let projection =
+        support::Curl::download(port, &registry_path, &token, Some(&projected_path)).run();
+    assert_eq!(projection.status, 200, "{}", deployment.the_log());
+    let projected = std::fs::read_to_string(&projected_path).expect("the projection is saved");
+    assert!(
+        projected.contains("{{.Version}}"),
+        "the projection preserves the version placeholder"
+    );
+    assert!(projected.contains(&format!(
+        "/repository/{MISE_REPOSITORY}/mise/{TOOL}/{{{{.Version}}}}/"
+    )));
+
+    let root = deployment.directory.path().join("aqua-consumers");
+    let config = a_mise_aqua_config(port, "1.0.0");
+    let consumer = Mise::new(&root, "operator");
+    consumer.write_config(&config);
+    consumer.write_netrc(&token);
+    consumer.trust();
+
+    let mut case = the_case(
+        "UNI-B02-01",
+        "registro Aqua privado en Raw, receta HTTP sin identidad GitHub y version 1.0.0 fijada",
+        "mise autentica el registro y descarga, verifica y ejecuta la release Raw",
+        "mise install ; mise exec aqua:hodei-hello -- hodei-hello --version ; mise lock",
+    );
+    support::record(case.clone());
+
+    consumer.run_ok(&["install"]);
+    let installed = consumer.run_ok(&["exec", &format!("aqua:{TOOL}"), "--", TOOL, "--version"]);
+    assert_eq!(
+        installed.stdout.trim(),
+        format!("{TOOL} 1.0.0"),
+        "the Aqua-installed executable is the published release"
+    );
+    consumer.run_ok(&["lock"]);
+    let lockfile = consumer.the_lockfile();
+    assert!(
+        lockfile.contains(&digest),
+        "the lockfile retains the SHA-256 of the approved Raw release: {lockfile}"
+    );
+    assert!(
+        lockfile.contains(&format!("/repository/{MISE_REPOSITORY}/mise/{TOOL}/1.0.0/")),
+        "the lockfile points to the Hodei Raw release: {lockfile}"
+    );
+    assert!(
+        !lockfile.contains(&token),
+        "the lockfile does not contain the credential"
+    );
+    assert!(
+        !config.contains(&token),
+        "the project config does not contain the credential"
+    );
+    case.outcome = format!(
+        "mise exec devolvio {} y el lock contiene URL Hodei y SHA-256",
+        installed.output.trim()
+    );
+    case.passed = true;
+    support::record(case);
+
+    let clean = Mise::new(&root, "clean-machine");
+    clean.write_config(&config);
+    clean.write_lockfile(&lockfile);
+    clean.write_netrc(&token);
+    clean.trust();
+    clean.run_ok(&["install", "--locked"]);
+    assert!(
+        clean.the_installs() >= 1,
+        "the empty consumer installed the locked tool"
+    );
+    let installed_clean = clean.run_ok(&["exec", &format!("aqua:{TOOL}"), "--", TOOL, "--version"]);
+    assert_eq!(
+        installed_clean.stdout.trim(),
+        format!("{TOOL} 1.0.0"),
+        "the clean consumer executes the pinned release"
+    );
+    let mut clean_case = the_case(
+        "UNI-B02-02",
+        "mise.lock con URLs y checksum Hodei en una cache vacia",
+        "mise install --locked reinstala y ejecuta la version Aqua aprobada",
+        "mise install --locked ; mise exec aqua:hodei-hello -- hodei-hello --version",
+    );
+    clean_case.outcome = format!(
+        "mise exec limpio respondio {}",
+        installed_clean.output.trim()
+    );
+    clean_case.passed = true;
+    support::record(clean_case);
+
+    let missing_config = config.replace(
+        &format!("\"aqua:{TOOL}\" = \"1.0.0\""),
+        "\"aqua:rhysd/actionlint\" = \"v1.7.12\"",
+    );
+    assert_ne!(missing_config, config, "the absent package is selected");
+    let missing = Mise::new(&root, "public-fallback-disabled");
+    missing.write_config(&missing_config);
+    missing.write_netrc(&token);
+    missing.trust();
+    let mut fallback_case = the_case(
+        "UNI-B02-03",
+        "paquete ausente en el registro privado con baked_registry deshabilitado",
+        "mise falla sin recurrir al registro Aqua integrado ni instalar nada",
+        "mise install",
+    );
+    support::record(fallback_case.clone());
+    let refused = missing.run_failed(&["install"]);
+    assert_eq!(
+        missing.the_installs(),
+        0,
+        "an absent private package installs nothing"
+    );
+    assert!(
+        !refused.output.contains("127.0.0.1:9"),
+        "the missing package did not try the blocked external proxy:\n{}",
+        refused.output
+    );
+    fallback_case.outcome =
+        "mise install fallo sin intentar el proxy bloqueado y sin installs".to_string();
+    fallback_case.passed = true;
+    support::record(fallback_case);
+
+    support::stop(&mut service);
+}
+
+/// A package whose name has three segments is installed, locked and
+/// reinstalled, and the client does not warn about its name.
+///
+/// The name of a package is its identity in the catalogue. When it has no
+/// `/` in it, `mise` 2026.8.6 writes `invalid aqua tool` in its `stderr`
+/// and falls back to the standard registry: the name of a package of
+/// another shape is what the notice is about, and not the recipe. A name
+/// with segments is the form the client expects, and this case walks the
+/// whole way with it: the manifest is projected, the release is downloaded
+/// from the nested path, the checksum is verified, the lockfile keeps the
+/// URL and the digest, and a clean consumer installs it from the lockfile.
+#[test]
+fn a_private_aqua_registry_installs_a_package_whose_name_has_segments() {
+    require_mise();
+    let deployment = a_deployment();
+    let port = support::free_port();
+    let public_base = format!("http://127.0.0.1:{port}");
+    let mut service =
+        deployment.start_on(port, &[("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base)]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let released = the_published_nested_releases(&deployment, port, &token);
+    let digest = released
+        .iter()
+        .find(|(version, _)| version == "1.0.0")
+        .map(|(_, digest)| digest.clone())
+        .expect("the 1.0.0 release");
+
+    // The manifest: the recipe of a package whose name has three segments.
+    let registry_directory = deployment.directory.path().join("aqua-nested");
+    std::fs::create_dir_all(&registry_directory).expect("the Aqua registry directory");
+    let registry_file = registry_directory.join("registry.yaml");
+    std::fs::write(&registry_file, an_aqua_registry_of_a_nested_name(port))
+        .expect("the Aqua recipe is written");
+    let registry_path = the_path(MISE_REPOSITORY, "aqua/registry.yaml");
+    let published = publish_the_release(
+        port,
+        &token,
+        &registry_path,
+        &registry_file,
+        &support::sha256_of(&registry_file),
+    );
+    assert_eq!(
+        published.status,
+        201,
+        "publishing the private Aqua registry failed:\n{}",
+        deployment.the_log()
+    );
+
+    // The projection: the name travels, and so does the nested path of the
+    // release. Nothing but the packages travels with it.
+    let projected_path = deployment
+        .directory
+        .path()
+        .join("projected-nested-registry.yaml");
+    let projection =
+        support::Curl::download(port, &registry_path, &token, Some(&projected_path)).run();
+    assert_eq!(projection.status, 200, "{}", deployment.the_log());
+    let projected = std::fs::read_to_string(&projected_path).expect("the projection is saved");
+    assert!(
+        projected.contains(AQUA_NESTED_PACKAGE),
+        "the projection carries the name of the package:\n{projected}"
+    );
+    assert!(
+        projected.contains(&format!(
+            "/repository/{MISE_REPOSITORY}/mise/{AQUA_NESTED_PACKAGE}/{{{{.Version}}}}/"
+        )),
+        "the projection points to the nested path of the release:\n{projected}"
+    );
+    let served: serde_yaml::Value =
+        serde_yaml::from_str(&projected).expect("the projection is a YAML document");
+    let served_keys: Vec<String> = served
+        .as_mapping()
+        .expect("the projection is a mapping")
+        .keys()
+        .filter_map(serde_yaml::Value::as_str)
+        .map(str::to_string)
+        .collect();
+    assert_eq!(
+        served_keys,
+        vec![String::from("packages")],
+        "the projection travels with a single key: the packages"
+    );
+
+    // The consumer: the package is named with its three segments.
+    let root = deployment.directory.path().join("aqua-nested-consumers");
+    let config = a_mise_aqua_config_of_a_nested_name(port, "1.0.0");
+    let consumer = Mise::new(&root, "operator");
+    consumer.write_config(&config);
+    consumer.write_netrc(&token);
+    consumer.trust();
+
+    let mut case = the_case(
+        "UNI-B02-04",
+        "registro Aqua privado con un paquete de nombre de tres segmentos y version 1.0.0 fijada",
+        "mise instala el paquete sin el aviso 'invalid aqua tool' y ejecuta la release Raw",
+        "mise install ; mise exec aqua:example.com/hodei/hello -- hodei-hello --version ; mise lock",
+    );
+    support::record(case.clone());
+
+    let installed = consumer.run_ok(&["install"]);
+    assert!(
+        !installed.stderr.contains("invalid aqua tool"),
+        "the client did not warn about the name of the package:\n{}",
+        installed.stderr
+    );
+    assert!(
+        !installed.output.contains("invalid aqua tool"),
+        "the client did not warn about the name of the package:\n{}",
+        installed.output
+    );
+    let answer = consumer.run_ok(&[
+        "exec",
+        &format!("aqua:{AQUA_NESTED_PACKAGE}"),
+        "--",
+        TOOL,
+        "--version",
+    ]);
+    assert_eq!(
+        answer.stdout.trim(),
+        format!("{TOOL} 1.0.0"),
+        "the Aqua-installed executable is the published release"
+    );
+    assert!(
+        !answer.stderr.contains("invalid aqua tool"),
+        "the client did not warn about the name of the package:\n{}",
+        answer.stderr
+    );
+    consumer.run_ok(&["lock"]);
+    let lockfile = consumer.the_lockfile();
+    assert!(
+        lockfile.contains(&digest),
+        "the lockfile retains the SHA-256 of the approved Raw release: {lockfile}"
+    );
+    assert!(
+        lockfile.contains(&format!(
+            "/repository/{MISE_REPOSITORY}/mise/{AQUA_NESTED_PACKAGE}/1.0.0/"
+        )),
+        "the lockfile points to the nested Hodei Raw release: {lockfile}"
+    );
+    assert!(
+        !lockfile.contains(&token),
+        "the lockfile does not contain the credential"
+    );
+    case.outcome = format!(
+        "mise exec devolvio {} y el lock contiene URL Hodei anidada y SHA-256",
+        answer.output.trim()
+    );
+    case.passed = true;
+    support::record(case);
+
+    // A clean consumer: the lockfile alone is enough.
+    let clean = Mise::new(&root, "clean-machine");
+    clean.write_config(&config);
+    clean.write_lockfile(&lockfile);
+    clean.write_netrc(&token);
+    clean.trust();
+    clean.run_ok(&["install", "--locked"]);
+    assert!(
+        clean.the_installs() >= 1,
+        "the empty consumer installed the locked tool"
+    );
+    let answer_clean = clean.run_ok(&[
+        "exec",
+        &format!("aqua:{AQUA_NESTED_PACKAGE}"),
+        "--",
+        TOOL,
+        "--version",
+    ]);
+    assert_eq!(
+        answer_clean.stdout.trim(),
+        format!("{TOOL} 1.0.0"),
+        "the clean consumer executes the pinned release"
+    );
+    assert!(
+        !answer_clean.stderr.contains("invalid aqua tool"),
+        "the client did not warn about the name of the package:\n{}",
+        answer_clean.stderr
+    );
+    let mut clean_case = the_case(
+        "UNI-B02-05",
+        "mise.lock con la URL anidada de un paquete de nombre de tres segmentos",
+        "mise install --locked reinstala y ejecuta la version Aqua aprobada",
+        "mise install --locked ; mise exec aqua:example.com/hodei/hello -- hodei-hello --version",
+    );
+    clean_case.outcome = format!("mise exec limpio respondio {}", answer_clean.output.trim());
+    clean_case.passed = true;
+    support::record(clean_case);
+
+    support::stop(&mut service);
+}
+
+/// A tampered lockfile, a wrong credential and an incompatible variant
+/// install **nothing**.
+///
+/// The checksum in the lockfile is the client's last word about what it
+/// accepts: a lockfile whose digest was edited is refused with the
+/// expected and the actual digest, and the tool is not installed. A
+/// credential that does not authenticate is refused by the registry, and
+/// the tool is not installed either. And a release that does not name the
+/// consumer's platform is refused before the first byte. In every case
+/// the negative is not the exit code alone: the installs directory stays
+/// empty, and the installed binary cannot be executed.
+#[test]
+fn a_tampered_lockfile_or_a_wrong_credential_installs_nothing() {
+    require_mise();
+    let deployment = a_deployment();
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    // One release, published with its digest.
+    let staging = deployment.directory.path().join("releases");
+    std::fs::create_dir_all(&staging).expect("the staging");
+    let (archive, digest) = a_release(&staging, TOOL, "1.0.0");
+    let name = the_archive_name(TOOL, "1.0.0");
+    let answer = publish_the_release(
+        port,
+        &token,
+        &the_release_path(TOOL, "1.0.0", &name),
+        &archive,
+        &digest,
+    );
+    assert_eq!(answer.status, 201, "{}", deployment.the_log());
+
+    // The operator consumer resolves and records the lockfile: it is this
+    // lockfile, edited afterwards, that the clean machine refuses.
+    let root = deployment.directory.path().join("consumers");
+    let operator = Mise::new(&root, "operator");
+    operator.write_config(&a_mise_config(port, "1.0.0", &digest));
+    operator.write_netrc(&token);
+    operator.trust();
+    operator.run_ok(&["lock"]);
+    let lockfile = operator.the_lockfile();
+    assert!(lockfile.contains(&digest), "the lock is the real one");
+
+    // The clean machine receives the project **and** an edited digest.
+    let tampered = lockfile.replace(&digest, &"0".repeat(64));
+    assert_ne!(tampered, lockfile, "the digest was edited");
+    let victim = Mise::new(&root, "tampered");
+    victim.write_config(&a_mise_config(port, "1.0.0", &digest));
+    victim.write_lockfile(&tampered);
+    victim.write_netrc(&token);
+    victim.trust();
+
+    let mut case = the_case(
+        "UNI-B01-03",
+        "un mise.lock cuyo checksum fue manipulado",
+        "mise install --locked se niega y no instala nada",
+        "mise install --locked ; mise exec http:hodei-hello -- hodei-hello --version",
+    );
+    support::record(case.clone());
+    let refused = victim.run_failed(&["install", "--locked"]);
+    assert!(
+        refused.output.contains("Checksum mismatch"),
+        "the refusal names the mismatch:\n{}",
+        refused.output
+    );
+    assert!(
+        refused.output.contains(&digest),
+        "the refusal says what the content hashes to:\n{}",
+        refused.output
+    );
+    assert_eq!(
+        victim.the_installs(),
+        0,
+        "a refused checksum installs nothing"
+    );
+    victim.run_failed(&["exec", &format!("http:{TOOL}"), "--", TOOL, "--version"]);
+    case.outcome =
+        "install --locked exit 1 con Expected/Actual, installs vacio, exec falla".to_string();
+    case.passed = true;
+    support::record(case);
+
+    // The same project with a credential that is not valid: the registry
+    // refuses the download, and again nothing is installed.
+    let stranger = Mise::new(&root, "wrong-credential");
+    stranger.write_config(&a_mise_config(port, "1.0.0", &digest));
+    stranger.write_netrc("a-credential-that-is-not-valid");
+    stranger.trust();
+    let mut case = the_case(
+        "UNI-B01-04",
+        "una .netrc con una credencial que el registro no acepta",
+        "mise install se niega con el 401 del registro y no instala nada",
+        "mise install",
+    );
+    support::record(case.clone());
+    let refused = stranger.run_failed(&["install"]);
+    assert!(
+        refused.output.contains("401"),
+        "the refusal says what the registry answered:\n{}",
+        refused.output
+    );
+    assert_eq!(
+        stranger.the_installs(),
+        0,
+        "a refused credential installs nothing"
+    );
+    case.outcome = "mise install exit 1 con HTTP 401, installs vacio".to_string();
+    case.passed = true;
+    support::record(case);
+
+    // And a release that does not name **this** platform: a consumer that
+    // asks for a variant that was never released is refused before a
+    // single byte is downloaded, and installs nothing. The incompatible
+    // variant is not a download that fails late; it is a resolution that
+    // never starts.
+    let other_platform = Mise::new(&root, "other-platform");
+    other_platform.write_config(&format!(
+        "[tools]\n\
+         \"http:{TOOL}\" = {{ version = \"1.0.0\", platforms.macos-x64 = {{ \
+         url = \"http://127.0.0.1:{port}/repository/{MISE_REPOSITORY}/mise/{TOOL}/1.0.0/{name}\", \
+         checksum = \"sha256:{digest}\" }} }}\n"
+    ));
+    other_platform.write_netrc(&token);
+    other_platform.trust();
+    let mut case = the_case(
+        "UNI-B01-11",
+        "un consumidor linux-x64 y una release que solo nombra macos-x64",
+        "mise install se niega antes de descargar y no instala nada",
+        "mise install",
+    );
+    support::record(case.clone());
+    let refused = other_platform.run_failed(&["install"]);
+    assert!(
+        refused.output.contains("No URL for platform"),
+        "the refusal names the missing platform:\n{}",
+        refused.output
+    );
+    assert_eq!(
+        other_platform.the_installs(),
+        0,
+        "an incompatible variant installs nothing"
+    );
+    case.outcome =
+        "mise install exit 1 con No URL for platform linux-x64, installs vacio".to_string();
+    case.passed = true;
+    support::record(case);
+
+    support::stop(&mut service);
+}
+
+/// The authorization of the read travels to `mise`: Cedar decides who
+/// downloads, and an account that does not own the repository cannot even
+/// know it exists.
+///
+/// The policy of this deployment names **alice** alone. Bob, of the same
+/// account, is a `403`; Mallory, of another account, is a `404` — the
+/// answer that does not say whether the repository exists. In both cases
+/// `mise` fails and installs nothing.
+#[test]
+fn mise_fails_when_cedar_or_the_account_denies_the_download() {
+    require_mise();
+    let deployment = a_deployment();
+    // Only alice reads and writes this deployment's repositories. Mallory,
+    // of another account, may download in general: what stops her is the
+    // account isolation, not Cedar, so the `404` that does not reveal the
+    // repository is the answer she gets.
+    let mut policy = String::new();
+    for action in ["UploadAsset", "DownloadAsset"] {
+        policy.push_str(&format!(
+            "permit(principal == Iam::User::\"hrn:hodei:iam::{FIRST_ACCOUNT}:User/alice\", action == Artifacts::Action::\"{action}\", resource);\n"
+        ));
+    }
+    policy.push_str(&format!(
+        "permit(principal == Iam::User::\"hrn:hodei:iam::{SECOND_ACCOUNT}:User/mallory\", action == Artifacts::Action::\"DownloadAsset\", resource);\n"
+    ));
+    deployment.write_policy(&policy);
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+    let alice = support::token(FIRST_ACCOUNT, "alice");
+
+    let staging = deployment.directory.path().join("releases");
+    std::fs::create_dir_all(&staging).expect("the staging");
+    let (archive, digest) = a_release(&staging, TOOL, "1.0.0");
+    let name = the_archive_name(TOOL, "1.0.0");
+    let answer = publish_the_release(
+        port,
+        &alice,
+        &the_release_path(TOOL, "1.0.0", &name),
+        &archive,
+        &digest,
+    );
+    assert_eq!(answer.status, 201, "{}", deployment.the_log());
+
+    let config = a_mise_config(port, "1.0.0", &digest);
+    let root = deployment.directory.path().join("consumers");
+
+    // Bob, of the same account, without the grant: Cedar says no, and
+    // `mise` says so.
+    let bob = support::token(FIRST_ACCOUNT, "bob");
+    let bob_consumer = Mise::new(&root, "bob");
+    bob_consumer.write_config(&config);
+    bob_consumer.write_netrc(&bob);
+    bob_consumer.trust();
+    let mut case = the_case(
+        "UNI-B01-05",
+        "un usuario del resourceAccount sin permiso de descarga (Cedar)",
+        "mise install se niega con el 403 y no instala nada",
+        "mise install",
+    );
+    support::record(case.clone());
+    let refused = bob_consumer.run_failed(&["install"]);
+    assert!(
+        refused.output.contains("403"),
+        "the refusal says what the registry answered:\n{}",
+        refused.output
+    );
+    assert_eq!(bob_consumer.the_installs(), 0);
+    case.outcome = "mise install exit 1 con HTTP 403, installs vacio".to_string();
+    case.passed = true;
+    support::record(case);
+
+    // Mallory, of another account: the same `404` as a repository that
+    // never existed, and `mise` installs nothing.
+    let mallory = support::token(SECOND_ACCOUNT, "mallory");
+    let mallory_consumer = Mise::new(&root, "mallory");
+    mallory_consumer.write_config(&config);
+    mallory_consumer.write_netrc(&mallory);
+    mallory_consumer.trust();
+    let mut case = the_case(
+        "UNI-B01-06",
+        "una cuenta ajena a la del repositorio",
+        "mise install recibe el 404 que no revela la existencia del repositorio",
+        "mise install",
+    );
+    support::record(case.clone());
+    let refused = mallory_consumer.run_failed(&["install"]);
+    assert!(
+        refused.output.contains("404"),
+        "the refusal says what the registry answered:\n{}",
+        refused.output
+    );
+    assert_eq!(mallory_consumer.the_installs(), 0);
+    case.outcome = "mise install exit 1 con HTTP 404, installs vacio".to_string();
+    case.passed = true;
+    support::record(case);
+
+    support::stop(&mut service);
+}
+
+/// The trusted channel decides **which software** is served: a release
+/// nobody promoted does not exist for `mise`, promotion makes it
+/// installable, and revocation closes the door again.
+#[test]
+fn the_trusted_channel_hides_an_unpromoted_release_from_mise() {
+    require_mise();
+    let deployment = Deployment::new();
+    // The repository of the releases is served through the **trusted**
+    // channel: publishing is not serving.
+    deployment.seed_trusted(&[], &[MISE_REPOSITORY]);
+    let policy = trust_policy_file(&deployment, Vec::new());
+    let port = support::free_port();
+    let public_base = format!("http://127.0.0.1:{port}");
+    let mut service = deployment.start_on(
+        port,
+        &[
+            ("HODEI_TRUST__POLICY_FILE", &policy),
+            ("HODEI_PUBLIC_URL__PUBLIC_BASE_URL", &public_base),
+        ],
+    );
+    let alice = support::token(FIRST_ACCOUNT, "alice");
+
+    let staging = deployment.directory.path().join("releases");
+    std::fs::create_dir_all(&staging).expect("the staging");
+    let (archive, digest) = a_release(&staging, TOOL, "1.0.0");
+    let name = the_archive_name(TOOL, "1.0.0");
+    let sidecar = staging.join(format!("{name}.sha256"));
+    std::fs::write(&sidecar, the_checksum_file(&name, &digest)).expect("the sidecar");
+    let sidecar_digest = support::sha256_of(&sidecar);
+    let registry_file = staging.join("registry.yaml");
+    std::fs::write(&registry_file, an_aqua_registry(port)).expect("the Aqua registry is written");
+    let registry_digest = support::sha256_of(&registry_file);
+    let registry_path = the_path(MISE_REPOSITORY, "aqua/registry.yaml");
+    let registry_published = publish_the_release(
+        port,
+        &alice,
+        &registry_path,
+        &registry_file,
+        &registry_digest,
+    );
+    assert_eq!(registry_published.status, 201, "{}", deployment.the_log());
+
+    for (path, file, declared) in [
+        (
+            the_release_path(TOOL, "1.0.0", &name),
+            archive.clone(),
+            digest.clone(),
+        ),
+        (
+            the_release_path(TOOL, "1.0.0", &format!("{name}.sha256")),
+            sidecar,
+            sidecar_digest.clone(),
+        ),
+    ] {
+        let answer = publish_the_release(port, &alice, &path, &file, &declared);
+        assert_eq!(answer.status, 201, "{}", deployment.the_log());
+    }
+
+    // A consumer that asks for the release before anyone promoted it: the
+    // version list does not name the version, and the download is the
+    // `404` of content that does not exist. Nothing is installed.
+    let root = deployment.directory.path().join("consumers");
+    let config = a_mise_config(port, "1.0.0", &digest);
+    let eager = Mise::new(&root, "unpromoted");
+    eager.write_config(&config);
+    eager.write_netrc(&alice);
+    eager.trust();
+    let mut case = the_case(
+        "UNI-B01-07",
+        "una release publicada en un repositorio de canal trusted sin promocion",
+        "mise install no la encuentra y no instala nada",
+        "mise install",
+    );
+    support::record(case.clone());
+    let refused = eager.run_failed(&["install"]);
+    assert!(
+        refused.output.contains("404"),
+        "the unpromoted release does not exist for mise:\n{}",
+        refused.output
+    );
+    assert_eq!(eager.the_installs(), 0);
+    case.outcome = "mise install exit 1 con HTTP 404, installs vacio".to_string();
+    case.passed = true;
+    support::record(case);
+
+    let aqua_config = a_mise_aqua_config(port, "1.0.0");
+    let aqua_eager = Mise::new(&root, "aqua-unpromoted");
+    aqua_eager.write_config(&aqua_config);
+    aqua_eager.write_netrc(&alice);
+    aqua_eager.trust();
+    let mut aqua_case = the_case(
+        "UNI-B02-04",
+        "registro Aqua y release Raw publicados pero sin promocion trusted",
+        "mise no obtiene el catalogo privado ni instala una version no aprobada",
+        "mise install",
+    );
+    support::record(aqua_case.clone());
+    let aqua_refused = aqua_eager.run_failed(&["install"]);
+    assert!(
+        aqua_refused.output.contains("404"),
+        "the unpromoted Aqua registry is not served:\n{}",
+        aqua_refused.output
+    );
+    assert_eq!(
+        aqua_eager.the_installs(),
+        0,
+        "an unapproved Aqua release installs nothing"
+    );
+    aqua_case.outcome =
+        "mise install recibio HTTP 404 del manifiesto y no instalo herramientas".to_string();
+    aqua_case.passed = true;
+    support::record(aqua_case);
+
+    // The operator approves the artefacts before exposing the registry manifest.
+    let promoted: [(String, &str); 3] = [
+        (the_release_asset(TOOL, "1.0.0", &name), &digest),
+        (
+            the_release_asset(TOOL, "1.0.0", &format!("{name}.sha256")),
+            &sidecar_digest,
+        ),
+        ("aqua/registry.yaml".to_string(), &registry_digest),
+    ];
+    for (promoted_path, promoted_digest) in &promoted {
+        let body = serde_json::json!({
+            "repository": MISE_REPOSITORY,
+            "path": promoted_path,
+            "digest": format!("sha256:{promoted_digest}"),
+        })
+        .to_string();
+        let sent = deployment.directory.path().join("promotion.json");
+        std::fs::write(&sent, body.as_bytes()).expect("the promotion is written");
+        let answer = support::Curl::call(
+            port,
+            "POST",
+            "/api/v1/promotions",
+            &alice,
+            Some(&sent),
+            Some("application/json"),
+            None,
+        )
+        .run();
+        assert_eq!(
+            answer.status,
+            200,
+            "the promotion of {promoted_digest} failed:\n{}",
+            deployment.the_log()
+        );
+    }
+
+    // The same consumer, retried: the version is listed and the release
+    // installs, and what is installed is what was published.
+    let mut case = the_case(
+        "UNI-B01-08",
+        "la release promovida al canal trusted",
+        "mise install la resuelve, verifica el checksum y la instala",
+        "mise install ; mise exec http:hodei-hello -- hodei-hello --version",
+    );
+    support::record(case.clone());
+    eager.run_ok(&["install"]);
+    assert!(
+        eager.the_installs() >= 1,
+        "the promoted release is installed"
+    );
+    let answered = the_version_answer(&eager);
+    case.outcome = format!("mise exec respondio \"{answered}\"");
+    case.passed = true;
+    support::record(case);
+
+    let aqua_consumer = Mise::new(&root, "aqua-promoted");
+    aqua_consumer.write_config(&aqua_config);
+    aqua_consumer.write_netrc(&alice);
+    aqua_consumer.trust();
+    let mut aqua_case = the_case(
+        "UNI-B02-05",
+        "manifiesto, tarball y sidecar Aqua promocionados al canal trusted",
+        "mise autentica el catalogo y ejecuta la release aprobada",
+        "mise install ; mise exec aqua:hodei-hello -- hodei-hello --version",
+    );
+    support::record(aqua_case.clone());
+    aqua_consumer.run_ok(&["install"]);
+    let aqua_answer =
+        aqua_consumer.run_ok(&["exec", &format!("aqua:{TOOL}"), "--", TOOL, "--version"]);
+    // The **stdout** is what the installed tool answers; the stderr carries
+    // the noise of the client, not the answer of the tool.
+    assert_eq!(
+        aqua_answer.stdout.trim(),
+        format!("{TOOL} 1.0.0"),
+        "the Aqua-installed executable is the approved release"
+    );
+    // `mise` 2026.8.6 warns about a package whose name does not have the
+    // `owner/repo` shape (jdx/mise#15037, fixed in v2026.10.22). That warning
+    // is about the **shape of the name**, not about the registry: the tool
+    // resolves and installs with the Hodei URL and its digest, and the
+    // lockfile proves it. What must not appear is a real error.
+    assert!(
+        !aqua_answer.stderr.contains("ERROR"),
+        "the Aqua registry raised no error:\n{}",
+        aqua_answer.stderr
+    );
+    aqua_case.outcome = format!(
+        "mise exec Aqua respondio {} (stderr: {})",
+        aqua_answer.stdout.trim(),
+        aqua_answer.stderr.trim()
+    );
+    aqua_case.passed = true;
+    support::record(aqua_case);
+
+    // Revocation closes the door on the next request: a new consumer
+    // cannot install what was withdrawn.
+    let body = serde_json::json!({
+        "repository": MISE_REPOSITORY,
+        "digest": format!("sha256:{digest}"),
+        "reason": "the release was withdrawn",
+    })
+    .to_string();
+    let sent = deployment.directory.path().join("revocation.json");
+    std::fs::write(&sent, body.as_bytes()).expect("the revocation is written");
+    let answer = support::Curl::call(
+        port,
+        "POST",
+        "/api/v1/promotions/revoke",
+        &alice,
+        Some(&sent),
+        Some("application/json"),
+        None,
+    )
+    .run();
+    assert_eq!(answer.status, 200, "{}", deployment.the_log());
+
+    let late = Mise::new(&root, "revoked");
+    late.write_config(&config);
+    late.write_netrc(&alice);
+    late.trust();
+    let mut case = the_case(
+        "UNI-B01-09",
+        "la release cuyo digest fue revocado",
+        "mise install vuelve a no encontrarla y no instala nada",
+        "mise install",
+    );
+    support::record(case.clone());
+    let refused = late.run_failed(&["install"]);
+    assert!(
+        refused.output.contains("404"),
+        "a revoked release is not served:\n{}",
+        refused.output
+    );
+    assert_eq!(late.the_installs(), 0);
+    case.outcome = "mise install exit 1 con HTTP 404, installs vacio".to_string();
+    case.passed = true;
+    support::record(case);
+
+    let aqua_late = Mise::new(&root, "aqua-revoked");
+    aqua_late.write_config(&aqua_config);
+    aqua_late.write_netrc(&alice);
+    aqua_late.trust();
+    let mut aqua_revoked_case = the_case(
+        "UNI-B02-06",
+        "release Aqua aprobada cuya huella fue revocada",
+        "el manifiesto proyectado retira la receta y mise no instala nada",
+        "mise install",
+    );
+    support::record(aqua_revoked_case.clone());
+    // The revocation withdraws the **recipe**, not the manifest: the digest
+    // of `aqua/registry.yaml` is still promoted, so the manifest is still
+    // served, and the projection drops the recipe whose release is no longer
+    // servable. The 404 of the whole manifest is what happens when the
+    // manifest itself is not promoted (the "aqua-unpromoted" case above),
+    // and it is **not** what is expected here.
+    let served_manifest = deployment
+        .directory
+        .path()
+        .join("projected-registry-after-revocation.yaml");
+    let manifest_answer =
+        support::Curl::download(port, &registry_path, &alice, Some(&served_manifest)).run();
+    assert_eq!(
+        manifest_answer.status,
+        200,
+        "the promoted manifest is still served:\n{}",
+        deployment.the_log()
+    );
+    let projected = std::fs::read_to_string(&served_manifest).expect("the projection is saved");
+    assert!(
+        !projected.contains(TOOL),
+        "the revoked recipe is not offered in the projected manifest:\n{projected}"
+    );
+    let aqua_revoked = aqua_late.run_failed(&["install"]);
+    assert!(
+        aqua_revoked
+            .output
+            .to_lowercase()
+            .contains("failed to install"),
+        "the installer fails hard when the registry offers no package:\n{}",
+        aqua_revoked.output
+    );
+    assert_eq!(
+        aqua_late.the_installs(),
+        0,
+        "a revoked Aqua release installs nothing"
+    );
+    aqua_revoked_case.outcome = format!(
+        "el manifiesto proyectado retiro la receta y mise install fallo duro ({}), installs vacio",
+        aqua_revoked
+            .output
+            .trim()
+            .lines()
+            .last()
+            .unwrap_or_default()
+    );
+    aqua_revoked_case.passed = true;
+    support::record(aqua_revoked_case);
+
+    support::stop(&mut service);
+}
+
+/// The path of a release is **immutable**: the same address publishes
+/// once, and publishing other content there is a conflict.
+///
+/// A registry that let a release be rewritten would let an attacker
+/// replace a version everybody pinned. The digest pinned in a `mise.lock`
+/// stays true because the bytes behind the URL cannot change.
+#[test]
+fn the_path_of_a_release_is_immutable() {
+    let deployment = a_deployment();
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    let staging = deployment.directory.path().join("releases");
+    std::fs::create_dir_all(&staging).expect("the staging");
+    let (archive, digest) = a_release(&staging, TOOL, "1.0.0");
+    let name = the_archive_name(TOOL, "1.0.0");
+    let path = the_release_path(TOOL, "1.0.0", &name);
+    let answer = publish_the_release(port, &token, &path, &archive, &digest);
+    assert_eq!(answer.status, 201, "{}", deployment.the_log());
+
+    // Other content, valid and with its own declared digest, at the same
+    // address: refused with the conflict of an address that publishes
+    // once.
+    let other = staging.join("other.bin");
+    std::fs::write(&other, b"content that was never released").expect("the content");
+    let other_digest = support::sha256_of(&other);
+    let rewritten = support::Curl::call_with_headers(
+        port,
+        "PUT",
+        &path,
+        &token,
+        Some(&other),
+        &[("x-checksum-sha256", &other_digest)],
+        None,
+    )
+    .run();
+    let mut case = the_case(
+        "UNI-B01-10",
+        "una ruta de release ya ocupada y otro contenido con su propio digest",
+        "el registro responde 409 y no cambia un byte",
+        &format!(
+            "{} ; {}",
+            // The command of the report is built like the one that ran,
+            // with the real credential: `shown()` is what redacts it.
+            support::Curl::call_with_headers(
+                port,
+                "PUT",
+                &path,
+                &token,
+                Some(&other),
+                &[("x-checksum-sha256", &other_digest)],
+                None
+            )
+            .shown(),
+            support::sha256_command(&archive)
+        ),
+    );
+    support::record(case.clone());
+    assert_eq!(
+        rewritten.status,
+        409,
+        "rewriting a release is a conflict:\n{}",
+        deployment.the_log()
+    );
+
+    // And the bytes behind the URL are still the released ones, as
+    // `sha256sum` says.
+    let downloaded = deployment.directory.path().join("downloaded.tar.gz");
+    let answer = support::Curl::download(port, &path, &token, Some(&downloaded)).run();
+    assert_eq!(answer.status, 200);
+    assert_eq!(
+        support::sha256_of(&downloaded),
+        digest,
+        "the bytes of the release did not change"
+    );
+
+    // Publishing **the same** content again is the echo of a retry, not a
+    // rewrite: the same digest, answered without a conflict.
+    let repeated = publish_the_release(port, &token, &path, &archive, &digest);
+    assert_eq!(repeated.status, 200);
+
+    // And the version list keeps naming the version, with the same
+    // document it named before the attempts.
+    let list_path = the_release_path(TOOL, "versions.txt", "")
+        .trim_end_matches('/')
+        .to_string();
+    let list_file = deployment.directory.path().join("versions.txt");
+    let listed = support::Curl::download(port, &list_path, &token, Some(&list_file)).run();
+    assert_eq!(listed.status, 200);
+    let list_body =
+        String::from_utf8_lossy(&std::fs::read(&list_file).expect("the list")).into_owned();
+    assert!(
+        list_body.lines().eq(["1.0.0"]),
+        "the derived list still names exactly what is committed: {list_body:?}"
+    );
+
+    case.outcome =
+        "409 en la reescritura, sha256sum identico, republicacion identica 200".to_string();
+    case.passed = true;
+    assert!(
+        !case.command.contains(&token),
+        "the real token must never reach the report: {}",
+        case.command
+    );
+    support::record(case);
+
+    support::stop(&mut service);
 }

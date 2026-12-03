@@ -551,7 +551,7 @@ no un simulacro.
   que la firma servida abre con la clave publicada y que ningún cliente
   que la exige instala con otra clave.
 
-## CONAN — repositorios Conan 2 hosted
+## CONAN — repositorios Conan 2 hosted y proxy
 
 ### 1. Qué afirma este contrato
 
@@ -570,6 +570,21 @@ El scoping es el del hub: la credencial del remote se verifica como
 credencial bearer del principal en el authenticate del dialecto
 (`GET /v2/users/authenticate`, Basic de entrada, token de salida), y el
 listing de un principal de otra cuenta no ve lo que no le toca.
+
+Un repositorio `conan` en modalidad **proxy** (HSP-366) resuelve contra el
+remote de Conan 2 que su configuración declara: la ruta que el cliente pide
+es la ruta que el upstream recibe, y lo que el upstream contesta es lo que
+se sirve — la `rrev`, el `package_id`, el `prev` y los manifiestos son los
+del upstream, sin reescribir ni mezclar. El servicio **no ejecuta recetas**
+(las evalúa el cliente, en su máquina) y **no publica** contra el upstream:
+un `conan upload` contra el proxy es un `405`. Los bytes de un fichero
+viven bajo la ruta que nombra su revisión
+(`recipes/{n}/{v}/{u}/{c}/{rrev}/{file}` y
+`packages/{n}/{v}/{u}/{c}/{rrev}/{pid}/{prev}/{file}`), la misma disposición
+que la modalidad hosted, de modo que una revisión que cambia sus bytes es
+una revisión distinta y no se sirve. El alcance con ConanCenter y la
+configuración del upstream están en
+[`docs/community/conan-proxy.md`](../docs/community/conan-proxy.md).
 
 ### 2. Cómo se comprueba
 
@@ -592,13 +607,22 @@ listing de un principal de otra cuenta no ve lo que no le toca.
   en `hodei_catalog::conan` (pura, con sus unitarios) y los efectos en
   `src/handlers/conan.rs`. La evidencia del spike y de la UAT está en
   `target/uat/hsp159/evidencia.md`.
+- El caso **proxy** de `tests/hsp159_conan_client.rs` (HSP-366): el mismo
+  cliente real publica la receta y sus dos binarios contra un remote de
+  Conan 2 de laboratorio que la propia suite sirve, y otro cliente con la
+  cache limpia instala el binario precompilado **a través del proxy**; se
+  comprueba que la `rrev`, el `package_id` y el `prev` instalados son los
+  del upstream, que el sha256 del `conan_package.tgz` bajado es el del
+  upstream, que con el servicio sin red la instalación se resuelve desde la
+  caché del proxy, que un upstream que cambia los bytes de una revisión no
+  los sirve (queda en quaiumbra, `502`), que una revisión que el upstream no
+  tiene responde `404` y que un `PUT` contra el proxy responde `405`.
 
 ### 3. Lo que este contrato NO promete
 
-- **No hay proxy ni group para conan.** El upstream de un proxy conan
-  necesita su dialecto validado con cliente real antes de poder
-  declararse, y la resolución compuesta de un group lo mismo. Solo la
-  hosted está probada y declarada.
+- **No hay group para conan.** La resolución compuesta de un group necesita
+  su dialecto validado con cliente real antes de poder declararse. La
+  modalidad hosted y la proxy están probadas y declaradas.
 - **No se sirve `DELETE`** (el `conan remove` contra el remote): la
   superficie hosted mínima no borra revisiones.
 - **La deduplicación `checksum_deploy` no se anuncia.** El ping declara
@@ -752,6 +776,36 @@ de otra cuenta ni ve ni publica en un repositorio que no es suyo.
   versión, pero la suite solo publica collections sin dependencias: un
   grafo de dependencias entre collections servidas por el mismo hub no
   está ejercitado.
+
+## GALAXY PROXY — repositorios Ansible Galaxy proxy (collections v3) — HSP-367
+
+**Tarea:** HSP-367 (UNI-M16, Ansible Galaxy Proxy) · **Servicio medido:** `hodei-artifacts 0.2.0` · **Cliente fijado:** `ansible-galaxy` 2.19.15 (`ansible-core` 2.19.x, venv propio, fijado por `GALAXY_BIN`)
+
+### 1. Qué afirma este contrato
+
+Afirma que **un cliente `ansible-galaxy` real instala una collection a través de un repositorio Galaxy en modo proxy**, resolviendo la API v3 de collections contra un upstream que entrega el artefacto por una **redirección firmada**, sin que el cliente llegue a ver esa URL temporal y sin que el servicio se salte su propia política de salida.
+
+Las reglas, una por una:
+
+- **Collections v3, no roles.** La modalidad proxy habla la **API v3 de collections**, la misma que la modalidad hosted: el discovery anuncia `available_versions` con `v3` y nada más, y la API legacy de roles no se sirve. La fila de la matriz queda `Galaxy → [Hosted, Proxy]` con el mismo dialecto `ansible-galaxy-v3` en las dos modalidades.
+- **El upstream se pregunta en la misma tabla de rutas.** `GET /galaxy/{repo}/api/` (respondido por Hodei), `GET /galaxy/{repo}/api/v3/collections/{ns}/{name}/`, `.../versions/` (página DRF) y `.../versions/{version}/` se piden al upstream en `api/v3/collections/{ns}/{name}/...`.
+- **Los enlaces son del proxy.** El `href` de la colección y de cada versión, y el `links.next` de la página, son rutas de Hodei: el cliente sigue el `links.next` y no sale del proxy.
+- **El `download_url` es del proxy.** El URL que declara el upstream puede ser una URL firmada y temporal; el cliente no la ve nunca. La URL que el documento servido declara es `/galaxy/{repo}/artifact/{sha256}/{file}`.
+- **El `sha256`, las dependencias y las firmas son del upstream.** El proxy **comprueba los bytes contra el digest declarado antes de servirlos**: unos bytes que no son los declarados no se publican ni se sirven (quarentena con su recibo). El cliente verifica después el artefacto contra el mismo digest.
+- **La redirección firmada se sigue aquí.** Cada salto se juzga con la política de salida del servicio; una redirección a otro origen solo se sigue con `redirects.cross_origin`, y una redirección que baja de `https` a `http` no se sigue nunca. La credencial del upstream viaja solo a su origen, y la URL firmada no se persiste (el recibo anota origen y camino, nunca el query).
+- **El proxy no publica.** Un `collection publish` contra el proxy es un `405` y el upstream solo recibe lecturas.
+
+### 2. Cómo se comprobó
+
+- **Suite del cliente real:** `tests/hsp217_galaxy_client.rs` (`GALAXY_BIN`, fijado a `ansible-galaxy` 2.19.x). El cliente construye la collection, la instala a través del proxy contra un upstream de laboratorio que entrega el artefacto por redirección firmada, `collection verify` sale con «Successfully verified», con el upstream apagado una instalación con la caché del cliente fría se resuelve desde la caché del proxy, y el `publish` contra el proxy es rechazado.
+- **Suite de protocolo:** `tests/hsp367_galaxy_proxy.rs` contrasta los casos negativos: el documento que el cliente lee no contiene la URL firmada ni el host de la redirección; una redirección a un host no permitido no se sigue; una redirección a otro origen se rechaza sin `cross_origin`; la credencial del upstream no llega al host de la redirección; unos bytes que no son los declarados no se sirven; y el proxy no publica.
+- **Gramática:** la tabla de rutas, los documentos del proxy y la reescritura de enlaces viven en `hodei_catalog::galaxy` (pura, con sus unitarios); los efectos en `src/handlers/galaxy.rs`; el despacho por modalidad en `read_route`.
+
+### 3. Lo que este contrato NO promete
+
+- **No hay proxy de roles.** La superficie es de collections v3; `ansible-galaxy role` no la habla y el modo `group` de Galaxy sigue sin declararse (no está probado con el cliente real).
+- **No hay firma GPG por versión.** Las firmas que el upstream declara se conservan tal cual en el documento de versión, pero la suite no ejercita keyring: la verificación de la firma del lado del cliente es otro contrato.
+- **El upstream real no se ejercita en la suite.** La evidencia es contra un upstream de laboratorio que reproduce el dialecto (documentos v3, `download_url` con redirección firmada). El upstream de referencia (galaxy_ansible/Pulp) queda para el destino integrado.
 
 ## TERRAFORM — registry de módulos privado (hosted) — FMT-04
 

@@ -62,6 +62,56 @@ fn the_target(uri: &OriginalUri) -> Result<path::RawTarget, RawApiError> {
     path::the_target(uri.path()).map_err(|error| RawApiError::BadRequest(error.message()))
 }
 
+/// The headers of a request, with a `Basic` credential translated to the
+/// bearer token it carries.
+///
+/// Some installers talk to a registry through `netrc` (`curl --netrc`,
+/// `mise`): they can only send `Authorization: Basic`, with the credential
+/// in the **password** field. The credential itself is the same bearer
+/// token the API takes everywhere else; only its transport is different.
+/// This translation lives on the raw surface and nowhere else: no other
+/// surface changes its contract, and the credential is **checked exactly
+/// the same** — it is the same verifier, the same Cedar decision and the
+/// same audit trail.
+///
+/// A `Basic` header that cannot be decoded, or one whose password is
+/// empty, travels untouched: the authenticator answers it with a `401`,
+/// as it answers any credential it does not understand. Nothing here
+/// turns a broken credential into an absent one.
+fn the_compatible_headers(headers: &HeaderMap) -> HeaderMap {
+    let Some(value) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return headers.clone();
+    };
+    // The scheme is case-insensitive (RFC 7235): the bearer side of this
+    // same header takes it that way, and so does this one.
+    let Some((scheme, encoded)) = value.split_once(' ') else {
+        return headers.clone();
+    };
+    if !scheme.eq_ignore_ascii_case("basic") {
+        return headers.clone();
+    }
+    use base64::Engine as _;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(encoded.trim())
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let Some((_, token)) = decoded.as_deref().and_then(|text| text.split_once(':')) else {
+        return headers.clone();
+    };
+    let token = token.trim();
+    if token.is_empty() {
+        return headers.clone();
+    }
+    let mut compatible = headers.clone();
+    if let Ok(value) = HeaderValue::from_str(&format!("Bearer {token}")) {
+        compatible.insert(header::AUTHORIZATION, value);
+    }
+    compatible
+}
+
 /// The repository, in the verified account.
 ///
 /// The account comes from the principal: a repository of another account does not
@@ -153,9 +203,17 @@ pub async fn publish(
 ) -> Result<Response, RawApiError> {
     // The identity comes through one of two doors: the short credential of a
     // trusted publisher (OIDC exchange, HSP-152) or the user credential of
-    // always. Each verifier only sees the credentials of its kind.
+    // always. Each verifier only sees the credentials of its kind. A
+    // `netrc` client brings its credential as a `Basic` password; the
+    // translation above turns it into the bearer token it is.
     let correlation = correlation_id(&headers, &state.identity);
-    let (context, by_publisher) = the_publish_context(&state, &headers, &uri, &correlation).await?;
+    let (context, by_publisher) = the_publish_context(
+        &state,
+        &the_compatible_headers(&headers),
+        &uri,
+        &correlation,
+    )
+    .await?;
     let target = the_target(&uri)?;
     let repository = the_repository(&state, &context, &target.repository).await?;
     // The credential of a publisher IS its grant (the registry record an
@@ -387,6 +445,7 @@ pub async fn provenance(
     axum::extract::Query(query): axum::extract::Query<ProvenanceQuery>,
     headers: HeaderMap,
 ) -> Result<Response, RawApiError> {
+    let headers = the_compatible_headers(&headers);
     let context = the_context(&state, &headers).await?;
     // The path is validated with the same rules as the content's.
     let target = path::the_target(&format!("/repository/{}/{}", query.repository, query.path))
@@ -507,6 +566,7 @@ pub async fn delete(
     headers: HeaderMap,
 ) -> Result<Response, RawApiError> {
     let correlation = correlation_id(&headers, &state.identity);
+    let headers = the_compatible_headers(&headers);
     let context = the_context(&state, &headers).await?;
     let target = the_target(&uri)?;
     let repository = the_repository(&state, &context, &target.repository).await?;
@@ -713,6 +773,9 @@ async fn the_content(
     headers: HeaderMap,
     head: bool,
 ) -> Result<(Response, String), RawApiError> {
+    // A `netrc` client cannot name a scheme: its `Basic` password is the
+    // bearer token, and it is checked as one.
+    let headers = the_compatible_headers(&headers);
     let context = the_context(&state, &headers).await?;
     let correlation = correlation_id(&headers, &state.identity);
     // The trail says what happened, **also** when what happened is that
@@ -797,6 +860,37 @@ async fn the_content_of(
         if let Some(response) = derived {
             return Ok((response, correlation));
         }
+    }
+    // Aqua's curated manifest is projected only for hosted Raw. Proxy and
+    // Group retain their ordinary asset resolution and are not certified here.
+    if let Some(response) = the_aqua_registry(
+        state,
+        context,
+        &repository,
+        &target.asset_path,
+        headers,
+        head,
+        &correlation,
+    )
+    .await?
+    {
+        return Ok((response, correlation));
+    }
+    // The version list a `mise` installer discovers releases through is
+    // **derived** from what is committed, not kept: it cannot name a
+    // version whose files were never published.
+    if let Some(response) = the_mise_version_list(
+        state,
+        context,
+        &repository,
+        &target.asset_path,
+        headers,
+        head,
+        &correlation,
+    )
+    .await?
+    {
+        return Ok((response, correlation));
     }
     let Resolved {
         asset,
@@ -963,6 +1057,1025 @@ fn declared_digest(headers: &HeaderMap) -> Result<Option<ContentDigest>, RawApiE
 }
 
 // ---------------------------------------------------------------------------
+// The version list of an internal binary release (`mise` http backend)
+// ---------------------------------------------------------------------------
+
+/// The file that names the versions of a released tool.
+///
+/// The convention of a release: `{tool-directory}/versions.txt`. An
+/// installer (`mise` and its `http` backend) reads that list to discover
+/// the versions it can install.
+const MISE_VERSION_LIST_FILE: &str = "versions.txt";
+
+/// The Aqua manifest is bounded because projection reads and parses it in memory.
+const AQUA_MANIFEST_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The placeholder a recipe uses to name the version it installs.
+const AQUA_VERSION_PLACEHOLDER: &str = "{{.Version}}";
+
+/// The stand-in used while a template is read, so that the placeholder is
+/// never mistaken for a version that exists.
+const AQUA_VERSION_TOKEN: &str = "HODEI_AQUA_VERSION_TOKEN";
+
+/// Why an Aqua recipe is not projected.
+///
+/// The reasons are told apart so that a refusal can be read: a registry that
+/// is not served says `404`, and the reason lives in the trace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AquaRejection {
+    /// A field holds a shape that the client does not read there.
+    UnexpectedShape,
+    /// The recipe carries a key that the allowlist does not admit.
+    UnknownKey(String),
+    /// A URL cannot be read.
+    MalformedUrl,
+    /// The recipe does not name a package.
+    MissingName,
+    /// A node of the recipe does not carry the key its shape requires.
+    MissingKey(String),
+    /// The name is empty, or carries segments a path cannot hold.
+    InvalidName,
+    /// Another recipe of the same manifest already has this name.
+    DuplicateName,
+    /// The recipe is not an HTTP one.
+    UnsupportedType,
+    /// The recipe carries a GitHub identity, which would ask GitHub for versions.
+    GitHubIdentity,
+    /// The recipe does not name the artefact it installs.
+    MissingArchiveUrl,
+    /// The artefact URL does not name the version it installs.
+    MissingVersionPlaceholder,
+    /// The artefact URL does not point to this deployment.
+    ExternalOrigin,
+    /// The URL carries a credential, a query or a fragment.
+    ForbiddenUrlShape,
+    /// The URL names another repository.
+    ForeignRepository,
+    /// The URL does not name a release of this package.
+    ForeignPackagePath,
+    /// The recipe does not declare a checksum.
+    MissingChecksum,
+    /// The checksum is not a SHA-256 served over HTTP.
+    UnsupportedChecksum,
+    /// The checksum does not name the sidecar it verifies.
+    MissingChecksumUrl,
+    /// The sidecar is not the sidecar of the artefact.
+    SidecarMismatch,
+}
+
+// ---------------------------------------------------------------------------
+// The allowlist of a curated recipe
+// ---------------------------------------------------------------------------
+
+/// The keys a curated recipe may carry.
+///
+/// The list is an **allowlist**, and it is one on purpose. A denylist would
+/// have to name every key the client could use to leave this deployment, and
+/// that list grows with the client: the key that motivated this rule,
+/// `github_artifact_attestations`, makes `mise` verify the attestations of
+/// the artefact against `api.github.com`, and nothing about the name says
+/// so. An allowlist only has to know what **is** allowed, and it is closed
+/// by construction: a key that the client learns to read tomorrow is refused
+/// today, without anybody having to notice it.
+///
+/// The keys are the ones `mise` 2026.8.6 reads for a `type: http` recipe
+/// (`crates/aqua-registry/src/types.rs`, `AquaPackage`) and that cannot make
+/// the client contact anybody else. The keys that **would** be not here:
+/// `repo_owner` and `repo_name` (the GitHub identity of the package),
+/// `version_source` (where the versions are read from), `cosign`,
+/// `slsa_provenance`, `minisign` and `github_artifact_attestations` (the
+/// verification of the artefact against a third party). They are refused at
+/// **every** level of the recipe, and not only here.
+///
+/// Two keys that the client **does** read are refused all the same, and the
+/// reason is the profile, and not the client: `overrides` and
+/// `version_overrides` carry a package of their own, with its own `url` and
+/// its own `checksum`. The projection only rewrites the `url` and the
+/// sidecar of the recipe of the first level, and so the `url` of an override
+/// would be checked by origin alone —scheme, host and port— and not by
+/// repository, nor by package: an override could point to another
+/// repository of the same deployment, and it would be served without the
+/// sidecar check and without the release check that the recipe of the first
+/// level goes through. In this profile —`type: http`, an explicit `url` and
+/// a pinned version— they bring nothing and open a hole.
+const AQUA_RECIPE_KEYS: &[&str] = &[
+    "type",
+    "name",
+    "description",
+    "url",
+    "files",
+    "supported_envs",
+    "format",
+    "version_constraint",
+    "version_prefix",
+    "version_filter",
+    "rosetta2",
+    "windows_arm_emulation",
+    "complete_windows_ext",
+    "no_asset",
+    "error_message",
+    "vars",
+    "replacements",
+    "format_overrides",
+    "checksum",
+    "asset",
+    "path",
+    "private",
+    "append_ext",
+    "windows_ext",
+    // The other names a package answers to (`RegistryPackageRow::aliases`).
+    // They are names, and not places to fetch from.
+    "aliases",
+];
+
+/// The keys a checksum may carry (`AquaChecksum`).
+///
+/// `url` and `asset` are read: the URL is the sidecar the projection
+/// rewrites, and the asset names the file the checksum applies to. The keys
+/// that would make the client verify a signature against a third party
+/// (`cosign`, `minisign`, `github_artifact_attestations`) are not here.
+const AQUA_CHECKSUM_KEYS: &[&str] = &[
+    "type",
+    "algorithm",
+    "pattern",
+    "file_format",
+    "enabled",
+    "replacements",
+    "url",
+    "asset",
+];
+
+/// The keys a checksum pattern may carry (`AquaChecksumPattern`).
+const AQUA_PATTERN_KEYS: &[&str] = &["checksum", "file"];
+
+/// The keys a file may carry (`AquaFile`).
+///
+/// `link` names the path the file is linked at, **inside** the tree the
+/// artefact is extracted to (`types/file.rs`): it is a path of the
+/// installation, and not a place to fetch from.
+const AQUA_FILE_KEYS: &[&str] = &["name", "src", "link", "hard"];
+
+/// The keys a variable may carry (`AquaVar`).
+const AQUA_VAR_KEYS: &[&str] = &["name", "default", "required"];
+
+/// The keys a format override may carry (`AquaFormatOverride`).
+const AQUA_FORMAT_OVERRIDE_KEYS: &[&str] = &["goos", "format"];
+
+/// The shape of a node of a curated recipe.
+#[derive(Debug, Clone, Copy)]
+enum AquaShape {
+    /// A recipe (`AquaPackage`).
+    Recipe,
+    /// A checksum (`AquaChecksum`).
+    Checksum,
+    /// A checksum pattern (`AquaChecksumPattern`).
+    Pattern,
+    /// A file (`AquaFile`).
+    File,
+    /// A variable (`AquaVar`).
+    Var,
+    /// A format override (`AquaFormatOverride`).
+    FormatOverride,
+}
+
+impl AquaShape {
+    /// The keys this shape admits.
+    fn allowed_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Recipe => AQUA_RECIPE_KEYS,
+            Self::Checksum => AQUA_CHECKSUM_KEYS,
+            Self::Pattern => AQUA_PATTERN_KEYS,
+            Self::File => AQUA_FILE_KEYS,
+            Self::Var => AQUA_VAR_KEYS,
+            Self::FormatOverride => AQUA_FORMAT_OVERRIDE_KEYS,
+        }
+    }
+
+    /// The keys this shape **requires**.
+    ///
+    /// The client parses the whole registry, and not recipe by recipe: a
+    /// node that does not carry the key its struct requires does not parse,
+    /// and the catalogue is then useless for the consumer, recipe by recipe
+    /// or not. The keys are the ones that the structs of the client declare
+    /// without a default (`crates/aqua-registry/src/types.rs`): `name` in a
+    /// file and in a variable, `checksum` in a pattern of a checksum, and
+    /// `goos` and `format` in a format override.
+    ///
+    /// `AquaPackage` carries a `#[serde(default)]` at the level of the
+    /// struct, so no key of a recipe is required, and neither is any key of
+    /// a checksum.
+    fn required_keys(self) -> &'static [&'static str] {
+        match self {
+            Self::Recipe | Self::Checksum => &[],
+            Self::Pattern => &["checksum"],
+            Self::File | Self::Var => &["name"],
+            Self::FormatOverride => &["goos", "format"],
+        }
+    }
+}
+
+/// Validates the keys of a node of a curated recipe, and the shape of what
+/// they hold.
+///
+/// The walk is **recursive**, and it is recursive on purpose: a key that is
+/// allowed at the top of a recipe can carry a map of its own, and that map
+/// is walked too, with the keys its own shape admits. A recipe that hides a
+/// URL three levels deep, or a verification against a third party inside the
+/// replacements of its checksum, does not get past here.
+///
+/// The walk also checks the keys that a shape **requires**: the client parses
+/// the whole registry, and a node that lacks a key its struct declares
+/// without a default would make the catalogue useless for the consumer.
+///
+/// The origin compared here is the one the deployment declares, and it is
+/// compared for **every** string of the recipe that names a place.
+fn the_aqua_fields(
+    mapping: &serde_yaml::Mapping,
+    shape: AquaShape,
+    origin: &url::Url,
+) -> Result<(), AquaRejection> {
+    for (key, value) in mapping {
+        let Some(key) = key.as_str() else {
+            return Err(AquaRejection::UnknownKey(String::from(
+                "<a key that is not text>",
+            )));
+        };
+        if !shape.allowed_keys().contains(&key) {
+            return Err(AquaRejection::UnknownKey(key.to_string()));
+        }
+        the_aqua_field(key, value, shape, origin)?;
+    }
+    // The keys the shape **requires** are checked once the node has been
+    // walked: a node that does not carry them does not parse for the
+    // client, and the whole registry is then useless.
+    for required in shape.required_keys() {
+        if !mapping.contains_key(serde_yaml::Value::String((*required).to_string())) {
+            return Err(AquaRejection::MissingKey((*required).to_string()));
+        }
+    }
+    Ok(())
+}
+
+/// Validates what one key of a node holds.
+///
+/// The shape of the value depends on the key and on the shape of the node:
+/// the same `url` is a text in a recipe and a map in nothing, and the same
+/// `replacements` is a map of texts in a recipe and in a checksum.
+fn the_aqua_field(
+    key: &str,
+    value: &serde_yaml::Value,
+    shape: AquaShape,
+    origin: &url::Url,
+) -> Result<(), AquaRejection> {
+    match shape {
+        AquaShape::Recipe => match key {
+            "files" => the_aqua_list(value, AquaShape::File, origin),
+            "vars" => the_aqua_list(value, AquaShape::Var, origin),
+            "format_overrides" => the_aqua_list(value, AquaShape::FormatOverride, origin),
+            "replacements" => the_aqua_free_map(value, origin),
+            "checksum" => the_aqua_map(value, AquaShape::Checksum, origin),
+            "aliases" => the_aqua_aliases(value, origin),
+            _ => the_aqua_scalar(value, origin),
+        },
+        AquaShape::Checksum => match key {
+            "pattern" => the_aqua_map(value, AquaShape::Pattern, origin),
+            "replacements" => the_aqua_free_map(value, origin),
+            _ => the_aqua_scalar(value, origin),
+        },
+        _ => the_aqua_scalar(value, origin),
+    }
+}
+
+/// Validates a node of a shape that is a map.
+fn the_aqua_map(
+    value: &serde_yaml::Value,
+    shape: AquaShape,
+    origin: &url::Url,
+) -> Result<(), AquaRejection> {
+    let mapping = value.as_mapping().ok_or(AquaRejection::UnexpectedShape)?;
+    the_aqua_fields(mapping, shape, origin)
+}
+
+/// Validates a node of a shape that is a list of nodes.
+fn the_aqua_list(
+    value: &serde_yaml::Value,
+    shape: AquaShape,
+    origin: &url::Url,
+) -> Result<(), AquaRejection> {
+    let list = value.as_sequence().ok_or(AquaRejection::UnexpectedShape)?;
+    for item in list {
+        the_aqua_map(item, shape, origin)?;
+    }
+    Ok(())
+}
+
+/// Validates a map whose keys are **data** and not schema.
+///
+/// The replacements of a recipe name what the client rewrites in the names
+/// of the files of the artefact. The keys are data, so they are not weighed
+/// against a list; the values are texts, and they are weighed like any
+/// other text of the recipe.
+fn the_aqua_free_map(value: &serde_yaml::Value, origin: &url::Url) -> Result<(), AquaRejection> {
+    let mapping = value.as_mapping().ok_or(AquaRejection::UnexpectedShape)?;
+    for (_, item) in mapping {
+        the_aqua_scalar(item, origin)?;
+    }
+    Ok(())
+}
+
+/// Validates the other names a package answers to.
+///
+/// The client reads a list of names, and it may read a list of entries that
+/// name one. Nothing else is read there.
+fn the_aqua_aliases(value: &serde_yaml::Value, origin: &url::Url) -> Result<(), AquaRejection> {
+    let list = value.as_sequence().ok_or(AquaRejection::UnexpectedShape)?;
+    for item in list {
+        // The client reads an alias as a map with a `name`
+        // (`registry_alias_name`: `alias.get("name")?.as_str()`) and ignores
+        // anything else. An alias that is not a name is refused here, so
+        // that a curator does not declare an alias that does not exist
+        // without being told.
+        let serde_yaml::Value::Mapping(mapping) = item else {
+            return Err(AquaRejection::UnexpectedShape);
+        };
+        for (key, value) in mapping {
+            if key.as_str() != Some("name") {
+                return Err(AquaRejection::UnknownKey(String::from(
+                    "<an alias that is not a name>",
+                )));
+            }
+            let serde_yaml::Value::String(name) = value else {
+                return Err(AquaRejection::UnexpectedShape);
+            };
+            if name.contains("://") {
+                the_aqua_contained(name, origin)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates a text, and the URL it may carry.
+///
+/// Every string of the recipe that names a place is checked: a string that
+/// carries a scheme is a URL, and it has to be **this** deployment.
+fn the_aqua_scalar(value: &serde_yaml::Value, origin: &url::Url) -> Result<(), AquaRejection> {
+    match value {
+        serde_yaml::Value::String(text) => {
+            if text.contains("://") {
+                the_aqua_contained(text, origin)?;
+            }
+            Ok(())
+        }
+        serde_yaml::Value::Bool(_) | serde_yaml::Value::Number(_) | serde_yaml::Value::Null => {
+            Ok(())
+        }
+        serde_yaml::Value::Sequence(items) => {
+            for item in items {
+                the_aqua_scalar(item, origin)?;
+            }
+            Ok(())
+        }
+        _ => Err(AquaRejection::UnexpectedShape),
+    }
+}
+
+/// Checks that a URL names **this** deployment, and nothing else.
+///
+/// The comparison is by scheme, host and effective port: `https://host` and
+/// `https://host:443` are the same place, and `https://host:8443` is
+/// another one. A URL that carries a credential, a query or a fragment is
+/// refused: the first would put a secret in a place that is written in
+/// logs, and the others would make the served URL say something the
+/// projection does not know.
+fn the_aqua_contained(text: &str, origin: &url::Url) -> Result<(), AquaRejection> {
+    let parsed = url::Url::parse(&text.replace(AQUA_VERSION_PLACEHOLDER, AQUA_VERSION_TOKEN))
+        .map_err(|_| AquaRejection::MalformedUrl)?;
+    if parsed.scheme() != origin.scheme()
+        || parsed.host_str() != origin.host_str()
+        || the_effective_port(&parsed) != the_effective_port(origin)
+    {
+        return Err(AquaRejection::ExternalOrigin);
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AquaRejection::ForbiddenUrlShape);
+    }
+    Ok(())
+}
+
+/// The validated shape of an Aqua recipe.
+///
+/// The templates keep the version placeholder: the version is chosen when the
+/// tool is installed, not when the manifest is projected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AquaRecipe {
+    /// The name of the package.
+    name: String,
+    /// The path of the artefact, relative to `mise/{name}/`.
+    archive_template: String,
+    /// The path of the sidecar, relative to `mise/{name}/`.
+    checksum_template: String,
+    /// The name of the artefact inside its version directory.
+    archive_pattern: String,
+}
+
+/// The port a URL addresses, with the default of its scheme.
+///
+/// A URL that does not name a port addresses the default of its scheme, and
+/// a URL that names it addresses that one: `https://host` and
+/// `https://host:443` are the same place, and comparing them as different
+/// ones would refuse a recipe that points to the very deployment that serves
+/// it.
+fn the_effective_port(url: &url::Url) -> Option<u16> {
+    url.port().or_else(|| match url.scheme() {
+        "https" => Some(443),
+        "http" => Some(80),
+        _ => None,
+    })
+}
+
+/// The value of a key of a mapping, when it is a string.
+fn the_text<'a>(mapping: &'a serde_yaml::Mapping, key: &str) -> Option<&'a str> {
+    mapping
+        .get(serde_yaml::Value::String(key.to_string()))
+        .and_then(serde_yaml::Value::as_str)
+}
+
+/// The name of a package, when it is one that a path can hold.
+///
+/// The name of a package in Aqua is an **identity**, and not only a label:
+/// `owner/repo` is how the client names a package that is not a tool of its
+/// own, and the client warns —the `invalid aqua tool` notice— when the name
+/// has no `/` in it. The name is therefore read as **segments**, separated
+/// by `/`, and every segment has to hold a name that a path can hold:
+///
+/// - no segment is empty —`owner//repo`, `/owner` and `owner/` are refused—;
+/// - no segment walks up —`.` and `..` are refused, and with them every
+///   form of traversal;
+/// - inside a segment, only letters, digits, `-`, `_` and `.` are admitted.
+///
+/// A name of a single word is still a name, and it is still admitted: the
+/// compatibility with what has already been published comes first.
+///
+/// The traversal is impossible **because** the name is validated here and
+/// because the URL that is served is rebuilt from the segments that were
+/// validated. Nothing of what the name says reaches the client unchecked.
+fn the_aqua_name(name: &str) -> Option<String> {
+    if name.is_empty() {
+        return None;
+    }
+    for segment in name.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        if !segment.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_' || byte == b'.'
+        }) {
+            return None;
+        }
+    }
+    Some(name.to_string())
+}
+
+/// Validates one Aqua recipe and returns the templates it may be projected with.
+///
+/// The validation is **pure**: it decides from the recipe, the public origin
+/// of the deployment and the repository it is served from, and it never looks
+/// at the catalog. What is published decides later, and only about the
+/// versions that exist.
+///
+/// The origin compared here is the one the deployment declares. A recipe that
+/// points anywhere else — another host, another repository, another package —
+/// is refused, and so is one that would make the installer ask GitHub.
+///
+/// The **identity** of the recipe comes first: the name is read before
+/// anything else, because everything that follows —the prefix of the URL, the
+/// path of the release, the path that is served— is built on it, and a name
+/// that a path cannot hold cannot be the base of any of them.
+///
+/// Then the **allowlist**: a recipe that carries a key the client could use
+/// to leave this deployment is refused before any of it is read, and the
+/// refusal names the key.
+fn the_aqua_recipe(
+    recipe: &serde_yaml::Mapping,
+    origin: &str,
+    repository: &str,
+    seen: &mut std::collections::BTreeSet<String>,
+) -> Result<AquaRecipe, AquaRejection> {
+    let base = url::Url::parse(origin).map_err(|_| AquaRejection::ExternalOrigin)?;
+    if recipe.contains_key(serde_yaml::Value::String("repo_owner".into()))
+        || recipe.contains_key(serde_yaml::Value::String("repo_name".into()))
+    {
+        return Err(AquaRejection::GitHubIdentity);
+    }
+    let name = the_text(recipe, "name").ok_or(AquaRejection::MissingName)?;
+    let name = the_aqua_name(name).ok_or(AquaRejection::InvalidName)?;
+    the_aqua_fields(recipe, AquaShape::Recipe, &base)?;
+
+    if the_text(recipe, "type") != Some("http") {
+        return Err(AquaRejection::UnsupportedType);
+    }
+    if seen.contains(&name) {
+        return Err(AquaRejection::DuplicateName);
+    }
+
+    let url_template = the_text(recipe, "url").ok_or(AquaRejection::MissingArchiveUrl)?;
+    if !url_template.contains(AQUA_VERSION_PLACEHOLDER) {
+        return Err(AquaRejection::MissingVersionPlaceholder);
+    }
+    let parsed =
+        url::Url::parse(&url_template.replace(AQUA_VERSION_PLACEHOLDER, AQUA_VERSION_TOKEN))
+            .map_err(|_| AquaRejection::MissingArchiveUrl)?;
+    if parsed.scheme() != base.scheme()
+        || parsed.host_str() != base.host_str()
+        || the_effective_port(&parsed) != the_effective_port(&base)
+    {
+        return Err(AquaRejection::ExternalOrigin);
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(AquaRejection::ForbiddenUrlShape);
+    }
+    let url_prefix = format!("/repository/{repository}/mise/{name}/");
+    let archive_rest = parsed
+        .path()
+        .strip_prefix(&url_prefix)
+        .ok_or(AquaRejection::ForeignRepository)?;
+    let archive_rest = archive_rest
+        .strip_prefix(&format!("{AQUA_VERSION_TOKEN}/"))
+        .ok_or(AquaRejection::ForeignPackagePath)?;
+    // There is no `..` to look for in the rest of the path: `url::Url::parse`
+    // normalizes the segments of a path, so a URL that walks up names
+    // another place, and the prefix above refuses it. The URL that is
+    // served is **rebuilt** as well — origin, repository, package and the
+    // segments that were checked here — so nothing of what was published
+    // reaches the client except what was validated.
+
+    let checksum = recipe
+        .get(serde_yaml::Value::String("checksum".into()))
+        .and_then(serde_yaml::Value::as_mapping)
+        .ok_or(AquaRejection::MissingChecksum)?;
+    if the_text(checksum, "type") != Some("http")
+        || the_text(checksum, "algorithm") != Some("sha256")
+    {
+        return Err(AquaRejection::UnsupportedChecksum);
+    }
+    let checksum_url = the_text(checksum, "url").ok_or(AquaRejection::MissingChecksumUrl)?;
+    if !checksum_url.contains(AQUA_VERSION_PLACEHOLDER) {
+        return Err(AquaRejection::MissingVersionPlaceholder);
+    }
+    let checksum_parsed =
+        url::Url::parse(&checksum_url.replace(AQUA_VERSION_PLACEHOLDER, AQUA_VERSION_TOKEN))
+            .map_err(|_| AquaRejection::MissingChecksumUrl)?;
+    if checksum_parsed.scheme() != base.scheme()
+        || checksum_parsed.host_str() != base.host_str()
+        || the_effective_port(&checksum_parsed) != the_effective_port(&base)
+    {
+        return Err(AquaRejection::ExternalOrigin);
+    }
+    if !checksum_parsed.username().is_empty()
+        || checksum_parsed.password().is_some()
+        || checksum_parsed.query().is_some()
+        || checksum_parsed.fragment().is_some()
+    {
+        return Err(AquaRejection::ForbiddenUrlShape);
+    }
+    let checksum_rest = checksum_parsed
+        .path()
+        .strip_prefix(&url_prefix)
+        .ok_or(AquaRejection::ForeignRepository)?;
+    // The sidecar is the sidecar of **this** artefact: the same path with the
+    // `.sha256` suffix, and nothing else.
+    let expected_rest = format!("{AQUA_VERSION_TOKEN}/{archive_rest}.sha256");
+    if checksum_rest != expected_rest {
+        return Err(AquaRejection::SidecarMismatch);
+    }
+
+    let recipe = AquaRecipe {
+        name,
+        archive_template: format!("{AQUA_VERSION_PLACEHOLDER}/{archive_rest}")
+            .replace(AQUA_VERSION_TOKEN, AQUA_VERSION_PLACEHOLDER),
+        checksum_template: format!(
+            "{AQUA_VERSION_PLACEHOLDER}/{}.sha256",
+            archive_rest.replace(AQUA_VERSION_TOKEN, AQUA_VERSION_PLACEHOLDER)
+        ),
+        archive_pattern: archive_rest.replace(AQUA_VERSION_TOKEN, AQUA_VERSION_PLACEHOLDER),
+    };
+    // The name is taken only when the recipe is accepted: a refused recipe
+    // does not reserve a name that a valid one could use.
+    seen.insert(recipe.name.clone());
+    Ok(recipe)
+}
+
+/// Projects the curated Aqua registry to releases that exist and pass Raw trust.
+async fn the_aqua_registry(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    asset_path: &str,
+    headers: &HeaderMap,
+    head: bool,
+    correlation: &str,
+) -> Result<Option<Response>, RawApiError> {
+    if repository.format != RepositoryFormat::Raw
+        || repository.mode != RepositoryMode::Hosted
+        || asset_path != "aqua/registry.yaml"
+    {
+        return Ok(None);
+    }
+    let manifest = the_current_asset(state, context, &repository.repo_key, asset_path)
+        .await?
+        .ok_or(RawApiError::NotFound)?;
+    if manifest.size_bytes > AQUA_MANIFEST_MAX_BYTES {
+        return Err(RawApiError::NotFound);
+    }
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &manifest.digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
+    let store = the_content_store(state)?;
+    let bytes = store
+        .get(&manifest.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    let mut document: serde_yaml::Value =
+        serde_yaml::from_slice(&bytes).map_err(|_| RawApiError::NotFound)?;
+    // The packages are **taken out** of the document, and the document is
+    // not the one that is served: what travels to the client is a **new**
+    // document with a single key, `packages`. The other keys of the first
+    // level of the published manifest are not read by the client, and they
+    // are not in the allowlist either, so they do not travel.
+    let packages = document
+        .get_mut("packages")
+        .and_then(serde_yaml::Value::as_sequence_mut)
+        .map(std::mem::take)
+        .ok_or(RawApiError::NotFound)?;
+    let origin = state
+        .public_url
+        .public_base_url()
+        .ok_or(RawApiError::NotFound)?;
+    let mut seen = std::collections::BTreeSet::new();
+    let mut projected = Vec::new();
+    for mut recipe in packages {
+        let Some(mapping) = recipe.as_mapping() else {
+            return Err(RawApiError::NotFound);
+        };
+        let validated = match the_aqua_recipe(mapping, &origin, &repository.repo_key, &mut seen) {
+            Ok(validated) => validated,
+            Err(rejection) => {
+                tracing::warn!(
+                    target: "hodei_artifacts::raw",
+                    repository = %repository.repo_key,
+                    ?rejection,
+                    "an Aqua recipe is not projected: the curated manifest is refused"
+                );
+                return Err(RawApiError::NotFound);
+            }
+        };
+        let name = validated.name.as_str();
+        let (reader, _) = the_catalog(state)?;
+        let assets = match reader
+            .assets_under(
+                context.account().as_str(),
+                &repository.repo_key,
+                &format!("mise/{name}/"),
+            )
+            .await
+        {
+            Ok(assets) => assets,
+            Err(CatalogError::Denied { .. }) => return Err(RawApiError::Forbidden),
+            // `InvalidRequest` is what the catalog answers when the prefix
+            // holds more assets than it is willing to list: the Dgraph
+            // implementation of `assets_under` refuses a prefix that is over
+            // `MAX_ASSETS_UNDER` (20 000), and it says so with a request
+            // that is not valid. Every other failure of the call is a
+            // failure of the transport, and it is `Unavailable`, and not
+            // this.
+            //
+            // That refusal is about the **prefix**, and not about the
+            // deployment: this recipe is unavailable, and the rest of the
+            // catalog keeps being served. A package with tens of thousands
+            // of releases does not take the whole manifest down with it.
+            Err(error @ CatalogError::InvalidRequest { .. }) => {
+                tracing::warn!(
+                    target: "hodei_artifacts::raw",
+                    repository = %repository.repo_key,
+                    package = %name,
+                    ?error,
+                    "an Aqua recipe is not projected: the catalog does not list its releases"
+                );
+                continue;
+            }
+            Err(_) => return Err(RawApiError::Unavailable),
+        };
+        let mut available = false;
+        for asset in &assets {
+            let Some(rest) = asset.asset_path.strip_prefix(&format!("mise/{name}/")) else {
+                continue;
+            };
+            let Some((version, file)) = rest.split_once('/') else {
+                continue;
+            };
+            let expected_archive = validated
+                .archive_pattern
+                .replace(AQUA_VERSION_PLACEHOLDER, version);
+            if version.is_empty() || file != expected_archive {
+                continue;
+            }
+            let sidecar_path = format!("mise/{name}/{version}/{expected_archive}.sha256");
+            let Some(sidecar) = assets
+                .iter()
+                .find(|candidate| candidate.asset_path == sidecar_path)
+            else {
+                continue;
+            };
+            let archive_admitted =
+                crate::trust::admit(state, context.account().as_str(), repository, &asset.digest)
+                    .await;
+            let sidecar_admitted = crate::trust::admit(
+                state,
+                context.account().as_str(),
+                repository,
+                &sidecar.digest,
+            )
+            .await;
+            match (archive_admitted, sidecar_admitted) {
+                (Ok(()), Ok(())) => {}
+                (Err(crate::trust::Admission::Hidden), _)
+                | (_, Err(crate::trust::Admission::Hidden)) => continue,
+                (Err(other), _) | (_, Err(other)) => return Err(the_admission_error(other)),
+            }
+            // The sidecar has to be the sidecar of **this** artefact: the
+            // digest it states is the digest of the file that is served next
+            // to it. A sidecar that states another digest describes another
+            // file, and the release it names is not servable: the client
+            // would verify the artefact against a digest that is not its
+            // own.
+            let sidecar_bytes = store
+                .get(&sidecar.digest)
+                .await
+                .map_err(|error| the_blob_error(&error))?;
+            let Some(stated) = the_sidecar_digest(&sidecar_bytes) else {
+                tracing::warn!(
+                    target: "hodei_artifacts::raw",
+                    repository = %repository.repo_key,
+                    package = %name,
+                    version = %version,
+                    "an Aqua release is not servable: its sidecar states no SHA-256 digest"
+                );
+                continue;
+            };
+            if !stated.eq_ignore_ascii_case(asset.digest.value.as_str()) {
+                tracing::warn!(
+                    target: "hodei_artifacts::raw",
+                    repository = %repository.repo_key,
+                    package = %name,
+                    version = %version,
+                    stated = %stated,
+                    "an Aqua release is not servable: its sidecar does not correspond to the artefact"
+                );
+                continue;
+            }
+            available = true;
+        }
+        if !available {
+            // No release of this recipe is servable: it is not published, it
+            // is not trusted, or its sidecar does not correspond to the
+            // artefact. The recipe is withdrawn from the projection and the
+            // rest of the catalog keeps being served.
+            tracing::warn!(
+                target: "hodei_artifacts::raw",
+                repository = %repository.repo_key,
+                package = %name,
+                "an Aqua recipe is not projected: no release of it is servable"
+            );
+            continue;
+        }
+        let base_url = origin.trim_end_matches('/');
+        let Some(mapping) = recipe.as_mapping_mut() else {
+            return Err(RawApiError::NotFound);
+        };
+        mapping.insert(
+            serde_yaml::Value::String("url".into()),
+            serde_yaml::Value::String(format!(
+                "{base_url}/repository/{}/mise/{name}/{}",
+                repository.repo_key, validated.archive_template
+            )),
+        );
+        let checksum = mapping
+            .get_mut(serde_yaml::Value::String("checksum".into()))
+            .and_then(serde_yaml::Value::as_mapping_mut)
+            .ok_or(RawApiError::NotFound)?;
+        checksum.insert(
+            serde_yaml::Value::String("url".into()),
+            serde_yaml::Value::String(format!(
+                "{base_url}/repository/{}/mise/{name}/{}",
+                repository.repo_key, validated.checksum_template
+            )),
+        );
+        projected.push(recipe);
+    }
+    // The document that travels is a **new** one, and it has a single key:
+    // the projection of the packages. The other keys of the first level of
+    // the published manifest are dropped, and not carried.
+    let mut served = serde_yaml::Mapping::new();
+    served.insert(
+        serde_yaml::Value::String("packages".into()),
+        serde_yaml::Value::Sequence(projected),
+    );
+    let output = serde_yaml::to_string(&serde_yaml::Value::Mapping(served))
+        .map_err(|_| RawApiError::NotFound)?;
+    Ok(Some(serve_system_bytes(
+        output.into_bytes(),
+        "application/yaml; charset=utf-8",
+        headers,
+        head,
+        correlation,
+    )?))
+}
+
+/// The digest a sidecar states.
+///
+/// The sidecar is written by `sha256sum`, whose format is `<digest>  <file>`,
+/// and a bare digest is read as well. The first line that says something
+/// decides: a sidecar that says something else is not a sidecar, and the
+/// release it names is not servable.
+fn the_sidecar_digest(bytes: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let candidate = line.split_whitespace().next()?;
+        if candidate.len() == 64 && candidate.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Some(candidate.to_ascii_lowercase());
+        }
+        return None;
+    }
+    None
+}
+
+/// The version list of a released tool, **derived** from what is committed.
+///
+/// Every asset under `{tool-directory}/` that lives **inside** a version
+/// directory names that version: publishing
+/// `mytool/1.0.0/mytool-1.0.0-linux-x64.tar.gz` is what makes `1.0.0`
+/// appear in `mytool/versions.txt`. The list is a projection, and so it
+/// cannot lie the way a kept index can: it cannot precede the files it
+/// lists, it cannot outlive them, and it does not name a version whose
+/// digests the trust gate does not serve.
+///
+/// An asset published **at** the `versions.txt` path wins: the derivation
+/// only serves what the publisher did not publish explicitly. And the
+/// projection is served by **hosted raw** repositories only: a proxy has
+/// an upstream to answer for its versions, and a group composes what its
+/// members serve.
+///
+/// `Ok(None)` says the path is not a derived list: the normal flow
+/// answers, and a path that holds nothing keeps saying `404`.
+async fn the_mise_version_list(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    asset_path: &str,
+    headers: &HeaderMap,
+    head: bool,
+    correlation: &str,
+) -> Result<Option<Response>, RawApiError> {
+    if repository.format != RepositoryFormat::Raw || repository.mode != RepositoryMode::Hosted {
+        return Ok(None);
+    }
+    let Some((tool_directory, file)) = asset_path.rsplit_once('/') else {
+        return Ok(None);
+    };
+    if file != MISE_VERSION_LIST_FILE || tool_directory.is_empty() {
+        return Ok(None);
+    }
+    // An asset published at the path wins: the projection is only asked
+    // when the publisher did not put its own list there.
+    if the_current_asset(state, context, &repository.repo_key, asset_path)
+        .await?
+        .is_some()
+    {
+        return Ok(None);
+    }
+    let (reader, _) = the_catalog(state)?;
+    let assets = reader
+        .assets_under(
+            context.account().as_str(),
+            &repository.repo_key,
+            &format!("{tool_directory}/"),
+        )
+        .await
+        .map_err(|error| match error {
+            CatalogError::Denied { .. } => RawApiError::Forbidden,
+            _ => RawApiError::Unavailable,
+        })?;
+    // The trust gate decides which digests may be served, and so which
+    // versions may be named: a version whose files are quarantined is not
+    // listed, and the installer cannot resolve what is not listed.
+    let servable = crate::trust::servable(state, context.account().as_str(), repository)
+        .await
+        .map_err(the_admission_error)?;
+    let mut versions: Vec<String> = assets
+        .into_iter()
+        .filter(|asset| {
+            servable
+                .as_ref()
+                .is_none_or(|served| served.contains(&asset.digest.value))
+        })
+        .filter_map(|asset| the_version_segment(tool_directory, &asset.asset_path))
+        .collect();
+    versions.sort_unstable_by_key(|version| natural(version));
+    versions.dedup();
+    if versions.is_empty() {
+        return Ok(None);
+    }
+    let mut body = String::new();
+    for version in &versions {
+        body.push_str(version);
+        body.push('\n');
+    }
+    Ok(Some(serve_system_bytes(
+        body.into_bytes(),
+        "text/plain; charset=utf-8",
+        headers,
+        head,
+        correlation,
+    )?))
+}
+
+/// The version an asset names, if it names one.
+///
+/// The convention: the asset lives at `{tool-directory}/{version}/{file}`
+/// — inside the directory of its version. An asset sitting directly under
+/// the tool directory names no version, and neither does the list itself.
+fn the_version_segment(tool_directory: &str, asset_path: &str) -> Option<String> {
+    let rest = asset_path.strip_prefix(tool_directory)?.strip_prefix('/')?;
+    let (version, file) = rest.split_once('/')?;
+    if version.is_empty() || file.is_empty() {
+        return None;
+    }
+    Some(version.to_string())
+}
+
+/// The key that orders versions the way a person reads them: `1.10`
+/// comes after `1.9`, and what is not a number is compared as text.
+///
+/// The installer sorts on its own; this order is for whoever reads the
+/// list with their eyes. It is deterministic, which is what a document
+/// that names the releases of a tool owes.
+fn natural(version: &str) -> Vec<(bool, u64, String)> {
+    let mut key = Vec::new();
+    let mut chunk = String::new();
+    let mut chunk_has_digits = false;
+    let mut flush = |chunk: &mut String, has_digits: &mut bool| {
+        if chunk.is_empty() {
+            return;
+        }
+        let number = if *has_digits {
+            chunk.parse::<u64>().ok()
+        } else {
+            None
+        };
+        key.push(match number {
+            Some(number) => (true, number, String::new()),
+            None => (false, 0, std::mem::take(chunk)),
+        });
+        chunk.clear();
+        *has_digits = false;
+    };
+    for character in version.chars() {
+        if character.is_ascii_digit() {
+            if !chunk_has_digits && !chunk.is_empty() {
+                flush(&mut chunk, &mut chunk_has_digits);
+            }
+            chunk_has_digits = true;
+            chunk.push(character);
+        } else {
+            if chunk_has_digits {
+                flush(&mut chunk, &mut chunk_has_digits);
+            }
+            chunk.push(character);
+        }
+    }
+    flush(&mut chunk, &mut chunk_has_digits);
+    key
+}
+
+// ---------------------------------------------------------------------------
 // Common plumbing of the operating system surfaces (apt, yum)
 // ---------------------------------------------------------------------------
 
@@ -1091,4 +2204,752 @@ pub(super) async fn publish_system_asset(
 /// epoch so that the document is deterministic.
 pub(super) fn epoch_moment() -> chrono::DateTime<chrono::Utc> {
     chrono::DateTime::from_timestamp(0, 0).expect("the epoch is a valid moment")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine as _;
+
+    /// The `Authorization` header of a header map, if there is one.
+    fn the_authorization(headers: &HeaderMap) -> Option<String> {
+        headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string)
+    }
+
+    /// The `Basic` encoding of a credential.
+    fn basic(login: &str, password: &str) -> String {
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{login}:{password}"))
+        )
+    }
+
+    #[test]
+    fn a_basic_credential_travels_as_the_bearer_token_it_carries() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&basic("hodei", "the-token")).expect("a header"),
+        );
+        headers.insert(header::IF_MATCH, HeaderValue::from_static("\"etag\""));
+
+        let compatible = the_compatible_headers(&headers);
+
+        assert_eq!(
+            the_authorization(&compatible),
+            Some("Bearer the-token".to_string()),
+            "the Basic password becomes the bearer token it carries"
+        );
+        // The rest of the headers travel untouched: only the credential
+        // changes its transport.
+        assert_eq!(compatible.get(header::IF_MATCH).unwrap(), "\"etag\"");
+    }
+
+    #[test]
+    fn the_basic_scheme_is_case_insensitive() {
+        for scheme in ["basic", "BASIC", "BaSiC"] {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&basic("hodei", "the-token").replacen("Basic", scheme, 1))
+                    .expect("a header"),
+            );
+            assert_eq!(
+                the_authorization(&the_compatible_headers(&headers)),
+                Some("Bearer the-token".to_string()),
+                "the scheme {scheme} is the same scheme"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bearer_header_is_not_touched() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str("Bearer the-token").expect("a header"),
+        );
+        assert_eq!(
+            the_authorization(&the_compatible_headers(&headers)),
+            Some("Bearer the-token".to_string()),
+            "a bearer credential is exactly what the translation would say"
+        );
+    }
+
+    #[test]
+    fn a_scheme_that_is_not_basic_travels_untouched() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "Digest {}",
+                base64::engine::general_purpose::STANDARD.encode("hodei:the-token")
+            ))
+            .expect("a header"),
+        );
+        assert_eq!(
+            the_authorization(&the_compatible_headers(&headers)),
+            Some(
+                headers
+                    .get(header::AUTHORIZATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            ),
+            "another scheme is not this surface's business"
+        );
+    }
+
+    #[test]
+    fn a_basic_credential_that_cannot_be_decoded_travels_untouched() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Basic not-base64!!"),
+        );
+        assert_eq!(
+            the_authorization(&the_compatible_headers(&headers)),
+            Some("Basic not-base64!!".to_string()),
+            "a broken credential is not made absent: the authenticator answers it"
+        );
+    }
+
+    #[test]
+    fn a_basic_credential_without_a_colon_travels_untouched() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode("no-colon-here")
+            ))
+            .expect("a header"),
+        );
+        assert_eq!(
+            the_authorization(&the_compatible_headers(&headers)),
+            Some(
+                headers
+                    .get(header::AUTHORIZATION)
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string()
+            ),
+            "a credential without the separator is not a credential of this kind"
+        );
+    }
+
+    #[test]
+    fn a_basic_credential_with_an_empty_password_travels_untouched() {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_str(&basic("hodei", "")).expect("a header"),
+        );
+        assert_eq!(
+            the_authorization(&the_compatible_headers(&headers)),
+            Some(basic("hodei", "")),
+            "an empty password is not a token, and nothing turns it into one"
+        );
+    }
+
+    #[test]
+    fn without_an_authorization_header_nothing_changes() {
+        let headers = HeaderMap::new();
+        assert_eq!(the_compatible_headers(&headers), headers);
+    }
+
+    #[test]
+    fn the_version_segment_is_the_directory_a_file_lives_in() {
+        let tool = "mise/hodei-hello";
+        assert_eq!(
+            the_version_segment(
+                tool,
+                "mise/hodei-hello/1.0.0/hodei-hello-1.0.0-linux-x64.tar.gz"
+            ),
+            Some("1.0.0".to_string()),
+        );
+        // Deeper files live in the same version directory.
+        assert_eq!(
+            the_version_segment(tool, "mise/hodei-hello/1.1.0-rc.1/sub/dir/file.zip"),
+            Some("1.1.0-rc.1".to_string()),
+        );
+    }
+
+    #[test]
+    fn an_asset_that_names_no_version_names_no_version() {
+        let tool = "mise/hodei-hello";
+        // At the tool level, without a version directory.
+        assert_eq!(
+            the_version_segment(tool, "mise/hodei-hello/versions.txt"),
+            None
+        );
+        assert_eq!(the_version_segment(tool, "mise/hodei-hello/README"), None);
+        // Outside the tool directory.
+        assert_eq!(the_version_segment(tool, "other-tool/1.0.0/file.bin"), None);
+        assert_eq!(
+            the_version_segment(tool, "mise/other-tool/1.0.0/file.bin"),
+            None
+        );
+        // At the repository root.
+        assert_eq!(the_version_segment(tool, "file.bin"), None);
+    }
+
+    /// The origin the deployment declares in these tests.
+    const ORIGIN: &str = "https://artifacts.example";
+
+    /// A curated Aqua recipe, as YAML.
+    fn a_recipe(url: &str, checksum_url: &str) -> serde_yaml::Mapping {
+        let document = format!(
+            r#"type: http
+name: hodei-hello
+url: "{url}"
+checksum:
+  type: http
+  algorithm: sha256
+  url: "{checksum_url}"
+"#
+        );
+        a_recipe_document(&document)
+    }
+
+    /// A curated Aqua recipe, as a YAML document.
+    fn a_recipe_document(document: &str) -> serde_yaml::Mapping {
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(document).expect("the recipe is a YAML mapping");
+        parsed
+            .as_mapping()
+            .cloned()
+            .expect("the recipe is a mapping")
+    }
+
+    /// The recipe of a release published under `mise/hodei-hello/`.
+    fn the_valid_recipe() -> serde_yaml::Mapping {
+        a_recipe(
+            "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz",
+            "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz.sha256",
+        )
+    }
+
+    /// The validated recipe, with the names already taken.
+    fn validate(
+        recipe: &serde_yaml::Mapping,
+        seen: &mut std::collections::BTreeSet<String>,
+    ) -> Result<AquaRecipe, AquaRejection> {
+        the_aqua_recipe(recipe, ORIGIN, "releases", seen)
+    }
+
+    #[test]
+    fn a_valid_aqua_recipe_keeps_its_templates() {
+        let mut seen = std::collections::BTreeSet::new();
+        let recipe = validate(&the_valid_recipe(), &mut seen).expect("the recipe is valid");
+
+        assert_eq!(recipe.name, "hodei-hello");
+        assert_eq!(
+            recipe.archive_template,
+            "{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz"
+        );
+        assert_eq!(
+            recipe.checksum_template,
+            "{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz.sha256"
+        );
+        assert_eq!(
+            recipe.archive_pattern,
+            "hodei-hello-{{.Version}}-linux-x64.tar.gz"
+        );
+    }
+
+    #[test]
+    fn an_aqua_recipe_with_an_external_url_is_rejected() {
+        let mut seen = std::collections::BTreeSet::new();
+        let recipe = a_recipe(
+            "https://outside.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz",
+            "https://outside.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz.sha256",
+        );
+
+        assert_eq!(
+            validate(&recipe, &mut seen),
+            Err(AquaRejection::ExternalOrigin)
+        );
+    }
+
+    #[test]
+    fn an_aqua_recipe_of_another_repository_is_rejected() {
+        let mut seen = std::collections::BTreeSet::new();
+        let recipe = a_recipe(
+            "https://artifacts.example/repository/other/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz",
+            "https://artifacts.example/repository/other/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz.sha256",
+        );
+
+        assert_eq!(
+            validate(&recipe, &mut seen),
+            Err(AquaRejection::ForeignRepository)
+        );
+    }
+
+    #[test]
+    fn a_duplicated_aqua_recipe_name_is_rejected() {
+        let mut seen = std::collections::BTreeSet::new();
+        let first = the_valid_recipe();
+        validate(&first, &mut seen).expect("the first recipe is valid");
+
+        assert_eq!(
+            validate(&first, &mut seen),
+            Err(AquaRejection::DuplicateName),
+            "a name that is already taken is refused"
+        );
+    }
+
+    /// A curated Aqua recipe of a package whose name is the one given.
+    ///
+    /// The name is quoted, and the URL is spelled with the very same name:
+    /// the URL of a recipe names the package it belongs to.
+    fn a_recipe_named(name: &str) -> serde_yaml::Mapping {
+        let document = format!(
+            r#"type: http
+name: "{name}"
+url: "https://artifacts.example/repository/releases/mise/{name}/{{{{.Version}}}}/artefact-{{{{.Version}}}}-linux-x64.tar.gz"
+checksum:
+  type: http
+  algorithm: sha256
+  url: "https://artifacts.example/repository/releases/mise/{name}/{{{{.Version}}}}/artefact-{{{{.Version}}}}-linux-x64.tar.gz.sha256"
+"#
+        );
+        a_recipe_document(&document)
+    }
+
+    /// The name of a package may carry slashes.
+    ///
+    /// The client names a package that is not a tool of its own with
+    /// `owner/repo`, and it warns when the name has no slash in it. The name
+    /// is read as segments, and a segment has to hold a name that a path can
+    /// hold. The name of a single word is still admitted.
+    #[test]
+    fn the_name_of_an_aqua_recipe_may_carry_slashes() {
+        for name in ["owner/repo", "host/owner/repo", "hodei-hello"] {
+            let mut seen = std::collections::BTreeSet::new();
+            let recipe = a_recipe_named(name);
+
+            let validated = validate(&recipe, &mut seen)
+                .unwrap_or_else(|rejection| panic!("{name} is admitted: {rejection:?}"));
+
+            assert_eq!(validated.name, name, "the name travels as it was written");
+        }
+    }
+
+    /// The name of a package that a path cannot hold is refused.
+    ///
+    /// An empty segment, a segment that walks up, and a character that is
+    /// not a letter, a digit, `-`, `_` or `.` are refused. The refusal is
+    /// the same in every case: the name is not a name.
+    #[test]
+    fn the_name_of_an_aqua_recipe_that_walks_up_is_refused() {
+        for name in [
+            "owner//repo",
+            "/owner",
+            "owner/",
+            "a/../b",
+            "a/./b",
+            "owner/repo?x",
+            "owner/re po",
+            "owner/re%2Fpo",
+        ] {
+            let mut seen = std::collections::BTreeSet::new();
+            let recipe = a_recipe_named(name);
+
+            assert_eq!(
+                validate(&recipe, &mut seen),
+                Err(AquaRejection::InvalidName),
+                "{name} is refused"
+            );
+        }
+    }
+
+    /// The traversal is refused by the name, and not by the URL.    ///
+    /// A name that walks up is refused before the URL of the recipe is even
+    /// read: `url::Url::parse` normalizes the segments of a path, and a
+    /// check on the normalized path would be a check on something the
+    /// publisher did not write.
+    #[test]
+    fn a_name_that_walks_up_is_refused_before_the_url_is_read() {
+        assert_eq!(the_aqua_name("a/../b"), None);
+        assert_eq!(the_aqua_name("a/./b"), None);
+        assert_eq!(the_aqua_name("owner/.."), None);
+        assert_eq!(the_aqua_name(".."), None);
+        assert_eq!(the_aqua_name("."), None);
+        assert_eq!(the_aqua_name(""), None);
+        assert_eq!(the_aqua_name("owner/repo"), Some("owner/repo".to_string()));
+    }
+
+    /// An alias is a name, and the client reads it as one.
+    ///
+    /// The client reads an alias as a map with a `name`
+    /// (`registry_alias_name`) and ignores anything else. An alias that is
+    /// not a name is refused here, so that a curator does not declare an
+    /// alias that does not exist without being told.
+    #[test]
+    fn an_alias_that_is_not_a_name_is_refused() {
+        let head = r#"type: http
+name: hodei-hello
+url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz"
+checksum:
+  type: http
+  algorithm: sha256
+  url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz.sha256"
+"#;
+        let mut seen = std::collections::BTreeSet::new();
+        let recipe = a_recipe_document(&format!("{head}aliases:\n  - name: example/alias\n"));
+        assert!(
+            validate(&recipe, &mut seen).is_ok(),
+            "an alias that carries a name is admitted"
+        );
+
+        let mut seen = std::collections::BTreeSet::new();
+        let recipe = a_recipe_document(&format!("{head}aliases:\n  - example/alias\n"));
+        assert_eq!(
+            validate(&recipe, &mut seen),
+            Err(AquaRejection::UnexpectedShape),
+            "an alias that is not a name is refused: the client would ignore it"
+        );
+
+        let mut seen = std::collections::BTreeSet::new();
+        let recipe = a_recipe_document(&format!(
+            "{head}aliases:\n  - name: https://outside.example/x\n"
+        ));
+        assert_eq!(
+            validate(&recipe, &mut seen),
+            Err(AquaRejection::ExternalOrigin),
+            "an alias that names another place is refused"
+        );
+    }
+
+    /// A node that does not carry the key its shape requires is refused.
+    ///
+    /// The client parses the whole registry, and not recipe by recipe: a
+    /// node that lacks a key its struct declares without a default would
+    /// leave the consumer without a catalogue at all. The refusal is the
+    /// one of an unknown key: the manifest is not served.
+    #[test]
+    fn an_aqua_recipe_with_a_node_that_lacks_a_required_key_is_rejected() {
+        let head = r#"type: http
+name: hodei-hello
+url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/artefact-{{.Version}}-linux-x64.tar.gz"
+"#;
+        let checksum = r#"checksum:
+  type: http
+  algorithm: sha256
+  url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/artefact-{{.Version}}-linux-x64.tar.gz.sha256"
+"#;
+        for (block, missing) in [
+            ("files:\n  - src: \"artefact/bin/artefact\"\n", "name"),
+            ("vars:\n  - default: value\n", "name"),
+            ("format_overrides:\n  - goos: linux\n", "format"),
+        ] {
+            let mut seen = std::collections::BTreeSet::new();
+            let document = format!("{head}{checksum}{block}");
+            let recipe = a_recipe_document(&document);
+
+            assert_eq!(
+                validate(&recipe, &mut seen),
+                Err(AquaRejection::MissingKey(missing.to_string())),
+                "a node without {missing} is refused, and the refusal names it"
+            );
+        }
+
+        // The pattern of a checksum is a node of its own, and it needs its
+        // own `checksum`.
+        let mut seen = std::collections::BTreeSet::new();
+        let document = format!("{head}{checksum}  pattern:\n    file: 'file'\n");
+        let recipe = a_recipe_document(&document);
+
+        assert_eq!(
+            validate(&recipe, &mut seen),
+            Err(AquaRejection::MissingKey(String::from("checksum"))),
+            "a pattern without its checksum is refused"
+        );
+    }
+
+    /// A node that carries the keys its shape requires is admitted.
+    ///
+    /// The complement of the rule above: a bound is a bound, and not a
+    /// refusal of everything that nests.
+    #[test]
+    fn an_aqua_recipe_with_the_required_keys_is_admitted() {
+        let mut seen = std::collections::BTreeSet::new();
+        let document = r#"type: http
+name: hodei-hello
+url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/artefact-{{.Version}}-linux-x64.tar.gz"
+checksum:
+  type: http
+  algorithm: sha256
+  url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/artefact-{{.Version}}-linux-x64.tar.gz.sha256"
+  pattern:
+    checksum: 'checksum'
+files:
+  - name: artefact
+    src: "artefact/bin/artefact"
+vars:
+  - name: flavour
+    default: vanilla
+format_overrides:
+  - goos: linux
+    format: tar.gz
+"#;
+        let recipe = a_recipe_document(document);
+
+        assert!(
+            validate(&recipe, &mut seen).is_ok(),
+            "a recipe that carries the keys its shapes require is admitted"
+        );
+    }
+
+    #[test]
+    fn an_aqua_recipe_whose_sidecar_is_not_the_artefact_sidecar_is_rejected() {
+        let mut seen = std::collections::BTreeSet::new();
+        let recipe = a_recipe(
+            "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz",
+            "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/other.sha256",
+        );
+
+        assert_eq!(
+            validate(&recipe, &mut seen),
+            Err(AquaRejection::SidecarMismatch)
+        );
+    }
+
+    /// The keys that would make the client leave this deployment are refused.
+    ///
+    /// The list is the one the client reads: the identity of the package in
+    /// GitHub, the place the versions are read from, and the four
+    /// verifications against a third party. None of them is admitted, and
+    /// the refusal names the key that was there.
+    #[test]
+    fn an_aqua_recipe_with_a_forbidden_key_is_rejected() {
+        for key in [
+            "github_artifact_attestations",
+            "cosign",
+            "slsa_provenance",
+            "minisign",
+            "version_source",
+        ] {
+            let mut seen = std::collections::BTreeSet::new();
+            let document = format!(
+                r#"type: http
+name: hodei-hello
+url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{{{.Version}}}}/hodei-hello-{{{{.Version}}}}-linux-x64.tar.gz"
+checksum:
+  type: http
+  algorithm: sha256
+  url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{{{.Version}}}}/hodei-hello-{{{{.Version}}}}-linux-x64.tar.gz.sha256"
+{key}: {{}}
+"#
+            );
+            let recipe = a_recipe_document(&document);
+
+            assert_eq!(
+                validate(&recipe, &mut seen),
+                Err(AquaRejection::UnknownKey(key.to_string())),
+                "{key} is refused, and the refusal names it"
+            );
+        }
+        for key in ["repo_owner", "repo_name"] {
+            let mut seen = std::collections::BTreeSet::new();
+            let document = format!(
+                r#"type: http
+name: hodei-hello
+url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{{{.Version}}}}/hodei-hello-{{{{.Version}}}}-linux-x64.tar.gz"
+checksum:
+  type: http
+  algorithm: sha256
+  url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{{{.Version}}}}/hodei-hello-{{{{.Version}}}}-linux-x64.tar.gz.sha256"
+{key}: jdx
+"#
+            );
+            let recipe = a_recipe_document(&document);
+
+            assert_eq!(
+                validate(&recipe, &mut seen),
+                Err(AquaRejection::GitHubIdentity),
+                "{key} is refused: it would ask GitHub"
+            );
+        }
+    }
+
+    /// A key that nobody knows is refused too.
+    ///
+    /// The allowlist is closed: a key that the client learns to read
+    /// tomorrow is refused today, without anybody having to notice it.
+    #[test]
+    fn an_aqua_recipe_with_an_unknown_key_is_rejected() {
+        let mut seen = std::collections::BTreeSet::new();
+        let document = r#"type: http
+name: hodei-hello
+url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz"
+checksum:
+  type: http
+  algorithm: sha256
+  url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz.sha256"
+tomorrow: something
+"#;
+        let recipe = a_recipe_document(document);
+
+        assert_eq!(
+            validate(&recipe, &mut seen),
+            Err(AquaRejection::UnknownKey(String::from("tomorrow")))
+        );
+    }
+
+    /// The containment of the URLs reaches every level of the recipe.
+    ///
+    /// A URL that hides inside the replacements of a recipe or inside the
+    /// replacements of a checksum is a URL the client would fetch, and it is
+    /// refused like the one at the top.
+    #[test]
+    fn an_aqua_recipe_with_an_external_url_nested_in_the_recipe_is_rejected() {
+        let mut seen = std::collections::BTreeSet::new();
+        let document = r#"type: http
+name: hodei-hello
+url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz"
+checksum:
+  type: http
+  algorithm: sha256
+  url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz.sha256"
+replacements:
+  linux-x86_64: "https://outside.example/other"
+"#;
+        let recipe = a_recipe_document(document);
+
+        assert_eq!(
+            validate(&recipe, &mut seen),
+            Err(AquaRejection::ExternalOrigin),
+            "a URL inside the replacements of a recipe is a URL the client would fetch"
+        );
+
+        let mut seen = std::collections::BTreeSet::new();
+        let document = r#"type: http
+name: hodei-hello
+url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz"
+checksum:
+  type: http
+  algorithm: sha256
+  url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz.sha256"
+  replacements:
+    linux-x86_64: "https://outside.example/other"
+"#;
+        let recipe = a_recipe_document(document);
+
+        assert_eq!(
+            validate(&recipe, &mut seen),
+            Err(AquaRejection::ExternalOrigin),
+            "a URL inside the replacements of a checksum is a URL the client would fetch"
+        );
+    }
+
+    /// The keys that the client reads, and that this profile does not admit.
+    ///
+    /// `overrides` and `version_overrides` carry a package of their own, with
+    /// its own `url`; the projection only rewrites the `url` and the sidecar
+    /// of the recipe of the first level, so the `url` of an override would
+    /// only be checked by origin. `crate` is not a key of the package in
+    /// `mise` 2026.8.6, and a key the client does not read does not belong
+    /// to the allowlist.
+    #[test]
+    fn an_aqua_recipe_with_a_key_of_another_package_is_rejected() {
+        for key in ["overrides", "version_overrides", "crate"] {
+            let mut seen = std::collections::BTreeSet::new();
+            let document = format!(
+                r#"type: http
+name: hodei-hello
+url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{{{.Version}}}}/hodei-hello-{{{{.Version}}}}-linux-x64.tar.gz"
+checksum:
+  type: http
+  algorithm: sha256
+  url: "https://artifacts.example/repository/releases/mise/hodei-hello/{{{{.Version}}}}/hodei-hello-{{{{.Version}}}}-linux-x64.tar.gz.sha256"
+{key}: []
+"#
+            );
+            let recipe = a_recipe_document(&document);
+
+            assert_eq!(
+                validate(&recipe, &mut seen),
+                Err(AquaRejection::UnknownKey(key.to_string())),
+                "{key} is refused, and the refusal names it"
+            );
+        }
+    }
+
+    /// The port is part of the place.
+    ///
+    /// `https://artifacts.example` and `https://artifacts.example:443` are
+    /// the same place, and `https://artifacts.example:8443` is another one.
+    #[test]
+    fn an_aqua_recipe_with_a_url_of_another_port_is_rejected() {
+        let mut seen = std::collections::BTreeSet::new();
+        let recipe = a_recipe(
+            "https://artifacts.example:8443/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz",
+            "https://artifacts.example:8443/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz.sha256",
+        );
+
+        assert_eq!(
+            validate(&recipe, &mut seen),
+            Err(AquaRejection::ExternalOrigin)
+        );
+    }
+
+    /// A URL that carries a credential, a query or a fragment is refused.
+    ///
+    /// The credential would end up in the logs and in the lockfile of the
+    /// client, and the query and the fragment would make the served URL say
+    /// something that the projection does not know.
+    #[test]
+    fn an_aqua_recipe_with_a_url_that_carries_more_than_a_path_is_rejected() {
+        for url in [
+            "https://alice:secret@artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz",
+            "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz?token=secret",
+            "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz#other",
+        ] {
+            let mut seen = std::collections::BTreeSet::new();
+            let recipe = a_recipe(
+                url,
+                "https://artifacts.example/repository/releases/mise/hodei-hello/{{.Version}}/hodei-hello-{{.Version}}-linux-x64.tar.gz.sha256",
+            );
+
+            assert_eq!(
+                validate(&recipe, &mut seen),
+                Err(AquaRejection::ForbiddenUrlShape),
+                "{url} is refused"
+            );
+        }
+    }
+
+    /// The sidecar states the digest of the artefact it is next to.
+    ///
+    /// The format of `sha256sum` is read, and so is a bare digest. A sidecar
+    /// that says anything else states no digest at all.
+    #[test]
+    fn the_sidecar_states_the_digest_of_the_artefact() {
+        let digest = "a".repeat(64);
+
+        assert_eq!(
+            the_sidecar_digest(
+                format!("{digest}  hodei-hello-1.0.0-linux-x64.tar.gz\n").as_bytes()
+            ),
+            Some(digest.clone())
+        );
+        assert_eq!(
+            the_sidecar_digest(format!("{digest}\n").as_bytes()),
+            Some(digest.clone())
+        );
+        assert_eq!(
+            the_sidecar_digest(format!("{digest}  hodei-hello-1.0.0-linux-x64.tar.gz").as_bytes()),
+            Some(digest)
+        );
+        assert_eq!(the_sidecar_digest(b""), None);
+        assert_eq!(the_sidecar_digest(b"not a digest\n"), None);
+        assert_eq!(the_sidecar_digest(b"0123  hodei-hello.tar.gz\n"), None);
+    }
 }

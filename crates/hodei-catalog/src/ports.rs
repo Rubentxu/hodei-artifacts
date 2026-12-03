@@ -12,8 +12,8 @@ use thiserror::Error;
 use crate::error::CatalogError;
 use crate::model::{
     AssetDeletion, AssetRecord, BlobLocation, BlobReference, MutableTag, PackageCoordinates,
-    PackageVersion, Publication, PublishOutcome, ReferrerRecord, RepositoryConfig,
-    RepositoryDescriptor,
+    PackageVersion, Publication, PublishOutcome, PublishPairOutcome, ReferrerRecord,
+    RepositoryConfig, RepositoryDescriptor,
 };
 use crate::search::{SearchPage, SearchQuery};
 
@@ -646,6 +646,38 @@ pub trait CatalogWriter: Send + Sync {
         principal_account: &str,
         publication: Publication,
     ) -> Result<PublishOutcome, CatalogError>;
+
+    /// Atomically publishes an immutable artifact together with its updated
+    /// snapshot (such as an npm packument or PyPI project index) in one
+    /// transaction.
+    ///
+    /// Both publications must target the same repository with distinct paths
+    /// and distinct version coordinates. The artifact must be immutable
+    /// (`overwrite: false`, no precondition). If the artifact already exists
+    /// with a different digest or size, neither asset is modified and
+    /// `CatalogError::Conflict` is returned. If the snapshot precondition does
+    /// not match the current snapshot, neither asset is modified and
+    /// `CatalogError::PreconditionFailed` is returned. If the artifact already
+    /// exists with the exact same digest and byte length, it is preserved
+    /// without conflict while the snapshot advances atomically.
+    ///
+    /// Production catalog stores override this method with a single atomic
+    /// database transaction. The default sequential implementation exists for
+    /// lightweight in-memory test stubs and never issues destructive rollback
+    /// deletions on failure.
+    async fn publish_pair(
+        &self,
+        principal_account: &str,
+        artifact: Publication,
+        snapshot: Publication,
+    ) -> Result<PublishPairOutcome, CatalogError> {
+        let artifact_outcome = self.publish(principal_account, artifact).await?;
+        let snapshot_outcome = self.publish(principal_account, snapshot).await?;
+        Ok(PublishPairOutcome {
+            artifact: artifact_outcome,
+            snapshot: snapshot_outcome,
+        })
+    }
 
     /// Moves a tag to another version.
     ///

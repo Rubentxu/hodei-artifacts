@@ -272,7 +272,17 @@ async fn bootstrap_graph_profile(
             .schema_version
             .unwrap_or_else(|| "unregistered".to_string())
     };
-    let app_state = AppState::from_composition_root(schema_version.clone(), root);
+    let app_state = AppState::from_composition_root(schema_version.clone(), root)
+        // What the deployment knows about observed conformance comes from
+        // its environment: the build it runs (`HODEI_DEPLOYMENT_COMMIT`)
+        // and, when it carries one, the report of the cases a run
+        // observed (`HODEI_CONFORMANCE_REPORT`). A deployment that
+        // declares neither says nothing about execution, and the
+        // capabilities answer verifies nothing — never a verification
+        // borrowed from another build.
+        .with_conformance_evidence(
+            crate::handlers::capabilities::ConformanceEvidence::from_environment(),
+        );
 
     // Step 4: the vertical stores, all over the same client, with the
     // failure of any of them stopping the boot.

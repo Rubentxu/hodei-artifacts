@@ -40,13 +40,13 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use hodei_authz::VerifiedContext;
 use hodei_catalog::{
-    PackageCoordinates, RepositoryDescriptor, RepositoryFormat,
+    PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
     npm::{self, NpmConfig, NpmError, PackageName, Route},
 };
 use hodei_evidence::domain::content::ContentDigest;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value, json};
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
@@ -62,7 +62,7 @@ use crate::resolution::{
     ResolutionError as RawApiError, ResolvedAsset, WrittenContent, apply_common_headers,
     apply_origin_headers, authorize_repository, hex_of, resolve_asset, the_admission_error,
     the_blob_error, the_content_store, the_context, the_current_asset, the_decision,
-    the_repository_in, write_content,
+    the_proxy_asset, the_repository_in, write_content,
 };
 use crate::upload_budget::{UploadBudget, UploadBudgetRefusal, UploadLease};
 
@@ -169,6 +169,7 @@ impl Failure {
                     (StatusCode::METHOD_NOT_ALLOWED, (*reason).into())
                 }
                 RawApiError::BadGateway(reason) => (StatusCode::BAD_GATEWAY, (*reason).into()),
+                RawApiError::Untrustworthy(reason) => (StatusCode::BAD_GATEWAY, (*reason).into()),
                 RawApiError::GatewayTimeout => (
                     StatusCode::GATEWAY_TIMEOUT,
                     "the upstream did not answer in time".into(),
@@ -436,6 +437,21 @@ async fn read(
         .await
         .map_err(the_admission_error)?;
 
+    let store = the_content_store(state)?;
+    // A proxied tarball must match the integrity/shasum declared by the
+    // upstream packument before serving a 200 or 304 (including HEAD).
+    let verified_tarball = match route {
+        Route::Tarball { name, file } if backing.mode == RepositoryMode::Proxy => {
+            let bytes = store
+                .get(&asset.digest)
+                .await
+                .map_err(|error| the_blob_error(&error))?;
+            verify_proxy_tarball(state, context, &backing, name, file, &bytes, correlation).await?;
+            Some(bytes)
+        }
+        _ => None,
+    };
+
     let etag = conditional::the_etag(&digest);
     match conditional::the_read_condition(
         conditional::the_if_match(headers).as_deref(),
@@ -452,7 +468,6 @@ async fn read(
         conditional::ReadOutcome::Serve => {}
     }
 
-    let store = the_content_store(state)?;
     let (body, content_type, length) = match route {
         Route::Tarball { .. } => {
             if head {
@@ -462,10 +477,13 @@ async fn read(
                     asset.size_bytes as usize,
                 )
             } else {
-                let bytes = store
-                    .get(&asset.digest)
-                    .await
-                    .map_err(|error| the_blob_error(&error))?;
+                let bytes = match verified_tarball {
+                    Some(bytes) => bytes,
+                    None => store
+                        .get(&asset.digest)
+                        .await
+                        .map_err(|error| the_blob_error(&error))?,
+                };
                 let length = bytes.len();
                 (bytes.to_vec(), "application/octet-stream", length)
             }
@@ -481,6 +499,15 @@ async fn read(
                     "the stored packument is not a valid document",
                 )
             })?;
+            let expected_name = match route {
+                Route::Packument { name }
+                | Route::DistTags { name }
+                | Route::DistTag { name, .. } => name,
+                _ => return Err(RawApiError::NotFound.into()),
+            };
+            if backing.mode == RepositoryMode::Proxy {
+                verify_proxy_packument_name(&packument, expected_name)?;
+            }
             let document = match route {
                 Route::DistTags { .. } => npm::dist_tags(&packument),
                 Route::DistTag { tag, .. } => {
@@ -493,14 +520,15 @@ async fn read(
                         .cloned()
                         .ok_or(Failure::plain(StatusCode::NOT_FOUND, "no such dist-tag"))?
                 }
-                _ => {
-                    let name = match route {
-                        Route::Packument { name } => name.full(),
-                        _ => return Err(RawApiError::NotFound.into()),
-                    };
-                    npm::rewrite_tarballs(&mut packument, name, &the_base(origin, &requested)?);
+                Route::Packument { name } => {
+                    npm::rewrite_tarballs(
+                        &mut packument,
+                        name.full(),
+                        &the_base(origin, &requested)?,
+                    );
                     Value::Object(packument)
                 }
+                _ => return Err(RawApiError::NotFound.into()),
             };
             let serialized = serde_json::to_vec(&document).map_err(|_| RawApiError::Internal)?;
             let length = serialized.len();
@@ -527,6 +555,127 @@ async fn read(
         response.headers_mut().insert(header::CONTENT_LENGTH, value);
     }
     Ok(response)
+}
+
+/// Ensures a proxied packument declares the same package identity that was requested.
+fn verify_proxy_packument_name(
+    packument: &Map<String, Value>,
+    expected: &PackageName,
+) -> Result<(), Failure> {
+    if let Some(declared) = packument.get("name").and_then(Value::as_str)
+        && declared != expected.full()
+    {
+        return Err(RawApiError::BadGateway(
+            "the upstream packument name does not match the requested package",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Verifies a proxied tarball against the `dist.integrity` and `dist.shasum`
+/// declared in its upstream packument, failing closed on any mismatch or absence.
+async fn verify_proxy_tarball(
+    state: &AppState,
+    context: &VerifiedContext,
+    backing: &RepositoryDescriptor,
+    name: &PackageName,
+    file: &str,
+    bytes: &[u8],
+    correlation: &str,
+) -> Result<(), Failure> {
+    let served = the_proxy_asset(state, context, backing, name.full(), correlation).await?;
+    let store = the_content_store(state)?;
+    let packument_bytes = store
+        .get(&served.asset.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    let packument = npm::parse_packument(&packument_bytes).map_err(|_| {
+        Failure::plain(
+            StatusCode::BAD_GATEWAY,
+            "the stored packument is not a valid document",
+        )
+    })?;
+    verify_proxy_packument_name(&packument, name)?;
+    let dist = find_tarball_dist(&packument, name, file).ok_or(RawApiError::NotFound)?;
+    verify_tarball_dist(dist, bytes)
+}
+
+/// Locates the `dist` metadata entry in a packument matching `file`.
+fn find_tarball_dist<'a>(
+    packument: &'a Map<String, Value>,
+    name: &PackageName,
+    file: &str,
+) -> Option<&'a Map<String, Value>> {
+    let versions = packument.get("versions").and_then(Value::as_object)?;
+    for (version, entry) in versions {
+        let Some(dist) = entry.get("dist").and_then(Value::as_object) else {
+            continue;
+        };
+        let declared_file = dist
+            .get("tarball")
+            .and_then(Value::as_str)
+            .and_then(|url| url.rsplit('/').next());
+        if declared_file == Some(file) || name.tarball_file(version) == file {
+            return Some(dist);
+        }
+    }
+    None
+}
+
+/// Verifies tarball bytes against a version's `dist.integrity` (SRI) and `dist.shasum`.
+fn verify_tarball_dist(dist: &Map<String, Value>, bytes: &[u8]) -> Result<(), Failure> {
+    let integrity = dist.get("integrity").and_then(Value::as_str);
+    let shasum = dist.get("shasum").and_then(Value::as_str);
+    if integrity.is_none() && shasum.is_none() {
+        return Err(RawApiError::BadGateway(
+            "the upstream packument does not declare a tarball checksum",
+        )
+        .into());
+    }
+    if let Some(integrity) = integrity
+        && !verify_sri(integrity, bytes)
+    {
+        return Err(RawApiError::BadGateway(
+            "the tarball does not match the integrity the packument declared",
+        )
+        .into());
+    }
+    if let Some(shasum) = shasum {
+        let actual = hex_of(&sha1::Sha1::digest(bytes));
+        if !shasum.eq_ignore_ascii_case(&actual) {
+            return Err(RawApiError::BadGateway(
+                "the tarball does not match the shasum the packument declared",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Verifies a Subresource Integrity (`<alg>-<base64>`) value against `bytes`.
+fn verify_sri(integrity: &str, bytes: &[u8]) -> bool {
+    let mut verified_any = false;
+    for token in integrity.split_whitespace() {
+        let Some((alg, expected_b64)) = token.split_once('-') else {
+            return false;
+        };
+        if expected_b64.is_empty() {
+            return false;
+        }
+        let actual_b64 = match alg.to_ascii_lowercase().as_str() {
+            "sha512" => base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes)),
+            "sha384" => base64::engine::general_purpose::STANDARD.encode(Sha384::digest(bytes)),
+            "sha256" => base64::engine::general_purpose::STANDARD.encode(Sha256::digest(bytes)),
+            "sha1" => base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(bytes)),
+            _ => return false,
+        };
+        if actual_b64 != expected_b64 {
+            return false;
+        }
+        verified_any = true;
+    }
+    verified_any
 }
 
 // ---------------------------------------------------------------------------
@@ -1570,13 +1719,11 @@ async fn publish_version(
         }
     };
 
-    // 2. Consistent two-phase publication (HSP-346):
-    //    - Phase 1 publishes the immutable tarball (or recovers an identical-digest
-    //      orphan from an interrupted attempt).
-    //    - Phase 2 commits the new packument snapshot pointing to that tarball.
-    //    - If phase 2 fails after phase 1 created the tarball (for any reason
-    //      other than another writer already announcing the version), clean
-    //      compensation removes the orphan tarball from the catalog.
+    // 2. Atomic artifact-and-snapshot publication:
+    //    commits both the immutable tarball and the updated packument in one
+    //    catalog transaction (recovering an identical-digest preexisting orphan
+    //    idempotently and failing closed on any conflicting digest). No
+    //    uncommitted orphan is exposed and no rollback deletion ever runs.
     let artifact = ImmutableAssetPublication {
         asset_path: tarball_path,
         coordinates: PackageCoordinates {
@@ -1617,12 +1764,6 @@ async fn publish_version(
                 .map_err(|_| Failure::Raw(RawApiError::Internal))?;
             Ok(SnapshotTransition::Publish(bytes))
         },
-        |error| {
-            !matches!(
-                error,
-                SnapshotError::Transform(Failure::Npm(NpmError::VersionExists(_)))
-            )
-        },
     )
     .await
     .map_err(|error| match error {
@@ -1630,7 +1771,7 @@ async fn publish_version(
             NpmError::VersionExists(new.version.clone()).into()
         }
         TwoPhasePublishError::Artifact(other) => other.into(),
-        TwoPhasePublishError::Snapshot { error, .. } => map_snapshot_error(error),
+        TwoPhasePublishError::Snapshot(error) => map_snapshot_error(error),
     })?;
     let digest = outcome.snapshot.digest().ok_or(RawApiError::Internal)?;
     Ok(written_response(name, digest, correlation))
@@ -2332,7 +2473,7 @@ mod tests {
         let tarball = b"npm-tarball-phase2-compensation".to_vec();
         let body = serde_json::to_vec(&publish_doc("widget", "1.0.0", &tarball)).unwrap();
 
-        // 1. Phase 2 fails -> HTTP 503 fail-closed and clean compensation removes phase-1 tarball.
+        // 1. Atomic pair commit fails -> HTTP 503 fail-closed with zero assets written and zero deletes.
         let failed = router
             .clone()
             .oneshot(npm_put(
@@ -2343,11 +2484,11 @@ mod tests {
             .await
             .expect("response");
         assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(catalog.delete_calls(), 1);
+        assert_eq!(catalog.delete_calls(), 0);
         assert_eq!(
             catalog.asset_count(),
             0,
-            "clean compensation must leave no orphan tarball or partial packument"
+            "failed atomic commit must leave no orphan tarball or partial packument"
         );
         assert_eq!(
             state.upload_budget.available_bytes(),
@@ -2417,8 +2558,9 @@ mod tests {
         use std::sync::Arc;
 
         use axum::body::to_bytes;
-        use hodei_catalog::{CatalogError, CatalogReader};
+        use hodei_catalog::{CatalogReader, CatalogWriter, PackageCoordinates, Publication};
         use hodei_evidence::domain::content::ContentDigest;
+        use hodei_hub::blob::{BlobStore, CommitExpectation};
 
         use crate::config::AppConfig;
         use crate::publication::test_support::FaultInjectingCatalog;
@@ -2433,12 +2575,6 @@ mod tests {
         );
         let catalog = Arc::new(FaultInjectingCatalog::default());
         catalog.add_repository("acme", "npm-hosted", RepositoryFormat::Npm, json!({}));
-        // Fail both phase 2 and compensation delete to simulate a crash/outage
-        // leaving an orphan tarball without a packument entry.
-        catalog.fail_publish_on("widget", 1, || {
-            CatalogError::unavailable("injected phase-2 outage")
-        });
-        catalog.fail_next_deletes(1);
 
         let state = harness
             .state
@@ -2456,17 +2592,43 @@ mod tests {
         let body_a = serde_json::to_vec(&publish_doc("widget", "1.0.0", &tarball_a)).unwrap();
         let body_b = serde_json::to_vec(&publish_doc("widget", "1.0.0", &tarball_b)).unwrap();
 
-        // 1. Initial publish fails in phase 2 and compensation also fails -> orphan tarball remains.
-        let failed = router
-            .clone()
-            .oneshot(npm_put(
-                "/npm/npm-hosted/widget",
-                Body::from(body_a.clone()),
-                Some(body_a.len()),
-            ))
-            .await
-            .expect("response");
-        assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+        // 1. Seed a preexisting orphan tarball directly into CAS + catalog (without a packument).
+        {
+            let mut ticket = state.quota.begin("acme", None).unwrap();
+            ticket.admit(tarball_a.len() as u64).unwrap();
+            let mut session = harness.store.begin().await.unwrap();
+            session.append(&tarball_a).await.unwrap();
+            session
+                .commit(CommitExpectation {
+                    digest: digest_a.clone(),
+                    length: tarball_a.len() as u64,
+                })
+                .await
+                .unwrap();
+            ticket.settle(tarball_a.len() as u64);
+            catalog
+                .publish(
+                    "acme",
+                    Publication {
+                        repository: "npm-hosted".to_string(),
+                        asset_path: "widget/-/widget-1.0.0.tgz".to_string(),
+                        coordinates: PackageCoordinates {
+                            package_name: "widget".to_string(),
+                            package_version: "1.0.0".to_string(),
+                        },
+                        digest: digest_a.clone(),
+                        size_bytes: tarball_a.len() as u64,
+                        tags: Vec::new(),
+                        actor: "hrn:hodei:iam::acme:User/alice".to_string(),
+                        correlation_id: "seed-orphan".to_string(),
+                        overwrite: false,
+                        precondition: None,
+                        subject: None,
+                    },
+                )
+                .await
+                .unwrap();
+        }
         assert!(catalog.has_asset("acme", "npm-hosted", "widget/-/widget-1.0.0.tgz"));
         assert!(!catalog.has_asset("acme", "npm-hosted", "widget"));
         let stored_after_orphan = state.quota.usage("acme").stored_bytes;
@@ -2546,6 +2708,201 @@ mod tests {
         assert_eq!(
             state.upload_budget.available_bytes(),
             state.upload_budget.max_in_flight_bytes()
+        );
+    }
+
+    #[tokio::test]
+    async fn npm_concurrent_interleaving_and_lost_response_never_delete_published_tarball() {
+        use std::sync::Arc;
+
+        use axum::body::to_bytes;
+        use hodei_catalog::{CatalogReader, PackageCoordinates};
+        use hodei_evidence::domain::content::ContentDigest;
+        use hodei_hub::blob::{BlobStore, CommitExpectation};
+        use sha2::{Digest, Sha512};
+
+        use crate::config::AppConfig;
+        use crate::publication::test_support::FaultInjectingCatalog;
+        use crate::resolution::hex_of;
+        use crate::router::build_router;
+
+        let harness = UploadTestHarness::new(
+            RepositoryFormat::Npm,
+            "npm-hosted",
+            json!({}),
+            UploadBudgetLimits::for_body_limit(64 * 1024),
+            QuotaLimits::default(),
+        );
+        let catalog = Arc::new(FaultInjectingCatalog::default());
+        catalog.add_repository("acme", "npm-hosted", RepositoryFormat::Npm, json!({}));
+
+        let state = harness
+            .state
+            .clone()
+            .with_catalog(catalog.clone(), catalog.clone());
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.server.max_body_size = 64 * 1024;
+        config.server.request_timeout_secs = 30;
+        let router = build_router(state.clone(), &config);
+
+        // Scenario A: Writer B commits tarball + packument right before Writer A
+        // enters `publish_pair`. Writer A must fail closed with 403 and NEVER
+        // delete Writer B's announced tarball.
+        let tarball = b"npm-tarball-interleaved-race".to_vec();
+        let tarball_digest = ContentDigest::of_bytes(&tarball);
+        let body = serde_json::to_vec(&publish_doc("racepkg", "1.0.0", &tarball)).unwrap();
+
+        let packument_doc = json!({
+            "_id": "racepkg",
+            "name": "racepkg",
+            "dist-tags": { "latest": "1.0.0" },
+            "versions": {
+                "1.0.0": {
+                    "name": "racepkg",
+                    "version": "1.0.0",
+                    "dist": {
+                        "shasum": hex_of(&sha1::Sha1::digest(&tarball)),
+                        "integrity": format!(
+                            "sha512-{}",
+                            base64::engine::general_purpose::STANDARD.encode(Sha512::digest(&tarball))
+                        ),
+                    }
+                }
+            },
+            "time": { "created": "2026-12-01T00:00:00.000Z", "modified": "2026-12-01T00:00:00.000Z", "1.0.0": "2026-12-01T00:00:00.000Z" }
+        });
+        let packument_bytes = serde_json::to_vec(&packument_doc).unwrap();
+        let packument_digest = ContentDigest::of_bytes(&packument_bytes);
+        {
+            let mut session = harness.store.begin().await.unwrap();
+            session.append(&packument_bytes).await.unwrap();
+            session
+                .commit(CommitExpectation {
+                    digest: packument_digest.clone(),
+                    length: packument_bytes.len() as u64,
+                })
+                .await
+                .unwrap();
+        }
+
+        let catalog_b = Arc::clone(&catalog);
+        let art_digest_b = tarball_digest.clone();
+        let pack_digest_b = packument_digest.clone();
+        let pack_len_b = packument_bytes.len() as u64;
+        let art_len_b = tarball.len() as u64;
+        catalog.on_next_publish_pair(move || {
+            catalog_b.seed_committed_pair(
+                "acme",
+                "npm-hosted",
+                "racepkg/-/racepkg-1.0.0.tgz",
+                PackageCoordinates {
+                    package_name: "racepkg".to_string(),
+                    package_version: "1.0.0".to_string(),
+                },
+                art_digest_b,
+                art_len_b,
+                "racepkg",
+                PackageCoordinates {
+                    package_name: "racepkg#packument".to_string(),
+                    package_version: pack_digest_b.value.clone(),
+                },
+                pack_digest_b,
+                pack_len_b,
+            );
+        });
+
+        let loser = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/racepkg",
+                Body::from(body.clone()),
+                Some(body.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(loser.status(), StatusCode::FORBIDDEN);
+        assert_eq!(catalog.delete_calls(), 0);
+
+        let dl = Request::builder()
+            .method(Method::GET)
+            .uri("/npm/npm-hosted/racepkg/-/racepkg-1.0.0.tgz")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let dl_resp = router.clone().oneshot(dl).await.unwrap();
+        assert_eq!(dl_resp.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(dl_resp.into_body(), 4096).await.unwrap().as_ref(),
+            tarball.as_slice()
+        );
+
+        // Scenario B: Lost response AFTER server commits both tarball and packument.
+        catalog.lose_response_after_commit_on("lostnpm", 1);
+        let lost_tarball = b"npm-tarball-lost-response".to_vec();
+        let lost_body =
+            serde_json::to_vec(&publish_doc("lostnpm", "1.0.0", &lost_tarball)).unwrap();
+        let lost_resp = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/lostnpm",
+                Body::from(lost_body.clone()),
+                Some(lost_body.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(lost_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(catalog.delete_calls(), 0);
+        assert!(catalog.has_asset("acme", "npm-hosted", "lostnpm/-/lostnpm-1.0.0.tgz"));
+        assert!(catalog.has_asset("acme", "npm-hosted", "lostnpm"));
+
+        // Packument and tarball both resolve consistently despite the dropped reply.
+        let get_pack = Request::builder()
+            .method(Method::GET)
+            .uri("/npm/npm-hosted/lostnpm")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(get_pack).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let get_tgz = Request::builder()
+            .method(Method::GET)
+            .uri("/npm/npm-hosted/lostnpm/-/lostnpm-1.0.0.tgz")
+            .header(header::HOST, "127.0.0.1:3000")
+            .header(header::AUTHORIZATION, "Bearer test-token")
+            .body(Body::empty())
+            .unwrap();
+        let tgz_resp = router.clone().oneshot(get_tgz).await.unwrap();
+        assert_eq!(tgz_resp.status(), StatusCode::OK);
+        assert_eq!(
+            to_bytes(tgz_resp.into_body(), 4096).await.unwrap().as_ref(),
+            lost_tarball.as_slice()
+        );
+
+        // Repeat PUT fails closed with 403 without deleting or charging extra quota.
+        let stored_before_dup = state.quota.usage("acme").stored_bytes;
+        let dup = router
+            .clone()
+            .oneshot(npm_put(
+                "/npm/npm-hosted/lostnpm",
+                Body::from(lost_body.clone()),
+                Some(lost_body.len()),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(dup.status(), StatusCode::FORBIDDEN);
+        assert_eq!(state.quota.usage("acme").stored_bytes, stored_before_dup);
+        assert_eq!(
+            catalog
+                .asset("acme", "npm-hosted", "lostnpm/-/lostnpm-1.0.0.tgz")
+                .await
+                .unwrap()
+                .digest,
+            ContentDigest::of_bytes(&lost_tarball)
         );
     }
 }

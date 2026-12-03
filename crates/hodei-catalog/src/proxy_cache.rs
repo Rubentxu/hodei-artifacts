@@ -309,6 +309,60 @@ impl CachePolicy {
                     CacheKind::Metadata
                 }
             }
+            RepositoryFormat::Helm => {
+                // Chart archives (`.tgz`) and their provenance files
+                // (`.tgz.prov`) are immutable content identified by digest;
+                // `index.yaml` is mutable repository metadata revalidated by TTL.
+                if asset_path.ends_with(".tgz") || asset_path.ends_with(".tgz.prov") {
+                    CacheKind::Content
+                } else {
+                    CacheKind::Metadata
+                }
+            }
+            RepositoryFormat::Conan => {
+                // The bytes of a recipe and of a package are identified by
+                // their revision: a recipe revision or a package revision
+                // whose bytes change is not that revision, it is another
+                // one, and the upstream that delivers them is in breach.
+                //
+                // The documents of the dialect (the latest revision, the
+                // listing of the revisions, the snapshot of the files) are
+                // metadata: the upstream republishes them when it publishes
+                // a new revision.
+                if crate::conan::is_content_path(asset_path) {
+                    CacheKind::Content
+                } else {
+                    CacheKind::Metadata
+                }
+            }
+            RepositoryFormat::Galaxy => {
+                // The bytes of a collection are identified by the sha256
+                // the version document declares and do not change: a
+                // version that arrives with other bytes is not an update
+                // of that version. The documents of the collections API v3
+                // (the collection, its versions and one version) are
+                // metadata the upstream republishes when it publishes a
+                // version.
+                if crate::galaxy::is_content_path(asset_path) {
+                    CacheKind::Content
+                } else {
+                    CacheKind::Metadata
+                }
+            }
+            RepositoryFormat::Hf => {
+                // The bytes of a file at a commit do not change: a commit
+                // names them and the upstream serves them as they are.
+                // The revision document of a **branch** is metadata the
+                // upstream republishes when the branch moves; the
+                // document of a commit does not move.
+                if crate::hf::is_revision_path(asset_path)
+                    && !crate::hf::is_pinned_revision(asset_path)
+                {
+                    CacheKind::Metadata
+                } else {
+                    CacheKind::Content
+                }
+            }
             _ => self.kind_of(asset_path),
         }
     }
@@ -635,6 +689,21 @@ mod tests {
         );
         assert_eq!(
             policy.kind_in(RepositoryFormat::Raw, "lodash"),
+            CacheKind::Content
+        );
+    }
+
+    #[test]
+    fn helm_charts_and_provenance_are_content_and_index_is_metadata() {
+        let policy = CachePolicy::default();
+        let helm = RepositoryFormat::Helm;
+        assert_eq!(policy.kind_in(helm, "index.yaml"), CacheKind::Metadata);
+        assert_eq!(
+            policy.kind_in(helm, "charts/demo-0.1.0.tgz"),
+            CacheKind::Content
+        );
+        assert_eq!(
+            policy.kind_in(helm, "charts/demo-0.1.0.tgz.prov"),
             CacheKind::Content
         );
     }

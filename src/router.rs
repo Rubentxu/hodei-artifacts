@@ -600,6 +600,26 @@ fn raw_routes(app_state: AppState) -> Router {
                 .head(crate::handlers::hf::handle)
                 .fallback(crate::handlers::hf::handle),
         )
+        // The APM surface (experimental): the APM Registry HTTP API v1
+        // dialect over a hosted repository (`GET
+        // /v1/packages/{owner}/{repo}/versions`, the streamed download and
+        // the `PUT` publish, Cedar-gated and validated fail-closed). The
+        // `{owner}/{repo}` identity arrives percent-encoded, so the path
+        // is the protocol grammar's own and the handler is the one that
+        // decodes it. A package zip is a whole archive, so the default
+        // limit of `axum` would refuse it before the protocol.
+        .route(
+            "/apm/{*target}",
+            axum::routing::get(crate::handlers::apm::handle)
+                .head(crate::handlers::apm::handle)
+                .put(crate::handlers::apm::handle)
+                .fallback(crate::handlers::apm::handle)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    app_state
+                        .max_body_size
+                        .min(hodei_catalog::apm::MAX_ARCHIVE_BYTES),
+                )),
+        )
         // The NuGet v3 surface: the service index, the flat container,
         // the registration leaf and the `PUT package/{id}/{version}` that
         // pushes a nupkg. Package ids and versions arrive raw: the
@@ -611,6 +631,26 @@ fn raw_routes(app_state: AppState) -> Router {
                 .fallback(crate::handlers::nuget::handle)
                 // A nupkg is a whole package, so the default limit of
                 // `axum` would refuse it before the protocol.
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    app_state
+                        .max_body_size
+                        .saturating_add(MULTIPART_ENVELOPE_SLACK),
+                )),
+        )
+        // The Helm classic chart repository surface: the derived
+        // `index.yaml`, the chart archives and their provenance files, and
+        // the `PUT` of a `.tgz`/`.prov` that publishes them (there is no
+        // classic `helm push`). The path is the protocol grammar's own, so
+        // it arrives raw and the handler is the one that decodes it.
+        .route(
+            "/helm/{*target}",
+            axum::routing::get(crate::handlers::helm::handle)
+                .head(crate::handlers::helm::handle)
+                .put(crate::handlers::helm::handle)
+                // Any other method gets the same JSON error as the rest.
+                .fallback(crate::handlers::helm::handle)
+                // A chart archive is a whole source tree, so the default
+                // limit of `axum` would refuse it before the protocol.
                 .layer(axum::extract::DefaultBodyLimit::max(
                     app_state
                         .max_body_size

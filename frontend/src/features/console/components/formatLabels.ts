@@ -16,6 +16,7 @@ const FORMAT_LABELS: Record<string, string> = {
   helm: 'Helm',
   apt: 'APT',
   rpm: 'RPM',
+  apm: 'APM',
 };
 
 export const formatLabel = (format: string): string =>

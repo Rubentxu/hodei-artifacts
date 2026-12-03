@@ -355,6 +355,7 @@ fn format_of(name: Option<&str>) -> RepositoryFormat {
         Some("galaxy") => RepositoryFormat::Galaxy,
         Some("terraform") => RepositoryFormat::Terraform,
         Some("hf") => RepositoryFormat::Hf,
+        Some("apm") => RepositoryFormat::Apm,
         _ => RepositoryFormat::Maven2,
     }
 }
@@ -537,6 +538,89 @@ pub async fn seed_hf(tenant: &GraphTenant, cas: &str, repositories: &[serde_json
     }
 }
 
+/// `HODEI_SEED_APM`: hosted **apm** repositories of the first account. Every
+/// package ZIP goes into the content store of the deployment and is published
+/// through the real catalog store — but only after the fail-closed validation
+/// of the dialect (`hodei_catalog::apm::verify_package`): a package whose
+/// `apm.yml` does not name the identity and the version, or whose layout is
+/// not one of Agent Skills, is **not published**. The hosted surface also
+/// serves client `PUT` writes through the same validation contract; seeding
+/// exercises operator-side imports.
+pub async fn seed_apm(tenant: &GraphTenant, cas: &str, repositories: &[serde_json::Value]) {
+    use hodei_catalog::apm::{PackageRef, verify_package};
+    use hodei_catalog::{PackageCoordinates, Publication};
+    use hodei_hub::{BlobStore as _, FileBlobStore};
+    let store = tenant.catalog_store().await;
+    let blobs = FileBlobStore::new(cas).expect("the blob store");
+    for repository in repositories {
+        let key = repository["key"].as_str().expect("the key");
+        let mut config = RepositoryConfig::new(DigestScope::Global);
+        let mut settings = serde_json::Map::new();
+        if repository["trusted"].as_bool() == Some(true) {
+            settings.insert("trust".into(), serde_json::json!({ "serve": "trusted" }));
+        }
+        config.config_settings = serde_json::Value::Object(settings);
+        store
+            .create_repository(
+                FIRST_ACCOUNT,
+                descriptor(
+                    FIRST_ACCOUNT,
+                    key,
+                    RepositoryFormat::Apm,
+                    RepositoryMode::Hosted,
+                    config,
+                ),
+            )
+            .await
+            .expect("the apm repository is created");
+        for package in repository["packages"].as_array().expect("the packages") {
+            let owner = package["owner"].as_str().expect("the owner");
+            let name = package["name"].as_str().expect("the name");
+            let version = package["version"].as_str().expect("the version");
+            let file = package["file"].as_str().expect("the source file");
+            let bytes = std::fs::read(file).expect("the package zip");
+            let identity = PackageRef {
+                owner: owner.to_string(),
+                name: name.to_string(),
+            };
+            // The fail-closed gate of the operator import: a package without
+            // a valid manifest is not published, and the seeder says so
+            // instead of leaving a version without bytes or without skills.
+            let verified = verify_package(&bytes, &identity, version).unwrap_or_else(|error| {
+                panic!("the package {owner}/{name}@{version} is not published: {error}")
+            });
+            let digest = blobs.put(&bytes).await.expect("the blob is stored");
+            store
+                .publish(
+                    FIRST_ACCOUNT,
+                    Publication {
+                        repository: key.to_string(),
+                        asset_path: identity.asset_path(version),
+                        coordinates: PackageCoordinates {
+                            package_name: identity.id(),
+                            package_version: version.to_string(),
+                        },
+                        digest,
+                        size_bytes: bytes.len() as u64,
+                        tags: Vec::new(),
+                        actor: "seeder".to_string(),
+                        correlation_id: "seed-apm".to_string(),
+                        overwrite: false,
+                        precondition: None,
+                        subject: None,
+                    },
+                )
+                .await
+                .unwrap_or_else(|error| {
+                    panic!(
+                        "the package {owner}/{name}@{version} ({} skills) is not published: {error}",
+                        verified.skills.len()
+                    )
+                });
+        }
+    }
+}
+
 /// `HODEI_SEED_GROUPS`: group repositories of the first account.
 pub async fn seed_groups(tenant: &GraphTenant, groups: &[serde_json::Value]) {
     let store = tenant.catalog_store().await;
@@ -549,7 +633,10 @@ pub async fn seed_groups(tenant: &GraphTenant, groups: &[serde_json::Value]) {
         }
         config.config_settings = settings;
         let format = match group["format"].as_str() {
-            Some(name @ ("npm" | "maven2" | "pypi" | "go" | "nuget" | "oci" | "rpm")) => {
+            // The formats that serve the group modality: `apm` is not
+            // among them (it serves `hosted` only), so a group of `apm`
+            // would be a repository the registry does not serve.
+            Some(name @ ("npm" | "maven2" | "pypi" | "go" | "nuget" | "oci" | "rpm" | "cargo")) => {
                 format_of(Some(name))
             }
             _ => RepositoryFormat::Raw,
@@ -603,6 +690,12 @@ pub async fn seed_from_environment(tenant: &GraphTenant) {
         let repositories: Vec<serde_json::Value> =
             serde_json::from_str(&hf).expect("the hf repositories parse");
         return seed_hf(tenant, &cas, &repositories).await;
+    }
+    if let Some(apm) = var("HODEI_SEED_APM") {
+        let cas = var("HODEI_SEED_CAS").expect("the cas of the apm seeding");
+        let repositories: Vec<serde_json::Value> =
+            serde_json::from_str(&apm).expect("the apm repositories parse");
+        return seed_apm(tenant, &cas, &repositories).await;
     }
     if let Some(groups) = var("HODEI_SEED_GROUPS") {
         let groups: Vec<serde_json::Value> =

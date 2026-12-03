@@ -29,15 +29,17 @@ expone en tiempo de ejecución en `GET /api/v1/capabilities`:
 | `maven2` | Sí | Sí | Sí | `/repository/{repo}/...` | Releases inmutables; snapshots reemplazables |
 | `npm` | Sí | Sí | Sí | `/npm/{repo}/...` | `unpublish` rechazado; `integrity` SRI verificado |
 | `pypi` | Sí | Sí | Sí | `/pypi/{repo}/...` | PEP 503/691/592; límite `max_body_size` + 256 KiB |
-| `cargo` | Sí | No | No | `/cargo/{repo}/...` | Sparse registry (`config.json`); `proxy`/`group` rechazados |
+| `cargo` | Sí | Sí | Sí | `/cargo/{repo}/...` | Sparse registry (`config.json`); el grupo compone el índice y resuelve cada versión del primer miembro en la precedencia configurada |
 | `go` | Sí | Sí | Sí | `/go/{repo}/...` | Grupo resuelve versión completa desde un único miembro |
-| `nuget` | Sí | Sí | No | `/nuget/{repo}/...` | NuGet v3; `group` rechazado en dialecto NuGet |
-| `apt` | Sí | No | No | `/apt/{repo}/...` | Índice `Packages`/`Release` + `Release.gpg` + clave pública |
+| `nuget` | Sí | Sí | Sí | `/nuget/{repo}/...` | NuGet v3; el grupo compone ids y versiones desde un único miembro |
+| `apt` | Sí | Sí | Sí | `/apt/{repo}/...` | `InRelease`/`Release` + `Release.gpg` + `by-hash` y `/key.asc` (`hosted`/`group`); proxy verificado con clave OpenPGP anclada |
 | `rpm` | Sí | Sí | Sí | `/yum/{repo}/...` | Repodata `repomd.xml` + `repomd.xml.asc` + `/key.asc` |
 | `terraform` | Sí | Sí | No | `/terraform/{repo}/...` | Network mirror de providers (proxy) y registry privado de módulos (hosted); el mirror solo habla con upstreams que sirvan ese protocolo, y para que `terraform init` instale providers necesita una clave en `[signing]` (URLs de zip firmadas; ver [`configuration.md`](configuration.md) §5.9) |
-| `conan` | Sí | No | No | `/conan/{repo}/...` | Conan 2: recipes y binarios por package id (solo hosted) |
-| `galaxy` | Sí | No | No | `/galaxy/{repo}/...` | Colecciones de Ansible Galaxy por API v3 (solo hosted) |
-| `helm` | No | No | No | — | Declarado pero no servido: los charts usan `oci` (`/v2/`) |
+| `conan` | Sí | Sí | No | `/conan/{repo}/...` | Conan 2: recipes y binarios por package id; el proxy resuelve contra el upstream y conserva lo descargado |
+| `galaxy` | Sí | Sí | No | `/galaxy/{repo}/...` | Colecciones de Ansible Galaxy por API v3; el proxy sigue la redirección firmada del upstream bajo su propia política de egress |
+| `helm` | Sí | Sí | No | `/helm/{repo}/...` | Índice clásico `index.yaml` derivado (hosted por `PUT /helm/{repo}/...`) y proxy espejo con allowlist/SSRF, verificación de digest/`.prov` y caché offline (sin `helm push` clásico); Helm OCI sigue sobre `oci` (`/v2/`) |
+| `apm` | Sí | No | No | `/apm/{repo}/...` | APM Registry HTTP API v1 (experimental): paquetes ZIP inmutables con manifiesto `apm.yml`, validados sin ejecutar su contenido |
+| `hf` | No | Sí | No | `/hf/{repo}/...` | Proxy de modelos: resuelve la revisión contra el hub upstream, fija el commit al que resuelve y comprueba el sha256; el hub sembrado de solo lectura no es una modalidad declarable |
 
 ### Límites de tamaño y política de upstream
 
@@ -119,15 +121,16 @@ cmp demo-1.0.0.jar "${HOME}/.m2/repository/com/acme/demo/1.0.0/demo-1.0.0.jar"
 
 ### npm (`npm`)
 
-- **Estado:** `VERIFIED` (ejercitado por `tests/hsp243_user_guides.rs`, `tests/hsp111_npm_e2e.rs` y, con el cliente real, `tests/hsp288_native_guides.rs`)
-- **Versión de cliente:** `npm` `10+` (verificado con `npm` 11.12.1, HSP-288)
+- **Estado:** `VERIFIED` (ejercitado por `tests/hsp243_user_guides.rs`, `tests/hsp111_npm_e2e.rs` y, con el cliente real, `tests/hsp288_native_guides.rs`; el **proxy directo** con `npm` real está acreditado en HSP-361 por `tests/hsp111_npm_cli.rs`)
+- **Versión de cliente:** `npm` `10+` (verificado con `npm` 11.12.1, HSP-288; acreditación del proxy directo con `npm` 11.12.1, HSP-361)
 - **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`id`, `url`, `scopes`, `require_checksum`)
 - **Rutas reales:**
   - `hosted`: `PUT /npm/{repo}/{package}` (con `@scope%2fpkg` para paquetes con scope), `GET /npm/{repo}/{package}`, `GET /npm/{repo}/{package}/-/{tarball}`
-  - `proxy`: `GET /npm/{repo}/...`
+  - `proxy`: `GET /npm/{repo}/{package}` y `GET /npm/{repo}/{package}/-/{tarball}` (instalación con `npm install`, HSP-361)
   - `group`: `GET /npm/{repo}/...`
   - Creación: `POST /api/v1/catalog/repositories` con `{"name": "doc-npm", "format": "npm", "mode": "hosted"}`
-- **Credenciales seguras:** en `.npmrc` usa `//artifacts.example.com/npm/doc-npm/:_authToken=${HODEI_TOKEN}` (mantén TLS activo en producción; no uses `strict-ssl=false`).
+- **Credenciales seguras:** en `.npmrc` usa `//artifacts.example.com/npm/doc-npm/:_authToken=${HODEI_TOKEN}` con permisos `600` (mantén TLS activo en producción; no uses `strict-ssl=false`).
+- **Límite de la acreditación del proxy (HSP-361):** el recorrido `npm install` contra el proxy directo (`/npm/{repo}/`) se ejecutó contra un **upstream local de laboratorio** (fixture controlada con paquete scoped `@acme/proxy-widget@1.0.0`), no contra `registry.npmjs.org`: identidad de paquete/versión y `dist.integrity`/`dist.shasum` conservados, autorización y reserva de namespace aplicadas, escrituras cliente rechazadas (`405`), segunda instalación con caché cliente vacía y upstream bloqueado servida desde la caché del proxy, y fallo cerrado (`502`) cuando el tarball del upstream no coincide con el `integrity`/`shasum` declarado en el packument. No se declara conformidad con el upstream público real.
 
 **Ejemplo offline (laboratorio local `127.0.0.1`):**
 
@@ -173,15 +176,16 @@ test -f consumer/node_modules/@acme/demo/package.json
 
 ### PyPI (`pypi`)
 
-- **Estado:** `VERIFIED` (ejercitado por `tests/hsp243_user_guides.rs`, `tests/hsp112_pypi_e2e.rs` y, con los clientes reales, `tests/hsp288_native_guides.rs`)
-- **Versión de cliente:** `pip` `24+` / `twine` `5+` (verificado con `pip` 26.1.2 y `twine` 7.0.0, HSP-288)
+- **Estado:** `VERIFIED` (ejercitado por `tests/hsp243_user_guides.rs`, `tests/hsp112_pypi_e2e.rs` y, con los clientes reales, `tests/hsp288_native_guides.rs`; el **proxy directo** con `pip` real está acreditado en HSP-357 por `tests/hsp112_pypi_e2e.rs`)
+- **Versión de cliente:** `pip` `24+` / `twine` `5+` (verificado con `pip` 26.1.2 y `twine` 7.0.0, HSP-288; acreditación del proxy directo con `pip` 26.1.2, HSP-357)
 - **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`id`, `url`, `scopes`, `require_checksum`)
 - **Rutas reales:**
   - `hosted`: `POST /pypi/{repo}/` (multipart `:action=file_upload`, `sha256_digest`, `content`), `GET /pypi/{repo}/simple/{project}/`, `GET /pypi/{repo}/files/{project}/{filename}`
-  - `proxy`: `GET /pypi/{repo}/simple/...`
+  - `proxy`: `GET /pypi/{repo}/simple/...` y `GET /pypi/{repo}/files/{project}/{filename}` (descarga con `pip download`, HSP-357)
   - `group`: `GET /pypi/{repo}/simple/...`
   - Límite de carga: `max_body_size` (10 MiB) + `256 KiB` de margen multipart.
 - **Credenciales seguras:** en `~/.pypirc` o variables de entorno `TWINE_USERNAME=__token__` y `TWINE_PASSWORD=${HODEI_TOKEN}` con URL `https://` en producción.
+- **Límite de la acreditación del proxy (HSP-357):** el recorrido `pip download` contra la Simple API del proxy directo se ejecutó contra un **upstream local de laboratorio** (fixture controlada), no contra `pypi.org`: hash del índice verificado por `pip`, `requires-python` y `yanked` respetados, segunda descarga con caché de cliente vacía y upstream caído servida desde la caché del proxy, y fallo cerrado cuando el upstream entrega bytes distintos de los que su índice anuncia. No se declara conformidad con el upstream público real.
 
 **Ejemplo offline (laboratorio local `127.0.0.1`):**
 
@@ -263,12 +267,14 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### Cargo (`cargo`)
 
-- **Estado:** `NOT_RUN` (acreditado en workspace por `hsp119_cargo_e2e` y `hsp119_cargo_cli`)
+- **Estado:** `NOT_RUN` (el grupo de Cargo se acreditó en workspace con el cliente real en `hsp363_cargo_group_cli`, 19/19 tests; la integración y aceptación en el destino autorizado siguen pendientes)
 - **Versión de cliente:** `cargo` `1.80+` (sparse registry protocol)
-- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`proxy` y `group` rechazados hoy en `serves_modes()` hasta HSP-156)
+- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` se aplican a los miembros `proxy`; el proxy Cargo directo no se sirve. `group` permite componer miembros `hosted` y `proxy` detrás de un único sparse registry.
 - **Rutas reales:**
   - `hosted`: `GET /cargo/{repo}/config.json`, `GET /cargo/{repo}/{prefix}/{crate}`, `GET /cargo/{repo}/api/v1/crates/{crate}/{version}/download`, `PUT /cargo/{repo}/api/v1/crates/new`
+  - **Group:** expone `config.json`, el índice sparse y las descargas del grupo en las mismas rutas; su `dl` apunta a Hodei y el grupo no publica.
   - Límite de carga: `max_body_size` + `256 KiB`
+- **Group y procedencia:** se recorren los miembros en el orden configurado; la primera oferta de una versión determina su índice, checksum, estado `yanked` y bytes. Una oferta duplicada con checksum igual no añade otra versión; un checksum distinto devuelve `409`. Los nombres ya conocidos por un miembro `hosted` quedan reservados frente a miembros `proxy`, y un miembro no legible se omite sin revelar su identidad. La falta de conexión upstream sin copia verificada cuenta como miss y permite probar el siguiente miembro; una respuesta inválida, una denegación del upstream o una discrepancia de digest detiene la resolución. En modo offline solo se sirve una copia verificada.
 - **Credenciales seguras:** en `$CARGO_HOME/credentials.toml` (permisos `600`) o variable `CARGO_REGISTRIES_HODEI_TOKEN`.
 
 **Ejemplo offline (laboratorio local `127.0.0.1`):**
@@ -285,11 +291,57 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ---
 
+### APM Registry (`apm`)
+
+- **Estado:** `NOT_RUN` (experimental; solo `hosted`. No se ofrecen modalidades `proxy` ni `group`).
+- **Cliente verificado:** `apm` 0.39.2; publicación, instalación y repetición con `--frozen` sobre el servicio real (`tests/hsp371_apm_hosted_it.rs`).
+- **Rutas reales:**
+  - `GET /apm/{repo}/v1/packages/{owner}/{package}/versions`
+  - `GET|HEAD /apm/{repo}/v1/packages/{owner}/{package}/versions/{version}/download`
+  - `PUT /apm/{repo}/v1/packages/{owner}/{package}/versions/{version}` (solo hosted)
+- **Paquete:** ZIP con `apm.yml` en la raíz y al menos un Agent Skill válido bajo `.apm/skills/{skill}/SKILL.md`. La identidad y versión del manifiesto deben coincidir con la URL. El servidor valida el archivo antes de almacenarlo en el CAS; nunca lo extrae a disco ni ejecuta su contenido. Los ZIP son inmutables: publicar los mismos bytes en la misma versión es idempotente y otros bytes para esa versión se rechazan con `409`; los paquetes inválidos se rechazan con `422`.
+- **Límites:** 50 MiB comprimidos; 4.096 entradas; 256 MiB descomprimidos en total y 64 MiB descomprimidos por entrada. El ratio máximo de expansión es 100×, con un suelo de 1 KiB para el tamaño comprimido. El YAML admite hasta 64 KiB, profundidad 8 y 256 claves de mapa y elementos de secuencia en total.
+- **Autenticación y TLS:** el cliente envía `Authorization: Bearer` únicamente sobre HTTPS. El servicio no termina TLS: publícalo detrás de un proxy inverso TLS y guarda el token fuera del repositorio.
+
+**Ejemplo con `apm` (cliente experimental):**
+
+```bash
+apm experimental enable registries
+apm config set registry.corp-main.url "${APM_REGISTRY_URL}" # https://artifacts.example.com/apm/agent-skills
+apm config set registry.corp-main.token "${HODEI_TOKEN}"
+
+# Publicar desde el directorio del paquete (apm.yml y .apm/skills/...)
+apm publish
+
+# Instalar en el proyecto consumidor; --frozen verifica el lockfile existente.
+apm install
+apm install --frozen
+```
+
+El manifiesto del proyecto consumidor declara el paquete y el registro:
+
+```yaml
+name: consumer/app
+version: 0.1.0
+description: consumes from the registry
+dependencies:
+  apm:
+    - registry: corp-main
+      id: acme/web-skills
+      version: 1.0.0
+registries:
+  corp-main:
+    url: https://artifacts.example.com/apm/agent-skills
+```
+
+---
+
 ### NuGet (`nuget`)
 
-- **Estado:** `NOT_RUN` (acreditado en workspace por `hsp120_nuget_e2e` y `hsp120_dotnet_client`)
-- **Versión de cliente:** `.NET SDK` `8.0+` / `dotnet nuget`
-- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`group` rechazado en dialecto NuGet)
+- **Estado:** `VERIFIED` para el proxy v3 directo y el hosted con el cliente real. El proxy directo se acredita con `dotnet` 9.0.321 en `tests/hsp120_nuget_e2e.rs`: restore de un paquete empaquetado por el propio SDK a través del proxy (service index + flat container + registration), segunda restore con caché de cliente vacía (`NUGET_PACKAGES` y HOME nuevos) y el puerto del upstream cerrado, servida por la caché del proxy sin tocar el upstream; `dotnet nuget push` contra el proxy rechazado nativamente (405); y un nupkg cuyos bytes no corresponden al digest que declara el upstream retenido por el proxy (502 con `require_checksum`) con fallo nativo de `dotnet restore` y sin instalación en la caché del cliente. La evidencia con comando exacto, versión de cliente, SHA-256, estado y endpoint queda en `target/uat/hsp120-nuget-e2e.json`. El hosted con cliente real vive en `tests/hsp120_dotnet_client.rs` y la composición group en `tests/hsp231_nuget_group.rs`.
+- **Versión de cliente:** `.NET SDK` `8.0+` (acreditado con `dotnet` 9.0.321)
+- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`id`, `url`, `scopes`, `require_checksum`). El upstream v3 se descubre por su service index (`PackageBaseAddress` y `RegistrationsBaseUrl`); con `require_checksum` el proxy retiene (502) todo lo que no verifique contra el checksum declarado por el upstream.
+- **Alcance y límite de la acreditación:** el recorrido real del cliente se ejecutó contra un upstream v3 fixture local (`127.0.0.1`), no contra `api.nuget.org`: esta acreditación no declara conformidad con el upstream público real.
 - **Rutas reales:**
   - `hosted`: `GET /nuget/{repo}/v3/index.json`, `PUT /nuget/{repo}/package/{id}/{version}`, `GET /nuget/{repo}/flatcontainer/{id}/{version}/{id}.{version}.nupkg`, `GET /nuget/{repo}/registrations/{id}/index.json`
   - `proxy`: `GET /nuget/{repo}/...`
@@ -312,9 +364,11 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### Go (`go`)
 
-- **Estado:** `NOT_RUN` (acreditado en workspace por `hsp121_go_e2e`, `hsp121_go_client`, `hsp232_go_group`)
-- **Versión de cliente:** `go` `1.22+` (`GOPROXY`)
+- **Estado:** `VERIFIED` con el cliente real para `hosted` y para `proxy` directo, con fixture local (`tests/hsp121_go_e2e.rs`, `tests/hsp121_go_client.rs`, `tests/hsp232_go_group.rs`; upstream público real solo vía `group`, en `tests/hsp300_go_sumdb.rs`)
+- **Versión de cliente:** `go` `1.27.4` (la acreditación del proxy directo con caché y upstream apagado se ejecutó con esa versión; requisito mínimo `1.22+`)
 - **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream`
+- **Límite de acreditación:** la evidencia del proxy directo usa un upstream GOPROXY de laboratorio en `127.0.0.1` (fixture local): no se declara `proxy.golang.org` como upstream acreditado del modo `proxy`; el upstream público real solo está acreditado detrás de un `group` (`hsp300_go_sumdb`). Versiones con letras mayúsculas en prerelease (codificación `!` del propio número de versión) no están ejercitadas por la acreditación.
+- **Recorrido acreditado (cliente real):** `go mod download` con `GOPROXY` exclusivo del hub, credencial en `.netrc` `600`, `GOMODCACHE`/`GOCACHE` aisladas y `GOSUMDB=off` con `go.sum` fijado como referencia de integridad (la verificación no se debilita: un zip manipulado en el upstream produce el `SECURITY ERROR` nativo y no deja el módulo poblado). Segunda descarga con la caché del cliente vacía y el upstream apagado (puerto cerrado): la sirve la caché del proxy, con los mismos bytes. El cliente envía las mayúsculas del módulo codificadas en la URL (`%21burnt%21sushi`): la superficie despliega esos escapes y conserva la identidad `!x` del protocolo.
 - **Rutas reales:**
   - `hosted`: `PUT /go/{repo}/{module}/@v/{version}.{info|mod|zip}`, `GET /go/{repo}/{module}/@v/list`, `GET /go/{repo}/{module}/@latest`
   - `proxy`: `GET /go/{repo}/{module}/@v/...`
@@ -339,17 +393,22 @@ GOPROXY="http://127.0.0.1:${PORT}/go/doc-go" GOSUMDB=off \
 
 ### APT (`apt`)
 
-- **Estado:** `NOT_RUN` (acreditado en workspace por `hsp122_apt_e2e` y `hsp122_apt_client`)
-- **Versión de cliente:** `apt` `2.7+` (Debian/Ubuntu)
-- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`RepositoryFormat::Apt` solo sirve `hosted` en esta versión)
+- **Estado:** `VERIFIED` con cliente `apt-get` real (`apt 2.6.2 (amd64)` en `docker.io/library/debian:bookworm`) sobre Dgraph real con ACL en `tests/hsp195_apt_dgraph_it.rs` (`hosted`, `proxy` directo con caché offline tras cerrar el upstream, `group` compuesto con firma OpenPGP de Hodei y `by-hash`, y rechazo fail-closed ante `.deb` o `InRelease`/`Release` manipulados) y en `tests/hsp122_apt_e2e.rs` / `tests/hsp122_apt_client.rs`.
+- **Límite de acreditación:** los recorridos de `proxy` directo y `group` están acreditados frente a una fixture HTTP local controlada con firmas OpenPGP reales (`MetadataSigner`) y paquetes `.deb` construidos con `dpkg-deb`; no declara acreditación contra un mirror público real como `deb.debian.org`.
+- **Versión de cliente:** `apt` `2.6.2` (`debian:bookworm`, `dpkg 1.21.23`, `gpgv 2.2.40`)
+- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream`; APT sirve `hosted`, `proxy` y `group`. En `proxy`, configura `settings.apt.trusted_key_asc` (clave pública del upstream anclada por el operador) y opcionalmente `distributions`, `components` y `architectures`; el proxy aplica verificación OpenPGP y protección anti-rollback/freeze (ver [`mirror-metadata.md`](../security/mirror-metadata.md)) y rechaza escrituras cliente (`PUT` responde `405`). En `group`, `settings.group.members` compone miembros `proxy` y `hosted` bajo la firma OpenPGP propia de Hodei con `Acquire-By-Hash: yes` y snapshots duraderos en Dgraph (también solo lectura: `PUT` responde `405`).
 - **Rutas reales:**
   - `hosted`: `PUT /apt/{repo}/pool/.../*.deb`, `GET /apt/{repo}/dists/{suite}/binary-{arch}/Packages`, `GET /apt/{repo}/dists/{suite}/Release`, `GET /apt/{repo}/dists/{suite}/Release.gpg`, `GET /apt/{repo}/key.asc`
-  - Límite de carga: `max_body_size` + `256 KiB`
+  - `proxy`: `GET /apt/{repo}/dists/{dist}/InRelease`, `GET /apt/{repo}/dists/{dist}/Release`, `GET /apt/{repo}/dists/{dist}/Release.gpg`, `GET /apt/{repo}/dists/{dist}/{component}/binary-{arch}/Packages[.gz|.xz]`, `GET /apt/{repo}/dists/{dist}/{component}/binary-{arch}/by-hash/SHA256/{hash}`, `GET /apt/{repo}/pool/.../*.deb` (no expone `/key.asc`: el cliente fija la clave pública del upstream en `signed-by`)
+  - `group`: `GET /apt/{repo}/key.asc`, `GET /apt/{repo}/dists/{dist}/InRelease`, `GET /apt/{repo}/dists/{dist}/Release`, `GET /apt/{repo}/dists/{dist}/Release.gpg`, `GET /apt/{repo}/dists/{dist}/main/binary-{arch}/Packages`, `GET /apt/{repo}/dists/{dist}/main/binary-{arch}/by-hash/SHA256/{hash}`, `GET /apt/{repo}/pool/.../*.deb`
+  - Límite de carga: `max_body_size` + `256 KiB` (publicación `hosted`)
+- **Integridad y caché:** el proxy verifica la firma de `InRelease`/`Release.gpg` contra `trusted_key_asc` y los SHA-256/tamaños de `Packages` y `.deb` antes de servir o publicar en catálogo; si el upstream altera metadatos o un `.deb`, el servicio falla cerrado (`502`) sin catalogar contenido manipulado. Con el upstream no disponible, las entradas ya cacheadas y verificadas siguen sirviéndose desde la caché del proxy.
 - **Credenciales seguras y firma:** instala la clave pública de `/apt/{repo}/key.asc` en `/etc/apt/keyrings/` (`signed-by=...`); **nunca** uses `[trusted=yes]` en producción. Usa `/etc/apt/auth.conf.d/` (permisos `600`) para credenciales.
 
 **Ejemplo offline (laboratorio local `127.0.0.1`):**
 
 ```bash
+# Repositorio APT hosted y clave pública de Hodei (para hosted o group)
 curl -sS -X POST "http://127.0.0.1:${PORT}/api/v1/catalog/repositories" \
   -H "Authorization: Bearer ${HODEI_TOKEN}" \
   -H "Content-Type: application/json" \
@@ -357,6 +416,10 @@ curl -sS -X POST "http://127.0.0.1:${PORT}/api/v1/catalog/repositories" \
 
 curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
   "http://127.0.0.1:${PORT}/apt/doc-apt/key.asc" -o hodei-apt.asc
+
+# Conexión de cliente apt-get con signed-by (proxy directo: fija la clave del upstream;
+# group/hosted: fija hodei-apt.asc dearmored en /etc/apt/keyrings/)
+# deb [signed-by=/etc/apt/keyrings/hodei-apt.gpg] http://127.0.0.1:${PORT}/apt/doc-apt-group bookworm main
 ```
 
 ---
@@ -384,6 +447,51 @@ curl -sS -X POST "http://127.0.0.1:${PORT}/api/v1/catalog/repositories" \
 curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
   "http://127.0.0.1:${PORT}/yum/doc-rpm/key.asc" -o hodei-rpm.asc
 ```
+
+---
+
+### Helm clásico (`helm`)
+
+- **Estado:** `NOT_RUN` (acreditado con el cliente real en `hosted` por `hsp364_helm_client` (HSP-364) y en `proxy` por `hsp365_helm_proxy` (HSP-365, `helm` v4 sobre Dgraph real); la aceptación en el destino autorizado sigue pendiente)
+- **Versión de cliente:** `helm` `v4.x` (`repo add` / `repo update` / `pull` / `template` / `pull --verify`)
+- **Superficie real:** `/helm/{repo}/index.yaml`, `/helm/{repo}/charts/{chart}-{version}.tgz` y su `.prov`
+- **Hosted:** la publicación usa la API de Hodei (`PUT /helm/{repo}/charts/{chart}-{version}.tgz` y opcionalmente `.tgz.prov`; no existe `helm push` clásico). El `Chart.yaml` debe coincidir con el nombre y la versión del archivo, el `.prov` debe declarar el `sha256` del chart publicado y una versión publicada es inmutable (`409`). El `index.yaml` se deriva en cada lectura del catálogo + CAS.
+- **Proxy:** espejo del `index.yaml` y charts de un upstream clásico (`mode: "proxy"` con `config_settings.proxy.upstream` y `proxy.cache`). Valida cada URL del índice y cada redirección contra la allowlist de egress y política SSRF (`HODEI_PROXY__ALLOWED_HOSTS`), reescribe las URLs a rutas relativas al proxy para que el cliente descargue siempre desde Hodei, conserva bytes y `.prov` íntegros (verificando el `sha256` contra el índice antes de confirmar en CAS), aplica el canal `trusted` sobre los digests, rechaza la publicación (`403`/`405`) y sirve caché verificada en modo offline sin exponer contenido revocado ni desconocido.
+- **Credenciales seguras:** `helm repo add hodei https://artifacts.example.com/helm/{repo}/ --username <usuario> --password <token>` (en producción siempre HTTPS; el token viaja como password Basic y se evalúa por Cedar `UploadAsset`/`DownloadAsset`).
+
+**Ejemplo offline (laboratorio local `127.0.0.1`):**
+
+```bash
+# Crear el repositorio helm clásico hosted
+curl -sS -X POST "http://127.0.0.1:${PORT}/api/v1/catalog/repositories" \
+  -H "Authorization: Bearer ${HODEI_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"doc-helm","format":"helm","mode":"hosted"}'
+
+# Crear un repositorio helm clásico proxy (requiere proxy.allowed_hosts)
+curl -sS -X POST "http://127.0.0.1:${PORT}/api/v1/catalog/repositories" \
+  -H "Authorization: Bearer ${HODEI_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"doc-helm-proxy","format":"helm","mode":"proxy","config_settings":{"proxy":{"upstream":{"id":"charts-up","url":"https://charts.example.com/","scopes":["/"]},"cache":{"ttl":{"metadata_secs":300},"stale_if_error_secs":3600}}}}'
+
+# Publicar el chart y su procedencia por la API de publicación de Hodei (solo hosted)
+curl -sS -X PUT --data-binary @demo-0.1.0.tgz \
+  -H "Authorization: Bearer ${HODEI_TOKEN}" \
+  -H "Content-Type: application/octet-stream" \
+  "http://127.0.0.1:${PORT}/helm/doc-helm/charts/demo-0.1.0.tgz"
+curl -sS -X PUT --data-binary @demo-0.1.0.tgz.prov \
+  -H "Authorization: Bearer ${HODEI_TOKEN}" \
+  -H "Content-Type: text/plain" \
+  "http://127.0.0.1:${PORT}/helm/doc-helm/charts/demo-0.1.0.tgz.prov"
+
+# Consumir con el cliente clásico real (hosted o proxy)
+helm repo add hodei "http://127.0.0.1:${PORT}/helm/doc-helm-proxy/" --username user --password "${HODEI_TOKEN}"
+helm repo update
+helm pull hodei/demo --version 0.1.0 --verify --keyring pubring.gpg
+helm template hodei/demo --version 0.1.0
+```
+
+Los charts Helm sobre OCI (`helm push`/`helm pull` con `oci://`) siguen por la superficie `oci` en `/v2/{repo}/...` y son un dialecto distinto, anunciado aparte.
 
 ---
 

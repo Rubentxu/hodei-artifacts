@@ -78,6 +78,11 @@ pub enum ResolutionError {
     GatewayTimeout,
     /// Proxy is offline and holds no verified cached copy.
     Offline(&'static str),
+    /// The content cannot be trusted: an integrity or security rule failed
+    /// on what the upstream delivered or on what the cache holds. This is
+    /// never an availability problem: whoever composes across origins must
+    /// stop here instead of walking past to another member.
+    Untrustworthy(&'static str),
     /// Path falls under a reserved namespace and is blocked from public upstreams.
     ReservedNamespace(String),
     /// The admission pipeline refused to publish the digest (HSP-153).
@@ -141,6 +146,7 @@ impl ResolutionError {
             Self::NotImplemented(reason) => (StatusCode::NOT_IMPLEMENTED, reason.to_string()),
             Self::MethodNotAllowed(reason) => (StatusCode::METHOD_NOT_ALLOWED, reason.to_string()),
             Self::BadGateway(reason) => (StatusCode::BAD_GATEWAY, reason.to_string()),
+            Self::Untrustworthy(reason) => (StatusCode::BAD_GATEWAY, reason.to_string()),
             Self::GatewayTimeout => (
                 StatusCode::GATEWAY_TIMEOUT,
                 "the upstream did not answer in time".to_string(),
@@ -729,10 +735,14 @@ pub(crate) async fn the_proxy_asset_as_verified(
         _ => {
             return match current {
                 Some(asset) if !digest_mismatch => Ok(ProxyServed::new(asset, CacheStatus::Hit)),
-                Some(_) => Err(ResolutionError::BadGateway(
+                // A configuration error and a digest the cache cannot
+                // vouch for: integrity verdicts, never an outage.
+                Some(_) => Err(ResolutionError::Untrustworthy(
                     "the cached content does not match the expected digest",
                 )),
-                None => Err(ResolutionError::BadGateway("the proxy is not configured")),
+                None => Err(ResolutionError::Untrustworthy(
+                    "the proxy is not configured",
+                )),
             };
         }
     };
@@ -798,7 +808,10 @@ pub(crate) async fn the_proxy_asset_as_verified(
             let asset = current.ok_or(ResolutionError::Internal)?;
             if digest_mismatch {
                 plane.metrics.record_offline_miss();
-                return Err(ResolutionError::Offline(
+                // The copy is corrupt: an integrity failure, not an
+                // outage. Whoever composes across origins must not treat
+                // it as "this member does not have it".
+                return Err(ResolutionError::Untrustworthy(
                     "the cached content does not match the expected digest",
                 ));
             }
@@ -810,7 +823,7 @@ pub(crate) async fn the_proxy_asset_as_verified(
                     "the cached content failed its integrity check"
                 );
                 plane.metrics.record_offline_miss();
-                return Err(ResolutionError::Offline(
+                return Err(ResolutionError::Untrustworthy(
                     "the cached content failed its integrity check",
                 ));
             }
@@ -829,7 +842,9 @@ pub(crate) async fn the_proxy_asset_as_verified(
         CacheDecision::Quarantined if digest_mismatch || force_fetch => None,
         CacheDecision::Quarantined => {
             plane.metrics.record_quarantined();
-            return Err(ResolutionError::BadGateway(
+            // The refusal of the admission pipeline is a security verdict,
+            // not an outage: it stops whoever composes across origins.
+            return Err(ResolutionError::Untrustworthy(
                 "the upstream content is withheld pending review",
             ));
         }
@@ -899,7 +914,7 @@ pub(crate) async fn the_proxy_asset_as_verified(
                 receipt = %receipt.id,
                 "the upstream offered other bytes for immutable content: withheld"
             );
-            return Err(ResolutionError::BadGateway(
+            return Err(ResolutionError::Untrustworthy(
                 "the upstream content is withheld pending review",
             ));
         }
@@ -940,7 +955,7 @@ pub(crate) async fn the_proxy_asset_as_verified(
         .await?
         .ok_or(ResolutionError::Unavailable)?;
     if expect_digest.is_some_and(|expected| asset.digest.value != expected) {
-        return Err(ResolutionError::BadGateway(
+        return Err(ResolutionError::Untrustworthy(
             "the resolved content does not match the expected digest",
         ));
     }
@@ -1060,14 +1075,52 @@ fn the_proxy_failure(
         ResolveError::Fetch(FetchError::Timeout) => ProxyFailure::Timeout,
         ResolveError::Fetch(FetchError::OutOfScope) => ProxyFailure::OutOfScope,
         ResolveError::Fetch(FetchError::Offline) => ProxyFailure::Offline,
-        ResolveError::Fetch(FetchError::Egress(_)) => ProxyFailure::NotReachable,
+        // The egress policy, a refused redirect and a malformed response
+        // are integrity or security verdicts about the upstream: they
+        // travel typed, never as an availability failure.
+        ResolveError::Fetch(FetchError::Egress(_)) => {
+            ProxyFailure::Untrustworthy("the egress policy does not allow that upstream")
+        }
+        ResolveError::Fetch(FetchError::Redirect(reason)) => ProxyFailure::Untrustworthy(reason),
+        ResolveError::Fetch(FetchError::BadResponse(reason)) => ProxyFailure::Untrustworthy(reason),
+        // A credential the upstream rejects is a configuration and trust
+        // failure of THIS route: jumping to another member would resolve
+        // from a less trusted origin because this one said no.
+        ResolveError::Fetch(FetchError::Credential | FetchError::Unauthorized(_)) => {
+            ProxyFailure::Untrustworthy("the upstream rejects the credential of this service")
+        }
         ResolveError::Fetch(FetchError::ChecksumMismatch | FetchError::ChecksumMissing) => {
             ProxyFailure::Unverified
         }
         ResolveError::Fetch(FetchError::Truncated | FetchError::TooLarge) => {
             ProxyFailure::Incomplete
         }
-        ResolveError::Fetch(_) => ProxyFailure::UpstreamFailed,
+        // Only network unreachability, rate-limiting (429) and 5xx server
+        // errors are genuine availability/delivery failures. Every other HTTP
+        // status (403 Forbidden, 407 Proxy Auth Required, unsolicited or
+        // cross-origin 304, other 4xx/3xx) is an authorization or protocol
+        // refusal and fails closed as Untrustworthy so a group never walks
+        // past it to a less trusted member.
+        //
+        // Full FetchError::Status mapping (preceding fetch.rs handling keeps
+        // 200 content, 401 Unauthorized, same-origin conditional 304,
+        // 301/302/303/307/308 redirects, and 404/410 NotFound):
+        // - 429 | 500..=599 -> UpstreamFailed (BadGateway, availability)
+        // - 403 | 407       -> Untrustworthy (upstream refused the request)
+        // - 304             -> Untrustworthy (unsolicited or cross-origin 304)
+        // - other           -> Untrustworthy (fail closed on unexpected status)
+        ResolveError::Fetch(FetchError::Unreachable | FetchError::Status(429 | 500..=599)) => {
+            ProxyFailure::UpstreamFailed
+        }
+        ResolveError::Fetch(FetchError::Status(403 | 407)) => {
+            ProxyFailure::Untrustworthy("the upstream refused the request")
+        }
+        ResolveError::Fetch(FetchError::Status(304)) => {
+            ProxyFailure::Untrustworthy("the upstream answered an unsolicited 304")
+        }
+        ResolveError::Fetch(FetchError::Status(_)) => ProxyFailure::Untrustworthy(
+            "the upstream refused the request with an unexpected status",
+        ),
         ResolveError::Blob(error) => {
             ProxyFailure::Local(the_local_failure(&the_blob_error(&error)))
         }
@@ -1095,15 +1148,18 @@ fn the_proxy_error(failure: &crate::proxy::cache::ProxyFailure) -> ResolutionErr
         ProxyFailure::NotFound | ProxyFailure::OutOfScope => ResolutionError::NotFound,
         ProxyFailure::Busy => ResolutionError::Unavailable,
         ProxyFailure::Timeout => ResolutionError::GatewayTimeout,
+        // The egress policy is a security verdict: typed, never an
+        // availability failure a composer could walk past.
         ProxyFailure::NotReachable => {
-            ResolutionError::BadGateway("the upstream is not reachable from this service")
+            ResolutionError::Untrustworthy("the upstream is not reachable from this service")
         }
         ProxyFailure::Unverified => {
-            ResolutionError::BadGateway("the upstream content could not be verified")
+            ResolutionError::Untrustworthy("the upstream content could not be verified")
         }
         ProxyFailure::Incomplete => {
-            ResolutionError::BadGateway("the upstream content is incomplete or too large")
+            ResolutionError::Untrustworthy("the upstream content is incomplete or too large")
         }
+        ProxyFailure::Untrustworthy(reason) => ResolutionError::Untrustworthy(reason),
         ProxyFailure::UpstreamFailed => ResolutionError::BadGateway("the upstream did not deliver"),
         ProxyFailure::Offline => ResolutionError::Offline(
             "the proxy is offline and does not hold a verified copy of that content",
@@ -1564,5 +1620,43 @@ mod tests {
         };
         assert_eq!(group.proxy_served(), Some((CacheStatus::Miss, None)));
         assert_eq!(group.group_member(), Some(("npm-proxy", 3)));
+    }
+
+    #[test]
+    fn only_delivery_failures_become_bad_gateway_and_refusals_become_untrustworthy() {
+        use super::{the_proxy_error, the_proxy_failure};
+        use crate::proxy::fetch::FetchError;
+        use crate::proxy::resolution::ResolveError;
+
+        for error in [
+            FetchError::Unreachable,
+            FetchError::Status(429),
+            FetchError::Status(500),
+            FetchError::Status(502),
+            FetchError::Status(503),
+            FetchError::Status(599),
+        ] {
+            let mapped = the_proxy_error(&the_proxy_failure(ResolveError::Fetch(error)));
+            assert!(
+                matches!(mapped, ResolutionError::BadGateway(_)),
+                "delivery failure should map to BadGateway, got {mapped:?}"
+            );
+        }
+
+        for error in [
+            FetchError::Status(403),
+            FetchError::Status(407),
+            FetchError::Status(304),
+            FetchError::Status(400),
+            FetchError::Status(418),
+            FetchError::Credential,
+            FetchError::Unauthorized("Bearer".to_string()),
+        ] {
+            let mapped = the_proxy_error(&the_proxy_failure(ResolveError::Fetch(error)));
+            assert!(
+                matches!(mapped, ResolutionError::Untrustworthy(_)),
+                "authorization/protocol refusal must fail closed as Untrustworthy, got {mapped:?}"
+            );
+        }
     }
 }

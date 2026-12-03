@@ -44,6 +44,7 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod apm;
 pub mod apt;
 pub mod cargo;
 pub mod conan;
@@ -71,9 +72,10 @@ pub mod trust;
 pub mod yum;
 
 pub use conformance::{
-    Accreditation, AuditFailure, ConformanceCell, EvidenceMismatch, PROFILE_VERSION, accredits,
-    accredits_native_client, audit, cell as conformance_cell, matrix as conformance_matrix,
-    refuses, served_pairs,
+    Accreditation, AuditFailure, CaseObservation, ConformanceCase, ConformanceCell,
+    EvidenceMismatch, ObservationReport, Outcome, PROFILE_VERSION, ReportError, Verification,
+    accredits, audit, cell as conformance_cell, matrix as conformance_matrix,
+    parse_observation_report, refuses, served_pairs, verify_case, verify_cell, verify_observation,
 };
 pub use error::CatalogError;
 pub use gc::{
@@ -87,8 +89,8 @@ pub use location::{LocationEntry, LocationJournal, LocationLease, Phase};
 pub use model::{
     AssetDeletion, AssetDisposition, AssetRecord, BlobLocation, BlobReference, DigestScope,
     MutableTag, PackageCoordinates, PackageVersion, Precondition, Publication, PublishOutcome,
-    ReferrerRecord, RepositoryConfig, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
-    TrustState, repository_hrn,
+    PublishPairOutcome, ReferrerRecord, RepositoryConfig, RepositoryDescriptor, RepositoryFormat,
+    RepositoryMode, TrustState, repository_hrn,
 };
 pub use namespaces::{Judgement, MAX_RESERVED, NamespacePolicy, NamespacePolicyError, OnConflict};
 pub use ports::{

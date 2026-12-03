@@ -398,9 +398,13 @@ pub enum ProxyFailure {
     /// The content arrived incomplete or exceeds the cap.
     #[error("the upstream content is incomplete or too large")]
     Incomplete,
-    /// The upstream did not deliver (network error, unexpected status, credential).
+    /// The upstream did not deliver (network unreachable, 429 or 5xx availability failure).
     #[error("the upstream did not deliver")]
     UpstreamFailed,
+    /// The content cannot be trusted: an integrity or security rule failed
+    /// on what the upstream delivered. Never an availability failure.
+    #[error("the upstream content cannot be trusted: {0}")]
+    Untrustworthy(&'static str),
     /// The service does not go out to the network.
     #[error("the service is offline")]
     Offline,
@@ -436,6 +440,7 @@ impl ProxyFailure {
                 | Self::NotReachable
                 | Self::Unverified
                 | Self::Incomplete
+                | Self::Untrustworthy(_)
                 | Self::UpstreamFailed
         )
     }
@@ -665,6 +670,7 @@ mod tests {
             ProxyFailure::NotReachable,
             ProxyFailure::Unverified,
             ProxyFailure::Incomplete,
+            ProxyFailure::Untrustworthy("test"),
             ProxyFailure::UpstreamFailed,
         ] {
             assert!(failure.is_upstream_error(), "{failure:?}");

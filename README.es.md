@@ -41,7 +41,7 @@ tar -xzf "$PKG.tar.gz" && cd "$PKG"
 
 
 - **Guía completa de Quickstart:** [`docs/community/quickstart.md`](docs/community/quickstart.md) (o desde un checkout del repositorio: `scripts/community-quickstart.sh run --archive dist/hodei-artifacts-api-<version>-<target>.tar.gz`)
-- **Guías de usuario por ecosistema:** [`docs/community/ecosystems.md`](docs/community/ecosystems.md) — [Maven 2](docs/community/ecosystems.md#maven-2-maven2) · [npm](docs/community/ecosystems.md#npm-npm) · [PyPI](docs/community/ecosystems.md#pypi-pypi) · [OCI](docs/community/ecosystems.md#oci-oci) · [Cargo](docs/community/ecosystems.md#cargo-cargo) · [NuGet](docs/community/ecosystems.md#nuget-nuget) · [Go](docs/community/ecosystems.md#go-go) · [APT](docs/community/ecosystems.md#apt-apt) · [RPM / Yum](docs/community/ecosystems.md#rpm--yum-rpm) · [Helm-OCI](docs/community/ecosystems.md#helm-oci-oci--helm)
+- **Guías de usuario por ecosistema:** [`docs/community/ecosystems.md`](docs/community/ecosystems.md) — [Maven 2](docs/community/ecosystems.md#maven-2-maven2) · [npm](docs/community/ecosystems.md#npm-npm) · [PyPI](docs/community/ecosystems.md#pypi-pypi) · [OCI](docs/community/ecosystems.md#oci-oci) · [Cargo](docs/community/ecosystems.md#cargo-cargo) · [APM](docs/community/ecosystems.md#apm-registry-apm) · [NuGet](docs/community/ecosystems.md#nuget-nuget) · [Go](docs/community/ecosystems.md#go-go) · [APT](docs/community/ecosystems.md#apt-apt) · [RPM / Yum](docs/community/ecosystems.md#rpm--yum-rpm) · [Helm-OCI](docs/community/ecosystems.md#helm-oci-oci--helm)
 
 ---
 
@@ -67,15 +67,19 @@ Derivada de [`RepositoryFormat::served()`](crates/hodei-catalog/src/model.rs), [
 | `maven2` | Sí | Sí | Sí | `/repository/{repo}/...` |
 | `npm` | Sí | Sí | Sí | `/npm/{repo}/...` |
 | `pypi` | Sí | Sí | Sí | `/pypi/{repo}/...` |
-| `cargo` | Sí | No | No | `/cargo/{repo}/...` |
+| `cargo` | Sí | Sí | Sí | `/cargo/{repo}/...` |
 | `go` | Sí | Sí | Sí | `/go/{repo}/...` |
-| `nuget` | Sí | Sí | No | `/nuget/{repo}/...` |
-| `apt` | Sí | No | No | `/apt/{repo}/...` |
-| `rpm` | Sí | No | No | `/yum/{repo}/...` |
+| `nuget` | Sí | Sí | Sí | `/nuget/{repo}/...` |
+| `apt` | Sí | Sí | Sí | `/apt/{repo}/...` |
+| `rpm` | Sí | Sí | Sí | `/yum/{repo}/...` |
 | `terraform` | Sí | Sí | No | `/terraform/{repo}/...` |
-| `conan` | Sí | No | No | `/conan/{repo}/...` |
-| `galaxy` | Sí | No | No | `/galaxy/{repo}/...` |
-| `helm` | No | No | No | Solo declarado; los charts Helm usan `oci` (`/v2/{repo}/...`) |
+| `conan` | Sí | Sí | No | `/conan/{repo}/...` |
+| `galaxy` | Sí | Sí | No | `/galaxy/{repo}/...` |
+| `apm` | Sí | No | No | `/apm/{repo}/...` |
+| `helm` | Sí | Sí | No | `/helm/{repo}/...` `index.yaml` clásico (hosted derivado por `PUT /helm/{repo}/...` y proxy espejo con verificación de egress/digest/.prov y caché offline; sin `helm push` clásico); Helm OCI sigue sobre `oci` (`/v2/`) |
+| `hf` | No | Sí | No | `/hf/{repo}/...` dialecto del hub de solo lectura: el proxy de modelos resuelve una revisión contra el hub upstream y fija el commit al que resuelve; el hub sembrado de solo lectura no es una modalidad que se pueda crear |
+
+APM Registry HTTP API v1 es un dialecto experimental en modalidad hosted. Sus paquetes ZIP inmutables usan el CAS existente y se validan sin ejecutar su contenido.
 
 ---
 

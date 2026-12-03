@@ -19,9 +19,22 @@
 //! - the suites the conformance profile selects exist in the workspace
 //!   and speak of the format — and of the modality, when the modality is
 //!   a composed one — they accredit;
+//! - the evidence of every served cell is not a list of file names but
+//!   **concrete cases**: the exact `#[test]` function, the client that
+//!   function drives, and the modality it exercises, each one held by the
+//!   real suite on disk — a mention in prose, a file name, or a comment
+//!   is not a case;
+//! - a case of one modality never accredits another cell, and one case
+//!   accredits exactly one cell: a group case cannot stand for the proxy
+//!   cell, however many proxy words its file carries;
 //! - a fraudulent declaration fails the client: cargo accredited by the
 //!   generic proxy suite, a modality promised without evidence, a suite
-//!   erased, evidence that does not speak of what it accredits.
+//!   erased, evidence that does not speak of what it accredits;
+//! - the **declared** evidence (the cases the registry names) and the
+//!   **observed** results (a run's PASS/FAIL/NOT_RUN, stamped with the
+//!   build it ran on) are two different voices: a result of another
+//!   build, a not-run and a failure verify nothing, and a deployment that
+//!   says nothing about execution carries no verification at all.
 //!
 //! The selection is written to `target/uat/hsp142-capability-matrix.md`,
 //! stamped with the version of the profile and the commit of the product
@@ -40,6 +53,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use cedar_policy::Entities;
 use hodei_artifacts_api::authorization::{AuthorizerPort, SharedAuthorizer};
+use hodei_artifacts_api::handlers::capabilities::ConformanceEvidence;
 use hodei_artifacts_api::{AppConfig, BootstrapConfig, bootstrap, router::build_router};
 use hodei_authz::cedar::CedarAuthorizer;
 use hodei_authz::hrn_mapper::HrnCedarMapper;
@@ -48,8 +62,9 @@ use hodei_authz::{
     PrincipalId,
 };
 use hodei_catalog::conformance::{
-    Accreditation, AuditFailure, ConformanceCell, PROFILE_VERSION, accredits,
-    accredits_native_client, audit, refuses, served_pairs,
+    Accreditation, AuditFailure, CaseObservation, ConformanceCase, ConformanceCell, Outcome,
+    PROFILE_VERSION, Verification, accredits, audit, parse_observation_report, refuses,
+    served_pairs, verify_case, verify_observation,
 };
 use hodei_catalog::{RepositoryFormat, RepositoryMode};
 use serde_json::{Value, json};
@@ -113,13 +128,40 @@ fn cedar() -> Arc<dyn AuthorizerPort> {
 }
 
 /// The application with a real catalog behind it.
+///
+/// The deployment is fully wired, the signing ring included: the matrix
+/// equality this suite measures ("the wire offers exactly what the registry
+/// serves") is a statement about a deployment whose dependencies exist, not
+/// about a degraded one (an unconfigured `[signing]` legitimately drops the
+/// terraform mirror from the offer, as the console contract measures).
 async fn app_with(authorizer: Arc<dyn AuthorizerPort>) -> (axum::Router, Workdir) {
+    app_with_evidence(authorizer, None).await
+}
+
+/// The application with the policy that creates repositories, carrying what
+/// this deployment knows about observed conformance.
+///
+/// The evidence travels through the very builder a deployment uses: what
+/// the wire then says about verification is what the deployment declared,
+/// and nothing else.
+async fn app_with_evidence(
+    authorizer: Arc<dyn AuthorizerPort>,
+    evidence: Option<ConformanceEvidence>,
+) -> (axum::Router, Workdir) {
     let tmp = Workdir::new();
     let store = Arc::new(tmp.tenant().catalog_store().await);
 
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = false;
     tmp.apply(&mut config);
+    let secret = tmp.path().join("signing-secret");
+    std::fs::write(&secret, "hsp-142 matrix signing secret 0123456789abcdef")
+        .expect("the signing secret is written");
+    config.signing.keys = vec![hodei_artifacts_api::config::SigningKeyConfig {
+        id: "matrix-k1".to_string(),
+        secret_file: Some(secret.to_string_lossy().into_owned()),
+        secret_env: None,
+    }];
 
     let state = bootstrap(
         &config,
@@ -140,6 +182,10 @@ async fn app_with(authorizer: Arc<dyn AuthorizerPort>) -> (axum::Router, Workdir
         .with_catalog(store.clone(), store.clone())
         .with_catalog_search(store.clone())
         .with_trust_ledger(Arc::new(tmp.tenant().trust_store().await));
+    let state = match evidence {
+        Some(evidence) => state.with_conformance_evidence(evidence),
+        None => state,
+    };
 
     (build_router(state, &config), tmp)
 }
@@ -283,10 +329,10 @@ fn the_report(cells: &[ConformanceCell], commit: &str) -> String {
             if cell.declarable { "sí" } else { "no" },
             if cell.served { "sí" } else { "no" },
             cell.status.as_str(),
-            if cell.native_client_evidence.is_empty() {
+            if cell.native_client_evidence().is_empty() {
                 "—".to_string()
             } else {
-                cell.native_client_evidence.join(", ")
+                cell.native_client_evidence().join(", ")
             },
             if cell.evidence.is_empty() {
                 "—".to_string()
@@ -304,6 +350,28 @@ fn the_report(cells: &[ConformanceCell], commit: &str) -> String {
                 cell.note
             },
         ));
+    }
+    report.push_str("\n## Casos concretos declarados (la evidencia declarada)\n\n");
+    report.push_str(
+        "Cada celda servida declara casos concretos: la función de test exacta, el cliente          que esa función maneja y la modalidad que ejercita. Esto es la evidencia          **declarada** del registro; el resultado **observado** de cada caso (PASS, FAIL,          NOT_RUN, con SHA, versión de cliente y recorrido) vive en el informe de ejecución          que la pipeline produce, y nunca en esta tabla: una declaración no es una \
+         ejecución, y un nombre de fichero no acredita nada.\n\n",
+    );
+    report.push_str(
+        "| Formato | Modalidad | Suite | Caso (función de test) | Cliente | Modalidad del caso |\n",
+    );
+    report.push_str("|---|---|---|---|---|---|\n");
+    for cell in cells {
+        for case in cell.cases {
+            report.push_str(&format!(
+                "| {} | {} | `{}` | `{}` | `{}` | {} |\n",
+                cell.format.as_str(),
+                cell.mode.as_str(),
+                case.suite,
+                case.case,
+                case.client,
+                case.modality,
+            ));
+        }
     }
     report
 }
@@ -378,6 +446,7 @@ async fn the_capabilities_offer_exactly_what_the_release_serves() {
         .expect("declared_formats array");
     assert_eq!(declared.len(), RepositoryFormat::declared().len());
     assert_eq!(body["deployment"]["rpm_snapshots"]["available"], true);
+    assert_eq!(body["deployment"]["signed_urls"]["available"], true);
     let rpm_declared = declared
         .iter()
         .find(|entry| entry["name"] == "rpm")
@@ -437,13 +506,27 @@ async fn the_capabilities_offer_exactly_what_the_release_serves() {
         );
         assert!(!cell.status.is_native_client_accredited());
     }
+
+    // A deployment that says nothing about execution carries no
+    // verification block at all: absence is not verification, and silence
+    // is not a lie. The declared accreditation of the registry is what
+    // the wire says, and nothing more.
+    for format in declared.iter() {
+        for operation in format["operations"].as_array().expect("operations") {
+            assert!(
+                operation.get("conformance").is_none(),
+                "{}:{} carries a verification block although the deployment says nothing about execution",
+                format["name"].as_str().expect("the name"),
+                operation["mode"].as_str().expect("the mode")
+            );
+        }
+    }
 }
 
 /// A configuration the registry does not support is refused in the
 /// creation with a dialect error that names the format and the
-/// modality, for every declared combination — and the cargo group the
-/// encargo names is among the refusals, with the helm
-/// formats that are declared and not served.
+/// modality, for every declared combination — with the helm
+/// formats that are declared and not served among them.
 #[tokio::test]
 async fn every_unsupported_config_is_refused_with_a_dialect_error() {
     let (app, _tmp) = app().await;
@@ -514,18 +597,19 @@ async fn every_unsupported_config_is_refused_with_a_dialect_error() {
     actual.sort_by_key(|(format, mode)| (format.as_str(), mode.as_str()));
     assert_eq!(actual, expected, "every declared combination is walked");
 
-    // Cargo group is refused until a composed index is verified with a
-    // client, and the registry says so with its own note.
+    // Cargo group is served and accredited with the real client since the
+    // composed sparse index was proven (HSP-363), and the registry says so
+    // with its own note.
     let cargo_group =
         hodei_catalog::conformance_cell(RepositoryFormat::Cargo, RepositoryMode::Group);
     assert_eq!(
         cargo_group.status,
-        Accreditation::NotSupported,
-        "cargo group is not supported until a composed index is verified against a client"
+        Accreditation::NativeClient,
+        "the cargo group is accredited with the real client (hsp363_cargo_group_cli)"
     );
     assert!(
         !cargo_group.note.is_empty(),
-        "the refusal of cargo group carries its limit"
+        "the cargo group cell carries its composition semantics"
     );
 
     // And one combination that the registry serves is accepted: the loop
@@ -555,6 +639,7 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
 
     let targets = test_targets();
     let mut selected = 0;
+    let mut verified_cases = 0;
     let mut failures = Vec::new();
     for cell in &matrix {
         for stem in cell.suites() {
@@ -584,16 +669,35 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
                     cell.mode.as_str()
                 ));
             }
-            if cell.status == Accreditation::NativeClient
-                && cell.native_client_evidence.contains(&stem)
-                && let Err(mismatch) = accredits_native_client(cell, stem, &content)
-            {
+        }
+        // The declared evidence is not a list of file names: every served
+        // cell declares concrete cases, and each one must be a real
+        // `#[test]` function on disk whose body drives the declared client
+        // and speaks of the modality the cell names. This is what
+        // separates a case from a mention in prose, a file name, or a
+        // comment.
+        for case in cell.cases {
+            let Some(path) = targets.get(case.suite) else {
                 failures.push(format!(
-                    "the cell {}/{} claims native-client accreditation via `{stem}` without real client proof: {}",
+                    "the cell {}/{} declares `{}`, whose suite is no test target of this workspace",
                     cell.format.as_str(),
                     cell.mode.as_str(),
+                    case.reference()
+                ));
+                continue;
+            };
+            let content =
+                fs::read_to_string(path).unwrap_or_else(|error| panic!("read {path:?}: {error}"));
+            if let Err(mismatch) = verify_case(cell, case, &content) {
+                failures.push(format!(
+                    "the cell {}/{} declares `{}` and the suite does not hold it as declared: {}",
+                    cell.format.as_str(),
+                    cell.mode.as_str(),
+                    case.reference(),
                     mismatch.detail
                 ));
+            } else if cell.status == Accreditation::NativeClient {
+                verified_cases += 1;
             }
         }
     }
@@ -607,6 +711,11 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
         "the profile names {selected} suites; the matrix that was accredited named more, \
          and an evidence table that shrinks is an evidence table that was gutted"
     );
+    assert!(
+        verified_cases >= 30,
+        "the profile holds {verified_cases} native client cases; the matrix that was \
+         accredited held more, and a case table that shrinks is a case table that was gutted"
+    );
 
     let nuget_group =
         hodei_catalog::conformance_cell(RepositoryFormat::NuGet, RepositoryMode::Group);
@@ -615,6 +724,68 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
         &["hsp231_nuget_group"],
         "nuget group is accredited by its group conformance suite"
     );
+
+    // The galaxy cells speak the collections API v3, and only that one:
+    // the legacy roles API is not a dialect this release serves. The
+    // proxy is accredited with the real client, because the real client
+    // is the one that proves that the signed redirections of the
+    // upstream are resolved here and never handed to it.
+    for mode in [RepositoryMode::Hosted, RepositoryMode::Proxy] {
+        let galaxy = hodei_catalog::conformance_cell(RepositoryFormat::Galaxy, mode);
+        assert_eq!(
+            galaxy.dialect,
+            "ansible-galaxy-v3",
+            "the galaxy cell speaks the collections API v3: {}",
+            mode.as_str()
+        );
+        assert_eq!(
+            galaxy.status,
+            Accreditation::NativeClient,
+            "the galaxy cell is accredited with the real client: {}",
+            mode.as_str()
+        );
+        assert_eq!(
+            galaxy.native_client_evidence(),
+            vec!["hsp217_galaxy_client"],
+            "the galaxy cell is proven by a real client binary: {}",
+            mode.as_str()
+        );
+    }
+    // The hosted cell is proven by the client suite; the proxy cell is
+    // proven by it too and by the protocol suite that proves the
+    // refusals of the signed redirection.
+    assert_eq!(
+        hodei_catalog::conformance_cell(RepositoryFormat::Galaxy, RepositoryMode::Hosted).evidence,
+        &["hsp217_galaxy_client"],
+        "the galaxy hosted cell is proven by the galaxy client suite"
+    );
+    assert_eq!(
+        hodei_catalog::conformance_cell(RepositoryFormat::Galaxy, RepositoryMode::Proxy).evidence,
+        &["hsp217_galaxy_client", "hsp367_galaxy_proxy"],
+        "the galaxy proxy cell is proven by the client suite and by the protocol suite"
+    );
+    let galaxy_group =
+        hodei_catalog::conformance_cell(RepositoryFormat::Galaxy, RepositoryMode::Group);
+    assert_eq!(
+        galaxy_group.status,
+        Accreditation::NotSupported,
+        "galaxy has no group modality"
+    );
+    // The proxy of models is accredited by the suite that exercises it
+    // with the real client, and the seeded hub is not a modality that
+    // can be declared (HSP-368).
+    let hf_proxy = hodei_catalog::conformance_cell(RepositoryFormat::Hf, RepositoryMode::Proxy);
+    assert_eq!(hf_proxy.dialect, "hf-hub-proxy");
+    assert_eq!(hf_proxy.evidence, &["hsp368_hf_proxy"]);
+    assert_eq!(hf_proxy.native_client_evidence(), vec!["hsp368_hf_proxy"]);
+    assert_eq!(hf_proxy.status, Accreditation::NativeClient);
+    let hf_hosted = hodei_catalog::conformance_cell(RepositoryFormat::Hf, RepositoryMode::Hosted);
+    assert_eq!(hf_hosted.dialect, "hf-hub-seeded-readonly");
+    assert_eq!(hf_hosted.status, Accreditation::NotSupported);
+    assert!(!hf_hosted.declarable && !hf_hosted.served);
+    let hf_group = hodei_catalog::conformance_cell(RepositoryFormat::Hf, RepositoryMode::Group);
+    assert_eq!(hf_group.status, Accreditation::NotSupported);
+    assert!(!hf_group.declarable && !hf_group.served);
 
     let commit = the_commit();
     let report = the_report(&matrix, &commit);
@@ -634,34 +805,42 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
 /// content fails the real rule.
 #[test]
 fn a_fraudulent_declaration_fails_the_client() {
-    // A cell accredited for a modality the release does not serve.
+    // A cell accredited for a modality the release does not serve: the
+    // declaration says conan group is accredited, and the release does
+    // not serve conan group at all.
     let mut matrix = hodei_catalog::conformance_matrix();
     for cell in matrix.iter_mut() {
-        if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Group {
+        if cell.format == RepositoryFormat::Conan && cell.mode == RepositoryMode::Group {
             cell.declarable = true;
             cell.served = true;
             cell.status = Accreditation::NativeClient;
-            cell.evidence = &["hsp106_proxy_e2e"];
-            cell.native_client_evidence = &["hsp106_proxy_e2e"];
+            cell.evidence = &["hsp159_conan_group"];
+            cell.cases = &[];
             cell.note = "";
         }
     }
     let failure = audit(&matrix, RepositoryFormat::declared(), &served_pairs())
-        .expect_err("cargo group is not served: the accreditation is a fraud");
+        .expect_err("conan group is not served: the accreditation is a fraud");
     assert!(
-        failure.to_string().contains("cargo") && failure.to_string().contains("group"),
+        failure.to_string().contains("conan") && failure.to_string().contains("group"),
         "the explanation names the cell: {failure}"
     );
 
-    // A modality the declaration promises without evidence.
-    let mut served = served_pairs();
-    served.push((RepositoryFormat::Cargo, RepositoryMode::Group));
-    let failure = audit(
-        &hodei_catalog::conformance_matrix(),
-        RepositoryFormat::declared(),
-        &served,
-    )
-    .expect_err("no suite accredits the promise of cargo group");
+    // A modality the declaration promises without evidence: the served
+    // cell loses its proof in the doctored matrix, and the promise is
+    // refused with the rule it broke.
+    let mut doctored = hodei_catalog::conformance_matrix();
+    for cell in doctored.iter_mut() {
+        if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Group {
+            cell.declarable = false;
+            cell.served = false;
+            cell.status = Accreditation::NotSupported;
+            cell.evidence = &[];
+            cell.cases = &[];
+        }
+    }
+    let failure = audit(&doctored, RepositoryFormat::declared(), &served_pairs())
+        .expect_err("no suite accredits the promise of cargo group");
     assert_eq!(
         failure,
         AuditFailure::ServedWithoutAccreditation {
@@ -706,36 +885,246 @@ fn a_fraudulent_declaration_fails_the_client() {
     );
 
     // And the honest cell passes the same rule with the same content
-    // rule applied where it belongs: the npm proxy suite speaks of npm
-    // and of the proxy it exercises, and invokes the real npm binary.
-    let npm_proxy = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Proxy);
-    let stem = "hsp111_npm_cli";
+    // rule applied where it belongs: the npm hosted case is a real test
+    // function in the real suite, its body drives the real npm binary,
+    // and the cell declares it as such.
+    let npm_hosted = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Hosted);
+    let case = npm_hosted
+        .cases
+        .iter()
+        .find(|case| case.case == "npm_publishes_installs_tags_deprecates_and_cannot_unpublish")
+        .expect("npm hosted declares its publish case");
     let path = targets
-        .get(stem)
-        .unwrap_or_else(|| panic!("the suite {stem} exists in this workspace"));
+        .get(case.suite)
+        .unwrap_or_else(|| panic!("the suite {} exists in this workspace", case.suite));
     let content = fs::read_to_string(path).expect("the content of the suite");
-    accredits(&npm_proxy, stem, &content)
-        .expect("the npm proxy suite accredits the npm proxy cell");
-    accredits_native_client(&npm_proxy, stem, &content)
-        .expect("the npm proxy suite accredits npm proxy with a real native client");
+    accredits(&npm_hosted, case.suite, &content)
+        .expect("the npm suite speaks of npm and of the modality it exercises");
+    verify_case(&npm_hosted, case, &content)
+        .expect("npm hosted is accredited by a real case with a real client");
 
-    // Promoting a protocol-only cell (`rpm/proxy`, whose real suite
-    // `hsp235_rpm_proxy` only speaks HTTP via curl) to `NativeClient` must fail
-    // against the real file on disk.
-    let stem = "hsp235_rpm_proxy";
+    // Promoting a protocol-only cell to `NativeClient` must fail against
+    // the real file on disk: the rpm proxy case drives no native client
+    // process, so its body cannot carry a native accreditation.
+    let rpm_proxy = hodei_catalog::conformance_cell(RepositoryFormat::Rpm, RepositoryMode::Proxy);
+    let case = rpm_proxy.cases.first().expect("rpm proxy declares a case");
     let path = targets
-        .get(stem)
-        .unwrap_or_else(|| panic!("the suite {stem} exists in this workspace"));
+        .get(case.suite)
+        .unwrap_or_else(|| panic!("the suite {} exists in this workspace", case.suite));
     let content = fs::read_to_string(path).expect("the content of the suite");
-    let fraudulent_native = ConformanceCell {
-        status: Accreditation::NativeClient,
-        native_client_evidence: &["hsp235_rpm_proxy"],
-        ..hodei_catalog::conformance_cell(RepositoryFormat::Rpm, RepositoryMode::Proxy)
+    let promoted = ConformanceCase {
+        client: "dnf",
+        ..*case
     };
-    let mismatch = accredits_native_client(&fraudulent_native, stem, &content)
-        .expect_err("protocol-only rpm proxy suite cannot accredit native client");
+    let promoted_cell = ConformanceCell {
+        cases: Box::leak(vec![promoted].into_boxed_slice()),
+        ..rpm_proxy
+    };
+    let mismatch = verify_case(&promoted_cell, &promoted, &content)
+        .expect_err("a protocol case cannot carry a native client accreditation");
     assert!(
-        mismatch.detail.contains("Command::new"),
+        mismatch.detail.contains("client process") || mismatch.detail.contains("client `dnf`"),
         "the explanation states that no native client process is invoked: {mismatch}"
     );
+}
+
+/// The deployment that declares what it observed says it on the wire,
+/// through the same builder a deployment uses at the boot: the build it
+/// runs, and the results a run recorded. A cell whose cases all passed on
+/// this build says `verified`; the others say `unverified` with the
+/// reason; and the operational `served` of the deployment does not move
+/// with any of it.
+#[tokio::test]
+async fn the_capabilities_of_a_deployment_with_evidence_say_what_it_observed() {
+    let npm_group = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Group);
+    let case = npm_group.cases.first().expect("npm group declares a case");
+    let report = serde_json::json!({
+        "commit": "the-build-this-deployment-runs",
+        "observations": [{
+            "suite": case.suite,
+            "case": case.case,
+            "outcome": "pass",
+            "commit": "the-build-this-deployment-runs",
+            "client_version": "npm 10.8.1",
+            "route": "/npm/npm-all/left-pad",
+        }]
+    });
+    let evidence = ConformanceEvidence {
+        deployment_commit: Some("the-build-this-deployment-runs".to_string()),
+        report: Some(parse_observation_report(&report.to_string()).expect("the report parses")),
+    };
+    let (app, _tmp) = app_with_evidence(cedar(), Some(evidence)).await;
+    let body = the_body(
+        app.clone()
+            .oneshot(request("GET", "/api/v1/capabilities", "alice", None))
+            .await
+            .expect("the response"),
+    )
+    .await;
+
+    // Every **served** operation carries a verification block (a refused
+    // cell declares no case, and verifies nothing about nothing), and the
+    // group cell's observed case is named on the wire with its route and
+    // client version.
+    let mut saw_a_block = false;
+    for format in body["declared_formats"].as_array().expect("declared") {
+        for operation in format["operations"].as_array().expect("operations") {
+            let block = &operation["conformance"];
+            if operation["served"] != true {
+                assert!(
+                    block.is_null(),
+                    "{}:{} is not served and carries a verification block",
+                    format["name"].as_str().expect("the name"),
+                    operation["mode"].as_str().expect("the mode")
+                );
+                continue;
+            }
+            assert!(
+                block.is_object(),
+                "{}:{} carries no verification block although the deployment declared its evidence",
+                format["name"].as_str().expect("the name"),
+                operation["mode"].as_str().expect("the mode")
+            );
+            assert!(
+                block["status"] == "verified" || block["status"] == "unverified",
+                "the verdict is one of the two words: {}",
+                block["status"]
+            );
+            saw_a_block = true;
+        }
+    }
+    assert!(saw_a_block, "the wire carries verification blocks");
+
+    let npm = body["declared_formats"]
+        .as_array()
+        .expect("declared")
+        .iter()
+        .find(|format| format["name"] == "npm")
+        .expect("npm is declared");
+    let group = npm["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .find(|operation| operation["mode"] == "group")
+        .expect("npm group is declared");
+    let block = &group["conformance"];
+    assert_eq!(block["verified"], true);
+    assert_eq!(block["status"], "verified");
+    assert_eq!(block["deployment_commit"], "the-build-this-deployment-runs");
+    let case_block = block["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .find(|entry| entry["case"] == case.case)
+        .expect("the group case is on the wire");
+    assert_eq!(case_block["status"], "verified");
+    assert_eq!(case_block["client_version"], "npm 10.8.1");
+    assert_eq!(case_block["route"], "/npm/npm-all/left-pad");
+
+    // The proxy cell has its own cases, and the group case's pass is not
+    // its proof: it says unverified, with the reason that names the case
+    // that never lined up.
+    let proxy = npm["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .find(|operation| operation["mode"] == "proxy")
+        .expect("npm proxy is declared");
+    let block = &proxy["conformance"];
+    assert_eq!(block["verified"], false);
+    assert_eq!(block["status"], "unverified");
+    assert!(
+        block["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("no execution result")),
+        "the reason says what is missing: {block}"
+    );
+
+    // And the deployment still serves what it always served: the
+    // verification of the evidence and the availability of the deployment
+    // are two different facts.
+    assert_eq!(group["served"], true);
+    assert_eq!(proxy["served"], true);
+}
+
+/// The declared and the observed are two different voices, and a client
+/// of the matrix is told which one it is hearing.
+///
+/// The registry declares cases; a run observes them. The observation
+/// carries the SHA it ran on, the client version that ran it and the
+/// route it exercised, and a report that did not run the case, or ran it
+/// for another build, verifies nothing — the same rule the capabilities
+/// endpoint applies, measured here on the pure types.
+#[test]
+fn the_declaration_and_the_observation_are_two_voices() {
+    let npm_group = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Group);
+    let case = npm_group.cases.first().expect("npm group declares a case");
+
+    // The report says what ran, where, with what, and on which build.
+    let report = serde_json::json!({
+        "commit": "b1",
+        "observations": [{
+            "suite": case.suite,
+            "case": case.case,
+            "outcome": "pass",
+            "commit": "b1",
+            "client_version": "npm 10.8.1",
+            "route": "/npm/npm-all/left-pad",
+        }]
+    });
+    let parsed = parse_observation_report(&report.to_string()).expect("the report parses");
+    assert_eq!(parsed.commit, "b1");
+    assert_eq!(parsed.observations.len(), 1);
+
+    // A pass on this very build verifies, with the route and the client
+    // version the run recorded.
+    let verdict = verify_observation(case, &parsed.observations, "b1");
+    assert!(verdict.is_verified());
+    let Verification::Verified {
+        client_version,
+        route,
+        ..
+    } = verdict
+    else {
+        panic!("a pass on this build verifies");
+    };
+    assert_eq!(client_version.as_deref(), Some("npm 10.8.1"));
+    assert_eq!(route.as_deref(), Some("/npm/npm-all/left-pad"));
+
+    // The same bytes on another build verify nothing, and say which build
+    // they belong to. A NOT_RUN verifies nothing, and says so.
+    let foreign = CaseObservation {
+        suite: case.suite.to_string(),
+        case: case.case.to_string(),
+        outcome: Outcome::Pass,
+        commit: "another-build".to_string(),
+        client_version: None,
+        route: None,
+    };
+    let verdict = verify_observation(case, std::slice::from_ref(&foreign), "b1");
+    assert!(
+        !verdict.is_verified()
+            && verdict
+                .reason()
+                .is_some_and(|reason| reason.contains("another-build")),
+        "a foreign build is not this deployment's verification: {verdict:?}"
+    );
+    let not_run = CaseObservation {
+        outcome: Outcome::NotRun,
+        commit: "b1".to_string(),
+        ..foreign
+    };
+    let verdict = verify_observation(case, std::slice::from_ref(&not_run), "b1");
+    assert!(
+        !verdict.is_verified()
+            && verdict
+                .reason()
+                .is_some_and(|reason| reason.contains("NOT_RUN")),
+        "a not-run is not a run: {verdict:?}"
+    );
+
+    // And a deployment that says nothing about execution never invents a
+    // verdict: the absence of a report is not a verification. The
+    // endpoint side of this rule is measured in
+    // `the_capabilities_offer_exactly_what_the_release_serves`.
 }

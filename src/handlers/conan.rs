@@ -16,9 +16,26 @@
 //! opaque: nothing derives `package_id` from the name or equates version with
 //! binary.
 //!
-//! The mode served today is **hosted**: the conan proxy needs an
-//! upstream validated with a real client before it can be declared, and a
-//! repository whose mode is not served cannot even be created.
+//! # Proxy
+//!
+//! A **proxy** conan repository resolves against the Conan 2 remote that its
+//! configuration declares: the route the client asks for is the route the
+//! upstream is asked for, and what the upstream answers is what is served --
+//! the recipe, the `package_id`, the package revision and the manifests are
+//! the upstream's, never rewritten and never mixed with another revision.
+//! The bytes of a file live where the hosted surface puts them
+//! (`recipes/...` and `packages/...`): the identity of a file is the
+//! revision that owns it, and it does not depend on the modality of the
+//! repository that holds it. The documents of the dialect (the latest
+//! revision, the listing of the revisions, the snapshot of the files) live
+//! under `documents/conan/...`, because the upstream republishes them when
+//! it publishes a revision: they are metadata and not content.
+//!
+//! The proxy **never publishes**: `conan upload` against it is a 405. And
+//! the proxy **never runs a recipe**: the recipe revision, the `package_id`
+//! and the package revision are the ones the upstream declares, and the
+//! service checks that the bytes it holds are the ones of that very
+//! revision.
 //!
 //! Authentication is the hub's: the client requests a token with Basic at
 //! `/v2/users/authenticate`, and the hub verifies the password **as a
@@ -37,15 +54,17 @@ use chrono::{DateTime, Utc};
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
     AssetRecord, CatalogError, PackageCoordinates, Publication, RepositoryDescriptor,
-    RepositoryFormat,
+    RepositoryFormat, RepositoryMode, UpstreamConfig,
     conan::{self, RecipeRef, Route},
 };
 use serde_json::{Value, json};
+use sha2::Digest as _;
+use url::Url;
 
 use super::raw::{
     RawApiError, Resolved, apply_cache_headers, apply_common_headers, the_admission_error,
-    the_blob_error, the_content_store, the_context, the_decision, the_publication_error,
-    the_repository_in, the_resolved_asset, write_the_content,
+    the_blob_error, the_content_store, the_context, the_decision, the_proxy_asset_at,
+    the_publication_error, the_repository_in, the_resolved_asset, write_the_content,
 };
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
@@ -63,6 +82,13 @@ pub enum Failure {
 impl From<RawApiError> for Failure {
     fn from(error: RawApiError) -> Self {
         Self::Raw(error)
+    }
+}
+
+impl Failure {
+    /// A status and a reason of its own.
+    fn plain(status: StatusCode, reason: &str) -> Self {
+        Self::Plain(status, reason.to_string())
     }
 }
 
@@ -292,6 +318,12 @@ async fn read_route(
     head: bool,
     correlation: &str,
 ) -> Result<Response, Failure> {
+    // A proxy resolves against its upstream: the hosted listing is not
+    // consulted, because what the upstream holds is not what this
+    // repository holds.
+    if repository.mode == RepositoryMode::Proxy {
+        return read_proxy(state, context, repository, route, query, head, correlation).await;
+    }
     match route {
         Route::Search => {
             let records = assets_under(state, context, repository, "recipes/").await?;
@@ -614,7 +646,13 @@ async fn read_asset(
     } else {
         bytes.len()
     };
-    let mut response = body_response(StatusCode::OK, bytes, &etag, correlation);
+    let mut response = body_response(
+        StatusCode::OK,
+        bytes,
+        "application/octet-stream",
+        &etag,
+        correlation,
+    );
     apply_cache_headers(&mut response, &served);
     apply_common_headers(&mut response, &etag, correlation);
     if head && let Ok(value) = HeaderValue::from_str(&length.to_string()) {
@@ -623,18 +661,182 @@ async fn read_asset(
     Ok(response)
 }
 
-fn body_response(status: StatusCode, body: Vec<u8>, etag: &str, correlation: &str) -> Response {
+fn body_response(
+    status: StatusCode,
+    body: Vec<u8>,
+    content_type: &str,
+    etag: &str,
+    correlation: &str,
+) -> Response {
     let mut response = (status, Body::from(body)).into_response();
-    response.headers_mut().insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static("application/octet-stream"),
-    );
+    if let Ok(value) = HeaderValue::from_str(content_type) {
+        response.headers_mut().insert(header::CONTENT_TYPE, value);
+    }
     response.headers_mut().insert(
         header::HeaderName::from_static("x-content-type-options"),
         HeaderValue::from_static("nosniff"),
     );
     apply_common_headers(&mut response, etag, correlation);
     response
+}
+
+// ---------------------------------------------------------------------------
+// Proxy
+// ---------------------------------------------------------------------------
+
+/// The proxy read: the upstream's answer, kept and served as it is.
+///
+/// The route the client asked for is the route the upstream is asked
+/// for: the proxy does not translate the dialect, it forwards it. What
+/// comes back is what is served --the recipe revision, the
+/// `package_id`, the package revision and the manifests are the
+/// upstream's-- and the bytes of a file are kept under the path that
+/// names their revision, so that two revisions never share a byte.
+///
+/// The scope of the upstream's configuration is what says which assets
+/// may be requested at all: an asset outside the scope is not even
+/// asked for.
+async fn read_proxy(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    route: Route,
+    query: &str,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let upstream = UpstreamConfig::of(&repository.config)
+        .ok()
+        .flatten()
+        .ok_or_else(|| Failure::plain(StatusCode::BAD_GATEWAY, "the proxy is not configured"))?;
+    let (asset_path, url) = the_upstream_target(&upstream, &route, query)?;
+    // The client reads the documents as JSON and refuses anything else:
+    // the type is the one the dialect declares, not the one the upstream
+    // happened to answer with.
+    let content_type = if conan::is_content_path(&asset_path) {
+        "application/octet-stream"
+    } else {
+        "application/json"
+    };
+    let served = the_proxy_asset_at(
+        state,
+        context,
+        repository,
+        &asset_path,
+        Some(url),
+        Some(content_type),
+        correlation,
+    )
+    .await?;
+    // The trust gate: a proxy is a repository too, and its channel
+    // decides whether this digest may be served.
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &served.asset.digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
+    let etag = crate::raw::conditional::the_etag(&served.asset.digest);
+    let bytes = if head {
+        Vec::new()
+    } else {
+        let store = the_content_store(state)?;
+        store
+            .get(&served.asset.digest)
+            .await
+            .map_err(|error| the_blob_error(&error))?
+            .to_vec()
+    };
+    let length = if head {
+        served.asset.size_bytes as usize
+    } else {
+        bytes.len()
+    };
+    let mut response = body_response(StatusCode::OK, bytes, content_type, &etag, correlation);
+    apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+    apply_common_headers(&mut response, &etag, correlation);
+    if head && let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    Ok(response)
+}
+
+/// The asset path of a route and the URL the upstream is asked for.
+///
+/// The asset path is where the bytes are kept and the URL is what is
+/// requested: the two are different things, and the URL is always built
+/// from the base that the configuration declares.
+fn the_upstream_target(
+    upstream: &UpstreamConfig,
+    route: &Route,
+    query: &str,
+) -> Result<(String, Url), Failure> {
+    if let Route::Search = route {
+        let mut url = the_upstream_url(upstream, "v2/conans/search")?;
+        // The pattern travels in the query, and the query is the
+        // upstream's to read: it is forwarded as it came.
+        if !query.is_empty() {
+            url.set_query(Some(query));
+        }
+        return Ok((the_search_asset_path(query), url));
+    }
+    let asset_path = route.the_asset_path().ok_or_else(|| {
+        Failure::plain(
+            StatusCode::NOT_FOUND,
+            "this conan route has no asset of its own",
+        )
+    })?;
+    let path = route.the_upstream_path().ok_or_else(|| {
+        Failure::plain(
+            StatusCode::NOT_FOUND,
+            "this conan route has no path in the upstream",
+        )
+    })?;
+    Ok((asset_path, the_upstream_url(upstream, &path)?))
+}
+
+/// The URL of a path in the upstream.
+///
+/// The base is the one that the configuration declares and the path is
+/// the one that the grammar validated: the segments are pushed one by
+/// one, so that no path can change the host, the scheme or escape the
+/// base.
+fn the_upstream_url(upstream: &UpstreamConfig, path: &str) -> Result<Url, Failure> {
+    let mut url = upstream.base.clone();
+    {
+        let Ok(mut segments) = url.path_segments_mut() else {
+            return Err(Failure::plain(
+                StatusCode::BAD_GATEWAY,
+                "the upstream has no path to address",
+            ));
+        };
+        // The base ends in `/`: the last empty segment is removed so that
+        // the path does not generate a `//`.
+        segments.pop_if_empty();
+        for segment in path.split('/') {
+            if segment.is_empty() || segment == "." || segment == ".." {
+                return Err(Failure::plain(
+                    StatusCode::BAD_GATEWAY,
+                    "the path of the upstream is not clean",
+                ));
+            }
+            segments.push(segment);
+        }
+    }
+    Ok(url)
+}
+
+/// The asset path of a search.
+///
+/// The pattern is in the query and the query is not a path: the path
+/// names the pattern by its digest, so that two searches never share a
+/// document and the same search always does.
+fn the_search_asset_path(query: &str) -> String {
+    let digest = sha2::Sha256::digest(query.as_bytes());
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!("{}search/{hex}", conan::DOCUMENTS_PREFIX)
 }
 
 // ---------------------------------------------------------------------------

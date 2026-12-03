@@ -399,16 +399,43 @@ pipeline {
                 // HSP-314 F4 S2c-seed: las suites que sembraban el motor embebido,
                 // ahora sembradas por el catalogo real de Dgraph (tests/support/
                 // graph_profile.rs, graph_risk.rs). Hugging Face y formatos
-                // (siembra de repositorios y publicaciones), readiness con el alpha
+                // (siembra de repositorios y publicaciones), el dialecto APM
+                // alojado con protocolo y cliente nativo (HSP-371),
+                // readiness con el alpha
                 // cortado en caliente (HSP-237), marcas de las politicas IAM, las
                 // consultas de investigacion y la frescura del ledger, y los hechos
                 // de riesgo y el ciclo CVE sobre el ledger de deltas de Dgraph.
+                //
+                // Las modalidades nuevas de diciembre van aqui por la misma
+                // razon que el resto: cada una siembra su repositorio en el
+                // catalogo real de Dgraph y lo lee por el cliente real, asi que
+                // sin un alpha vivo no hay nada que certificar y la suite se
+                // saltaria a si misma.
                     sh(
                         measureCmd(
                             "integration (dgraph):seeded",
                             "execution",
                             "cargo test --workspace " + listOf(
                         "--test hsp218_hf_client",
+                        "--test hsp371_apm_hosted_it",
+                        // HSP-363: el grupo de Cargo con indice sparse compuesto
+                        // (el cliente `cargo` real, la precedencia de los
+                        // miembros y el 409 cuando discrepan).
+                        "--test hsp363_cargo_group_cli",
+                        // HSP-364: el repositorio clasico de Helm con el cliente
+                        // `helm` real (indice derivado, .prov y digest).
+                        "--test hsp364_helm_client",
+                        // HSP-365: el proxy clasico de Helm verificado (el
+                        // `helm` real resuelve contra el upstream y otra vez
+                        // desde la cache).
+                        "--test hsp365_helm_proxy",
+                        // HSP-367: el proxy de collections de Galaxy (la
+                        // redireccion firmada se sigue aqui y nunca se le
+                        // entrega al cliente).
+                        "--test hsp367_galaxy_proxy",
+                        // HSP-368: el proxy de modelos de Hugging Face (el
+                        // cliente `hf` real descarga y el proxy cachea).
+                        "--test hsp368_hf_proxy",
                         "--test hsp297_format_prefixes",
                         "--test hsp297_trusted_listings",
                         "--test hsp304_format_access",

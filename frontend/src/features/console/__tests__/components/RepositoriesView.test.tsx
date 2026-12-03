@@ -199,4 +199,32 @@ describe('RepositoriesView', () => {
       within(dialog).getByText('docker login localhost:3000')
     ).toBeInTheDocument();
   });
+
+  it('opens the capability explorer from its tab and returns to the repositories', async () => {
+    const user = userEvent.setup();
+    renderRepositoriesView();
+
+    expect(await screen.findByText('doc-maven')).toBeInTheDocument();
+    expect(
+      screen.getByRole('tab', { name: 'Repositories', selected: true })
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Capability explorer' }));
+
+    // The capabilities mock of this suite declares three formats without
+    // operations: the matrix derives 8 cells (3 + 3 + 2) from it.
+    expect(
+      await screen.findByRole('heading', { name: 'Capability explorer' })
+    ).toBeInTheDocument();
+    expect(screen.getByText('Showing 8 of 8 cells')).toBeInTheDocument();
+    expect(screen.getByTestId('capability-summary')).toHaveTextContent(
+      '8 cells: 8 served · 0 unavailable · 0 not supported'
+    );
+    expect(
+      screen.getByRole('tab', { name: 'Capability explorer', selected: true })
+    ).toBeInTheDocument();
+
+    await user.click(screen.getByRole('tab', { name: 'Repositories' }));
+    expect(await screen.findByText('doc-maven')).toBeInTheDocument();
+  });
 });

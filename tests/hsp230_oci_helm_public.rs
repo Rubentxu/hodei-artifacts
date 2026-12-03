@@ -43,7 +43,7 @@ const THE_TITLE: &str = "HSP-230 Public OCI & Helm OCI Verification Lab";
 
 const THE_DISCLAIMER: &[&str] = &[
     "- **Offline by default.** Default runs use a local mock OCI upstream and local CDN redirect server. Real public registry checks (`registry.k8s.io`, `ghcr.io`) are opt-in via `HODEI_LAB_REAL=1` and mark `NOT_RUN` without opt-in or upon external restriction.",
-    "- **Helm OCI over OCI profile.** `helm pull` traverses `RepositoryFormat::Oci` (proxy and group). `RepositoryFormat::Helm` remains `&[]` because classic Helm (`index.yaml`) has no adapter.",
+    "- **Helm OCI over OCI profile.** `helm pull` traverses `RepositoryFormat::Oci` (proxy and group). The classic Helm (`index.yaml`) hosted adapter lives in its own surface (`/helm/`, HSP-364) and does not touch the OCI cells this lab exercises.",
     "- **Native clients.** Executed with real `skopeo`, `podman --storage-driver=vfs`, and `helm` binaries in isolated temporary homes.",
 ];
 
@@ -1065,12 +1065,17 @@ fn ac2_helm_pull_oci_chart_through_proxy_and_group() {
         Scope::Product,
         Expectation::Succeeds,
         || {
-            // Confirm classic Helm (index.yaml) is NOT announced without an adapter.
+            // The classic Helm (index.yaml) hosted (HSP-364) and proxy (HSP-365)
+            // adapters exist on `/helm/`; Helm OCI keeps riding `oci`, whose
+            // proxy and group are the cells this lab exercises. The classic
+            // surface refuses group.
             assert!(
-                hodei_catalog::RepositoryFormat::Helm
-                    .serves_modes()
-                    .is_empty(),
-                "RepositoryFormat::Helm must stay &[] until a classic index.yaml adapter exists"
+                hodei_catalog::RepositoryFormat::Helm.serves_modes()
+                    == [
+                        hodei_catalog::RepositoryMode::Hosted,
+                        hodei_catalog::RepositoryMode::Proxy,
+                    ],
+                "RepositoryFormat::Helm serves hosted and proxy: group stays refused"
             );
 
             let deployment = Deployment::new();
