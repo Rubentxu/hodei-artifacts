@@ -13,15 +13,18 @@
 
 mod support;
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use base64::Engine as _;
-use sha2::{Digest, Sha512};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
 use support::{Curl, Deployment, FIRST_ACCOUNT};
 
 /// The catalog seeder.
@@ -30,22 +33,66 @@ fn the_catalog_can_be_seeded() {
     support::seed_if_asked();
 }
 
+/// The version `npm --version` prints, or why the client is unavailable.
+fn npm_version() -> Result<String, String> {
+    match Command::new("npm").arg("--version").output() {
+        Ok(output) if output.status.success() => Ok(String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string()),
+        Ok(output) => Err(format!("`npm --version` exited with {}", output.status)),
+        Err(error) => Err(format!("`npm` is not runnable: {error}")),
+    }
+}
+
 fn require_npm() {
-    let found = Command::new("npm")
-        .arg("--version")
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
     assert!(
-        found,
+        npm_version().is_ok(),
         "the npm CLI is not installed: the npm suite needs `npm` in the PATH"
     );
+}
+
+/// An accreditation whose client is absent is never a green: it is recorded
+/// as `NOT_RUN` and fails unless `HODEI_ALLOW_NOT_RUN=1` is set explicitly.
+fn require_npm_for_lab(case_id: &str, title: &str) {
+    if let Err(reason) = npm_version() {
+        let line = format!("NOT_RUN: {case_id}: {reason}");
+        support::lab::record_registry_lab(
+            support::lab::LabCase::new(case_id, title).not_run(&line),
+        );
+        println!("{line}");
+        assert!(
+            std::env::var("HODEI_ALLOW_NOT_RUN").as_deref() == Ok("1"),
+            "{line} (set HODEI_ALLOW_NOT_RUN=1 to accept the NOT_RUN)"
+        );
+    }
 }
 
 /// The result of a run of `npm`.
 struct Run {
     ok: bool,
     output: String,
+}
+
+/// Builds a `PATH` for child `npm` invocations whose `HOME` is isolated.
+///
+/// If a wrapper in `<host HOME>/.local/bin/npm` relies on `$HOME` to avoid
+/// re-invoking itself, overriding `HOME` would make it recurse. When another
+/// executable `npm` exists later in `PATH`, drop `<host HOME>/.local/bin`.
+fn isolated_npm_path() -> Option<std::ffi::OsString> {
+    let host_home = std::env::var_os("HOME")?;
+    let current_path = std::env::var_os("PATH")?;
+    let host_local_bin = PathBuf::from(host_home).join(".local/bin");
+    let entries: Vec<PathBuf> = std::env::split_paths(&current_path)
+        .filter(|dir| dir != &host_local_bin)
+        .collect();
+    if entries.iter().any(|dir| dir.join("npm").is_file()) {
+        std::env::join_paths(entries).ok()
+    } else {
+        None
+    }
 }
 
 /// An isolated `npm` client: its `HOME`, its cache and its `.npmrc`.
@@ -70,12 +117,19 @@ impl Client {
             ),
         )
         .expect("the npmrc is written");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&rc, std::fs::Permissions::from_mode(0o600))
+                .expect("the npmrc is private");
+        }
         Self { root, rc }
     }
 
     /// Runs `npm` in `dir` with this client's cache.
     fn run(&self, dir: &Path, args: &[&str]) -> Run {
-        let output = Command::new("npm")
+        let mut command = Command::new("npm");
+        command
             .arg("--userconfig")
             .arg(&self.rc)
             .arg("--globalconfig")
@@ -85,9 +139,11 @@ impl Client {
             .args(["--no-audit", "--no-fund", "--loglevel=warn"])
             .args(args)
             .env("HOME", self.root.join("home"))
-            .current_dir(dir)
-            .output()
-            .expect("npm runs");
+            .current_dir(dir);
+        if let Some(path) = isolated_npm_path() {
+            command.env("PATH", path);
+        }
+        let output = command.output().expect("npm runs");
         let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
         text.push_str(&String::from_utf8_lossy(&output.stderr));
         Run {
@@ -131,6 +187,56 @@ fn integrity_of(bytes: &[u8]) -> String {
         "sha512-{}",
         base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes))
     )
+}
+
+fn shasum_of(bytes: &[u8]) -> String {
+    Sha1::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn sha256_of(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Packs a package directory with the real `npm pack` and returns the tarball bytes.
+fn pack_tarball(root: &Path, source: &Path) -> Vec<u8> {
+    let dest = root.join(format!(
+        "pack-out-{}",
+        source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("pkg")
+    ));
+    std::fs::create_dir_all(&dest).expect("the pack destination directory");
+    let mut command = Command::new("npm");
+    command
+        .args(["pack", "--pack-destination"])
+        .arg(&dest)
+        .arg("--loglevel=error")
+        .env("HOME", root)
+        .current_dir(source);
+    if let Some(path) = isolated_npm_path() {
+        command.env("PATH", path);
+    }
+    let packed = command.output().expect("npm pack runs");
+    assert!(
+        packed.status.success(),
+        "npm pack failed:\n{}{}",
+        String::from_utf8_lossy(&packed.stdout),
+        String::from_utf8_lossy(&packed.stderr)
+    );
+    let filename = String::from_utf8_lossy(&packed.stdout)
+        .lines()
+        .rfind(|line| !line.trim().is_empty())
+        .expect("npm pack prints the archive filename")
+        .trim()
+        .to_string();
+    std::fs::read(dest.join(filename)).expect("the packed tarball")
 }
 
 #[test]
@@ -292,19 +398,55 @@ fn npm_publishes_installs_tags_deprecates_and_cannot_unpublish() {
     support::stop(&mut service);
 }
 
-/// A laboratory registry: serves what it is given and counts requests.
+/// A laboratory registry: serves what it is given, counts requests and can be blocked.
 struct Registry {
     port: u16,
     requests: Arc<AtomicUsize>,
+    asked: Arc<Mutex<HashMap<String, usize>>>,
+    saw_auth: Arc<AtomicBool>,
+    blocked: Arc<AtomicBool>,
 }
 
 impl Registry {
     fn total(&self) -> usize {
         self.requests.load(Ordering::SeqCst)
     }
+
+    fn asked_for(&self, path: &str) -> usize {
+        self.asked
+            .lock()
+            .expect("the registry counter")
+            .get(path)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    fn saw_any_auth(&self) -> bool {
+        self.saw_auth.load(Ordering::SeqCst)
+    }
+
+    /// Closes the upstream listener so the port refuses connections.
+    fn block(&self) {
+        self.blocked.store(true, Ordering::SeqCst);
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            let _ = TcpStream::connect(("127.0.0.1", self.port));
+            std::thread::sleep(Duration::from_millis(20));
+            if TcpStream::connect(("127.0.0.1", self.port)).is_err() {
+                return;
+            }
+        }
+        panic!("the upstream did not stop accepting connections");
+    }
 }
 
-fn serve(mut stream: TcpStream, files: &[(String, Vec<u8>)], counter: &AtomicUsize) {
+fn serve(
+    mut stream: TcpStream,
+    files: &[(String, Vec<u8>)],
+    counter: &AtomicUsize,
+    asked: &Mutex<HashMap<String, usize>>,
+    saw_auth: &AtomicBool,
+) {
     let mut request = Vec::new();
     let mut buffer = [0u8; 1024];
     while !request.windows(4).any(|window| window == b"\r\n\r\n") {
@@ -315,12 +457,24 @@ fn serve(mut stream: TcpStream, files: &[(String, Vec<u8>)], counter: &AtomicUsi
     }
     counter.fetch_add(1, Ordering::SeqCst);
     let text = String::from_utf8_lossy(&request).into_owned();
+    if text
+        .lines()
+        .skip(1)
+        .any(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+    {
+        saw_auth.store(true, Ordering::SeqCst);
+    }
     let path = text
         .lines()
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .unwrap_or("/")
         .to_string();
+    *asked
+        .lock()
+        .expect("the registry counter")
+        .entry(path.clone())
+        .or_default() += 1;
     let response = match files.iter().find(|(name, _)| *name == path) {
         Some((_, body)) => {
             let mut out = format!(
@@ -354,16 +508,7 @@ fn npm_installs_through_a_group_and_again_offline_from_the_cache() {
         "1.3.0",
         "module.exports = 'left-pad from upstream';\n",
     );
-    let packed = Command::new("npm")
-        .args(["pack", "--pack-destination"])
-        .arg(root)
-        .arg("--loglevel=error")
-        .env("HOME", root)
-        .current_dir(&source)
-        .output()
-        .expect("npm pack runs");
-    assert!(packed.status.success(), "npm pack failed");
-    let tarball = std::fs::read(root.join("left-pad-1.3.0.tgz")).expect("the packed tarball");
+    let tarball = pack_tarball(root, &source);
 
     // The upstream port is reserved so its URL can be written in the
     // packument before starting it.
@@ -465,18 +610,506 @@ fn npm_installs_through_a_group_and_again_offline_from_the_cache() {
     support::stop(&mut offline);
 }
 
-/// Like `Registry::start`, on an already chosen port.
+/// Starts the laboratory registry on an already chosen port.
 fn start_registry_on(port: u16, files: Vec<(String, Vec<u8>)>) -> Registry {
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("the upstream binds");
     let requests = Arc::new(AtomicUsize::new(0));
+    let asked = Arc::new(Mutex::new(HashMap::new()));
+    let saw_auth = Arc::new(AtomicBool::new(false));
+    let blocked = Arc::new(AtomicBool::new(false));
     let counter = Arc::clone(&requests);
+    let asked_ref = Arc::clone(&asked);
+    let auth_ref = Arc::clone(&saw_auth);
+    let blocked_ref = Arc::clone(&blocked);
     let files = Arc::new(files);
     std::thread::spawn(move || {
-        for stream in listener.incoming().flatten() {
+        loop {
+            if blocked_ref.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok((stream, _)) = listener.accept() else {
+                break;
+            };
+            if blocked_ref.load(Ordering::SeqCst) {
+                let _ = stream.shutdown(Shutdown::Both);
+                break;
+            }
             let files = Arc::clone(&files);
             let counter = Arc::clone(&counter);
-            std::thread::spawn(move || serve(stream, &files, &counter));
+            let asked_ref = Arc::clone(&asked_ref);
+            let auth_ref = Arc::clone(&auth_ref);
+            std::thread::spawn(move || serve(stream, &files, &counter, &asked_ref, &auth_ref));
         }
     });
-    Registry { port, requests }
+    Registry {
+        port,
+        requests,
+        asked,
+        saw_auth,
+        blocked,
+    }
+}
+
+/// Direct npm proxy accreditation with the real `npm` client: installs a scoped
+/// package with `dist.integrity` and `dist.shasum` exclusively through the direct
+/// proxy (no group), enforces auth, namespace reservation, native errors and
+/// read-only proxy semantics, and serves a second install from an empty client
+/// cache after the upstream port is closed.
+#[test]
+fn npm_installs_through_direct_proxy_and_its_cache_serves_when_upstream_is_blocked() {
+    const CASE: &str = "npm-direct-proxy-install-and-cache";
+    const TITLE: &str =
+        "npm instala por el proxy directo y la cache del proxy sirve con el upstream bloqueado";
+    require_npm_for_lab(CASE, TITLE);
+    support::lab::describe_registry_lab(
+        "npm proxy directo con cliente npm real — informe",
+        &[
+            "- **Ni upstream publico real.** El recorrido usa un upstream local de laboratorio y el cliente `npm` real del host; no se ha consultado `registry.npmjs.org`.",
+            "- **Solo lectura en el proxy.** El proxy directo rechaza escrituras cliente (`405`) y namespaces reservados (`403`).",
+        ],
+    );
+    let version = npm_version().expect("the npm version");
+
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    let source = root.join("proxy-widget-src");
+    package(
+        &source,
+        "@acme/proxy-widget",
+        "1.0.0",
+        "module.exports = 'scoped widget from direct proxy';\n",
+    );
+    let tarball = pack_tarball(root, &source);
+    let integrity = integrity_of(&tarball);
+    let shasum = shasum_of(&tarball);
+    let sha256 = sha256_of(&tarball);
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let upstream_port = probe.local_addr().expect("the address").port();
+    drop(probe);
+    let packument = serde_json::json!({
+        "name": "@acme/proxy-widget",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": { "1.0.0": {
+            "name": "@acme/proxy-widget",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dist": {
+                "tarball": format!(
+                    "http://127.0.0.1:{upstream_port}/@acme/proxy-widget/-/proxy-widget-1.0.0.tgz"
+                ),
+                "shasum": shasum,
+                "integrity": integrity,
+            },
+        } },
+    });
+    let registry = start_registry_on(
+        upstream_port,
+        vec![
+            (
+                "/@acme/proxy-widget".to_string(),
+                serde_json::to_vec(&packument).unwrap(),
+            ),
+            (
+                "/@acme/proxy-widget/-/proxy-widget-1.0.0.tgz".to_string(),
+                tarball.clone(),
+            ),
+        ],
+    );
+
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "npm-central",
+        "format": "npm",
+        "proxy": {
+            "upstream": {
+                "id": "central",
+                "url": format!("http://127.0.0.1:{}/", registry.port),
+                "scopes": ["/"],
+                "max_bytes": 1048576,
+            },
+        },
+        "namespaces": { "reserved": ["@internal"] },
+    })]);
+    let allowed = format!("127.0.0.1:{};private;http", registry.port);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let service_port = service.port;
+    let endpoint = format!("http://127.0.0.1:{service_port}/npm/npm-central/");
+
+    // Unauthenticated access to the direct proxy is rejected with 401 + Bearer challenge.
+    let anonymous = Curl::download(
+        service_port,
+        "/npm/npm-central/@acme%2fproxy-widget",
+        "",
+        None,
+    )
+    .run();
+    assert_eq!(anonymous.status, 401);
+    assert!(
+        anonymous
+            .header("www-authenticate")
+            .is_some_and(|value| value.starts_with("Bearer"))
+    );
+
+    // The packument served by the direct proxy preserves identity, integrity and shasum,
+    // rewrites dist.tarball to Hodei, and reports cache miss origin.
+    let packument_file = root.join("proxy-packument.json");
+    let packument_resp = Curl::download(
+        service_port,
+        "/npm/npm-central/@acme%2fproxy-widget",
+        &token,
+        Some(&packument_file),
+    )
+    .run();
+    assert_eq!(packument_resp.status, 200);
+    assert_eq!(
+        packument_resp.header("x-hodei-cache").as_deref(),
+        Some("miss")
+    );
+    let served_doc: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&packument_file).expect("the downloaded packument"))
+            .expect("the packument parses");
+    assert_eq!(served_doc["name"], "@acme/proxy-widget");
+    assert_eq!(served_doc["versions"]["1.0.0"]["version"], "1.0.0");
+    assert_eq!(
+        served_doc["versions"]["1.0.0"]["dist"]["tarball"],
+        format!("{endpoint}@acme/proxy-widget/-/proxy-widget-1.0.0.tgz")
+    );
+    assert_eq!(
+        served_doc["versions"]["1.0.0"]["dist"]["integrity"],
+        integrity
+    );
+    assert_eq!(served_doc["versions"]["1.0.0"]["dist"]["shasum"], shasum);
+
+    // First install through the direct proxy with an isolated empty client cache.
+    let online_client = Client::new(root, "proxy-online", service_port, "npm-central", &token);
+    let project_online = root.join("consumer-proxy-online");
+    consumer(&project_online);
+    let first = online_client.run(
+        &project_online,
+        &["install", "--ignore-scripts", "@acme/proxy-widget@1.0.0"],
+    );
+    assert!(
+        first.ok,
+        "npm install through direct proxy failed:\n{}",
+        first.output
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_online.join("node_modules/@acme/proxy-widget/index.js"))
+            .expect("the scoped package is installed"),
+        "module.exports = 'scoped widget from direct proxy';\n"
+    );
+    let lock_online: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(project_online.join("package-lock.json")).expect("the lockfile"),
+    )
+    .expect("the lockfile parses");
+    let pkg_entry = &lock_online["packages"]["node_modules/@acme/proxy-widget"];
+    assert_eq!(pkg_entry["version"], "1.0.0");
+    assert_eq!(
+        pkg_entry["resolved"],
+        format!("{endpoint}@acme/proxy-widget/-/proxy-widget-1.0.0.tgz")
+    );
+    assert_eq!(pkg_entry["integrity"], integrity);
+    assert_eq!(registry.asked_for("/@acme/proxy-widget"), 1);
+    assert_eq!(
+        registry.asked_for("/@acme/proxy-widget/-/proxy-widget-1.0.0.tgz"),
+        1
+    );
+    assert!(
+        !registry.saw_any_auth(),
+        "the client credential leaked to the upstream"
+    );
+
+    // Reserved namespace is refused with 403 and never touches the upstream.
+    let reserved = online_client.run(&project_online, &["view", "@internal/secret", "version"]);
+    assert!(!reserved.ok, "npm resolved a reserved namespace from proxy");
+    assert!(
+        reserved.output.contains("403") || reserved.output.contains("E403"),
+        "reserved namespace was not refused with 403:\n{}",
+        reserved.output
+    );
+    assert_eq!(registry.asked_for("/@internal/secret"), 0);
+
+    // Missing package surfaces npm's native 404 error.
+    let missing = online_client.run(
+        &project_online,
+        &["view", "no-such-direct-proxy-pkg", "version"],
+    );
+    assert!(!missing.ok, "npm found a package that does not exist");
+    assert!(
+        missing.output.contains("404") || missing.output.contains("E404"),
+        "missing package was not refused with 404:\n{}",
+        missing.output
+    );
+
+    // Client writes against the direct proxy are rejected with 405.
+    let write_pkg = root.join("client-write-src");
+    package(
+        &write_pkg,
+        "@acme/client-write",
+        "1.0.0",
+        "module.exports = 'must not publish to proxy';\n",
+    );
+    let publish_attempt = online_client.run(&write_pkg, &["publish", "--access", "public"]);
+    assert!(
+        !publish_attempt.ok,
+        "direct proxy accepted a client publication"
+    );
+    assert!(
+        publish_attempt.output.contains("405") || publish_attempt.output.contains("E405"),
+        "publish on direct proxy was not refused with 405:\n{}",
+        publish_attempt.output
+    );
+
+    // Block the upstream completely (the port stops accepting connections).
+    let requests_before_block = registry.total();
+    registry.block();
+
+    // Second install with a brand-new empty client cache succeeds from the proxy cache.
+    let cached_client = Client::new(root, "proxy-cached", service_port, "npm-central", &token);
+    let project_cached = root.join("consumer-proxy-cached");
+    consumer(&project_cached);
+    let second = cached_client.run(
+        &project_cached,
+        &["install", "--ignore-scripts", "@acme/proxy-widget@1.0.0"],
+    );
+    assert!(
+        second.ok,
+        "npm install from direct proxy cache with blocked upstream failed:\n{}",
+        second.output
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_cached.join("node_modules/@acme/proxy-widget/index.js"))
+            .expect("the cached scoped package is installed"),
+        "module.exports = 'scoped widget from direct proxy';\n"
+    );
+    let lock_cached: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(project_cached.join("package-lock.json")).expect("the cached lockfile"),
+    )
+    .expect("the cached lockfile parses");
+    assert_eq!(
+        lock_cached["packages"]["node_modules/@acme/proxy-widget"]["integrity"],
+        integrity
+    );
+    assert_eq!(
+        registry.total(),
+        requests_before_block,
+        "the upstream was contacted while blocked"
+    );
+
+    // Direct tarball fetch confirms cache hit header from the proxy.
+    let cached_tarball = root.join("cached-proxy-widget.tgz");
+    let hit = Curl::download(
+        service_port,
+        "/npm/npm-central/@acme/proxy-widget/-/proxy-widget-1.0.0.tgz",
+        &token,
+        Some(&cached_tarball),
+    )
+    .run();
+    assert_eq!(hit.status, 200);
+    assert_eq!(hit.header("x-hodei-cache").as_deref(), Some("hit"));
+    assert_eq!(
+        std::fs::read(&cached_tarball).expect("the cached tarball bytes"),
+        tarball
+    );
+
+    let shown = format!(
+        "npm ({version}) install --ignore-scripts --userconfig <isolated-0600-npmrc> \
+         --cache <empty-cache> @acme/proxy-widget@1.0.0 (registry={endpoint})"
+    );
+    println!("NPM_PROXY_VERSION: npm {version}");
+    println!("NPM_PROXY_ENDPOINT: {endpoint}");
+    println!("NPM_PROXY_COMMAND: {shown}");
+    println!("NPM_PROXY_INTEGRITY: {integrity}");
+    println!("NPM_PROXY_SHA256: {sha256}");
+    support::lab::record_registry_lab(
+        support::lab::LabCase::new(CASE, TITLE)
+            .command(&shown)
+            .origin(&endpoint)
+            .sha256(&sha256)
+            .passed(),
+    );
+
+    support::stop(&mut service);
+}
+
+/// Decisive negative test for direct npm proxy: when the upstream serves tarball
+/// bytes that do not match the packument's `dist.integrity` / `dist.shasum`,
+/// the proxy fails closed with 502 and `npm install` fails natively without
+/// installing the package.
+#[test]
+fn npm_fails_closed_when_direct_proxy_tarball_is_tampered() {
+    const CASE: &str = "npm-direct-proxy-fails-closed-on-tampered-tarball";
+    const TITLE: &str = "npm falla cerrado cuando el tarball del proxy directo esta manipulado";
+    require_npm_for_lab(CASE, TITLE);
+    support::lab::describe_registry_lab(
+        "npm proxy directo con cliente npm real — informe",
+        &[
+            "- **Ni upstream publico real.** El recorrido usa un upstream local de laboratorio y el cliente `npm` real del host; no se ha consultado `registry.npmjs.org`.",
+            "- **Solo lectura en el proxy.** El proxy directo rechaza escrituras cliente (`405`) y namespaces reservados (`403`).",
+        ],
+    );
+    let version = npm_version().expect("the npm version");
+
+    let deployment = Deployment::new();
+    let root = deployment.directory.path();
+
+    let source = root.join("tampered-widget-src");
+    package(
+        &source,
+        "@acme/tampered-widget",
+        "1.0.0",
+        "module.exports = 'authentic widget';\n",
+    );
+    let genuine = pack_tarball(root, &source);
+    let integrity = integrity_of(&genuine);
+    let shasum = shasum_of(&genuine);
+    let sha256 = sha256_of(&genuine);
+
+    // Mutate the tarball bytes served by the upstream while keeping the genuine
+    // integrity and shasum in the packument.
+    let mut tampered = genuine.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    assert_ne!(integrity_of(&tampered), integrity);
+    assert_ne!(shasum_of(&tampered), shasum);
+
+    let probe = TcpListener::bind("127.0.0.1:0").expect("a port");
+    let upstream_port = probe.local_addr().expect("the address").port();
+    drop(probe);
+    let packument = serde_json::json!({
+        "name": "@acme/tampered-widget",
+        "dist-tags": { "latest": "1.0.0" },
+        "versions": { "1.0.0": {
+            "name": "@acme/tampered-widget",
+            "version": "1.0.0",
+            "main": "index.js",
+            "dist": {
+                "tarball": format!(
+                    "http://127.0.0.1:{upstream_port}/@acme/tampered-widget/-/tampered-widget-1.0.0.tgz"
+                ),
+                "shasum": shasum,
+                "integrity": integrity,
+            },
+        } },
+    });
+    let registry = start_registry_on(
+        upstream_port,
+        vec![
+            (
+                "/@acme/tampered-widget".to_string(),
+                serde_json::to_vec(&packument).unwrap(),
+            ),
+            (
+                "/@acme/tampered-widget/-/tampered-widget-1.0.0.tgz".to_string(),
+                tampered,
+            ),
+        ],
+    );
+
+    deployment.seed_npm_proxies(&[(
+        "npm-central",
+        serde_json::json!({
+            "upstream": {
+                "id": "central",
+                "url": format!("http://127.0.0.1:{}/", registry.port),
+                "scopes": ["/"],
+                "max_bytes": 1048576,
+            },
+        }),
+    )]);
+    let allowed = format!("127.0.0.1:{};private;http", registry.port);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let service_port = service.port;
+    let endpoint = format!("http://127.0.0.1:{service_port}/npm/npm-central/");
+
+    // Real npm install must fail natively without installing the tampered package.
+    let client = Client::new(root, "proxy-tampered", service_port, "npm-central", &token);
+    let project = root.join("consumer-proxy-tampered");
+    consumer(&project);
+    let failed = client.run(
+        &project,
+        &["install", "--ignore-scripts", "@acme/tampered-widget@1.0.0"],
+    );
+    assert!(
+        !failed.ok,
+        "npm installed a tampered tarball through the direct proxy:\n{}",
+        failed.output
+    );
+    assert!(
+        !project.join("node_modules/@acme/tampered-widget").exists(),
+        "tampered package was unpacked into node_modules"
+    );
+    assert!(
+        failed.output.contains("502") || failed.output.contains("E502"),
+        "expected native 502 error from fail-closed proxy, got:\n{}",
+        failed.output
+    );
+
+    // Direct HTTP GET and HEAD confirm the proxy itself fails closed with 502 JSON.
+    let refused_body_file = root.join("tampered-502.json");
+    let refused_get = Curl::download(
+        service_port,
+        "/npm/npm-central/@acme/tampered-widget/-/tampered-widget-1.0.0.tgz",
+        &token,
+        Some(&refused_body_file),
+    )
+    .run();
+    assert_eq!(
+        refused_get.status,
+        502,
+        "proxy served tampered tarball on GET: {}",
+        String::from_utf8_lossy(&refused_get.body)
+    );
+    let body_json: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(&refused_body_file).expect("the 502 response body file"),
+    )
+    .expect("502 error body is JSON");
+    assert!(
+        body_json["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("integrity") || msg.contains("shasum")),
+        "unexpected error body: {body_json}"
+    );
+
+    let refused_head = Curl::call_with_headers(
+        service_port,
+        "HEAD",
+        "/npm/npm-central/@acme/tampered-widget/-/tampered-widget-1.0.0.tgz",
+        &token,
+        None,
+        &[],
+        None,
+    )
+    .run();
+    assert_eq!(
+        refused_head.status, 502,
+        "proxy returned non-502 on HEAD for tampered tarball"
+    );
+
+    let shown = format!(
+        "npm ({version}) install --ignore-scripts --userconfig <isolated-0600-npmrc> \
+         --cache <empty-cache> @acme/tampered-widget@1.0.0 (registry={endpoint})"
+    );
+    let excerpt: String = failed
+        .output
+        .lines()
+        .filter(|line| {
+            line.contains("npm error") || line.contains("502") || line.contains("integrity")
+        })
+        .take(6)
+        .collect::<Vec<_>>()
+        .join("\n");
+    println!("NPM_PROXY_TAMPERED_ERROR:\n{excerpt}");
+    support::lab::record_registry_lab(
+        support::lab::LabCase::new(CASE, TITLE)
+            .command(&shown)
+            .origin(&endpoint)
+            .sha256(&sha256)
+            .refused(excerpt),
+    );
+
+    support::stop(&mut service);
 }

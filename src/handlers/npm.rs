@@ -40,13 +40,13 @@ use base64::Engine as _;
 use futures_util::StreamExt;
 use hodei_authz::VerifiedContext;
 use hodei_catalog::{
-    PackageCoordinates, RepositoryDescriptor, RepositoryFormat,
+    PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
     npm::{self, NpmConfig, NpmError, PackageName, Route},
 };
 use hodei_evidence::domain::content::ContentDigest;
 use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value, json};
-use sha2::{Digest, Sha512};
+use sha2::{Digest, Sha256, Sha384, Sha512};
 
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
@@ -62,7 +62,7 @@ use crate::resolution::{
     ResolutionError as RawApiError, ResolvedAsset, WrittenContent, apply_common_headers,
     apply_origin_headers, authorize_repository, hex_of, resolve_asset, the_admission_error,
     the_blob_error, the_content_store, the_context, the_current_asset, the_decision,
-    the_repository_in, write_content,
+    the_proxy_asset, the_repository_in, write_content,
 };
 use crate::upload_budget::{UploadBudget, UploadBudgetRefusal, UploadLease};
 
@@ -436,6 +436,21 @@ async fn read(
         .await
         .map_err(the_admission_error)?;
 
+    let store = the_content_store(state)?;
+    // A proxied tarball must match the integrity/shasum declared by the
+    // upstream packument before serving a 200 or 304 (including HEAD).
+    let verified_tarball = match route {
+        Route::Tarball { name, file } if backing.mode == RepositoryMode::Proxy => {
+            let bytes = store
+                .get(&asset.digest)
+                .await
+                .map_err(|error| the_blob_error(&error))?;
+            verify_proxy_tarball(state, context, &backing, name, file, &bytes, correlation).await?;
+            Some(bytes)
+        }
+        _ => None,
+    };
+
     let etag = conditional::the_etag(&digest);
     match conditional::the_read_condition(
         conditional::the_if_match(headers).as_deref(),
@@ -452,7 +467,6 @@ async fn read(
         conditional::ReadOutcome::Serve => {}
     }
 
-    let store = the_content_store(state)?;
     let (body, content_type, length) = match route {
         Route::Tarball { .. } => {
             if head {
@@ -462,10 +476,13 @@ async fn read(
                     asset.size_bytes as usize,
                 )
             } else {
-                let bytes = store
-                    .get(&asset.digest)
-                    .await
-                    .map_err(|error| the_blob_error(&error))?;
+                let bytes = match verified_tarball {
+                    Some(bytes) => bytes,
+                    None => store
+                        .get(&asset.digest)
+                        .await
+                        .map_err(|error| the_blob_error(&error))?,
+                };
                 let length = bytes.len();
                 (bytes.to_vec(), "application/octet-stream", length)
             }
@@ -481,6 +498,15 @@ async fn read(
                     "the stored packument is not a valid document",
                 )
             })?;
+            let expected_name = match route {
+                Route::Packument { name }
+                | Route::DistTags { name }
+                | Route::DistTag { name, .. } => name,
+                _ => return Err(RawApiError::NotFound.into()),
+            };
+            if backing.mode == RepositoryMode::Proxy {
+                verify_proxy_packument_name(&packument, expected_name)?;
+            }
             let document = match route {
                 Route::DistTags { .. } => npm::dist_tags(&packument),
                 Route::DistTag { tag, .. } => {
@@ -493,14 +519,15 @@ async fn read(
                         .cloned()
                         .ok_or(Failure::plain(StatusCode::NOT_FOUND, "no such dist-tag"))?
                 }
-                _ => {
-                    let name = match route {
-                        Route::Packument { name } => name.full(),
-                        _ => return Err(RawApiError::NotFound.into()),
-                    };
-                    npm::rewrite_tarballs(&mut packument, name, &the_base(origin, &requested)?);
+                Route::Packument { name } => {
+                    npm::rewrite_tarballs(
+                        &mut packument,
+                        name.full(),
+                        &the_base(origin, &requested)?,
+                    );
                     Value::Object(packument)
                 }
+                _ => return Err(RawApiError::NotFound.into()),
             };
             let serialized = serde_json::to_vec(&document).map_err(|_| RawApiError::Internal)?;
             let length = serialized.len();
@@ -527,6 +554,127 @@ async fn read(
         response.headers_mut().insert(header::CONTENT_LENGTH, value);
     }
     Ok(response)
+}
+
+/// Ensures a proxied packument declares the same package identity that was requested.
+fn verify_proxy_packument_name(
+    packument: &Map<String, Value>,
+    expected: &PackageName,
+) -> Result<(), Failure> {
+    if let Some(declared) = packument.get("name").and_then(Value::as_str)
+        && declared != expected.full()
+    {
+        return Err(RawApiError::BadGateway(
+            "the upstream packument name does not match the requested package",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Verifies a proxied tarball against the `dist.integrity` and `dist.shasum`
+/// declared in its upstream packument, failing closed on any mismatch or absence.
+async fn verify_proxy_tarball(
+    state: &AppState,
+    context: &VerifiedContext,
+    backing: &RepositoryDescriptor,
+    name: &PackageName,
+    file: &str,
+    bytes: &[u8],
+    correlation: &str,
+) -> Result<(), Failure> {
+    let served = the_proxy_asset(state, context, backing, name.full(), correlation).await?;
+    let store = the_content_store(state)?;
+    let packument_bytes = store
+        .get(&served.asset.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?;
+    let packument = npm::parse_packument(&packument_bytes).map_err(|_| {
+        Failure::plain(
+            StatusCode::BAD_GATEWAY,
+            "the stored packument is not a valid document",
+        )
+    })?;
+    verify_proxy_packument_name(&packument, name)?;
+    let dist = find_tarball_dist(&packument, name, file).ok_or(RawApiError::NotFound)?;
+    verify_tarball_dist(dist, bytes)
+}
+
+/// Locates the `dist` metadata entry in a packument matching `file`.
+fn find_tarball_dist<'a>(
+    packument: &'a Map<String, Value>,
+    name: &PackageName,
+    file: &str,
+) -> Option<&'a Map<String, Value>> {
+    let versions = packument.get("versions").and_then(Value::as_object)?;
+    for (version, entry) in versions {
+        let Some(dist) = entry.get("dist").and_then(Value::as_object) else {
+            continue;
+        };
+        let declared_file = dist
+            .get("tarball")
+            .and_then(Value::as_str)
+            .and_then(|url| url.rsplit('/').next());
+        if declared_file == Some(file) || name.tarball_file(version) == file {
+            return Some(dist);
+        }
+    }
+    None
+}
+
+/// Verifies tarball bytes against a version's `dist.integrity` (SRI) and `dist.shasum`.
+fn verify_tarball_dist(dist: &Map<String, Value>, bytes: &[u8]) -> Result<(), Failure> {
+    let integrity = dist.get("integrity").and_then(Value::as_str);
+    let shasum = dist.get("shasum").and_then(Value::as_str);
+    if integrity.is_none() && shasum.is_none() {
+        return Err(RawApiError::BadGateway(
+            "the upstream packument does not declare a tarball checksum",
+        )
+        .into());
+    }
+    if let Some(integrity) = integrity
+        && !verify_sri(integrity, bytes)
+    {
+        return Err(RawApiError::BadGateway(
+            "the tarball does not match the integrity the packument declared",
+        )
+        .into());
+    }
+    if let Some(shasum) = shasum {
+        let actual = hex_of(&sha1::Sha1::digest(bytes));
+        if !shasum.eq_ignore_ascii_case(&actual) {
+            return Err(RawApiError::BadGateway(
+                "the tarball does not match the shasum the packument declared",
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// Verifies a Subresource Integrity (`<alg>-<base64>`) value against `bytes`.
+fn verify_sri(integrity: &str, bytes: &[u8]) -> bool {
+    let mut verified_any = false;
+    for token in integrity.split_whitespace() {
+        let Some((alg, expected_b64)) = token.split_once('-') else {
+            return false;
+        };
+        if expected_b64.is_empty() {
+            return false;
+        }
+        let actual_b64 = match alg.to_ascii_lowercase().as_str() {
+            "sha512" => base64::engine::general_purpose::STANDARD.encode(Sha512::digest(bytes)),
+            "sha384" => base64::engine::general_purpose::STANDARD.encode(Sha384::digest(bytes)),
+            "sha256" => base64::engine::general_purpose::STANDARD.encode(Sha256::digest(bytes)),
+            "sha1" => base64::engine::general_purpose::STANDARD.encode(sha1::Sha1::digest(bytes)),
+            _ => return false,
+        };
+        if actual_b64 != expected_b64 {
+            return false;
+        }
+        verified_any = true;
+    }
+    verified_any
 }
 
 // ---------------------------------------------------------------------------
