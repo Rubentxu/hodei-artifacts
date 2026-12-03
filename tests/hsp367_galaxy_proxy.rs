@@ -263,6 +263,28 @@ fn start_lab(artifact: &[u8], digest: &str) -> Lab {
 }
 
 fn start_lab_with_signed_metadata(artifact: &[u8], digest: &str, signed_metadata: bool) -> Lab {
+    start_lab_with_metadata(
+        artifact,
+        digest,
+        signed_metadata,
+        json!({ "dependencies": {}, "tags": [] }),
+        json!([{ "signature": "the signature of the collection" }]),
+    )
+}
+
+/// Starts the lab with the metadata and the signatures that the upstream
+/// declares in the document of the version.
+///
+/// They are a parameter because they are what la frontera de la promesa
+/// mide: the opaque subtrees of the upstream are kept as they are, and
+/// what they say is not verified.
+fn start_lab_with_metadata(
+    artifact: &[u8],
+    digest: &str,
+    signed_metadata: bool,
+    metadata: Value,
+    signatures: Value,
+) -> Lab {
     let served = artifact.to_vec();
     let digest = digest.to_string();
     let storage = Server::start(move |request| {
@@ -325,8 +347,8 @@ fn start_lab_with_signed_metadata(artifact: &[u8], digest: &str, signed_metadata
                         "sha256": digest,
                         "size": size,
                     },
-                    "metadata": { "dependencies": {}, "tags": [] },
-                    "signatures": [{ "signature": "the signature of the collection" }],
+                    "metadata": metadata,
+                    "signatures": signatures,
                 }),
             ),
             // The artifact is delivered through a signed redirection, the
@@ -670,6 +692,87 @@ fn signed_metadata_never_persists_credentials() {
             .windows(SECRET.len())
             .any(|part| part == SECRET)
     );
+    support::stop(&mut service);
+}
+
+#[test]
+fn the_opaque_texts_of_the_upstream_are_kept_as_the_upstream_wrote_them() {
+    /// A secret that the upstream hides in a tag, and not in the URL
+    /// temporal.
+    ///
+    /// It is what the frontera de la promesa is: the sanitization is of
+    /// **fields**, not of values. A tag is a field of the allowlist, so
+    /// its text is kept as it is, and the proxy does not certify what it
+    /// says.
+    const IN_A_TAG: &str = "SECRET-IN-THE-TAG";
+
+    let artifact = b"the bytes of the collection artifact".to_vec();
+    let digest = the_digest(&artifact);
+    let lab = start_lab_with_metadata(
+        &artifact,
+        &digest,
+        false,
+        json!({
+            "dependencies": { "acme.other": ">=1.0.0" },
+            "tags": ["stable", IN_A_TAG],
+        }),
+        json!([{ "signature": "the signature of the collection" }]),
+    );
+
+    let deployment = Deployment::new();
+    deployment.seed_repositories(&[json!({
+        "key": "galaxy-proxy",
+        "format": "galaxy",
+        "proxy": the_proxy_config(lab.galaxy.port, true, false),
+    })]);
+    let token = support::token(FIRST_ACCOUNT, "alice");
+    let allowed = the_allowed_hosts(&[lab.galaxy.port, lab.storage.port]);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+
+    // What the client reads is the document of the version, and the
+    // opaque texts of the upstream are there, **as they were written**.
+    let answer = get(
+        service.port,
+        &format!("{COLLECTION}/versions/1.0.0/"),
+        &token,
+    );
+    assert_eq!(answer.status, 200);
+    let document = the_document(&answer);
+    assert_eq!(
+        document["metadata"]["tags"][1],
+        json!(IN_A_TAG),
+        "the text of a tag is kept as the upstream wrote it"
+    );
+    assert_eq!(
+        document["metadata"]["dependencies"]["acme.other"],
+        json!(">=1.0.0"),
+        "the text of a dependency is kept as the upstream wrote it"
+    );
+    assert_eq!(
+        document["signatures"][0]["signature"],
+        json!("the signature of the collection"),
+        "the text of a signature is kept as the upstream wrote it"
+    );
+
+    // And it is what is **persisted**: the store holds the text of the
+    // tag, because the allowlist is of fields and not of values. The
+    // proxy does not certify what that text says.
+    fn contains(path: &Path, needle: &[u8]) -> bool {
+        if path.is_dir() {
+            return std::fs::read_dir(path)
+                .expect("CAS directory")
+                .any(|entry| contains(&entry.expect("CAS entry").path(), needle));
+        }
+        std::fs::read(path)
+            .expect("CAS file")
+            .windows(needle.len())
+            .any(|part| part == needle)
+    }
+    assert!(
+        contains(Path::new(&deployment.cas), IN_A_TAG.as_bytes()),
+        "the opaque text of the upstream is what is kept: the allowlist is of fields"
+    );
+
     support::stop(&mut service);
 }
 
