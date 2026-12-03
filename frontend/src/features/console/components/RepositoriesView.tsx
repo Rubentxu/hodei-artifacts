@@ -10,6 +10,11 @@
  * The format, the modality and the channel are shown next to the name,
  * because they are what decides how the repository behaves and what it
  * serves.
+ *
+ * Next to the repositories, the capability explorer shows the complete
+ * coverage matrix the deployment reports. Both sections are tabs of the
+ * same view, each announced with its role so the switch is legible
+ * without seeing the page.
  */
 
 import { useState } from 'react';
@@ -28,10 +33,19 @@ import type {
   ServeChannel,
 } from '../api/types';
 import { useRepositories } from '../hooks/useConsole';
+import { CapabilityExplorer } from './CapabilityExplorer';
 import { ClientConnectDialog } from './ClientConnectDialog';
 import { FailureNotice } from './FailureNotice';
 import { formatLabel } from './formatLabels';
 import { RepositoryCreateDialog } from './RepositoryCreateDialog';
+
+/** The sections of the view, and the tab each one answers to. */
+type ConsoleSection = 'repositories' | 'capabilities';
+
+const SECTION_TABS: Array<{ id: ConsoleSection; label: string }> = [
+  { id: 'repositories', label: 'Repositories' },
+  { id: 'capabilities', label: 'Capability explorer' },
+];
 
 /** The label of a modality, as the console names it. */
 const MODE_LABELS: Record<RepositoryMode, string> = {
@@ -53,6 +67,58 @@ const CHANNEL_VARIANT: Record<ServeChannel, 'info' | 'success'> = {
 };
 
 export const RepositoriesView = () => {
+  const [section, setSection] = useState<ConsoleSection>('repositories');
+
+  return (
+    <div className="flex flex-col gap-6">
+      <div
+        role="tablist"
+        aria-label="Repository console sections"
+        className="flex gap-1 border-b border-gray-200"
+      >
+        {SECTION_TABS.map(tab => (
+          <button
+            key={tab.id}
+            type="button"
+            role="tab"
+            id={`console-tab-${tab.id}`}
+            aria-selected={section === tab.id}
+            aria-controls={`console-panel-${tab.id}`}
+            onClick={() => setSection(tab.id)}
+            className={`-mb-px rounded-t-md border border-b-0 px-4 py-2 text-sm font-medium transition-colors ${
+              section === tab.id
+                ? 'border-gray-200 bg-white text-blue-700'
+                : 'border-transparent text-gray-600 hover:text-gray-900'
+            }`}
+          >
+            {tab.label}
+          </button>
+        ))}
+      </div>
+
+      {section === 'repositories' ? (
+        <div
+          role="tabpanel"
+          id="console-panel-repositories"
+          aria-labelledby="console-tab-repositories"
+        >
+          <RepositoriesPanel />
+        </div>
+      ) : (
+        <div
+          role="tabpanel"
+          id="console-panel-capabilities"
+          aria-labelledby="console-tab-capabilities"
+        >
+          <CapabilityExplorer />
+        </div>
+      )}
+    </div>
+  );
+};
+
+/** The repositories of the account, with the creation and the connection. */
+const RepositoriesPanel = () => {
   const repositories = useRepositories();
   const [creating, setCreating] = useState(false);
   const [selectedForConnect, setSelectedForConnect] =

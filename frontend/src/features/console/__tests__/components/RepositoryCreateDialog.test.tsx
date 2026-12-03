@@ -372,7 +372,8 @@ describe('RepositoryCreateDialog', () => {
                   served: false,
                   accreditation: 'native_client',
                   accredited_with_native_client: true,
-                  unavailable_reason: 'group backend is disabled in this deployment',
+                  unavailable_reason:
+                    'group backend is disabled in this deployment',
                 },
               ],
             },
@@ -396,7 +397,9 @@ describe('RepositoryCreateDialog', () => {
 
     // Only served modes (`hosted` and `proxy`) are selectable radios; `group` is excluded and explained.
     expect(screen.getAllByRole('radio')).toHaveLength(2);
-    expect(screen.queryByRole('radio', { name: /Group/ })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('radio', { name: /Group/ })
+    ).not.toBeInTheDocument();
     expect(
       screen.getByText(/group backend is disabled in this deployment/)
     ).toBeInTheDocument();
@@ -539,5 +542,30 @@ describe('RepositoryCreateDialog', () => {
     );
     expect(screen.getByRole('button', { name: 'Create' })).toBeDisabled();
     expect(onCreate).not.toHaveBeenCalled();
+  });
+
+  it('preselects the format and modality a capability cell asks for', async () => {
+    render(
+      <RepositoryCreateDialog
+        open
+        onClose={() => {}}
+        initialSelection={{ format: 'npm', mode: 'proxy' }}
+      />
+    );
+
+    await screen.findByRole('option', { name: 'npm' });
+    expect(screen.getByRole('combobox')).toHaveValue('npm');
+    expect(screen.getByRole('radio', { name: /Proxy/ })).toBeChecked();
+    expect(screen.getByRole('radio', { name: /Hosted/ })).not.toBeChecked();
+  });
+
+  it('opens unchanged when no initial selection is asked for', async () => {
+    render(<RepositoryCreateDialog open onClose={() => {}} />);
+
+    await screen.findByRole('option', { name: 'Raw' });
+    expect(screen.getByRole('combobox')).toHaveValue('');
+    expect(
+      screen.queryByRole('radio', { checked: true })
+    ).not.toBeInTheDocument();
   });
 });

@@ -15,7 +15,7 @@
  * upstream of a proxy, the members of a group.
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 
 import { Button } from '@/components/ui/Button';
 import { Input } from '@/components/ui/Input';
@@ -30,17 +30,28 @@ import {
 import { Spinner } from '@/components/ui/Spinner';
 
 import { failureOf } from '../api/errors';
-import type {
-  DeploymentFeatureCapability,
-  ModeCapability,
-} from '../api/types';
+import type { DeploymentFeatureCapability, ModeCapability } from '../api/types';
 import { useCapabilities, useCreateRepository } from '../hooks/useConsole';
 import { FailureNotice } from './FailureNotice';
 import { formatLabel } from './formatLabels';
 
+/**
+ * A format and modality to preselect when the dialog opens.
+ *
+ * The selection is only a starting point: the dialog keeps offering
+ * what the capabilities endpoint serves, and a preselection the
+ * deployment does not serve simply does not stick.
+ */
+export interface RepositoryInitialSelection {
+  format?: string;
+  mode?: string;
+}
+
 export interface RepositoryCreateDialogProps {
   open: boolean;
   onClose: () => void;
+  /** Optional format and modality preselected when the dialog opens. */
+  initialSelection?: RepositoryInitialSelection | null;
 }
 
 /** The label of a modality, as the console names it. */
@@ -69,6 +80,7 @@ const theUpstreamId = (name: string): string =>
 export const RepositoryCreateDialog = ({
   open,
   onClose,
+  initialSelection,
 }: RepositoryCreateDialogProps) => {
   const capabilities = useCapabilities(open);
   const create = useCreateRepository();
@@ -85,6 +97,17 @@ export const RepositoryCreateDialog = ({
   const creationBlocked = creationFeature?.available === false;
   const trustedChannelFeature = deployment?.trusted_channel;
   const trustedChannelAvailable = trustedChannelFeature?.available !== false;
+
+  // The preselection applies while the dialog is open, and only when the
+  // caller asked for one: without it the dialog opens exactly as before.
+  const initialFormat = open ? initialSelection?.format : undefined;
+  const initialMode = open ? initialSelection?.mode : undefined;
+  useEffect(() => {
+    if (initialFormat) {
+      setFormat(initialFormat);
+      setMode(initialMode ?? '');
+    }
+  }, [initialFormat, initialMode]);
 
   const formats = useMemo(
     () => capabilities.data?.formats ?? [],
@@ -109,9 +132,7 @@ export const RepositoryCreateDialog = ({
   }, [theFormat, operations]);
   const unavailableOperations = useMemo(
     () =>
-      operations.filter(
-        operation => operation.declarable && !operation.served
-      ),
+      operations.filter(operation => operation.declarable && !operation.served),
     [operations]
   );
   const operationByMode = useMemo(() => {
@@ -389,11 +410,13 @@ export const RepositoryCreateDialog = ({
                     />
                     Serve only what has a live concession
                   </label>
-                  {!trustedChannelAvailable && trustedChannelFeature?.reason && (
-                    <p className="text-xs text-amber-800">
-                      Trusted channel unavailable: {trustedChannelFeature.reason}
-                    </p>
-                  )}
+                  {!trustedChannelAvailable &&
+                    trustedChannelFeature?.reason && (
+                      <p className="text-xs text-amber-800">
+                        Trusted channel unavailable:{' '}
+                        {trustedChannelFeature.reason}
+                      </p>
+                    )}
                 </div>
               )}
 
