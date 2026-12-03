@@ -67,7 +67,7 @@ Derivada de [`RepositoryFormat::served()`](crates/hodei-catalog/src/model.rs), [
 | `maven2` | Sí | Sí | Sí | `/repository/{repo}/...` |
 | `npm` | Sí | Sí | Sí | `/npm/{repo}/...` |
 | `pypi` | Sí | Sí | Sí | `/pypi/{repo}/...` |
-| `cargo` | Sí | No | No | `/cargo/{repo}/...` |
+| `cargo` | Sí | No | Sí | `/cargo/{repo}/...` |
 | `go` | Sí | Sí | Sí | `/go/{repo}/...` |
 | `nuget` | Sí | Sí | No | `/nuget/{repo}/...` |
 | `apt` | Sí | No | No | `/apt/{repo}/...` |

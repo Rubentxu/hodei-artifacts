@@ -29,7 +29,7 @@ expone en tiempo de ejecución en `GET /api/v1/capabilities`:
 | `maven2` | Sí | Sí | Sí | `/repository/{repo}/...` | Releases inmutables; snapshots reemplazables |
 | `npm` | Sí | Sí | Sí | `/npm/{repo}/...` | `unpublish` rechazado; `integrity` SRI verificado |
 | `pypi` | Sí | Sí | Sí | `/pypi/{repo}/...` | PEP 503/691/592; límite `max_body_size` + 256 KiB |
-| `cargo` | Sí | No | No | `/cargo/{repo}/...` | Sparse registry (`config.json`); `proxy`/`group` rechazados |
+| `cargo` | Sí | No | Sí | `/cargo/{repo}/...` | Sparse registry (`config.json`); el proxy directo está rechazado |
 | `go` | Sí | Sí | Sí | `/go/{repo}/...` | Grupo resuelve versión completa desde un único miembro |
 | `nuget` | Sí | Sí | No | `/nuget/{repo}/...` | NuGet v3; `group` rechazado en dialecto NuGet |
 | `apt` | Sí | Sí | Sí | `/apt/{repo}/...` | `InRelease`/`Release` + `Release.gpg` + `by-hash` y `/key.asc` (`hosted`/`group`); proxy verificado con clave OpenPGP anclada |
@@ -265,12 +265,14 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### Cargo (`cargo`)
 
-- **Estado:** `NOT_RUN` (acreditado en workspace por `hsp119_cargo_e2e` y `hsp119_cargo_cli`)
+- **Estado:** Cargo Group se probó con el cliente real en `hsp363_cargo_group_cli` (19/19 tests); la integración y aceptación en el destino autorizado siguen pendientes.
 - **Versión de cliente:** `cargo` `1.80+` (sparse registry protocol)
-- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (`proxy` y `group` rechazados hoy en `serves_modes()` hasta HSP-156)
+- **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` se aplican a los miembros `proxy`; el proxy Cargo directo no se sirve. `group` permite componer miembros `hosted` y `proxy` detrás de un único sparse registry.
 - **Rutas reales:**
   - `hosted`: `GET /cargo/{repo}/config.json`, `GET /cargo/{repo}/{prefix}/{crate}`, `GET /cargo/{repo}/api/v1/crates/{crate}/{version}/download`, `PUT /cargo/{repo}/api/v1/crates/new`
+  - **Group:** expone `config.json`, el índice sparse y las descargas del grupo en las mismas rutas; su `dl` apunta a Hodei y el grupo no publica.
   - Límite de carga: `max_body_size` + `256 KiB`
+- **Group y procedencia:** se recorren los miembros en el orden configurado; la primera oferta de una versión determina su índice, checksum, estado `yanked` y bytes. Una oferta duplicada con checksum igual no añade otra versión; un checksum distinto devuelve `409`. Los nombres ya conocidos por un miembro `hosted` quedan reservados frente a miembros `proxy`, y un miembro no legible se omite sin revelar su identidad. La falta de conexión upstream sin copia verificada cuenta como miss y permite probar el siguiente miembro; una respuesta inválida, una denegación del upstream o una discrepancia de digest detiene la resolución. En modo offline solo se sirve una copia verificada.
 - **Credenciales seguras:** en `$CARGO_HOME/credentials.toml` (permisos `600`) o variable `CARGO_REGISTRIES_HODEI_TOKEN`.
 
 **Ejemplo offline (laboratorio local `127.0.0.1`):**

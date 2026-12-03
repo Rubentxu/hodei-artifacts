@@ -549,7 +549,7 @@ pub async fn seed_groups(tenant: &GraphTenant, groups: &[serde_json::Value]) {
         }
         config.config_settings = settings;
         let format = match group["format"].as_str() {
-            Some(name @ ("npm" | "maven2" | "pypi" | "go" | "nuget" | "oci" | "rpm")) => {
+            Some(name @ ("npm" | "maven2" | "pypi" | "go" | "nuget" | "oci" | "rpm" | "cargo")) => {
                 format_of(Some(name))
             }
             _ => RepositoryFormat::Raw,

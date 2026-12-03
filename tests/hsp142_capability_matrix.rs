@@ -525,9 +525,8 @@ async fn the_capabilities_offer_exactly_what_the_release_serves() {
 
 /// A configuration the registry does not support is refused in the
 /// creation with a dialect error that names the format and the
-/// modality, for every declared combination — and the cargo group the
-/// encargo names is among the refusals, with the helm
-/// formats that are declared and not served.
+/// modality, for every declared combination — with the helm
+/// formats that are declared and not served among them.
 #[tokio::test]
 async fn every_unsupported_config_is_refused_with_a_dialect_error() {
     let (app, _tmp) = app().await;
@@ -598,18 +597,19 @@ async fn every_unsupported_config_is_refused_with_a_dialect_error() {
     actual.sort_by_key(|(format, mode)| (format.as_str(), mode.as_str()));
     assert_eq!(actual, expected, "every declared combination is walked");
 
-    // Cargo group is refused until a composed index is verified with a
-    // client, and the registry says so with its own note.
+    // Cargo group is served and accredited with the real client since the
+    // composed sparse index was proven (HSP-363), and the registry says so
+    // with its own note.
     let cargo_group =
         hodei_catalog::conformance_cell(RepositoryFormat::Cargo, RepositoryMode::Group);
     assert_eq!(
         cargo_group.status,
-        Accreditation::NotSupported,
-        "cargo group is not supported until a composed index is verified against a client"
+        Accreditation::NativeClient,
+        "the cargo group is accredited with the real client (hsp363_cargo_group_cli)"
     );
     assert!(
         !cargo_group.note.is_empty(),
-        "the refusal of cargo group carries its limit"
+        "the cargo group cell carries its composition semantics"
     );
 
     // And one combination that the registry serves is accepted: the loop
@@ -743,34 +743,42 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
 /// content fails the real rule.
 #[test]
 fn a_fraudulent_declaration_fails_the_client() {
-    // A cell accredited for a modality the release does not serve.
+    // A cell accredited for a modality the release does not serve: the
+    // declaration says conan group is accredited, and the release does
+    // not serve conan group at all.
     let mut matrix = hodei_catalog::conformance_matrix();
     for cell in matrix.iter_mut() {
-        if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Group {
+        if cell.format == RepositoryFormat::Conan && cell.mode == RepositoryMode::Group {
             cell.declarable = true;
             cell.served = true;
             cell.status = Accreditation::NativeClient;
-            cell.evidence = &["hsp106_proxy_e2e"];
+            cell.evidence = &["hsp159_conan_group"];
             cell.cases = &[];
             cell.note = "";
         }
     }
     let failure = audit(&matrix, RepositoryFormat::declared(), &served_pairs())
-        .expect_err("cargo group is not served: the accreditation is a fraud");
+        .expect_err("conan group is not served: the accreditation is a fraud");
     assert!(
-        failure.to_string().contains("cargo") && failure.to_string().contains("group"),
+        failure.to_string().contains("conan") && failure.to_string().contains("group"),
         "the explanation names the cell: {failure}"
     );
 
-    // A modality the declaration promises without evidence.
-    let mut served = served_pairs();
-    served.push((RepositoryFormat::Cargo, RepositoryMode::Group));
-    let failure = audit(
-        &hodei_catalog::conformance_matrix(),
-        RepositoryFormat::declared(),
-        &served,
-    )
-    .expect_err("no suite accredits the promise of cargo group");
+    // A modality the declaration promises without evidence: the served
+    // cell loses its proof in the doctored matrix, and the promise is
+    // refused with the rule it broke.
+    let mut doctored = hodei_catalog::conformance_matrix();
+    for cell in doctored.iter_mut() {
+        if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Group {
+            cell.declarable = false;
+            cell.served = false;
+            cell.status = Accreditation::NotSupported;
+            cell.evidence = &[];
+            cell.cases = &[];
+        }
+    }
+    let failure = audit(&doctored, RepositoryFormat::declared(), &served_pairs())
+        .expect_err("no suite accredits the promise of cargo group");
     assert_eq!(
         failure,
         AuditFailure::ServedWithoutAccreditation {

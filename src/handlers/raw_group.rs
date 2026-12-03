@@ -143,7 +143,7 @@ fn the_failure(error: GroupError) -> RawApiError {
 /// Whether the principal can read this repository. It is Cedar's decision
 /// on its HRN, the same one its direct path applies. An indeterminate
 /// outcome fails closed instead of silently omitting the member.
-fn can_read(
+pub(super) fn can_read(
     state: &AppState,
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,

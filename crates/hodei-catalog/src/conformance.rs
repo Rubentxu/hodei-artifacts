@@ -276,6 +276,7 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         (RepositoryFormat::Cargo, RepositoryMode::Proxy) => {
             &["hsp156_cargo_proxy_e2e", "hsp156_cargo_proxy_cli"]
         }
+        (RepositoryFormat::Cargo, RepositoryMode::Group) => &["hsp363_cargo_group_cli"],
         (RepositoryFormat::NuGet, RepositoryMode::Hosted) => {
             &["hsp120_nuget_e2e", "hsp120_dotnet_client"]
         }
@@ -474,6 +475,12 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "cargo",
             modality: "proxy",
         }],
+        (Cargo, Group) => &[ConformanceCase {
+            suite: "hsp363_cargo_group_cli",
+            case: "cargo_fetches_and_builds_through_the_group_from_both_members",
+            client: "cargo",
+            modality: "group",
+        }],
         (NuGet, Hosted) => &[ConformanceCase {
             suite: "hsp120_dotnet_client",
             case: "the_real_dotnet_client_pushes_and_restores_with_the_digest_preserved",
@@ -624,8 +631,10 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
             "serves OCI images, indexes, and Helm OCI charts (hsp121_helm_oci); classic Helm index repositories are not served"
         }
         (RepositoryFormat::Cargo, RepositoryMode::Group) => {
-            "cargo has no group: composing a sparse index by package across members has not been \
-             proven with the real client"
+            "the group composes the sparse index across members and each version is resolved \
+             from the first member in configured precedence: a version declared with other \
+             bytes by two members is an explicit 409, and a name a hosted repository of the \
+             account knows is never resolved from the proxy members (hsp363_cargo_group_cli)"
         }
         (RepositoryFormat::Maven2, RepositoryMode::Proxy) => {
             "protocol-verified only (hsp110_maven_remote_e2e); the real mvn resolves through the \
@@ -2125,25 +2134,26 @@ mod tests {
     }
 
     /// A cell accredited for a modality the release does not serve: the
-    /// declaration says cargo group is accredited, and the release does
-    /// not serve cargo group at all.
+    /// declaration says conan group is accredited, and the release does
+    /// not serve conan group at all. The audit refuses the accreditation
+    /// of what it does not serve.
     #[test]
     fn a_cell_accredited_outside_the_service_is_refused() {
         let mut matrix = matrix();
         for cell in matrix.iter_mut() {
-            if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Group {
+            if cell.format == RepositoryFormat::Conan && cell.mode == RepositoryMode::Group {
                 cell.declarable = true;
                 cell.served = true;
                 cell.status = Accreditation::NativeClient;
-                cell.evidence = &["hsp106_proxy_e2e"];
+                cell.evidence = &["hsp159_conan_group"];
                 cell.cases = &[];
                 cell.note = "";
             }
         }
         let failure = audit(&matrix, RepositoryFormat::declared(), &served_pairs())
-            .expect_err("cargo group is not served: the accreditation is a fraud");
+            .expect_err("conan group is not served: the accreditation is a fraud");
         assert!(
-            failure.to_string().contains("cargo") && failure.to_string().contains("group"),
+            failure.to_string().contains("conan") && failure.to_string().contains("group"),
             "the explanation names the cell: {failure}"
         );
     }
@@ -2187,15 +2197,28 @@ mod tests {
         );
     }
 
-    /// The release promises cargo group —the served declaration is
-    /// doctored— and the matrix still refuses it: no suite accredits the
-    /// promise, so the client fails instead of trusting it.
+    /// The release serves cargo group —the cell is in the served pairs—
+    /// and a doctored matrix that lost its accreditation is refused: the
+    /// client fails instead of trusting a modality nobody proves.
     #[test]
     fn a_modality_promised_without_evidence_is_refused() {
-        let mut served = served_pairs();
-        served.push((RepositoryFormat::Cargo, RepositoryMode::Group));
-        let failure = audit(&matrix(), RepositoryFormat::declared(), &served)
-            .expect_err("no suite accredits cargo group: the promise is a fraud");
+        let served = served_pairs();
+        assert!(
+            served.contains(&(RepositoryFormat::Cargo, RepositoryMode::Group)),
+            "cargo group is served by this release"
+        );
+        let mut doctored = matrix();
+        for cell in doctored.iter_mut() {
+            if cell.format == RepositoryFormat::Cargo && cell.mode == RepositoryMode::Group {
+                cell.status = Accreditation::NotSupported;
+                cell.declarable = false;
+                cell.served = false;
+                cell.evidence = &[];
+                cell.cases = &[];
+            }
+        }
+        let failure = audit(&doctored, RepositoryFormat::declared(), &served)
+            .expect_err("the doctored matrix serves cargo group without a single suite");
         assert!(
             failure.to_string().contains("cargo") && failure.to_string().contains("group"),
             "the explanation names the promise: {failure}"
@@ -2257,27 +2280,29 @@ mod tests {
     }
 
     /// A refusal proven in the dialect of the format: the refusal suite
-    /// speaks of the format and of the modality it refuses.
+    /// speaks of the format and of the modality it refuses. The subject is
+    /// a cell the release still refuses (conan has no group), because a
+    /// refusal cannot be proven on a cell the release serves.
     #[test]
     fn a_refusal_suite_must_speak_of_the_format_and_the_modality() {
-        let mut cargo_group = cell(RepositoryFormat::Cargo, RepositoryMode::Group);
-        cargo_group.refusal_evidence = &["hsp156_cargo_group"];
+        let mut conan_group = cell(RepositoryFormat::Conan, RepositoryMode::Group);
+        conan_group.refusal_evidence = &["hsp159_conan_group"];
         accredits(
-            &cargo_group,
-            "hsp156_cargo_group",
-            "a cargo group is refused",
+            &conan_group,
+            "hsp159_conan_group",
+            "a conan group is refused",
         )
         .expect_err("accredits refuses what refuses is for");
         refuses(
-            &cargo_group,
-            "hsp156_cargo_group",
-            "a cargo group is refused explicitly",
+            &conan_group,
+            "hsp159_conan_group",
+            "a conan group is refused explicitly",
         )
-        .expect("the suite speaks of cargo and of the group it refuses");
+        .expect("the suite speaks of conan and of the group it refuses");
         let failure = refuses(
-            &cargo_group,
-            "hsp156_cargo_group",
-            "cargo, refusing a composed answer without naming it",
+            &conan_group,
+            "hsp159_conan_group",
+            "conan, refusing a composed answer without naming it",
         )
         .expect_err("the suite does not name the modality it refuses");
         assert!(
