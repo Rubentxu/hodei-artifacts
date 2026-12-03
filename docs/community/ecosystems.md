@@ -452,7 +452,7 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### Helm clásico (`helm`)
 
-- **Estado:** `NOT_RUN` (acreditado con el cliente real en `hosted` por `hsp364_helm_client` (HSP-364) y en `proxy` por `hsp365_helm_proxy` (HSP-365, `helm` v4 sobre Dgraph real); la aceptación en el destino autorizado sigue pendiente)
+- **Estado:** `VERIFIED` con cliente `helm` v4 real en `hosted` por `hsp364_helm_client` y en `proxy` por `hsp365_helm_proxy` con upstream local controlado y Dgraph real; las pruebas adicionales de TTL y revocación del proxy pasaron en el destino integrado, pero la aceptación de HSP-365 sigue pendiente.
 - **Versión de cliente:** `helm` `v4.x` (`repo add` / `repo update` / `pull` / `template` / `pull --verify`)
 - **Superficie real:** `/helm/{repo}/index.yaml`, `/helm/{repo}/charts/{chart}-{version}.tgz` y su `.prov`
 - **Hosted:** la publicación usa la API de Hodei (`PUT /helm/{repo}/charts/{chart}-{version}.tgz` y opcionalmente `.tgz.prov`; no existe `helm push` clásico). El `Chart.yaml` debe coincidir con el nombre y la versión del archivo, el `.prov` debe declarar el `sha256` del chart publicado y una versión publicada es inmutable (`409`). El `index.yaml` se deriva en cada lectura del catálogo + CAS.
