@@ -25,7 +25,10 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use hodei_catalog::{RepositoryFormat, RepositoryMode, conformance_cell};
+use hodei_catalog::{
+    ObservationReport, RepositoryFormat, RepositoryMode, Verification, conformance_cell,
+    parse_observation_report, verify_cell, verify_observation,
+};
 
 use crate::app_state::AppState;
 use crate::handlers::{error_body, the_context};
@@ -141,6 +144,184 @@ pub struct ModeCapability {
     /// Additional operational note or limit from the catalog registry.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub note: Option<&'static str>,
+    /// Whether the **observed** conformance evidence of this deployment
+    /// verifies this cell's declared cases **on this deployment's own
+    /// build**. Present only when the deployment declares what it knows
+    /// about execution results (a build commit and/or a conformance
+    /// report); a deployment that says nothing about execution omits the
+    /// field, and a result of another build, a `NOT_RUN`, or a failure
+    /// never appears as verification.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conformance: Option<CellConformance>,
+}
+
+/// The observed conformance verdict for one `(format, mode)` cell.
+#[derive(Debug, serde::Serialize)]
+pub struct CellConformance {
+    /// The build of this deployment the verification was asked about, when
+    /// the deployment declares one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deployment_commit: Option<String>,
+    /// Whether every declared case of the cell has a recorded `PASS` on
+    /// exactly this deployment's build.
+    pub verified: bool,
+    /// `verified` or `unverified`.
+    pub status: &'static str,
+    /// Why the cell is not verified, when it is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// One entry per concrete case the cell declares.
+    pub cases: Vec<CaseConformance>,
+}
+
+/// The observed conformance verdict for one declared case.
+#[derive(Debug, serde::Serialize)]
+pub struct CaseConformance {
+    /// The suite that holds the case.
+    pub suite: &'static str,
+    /// The test function of the case.
+    pub case: &'static str,
+    /// The client the case drives (`npm`, `mvn`, `curl`, ...).
+    pub client: &'static str,
+    /// The modality the case exercises.
+    pub modality: &'static str,
+    /// `verified` or `unverified`.
+    pub status: &'static str,
+    /// Why the case is not verified, when it is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The client version the verifying (or recorded) run reported, when
+    /// the report carries one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_version: Option<String>,
+    /// The route the run exercised, when the report carries one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
+}
+
+/// What this deployment knows about **observed** conformance results.
+///
+/// This is the observed side, kept strictly apart from the declared
+/// registry: the registry says which cases exist, and this says which of
+/// them were seen running. A deployment that declares neither a build
+/// commit nor a report says nothing about execution, and the capabilities
+/// answer stays exactly as it was before this existed.
+#[derive(Debug, Clone, Default)]
+pub struct ConformanceEvidence {
+    /// The build this deployment runs, when it declares one
+    /// (`HODEI_DEPLOYMENT_COMMIT`). Without it no recorded result can be
+    /// attributed to this deployment, so nothing is verified.
+    pub deployment_commit: Option<String>,
+    /// The conformance run this deployment carries, when it records one
+    /// (`HODEI_CONFORMANCE_REPORT` names the JSON file of
+    /// [`hodei_catalog::ObservationReport`]). A report of another build is
+    /// carried as it is and verifies nothing here.
+    pub report: Option<ObservationReport>,
+}
+
+impl ConformanceEvidence {
+    /// Whether this deployment says nothing about execution at all.
+    fn is_silent(&self) -> bool {
+        self.deployment_commit.is_none() && self.report.is_none()
+    }
+
+    /// What the environment of this process declares, best effort: an
+    /// unset variable or an unreadable report is a deployment that says
+    /// nothing, and a deployment that says nothing verifies nothing.
+    pub(crate) fn from_environment() -> Self {
+        let deployment_commit = std::env::var("HODEI_DEPLOYMENT_COMMIT")
+            .ok()
+            .filter(|commit| !commit.is_empty());
+        let report = std::env::var("HODEI_CONFORMANCE_REPORT")
+            .ok()
+            .filter(|path| !path.is_empty())
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| parse_observation_report(&text).ok());
+        Self {
+            deployment_commit,
+            report,
+        }
+    }
+}
+
+/// The observed verdict of one cell, per declared case, for this
+/// deployment's build. A result of another build, a `NOT_RUN` and a
+/// failure are said as what they are, never shown as verification.
+fn cell_conformance(
+    cell: &hodei_catalog::ConformanceCell,
+    evidence: Option<&ConformanceEvidence>,
+) -> Option<CellConformance> {
+    let evidence = evidence?;
+    if cell.cases.is_empty() {
+        return None;
+    }
+    let deployment_commit = evidence.deployment_commit.clone();
+    let observations = evidence
+        .report
+        .as_ref()
+        .map(|report| report.observations.as_slice())
+        .unwrap_or(&[]);
+    let the_reason_of = |evidence: &ConformanceEvidence| match (
+        evidence.deployment_commit.as_deref(),
+        evidence.report.is_some(),
+    ) {
+        (None, false) => {
+            "this deployment declares no build commit and records no conformance report: nothing is verified here"
+        }
+        (None, true) => {
+            "this deployment declares no build commit: the recorded results cannot be attributed to it"
+        }
+        (Some(_), false) => {
+            "no conformance execution report is recorded in this deployment: the cases are declared, not observed here"
+        }
+        // A declared commit with a carried report is decided by
+        // `verify_cell` above; this arm only exists so the match is total,
+        // and it answers with what it would say about nothing to verify.
+        (Some(_), true) => {
+            "the observed results could not be attributed to this deployment: nothing is verified here"
+        }
+    };
+    let verdict = match (deployment_commit.as_deref(), evidence.report.is_some()) {
+        (Some(commit), true) => verify_cell(cell, observations, commit),
+        _ => Verification::Unverified {
+            reason: the_reason_of(evidence).to_string(),
+        },
+    };
+    let mut cases = Vec::with_capacity(cell.cases.len());
+    for case in cell.cases {
+        let case_verdict = match deployment_commit.as_deref() {
+            None => Verification::Unverified {
+                reason: the_reason_of(evidence).to_string(),
+            },
+            // The slice goes in whole: `verify_observation` fails closed
+            // on an empty build, an absent result, and a reference the
+            // report observes more than once.
+            Some(commit) => verify_observation(case, observations, commit),
+        };
+        cases.push(CaseConformance {
+            suite: case.suite,
+            case: case.case,
+            client: case.client,
+            modality: case.modality,
+            status: case_verdict.as_str(),
+            reason: case_verdict.reason().map(str::to_string),
+            client_version: match &case_verdict {
+                Verification::Verified { client_version, .. } => client_version.clone(),
+                Verification::Unverified { .. } => None,
+            },
+            route: match &case_verdict {
+                Verification::Verified { route, .. } => route.clone(),
+                Verification::Unverified { .. } => None,
+            },
+        });
+    }
+    Some(CellConformance {
+        deployment_commit,
+        verified: verdict.is_verified(),
+        status: verdict.as_str(),
+        reason: verdict.reason().map(str::to_string),
+        cases,
+    })
 }
 
 /// What a format admits.
@@ -206,6 +387,10 @@ impl DeploymentWiring {
     }
 }
 
+/// Why `signed_urls` is unavailable, shared by the deployment feature and the
+/// `(terraform, proxy)` cell so the two never drift apart.
+const SIGNED_URLS_UNAVAILABLE_REASON: &str = "no signing key is configured in [signing]; terraform provider mirror archive URLs require signing keys";
+
 /// Pure check for whether a release-supported `(format, mode)` is blocked by a
 /// missing deployment dependency.
 pub(crate) fn unavailable_reason_for(
@@ -230,6 +415,15 @@ pub(crate) fn unavailable_reason_for(
         && !wiring.rpm_snapshot_store
     {
         return Some("rpm proxy snapshot store is not configured in this deployment");
+    }
+    if format == RepositoryFormat::Terraform && mode == RepositoryMode::Proxy && !wiring.signed_urls
+    {
+        // The mirror downloads provider archives with a credential-less client,
+        // so without the signing ring it cannot serve the operation it claims:
+        // the version document would answer 503 on every read. It is not
+        // offered as served and its creation is refused, like every other
+        // deployment-gated cell.
+        return Some(SIGNED_URLS_UNAVAILABLE_REASON);
     }
     None
 }
@@ -283,6 +477,7 @@ fn mode_capability(
     wiring: DeploymentWiring,
     format: RepositoryFormat,
     mode: RepositoryMode,
+    evidence: Option<&ConformanceEvidence>,
 ) -> ModeCapability {
     let cell = conformance_cell(format, mode);
     let unavailable_reason = if cell.declarable {
@@ -292,6 +487,10 @@ fn mode_capability(
     };
     let served = cell.served && unavailable_reason.is_none();
     let note = (!cell.note.is_empty()).then_some(cell.note);
+    let conformance = cell
+        .served
+        .then(|| cell_conformance(&cell, evidence))
+        .flatten();
     ModeCapability {
         mode: mode.as_str(),
         dialect: cell.dialect,
@@ -302,6 +501,7 @@ fn mode_capability(
         requires: required_deployment_features(format, mode),
         unavailable_reason,
         note,
+        conformance,
     }
 }
 
@@ -337,7 +537,7 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
         ),
         signed_urls: DeploymentFeatureCapability::from_flag(
             wiring.signed_urls,
-            "no signing key is configured in [signing]; terraform provider mirror archive URLs require signing keys",
+            SIGNED_URLS_UNAVAILABLE_REASON,
         ),
         trusted_publishers: DeploymentFeatureCapability::from_flag(
             wiring.publishers,
@@ -351,17 +551,24 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
 }
 
 /// Pure builder for the operational capabilities snapshot.
+///
+/// `evidence` is what the deployment knows about **observed** conformance;
+/// a deployment that says nothing (`None`, or an evidence that declares no
+/// build and carries no report) gets the exact answer it always gave, with
+/// no verification block anywhere.
 pub(crate) fn capabilities_for_wiring(
     wiring: DeploymentWiring,
     public_base_url: Option<String>,
+    evidence: Option<&ConformanceEvidence>,
 ) -> Capabilities {
+    let evidence = evidence.filter(|evidence| !evidence.is_silent());
     let formats = RepositoryFormat::served()
         .iter()
         .filter_map(|&format| {
             let operations: Vec<ModeCapability> = format
                 .serves_modes()
                 .iter()
-                .map(|&mode| mode_capability(wiring, format, mode))
+                .map(|&mode| mode_capability(wiring, format, mode, evidence))
                 .collect();
             let modes: Vec<&'static str> = operations
                 .iter()
@@ -381,7 +588,7 @@ pub(crate) fn capabilities_for_wiring(
         .map(|&format| {
             let operations: Vec<ModeCapability> = RepositoryMode::all()
                 .iter()
-                .map(|&mode| mode_capability(wiring, format, mode))
+                .map(|&mode| mode_capability(wiring, format, mode, evidence))
                 .collect();
             let modes: Vec<&'static str> = operations
                 .iter()
@@ -409,6 +616,7 @@ pub(crate) fn capabilities_for(state: &AppState) -> Capabilities {
     capabilities_for_wiring(
         DeploymentWiring::from_state(state),
         state.public_url.public_base_url(),
+        Some(&state.conformance_evidence),
     )
 }
 
@@ -438,6 +646,7 @@ pub async fn get_capabilities(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{Value, json};
 
     fn full_wiring() -> DeploymentWiring {
         DeploymentWiring {
@@ -459,6 +668,7 @@ mod tests {
         let caps = capabilities_for_wiring(
             full_wiring(),
             Some("https://artifacts.example.com".to_string()),
+            None,
         );
         assert_eq!(caps.formats.len(), RepositoryFormat::served().len());
         assert_eq!(
@@ -525,6 +735,12 @@ mod tests {
         assert_eq!(tf_hosted.dialect, "terraform-module-registry");
         assert_eq!(tf_proxy.dialect, "terraform-provider-network-mirror");
         assert_eq!(tf_proxy.requires, vec!["proxy", "signed_urls"]);
+        // With the signing ring configured the provider mirror is served for
+        // real: the announcement matches what the handler can serve.
+        assert!(caps.deployment.signed_urls.available);
+        assert!(caps.deployment.signed_urls.reason.is_none());
+        assert!(tf_proxy.served);
+        assert!(tf_proxy.unavailable_reason.is_none());
 
         // Protocol-only cells are never reported as native-client accredited.
         for (format, mode) in [
@@ -578,7 +794,7 @@ mod tests {
             signed_urls: false,
             ..full_wiring()
         };
-        let caps = capabilities_for_wiring(degraded, None);
+        let caps = capabilities_for_wiring(degraded, None, None);
 
         assert!(!caps.deployment.proxy.available);
         assert!(!caps.deployment.apt_snapshots.available);
@@ -626,7 +842,7 @@ mod tests {
             rpm_snapshot_store: false,
             ..full_wiring()
         };
-        let rpm_degraded_caps = capabilities_for_wiring(no_rpm_snapshots, None);
+        let rpm_degraded_caps = capabilities_for_wiring(no_rpm_snapshots, None, None);
         assert!(rpm_degraded_caps.deployment.proxy.available);
         assert!(!rpm_degraded_caps.deployment.rpm_snapshots.available);
         let rpm = rpm_degraded_caps
@@ -674,12 +890,270 @@ mod tests {
             catalog_writer: false,
             ..full_wiring()
         };
-        let empty_caps = capabilities_for_wiring(no_writer, None);
+        let empty_caps = capabilities_for_wiring(no_writer, None, None);
         assert!(empty_caps.formats.is_empty());
         assert!(!empty_caps.deployment.repository_creation.available);
         assert_eq!(
             empty_caps.deployment.repository_creation.reason,
             unavailable_reason_for(no_writer, RepositoryFormat::Raw, RepositoryMode::Hosted)
         );
+    }
+
+    #[test]
+    fn missing_signing_keys_drop_terraform_proxy_and_match_the_signed_urls_reason() {
+        let no_signing = DeploymentWiring {
+            signed_urls: false,
+            ..full_wiring()
+        };
+        let caps = capabilities_for_wiring(no_signing, None, None);
+
+        assert!(!caps.deployment.signed_urls.available);
+        let expected_reason = caps
+            .deployment
+            .signed_urls
+            .reason
+            .expect("the signed urls unavailability reason");
+
+        // Without a signing key the provider mirror cannot issue archive URLs,
+        // so the cell is not announced as served and the reason names `[signing]`.
+        let terraform = caps
+            .formats
+            .iter()
+            .find(|format| format.name == "terraform")
+            .expect("terraform hosted remains served");
+        assert_eq!(terraform.modes, vec!["hosted"]);
+        let tf_proxy = terraform
+            .operations
+            .iter()
+            .find(|op| op.mode == "proxy")
+            .expect("terraform proxy operation");
+        assert!(tf_proxy.declarable);
+        assert!(!tf_proxy.served);
+        assert_eq!(tf_proxy.requires, vec!["proxy", "signed_urls"]);
+        assert_eq!(tf_proxy.unavailable_reason, Some(expected_reason));
+        assert_eq!(
+            tf_proxy.unavailable_reason,
+            unavailable_reason_for(
+                no_signing,
+                RepositoryFormat::Terraform,
+                RepositoryMode::Proxy
+            )
+        );
+        let tf_hosted = terraform
+            .operations
+            .iter()
+            .find(|op| op.mode == "hosted")
+            .expect("terraform hosted operation");
+        assert!(tf_hosted.served);
+        assert!(tf_hosted.unavailable_reason.is_none());
+
+        // The signing ring gates the terraform mirror alone: every other
+        // proxy cell of a proxied deployment stays served.
+        let npm = caps
+            .formats
+            .iter()
+            .find(|format| format.name == "npm")
+            .expect("npm served");
+        assert!(npm.modes.contains(&"proxy"));
+        let rpm = caps
+            .formats
+            .iter()
+            .find(|format| format.name == "rpm")
+            .expect("rpm served");
+        assert!(rpm.modes.contains(&"proxy"));
+    }
+    /// The observation report of the tests: one build, the cases it saw.
+    fn the_report(commit: &str, entries: &[Value]) -> ConformanceEvidence {
+        let observations: Vec<Value> = entries.to_vec();
+        let report = json!({ "commit": commit, "observations": observations });
+        let parsed = hodei_catalog::parse_observation_report(&report.to_string())
+            .expect("the report parses");
+        ConformanceEvidence {
+            deployment_commit: Some(commit.to_string()),
+            report: Some(parsed),
+        }
+    }
+
+    fn the_entry(suite: &str, case: &str, outcome: &str, commit: &str) -> Value {
+        json!({
+            "suite": suite,
+            "case": case,
+            "outcome": outcome,
+            "commit": commit,
+            "client_version": "npm 10.8.1",
+            "route": "/npm/npm-all/left-pad",
+        })
+    }
+
+    fn the_mode_of<'a>(caps: &'a Capabilities, format: &str, mode: &str) -> &'a ModeCapability {
+        caps.declared_formats
+            .iter()
+            .find(|entry| entry.name == format)
+            .expect("the format is declared")
+            .operations
+            .iter()
+            .find(|op| op.mode == mode)
+            .expect("the operation is declared")
+    }
+
+    /// A deployment that says nothing about execution gets the exact
+    /// answer it always gave: no `conformance` block anywhere, and every
+    /// field that existed before is untouched.
+    #[test]
+    fn a_silent_deployment_changes_nothing_on_the_wire() {
+        let silent = ConformanceEvidence::default();
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&silent));
+        for format in &caps.declared_formats {
+            for op in &format.operations {
+                assert!(
+                    op.conformance.is_none(),
+                    "{}:{} carries a conformance block although the deployment says nothing",
+                    format.name,
+                    op.mode
+                );
+            }
+        }
+        // And a `None` evidence behaves the same.
+        let none = capabilities_for_wiring(full_wiring(), None, None);
+        for format in &none.declared_formats {
+            for op in &format.operations {
+                assert!(op.conformance.is_none());
+            }
+        }
+    }
+
+    /// A build commit without a report: every served cell is said to be
+    /// unverified, with the reason that says the cases are declared and
+    /// not observed. The `served` flag does not move: the verification of
+    /// the evidence and the availability of the deployment are two
+    /// different facts.
+    #[test]
+    fn a_commit_without_a_report_verifies_nothing() {
+        let evidence = ConformanceEvidence {
+            deployment_commit: Some("b1".to_string()),
+            report: None,
+        };
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+        let npm_proxy = the_mode_of(&caps, "npm", "proxy");
+        let block = npm_proxy.conformance.as_ref().expect("the block exists");
+        assert!(!block.verified);
+        assert_eq!(block.status, "unverified");
+        assert!(
+            block
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("no conformance execution report")),
+            "the reason says no report is recorded: {block:?}"
+        );
+        assert!(npm_proxy.served, "the unverified cell is still served");
+        assert_eq!(
+            block.deployment_commit.as_deref(),
+            Some("b1"),
+            "the block names the build it was asked about"
+        );
+    }
+
+    /// Control of the foreign build: a result recorded for another build
+    /// never appears as verification of this deployment, and the reason
+    /// names both builds.
+    #[test]
+    fn a_result_of_another_build_is_never_verification() {
+        let npm = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Group);
+        let case = npm.cases.first().expect("npm group declares a case");
+        let evidence = the_report(
+            "b1",
+            &[the_entry(case.suite, case.case, "pass", "another-build")],
+        );
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+        let block = the_mode_of(&caps, "npm", "group")
+            .conformance
+            .as_ref()
+            .expect("the block exists");
+        assert!(!block.verified);
+        assert_eq!(block.status, "unverified");
+        assert!(
+            block
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("another-build") && reason.contains("b1")),
+            "the reason names both builds: {block:?}"
+        );
+        let case_block = block
+            .cases
+            .iter()
+            .find(|entry| entry.case == case.case)
+            .expect("the case is listed");
+        assert_eq!(case_block.status, "unverified");
+        assert!(
+            case_block
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("another-build")),
+            "the case says its own reason"
+        );
+    }
+
+    /// Control of the not-run: a report entry that says the case never
+    /// executed verifies nothing, even on the right build.
+    #[test]
+    fn a_not_run_result_is_never_verification() {
+        let npm = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Group);
+        let case = npm.cases.first().expect("npm group declares a case");
+        let evidence = the_report("b1", &[the_entry(case.suite, case.case, "not_run", "b1")]);
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+        let block = the_mode_of(&caps, "npm", "group")
+            .conformance
+            .as_ref()
+            .expect("the block exists");
+        assert!(!block.verified);
+        assert!(
+            block
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("NOT_RUN")),
+            "the not-run is said: {block:?}"
+        );
+    }
+
+    /// A report of `PASS` entries on exactly this deployment's build
+    /// verifies the cell, and the wire carries the client version and the
+    /// route the run recorded. A case of another cell that passed does not
+    /// verify anything but its own cell: the group case passing leaves the
+    /// proxy cell unverified.
+    #[test]
+    fn a_pass_on_this_build_verifies_its_own_cell_and_no_other() {
+        let npm_group =
+            hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Group);
+        let group_case = npm_group.cases.first().expect("npm group declares a case");
+        let evidence = the_report(
+            "b1",
+            &[the_entry(group_case.suite, group_case.case, "pass", "b1")],
+        );
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+
+        let group_block = the_mode_of(&caps, "npm", "group")
+            .conformance
+            .as_ref()
+            .expect("the group block exists");
+        assert!(group_block.verified);
+        assert_eq!(group_block.status, "verified");
+        assert!(group_block.reason.is_none());
+        let case_block = group_block
+            .cases
+            .iter()
+            .find(|entry| entry.case == group_case.case)
+            .expect("the group case is listed");
+        assert_eq!(case_block.status, "verified");
+        assert_eq!(case_block.client_version.as_deref(), Some("npm 10.8.1"));
+        assert_eq!(case_block.route.as_deref(), Some("/npm/npm-all/left-pad"));
+
+        // The proxy cell has its own cases: the group case's pass is not
+        // the proxy cell's proof.
+        let proxy_block = the_mode_of(&caps, "npm", "proxy")
+            .conformance
+            .as_ref()
+            .expect("the proxy block exists");
+        assert!(!proxy_block.verified);
+        assert_eq!(proxy_block.status, "unverified");
     }
 }
