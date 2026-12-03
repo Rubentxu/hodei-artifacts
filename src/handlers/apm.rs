@@ -1,5 +1,6 @@
 //! The **apm** surface: the APM Registry HTTP API v1 dialect
-//! (`apm-registry`, **experimental**) over a **hosted** Hodei repository.
+//! (`apm-registry`, **experimental**) over a **hosted** or **proxy**
+//! Hodei repository.
 //!
 //! Lives at `/apm/{repository}/...` and speaks the wire the Microsoft
 //! `apm` client speaks, fixed by the APM Registry HTTP API v1 reference
@@ -12,13 +13,14 @@
 //!    The `digest` of every version is the sha256 the CAS guarantees when
 //!    serving, and the `size_bytes` the catalog asset declares.
 //! 2. `GET`/`HEAD /v1/packages/{owner}/{repo}/versions/{version}/download`:
-//!    the package ZIP, **streamed** from the CAS in chunks, without a full
-//!    buffer in memory. The `Digest` header (RFC 3230) and the `ETag`
-//!    carry the same sha256, and the bytes that come out are the bytes the
-//!    digest names: integrity is guaranteed by the server's CAS
-//!    (connection with HSP-105), which does not deliver bytes that are not
-//!    its digest. The client verifies the download against the lockfile's
-//!    `resolved_hash` and fails closed on a mismatch.
+//!    the package ZIP. In the **hosted** path it is **streamed** from the
+//!    CAS in chunks, without a full buffer in memory. The `Digest` header
+//!    (RFC 3230) and the `ETag` carry the same sha256, and the bytes that
+//!    come out are the bytes the digest names: integrity is guaranteed by
+//!    the server's CAS (connection with HSP-105), which does not deliver
+//!    bytes that are not its digest. The client verifies the download
+//!    against the lockfile's `resolved_hash` and fails closed on a
+//!    mismatch.
 //! 3. `PUT /v1/packages/{owner}/{repo}/versions/{version}`: the publish,
 //!    **hosted only**, through the shared write gate: Cedar (`upload_asset`)
 //!    decides before the mode, and a proxy or group repository — which
@@ -31,6 +33,18 @@
 //!    reasons in `extensions.errors[]`. Versions are immutable: a second
 //!    publication of the same coordinates with other bytes is a `409`.
 //!    Nothing the package carries is executed, nor extracted to disk.
+//! 4. In the **proxy** path the two reads are resolved against the
+//!    upstream the repository declares, speaking the same dialect: the
+//!    versions document of the upstream, and the archive whose digest that
+//!    document declares. The service keeps the digest and the origin of
+//!    what it downloaded (the receipt names the upstream, the URL it came
+//!    from and the digest), and the archive is validated **fail-closed**
+//!    with the limits of the dialect before it is served. The proxy does
+//!    not publish: the `PUT` is a `405`. What the proxy path does **not**
+//!    do is declared in `docs/community/ecosystems.md`: it does not
+//!    stream (the archive is buffered to validate it), the scope is
+//!    checked on the path that is asked and not on every hop, and it
+//!    reads only the shape of document that Hodei itself writes.
 //!
 //! Authentication is the registry's, mapped to the dialect: the client
 //! carries its token as `Authorization: Bearer <token>` (only over TLS —

@@ -34,9 +34,12 @@
 //!   upstream that answers with other bytes is refused; a package that
 //!   breaks the limits of the dialect is refused; a publication is
 //!   refused; a credential that is revoked (or absent) is denied
-//!   fail-closed; a redirection to an origin that is not allowed is
-//!   refused; and a package is never resolved against an origin that is
-//!   not the declared one.
+//!   fail-closed; a credential the upstream rejects is denied without an
+//!   anonymous retry; a credential revoked **after** a successful
+//!   download leaves the copy the service holds in place and the
+//!   upstream unasked; a redirection to another origin is refused; and a
+//!   package is never resolved against an origin that is not the declared
+//!   one.
 //! - **AC#3** — the cell is accredited for the dialect that was really
 //!   tested (`apm-registry`, **experimental**) and with the clients that
 //!   were really used (`apm` 0.39.2 and `curl`), and the conformance cell
@@ -176,6 +179,32 @@ fn the_proxy_repository(
                 "metadata_paths": ["versions"],
                 "ttl": { "metadata_secs": 0, "content_secs": 0 },
                 "stale_if_error_secs": 3600,
+            },
+        },
+    })
+}
+
+/// The apm repository in proxy mode, **without a cache configuration**.
+///
+/// Nothing is declared about the cache: no `metadata_paths`, no TTL and no
+/// stale window. The rule of the format is the one that applies — the
+/// versions document is **metadata** (the upstream republishes it when it
+/// publishes a version) and the archive of a version is **content**
+/// (immutable by its digest) — so the behaviour of the proxy is correct
+/// without the operator having to declare anything.
+fn the_proxy_repository_without_cache(
+    key: &str,
+    upstream: &str,
+    scopes: &[&str],
+) -> serde_json::Value {
+    serde_json::json!({
+        "key": key,
+        "format": "apm",
+        "proxy": {
+            "upstream": {
+                "id": "apm-upstream",
+                "url": upstream,
+                "scopes": scopes,
             },
         },
     })
@@ -869,6 +898,157 @@ fn the_proxy_replays_the_install_with_the_client_cache_empty_and_the_upstream_go
     support::stop(&mut service);
 }
 
+/// AC#1 without a configuration of the cache: the versions document is
+/// revalidated by the rule of the format, and a version published
+/// upstream after the first read is seen.
+///
+/// The separation of the two kinds of the dialect belongs to the **format**,
+/// not to the operator: a repository that declares no `cache` block still
+/// treats the versions document as metadata (revalidated on every read)
+/// and the archive of a version as content (immutable by its digest).
+#[test]
+fn the_proxy_sees_a_version_published_upstream_without_a_cache_configuration() {
+    let deployment = Deployment::new();
+    let upstream = Upstream::start();
+    let package = a_package(&the_manifest(THE_PACKAGE, THE_VERSION), VALID_SKILL_DOC);
+    upstream.put(
+        THE_VERSIONS_PATH,
+        &the_versions_document(
+            THE_PACKAGE,
+            &[(THE_VERSION, &sha256_hex(&package), package.len() as u64)],
+        ),
+        None,
+    );
+    deployment.seed_repositories(&[the_proxy_repository_without_cache(
+        "mirror",
+        &upstream.base(),
+        &["v1/packages/"],
+    )]);
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &the_allowed_hosts(&[upstream.port()]),
+    )]);
+    let alice = support::token(FIRST_ACCOUNT, "alice");
+
+    // The first read: the document of the upstream, with the only version
+    // it holds.
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/mirror/v1/packages/acme/web-skills/versions",
+        &alice,
+    );
+    assert_eq!(answer.status, 200, "the versions document is served");
+    let document: Value = serde_json::from_slice(&answer.body).expect("the versions document");
+    assert_eq!(
+        document["versions"].as_array().expect("the versions").len(),
+        1,
+        "the upstream holds one version: {document}"
+    );
+
+    // The upstream publishes another version.
+    let newer = a_package(
+        &the_manifest(THE_PACKAGE, "1.1.0"),
+        b"---\nname: hello\ndescription: says hello\n---\n\n# the newer one\n",
+    );
+    upstream.put(
+        THE_VERSIONS_PATH,
+        &the_versions_document(
+            THE_PACKAGE,
+            &[
+                (THE_VERSION, &sha256_hex(&package), package.len() as u64),
+                ("1.1.0", &sha256_hex(&newer), newer.len() as u64),
+            ],
+        ),
+        None,
+    );
+
+    // The second read: the document was revalidated (it is metadata, and
+    // the rule is of the format), so the new version is offered.
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/mirror/v1/packages/acme/web-skills/versions",
+        &alice,
+    );
+    assert_eq!(answer.status, 200, "the versions document is served");
+    let document: Value = serde_json::from_slice(&answer.body).expect("the versions document");
+    let versions = document["versions"].as_array().expect("the versions");
+    assert_eq!(
+        versions.len(),
+        2,
+        "the version published upstream is seen: {document}"
+    );
+    assert!(
+        versions.iter().any(|version| version["version"] == "1.1.0"),
+        "the new version is the one the upstream published: {document}"
+    );
+    assert_eq!(
+        upstream.hits(THE_VERSIONS_PATH),
+        2,
+        "the upstream was asked twice: the document was revalidated"
+    );
+
+    support::stop(&mut service);
+}
+
+/// A well-formed document with nothing published is served as it is.
+///
+/// The upstream holds the package and has published no version: the
+/// document is well-formed and the answer is a `200` with an **empty**
+/// list. The proxy does not turn "nothing published" into an absence:
+/// the client reads what the upstream declares.
+#[test]
+fn the_proxy_serves_an_empty_versions_document_when_the_upstream_has_nothing_published() {
+    let deployment = Deployment::new();
+    let upstream = Upstream::start();
+    upstream.put(
+        THE_VERSIONS_PATH,
+        &the_versions_document(THE_PACKAGE, &[]),
+        None,
+    );
+    deployment.seed_repositories(&[the_proxy_repository_without_cache(
+        "mirror",
+        &upstream.base(),
+        &["v1/packages/"],
+    )]);
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &the_allowed_hosts(&[upstream.port()]),
+    )]);
+    let alice = support::token(FIRST_ACCOUNT, "alice");
+
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/mirror/v1/packages/acme/web-skills/versions",
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        200,
+        "the empty document is served: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let document: Value = serde_json::from_slice(&answer.body).expect("the versions document");
+    assert_eq!(
+        document["package"], THE_PACKAGE,
+        "the document names the package"
+    );
+    assert!(
+        document["versions"]
+            .as_array()
+            .expect("the versions")
+            .is_empty(),
+        "the list is empty: {document}"
+    );
+
+    support::stop(&mut service);
+}
+
 // ---------------------------------------------------------------------------
 // AC#2: the refusals of the proxy
 // ---------------------------------------------------------------------------
@@ -1182,11 +1362,11 @@ fn the_proxy_refuses_the_publication_of_a_package() {
 
 /// A credential that is revoked, or that is absent, is denied fail-closed.
 ///
-/// The repository declares a credential the service cannot provide (the
-/// operator did not allow the variable, or the secret is gone): the
-/// request is denied explicitly and the upstream is never asked with
-/// nothing. A credential the upstream rejects is denied the same way:
-/// there is no anonymous retry.
+/// The repository declares a credential the service cannot provide: one
+/// that the operator did not allow, and one that is allowed but is not
+/// set. The request is denied explicitly and the upstream is never asked
+/// with nothing. There is no anonymous retry: the upstream receives
+/// **nothing** in either case.
 #[test]
 fn the_proxy_denies_the_request_when_the_credential_of_the_upstream_is_revoked() {
     let deployment = Deployment::new();
@@ -1201,9 +1381,10 @@ fn the_proxy_denies_the_request_when_the_credential_of_the_upstream_is_revoked()
         None,
     );
     upstream.require_authorization("Bearer the-secret-of-the-upstream");
-    // Two repositories in front of the same upstream: one with the
+    // Three repositories in front of the same upstream: one with the
     // credential the operator allowed, one with a credential that is not
-    // allowed at all.
+    // allowed at all and one with a credential that is allowed but is not
+    // set.
     deployment.seed_repositories(&[
         the_proxy_repository(
             "mirror",
@@ -1217,6 +1398,12 @@ fn the_proxy_denies_the_request_when_the_credential_of_the_upstream_is_revoked()
             &["v1/packages/"],
             Some("env:HODEI_APM_REVOKED_TOKEN"),
         ),
+        the_proxy_repository(
+            "absent",
+            &upstream.base(),
+            &["v1/packages/"],
+            Some("env:HODEI_APM_ABSENT_TOKEN"),
+        ),
     ]);
     let alice = support::token(FIRST_ACCOUNT, "alice");
     let mut service = deployment.start(&[
@@ -1226,7 +1413,7 @@ fn the_proxy_denies_the_request_when_the_credential_of_the_upstream_is_revoked()
         ),
         (
             "HODEI_PROXY__ALLOWED_CREDENTIALS",
-            "HODEI_APM_UPSTREAM_TOKEN",
+            "HODEI_APM_UPSTREAM_TOKEN,HODEI_APM_ABSENT_TOKEN",
         ),
         ("HODEI_APM_UPSTREAM_TOKEN", "the-secret-of-the-upstream"),
     ]);
@@ -1263,16 +1450,204 @@ fn the_proxy_denies_the_request_when_the_credential_of_the_upstream_is_revoked()
         "the upstream was asked without a credential"
     );
 
+    // The credential that is allowed but is **not set**: the secret is
+    // absent, and the request is denied the same way.
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/absent/v1/packages/acme/web-skills/versions",
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        502,
+        "the request with an absent secret is denied: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(
+        upstream.requests().len(),
+        asked,
+        "the upstream was asked with an absent secret"
+    );
+
     support::stop(&mut service);
 }
 
-/// A redirection to an origin that is not allowed is refused.
+/// A credential the upstream rejects is denied, and there is no anonymous
+/// retry.
+///
+/// The upstream demands a credential of its own and the service is
+/// configured with **another** one: the upstream answers `401`, and the
+/// proxy refuses the request. The upstream is asked **once**, with the
+/// credential the configuration declares: there is no second request
+/// without `Authorization`.
+#[test]
+fn the_proxy_refuses_an_upstream_that_rejects_the_credential_and_never_retries_without_it() {
+    let deployment = Deployment::new();
+    let upstream = Upstream::start();
+    let package = a_package(&the_manifest(THE_PACKAGE, THE_VERSION), VALID_SKILL_DOC);
+    upstream.put(
+        THE_VERSIONS_PATH,
+        &the_versions_document(
+            THE_PACKAGE,
+            &[(THE_VERSION, &sha256_hex(&package), package.len() as u64)],
+        ),
+        None,
+    );
+    upstream.require_authorization("Bearer the-secret-of-the-upstream");
+    deployment.seed_repositories(&[the_proxy_repository(
+        "mirror",
+        &upstream.base(),
+        &["v1/packages/"],
+        Some("env:HODEI_APM_UPSTREAM_TOKEN"),
+    )]);
+    let alice = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[
+        (
+            "HODEI_PROXY__ALLOWED_HOSTS",
+            &the_allowed_hosts(&[upstream.port()]),
+        ),
+        (
+            "HODEI_PROXY__ALLOWED_CREDENTIALS",
+            "HODEI_APM_UPSTREAM_TOKEN",
+        ),
+        // The secret is there and the operator allowed it, but it is not
+        // the one the upstream demands.
+        ("HODEI_APM_UPSTREAM_TOKEN", "the-wrong-secret"),
+    ]);
+
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/mirror/v1/packages/acme/web-skills/versions",
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        502,
+        "the credential the upstream rejects is denied: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+
+    // The upstream was asked once, with the credential the configuration
+    // declares: there is no anonymous retry.
+    let seen = upstream.requests();
+    assert_eq!(seen.len(), 1, "the upstream was asked once: {seen:?}");
+    assert_eq!(
+        seen[0].authorization.as_deref(),
+        Some("Bearer the-wrong-secret"),
+        "the request carried the credential the configuration declares"
+    );
+
+    support::stop(&mut service);
+}
+
+/// The revocation of a credential **after** a successful download.
+///
+/// The service downloads the package with the credential it has, and the
+/// credential is then revoked: the operator no longer allows the variable.
+/// What the service does with the copy it holds is **measured**, not
+/// assumed: the policy of the repository declares a stale window, so the
+/// copy answers, and the upstream is never asked again —not even without
+/// a credential.
+#[test]
+fn the_proxy_serves_its_own_copy_when_the_credential_is_revoked_after_the_download() {
+    let deployment = Deployment::new();
+    let upstream = Upstream::start();
+    let package = a_package(&the_manifest(THE_PACKAGE, THE_VERSION), VALID_SKILL_DOC);
+    upstream.put(
+        THE_VERSIONS_PATH,
+        &the_versions_document(
+            THE_PACKAGE,
+            &[(THE_VERSION, &sha256_hex(&package), package.len() as u64)],
+        ),
+        None,
+    );
+    upstream.put(THE_DOWNLOAD_PATH, &package, None);
+    upstream.require_authorization("Bearer the-secret-of-the-upstream");
+    deployment.seed_repositories(&[the_proxy_repository(
+        "mirror",
+        &upstream.base(),
+        &["v1/packages/"],
+        Some("env:HODEI_APM_UPSTREAM_TOKEN"),
+    )]);
+    let alice = support::token(FIRST_ACCOUNT, "alice");
+
+    // The first service: the credential is allowed and the download
+    // succeeds.
+    let mut service = deployment.start(&[
+        (
+            "HODEI_PROXY__ALLOWED_HOSTS",
+            &the_allowed_hosts(&[upstream.port()]),
+        ),
+        (
+            "HODEI_PROXY__ALLOWED_CREDENTIALS",
+            "HODEI_APM_UPSTREAM_TOKEN",
+        ),
+        ("HODEI_APM_UPSTREAM_TOKEN", "the-secret-of-the-upstream"),
+    ]);
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/mirror/v1/packages/acme/web-skills/versions/1.0.0/download",
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        200,
+        "the download succeeds with the credential: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let asked = upstream.requests().len();
+    assert!(asked > 0, "the upstream was asked for the download");
+
+    // The credential is revoked: the operator no longer allows the
+    // variable, so the service cannot provide it.
+    support::stop(&mut service);
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &the_allowed_hosts(&[upstream.port()]),
+    )]);
+
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/mirror/v1/packages/acme/web-skills/versions/1.0.0/download",
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        200,
+        "the copy the service holds answers: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(
+        answer.header("x-hodei-cache").as_deref(),
+        Some("stale"),
+        "the answer is the copy the service holds: {}",
+        answer.headers
+    );
+    assert_eq!(
+        upstream.requests().len(),
+        asked,
+        "the upstream received nothing: the revocation is respected and there is no anonymous retry"
+    );
+
+    support::stop(&mut service);
+}
+
+/// A redirection to another origin is refused.
 ///
 /// The redirection is not followed: the origin it names is not the origin
-/// the configuration declares, and it is not in the egress list either.
-/// The origin that was named receives nothing.
+/// the configuration declares. The egress list allows that origin —the
+/// refusal is not the egress policy's— and it is still never asked: the
+/// hop is refused before it is made.
 #[test]
-fn the_proxy_refuses_a_redirection_to_an_origin_it_was_not_allowed() {
+fn the_proxy_refuses_a_redirection_to_another_origin() {
     let deployment = Deployment::new();
     let upstream = Upstream::start();
     let elsewhere = Upstream::start();
@@ -1297,7 +1672,7 @@ fn the_proxy_refuses_a_redirection_to_an_origin_it_was_not_allowed() {
     )]);
     let mut service = deployment.start(&[(
         "HODEI_PROXY__ALLOWED_HOSTS",
-        &the_allowed_hosts(&[upstream.port()]),
+        &the_allowed_hosts(&[upstream.port(), elsewhere.port()]),
     )]);
     let alice = support::token(FIRST_ACCOUNT, "alice");
 
@@ -1314,6 +1689,9 @@ fn the_proxy_refuses_a_redirection_to_an_origin_it_was_not_allowed() {
         "the redirection to an origin that is not allowed is refused: {}",
         String::from_utf8_lossy(&answer.body)
     );
+    // The origin the redirection named is **allowed** by the egress list
+    // and is still never asked: a redirection to another origin is
+    // refused before the next hop, not after it.
     assert!(
         elsewhere.requests().is_empty(),
         "the origin the redirection named received nothing"
@@ -1326,7 +1704,8 @@ fn the_proxy_refuses_a_redirection_to_an_origin_it_was_not_allowed() {
 /// one.
 ///
 /// The upstream does not have the package: the answer is the absence, and
-/// no other origin is asked for it.
+/// no other origin is asked for it. The other origin is **allowed** by the
+/// egress list —the proxy could have asked it— and it is never asked.
 #[test]
 fn the_proxy_never_resolves_a_package_against_another_origin() {
     let deployment = Deployment::new();
@@ -1346,7 +1725,7 @@ fn the_proxy_never_resolves_a_package_against_another_origin() {
     )]);
     let mut service = deployment.start(&[(
         "HODEI_PROXY__ALLOWED_HOSTS",
-        &the_allowed_hosts(&[upstream.port()]),
+        &the_allowed_hosts(&[upstream.port(), elsewhere.port()]),
     )]);
     let alice = support::token(FIRST_ACCOUNT, "alice");
 

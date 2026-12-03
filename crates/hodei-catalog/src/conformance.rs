@@ -735,6 +735,23 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
                 client: "curl",
                 modality: "proxy",
             },
+            // The rule of the dialect about the cache and the promise of
+            // the credential are proven in the same suite: the versions
+            // document is revalidated without any cache configuration, and
+            // a credential revoked after a download leaves the copy the
+            // service holds in place without asking the upstream again.
+            ConformanceCase {
+                suite: "hsp379_apm_proxy",
+                case: "the_proxy_sees_a_version_published_upstream_without_a_cache_configuration",
+                client: "curl",
+                modality: "proxy",
+            },
+            ConformanceCase {
+                suite: "hsp379_apm_proxy",
+                case: "the_proxy_serves_its_own_copy_when_the_credential_is_revoked_after_the_download",
+                client: "curl",
+                modality: "proxy",
+            },
         ],
         (Terraform, Proxy) => &[ConformanceCase {
             suite: "hsp304_terraform_init",

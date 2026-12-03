@@ -196,6 +196,26 @@ impl PackageRef {
     }
 }
 
+/// The suffix of the path of an archive of a version: the download of
+/// the dialect.
+pub const DOWNLOAD_SUFFIX: &str = "/download";
+
+/// Whether the asset path holds the bytes of a package.
+///
+/// The archive of a version is the **content** of the dialect: its
+/// identity is the package and the version that own it, and the bytes of
+/// a published version do not change. Everything else the surface asks
+/// for — the versions document — is **metadata**: the upstream
+/// republishes it when it publishes a version, and a change in it is an
+/// update and not a breach.
+///
+/// The rule holds for both modalities: the path of the archive in the
+/// hosted surface is the one of the catalog (`{version}.zip`) and the one
+/// of the proxy surface is the path of the download.
+pub fn is_content_path(asset_path: &str) -> bool {
+    asset_path.ends_with(DOWNLOAD_SUFFIX) || asset_path.ends_with(".zip")
+}
+
 /// The owner as the wire carries it: its segments joined by `%2F`.
 fn the_wire_owner(owner: &str) -> String {
     owner.split('/').collect::<Vec<_>>().join("%2F")

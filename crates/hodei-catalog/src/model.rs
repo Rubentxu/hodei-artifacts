@@ -118,12 +118,24 @@ pub enum RepositoryFormat {
     /// manifest (`apm.yml`) names the package and whose content is Agent
     /// Skills (`SKILL.md` under `.apm/skills/`).
     ///
-    /// The served modality is the hosted one, accredited with the real
-    /// client: `apm` 0.39.2 (the pinned version) publishes (`PUT`) and
-    /// installs from the registry, and the conformance cases of
-    /// `hsp371_apm_hosted_it` are the declared evidence. Neither proxy nor
-    /// group is served: the upstream dialect and the composed resolution
-    /// have not been proven with a real client.
+    /// Two modalities are served:
+    ///
+    /// - **hosted**: accredited with the real client — `apm` 0.39.2 (the
+    ///   pinned version) publishes (`PUT`) and installs from the registry,
+    ///   and the conformance cases of `hsp371_apm_hosted_it` are the
+    ///   declared evidence.
+    /// - **proxy**: the client resolves the versions document and the
+    ///   archive against the upstream the repository declares, and the
+    ///   service keeps the digest and the origin of what it downloaded.
+    ///   The evidence is `hsp379_apm_proxy`: the real client installs
+    ///   through the proxy, and the install is replayed with the client
+    ///   cache empty and the upstream gone. The upstream that was really
+    ///   tested is **a second Hodei** speaking the same dialect, so no
+    ///   compatibility with another implementation of the dialect is
+    ///   claimed.
+    ///
+    /// The `group` modality is not served: the composed resolution has
+    /// not been proven with a real client.
     Apm,
 }
 
