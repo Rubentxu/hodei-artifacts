@@ -59,6 +59,7 @@ use super::raw::{
 };
 use crate::app_state::AppState;
 use crate::audit::AuditResult;
+use crate::handlers::raw_group::{Step, record_resolution, trail_text};
 use crate::handlers::{correlation_id, record_audit};
 use crate::proxy::fetch::{FetchError, Fetched, NotModified, ProxyFetcher, Validators};
 use crate::resolution::CacheStatus;
@@ -262,12 +263,49 @@ async fn read_route(
     read: &TheRead<'_>,
     correlation: &str,
 ) -> Result<Response, Failure> {
+    // A group composes its members: the identity of a version decides
+    // which member answers, and the members never mix.
+    if repository.mode == RepositoryMode::Group {
+        return read_group(state, context, repository, route, read, correlation).await;
+    }
+    read_leaf(state, context, repository, route, read, correlation).await
+}
+
+/// The read of a repository that holds or mirrors content: the hosted and
+/// the proxy surfaces.
+///
+/// A group asks a member through this: the member answers as it would
+/// have answered alone, and the group does not translate what it says.
+async fn read_leaf(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    route: Route,
+    read: &TheRead<'_>,
+    correlation: &str,
+) -> Result<Response, Failure> {
     // A proxy resolves against its upstream: the hosted listing is not
     // consulted, because what the upstream holds is not what this
     // repository holds.
     if repository.mode == RepositoryMode::Proxy {
         return read_proxy(state, context, repository, route, read, correlation).await;
     }
+    read_member(state, context, repository, route, read, correlation).await
+}
+
+/// The read of a repository that holds the content: the hosted surface.
+///
+/// The group calls this for the member that owns the version the client
+/// names, so that the bytes and the documents of a version are the ones
+/// of that member and of no other.
+async fn read_member(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    route: Route,
+    read: &TheRead<'_>,
+    correlation: &str,
+) -> Result<Response, Failure> {
     let base = &read.base;
     let head = read.head;
     match route {
@@ -419,6 +457,789 @@ async fn read_route(
     }
 }
 
+// ---------------------------------------------------------------------------
+// The group
+// ---------------------------------------------------------------------------
+
+/// How many pages of versions are read from a member of a group.
+///
+/// The listing of a collection is composed of the listings of the
+/// members, and a member that has more versions than this is a member
+/// this group does not read: the group says so instead of answering with
+/// a listing that is not the whole one.
+const MAX_MEMBER_PAGES: usize = 20;
+
+/// The reservation of a collection that a hosted repository of the
+/// account already holds.
+struct Reservation {
+    /// The repository that holds it, when the principal may name it.
+    holder: Option<String>,
+}
+
+/// The members of a group, and the rules that apply to what they answer.
+struct TheMembers {
+    /// The members that are consulted, in the order of the precedence.
+    leaves: Vec<RepositoryDescriptor>,
+    /// The members the reservation of the group left out.
+    denied: Vec<String>,
+    /// The reservation that left them out.
+    judgement: Option<hodei_catalog::Judgement>,
+    /// Whether a hosted repository of the account already holds the
+    /// collection: the proxy members do not answer for it.
+    reserved: Option<Reservation>,
+}
+
+/// The members of a group, with the rules that apply to them.
+///
+/// The path the reservation of the group is judged on is the **namespace**
+/// of the collection: the namespaces a group reserves are the namespaces
+/// of the collections, and the namespace is the first segment of the
+/// path.
+///
+/// A collection that a hosted repository of the account already holds is
+/// reserved too: the proxy members of the group do not answer for it, so
+/// no upstream ever impersonates what the account published.
+async fn the_members(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    reference: &CollectionRef,
+) -> Result<TheMembers, Failure> {
+    let path = the_identity_of(reference);
+    let (leaves, denied, judgement) =
+        super::raw_group::the_governed_leaves(state, context, group, &path)
+            .await
+            .map_err(Failure::from)?;
+    let reserved = the_hosted_collision(state, context, reference).await?;
+    Ok(TheMembers {
+        leaves,
+        denied,
+        judgement,
+        reserved,
+    })
+}
+
+/// The identity of a collection in the trail of a resolution.
+fn the_identity_of(reference: &CollectionRef) -> String {
+    format!("{}/{}", reference.namespace, reference.name)
+}
+
+/// The collection that a hosted repository of the account holds, if any.
+///
+/// A collection that a **hosted** galaxy repository of the same account
+/// already knows is reserved: the proxy members of the group resolve
+/// neither its versions nor its bytes against the upstream, neither live
+/// nor from the cache. An upstream that answered for a collection the
+/// hosted one already published would be an impersonation.
+///
+/// Cedar decides whether the holder may be **named**: the walk discovers
+/// every holder of the account, and a repository the principal cannot read
+/// still reserves the collection -- but the answer never says it exists.
+async fn the_hosted_collision(
+    state: &AppState,
+    context: &VerifiedContext,
+    reference: &CollectionRef,
+) -> Result<Option<Reservation>, Failure> {
+    let search = state
+        .catalog_search
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let reader = state
+        .catalog_reader
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let account = context.account().as_str();
+    let repositories = search
+        .repositories(account)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    let prefix = format!("{}/", reference.asset_prefix());
+    let mut invisible = false;
+    for repository in repositories {
+        if repository.format != RepositoryFormat::Galaxy
+            || repository.mode != RepositoryMode::Hosted
+        {
+            continue;
+        }
+        let known = reader
+            .assets_under(account, &repository.repo_key, &prefix)
+            .await
+            .map_err(|error| Failure::from(the_publication_error(&error)))?;
+        if known.is_empty() {
+            continue;
+        }
+        let readable =
+            super::raw_group::can_read(state, context, &repository).map_err(Failure::from)?;
+        if !readable {
+            invisible = true;
+            continue;
+        }
+        return Ok(Some(Reservation {
+            holder: Some(repository.repo_key),
+        }));
+    }
+    Ok(invisible.then_some(Reservation { holder: None }))
+}
+
+/// A read of a **group** galaxy repository.
+///
+/// The group stores nothing: it is an ordered list of repositories, and
+/// what it serves is the composition of what they hold. The identity of
+/// a version decides which member answers: the member that declares it
+/// owns it, with its artifact, its digest and its signatures, and a
+/// version never comes from two members.
+///
+/// The group never publishes: it holds no collection of its own, and
+/// there is no upload it would accept.
+async fn read_group(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    route: Route,
+    read: &TheRead<'_>,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    match route {
+        // The discovery is the group's: the client discovers the API it
+        // speaks, and this surface speaks the collections API v3.
+        Route::ApiRoot => Ok(json_response(
+            StatusCode::OK,
+            &galaxy::api_root_document(),
+            correlation,
+        )),
+        // A group stores nothing: there is no upload here, and there is
+        // no import task to wait for.
+        Route::Publish | Route::ImportTask(_) => Err(Failure::the_failure(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "not_supported",
+            "a galaxy group does not publish collections",
+        )),
+        Route::CollectionDetail(reference) => {
+            read_group_detail(state, context, group, &reference, read, correlation).await
+        }
+        Route::CollectionVersions(reference) => {
+            read_group_versions(state, context, group, &reference, read, correlation).await
+        }
+        Route::CollectionVersion(reference, version) => {
+            read_group_version(
+                state,
+                context,
+                group,
+                &reference,
+                &version,
+                read,
+                correlation,
+            )
+            .await
+        }
+        Route::Artifact(digest, reference, version) => {
+            read_group_artifact(
+                state,
+                context,
+                group,
+                &digest,
+                &reference,
+                &version,
+                read,
+                correlation,
+            )
+            .await
+        }
+    }
+}
+
+/// The document of a collection, as the group composes it.
+///
+/// The history of a collection is the history of what the members hold:
+/// the day its content arrived and the day it moved last. Both are
+/// composed from the members that declare it.
+async fn read_group_detail(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    reference: &CollectionRef,
+    read: &TheRead<'_>,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let members = the_members(state, context, group, reference).await?;
+    let (composed, contributors) =
+        the_composed_versions(state, context, group, &members, reference, correlation).await?;
+    if composed.is_empty() {
+        record_resolution(
+            state,
+            context,
+            group,
+            &the_identity_of(reference),
+            "",
+            false,
+            correlation,
+        );
+        return Err(the_unserved(group, reference, &members));
+    }
+    let (created_at, updated_at) = the_history_of_entries(&composed);
+    let mut response = json_response(
+        StatusCode::OK,
+        &galaxy::collection_document(&read.base, reference, created_at, updated_at),
+        correlation,
+    );
+    crate::resolution::apply_group_headers(
+        &mut response,
+        &Some((contributors.join(","), group.config.version)),
+    );
+    Ok(response)
+}
+
+/// The listing of the versions of a collection, as the group composes it.
+///
+/// The listing is the union of what the members declare, and each
+/// version belongs to the member that owns it: the first one that
+/// declares it. The page the client asked for is a page of that union.
+async fn read_group_versions(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    reference: &CollectionRef,
+    read: &TheRead<'_>,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let members = the_members(state, context, group, reference).await?;
+    let (composed, contributors) =
+        the_composed_versions(state, context, group, &members, reference, correlation).await?;
+    if composed.is_empty() {
+        record_resolution(
+            state,
+            context,
+            group,
+            &the_identity_of(reference),
+            "",
+            false,
+            correlation,
+        );
+        return Err(the_unserved(group, reference, &members));
+    }
+    let page = galaxy::the_page_of(read.query);
+    let start = page.offset.min(composed.len());
+    let end = (page.offset + page.limit).min(composed.len());
+    let window = &composed[start..end];
+    // One more entry than the window says there is a page after this
+    // one; the client follows the link and asks again.
+    let next = if end < composed.len() {
+        Some(galaxy::the_next_link(
+            &read.base,
+            reference,
+            galaxy::Page {
+                limit: page.limit,
+                offset: end,
+            },
+        ))
+    } else {
+        None
+    };
+    let document =
+        galaxy::versions_page_document(&read.base, reference, window, page, next.as_deref());
+    let mut response = json_response(StatusCode::OK, &document, correlation);
+    crate::resolution::apply_group_headers(
+        &mut response,
+        &Some((contributors.join(","), group.config.version)),
+    );
+    Ok(response)
+}
+
+/// The document of one version, as the group serves it.
+///
+/// The version belongs to the member that declares it first, and the
+/// document is built here with the **group's** base: the client stays
+/// here, and the bytes it downloads are the ones of the member that
+/// owns the version.
+async fn read_group_version(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    reference: &CollectionRef,
+    version: &str,
+    read: &TheRead<'_>,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let (owner, identity) =
+        the_owner_of(state, context, group, reference, version, correlation).await?;
+    // The dependencies of the version are the ones the owner declares:
+    // the ones it read from the artifact, or the ones the upstream
+    // declared. They are never the ones of another member.
+    let dependencies = match identity.dependencies.clone() {
+        Some(dependencies) => dependencies,
+        None => json!({}),
+    };
+    let document = galaxy::version_document_with_signatures(
+        &read.base,
+        reference,
+        version,
+        &identity.digest,
+        identity.size,
+        &dependencies,
+        &identity.signatures,
+    );
+    let mut response = json_response(StatusCode::OK, &document, correlation);
+    crate::resolution::apply_group_headers(
+        &mut response,
+        &Some((owner.repo_key.clone(), group.config.version)),
+    );
+    Ok(response)
+}
+
+/// The bytes of a version, as the group serves them.
+///
+/// The bytes are the bytes of the member that owns the version: the
+/// group asks that member, and the member answers as it would have
+/// answered alone. The digest of the URL is the one the version
+/// document declared, and the member checks the bytes against it.
+#[allow(clippy::too_many_arguments)]
+async fn read_group_artifact(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    digest: &str,
+    reference: &CollectionRef,
+    version: &str,
+    read: &TheRead<'_>,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let (owner, _) = the_owner_of(state, context, group, reference, version, correlation).await?;
+    let route = Route::Artifact(digest.to_string(), reference.clone(), version.to_string());
+    let mut response = read_leaf(state, context, &owner, route, read, correlation).await?;
+    crate::resolution::apply_group_headers(
+        &mut response,
+        &Some((owner.repo_key.clone(), group.config.version)),
+    );
+    Ok(response)
+}
+
+/// The member that owns a version of a collection.
+///
+/// The members are asked in the order of the precedence of the group and
+/// the first one that declares the version owns it. A version that two
+/// members declare is a **collision of identity** when they do not
+/// declare it the same way --a different digest or different signatures--,
+/// and the group refuses it instead of composing one identity out of
+/// two: the bytes of a version would depend on which member answered, and
+/// a version whose bytes move is not a version.
+async fn the_owner_of(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    reference: &CollectionRef,
+    version: &str,
+    correlation: &str,
+) -> Result<(RepositoryDescriptor, galaxy::VersionIdentity), Failure> {
+    let members = the_members(state, context, group, reference).await?;
+    let mut trail: Vec<(String, Step)> = members
+        .denied
+        .iter()
+        .map(|key| (key.clone(), Step::Deny))
+        .collect();
+    let mut declared: Vec<(RepositoryDescriptor, galaxy::VersionIdentity)> = Vec::new();
+    for member in &members.leaves {
+        let key = member.repo_key.clone();
+        if members.reserved.is_some() && member.mode == RepositoryMode::Proxy {
+            // The reservation outranks the precedence of every proxy
+            // member, readable holder or not.
+            trail.push((key, Step::Deny));
+            continue;
+        }
+        let answer =
+            match the_member_version(state, context, member, reference, version, correlation).await
+            {
+                Ok(answer) => answer,
+                Err(error) => {
+                    // The member failed: the resolution stops there. Jumping
+                    // to the next member would serve content that perhaps is
+                    // not what this one would have given.
+                    trail.push((key, Step::Error));
+                    record_resolution(
+                        state,
+                        context,
+                        group,
+                        &the_identity_of(reference),
+                        &trail_text(&trail),
+                        false,
+                        correlation,
+                    );
+                    return Err(error);
+                }
+            };
+        match answer {
+            TheVersion::Declared(identity) => {
+                trail.push((key.clone(), Step::Hit));
+                declared.push((member.clone(), identity));
+            }
+            TheVersion::Missing => trail.push((key, Step::Miss)),
+        }
+    }
+    let Some((owner, identity)) = declared.first().cloned() else {
+        record_resolution(
+            state,
+            context,
+            group,
+            &the_identity_of(reference),
+            &trail_text(&trail),
+            false,
+            correlation,
+        );
+        return Err(the_unserved(group, reference, &members));
+    };
+    for (member, other) in declared.iter().skip(1) {
+        if !galaxy::the_same_identity(&identity, other) {
+            return Err(Failure::the_failure(
+                StatusCode::CONFLICT,
+                "conflict",
+                &format!(
+                    "the version {version} of {} is declared with a different identity by {} and \
+                     by {}: the group does not compose one identity out of two",
+                    reference.fqcn(),
+                    owner.repo_key,
+                    member.repo_key
+                ),
+            ));
+        }
+    }
+    record_resolution(
+        state,
+        context,
+        group,
+        &the_identity_of(reference),
+        &trail_text(&trail),
+        true,
+        correlation,
+    );
+    Ok((owner, identity))
+}
+
+/// The versions of a collection that the members of a group declare.
+///
+/// The members are asked in the order of the precedence, and what they
+/// declare is composed by it: each version belongs to the first member
+/// that declares it.
+async fn the_composed_versions(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    members: &TheMembers,
+    reference: &CollectionRef,
+    correlation: &str,
+) -> Result<(Vec<galaxy::VersionEntry>, Vec<String>), Failure> {
+    let mut trail: Vec<(String, Step)> = members
+        .denied
+        .iter()
+        .map(|key| (key.clone(), Step::Deny))
+        .collect();
+    let mut contributions: Vec<Vec<galaxy::VersionEntry>> = Vec::new();
+    let mut contributors: Vec<String> = Vec::new();
+    for member in &members.leaves {
+        let key = member.repo_key.clone();
+        if members.reserved.is_some() && member.mode == RepositoryMode::Proxy {
+            trail.push((key, Step::Deny));
+            continue;
+        }
+        let answer = match the_member_versions(state, context, member, reference, correlation).await
+        {
+            Ok(answer) => answer,
+            Err(error) => {
+                trail.push((key, Step::Error));
+                record_resolution(
+                    state,
+                    context,
+                    group,
+                    &the_identity_of(reference),
+                    &trail_text(&trail),
+                    false,
+                    correlation,
+                );
+                return Err(error);
+            }
+        };
+        match answer {
+            TheVersions::Declared(entries) => {
+                trail.push((key.clone(), Step::Hit));
+                contributions.push(entries);
+                contributors.push(key);
+            }
+            TheVersions::Missing => trail.push((key, Step::Miss)),
+        }
+    }
+    Ok((galaxy::compose_versions(&contributions), contributors))
+}
+
+/// Why nobody served a collection, when nobody did.
+///
+/// The order is the order of the explanations: the reservation that can
+/// be named, the namespace rule that denied the members, and only then
+/// the absence.
+fn the_unserved(
+    group: &RepositoryDescriptor,
+    reference: &CollectionRef,
+    members: &TheMembers,
+) -> Failure {
+    if let Some(Reservation {
+        holder: Some(holder),
+    }) = &members.reserved
+    {
+        return Failure::the_failure(
+            StatusCode::CONFLICT,
+            "conflict",
+            &format!(
+                "the collection {} is reserved by the hosted repository {holder}: the group does \
+                 not resolve it from its proxy members",
+                reference.fqcn()
+            ),
+        );
+    }
+    if let Some(judgement) = &members.judgement
+        && !members.denied.is_empty()
+    {
+        return super::raw_group::the_group_reservation_explanation(
+            group,
+            judgement,
+            &members.denied,
+        )
+        .into();
+    }
+    RawApiError::NotFound.into()
+}
+
+/// What a member of a group says about the versions of a collection.
+enum TheVersions {
+    /// The versions it declares.
+    Declared(Vec<galaxy::VersionEntry>),
+    /// It says with certainty that it does not have the collection.
+    Missing,
+}
+
+/// What a member of a group says about one version of a collection.
+enum TheVersion {
+    /// The version it declares, with its identity.
+    Declared(galaxy::VersionIdentity),
+    /// It says with certainty that it does not have the version.
+    Missing,
+}
+
+/// The versions of a collection that a member declares.
+///
+/// A hosted member declares the versions it holds: one version is one
+/// asset, `artifacts/{ns}/{name}/{version}.tar.gz`. A proxy member
+/// declares the versions the upstream holds, and it is asked for all of
+/// them: the listing the group composes is the union of the listings of
+/// its members, and a listing that stops at the first page would not be
+/// the listing of the member.
+async fn the_member_versions(
+    state: &AppState,
+    context: &VerifiedContext,
+    member: &RepositoryDescriptor,
+    reference: &CollectionRef,
+    correlation: &str,
+) -> Result<TheVersions, Failure> {
+    if member.mode == RepositoryMode::Proxy {
+        return the_upstream_versions(state, context, member, reference, correlation).await;
+    }
+    let records = assets_under(state, context, member, &reference.asset_prefix()).await?;
+    let entries = the_version_entries(reference, &records);
+    Ok(if entries.is_empty() {
+        TheVersions::Missing
+    } else {
+        TheVersions::Declared(entries)
+    })
+}
+
+/// The versions of a collection that the upstream of a proxy member
+/// declares.
+async fn the_upstream_versions(
+    state: &AppState,
+    context: &VerifiedContext,
+    member: &RepositoryDescriptor,
+    reference: &CollectionRef,
+    correlation: &str,
+) -> Result<TheVersions, Failure> {
+    let upstream = the_upstream(member)?;
+    let route = Route::CollectionVersions(reference.clone());
+    let mut entries: Vec<galaxy::VersionEntry> = Vec::new();
+    let mut offset = 0usize;
+    for _ in 0..MAX_MEMBER_PAGES {
+        let page = galaxy::Page {
+            limit: galaxy::MAX_PAGE_SIZE,
+            offset,
+        };
+        let (asset_path, url) = the_document_target(&upstream, &route, page)?;
+        let document = match the_document(
+            state,
+            context,
+            member,
+            &upstream,
+            DocumentKind::Versions,
+            &asset_path,
+            url,
+            correlation,
+        )
+        .await
+        {
+            Ok(document) => document,
+            // A 404 from an upstream means that it does not have the
+            // collection: it is a MISS, not a failure.
+            Err(Failure::Raw(RawApiError::NotFound)) => return Ok(TheVersions::Missing),
+            Err(error) => return Err(error),
+        };
+        let served = the_entries_of(&document.document);
+        let count = served.len();
+        entries.extend(served);
+        if count == 0 {
+            break;
+        }
+        offset += count;
+        let more = match galaxy::the_upstream_count(&document.document) {
+            Some(count) => offset < count,
+            None => galaxy::the_upstream_next(&document.document).is_some(),
+        };
+        if !more {
+            break;
+        }
+        if offset >= galaxy::MAX_PAGE_SIZE * MAX_MEMBER_PAGES {
+            return Err(Failure::the_failure(
+                StatusCode::BAD_GATEWAY,
+                "invalid",
+                "the upstream declares more versions than this group reads",
+            ));
+        }
+    }
+    Ok(if entries.is_empty() {
+        TheVersions::Missing
+    } else {
+        TheVersions::Declared(entries)
+    })
+}
+
+/// The entries of a page of versions, as the group reads them.
+fn the_entries_of(document: &Value) -> Vec<galaxy::VersionEntry> {
+    let Some(entries) = galaxy::the_upstream_versions(document) else {
+        return Vec::new();
+    };
+    entries
+        .iter()
+        .filter_map(|entry| {
+            let version = entry.get("version").and_then(Value::as_str)?;
+            Some(galaxy::VersionEntry {
+                version: version.to_string(),
+                created_at: the_date_of(entry.get("created_at")),
+            })
+        })
+        .collect()
+}
+
+/// The date a listing declares.
+///
+/// A date that is not a date is not one: the entry keeps the moment the
+/// epoch names, and the listing says that nothing happened before it.
+fn the_date_of(value: Option<&Value>) -> chrono::DateTime<Utc> {
+    value
+        .and_then(Value::as_str)
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text).ok())
+        .map(|at| at.with_timezone(&Utc))
+        .unwrap_or_else(|| chrono::DateTime::from_timestamp(0, 0).expect("the epoch is a moment"))
+}
+
+/// The identity of a version that a member declares.
+///
+/// A hosted member declares the digest of the asset it holds and no
+/// signature: a collection published here is not signed. A proxy member
+/// declares what the upstream declares: the digest, the size, the
+/// dependencies and the signatures.
+async fn the_member_version(
+    state: &AppState,
+    context: &VerifiedContext,
+    member: &RepositoryDescriptor,
+    reference: &CollectionRef,
+    version: &str,
+    correlation: &str,
+) -> Result<TheVersion, Failure> {
+    if member.mode == RepositoryMode::Proxy {
+        return the_upstream_version(state, context, member, reference, version, correlation).await;
+    }
+    let Some(record) = the_version_asset(state, context, member, reference, version).await? else {
+        return Ok(TheVersion::Missing);
+    };
+    // The dependencies of a hosted version are the ones its artifact
+    // carries: they are read from the artifact itself, and only for the
+    // member that owns the version.
+    let dependencies = the_dependencies_of(state, &record).await?;
+    Ok(TheVersion::Declared(galaxy::VersionIdentity {
+        digest: record.digest.value.clone(),
+        size: record.size_bytes,
+        dependencies: Some(dependencies),
+        signatures: json!([]),
+    }))
+}
+
+/// The identity of a version that the upstream of a proxy member
+/// declares.
+async fn the_upstream_version(
+    state: &AppState,
+    context: &VerifiedContext,
+    member: &RepositoryDescriptor,
+    reference: &CollectionRef,
+    version: &str,
+    correlation: &str,
+) -> Result<TheVersion, Failure> {
+    let upstream = the_upstream(member)?;
+    let route = Route::CollectionVersion(reference.clone(), version.to_string());
+    let (asset_path, url) = the_document_target(
+        &upstream,
+        &route,
+        galaxy::Page {
+            limit: galaxy::MAX_PAGE_SIZE,
+            offset: 0,
+        },
+    )?;
+    let document = match the_document(
+        state,
+        context,
+        member,
+        &upstream,
+        DocumentKind::Version,
+        &asset_path,
+        url,
+        correlation,
+    )
+    .await
+    {
+        Ok(document) => document,
+        // A 404 from an upstream means that it does not have that
+        // version: it is a MISS, not a failure.
+        Err(Failure::Raw(RawApiError::NotFound)) => return Ok(TheVersion::Missing),
+        Err(error) => return Err(error),
+    };
+    let Some(digest) = galaxy::the_upstream_digest(&document.document) else {
+        return Err(Failure::the_failure(
+            StatusCode::BAD_GATEWAY,
+            "invalid",
+            "the upstream does not declare the sha256 of the artifact",
+        ));
+    };
+    Ok(TheVersion::Declared(galaxy::VersionIdentity {
+        digest,
+        size: document
+            .document
+            .pointer("/artifact/size")
+            .and_then(Value::as_u64)
+            .unwrap_or(0),
+        dependencies: document
+            .document
+            .pointer("/metadata/dependencies")
+            .cloned()
+            .or_else(|| Some(json!({}))),
+        signatures: document
+            .document
+            .get("signatures")
+            .cloned()
+            .unwrap_or_else(|| json!([])),
+    }))
+}
+
 /// The assets under a prefix, in the account of the principal.
 async fn assets_under(
     state: &AppState,
@@ -456,6 +1277,30 @@ fn the_history_of(records: &[AssetRecord]) -> (chrono::DateTime<Utc>, chrono::Da
     let mut updated_at = records
         .iter()
         .map(|record| record.updated_at)
+        .max()
+        .unwrap_or(created_at);
+    if updated_at < created_at {
+        (created_at, updated_at) = (updated_at, created_at);
+    }
+    (created_at, updated_at)
+}
+
+/// The history of a collection, as the group composes it.
+///
+/// The history of what the members hold is the history of the
+/// collection: the day its oldest version arrived and the day its newest
+/// one was published.
+fn the_history_of_entries(
+    entries: &[galaxy::VersionEntry],
+) -> (chrono::DateTime<Utc>, chrono::DateTime<Utc>) {
+    let mut created_at = entries
+        .iter()
+        .map(|entry| entry.created_at)
+        .min()
+        .unwrap_or_else(Utc::now);
+    let mut updated_at = entries
+        .iter()
+        .map(|entry| entry.created_at)
         .max()
         .unwrap_or(created_at);
     if updated_at < created_at {

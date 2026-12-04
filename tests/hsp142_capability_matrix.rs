@@ -767,9 +767,23 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
     let galaxy_group =
         hodei_catalog::conformance_cell(RepositoryFormat::Galaxy, RepositoryMode::Group);
     assert_eq!(
+        galaxy_group.dialect, "ansible-galaxy-v3",
+        "the galaxy group speaks the collections API v3 too"
+    );
+    assert_eq!(
         galaxy_group.status,
-        Accreditation::NotSupported,
-        "galaxy has no group modality"
+        Accreditation::NativeClient,
+        "the galaxy group is accredited with the real client"
+    );
+    assert_eq!(
+        galaxy_group.evidence,
+        &["hsp376_galaxy_group"],
+        "the galaxy group cell is proven by the galaxy group suite"
+    );
+    assert_eq!(
+        galaxy_group.native_client_evidence(),
+        vec!["hsp376_galaxy_group"],
+        "the galaxy group cell is proven by a real client binary"
     );
     // The proxy of models is accredited by the suite that exercises it
     // with the real client, and the seeded hub is not a modality that
@@ -806,23 +820,23 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
 #[test]
 fn a_fraudulent_declaration_fails_the_client() {
     // A cell accredited for a modality the release does not serve: the
-    // declaration says galaxy group is accredited, and the release does
-    // not serve galaxy group at all.
+    // declaration says terraform group is accredited, and the release
+    // does not serve terraform group at all.
     let mut matrix = hodei_catalog::conformance_matrix();
     for cell in matrix.iter_mut() {
-        if cell.format == RepositoryFormat::Galaxy && cell.mode == RepositoryMode::Group {
+        if cell.format == RepositoryFormat::Terraform && cell.mode == RepositoryMode::Group {
             cell.declarable = true;
             cell.served = true;
             cell.status = Accreditation::NativeClient;
-            cell.evidence = &["hsp217_galaxy_group"];
+            cell.evidence = &["hsp900_terraform_group"];
             cell.cases = &[];
             cell.note = "";
         }
     }
     let failure = audit(&matrix, RepositoryFormat::declared(), &served_pairs())
-        .expect_err("galaxy group is not served: the accreditation is a fraud");
+        .expect_err("terraform group is not served: the accreditation is a fraud");
     assert!(
-        failure.to_string().contains("galaxy") && failure.to_string().contains("group"),
+        failure.to_string().contains("terraform") && failure.to_string().contains("group"),
         "the explanation names the cell: {failure}"
     );
 

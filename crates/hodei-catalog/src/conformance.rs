@@ -311,6 +311,10 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         // of each one come from the member that owns them.
         (RepositoryFormat::Conan, RepositoryMode::Group) => &["hsp375_conan_group"],
         (RepositoryFormat::Galaxy, RepositoryMode::Hosted) => &["hsp217_galaxy_client"],
+        // The group is proven with the same real client: the suite installs a
+        // collection of the account and a collection of an upstream through
+        // one server, and every version comes from the member that owns it.
+        (RepositoryFormat::Galaxy, RepositoryMode::Group) => &["hsp376_galaxy_group"],
         (RepositoryFormat::Helm, RepositoryMode::Hosted) => &["hsp364_helm_client"],
         (RepositoryFormat::Helm, RepositoryMode::Proxy) => &["hsp365_helm_proxy"],
         // The group is proven with the same real client: the suite adds the
@@ -633,6 +637,16 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "ansible",
             modality: "hosted",
         }],
+        // The galaxy group is proven with the real client too: the suite
+        // installs a collection of the account and a dependency that only
+        // the upstream holds through one server, and the version of each
+        // one comes from the member that owns it.
+        (Galaxy, Group) => &[ConformanceCase {
+            suite: "hsp376_galaxy_group",
+            case: "the_galaxy_client_installs_an_own_collection_and_a_dependency_through_the_group",
+            client: "ansible",
+            modality: "group",
+        }],
         // The galaxy proxy is proven with the real client too: the suite
         // installs a collection through the proxy against an upstream that
         // answers with a signed redirection, and again with the upstream
@@ -868,8 +882,12 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
              roles API is not served"
         }
         (RepositoryFormat::Galaxy, RepositoryMode::Group) => {
-            "galaxy has no group modality: the composition of a resolution across members is \
-             not proven with the real client"
+            "galaxy group of the members of the account: the member that declares a collection \
+             version owns it, with its artifact, its digest and its signatures, so a version \
+             never comes from two members; a version that two members declare with a different \
+             identity is an explicit 409, a collection a hosted repository of the account holds \
+             is never resolved from the proxy members, a member that fails stops the \
+             resolution, and the group never publishes (hsp376_galaxy_group)"
         }
         (RepositoryFormat::Hf, RepositoryMode::Hosted) => {
             "hf seeded content is read-only content that the operator seeds: there is no API ingestion, so it is not a modality that can be declared; the seeded downloads are verified with hf in hsp218_hf_client"
@@ -2330,26 +2348,26 @@ mod tests {
     }
 
     /// A cell accredited for a modality the release does not serve: the
-    /// declaration says galaxy group is accredited, and the release does
-    /// not serve galaxy group at all. The audit refuses the accreditation
-    /// of what it does not serve.
+    /// declaration says terraform group is accredited, and the release
+    /// does not serve terraform group at all. The audit refuses the
+    /// accreditation of what it does not serve.
     #[test]
     fn a_cell_accredited_outside_the_service_is_refused() {
         let mut matrix = matrix();
         for cell in matrix.iter_mut() {
-            if cell.format == RepositoryFormat::Galaxy && cell.mode == RepositoryMode::Group {
+            if cell.format == RepositoryFormat::Terraform && cell.mode == RepositoryMode::Group {
                 cell.declarable = true;
                 cell.served = true;
                 cell.status = Accreditation::NativeClient;
-                cell.evidence = &["hsp217_galaxy_group"];
+                cell.evidence = &["hsp158_terraform_modules_client"];
                 cell.cases = &[];
                 cell.note = "";
             }
         }
         let failure = audit(&matrix, RepositoryFormat::declared(), &served_pairs())
-            .expect_err("galaxy group is not served: the accreditation is a fraud");
+            .expect_err("terraform group is not served: the accreditation is a fraud");
         assert!(
-            failure.to_string().contains("galaxy") && failure.to_string().contains("group"),
+            failure.to_string().contains("terraform") && failure.to_string().contains("group"),
             "the explanation names the cell: {failure}"
         );
     }
@@ -2477,28 +2495,28 @@ mod tests {
 
     /// A refusal proven in the dialect of the format: the refusal suite
     /// speaks of the format and of the modality it refuses. The subject is
-    /// a cell the release still refuses (galaxy has no group), because a
-    /// refusal cannot be proven on a cell the release serves.
+    /// a cell the release still refuses (terraform has no group), because
+    /// a refusal cannot be proven on a cell the release serves.
     #[test]
     fn a_refusal_suite_must_speak_of_the_format_and_the_modality() {
-        let mut galaxy_group = cell(RepositoryFormat::Galaxy, RepositoryMode::Group);
-        galaxy_group.refusal_evidence = &["hsp217_galaxy_group"];
+        let mut terraform_group = cell(RepositoryFormat::Terraform, RepositoryMode::Group);
+        terraform_group.refusal_evidence = &["hsp900_terraform_group"];
         accredits(
-            &galaxy_group,
-            "hsp217_galaxy_group",
-            "a galaxy group is refused",
+            &terraform_group,
+            "hsp900_terraform_group",
+            "a terraform group is refused",
         )
         .expect_err("accredits refuses what refuses is for");
         refuses(
-            &galaxy_group,
-            "hsp217_galaxy_group",
-            "a galaxy group is refused explicitly",
+            &terraform_group,
+            "hsp900_terraform_group",
+            "a terraform group is refused explicitly",
         )
-        .expect("the suite speaks of galaxy and of the group it refuses");
+        .expect("the suite speaks of terraform and of the group it refuses");
         let failure = refuses(
-            &galaxy_group,
-            "hsp217_galaxy_group",
-            "galaxy, refusing a composed answer without naming it",
+            &terraform_group,
+            "hsp900_terraform_group",
+            "terraform, refusing a composed answer without naming it",
         )
         .expect_err("the suite does not name the modality it refuses");
         assert!(

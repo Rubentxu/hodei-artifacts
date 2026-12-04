@@ -1,0 +1,996 @@
+//! The Ansible Galaxy **group** of HSP-376 against the real client
+//! (`ansible-galaxy`).
+//!
+//! A group Galaxy repository is an ordered list of members (a hosted one
+//! and a proxy one) behind one server. What the suite here demonstrates:
+//!
+//! # Precedence (the behavior the group documents)
+//!
+//! - The members are walked in the order the group's configuration
+//!   declares, and that order **is the precedence**. A **collection
+//!   version** belongs to the first member that declares it: its
+//!   artifact, its digest, its dependencies and its signatures are
+//!   served by that member and by no other.
+//! - The listing of a collection is the **union** of what the members
+//!   declare: a collection of the account and a collection of an
+//!   upstream are both in it, and each version is served by its owner.
+//! - A member that **fails** stops the resolution: the answer would
+//!   otherwise depend on the health of the members, and a resolution
+//!   that changes with the health of a member is a resolution that
+//!   mixes.
+//! - A version that two members declare with a **different identity** --a
+//!   different digest or different signatures-- is a collision of
+//!   identity and not a version: the group answers **409** instead of
+//!   composing one identity out of two.
+//! - A collection that a **hosted** repository of the account already
+//!   holds is **reserved**: the proxy members contribute nothing for it.
+//! - The group never publishes: `collection publish` against it is a
+//!   **405**.
+//!
+//! # What the client itself decides
+//!
+//! `ansible-galaxy` resolves the collection, reads the dependencies the
+//! version document declares and resolves them against the same server:
+//! the suite never re-implements the client. The `ansible-galaxy`
+//! binary is required in `GALAXY_BIN` (the UAT venv) or in the PATH:
+//! without it, the suite **fails** saying it is missing. Each run uses
+//! its own collections directory and its own `HOME`: nothing is read or
+//! written outside the deployment directory.
+
+mod support;
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::{Arc, Mutex};
+
+use sha2::Digest as _;
+use support::{Deployment, FIRST_ACCOUNT};
+
+/// Requires `ansible-galaxy` 2.19 from the venv or the PATH, and returns its path.
+fn the_galaxy_binary() -> String {
+    if let Ok(path) = std::env::var("GALAXY_BIN") {
+        return path;
+    }
+    "ansible-galaxy".to_string()
+}
+
+fn require_galaxy() -> String {
+    let binary = the_galaxy_binary();
+    let version = Command::new(&binary)
+        .arg("--version")
+        .output()
+        .map(|output| String::from_utf8_lossy(&output.stdout).into_owned())
+        .unwrap_or_default();
+    let line = version.lines().next().unwrap_or_default().to_string();
+    assert!(
+        line.starts_with("ansible-galaxy [core 2.19"),
+        "the galaxy group suite pins the client ansible-core 2.19.x, found: {line}"
+    );
+    binary
+}
+
+/// The result of a client run.
+struct Run {
+    /// Whether the client finished successfully.
+    ok: bool,
+    /// What it said, on stdout and stderr.
+    output: String,
+}
+
+impl Run {
+    /// The text if it finished successfully, and a failure with everything else if not.
+    fn expect(&self, what: &str) -> String {
+        assert!(self.ok, "{what} failed:\n{}", self.output);
+        self.output.clone()
+    }
+}
+
+/// An isolated `ansible-galaxy`: its collections directory and its `HOME`.
+struct Client {
+    /// The path of the executable.
+    binary: String,
+    /// The collections directory of this cache.
+    collections: PathBuf,
+    /// The home of this cache: the client keeps its own cache of what
+    /// the servers declared, and a cache that another run warmed would
+    /// answer without asking.
+    home: PathBuf,
+}
+
+impl Client {
+    /// A clean cache. The server and the credential go in each command:
+    /// the dialect does not keep the remote in a prior configuration.
+    fn new(root: &Path, name: &str) -> Self {
+        let collections = root.join(format!("collections-{name}"));
+        let home = root.join(format!("home-{name}"));
+        std::fs::create_dir_all(&collections).expect("the collections directory");
+        std::fs::create_dir_all(&home).expect("the home directory");
+        Self {
+            binary: the_galaxy_binary(),
+            collections,
+            home,
+        }
+    }
+
+    /// Runs `ansible-galaxy` with its isolated environment.
+    fn run(&self, args: &[&str]) -> Run {
+        let output = Command::new(&self.binary)
+            .args(args)
+            .env("HOME", &self.home)
+            .env("ANSIBLE_COLLECTIONS_PATH", &self.collections)
+            .env("ANSIBLE_GALAXY_SERVER_VALIDATE_CERTS", "false")
+            .output()
+            .expect("ansible-galaxy runs");
+        let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
+        text.push_str(&String::from_utf8_lossy(&output.stderr));
+        Run {
+            ok: output.status.success(),
+            output: text,
+        }
+    }
+
+    /// `collection build`: the artifact that the client itself produces.
+    fn build(&self, source: &Path, dist: &Path, file: &str) -> PathBuf {
+        self.run(&[
+            "collection",
+            "build",
+            source.to_str().unwrap(),
+            "--output-path",
+            dist.to_str().unwrap(),
+        ])
+        .expect("the build");
+        let artifact = dist.join(file);
+        assert!(artifact.is_file(), "the build produced the artifact");
+        artifact
+    }
+
+    /// `collection publish`: the real upload against the galaxy surface.
+    fn publish(&self, artifact: &Path, server: &str, token: &str) -> Run {
+        self.run(&[
+            "collection",
+            "publish",
+            artifact.to_str().unwrap(),
+            "--server",
+            server,
+            "--api-key",
+            token,
+        ])
+    }
+
+    /// `collection install`: the real resolution against the surface.
+    fn install(&self, requirement: &str, server: &str, token: &str) -> Run {
+        self.run(&[
+            "collection",
+            "install",
+            requirement,
+            "--server",
+            server,
+            "--api-key",
+            token,
+            "-p",
+            self.collections.to_str().unwrap(),
+        ])
+    }
+
+    /// `collection verify`: the real comparison of what is installed against the
+    /// served artifact.
+    fn verify(&self, requirement: &str, server: &str, token: &str) -> Run {
+        self.run(&[
+            "collection",
+            "verify",
+            requirement,
+            "--server",
+            server,
+            "--api-key",
+            token,
+            "-p",
+            self.collections.to_str().unwrap(),
+        ])
+    }
+
+    /// The installed directory of one collection of this client.
+    fn installed(&self, namespace: &str, name: &str) -> PathBuf {
+        self.collections
+            .join("ansible_collections")
+            .join(namespace)
+            .join(name)
+    }
+}
+
+/// The source code of a collection that the client builds.
+///
+/// The dependencies are the ones the `galaxy.yml` declares: the client
+/// reads them from the version document of the installed collection and
+/// resolves them against the same server.
+fn the_collection_source(
+    root: &Path,
+    namespace: &str,
+    name: &str,
+    version: &str,
+    dependencies: &str,
+) -> PathBuf {
+    let directory = root.join(format!("collections/{namespace}-{name}"));
+    std::fs::create_dir_all(&directory).expect("the source directory");
+    let mut galaxy = format!(
+        "namespace: {namespace}\nname: {name}\nversion: {version}\nreadme: README.md\nauthors:\n  - hodei\nlicense:\n  - Apache-2.0\n"
+    );
+    if !dependencies.is_empty() {
+        galaxy.push_str("dependencies:\n");
+        galaxy.push_str(dependencies);
+    }
+    std::fs::write(directory.join("galaxy.yml"), galaxy).expect("the galaxy.yml");
+    std::fs::write(
+        directory.join("README.md"),
+        format!("# the {namespace}.{name} collection\n"),
+    )
+    .expect("the readme");
+    directory
+}
+
+/// The sha256 of a file, as the protocol verifies it.
+fn sha256_of(path: &Path) -> String {
+    let bytes = std::fs::read(path).expect("the file");
+    format!("{:x}", sha2::Sha256::digest(&bytes))
+}
+
+/// The catalog seeder: each suite brings it because the harness restarts
+/// the suite binary to seed before starting the service.
+#[test]
+fn the_catalog_can_be_seeded() {
+    support::seed_if_asked();
+}
+
+// ---------------------------------------------------------------------------
+// The upstream of the lab
+// ---------------------------------------------------------------------------
+
+/// A version of a collection, as a Galaxy server of the lab declares it.
+struct Version {
+    /// The version.
+    version: String,
+    /// The bytes of the artifact.
+    bytes: Vec<u8>,
+    /// The sha256 of the artifact.
+    digest: String,
+    /// The signatures the server declares.
+    signatures: Vec<String>,
+}
+
+/// A collection of the lab, as a Galaxy server declares it.
+struct Collection {
+    /// The namespace.
+    namespace: String,
+    /// The name.
+    name: String,
+    /// The versions it holds.
+    versions: Vec<Version>,
+}
+
+/// The collection of the lab that holds one version of one artifact.
+fn the_collection(namespace: &str, name: &str, artifact: &Path) -> Collection {
+    let bytes = std::fs::read(artifact).expect("the artifact bytes");
+    Collection {
+        namespace: namespace.to_string(),
+        name: name.to_string(),
+        versions: vec![Version {
+            version: "1.0.0".to_string(),
+            digest: sha256_of(artifact),
+            bytes,
+            signatures: Vec::new(),
+        }],
+    }
+}
+
+/// The collection of the lab that holds one version with a signature.
+fn the_signed_collection(
+    namespace: &str,
+    name: &str,
+    artifact: &Path,
+    signature: &str,
+) -> Collection {
+    let mut collection = the_collection(namespace, name, artifact);
+    collection.versions[0].signatures = vec![signature.to_string()];
+    collection
+}
+
+/// A Galaxy server of the lab: it speaks the collections API v3.
+///
+/// It can be turned off and it can refuse: an upstream that does not
+/// answer is an upstream that is gone, and an upstream that refuses is
+/// an upstream that says no.
+struct Upstream {
+    /// The port it listens on.
+    port: u16,
+    /// Whether it still answers.
+    alive: Arc<Mutex<bool>>,
+    /// Whether it refuses what it is asked.
+    refusing: Arc<Mutex<bool>>,
+}
+
+impl Upstream {
+    /// Starts the server with the collections it holds.
+    fn start(collections: Vec<Collection>) -> Self {
+        let alive = Arc::new(Mutex::new(true));
+        let refusing = Arc::new(Mutex::new(false));
+        let is_alive = Arc::clone(&alive);
+        let is_refusing = Arc::clone(&refusing);
+        let base = Arc::new(Mutex::new(String::new()));
+        let the_base = Arc::clone(&base);
+        let port = start_server(move |request| {
+            let (method, target) = request.split_once(' ').unwrap_or(("", ""));
+            // The path of the dialect ends with a slash, and the segments
+            // of the grammar do not carry it.
+            let path = target.split('?').next().unwrap_or(target).trim_matches('/');
+            if !*is_alive.lock().expect("the alive flag") {
+                return b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+            }
+            if *is_refusing.lock().expect("the refusing flag") {
+                return b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_vec();
+            }
+            let base = the_base.lock().expect("the base").clone();
+            the_answer(method, path, &base, &collections)
+        });
+        *base.lock().expect("the base") = format!("http://127.0.0.1:{port}");
+        Upstream {
+            port,
+            alive,
+            refusing,
+        }
+    }
+
+    /// The upstream is gone: it does not answer any more.
+    fn kill(&self) {
+        *self.alive.lock().expect("the alive flag") = false;
+    }
+
+    /// The upstream refuses what it is asked.
+    fn refuse(&self) {
+        *self.refusing.lock().expect("the refusing flag") = true;
+    }
+}
+
+/// A server of the lab that answers with the given handler.
+fn start_server(handler: impl Fn(&str) -> Vec<u8> + Send + Sync + 'static) -> u16 {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("the server binds");
+    let port = listener.local_addr().expect("the address").port();
+    let handler = Arc::new(handler);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let handler = Arc::clone(&handler);
+            std::thread::spawn(move || {
+                let mut buffer = [0u8; 8192];
+                let mut read = Vec::new();
+                loop {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            read.extend_from_slice(&buffer[..n]);
+                            if read.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                        Err(_) => return,
+                    }
+                }
+                let request = String::from_utf8_lossy(&read).into_owned();
+                let Some((line, _rest)) = request.split_once("\r\n") else {
+                    return;
+                };
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or_default().to_string();
+                let target = parts.next().unwrap_or_default().to_string();
+                let answer = handler(&format!("{method} {target}"));
+                let _ = stream.write_all(&answer);
+                let _ = stream.flush();
+            });
+        }
+    });
+    port
+}
+
+/// A JSON answer of the lab.
+fn json_answer(status: u16, document: &serde_json::Value) -> Vec<u8> {
+    let body = document.to_string();
+    let mut answer = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    answer.extend_from_slice(body.as_bytes());
+    answer
+}
+
+/// The bytes of an artifact answer of the lab.
+fn bytes_answer(status: u16, bytes: &[u8]) -> Vec<u8> {
+    let mut answer = format!(
+        "HTTP/1.1 {status} OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    )
+    .into_bytes();
+    answer.extend_from_slice(bytes);
+    answer
+}
+
+/// The answer of the lab to what the client asked.
+fn the_answer(method: &str, path: &str, base: &str, collections: &[Collection]) -> Vec<u8> {
+    let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let not_found =
+        || b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
+    match (method, segments.as_slice()) {
+        ("GET", ["api"]) => json_answer(
+            200,
+            &serde_json::json!({ "available_versions": { "v3": "v3/" } }),
+        ),
+        ("GET", ["api", "v3", "collections", namespace, name]) => {
+            let Some(collection) = the_one(collections, namespace, name) else {
+                return not_found();
+            };
+            json_answer(
+                200,
+                &serde_json::json!({
+                    "href": format!("{base}/api/v3/collections/{namespace}/{name}/"),
+                    "namespace": { "name": collection.namespace },
+                    "name": collection.name,
+                    "created_at": "2024-01-01T00:00:00Z",
+                    "updated_at": "2024-01-02T00:00:00Z",
+                }),
+            )
+        }
+        ("GET", ["api", "v3", "collections", namespace, name, "versions"]) => {
+            let Some(collection) = the_one(collections, namespace, name) else {
+                return not_found();
+            };
+            let data: Vec<serde_json::Value> = collection
+                .versions
+                .iter()
+                .map(|version| {
+                    serde_json::json!({
+                        "href": format!(
+                            "{base}/api/v3/collections/{namespace}/{name}/versions/{}/",
+                            version.version
+                        ),
+                        "version": version.version,
+                        "created_at": "2024-01-02T00:00:00Z",
+                    })
+                })
+                .collect();
+            json_answer(
+                200,
+                &serde_json::json!({
+                    "meta": { "count": data.len() },
+                    "links": { "next": serde_json::Value::Null },
+                    "data": data,
+                }),
+            )
+        }
+        (
+            "GET",
+            [
+                "api",
+                "v3",
+                "collections",
+                namespace,
+                name,
+                "versions",
+                version,
+            ],
+        ) => {
+            let Some(collection) = the_one(collections, namespace, name) else {
+                return not_found();
+            };
+            let Some(version) = collection
+                .versions
+                .iter()
+                .find(|held| held.version == *version)
+            else {
+                return not_found();
+            };
+            json_answer(
+                200,
+                &serde_json::json!({
+                    "href": format!(
+                        "{base}/api/v3/collections/{namespace}/{name}/versions/{}/",
+                        version.version
+                    ),
+                    "namespace": { "name": collection.namespace },
+                    "collection": { "name": collection.name },
+                    "version": version.version,
+                    "download_url": format!(
+                        "{base}/api/v3/artifacts/collections/{namespace}/{name}/{}/",
+                        version.version
+                    ),
+                    "artifact": {
+                        "filename": format!("{namespace}-{name}-{}.tar.gz", version.version),
+                        "sha256": version.digest,
+                        "size": version.bytes.len(),
+                    },
+                    "metadata": { "dependencies": {}, "tags": [] },
+                    "signatures": version
+                        .signatures
+                        .iter()
+                        .map(|signature| {
+                            serde_json::json!({
+                                "signature": signature,
+                                "signing_key": "the-key-of-the-lab",
+                            })
+                        })
+                        .collect::<Vec<serde_json::Value>>(),
+                }),
+            )
+        }
+        (
+            "GET",
+            [
+                "api",
+                "v3",
+                "artifacts",
+                "collections",
+                namespace,
+                name,
+                version,
+            ],
+        ) => {
+            let Some(collection) = the_one(collections, namespace, name) else {
+                return not_found();
+            };
+            let Some(version) = collection
+                .versions
+                .iter()
+                .find(|held| held.version == *version)
+            else {
+                return not_found();
+            };
+            bytes_answer(200, &version.bytes)
+        }
+        _ => not_found(),
+    }
+}
+
+/// The collection of the lab with that namespace and name.
+fn the_one<'a>(
+    collections: &'a [Collection],
+    namespace: &str,
+    name: &str,
+) -> Option<&'a Collection> {
+    collections
+        .iter()
+        .find(|collection| collection.namespace == namespace && collection.name == name)
+}
+
+/// The proxy configuration of a member of the group.
+fn a_proxy(port: u16) -> serde_json::Value {
+    serde_json::json!({
+        "upstream": {
+            "id": "lab",
+            "url": format!("http://127.0.0.1:{port}/"),
+            "scopes": ["/"],
+            "max_bytes": 10_485_760,
+            "redirects": { "max": 3, "cross_origin": true },
+        },
+        "cache": { "ttl": { "metadata_secs": 300 }, "negative_secs": 0 },
+    })
+}
+
+/// Whether the principal may reach the upstream of this port.
+fn allowed_hosts(port: u16) -> String {
+    format!("127.0.0.1:{port};private;http")
+}
+
+// ---------------------------------------------------------------------------
+// The wire of the surface
+// ---------------------------------------------------------------------------
+
+/// The answer of the surface to a raw request.
+struct Answer {
+    /// The status code.
+    status: u16,
+    /// The headers, with their names in lower case.
+    headers: Vec<(String, String)>,
+    /// The body.
+    body: String,
+}
+
+impl Answer {
+    /// The value of a header, if the answer carries it.
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(header, _)| header == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A raw request against the galaxy surface.
+///
+/// The dialect authenticates with `Authorization: Token`, and what the
+/// refusals are about is the status: the header
+/// `x-hodei-resolved-from` is what says which member answered.
+fn request(port: u16, method: &str, path: &str, token: &str) -> Answer {
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("the socket");
+    let head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Token {token}\r\nConnection: close\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).expect("the request");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("the answer");
+    let text = String::from_utf8_lossy(&raw).into_owned();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((text.as_str(), ""));
+    let mut lines = head.lines();
+    let status = lines
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .and_then(|code| code.parse().ok())
+        .expect("the status line");
+    let headers: Vec<(String, String)> = lines
+        .filter_map(|line| {
+            line.split_once(':')
+                .map(|(name, value)| (name.trim().to_lowercase(), value.trim().to_string()))
+        })
+        .collect();
+    let chunked = headers
+        .iter()
+        .any(|(name, value)| name == "transfer-encoding" && value.contains("chunked"));
+    Answer {
+        status,
+        headers,
+        body: if chunked {
+            the_chunks(body)
+        } else {
+            body.to_string()
+        },
+    }
+}
+
+/// The body of a chunked answer, as the bytes it carries.
+fn the_chunks(body: &str) -> String {
+    let mut out = String::new();
+    let mut rest = body;
+    while let Some((size, tail)) = rest.split_once("\r\n") {
+        let Ok(size) = usize::from_str_radix(size.trim(), 16) else {
+            break;
+        };
+        if size == 0 || tail.len() < size {
+            break;
+        }
+        out.push_str(&tail[..size]);
+        rest = tail[size..].trim_start_matches("\r\n");
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// AC#1: the real client installs its own collection and a dependency of
+// it through one server
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_galaxy_client_installs_an_own_collection_and_a_dependency_through_the_group() {
+    require_galaxy();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    // The two collections are the ones the client itself builds: the own
+    // one, which declares a dependency, and the dependency.
+    let author = Client::new(&root, "author");
+    let own = author.build(
+        &the_collection_source(
+            &root,
+            "hodei",
+            "own",
+            "1.0.0",
+            "  external.dep: \"1.0.0\"\n",
+        ),
+        &root.join("dist"),
+        "hodei-own-1.0.0.tar.gz",
+    );
+    let dependency = author.build(
+        &the_collection_source(&root, "external", "dep", "1.0.0", ""),
+        &root.join("dist"),
+        "external-dep-1.0.0.tar.gz",
+    );
+
+    // The upstream of the lab holds the dependency and nothing else: it
+    // is the member that answers for it.
+    let upstream = Upstream::start(vec![the_collection("external", "dep", &dependency)]);
+
+    deployment.seed_repositories(&[
+        serde_json::json!({ "key": "galaxy-owned", "format": "galaxy" }),
+        serde_json::json!({
+            "key": "galaxy-upstream",
+            "format": "galaxy",
+            "proxy": a_proxy(upstream.port),
+        }),
+    ]);
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": "galaxy-all",
+        "members": ["galaxy-owned", "galaxy-upstream"],
+        "format": "galaxy",
+    })]);
+
+    let allowed = allowed_hosts(upstream.port);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    // The own collection is published to the **hosted member**: the group
+    // is never a publish surface.
+    let hosted = format!("http://127.0.0.1:{port}/galaxy/galaxy-owned");
+    author
+        .publish(&own, &hosted, &token)
+        .expect("the publish to the hosted member");
+
+    // The client installs the own collection through the group, and the
+    // dependency it declares is resolved against the same server: the
+    // group, whose proxy member holds it.
+    let server = format!("http://127.0.0.1:{port}/galaxy/galaxy-all");
+    let consumer = Client::new(&root, "consumer");
+    consumer
+        .install("hodei.own:1.0.0", &server, &token)
+        .expect("the install through the group");
+    assert!(
+        consumer
+            .installed("hodei", "own")
+            .join("MANIFEST.json")
+            .is_file(),
+        "the own collection is installed: {}",
+        consumer.installed("hodei", "own").display()
+    );
+    assert!(
+        consumer
+            .installed("external", "dep")
+            .join("MANIFEST.json")
+            .is_file(),
+        "the dependency of the own collection is installed: {}",
+        consumer.installed("external", "dep").display()
+    );
+
+    // The verify compares what is installed with what the surface
+    // serves: the bytes are the ones the client downloaded.
+    let verified = consumer.verify("hodei.own:1.0.0", &server, &token);
+    assert!(
+        verified.ok && verified.output.contains("Successfully verified"),
+        "the verify of the install through the group passes: {}",
+        verified.output
+    );
+
+    // The provenance of each version: the own collection is answered by
+    // the hosted member and the dependency by the proxy member, and each
+    // version comes from one member and from no other.
+    let own_version = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/hodei/own/versions/1.0.0/",
+        &token,
+    );
+    assert_eq!(
+        own_version.status, 200,
+        "the own version is served by the group: {}",
+        own_version.body
+    );
+    assert_eq!(
+        own_version.header("x-hodei-resolved-from"),
+        Some("galaxy-owned"),
+        "the own version comes from the hosted member"
+    );
+    let own_digest = sha256_of(&own);
+    assert!(
+        own_version.body.contains(&own_digest),
+        "the own version declares the digest of the published artifact: {}",
+        own_version.body
+    );
+
+    let dependency_version = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/external/dep/versions/1.0.0/",
+        &token,
+    );
+    assert_eq!(
+        dependency_version.status, 200,
+        "the dependency is served by the group: {}",
+        dependency_version.body
+    );
+    assert_eq!(
+        dependency_version.header("x-hodei-resolved-from"),
+        Some("galaxy-upstream"),
+        "the dependency comes from the proxy member"
+    );
+    let dependency_digest = sha256_of(&dependency);
+    assert!(
+        dependency_version.body.contains(&dependency_digest),
+        "the dependency declares the digest of the upstream artifact: {}",
+        dependency_version.body
+    );
+
+    // The listing of the dependency is the union of what the members
+    // declare, and it is the listing of the group and not the one of a
+    // member.
+    let listing = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/external/dep/versions/",
+        &token,
+    );
+    assert_eq!(
+        listing.status, 200,
+        "the listing is served: {}",
+        listing.body
+    );
+    assert!(
+        listing.body.contains("1.0.0"),
+        "the listing holds the version of the proxy member: {}",
+        listing.body
+    );
+
+    support::stop(&mut service);
+    println!("HSP-376 the own collection and its dependency came from two members");
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: the collisions, the failures and the refusal to publish
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_group_refuses_a_collision_and_does_not_fall_back_to_another_member() {
+    require_galaxy();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    // The artifacts the lab serves: the same collection with other bytes
+    // is a collision of digest, and the same bytes with other signatures
+    // is a collision of signature.
+    let author = Client::new(&root, "author");
+    let one = author.build(
+        &the_collection_source(&root, "collide", "demo", "1.0.0", ""),
+        &root.join("dist"),
+        "collide-demo-1.0.0.tar.gz",
+    );
+    let other = author.build(
+        &the_collection_source(&root, "collide", "other", "1.0.0", ""),
+        &root.join("dist"),
+        "collide-other-1.0.0.tar.gz",
+    );
+
+    // The first upstream holds the collection with the bytes of one
+    // artifact; the second holds it with the bytes of another one.
+    let first = Upstream::start(vec![
+        the_collection("collide", "demo", &one),
+        the_collection("signed", "demo", &one),
+    ]);
+    let second = Upstream::start(vec![
+        the_collection("collide", "demo", &other),
+        the_signed_collection("signed", "demo", &one, "a-signature-of-the-lab"),
+        // The collections of the members that fail and of the one that
+        // refuses: the second member holds them too, so a group that
+        // walked past the member that fails would answer with the bytes
+        // of this one.
+        the_collection("gone", "demo", &other),
+        the_collection("denied", "demo", &other),
+    ]);
+    // The third one holds a collection that the second one holds too: it
+    // is the member that fails, and the group must not answer with the
+    // bytes of the other one.
+    let failing = Upstream::start(vec![the_collection("gone", "demo", &one)]);
+    // The fourth one refuses what it is asked.
+    let refusing = Upstream::start(vec![the_collection("denied", "demo", &one)]);
+
+    deployment.seed_repositories(&[
+        serde_json::json!({
+            "key": "galaxy-first",
+            "format": "galaxy",
+            "proxy": a_proxy(first.port),
+        }),
+        serde_json::json!({
+            "key": "galaxy-second",
+            "format": "galaxy",
+            "proxy": a_proxy(second.port),
+        }),
+        serde_json::json!({
+            "key": "galaxy-failing",
+            "format": "galaxy",
+            "proxy": a_proxy(failing.port),
+        }),
+        serde_json::json!({
+            "key": "galaxy-refusing",
+            "format": "galaxy",
+            "proxy": a_proxy(refusing.port),
+        }),
+    ]);
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": "galaxy-all",
+        "members": [
+            "galaxy-first",
+            "galaxy-second",
+            "galaxy-failing",
+            "galaxy-refusing",
+        ],
+        "format": "galaxy",
+    })]);
+
+    let allowed = [
+        allowed_hosts(first.port),
+        allowed_hosts(second.port),
+        allowed_hosts(failing.port),
+        allowed_hosts(refusing.port),
+    ]
+    .join(",");
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    // A version that two members declare with different bytes is a
+    // collision of identity and not a version: the group refuses it
+    // instead of composing one identity out of two.
+    let collision = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/collide/demo/versions/1.0.0/",
+        &token,
+    );
+    assert_eq!(
+        collision.status, 409,
+        "the group refuses a version that two members declare with different bytes: {}",
+        collision.body
+    );
+
+    // The signatures are part of the identity of a version: two members
+    // that declare the same bytes with other signatures do not declare
+    // the same version.
+    let signatures = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/signed/demo/versions/1.0.0/",
+        &token,
+    );
+    assert_eq!(
+        signatures.status, 409,
+        "the group refuses a version that two members declare with different signatures: {}",
+        signatures.body
+    );
+
+    // A member that fails stops the resolution: the answer would
+    // otherwise depend on the health of the members.
+    failing.kill();
+    let failure = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/gone/demo/versions/1.0.0/",
+        &token,
+    );
+    assert_eq!(
+        failure.status, 502,
+        "the group answers the failure of a member instead of falling back: {}",
+        failure.body
+    );
+
+    // A member that refuses stops the resolution too: a refusal is not
+    // a miss, and the group does not walk past it.
+    refusing.refuse();
+    let denial = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/denied/demo/versions/1.0.0/",
+        &token,
+    );
+    assert_eq!(
+        denial.status, 502,
+        "the group answers the refusal of a member instead of falling back: {}",
+        denial.body
+    );
+
+    // The group does not publish: the client cannot upload into it.
+    let server = format!("http://127.0.0.1:{port}/galaxy/galaxy-all");
+    let published = author.publish(&one, &server, &token);
+    assert!(
+        !published.ok,
+        "a galaxy group does not publish collections: {}",
+        published.output
+    );
+
+    support::stop(&mut service);
+    println!("HSP-376 the collisions are refused and no member falls back");
+}

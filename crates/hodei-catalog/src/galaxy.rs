@@ -436,6 +436,57 @@ pub struct VersionEntry {
     pub created_at: DateTime<Utc>,
 }
 
+/// The identity a member of a group declares for one version of a
+/// collection.
+///
+/// A version is an identity and not a name: the digest is the artifact
+/// and the signatures are what the client verifies. Two members that
+/// declare the same version have to declare the same identity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VersionIdentity {
+    /// The sha256 of the artifact.
+    pub digest: String,
+    /// The size of the artifact.
+    pub size: u64,
+    /// The dependencies the version declares, when the member declares
+    /// them without reading the artifact.
+    pub dependencies: Option<Value>,
+    /// The signatures the version carries.
+    pub signatures: Value,
+}
+
+/// The versions a group composes: the union of what its members declare.
+///
+/// The members are given in the order of the precedence of the group,
+/// and the **first member that declares a version owns it**: the date the
+/// version was published is the one of that member, and the artifact,
+/// the digest and the signatures of that version are its ones and of no
+/// other.
+///
+/// The listing is sorted the way a listing presents it: newest first.
+pub fn compose_versions(members: &[Vec<VersionEntry>]) -> Vec<VersionEntry> {
+    let mut composed: Vec<VersionEntry> = Vec::new();
+    for member in members {
+        for entry in member {
+            if !composed.iter().any(|known| known.version == entry.version) {
+                composed.push(entry.clone());
+            }
+        }
+    }
+    the_sorted_versions(&mut composed);
+    composed
+}
+
+/// Whether two members declare the same identity for a version.
+///
+/// The digest is the artifact and the signatures are what the client
+/// verifies: two members that do not agree on them declare two different
+/// versions under the same name, and the group does not compose one
+/// identity out of two.
+pub fn the_same_identity(left: &VersionIdentity, right: &VersionIdentity) -> bool {
+    left.digest == right.digest && left.signatures == right.signatures
+}
+
 /// The versions ordered the way a listing presents them: newest first,
 /// with semantic ordering when the version is a semantic one and the
 /// string order when it is not.
@@ -500,6 +551,32 @@ pub fn version_document(
     size: u64,
     dependencies: &Value,
 ) -> Value {
+    version_document_with_signatures(
+        base,
+        reference,
+        version,
+        digest,
+        size,
+        dependencies,
+        &json!([]),
+    )
+}
+
+/// The document of one version, with the signatures that the member that
+/// owns it declares.
+///
+/// A group serves the document of the member that owns the version, and
+/// the signatures are part of that identity: they are the ones the
+/// client verifies, and they are never taken from another member.
+pub fn version_document_with_signatures(
+    base: &str,
+    reference: &CollectionRef,
+    version: &str,
+    digest: &str,
+    size: u64,
+    dependencies: &Value,
+    signatures: &Value,
+) -> Value {
     json!({
         "href": format!(
             "{base}/api/v3/collections/{}/{}/versions/{version}/",
@@ -515,7 +592,7 @@ pub fn version_document(
             "size": size,
         },
         "metadata": { "dependencies": dependencies, "tags": [] },
-        "signatures": [],
+        "signatures": signatures,
     })
 }
 
