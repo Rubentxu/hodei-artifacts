@@ -27,7 +27,11 @@
 //!   release, cell by cell, and the dialect of every refused cell
 //!   against the dialect of the release;
 //! - the deployment features every served cell requires against the ones
-//!   the API answers, cell by cell.
+//!   the API answers, cell by cell;
+//! - the reason the fixture shows for the missing signing keys against
+//!   the reason the backend answers;
+//! - every suite the fixture names against the suites of the workspace:
+//!   a suite that does not exist is a suite nobody can run.
 //!
 //! Every truth of the fixture is tied **per cell**, and not per format:
 //! the release names one dialect and one list of requirements per cell,
@@ -46,13 +50,24 @@
 //! spells: a refusal note that says `it isn't` is compared as `it isn't`,
 //! not as `it isn\'t`. An escape the guard does not know is named as
 //! such, so that a fixture nobody can read is never reported as a
-//! fixture the guard cannot read.
+//! fixture the guard cannot read. The literal is read with the quotes it
+//! has, single or double, because prettier rewrites a string that holds
+//! an apostrophe with double quotes, and the guard has to read what
+//! prettier leaves behind.
+//!
+//! The list of requirements of a cell is compared as a **set**: the order
+//! of the names is not a truth, and a reordering in the backend is not a
+//! drift. The list of the fixture is read spread over several lines when
+//! prettier wraps it, because a reformat of the fixture is not a drift
+//! either.
 //!
 //! The drift already happened twice. Without this check it happens again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use hodei_artifacts_api::handlers::capabilities::required_deployment_features;
+use hodei_artifacts_api::handlers::capabilities::{
+    SIGNED_URLS_UNAVAILABLE_REASON, required_deployment_features,
+};
 use hodei_catalog::conformance::{Accreditation, cell};
 use hodei_catalog::{RepositoryFormat, RepositoryMode};
 
@@ -127,7 +142,7 @@ fn the_block(fixture: &str, start: &str, end: &str) -> Vec<(usize, String)> {
 
 /// Why a literal of the fixture could not be read.
 enum LiteralError {
-    /// The text is not a single-quoted literal.
+    /// The text is not a quoted literal.
     NotALiteral,
     /// The literal holds an escape the guard does not read.
     UnknownEscape(String),
@@ -188,23 +203,29 @@ fn the_escaped(rest: &str, index: usize) -> Option<(char, usize)> {
     }
 }
 
-/// The text of the single-quoted literal a line starts with, and the rest
-/// of the line.
+/// The text of the quoted literal a line starts with, and the rest of
+/// the line.
 ///
 /// The literal is read with its escapes: the value the guard compares is
 /// the value the fixture spells, so a note with an apostrophe is a note
 /// the guard reads and not a shape it cannot read.
+///
+/// The quotes are the ones the literal has, single or double: prettier
+/// rewrites a string that holds an apostrophe with double quotes, and
+/// the guard has to read what prettier leaves behind.
 fn the_quoted_at(line: &str) -> Result<(String, &str), LiteralError> {
-    let rest = line
-        .trim_start()
-        .strip_prefix('\'')
-        .ok_or(LiteralError::NotALiteral)?;
+    let trimmed = line.trim_start();
+    let quote = match trimmed.chars().next() {
+        Some(quote @ ('\'' | '"')) => quote,
+        _ => return Err(LiteralError::NotALiteral),
+    };
+    let rest = &trimmed[quote.len_utf8()..];
     let bytes = rest.as_bytes();
     let mut value = String::new();
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
-            b'\'' => return Ok((value, &rest[index + 1..])),
+            byte if byte == quote as u8 => return Ok((value, &rest[index + 1..])),
             b'\\' => {
                 let escape = rest
                     .get(index + 1..index + 2)
@@ -249,9 +270,11 @@ fn the_quoted_values(line: &str) -> Result<Vec<String>, LiteralError> {
 /// The quoted literals of a list the fixture declares.
 ///
 /// The list is written between brackets, and the comma that closes the
-/// entry is not part of it.
-fn the_list_values(line: &str) -> Result<Vec<String>, LiteralError> {
-    let trimmed = line.trim().trim_end_matches(',').trim();
+/// entry is not part of it. The list is read spread over the lines
+/// prettier leaves it in, so that a list that does not fit in the print
+/// width is still a list the guard reads.
+fn the_list_values(text: &str) -> Result<Vec<String>, LiteralError> {
+    let trimmed = text.trim().trim_end_matches(',').trim();
     let inner = trimmed
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
@@ -259,7 +282,44 @@ fn the_list_values(line: &str) -> Result<Vec<String>, LiteralError> {
     if inner.trim().is_empty() {
         return Ok(Vec::new());
     }
-    the_quoted_values(inner)
+    the_quoted_values(&inner.replace('\n', " "))
+}
+
+/// The brackets a text opens and closes, and the ones a literal holds are
+/// not counted.
+///
+/// A list that prettier wrapped opens a bracket it closes in another
+/// line, and this is what tells the reader that the entry continues.
+fn the_brackets(text: &str) -> (usize, usize) {
+    let mut opens = 0;
+    let mut closes = 0;
+    let mut characters = text.chars();
+    while let Some(character) = characters.next() {
+        match character {
+            '\'' | '"' => {
+                let quote = character;
+                while let Some(inner) = characters.next() {
+                    if inner == '\\' {
+                        characters.next();
+                        continue;
+                    }
+                    if inner == quote {
+                        break;
+                    }
+                }
+            }
+            '[' => opens += 1,
+            ']' => closes += 1,
+            _ => {}
+        }
+    }
+    (opens, closes)
+}
+
+/// Whether a text opens a list it does not close yet.
+fn the_list_is_open(text: &str) -> bool {
+    let (opens, closes) = the_brackets(text);
+    opens > closes
 }
 
 /// The key of an entry of a map and the rest of its line.
@@ -314,7 +374,9 @@ struct Entry {
 ///
 /// The fixture declares its maps in the shape prettier leaves: the key
 /// in one line and the value in the next one when the pair does not fit
-/// in the print width, and both in the same line when it does.
+/// in the print width, and both in the same line when it does. A list
+/// that does not fit in the print width is spread over several lines,
+/// and the entry continues until the list closes.
 fn the_entries(fixture: &str, start: &str, end: &str, quoted_key: bool) -> Vec<Entry> {
     let lines: Vec<(usize, String)> = the_block(fixture, start, end)
         .into_iter()
@@ -326,20 +388,29 @@ fn the_entries(fixture: &str, start: &str, end: &str, quoted_key: bool) -> Vec<E
         let (number, line) = &lines[index];
         let (key, rest) =
             the_key_of(line, quoted_key).unwrap_or_else(|| the_shape_changed(*number));
-        let (value, value_line) = if rest.trim().is_empty() {
+        let (value, value_line, mut next) = if rest.trim().is_empty() {
             let (value_number, value_line) = lines
                 .get(index + 1)
                 .unwrap_or_else(|| the_shape_changed(*number));
-            (value_line.clone(), *value_number)
+            (value_line.clone(), *value_number, index + 2)
         } else {
-            (rest.to_string(), *number)
+            (rest.to_string(), *number, index + 1)
         };
+        let mut value = value;
+        while the_list_is_open(&value) {
+            let (_, next_line) = lines
+                .get(next)
+                .unwrap_or_else(|| the_shape_changed(value_line));
+            value.push('\n');
+            value.push_str(next_line);
+            next += 1;
+        }
         entries.push(Entry {
             key,
             value,
             line: value_line,
         });
-        index += if rest.trim().is_empty() { 2 } else { 1 };
+        index = next;
     }
     entries
 }
@@ -464,6 +535,42 @@ fn the_cell_requires(fixture: &str) -> BTreeMap<String, Vec<String>> {
         true,
         "the map of the requirements",
     )
+}
+
+/// The text the fixture declares for a constant.
+///
+/// The value is the literal that follows the declaration, whether it is
+/// in the same line or in the next one.
+fn the_constant(fixture: &str, declaration: &str) -> String {
+    let from = fixture.find(declaration).unwrap_or_else(|| {
+        panic!("the fixture no longer declares {declaration:?}: the guard has to be updated")
+    }) + declaration.len();
+    let line = fixture[..from].lines().count();
+    let rest = fixture[from..].trim_start();
+    let (value, _) =
+        the_quoted_at(rest).unwrap_or_else(|error| the_literal_is_not_read(line, error));
+    value
+}
+
+/// The suites the fixture names in its conformance mock.
+fn the_named_suites(fixture: &str) -> Vec<String> {
+    let mut suites = Vec::new();
+    for (number, line) in the_block(
+        fixture,
+        "const CONFORMANCE: Record<string, ModeCapability['conformance']> = {",
+        THE_END_OF_A_MAP,
+    ) {
+        let mut from = 0;
+        while let Some(at) = line[from..].find("suite:") {
+            let start = from + at + "suite:".len();
+            let rest = line[start..].trim_start();
+            let (value, _) =
+                the_quoted_at(rest).unwrap_or_else(|error| the_literal_is_not_read(number, error));
+            suites.push(value);
+            from = start;
+        }
+    }
+    suites
 }
 
 /// Every cell of the matrix: the declared formats in the declared
@@ -784,6 +891,11 @@ fn the_fixture_names_the_dialect_the_release_names_for_every_served_cell() {
 /// this guard exists to stop. Every served cell has to name exactly the
 /// features the API names for it, and no cell the release does not serve
 /// may name any.
+///
+/// The two lists are compared as **sets**: the order of the names is not
+/// a truth, and a reordering in the backend is not a drift. A name that
+/// is missing, a name that is too many and a name that is repeated are
+/// all drift, because the sets are not the same.
 #[test]
 fn the_fixture_requires_what_the_release_requires_for_every_served_cell() {
     let fixture = the_fixture();
@@ -792,8 +904,10 @@ fn the_fixture_requires_what_the_release_requires_for_every_served_cell() {
 
     for key in &served {
         let (format, mode) = the_cell_of(key);
-        let said = requires.get(key).cloned().unwrap_or_default();
-        let release = required_deployment_features(format, mode);
+        let mut said = requires.get(key).cloned().unwrap_or_default();
+        said.sort();
+        let mut release = required_deployment_features(format, mode);
+        release.sort();
 
         assert_eq!(
             said, release,
@@ -826,4 +940,54 @@ fn the_fixture_declares_no_duplicated_key() {
     the_refused_dialects(&fixture);
     the_cell_dialects(&fixture);
     the_cell_requires(&fixture);
+}
+
+/// The fixture says the reason the backend says for the missing signing
+/// keys.
+///
+/// The reason of the degraded cell of terraform is a text the backend
+/// owns, and the fixture used to hold a copy of it: a copy that drifts
+/// without anybody noticing, and a test that compares the copy with
+/// itself stays green while it drifts.
+#[test]
+fn the_fixture_says_the_reason_the_backend_says_for_the_missing_signing_keys() {
+    let fixture = the_fixture();
+    let said = the_constant(&fixture, "const SIGNED_URLS_REASON =");
+
+    assert_eq!(
+        said, SIGNED_URLS_UNAVAILABLE_REASON,
+        "the fixture and the backend do not say the same thing about the missing \
+         signing keys: the fixture says {said:?} and the backend says \
+         {SIGNED_URLS_UNAVAILABLE_REASON:?}. A reformat of the fixture can also be \
+         the cause"
+    );
+}
+
+/// Every suite the fixture names is a suite of the workspace.
+///
+/// The fixture names the suites its conformance mock reports, and a suite
+/// that does not exist is a suite nobody can run: the mock would claim
+/// evidence that does not exist. The suite of a workspace is the file
+/// `tests/<suite>.rs`.
+#[test]
+fn every_suite_the_fixture_names_is_a_suite_of_the_workspace() {
+    let fixture = the_fixture();
+    let suites = the_named_suites(&fixture);
+
+    assert!(
+        !suites.is_empty(),
+        "the fixture names no suite at all: the guard has to be updated, or the \
+         mock has to name the suites it reports"
+    );
+
+    for suite in &suites {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join(format!("{suite}.rs"));
+        assert!(
+            path.exists(),
+            "the fixture names the suite {suite}, and there is no suite file at \
+             {path:?}: a suite that does not exist is evidence nobody can run"
+        );
+    }
 }

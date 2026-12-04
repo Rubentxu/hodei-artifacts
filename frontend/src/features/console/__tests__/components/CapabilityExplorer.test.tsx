@@ -189,8 +189,8 @@ const CONFORMANCE: Record<string, ModeCapability['conformance']> = {
     status: 'verified',
     cases: [
       {
-        suite: 'hsp140_maven2',
-        case: 'mvn_deploy_and_resolve',
+        suite: 'hsp109_maven_cli',
+        case: 'mvn_deploys_and_resolves_a_release_and_a_snapshot',
         client: 'mvn',
         modality: 'hosted',
         status: 'verified',
@@ -207,9 +207,9 @@ const CONFORMANCE: Record<string, ModeCapability['conformance']> = {
       'no conformance execution report is recorded in this deployment: the cases are declared, not observed here',
     cases: [
       {
-        suite: 'hsp210_npm',
-        case: 'npm_proxy_install',
-        client: 'npm',
+        suite: 'hsp111_npm_e2e',
+        case: 'proxies_and_groups_do_not_accept_publications',
+        client: 'http',
         modality: 'proxy',
         status: 'unverified',
         reason: 'the case was never run on this deployment',
