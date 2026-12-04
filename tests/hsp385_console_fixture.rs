@@ -69,6 +69,14 @@
 //! comments come out before any value is read, so a comment never closes
 //! a block, hides a value or passes for a shape the guard cannot read.
 //!
+//! And a declaration that a comment holds is not a declaration of the
+//! fixture. The markers are looked for in the text **without** the
+//! comments: a commented-out copy of a declaration in front of the real
+//! one would otherwise shadow it, and the guard would tie the fixture to
+//! a truth the fixture does not say. The blocks of a comment nest, as
+//! they nest in TypeScript and as they nest in the reader of the
+//! release.
+//!
 //! A literal the fixture escapes is read, and read as the value it
 //! spells: a refusal note that says `it isn't` is compared as `it isn't`,
 //! not as `it isn\'t`. An escape the guard does not know is named as
@@ -156,12 +164,20 @@ fn the_fixture() -> String {
 /// read: the lines are the lines of the fixture without them, so a line
 /// that holds a comment and nothing else is empty, and the block ends
 /// where the fixture closes it and not where a comment says it does.
+///
+/// The marker is looked for in the text **without** the comments, and not
+/// in the raw text of the fixture: a declaration that a comment holds is
+/// not a declaration of the fixture, and a guard that read it would be
+/// reading a truth the fixture does not say. A commented-out copy of a
+/// declaration in front of the real one would otherwise shadow it, and
+/// the guard would tie the fixture to nothing at all.
 fn the_block(fixture: &str, start: &str, end: &str) -> Vec<(usize, String)> {
-    let from = fixture.find(start).unwrap_or_else(|| {
+    let whole = the_without_comments(fixture);
+    let from = whole.find(start).unwrap_or_else(|| {
         panic!("the fixture no longer declares {start:?}: the guard has to be updated")
     }) + start.len();
-    let first_line = fixture[..from].lines().count();
-    let code = the_without_comments(&fixture[from..]);
+    let first_line = whole[..from].lines().count();
+    let code = whole[from..].to_string();
     let to = code.find(end).unwrap_or_else(|| {
         panic!("the fixture no longer closes the block of {start:?}: the guard has to be updated")
     });
@@ -323,15 +339,28 @@ fn the_without_comments(text: &str) -> String {
             }
             b'/' if bytes.get(index + 1) == Some(&b'*') => {
                 index += 2;
-                let closed =
-                    |index: usize| bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/');
-                while index < bytes.len() && !closed(index) {
-                    if bytes[index] == b'\n' {
-                        code.push('\n');
+                // The blocks nest, as they nest in TypeScript and as they
+                // nest in the reader of the release: a block comment
+                // inside a block comment ends with the block that closes
+                // it, and not with the first `*/` that comes.
+                let mut depth = 1usize;
+                while index < bytes.len() && depth > 0 {
+                    match bytes[index] {
+                        b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                            depth += 1;
+                            index += 2;
+                        }
+                        b'*' if bytes.get(index + 1) == Some(&b'/') => {
+                            depth -= 1;
+                            index += 2;
+                        }
+                        b'\n' => {
+                            code.push('\n');
+                            index += 1;
+                        }
+                        _ => index += 1,
                     }
-                    index += 1;
                 }
-                index = (index + 2).min(bytes.len());
             }
             _ => {
                 let character = text[index..].chars().next().unwrap_or('\0');
@@ -637,14 +666,19 @@ fn the_cell_requires(fixture: &str) -> BTreeMap<String, Vec<String>> {
 /// The value is the literal that follows the declaration, whether it is
 /// in the same line or in the next one, and a comment in between is not
 /// something the constant says.
+///
+/// The declaration is looked for in the text without the comments, and
+/// not in the raw text of the fixture: a declaration that a comment
+/// holds is not a declaration of the fixture.
 fn the_constant(fixture: &str, declaration: &str) -> String {
-    let from = fixture.find(declaration).unwrap_or_else(|| {
+    let whole = the_without_comments(fixture);
+    let from = whole.find(declaration).unwrap_or_else(|| {
         panic!("the fixture no longer declares {declaration:?}: the guard has to be updated")
     }) + declaration.len();
-    let line = fixture[..from].lines().count();
-    let rest = the_without_comments(&fixture[from..]);
+    let line = whole[..from].lines().count();
+    let rest = &whole[from..];
     let (value, _) =
-        the_quoted_at(&rest).unwrap_or_else(|error| the_literal_is_not_read(line, error));
+        the_quoted_at(rest).unwrap_or_else(|error| the_literal_is_not_read(line, error));
     value
 }
 
@@ -741,40 +775,43 @@ impl<'a> FixtureReader<'a> {
     }
 
     /// The literal the cursor is at, with the escapes it spells.
-    fn literal(&mut self) -> Result<String, usize> {
+    fn literal(&mut self) -> Result<String, ReadError> {
         let line = self.line();
         let rest = &self.text[self.position..];
-        let (value, tail) = the_quoted_at(rest).map_err(|_| line)?;
+        let (value, tail) = the_quoted_at(rest).map_err(|error| match error {
+            LiteralError::NotALiteral => ReadError::Shape(line),
+            LiteralError::UnknownEscape(escape) => ReadError::Escape(line, escape),
+        })?;
         self.position = self.text.len() - tail.len();
         Ok(value)
     }
 
     /// The key the cursor is at, quoted or bare.
-    fn key(&mut self) -> Result<String, usize> {
+    fn key(&mut self) -> Result<String, ReadError> {
         self.skip_trivia();
         let line = self.line();
         match self.peek() {
             Some('\'') | Some('"') => self.literal(),
             Some(_) => {
                 let rest = &self.text[self.position..];
-                let end = rest.find(':').ok_or(line)?;
+                let end = rest.find(':').ok_or(ReadError::Shape(line))?;
                 let key = rest[..end].trim();
                 if key.is_empty()
                     || !key
                         .chars()
                         .all(|character| character.is_ascii_alphanumeric() || character == '_')
                 {
-                    return Err(line);
+                    return Err(ReadError::Shape(line));
                 }
                 self.position += end;
                 Ok(key.to_string())
             }
-            None => Err(line),
+            None => Err(ReadError::Shape(line)),
         }
     }
 
     /// The value the cursor is at.
-    fn value(&mut self) -> Result<FixtureValue, usize> {
+    fn value(&mut self) -> Result<FixtureValue, ReadError> {
         self.skip_trivia();
         let line = self.line();
         match self.peek() {
@@ -789,12 +826,12 @@ impl<'a> FixtureReader<'a> {
                 self.position += 5;
                 Ok(FixtureValue::Flag(false))
             }
-            Some(_) | None => Err(line),
+            Some(_) | None => Err(ReadError::Shape(line)),
         }
     }
 
     /// The list the cursor is at.
-    fn list(&mut self) -> Result<FixtureValue, usize> {
+    fn list(&mut self) -> Result<FixtureValue, ReadError> {
         self.position += 1;
         let mut values = Vec::new();
         loop {
@@ -811,7 +848,7 @@ impl<'a> FixtureReader<'a> {
                     self.position += 1;
                     return Ok(FixtureValue::List(values));
                 }
-                _ => return Err(self.line()),
+                _ => return Err(ReadError::Shape(self.line())),
             }
         }
     }
@@ -823,7 +860,7 @@ impl<'a> FixtureReader<'a> {
     /// the reader meets —the mock, a cell, a case—, because the last one
     /// winning in JavaScript is a danger at every level, and a reader
     /// that kept the first would read a case the fixture does not hold.
-    fn map(&mut self) -> Result<FixtureValue, usize> {
+    fn map(&mut self) -> Result<FixtureValue, ReadError> {
         self.position += 1;
         let mut entries: Vec<(String, FixtureValue)> = Vec::new();
         loop {
@@ -839,7 +876,7 @@ impl<'a> FixtureReader<'a> {
             }
             self.skip_trivia();
             if self.peek() != Some(':') {
-                return Err(line);
+                return Err(ReadError::Shape(line));
             }
             self.position += 1;
             let value = self.value()?;
@@ -851,15 +888,28 @@ impl<'a> FixtureReader<'a> {
                     self.position += 1;
                     return Ok(FixtureValue::Map(entries));
                 }
-                _ => return Err(self.line()),
+                _ => return Err(ReadError::Shape(self.line())),
             }
         }
     }
 }
 
+/// Why the reader of the conformance mock stopped reading.
+///
+/// A shape the reader does not read and an escape it does not know are
+/// two different troubles, and the guard says which one it is: a fixture
+/// with an escape nobody knows is not a fixture the guard cannot read.
+enum ReadError {
+    /// The shape is not one the reader reads: the line it stopped in.
+    Shape(usize),
+    /// The literal holds an escape the guard does not read.
+    Escape(usize, String),
+}
+
 /// One case the conformance mock of the fixture declares: the four
 /// things the release declares for a case, and nothing the deployment
 /// observes.
+#[derive(PartialEq, Eq)]
 struct ConformanceCase {
     /// The suite the case lives in.
     suite: String,
@@ -893,15 +943,21 @@ struct Conformance {
 /// does not read it. What the reader gets is everything that follows the
 /// `=`, and the reader stops at the `}` that closes the map — nothing
 /// after it is read, so a `};` anywhere else cannot end the mock early.
+///
+/// The mock is looked for in the text without the comments, and not in
+/// the raw text of the fixture: a mock that a comment holds is not the
+/// mock of the fixture, and a commented-out copy of it in front of the
+/// real one would otherwise shadow it.
 fn the_conformance_block(fixture: &str) -> (String, usize) {
-    let from = fixture.find(CONFORMANCE).unwrap_or_else(|| {
+    let whole = the_without_comments(fixture);
+    let from = whole.find(CONFORMANCE).unwrap_or_else(|| {
         panic!("the fixture no longer declares {CONFORMANCE:?}: the guard has to be updated")
     }) + CONFORMANCE.len();
-    let at = fixture[from..].find('=').unwrap_or_else(|| {
+    let at = whole[from..].find('=').unwrap_or_else(|| {
         panic!("the fixture no longer declares the conformance mock: the guard has to be updated")
     }) + from;
-    let first_line = fixture[..at].lines().count();
-    (the_without_comments(&fixture[at + 1..]), first_line)
+    let first_line = whole[..at].lines().count();
+    (whole[at + 1..].to_string(), first_line)
 }
 
 /// The panic that says the conformance mock of the fixture holds a shape
@@ -931,9 +987,10 @@ fn the_conformance_is_not_read(what: &str) -> ! {
 fn the_conformance_entries(fixture: &str) -> Vec<Conformance> {
     let (text, first_line) = the_conformance_block(fixture);
     let mut reader = FixtureReader::new(&text, first_line);
-    let value = reader
-        .value()
-        .unwrap_or_else(|line| the_conformance_is_not_read(&format!("line {line}")));
+    let value = reader.value().unwrap_or_else(|error| match error {
+        ReadError::Shape(line) => the_conformance_is_not_read(&format!("line {line}")),
+        ReadError::Escape(line, escape) => the_escape_is_not_read(line, &escape),
+    });
     let entries = value
         .as_map()
         .unwrap_or_else(|| the_conformance_is_not_read("the mock is not a map"));
@@ -982,6 +1039,21 @@ fn the_conformance_entries(fixture: &str) -> Vec<Conformance> {
                 client: required("client"),
                 modality: required("modality"),
             });
+        }
+        // A case listed twice in the same cell is a case the console
+        // would show twice, and a truth the guard would count twice: the
+        // array is not a map, so JavaScript keeps both, and the guard
+        // that kept the first would read a case the fixture does not
+        // hold twice.
+        for (position, case) in cases.iter().enumerate() {
+            if cases[..position].iter().any(|known| known == case) {
+                panic!(
+                    "the fixture lists the case {}::{} twice in the cell {key}: a case \
+                     listed twice is a case the console shows twice, and the guard \
+                     cannot tell which one the fixture means",
+                    case.suite, case.case
+                );
+            }
         }
 
         conformances.push(Conformance {
