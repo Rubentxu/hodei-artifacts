@@ -1,0 +1,779 @@
+//! The MCP descriptor registry: the domain of the `server.json` documents.
+//!
+//! A **descriptor registry** is not a package format. It is a registry of
+//! *descriptors*: documents that say which server exists, which version of
+//! it exists, and where the package that carries it can be fetched from.
+//! The descriptors live in the catalog as ordinary assets of a repository
+//! of the account, and the **capability** of serving them is a profile of
+//! the deployment, declared apart from the physical formats.
+//!
+//! # The contract is the upstream one
+//!
+//! The documents are the `server.json` of the MCP Registry contract v0.1,
+//! and they are validated against the **fixed** schema of that contract
+//! ([`schema`]). The read surface speaks the v0.1 dialect: the paths, the
+//! filters, the cursor and the shape of the answers are the ones of the
+//! contract, so that a client written for the contract finds here what it
+//! expects to find.
+//!
+//! # The namespace belongs to the account
+//!
+//! The contract names a server `namespace/name`. The upstream registry
+//! binds a namespace to a domain, and proves the ownership with DNS or
+//! with GitHub. A private registry does not need to copy that identity
+//! flow to have namespaces: it has **accounts**, and an account owns
+//! **one** namespace, derived from its own identifier
+//! ([`namespace_of_account`]). A descriptor whose namespace is not the
+//! namespace of the account that publishes it is refused: the namespace of
+//! one account is not publishable by another.
+//!
+//! # What the registry does not do
+//!
+//! It does not run a server, does not install a package, does not rewrite
+//! a signature and does not keep a credential. It publishes a document,
+//! checks that the packages it points at are really there, and serves the
+//! document.
+
+pub mod schema;
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::conformance::Accreditation;
+
+/// The version of the contract this registry speaks.
+pub const API_VERSION: &str = "v0.1";
+
+/// The key of the catalog repository that holds the descriptors of an account.
+///
+/// The descriptors of an account live in a repository of that account, so
+/// that the catalog, the audit trail and the garbage collector know about
+/// them without knowing about MCP. It is a repository of the `raw` format:
+/// a descriptor is a document at a path, and the MCPB bundles it points at
+/// are raw artifacts served by the raw surface.
+pub const REGISTRY_REPOSITORY_KEY: &str = "mcp-registry";
+
+/// The maximum length of the name of a server.
+pub const MAX_NAME_LEN: usize = 200;
+
+/// The maximum length of a version.
+pub const MAX_VERSION_LEN: usize = 255;
+
+/// The maximum length of the namespace of an account.
+pub const MAX_NAMESPACE_LEN: usize = 128;
+
+/// The default number of records a listing brings.
+pub const DEFAULT_LIMIT: usize = 30;
+
+/// The maximum number of records a listing brings.
+pub const MAX_LIMIT: usize = 100;
+
+/// The minimum length of a search, in characters.
+///
+/// The upstream registry refuses a shorter search with a `422` before it
+/// looks at anything: a search of one or two characters is not a search,
+/// and answering it with everything is not what was asked.
+pub const MIN_SEARCH_LEN: usize = 3;
+
+/// The name of a server: a namespace and a name inside it.
+///
+/// The shape is the one of the contract: exactly one slash, and the two
+/// halves are written with the characters the contract allows. A name
+/// that walks up the tree (`../admin`) is not a name, and it is refused
+/// before it is used to build a path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ServerName {
+    namespace: String,
+    name: String,
+    full: String,
+}
+
+impl ServerName {
+    /// The name of a server, if it is one.
+    pub fn parse(text: &str) -> Result<Self, NameError> {
+        if text.is_empty() || text.len() > MAX_NAME_LEN {
+            return Err(NameError::Shape);
+        }
+        let Some((namespace, name)) = text.split_once('/') else {
+            return Err(NameError::Shape);
+        };
+        if name.contains('/') {
+            return Err(NameError::Shape);
+        }
+        if !namespace_is_sane(namespace) {
+            return Err(NameError::Namespace);
+        }
+        if !name_is_sane(name) {
+            return Err(NameError::Name);
+        }
+        Ok(Self {
+            namespace: namespace.to_string(),
+            name: name.to_string(),
+            full: text.to_string(),
+        })
+    }
+
+    /// The namespace of the server.
+    pub fn namespace(&self) -> &str {
+        &self.namespace
+    }
+
+    /// The name of the server inside its namespace.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The name as it is written: `namespace/name`.
+    pub fn as_str(&self) -> &str {
+        &self.full
+    }
+}
+
+impl std::fmt::Display for ServerName {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.namespace, self.name)
+    }
+}
+
+/// Why a name is not the name of a server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NameError {
+    /// The name does not have the shape of the contract.
+    #[error("the name is not a namespace and a name")]
+    Shape,
+    /// The namespace is not usable.
+    #[error("the namespace is not valid")]
+    Namespace,
+    /// The name inside the namespace is not usable.
+    #[error("the name of the server is not valid")]
+    Name,
+}
+
+fn namespace_is_sane(namespace: &str) -> bool {
+    !namespace.is_empty()
+        && namespace.len() <= MAX_NAMESPACE_LEN
+        && namespace != "."
+        && namespace != ".."
+        && namespace
+            .chars()
+            .all(|character| character.is_ascii_alphanumeric() || character == '.' || character == '-')
+}
+
+const MAX_SERVER_COMPONENT_LEN: usize = 100;
+
+fn name_is_sane(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_SERVER_COMPONENT_LEN
+        && name != "."
+        && name != ".."
+        && !name.contains("..")
+        && name.chars().all(|character| {
+            character.is_ascii_alphanumeric()
+                || character == '.'
+                || character == '_'
+                || character == '-'
+        })
+}
+
+/// The namespace of an account.
+///
+/// Valid account identifiers preserve case and `-`; `_` maps to `.`, which
+/// cannot occur in an account identifier. This is reversible and keeps the
+/// namespace within the MCP character and length limits. Invalid account
+/// identifiers return `None`.
+pub fn namespace_of_account(account: &str) -> Option<String> {
+    if account.is_empty()
+        || account.len() > MAX_NAMESPACE_LEN
+        || !account.as_bytes()[0].is_ascii_alphanumeric()
+        || !account.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+    {
+        return None;
+    }
+    Some(account.replace('_', "."))
+}
+
+/// Whether a version is a version and not a range.
+///
+/// The contract rejects ranges: a version is a version, and `^1.2.3` is a
+/// range that names several versions at once. A registry that stored a
+/// range would publish a version that does not exist.
+pub fn version_is_sane(version: &str) -> bool {
+    if version.is_empty() || version.len() > MAX_VERSION_LEN {
+        return false;
+    }
+    if version == "latest" {
+        return false;
+    }
+    if version
+        .chars()
+        .any(|character| character.is_whitespace() || character.is_control())
+    {
+        return false;
+    }
+    if version.contains(['^', '~', '>', '<', '*', '/', '\\', ':']) {
+        return false;
+    }
+    let segments: Vec<&str> = version.split('.').collect();
+    if segments.len() > 1
+        && segments[1..]
+            .iter()
+            .any(|segment| segment.eq_ignore_ascii_case("x"))
+    {
+        return false;
+    }
+    true
+}
+
+/// The path of the asset that holds a descriptor.
+pub fn asset_path(namespace: &str, name: &str, version: &str) -> String {
+    format!("servers/{namespace}/{name}/{version}/server.json")
+}
+
+/// The canonical bytes of a descriptor.
+///
+/// The bytes are the ones the digest is computed over: the document
+/// written back with its keys **in order**. Two publications of the same
+/// document have the same digest, whatever the order the keys arrived in,
+/// and a publication that changes the document has another digest.
+///
+/// The order is imposed here and not taken from the serializer: the
+/// workspace builds `serde_json` with `preserve_order`, so a plain
+/// serialization would keep the order the keys arrived in and the digest
+/// would depend on how the client wrote the document.
+pub fn canonical_bytes(document: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    write_canonical(document, &mut out);
+    out
+}
+
+fn write_canonical(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Object(fields) => {
+            let mut names: Vec<&String> = fields.keys().collect();
+            names.sort();
+            out.push(b'{');
+            for (index, name) in names.into_iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                out.extend_from_slice(
+                    serde_json::to_string(name)
+                        .unwrap_or_else(|_| "\"\"".to_string())
+                        .as_bytes(),
+                );
+                out.push(b':');
+                write_canonical(&fields[name], out);
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    out.push(b',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(b']');
+        }
+        other => out.extend_from_slice(&serde_json::to_vec(other).unwrap_or_default()),
+    }
+}
+
+/// A cursor of the listing.
+///
+/// The cursor is the name and the version of the last record of the page
+/// before. It is opaque for the client: it is read back as it was given
+/// and it is never built by hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cursor {
+    /// The server the record belongs to.
+    pub name: String,
+    /// The version of the record.
+    pub version: String,
+}
+
+impl Cursor {
+    /// The cursor of a record.
+    pub fn of(name: &str, version: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            version: version.to_string(),
+        }
+    }
+
+    /// The cursor, as it goes on the wire.
+    pub fn as_str(&self) -> String {
+        format!("{}:{}", self.name, self.version)
+    }
+
+    /// The cursor that arrives on the wire.
+    pub fn parse(text: &str) -> Option<Self> {
+        let (name, version) = text.split_once(':')?;
+        if name.is_empty() || version.is_empty() {
+            return None;
+        }
+        Some(Self {
+            name: name.to_string(),
+            version: version.to_string(),
+        })
+    }
+}
+
+/// The query of a listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListQuery {
+    /// Where the page starts.
+    pub cursor: Option<Cursor>,
+    /// How many records the page brings.
+    pub limit: usize,
+    /// The text the names are searched with.
+    pub search: Option<String>,
+    /// The version the records are filtered by: `latest` or an exact one.
+    pub version: Option<String>,
+    /// The moment the records are filtered from.
+    pub updated_since: Option<DateTime<Utc>>,
+    /// Whether the deleted records are in the answer.
+    pub include_deleted: bool,
+}
+
+impl Default for ListQuery {
+    fn default() -> Self {
+        Self {
+            cursor: None,
+            limit: DEFAULT_LIMIT,
+            search: None,
+            version: None,
+            updated_since: None,
+            include_deleted: false,
+        }
+    }
+}
+
+/// Why a query is not a query of the contract.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum QueryError {
+    /// The query says something that cannot be answered.
+    #[error("the query is not valid: {0}")]
+    Invalid(String),
+    /// The search is too short to be a search.
+    #[error("the search must have at least {MIN_SEARCH_LEN} characters")]
+    ShortSearch,
+}
+
+/// The query of a listing, as it arrives on the wire.
+impl ListQuery {
+    /// The query, with the parameters that arrived.
+    ///
+    /// The values arrive already decoded: the router hands them over
+    /// decoded, and a value that cannot be decoded never arrives here.
+    pub fn from_parameters(
+        cursor: Option<&str>,
+        limit: Option<&str>,
+        search: Option<&str>,
+        version: Option<&str>,
+        updated_since: Option<&str>,
+        include_deleted: Option<&str>,
+    ) -> Result<Self, QueryError> {
+        let limit = match limit {
+            None => DEFAULT_LIMIT,
+            Some(text) => {
+                let parsed: usize = text
+                    .trim()
+                    .parse()
+                    .map_err(|_| QueryError::Invalid("the limit is not a number".to_string()))?;
+                if parsed < 1 || parsed > MAX_LIMIT {
+                    return Err(QueryError::Invalid(format!(
+                        "the limit must be between 1 and {MAX_LIMIT}"
+                    )));
+                }
+                parsed
+            }
+        };
+        let cursor = match cursor {
+            None => None,
+            Some(text) if text.is_empty() => None,
+            Some(text) => Some(Cursor::parse(text).ok_or_else(|| {
+                QueryError::Invalid("the cursor is not a cursor of this registry".to_string())
+            })?),
+        };
+        let search = match search {
+            None => None,
+            Some(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if trimmed.chars().count() < MIN_SEARCH_LEN {
+                        return Err(QueryError::ShortSearch);
+                    }
+                    Some(trimmed.to_string())
+                }
+            }
+        };
+        let version = match version {
+            None => None,
+            Some(text) if text.trim().is_empty() => None,
+            Some(text) => Some(text.trim().to_string()),
+        };
+        let updated_since = match updated_since {
+            None => None,
+            Some(text) if text.trim().is_empty() => None,
+            Some(text) => Some(
+                DateTime::parse_from_rfc3339(text.trim())
+                    .map_err(|_| {
+                        QueryError::Invalid("the moment is not an RFC3339 timestamp".to_string())
+                    })?
+                    .with_timezone(&Utc),
+            ),
+        };
+        let include_deleted = match include_deleted {
+            None => false,
+            Some(text) => match text.trim().to_ascii_lowercase().as_str() {
+                "true" | "1" => true,
+                "false" | "0" => false,
+                _ => {
+                    return Err(QueryError::Invalid(
+                        "the flag of the deleted records is not a boolean".to_string(),
+                    ));
+                }
+            },
+        };
+        Ok(Self {
+            cursor,
+            limit,
+            search,
+            version,
+            updated_since,
+            include_deleted,
+        })
+    }
+
+    /// Whether the query asks for the latest version of every server.
+    pub fn asks_for_latest(&self) -> bool {
+        self.version.as_deref() == Some("latest")
+    }
+}
+
+/// The profile of the descriptor registry.
+///
+/// It is a **profile** and not a format: a format is what a repository
+/// holds, and the descriptor registry is a capability that serves
+/// documents about other formats. Declaring it here, apart from the
+/// matrix of the formats, is what keeps the two apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Profile {
+    /// The name of the profile.
+    pub name: &'static str,
+    /// What the profile is.
+    pub kind: &'static str,
+    /// The dialect the profile speaks.
+    pub dialect: &'static str,
+    /// How the profile is accredited.
+    pub accreditation: Accreditation,
+    /// What the profile does not do.
+    pub note: &'static str,
+}
+
+/// The profile of the descriptor registry of this release.
+pub const PROFILE: Profile = Profile {
+    name: "mcp-descriptor-registry",
+    kind: "descriptor_registry",
+    dialect: "mcp-registry-v0.1",
+    // The registry speaks the contract of the upstream registry and is
+    // verified with a client that speaks it. It is **not** accredited with
+    // a native client of the upstream project: the publication of this
+    // registry is administrative and under Cedar, and it does not borrow
+    // the identity flow of the public registry.
+    accreditation: Accreditation::ProtocolOnly,
+    note: "the descriptors are published administratively under Cedar; the packages they point at are verified by digest, and the servers are never run",
+};
+
+/// A package of a descriptor.
+///
+/// It is the **view** of the package that the registry needs: what kind of
+/// registry it comes from, which artifact it names, which version and
+/// which digest. The document keeps the whole thing; this keeps what the
+/// registry has to judge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Package {
+    /// The kind of registry the package comes from (`npm`, `pypi`, `oci`,
+    /// `mcpb`, ...).
+    pub registry_type: String,
+    /// The name of the package, or the address of the file.
+    pub identifier: String,
+    /// The exact version of the package.
+    pub version: Option<String>,
+    /// The SHA-256 of the file of the package.
+    pub file_sha256: Option<String>,
+    /// The address of the registry the package comes from.
+    pub registry_base_url: Option<String>,
+}
+
+impl Package {
+    /// The package of a document, if it is one.
+    pub fn of(value: &Value) -> Option<Self> {
+        let object = value.as_object()?;
+        let registry_type = object.get("registryType")?.as_str()?.to_string();
+        let identifier = object.get("identifier")?.as_str()?.to_string();
+        Some(Self {
+            registry_type,
+            identifier,
+            version: object
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            file_sha256: object
+                .get("fileSha256")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            registry_base_url: object
+                .get("registryBaseUrl")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+        })
+    }
+}
+
+/// A descriptor, as it is published.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Descriptor {
+    /// The name of the server.
+    pub name: String,
+    /// What the server does.
+    pub description: String,
+    /// The version of the server.
+    pub version: String,
+    /// The human-readable name of the server.
+    pub title: Option<String>,
+    /// The address of the server.
+    pub website_url: Option<String>,
+    /// The packages the server can be installed from.
+    pub packages: Vec<Package>,
+    /// The document as it was published.
+    pub document: Value,
+}
+
+impl Descriptor {
+    /// The descriptor of a document, if the document is one.
+    pub fn of(document: &Value) -> Option<Self> {
+        let object = document.as_object()?;
+        let name = object.get("name")?.as_str()?.to_string();
+        let description = object.get("description")?.as_str()?.to_string();
+        let version = object.get("version")?.as_str()?.to_string();
+        let packages = object
+            .get("packages")
+            .and_then(Value::as_array)
+            .map(|packages| packages.iter().filter_map(Package::of).collect())
+            .unwrap_or_default();
+        Some(Self {
+            name,
+            description,
+            version,
+            title: object
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            website_url: object
+                .get("websiteUrl")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            packages,
+            document: document.clone(),
+        })
+    }
+}
+
+/// Where a package of a descriptor really lives.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Hosting {
+    /// The package is hosted by this deployment.
+    ///
+    /// The address it declares is the address of this deployment, and the
+    /// registry has found the artifact in the catalog of the account.
+    Hosted {
+        /// The repository of the account that holds it.
+        repository: String,
+        /// The digest of the artifact.
+        digest: String,
+    },
+    /// The package is referenced in a registry that is not this one.
+    ///
+    /// The registry does not have it and does not pretend to have
+    /// verified it: the digest the publisher declares is recorded and
+    /// checked by whoever downloads it.
+    External,
+}
+
+/// The verdict of the registry about one package of a descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageResolution {
+    /// The kind of registry the package comes from.
+    pub registry_type: String,
+    /// The name of the package.
+    pub identifier: String,
+    /// The version the descriptor declares.
+    pub version: Option<String>,
+    /// The digest the descriptor declares.
+    pub file_sha256: Option<String>,
+    /// Where the package lives.
+    pub hosting: Hosting,
+    /// Whether the digest of the artifact of this deployment was checked
+    /// against the digest the descriptor declares.
+    pub digest_verified: bool,
+}
+
+/// The verdict of the registry about the remote of a descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteResolution {
+    /// The address of the remote.
+    pub url: String,
+    /// The transport the remote speaks.
+    pub transport: Option<String>,
+    /// What it is: an HTTP endpoint that somebody else serves.
+    ///
+    /// A remote is never an artifact of this deployment: the registry
+    /// publishes the address and does not pretend to host it.
+    pub kind: String,
+}
+
+/// The verdict of the registry about a whole descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Resolution {
+    /// The packages, one by one.
+    pub packages: Vec<PackageResolution>,
+    /// The remotes, one by one.
+    pub remotes: Vec<RemoteResolution>,
+}
+
+/// Whether an address belongs to this deployment.
+///
+/// The comparison is on the **origin**: the scheme, the host and the
+/// port. The path is not compared, because the path is where the
+/// repository of the deployment goes, and the registry does not decide
+/// which shape the address has.
+pub fn address_is_ours(address: &str, public_base_url: Option<&str>) -> bool {
+    let Some(public_base_url) = public_base_url else {
+        return false;
+    };
+    let (Ok(address), Ok(public_base_url)) = (
+        url::Url::parse(address),
+        url::Url::parse(public_base_url),
+    ) else {
+        return false;
+    };
+    address.scheme() == public_base_url.scheme()
+        && address.host_str() == public_base_url.host_str()
+        && address.port_or_known_default() == public_base_url.port_or_known_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_name_of_the_contract_is_a_name() {
+        let name = ServerName::parse("io.github.user/weather").expect("the name");
+        assert_eq!(name.namespace(), "io.github.user");
+        assert_eq!(name.name(), "weather");
+        assert_eq!(name.as_str(), "io.github.user/weather");
+    }
+
+    #[test]
+    fn a_name_that_walks_up_the_tree_is_not_a_name() {
+        for candidate in ["../admin", "..%2Fadmin", "ns/../../etc", "ns/..", "/leading", "no-slash"] {
+            assert!(
+                ServerName::parse(candidate).is_err(),
+                "{candidate} is not a name of a server"
+            );
+        }
+    }
+
+    #[test]
+    fn a_name_with_two_slashes_is_not_a_name() {
+        assert!(ServerName::parse("ns/name/extra").is_err());
+    }
+
+    #[test]
+    fn the_namespace_of_an_account_is_derived_and_sane() {
+        assert_eq!(namespace_of_account("acme").as_deref(), Some("acme"));
+        assert_eq!(namespace_of_account("Acme").as_deref(), Some("Acme"));
+        assert_eq!(namespace_of_account("acme__team").as_deref(), Some("acme..team"));
+        assert!(ServerName::parse("acme..team/server").is_ok());
+        assert_eq!(namespace_of_account("Acme Corp"), None);
+        assert_eq!(namespace_of_account("com.acme"), None);
+        assert_eq!(namespace_of_account(&format!("a{}", "_".repeat(127))).unwrap().len(), 128);
+        assert_eq!(namespace_of_account(""), None);
+        assert_eq!(namespace_of_account("///"), None);
+    }
+
+    #[test]
+    fn a_range_is_not_a_version() {
+        assert!(version_is_sane("1.0.0"));
+        assert!(version_is_sane("1.0.0-alpha.1"));
+        assert!(!version_is_sane("^1.2.3"));
+        assert!(!version_is_sane("~1.2.3"));
+        assert!(!version_is_sane(">=1.2.3"));
+        assert!(!version_is_sane("1.x"));
+        assert!(!version_is_sane("1.*"));
+        assert!(!version_is_sane("latest"));
+        assert!(!version_is_sane(""));
+        assert!(!version_is_sane("1.0/../2"));
+    }
+
+    #[test]
+    fn the_canonical_bytes_of_a_document_do_not_depend_on_the_order_of_the_keys() {
+        let one = json!({ "name": "ns/server", "version": "1.0.0" });
+        let other = json!({ "version": "1.0.0", "name": "ns/server" });
+        assert_eq!(canonical_bytes(&one), canonical_bytes(&other));
+    }
+
+    #[test]
+    fn a_short_search_is_refused_and_an_empty_one_is_not_a_search() {
+        assert_eq!(
+            ListQuery::from_parameters(None, None, Some("ab"), None, None, None),
+            Err(QueryError::ShortSearch)
+        );
+        assert!(ListQuery::from_parameters(None, None, Some("  "), None, None, None).is_ok());
+        assert!(ListQuery::from_parameters(None, None, Some("abc"), None, None, None).is_ok());
+    }
+
+    #[test]
+    fn the_limit_is_bounded() {
+        assert!(ListQuery::from_parameters(None, Some("0"), None, None, None, None).is_err());
+        assert!(ListQuery::from_parameters(None, Some("101"), None, None, None, None).is_err());
+        assert!(ListQuery::from_parameters(None, Some("100"), None, None, None, None).is_ok());
+        assert!(ListQuery::from_parameters(None, Some("many"), None, None, None, None).is_err());
+    }
+
+    #[test]
+    fn a_cursor_goes_back_and_forth() {
+        let cursor = Cursor::of("ns/server", "1.0.0");
+        assert_eq!(cursor.as_str(), "ns/server:1.0.0");
+        assert_eq!(Cursor::parse("ns/server:1.0.0"), Some(cursor));
+        assert_eq!(Cursor::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn the_address_of_the_deployment_is_recognized() {
+        assert!(address_is_ours(
+            "https://artifacts.example.com/npm/libs",
+            Some("https://artifacts.example.com")
+        ));
+        assert!(!address_is_ours(
+            "https://registry.npmjs.org",
+            Some("https://artifacts.example.com")
+        ));
+        assert!(!address_is_ours(
+            "https://artifacts.example.com/npm/libs",
+            None
+        ));
+        assert!(!address_is_ours(
+            "http://artifacts.example.com/npm/libs",
+            Some("https://artifacts.example.com")
+        ));
+    }
+}

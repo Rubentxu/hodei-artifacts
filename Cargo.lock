@@ -2541,6 +2541,7 @@ dependencies = [
  "flate2",
  "hodei-evidence",
  "kernel",
+ "regex",
  "semver",
  "serde",
  "serde_json",

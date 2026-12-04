@@ -84,6 +84,56 @@ impl DeploymentFeatureCapability {
     }
 }
 
+/// One **profile** of the deployment.
+///
+/// A profile is a capability that is not a physical format: the
+/// descriptor registry of MCP publishes documents about other formats and
+/// it is served apart from them. It is declared here, in its own list,
+/// so that a client that offers what can be created does not offer a
+/// repository of a format that does not exist.
+#[derive(Debug, serde::Serialize)]
+pub struct ProfileCapability {
+    /// The name of the profile.
+    pub name: &'static str,
+    /// What the profile is.
+    pub kind: &'static str,
+    /// The dialect the profile speaks.
+    pub dialect: &'static str,
+    /// Whether this deployment serves the profile.
+    pub served: bool,
+    /// Conformance accreditation level (`native_client`, `protocol_only`,
+    /// `not_supported`).
+    pub accreditation: &'static str,
+    /// Explicit flag indicating accreditation with a real native CLI
+    /// client.
+    pub accredited_with_native_client: bool,
+    /// Deployment capability keys the profile requires.
+    pub requires: Vec<&'static str>,
+    /// Why the profile is not served, when it is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<&'static str>,
+    /// What the profile does and what it does not do.
+    pub note: &'static str,
+}
+
+/// The profiles of the deployment, apart from the physical formats.
+fn deployment_profiles(wiring: DeploymentWiring) -> Vec<ProfileCapability> {
+    let profile = hodei_catalog::mcp::PROFILE;
+    let unavailable_reason = (!wiring.catalog_writer || !wiring.content_store)
+        .then_some("the MCP descriptor registry is not configured in this deployment");
+    vec![ProfileCapability {
+        name: profile.name,
+        kind: profile.kind,
+        dialect: profile.dialect,
+        served: unavailable_reason.is_none(),
+        accreditation: profile.accreditation.wire_str(),
+        accredited_with_native_client: profile.accreditation.is_native_client_accredited(),
+        requires: vec!["catalog_writer", "content_store"],
+        unavailable_reason,
+        note: profile.note,
+    }]
+}
+
 /// Deployment-level features that affect repository creation or user-facing workflows.
 #[derive(Debug, serde::Serialize)]
 pub struct DeploymentCapabilities {
@@ -108,6 +158,9 @@ pub struct DeploymentCapabilities {
     pub trusted_publishers: DeploymentFeatureCapability,
     /// Whether artifact investigations are configured.
     pub investigations: DeploymentFeatureCapability,
+    /// Whether the MCP descriptor registry is wired (`catalog_writer` +
+    /// `catalog_reader` + `content_store`).
+    pub mcp_registry: DeploymentFeatureCapability,
 }
 
 /// Operational status of one `(format, mode)` cell in this deployment.
@@ -355,6 +408,9 @@ pub struct Capabilities {
     /// declared-only formats such as `helm` and `hf` with `declarable: false`,
     /// `served: false`, and `accreditation: "not_supported"`).
     pub declared_formats: Vec<FormatCapability>,
+    /// The profiles of the deployment: the capabilities that are not
+    /// physical formats.
+    pub profiles: Vec<ProfileCapability>,
     /// Deployment-level capabilities wired in this instance.
     pub deployment: DeploymentCapabilities,
     /// The canonical public base URL declared by the deployment, when configured.
@@ -376,6 +432,7 @@ pub(crate) struct DeploymentWiring {
     pub signed_urls: bool,
     pub publishers: bool,
     pub investigation: bool,
+    pub content_store: bool,
 }
 
 impl DeploymentWiring {
@@ -391,6 +448,7 @@ impl DeploymentWiring {
             signed_urls: state.signed_urls.is_configured(),
             publishers: state.publishers.is_some(),
             investigation: state.investigation.is_some(),
+            content_store: state.content_store.is_some(),
         }
     }
 }
@@ -574,6 +632,10 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
             wiring.investigation,
             "artifact investigations are not configured in this deployment",
         ),
+        mcp_registry: DeploymentFeatureCapability::from_flag(
+            wiring.catalog_writer && wiring.content_store,
+            "the MCP descriptor registry is not configured in this deployment",
+        ),
     }
 }
 
@@ -635,6 +697,7 @@ pub(crate) fn capabilities_for_wiring(
     Capabilities {
         formats,
         declared_formats,
+        profiles: deployment_profiles(wiring),
         deployment: deployment_capabilities(wiring),
         public_base_url,
     }
@@ -689,6 +752,7 @@ mod tests {
             signed_urls: true,
             publishers: true,
             investigation: true,
+            content_store: true,
         }
     }
 

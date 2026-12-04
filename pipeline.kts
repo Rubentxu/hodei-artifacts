@@ -201,7 +201,8 @@ pipeline {
                                     // verdad del backend (los formatos declarados, las celdas
                                     // que el release no sirve y la acreditacion).
                                     "--test hsp385_console_fixture",
-                                ).joinToString(" "),
+                                    // HSP-372: subregistro MCP probado en memoria, sin Dgraph ni servicios externos.
+                                    "--test hsp372_mcp_registry",                                ).joinToString(" "),
                             )
                         )
                     }

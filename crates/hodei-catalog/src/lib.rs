@@ -57,6 +57,7 @@ pub mod group;
 pub mod hf;
 pub mod location;
 pub mod maven;
+pub mod mcp;
 pub mod model;
 pub mod namespaces;
 pub mod npm;
