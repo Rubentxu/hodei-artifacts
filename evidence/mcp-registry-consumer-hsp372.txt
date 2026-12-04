@@ -1,0 +1,51 @@
+# consumidor real del subregistro MCP (HSP-372)
+# fecha: 2026-12-04T12:04:49Z
+# commit: b9069eb7750ef737613fcc1cb01cedd9028cfd0a (rama feat/hsp-372-mcp-registry)
+# node: v25.9.0; npm: 11.12.1; podman: 6.2.0
+# alpha: docker.io/dgraph/dgraph@sha256:f7459f391921c94db78f8205de9b4624210e2396c6b4ef5736838a906a38becb (ACL, whitelist 0.0.0.0/0)
+# servicio: el binario real (hodei-artifacts-api) sobre RUN_MODE=dgraph y CAS de filesystem
+# comando:
+#   HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19080 HODEI_GRAPH_IT_USER=groot \
+#   HODEI_GRAPH_IT_PASSWORD=password HODEI_GRAPH_IT_ADMIN=127.0.0.1:18098 \
+#   CARGO_TARGET_DIR=$PWD/target-hsp372 cargo test --test hsp372_mcp_consumer_it -- --test-threads=1 --nocapture
+#
+# El consumidor es tests/consumer/mcp-registry-consumer.mjs: node + npm, sin una linea
+# del codigo Rust del repositorio. Publica el paquete con el cliente npm real, y el
+# descriptor se publica por HTTP con el binario real y Cedar real.
+
+the consumer says:
+[consumer] the service is at http://127.0.0.1:43977
+[consumer] the work directory is /tmp/.tmp6HnOlq/consumer
+[consumer] the listing answers 1 servers
+[consumer] the server is acme/weather
+[consumer] the descriptor of acme/weather@1.0.0 carries 1 packages
+[consumer] the package is weather-mcp@1.0.0
+[consumer] the tarball is at http://127.0.0.1:43977/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz
+[consumer] the descriptor declares sha256 4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c
+[consumer] the bytes served hash to sha256 4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c (243 bytes)
+[consumer] npm install http://127.0.0.1:43977/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz
+[consumer] added 1 package in 370ms
+[consumer] npm installed weather-mcp@1.0.0
+[consumer] PASS
+
+{
+  "verdict": "PASS",
+  "server": "acme/weather",
+  "version": "1.0.0",
+  "package": {
+    "registryType": "npm",
+    "identifier": "weather-mcp",
+    "version": "1.0.0",
+    "tarball": "http://127.0.0.1:43977/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz"
+  },
+  "declared_sha256": "4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c",
+  "downloaded_sha256": "4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c",
+  "digest_match": true,
+  "bytes": 243,
+  "npm_install": {
+    "ok": true,
+    "installed_name": "weather-mcp",
+    "installed_version": "1.0.0",
+    "installed_path": "/tmp/.tmp6HnOlq/consumer/node_modules/weather-mcp"
+  }
+}
