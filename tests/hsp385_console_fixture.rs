@@ -49,11 +49,14 @@
 //!   of the mock —the cell, the case, the field—: a key declared twice is
 //!   a truth the guard cannot read, because JavaScript keeps the last one
 //!   and the guard would be reading the first;
-//! - the declarations of the fixture against themselves: a declaration
-//!   the fixture holds twice is a truth the guard cannot read either,
+//! - the declarations of the fixture against themselves: a binding the
+//!   fixture declares twice is a truth the guard cannot read either,
 //!   because JavaScript keeps one of the two —the last one in a scope,
 //!   the innermost one when a scope precedes the module-level one— and
-//!   the guard would be reading the other.
+//!   the guard would be reading the other. The guard reads the binding,
+//!   not the marker, so a shadow that spells the marker exactly and
+//!   leaves the declaration the fixture runs in another form cannot
+//!   pass for it.
 //!
 //! Every truth of the fixture is tied **per cell**, and not per format:
 //! the release names one dialect and one list of requirements per cell,
@@ -95,9 +98,19 @@
 //! inner scope, in front of the real one. JavaScript keeps one of the
 //! two, and the guard, reading the first, would tie the fixture to a
 //! truth the fixture does not use —and to the truth of a copy that
-//! nobody runs. The guard refuses to choose between the two: a fixture
-//! that declares the same thing twice is a fixture the guard has to be
-//! told about, not a fixture to guess.
+//! nobody runs.
+//!
+//! The guard reads the **binding** the marker names, and not the marker
+//! itself, because the shadow can write the marker exactly as the
+//! guard expects and leave the declaration the fixture runs in another
+//! form —a different type, an alias—: a guard that counted markers
+//! would read the shadow in silence. So the guard looks for the
+//! declarations of the name, wherever they are: more than one and it
+//! refuses to choose, none and the binding is gone, and one in another
+//! form and the shape changed. A **mention** of the name is not a
+//! declaration —a regex, a text of the markup— and does not make the
+//! guard refuse what it reads: the declaration has to open a statement
+//! to be one.
 //!
 //! A literal the fixture escapes is read, and read as the value it
 //! spells: a refusal note that says `it isn't` is compared as `it isn't`,
@@ -185,56 +198,164 @@ fn the_fixture() -> String {
 /// constant— is a value, and a guard that read it would tie the fixture
 /// to a truth the fixture does not say.
 ///
-/// A marker the fixture declares **twice** is not a declaration the
-/// guard can read either: JavaScript keeps one of the two, and the
-/// guard would be reading the other. The copy that shadows the real one
-/// does not have to be at the top level —an inner scope that precedes
-/// the module-level declaration shadows it— and the copy may even be
-/// the one that is wrong, so the guard refuses to choose.
+/// The guard reads the **binding** the marker names, and not the marker
+/// itself. The difference matters: a shadow can write the marker
+/// exactly as the guard expects and leave the declaration the fixture
+/// runs in another form —a different type, an alias— and a guard that
+/// counted markers would read the shadow and tie the fixture to a truth
+/// the fixture does not use. So the guard looks for the **declarations
+/// of the name**, wherever they are, and:
+///
+/// - more than one declaration is a fixture the guard cannot read:
+///   JavaScript keeps one of them and the guard has to be told which;
+/// - no declaration is a fixture that no longer declares the binding;
+/// - a declaration in another form is a fixture whose shape changed:
+///   the guard has to be updated, not loosened.
 ///
 /// The ranges the literals occupy are measured in the text without the
 /// comments, which is the text every reader of the fixture reads.
 fn the_declaration_of(text: &str, marker: &str) -> Option<usize> {
-    let mut declarations = the_declarations_of(text, marker).into_iter();
+    let name = the_binding_of(marker);
+    let mut declarations = the_declarations_of(text, name).into_iter();
     let first = declarations.next();
     if declarations.next().is_some() {
-        the_declaration_is_repeated(marker);
+        the_declaration_is_repeated(name);
     }
-    first
+    let at = first?;
+    if !text[at..].starts_with(marker) {
+        the_declaration_is_in_another_form(name, marker, &the_declaration_at(text, at));
+    }
+    Some(at)
 }
 
-/// Every place a marker is declared, outside every literal.
+/// The name of the binding a marker declares.
 ///
-/// The positions are the offsets of the marker in the text, and the
-/// order they are found in is the order they appear in the fixture.
-fn the_declarations_of(text: &str, marker: &str) -> Vec<usize> {
+/// The marker of a declaration names its binding first: `const MODES = [`
+/// declares `MODES`.
+fn the_binding_of(marker: &str) -> &str {
+    let rest = marker.strip_prefix("const ").unwrap_or(marker);
+    let name_end = rest
+        .find(|character: char| !character.is_alphanumeric() && character != '_')
+        .unwrap_or(rest.len());
+    &rest[..name_end]
+}
+
+/// Every place a binding is declared, outside every literal.
+///
+/// A declaration is the name preceded by `const`, `let` or `var`, and
+/// the name has to be the whole word: a mention of the name is not a
+/// declaration, and neither is a name that a literal holds.
+fn the_declarations_of(text: &str, name: &str) -> Vec<usize> {
     let literals = the_literal_ranges(text);
     let mut declarations = Vec::new();
     let mut from = 0;
-    while let Some(offset) = text[from..].find(marker) {
+    while let Some(offset) = text[from..].find(name) {
         let at = from + offset;
-        if !literals
+        from = at + 1;
+        if text[..at]
+            .chars()
+            .next_back()
+            .is_some_and(the_is_a_name_character)
+        {
+            continue;
+        }
+        if text[at + name.len()..]
+            .chars()
+            .next()
+            .is_some_and(the_is_a_name_character)
+        {
+            continue;
+        }
+        if literals
             .iter()
             .any(|(start, end)| at >= *start && at < *end)
         {
-            declarations.push(at);
+            continue;
         }
-        from = at + 1;
+        if let Some(declaration) = the_keyword_before(text, at) {
+            declarations.push(declaration);
+        }
     }
     declarations
 }
 
-/// The panic that says the fixture declares a declaration twice.
+/// Where the declaration keyword of a name starts.
 ///
-/// A declaration the fixture holds twice is a truth the guard cannot
-/// read: JavaScript keeps one of them —the last one in a scope, the
+/// The keyword is `const`, `let` or `var`, and it is the word right
+/// before the name: `export const MODES` declares `MODES` too.
+///
+/// The keyword has to open a **statement**: it is the first word of its
+/// line, or `export` is. A `const` that a value holds —the body of a
+/// regex, the text of a markup— is not a declaration of the fixture,
+/// even when it spells the declaration exactly.
+fn the_keyword_before(text: &str, at: usize) -> Option<usize> {
+    let before = text[..at].trim_end();
+    let keyword = before
+        .rsplit(|character: char| !character.is_alphanumeric() && character != '_')
+        .next()
+        .unwrap_or_default();
+    if !matches!(keyword, "const" | "let" | "var") {
+        return None;
+    }
+    if !the_is_at_the_start_of_a_statement(text, before.len() - keyword.len()) {
+        return None;
+    }
+    Some(before.len() - keyword.len())
+}
+
+/// Whether a position opens a statement.
+///
+/// A statement opens at the beginning of a line, and the only word that
+/// can come before it is `export`.
+fn the_is_at_the_start_of_a_statement(text: &str, at: usize) -> bool {
+    let line_start = text[..at].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let before = text[line_start..at].trim();
+    before.is_empty() || before == "export"
+}
+
+/// Whether a character can be part of a name.
+fn the_is_a_name_character(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// The declaration that starts at a position, as the fixture spells it.
+fn the_declaration_at(text: &str, at: usize) -> String {
+    text[at..]
+        .lines()
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_string()
+}
+
+/// The panic that says the fixture declares a binding twice.
+///
+/// A binding the fixture declares twice is a truth the guard cannot
+/// read: JavaScript keeps one of the two —the last one in a scope, the
 /// innermost one when a scope precedes the module-level declaration—
 /// and the guard, reading the first, would tie the fixture to a truth
 /// the fixture does not use.
-fn the_declaration_is_repeated(marker: &str) -> ! {
+///
+/// The guard does not claim that the fixture declares it twice: it says
+/// that it **reads** more than one declaration, because a value that
+/// spells a declaration exactly reads like one.
+fn the_declaration_is_repeated(name: &str) -> ! {
     panic!(
-        "the fixture declares {marker:?} more than once: JavaScript keeps one of \
-         them and the guard cannot tell which one the fixture means"
+        "the guard reads more than one declaration of the binding {name:?} —a real \
+         one, or a value that spells one exactly—: JavaScript keeps one of them and \
+         the guard cannot tell which one the fixture means"
+    )
+}
+
+/// The panic that says the fixture declares a binding in another form.
+///
+/// The shape the fixture declares changed, so the guard does not know
+/// how to read it: the guard has to be updated, not loosened.
+fn the_declaration_is_in_another_form(name: &str, marker: &str, declaration: &str) -> ! {
+    panic!(
+        "the fixture declares the binding {name:?} in another form: the guard reads \
+         {marker:?} and the fixture declares {declaration:?}. The guard has to be \
+         updated"
     )
 }
 
@@ -285,6 +406,11 @@ fn the_literal_ranges(text: &str) -> Vec<(usize, usize)> {
 /// The marker is looked for in that same text, and not in the raw text
 /// of the fixture: a declaration that a comment holds is not a
 /// declaration of the fixture.
+///
+/// The **closing** marker is looked for outside every literal too: a
+/// literal that holds the closing marker —a note that says `};`— is a
+/// value, and a block that closed there would be a block the guard
+/// read truncated.
 fn the_block(fixture: &str, start: &str, end: &str) -> Vec<(usize, String)> {
     let whole = the_without_comments(fixture);
     let from = the_declaration_of(&whole, start).unwrap_or_else(|| {
@@ -292,7 +418,7 @@ fn the_block(fixture: &str, start: &str, end: &str) -> Vec<(usize, String)> {
     }) + start.len();
     let first_line = whole[..from].lines().count();
     let code = whole[from..].to_string();
-    let to = code.find(end).unwrap_or_else(|| {
+    let to = the_closing_of(&code, end).unwrap_or_else(|| {
         panic!("the fixture no longer closes the block of {start:?}: the guard has to be updated")
     });
     code[..to]
@@ -300,6 +426,26 @@ fn the_block(fixture: &str, start: &str, end: &str) -> Vec<(usize, String)> {
         .enumerate()
         .map(|(offset, line)| (first_line + offset, line.to_string()))
         .collect()
+}
+
+/// Where a block closes, outside every literal.
+///
+/// A literal that holds the closing marker is a value that names the
+/// end of a block, and not the end of it.
+fn the_closing_of(text: &str, end: &str) -> Option<usize> {
+    let literals = the_literal_ranges(text);
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(end) {
+        let at = from + offset;
+        if !literals
+            .iter()
+            .any(|(start, range)| at >= *start && at < *range)
+        {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
 }
 
 /// Why a literal of the fixture could not be read.
@@ -1582,9 +1728,10 @@ fn the_fixture_declares_no_duplicated_key() {
     the_conformance_entries(&fixture);
 }
 
-/// The fixture declares no declaration twice.
+/// The fixture declares every binding the guard reads once, and in the
+/// form the guard reads.
 ///
-/// A declaration the fixture holds twice is a truth the guard cannot
+/// A binding the fixture declares twice is a truth the guard cannot
 /// read: JavaScript keeps one of them —the last one in a scope, the
 /// innermost one when a scope precedes the module-level declaration—
 /// and the guard, reading the first, would tie the fixture to a truth
@@ -1592,8 +1739,11 @@ fn the_fixture_declares_no_duplicated_key() {
 /// to be a comment nor a string: an inner scope that declares the same
 /// constant shadows the module-level one without saying anything, and
 /// the whole chain of the frontend stays green while the fixture drifts.
+///
+/// A mention of the binding is not a declaration: a regex or a text of
+/// the markup that names it does not declare it twice.
 #[test]
-fn the_fixture_declares_no_declaration_twice() {
+fn the_fixture_declares_every_binding_the_guard_reads_once() {
     let fixture = the_fixture();
     let whole = the_without_comments(&fixture);
     for marker in [
@@ -1607,14 +1757,22 @@ fn the_fixture_declares_no_declaration_twice() {
         "const SIGNED_URLS_REASON =",
         CONFORMANCE,
     ] {
-        let declarations = the_declarations_of(&whole, marker);
+        let name = the_binding_of(marker);
+        let declarations = the_declarations_of(&whole, name);
         assert_eq!(
             declarations.len(),
             1,
-            "the fixture declares {marker:?} {} times and the guard cannot tell \
-             which one the fixture means: the one at {:?}",
+            "the fixture declares the binding {name:?} {} times and the guard \
+             cannot tell which one the fixture means: the ones at {:?}",
             declarations.len(),
             declarations
+        );
+        let at = declarations[0];
+        assert!(
+            whole[at..].starts_with(marker),
+            "the fixture declares the binding {name:?} in another form: the guard \
+             reads {marker:?} and the fixture declares {:?}",
+            the_declaration_at(&whole, at)
         );
     }
 }
