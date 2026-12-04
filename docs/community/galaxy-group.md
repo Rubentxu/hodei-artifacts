@@ -73,8 +73,11 @@ formato `galaxy`, el modo `group` y la lista ordenada de sus miembros en
   con un error de disponibilidad en vez de con una respuesta a medias.
 
 El **orden es la precedencia**: se consulta a los miembros en ese orden. Los
-miembros pueden ser repositorios *hosted* y *proxy* de la misma cuenta (un
-group puede contener otros groups, hasta `MAX_DEPTH` niveles).
+miembros pueden ser repositorios *hosted* y *proxy* de la misma cuenta, y
+también otros **groups** (hasta `MAX_DEPTH` niveles). Un group anidado **no
+cambia nada de lo que se sirve**: se **aplana en sus hojas** —los repositorios
+*hosted* y *proxy* que declara, en su orden— y esas hojas ocupan el lugar
+del group anidado en la precedencia.
 
 El servidor del cliente es el del group:
 
@@ -170,7 +173,10 @@ ansible-galaxy collection publish hodei-own-1.0.0.tar.gz \
 - El **namespace reservado** del group (`config_settings.namespaces`) se
   consulta antes que los miembros, y se juzga sobre el **namespace de la
   colección** (el primer segmento de `namespace.name`): una colección bajo un
-  namespace reservado no se sirve desde ningún upstream del group.
+  namespace reservado no se sirve desde ningún upstream del group. La reserva
+  es la del group **consultado**: un group anidado se aplana en sus hojas
+  antes de consultarse, y **sus propias reservas no se consultan** —la línea
+  que se anida no añade ni quita namespaces reservados.
 
 ## 5. Límites declarados
 
@@ -203,11 +209,44 @@ ansible-galaxy collection publish hodei-own-1.0.0.tar.gz \
   la ventana de una página y no una contradicción. El conteo que se conserva
   es el de la **primera** página: un conteo que crece mientras el group lee
   es un upstream que publica, no uno que se contradice.
-- Sin **evidencia de completitud** no se sirve un listado parcial: si el
+- El group es **fiel a lo que el miembro declara**: no reinterpreta el
+  conteo de un upstream ni lo corrige. Un upstream que declara un **conteo
+  de ventana** (el tamaño de la página que sirvió) y **no nombra página
+  siguiente** **no se puede distinguir** de uno que declara el **total** de
+  la colección, porque el dialecto usa el mismo campo para las dos cosas.
+  Contra ese upstream el group **sirve lo que leyó**, y no es peor que
+  leer ese upstream sin group: el group tampoco inventa versiones que el
+  upstream no declaró. **Ninguna superficie del release se inventa esa
+  forma**: las del release emiten `links.next` mientras queden versiones, y
+  el *proxy* reenvía la declaración del upstream tal cual. Solo la produce
+  un upstream de **terceros que se contradice a sí mismo**: dice que su
+  ventana es su colección y, a la vez, que no hay página después.
+- El `meta.count` que el group publica es el **tamaño de la ventana que
+  sirvió**, y no el total de la colección que compone: en el dialecto
+  `ansible-galaxy-v3` ese campo significa el total, y el release lo publica
+  con la convención de la ventana —la misma que usa su superficie *hosted*—.
+  El cliente real `ansible-galaxy` 2.19.x **no lo lee** (pagina por
+  `links.next`), de modo que la diferencia no le afecta; un cliente que lo
+  leyera obtendría el conteo de la página que tiene delante, y no el de la
+  colección.
+- Sin **evidencia de completitud** no se sirve un listado parcial, y la
+  evidencia que el group exige es una de estas dos: un **conteo** declarado
+  por el upstream o una **página siguiente** nombrada por él. Cuando el
   upstream no declara conteo y no nombra página siguiente, el group solo
   puede servir la página si está **corta** (menos entradas de las que
-  pidió); una página **llena** no prueba que sea la última, y el listado se
-  rechaza con un `502`.
+  pidió): una página **llena** no prueba que sea la última, y el listado se
+  rechaza con un `502`. Ese rechazo tiene **dos excepciones**, y son
+  exactamente las dos que el código aplica:
+  - la página **llena** que el **upstream nombró** —la que se alcanzó
+    siguiendo su `links.next`— **se sirve** con un `200`: una página que el
+    upstream enumeró y nombró es el final de lo que enumeró. El `502` solo
+    salta en la página que el group pidió **por su cuenta**;
+  - un **conteo declarado** sin página siguiente **se sirve** como
+    **listado entero**: cuando el conteo es el **tamaño de la ventana** que
+    el upstream sirvió —igual a lo que el group leyó— el group no tiene
+    forma de distinguirlo de un total, y lo que leyó se sirve. Un conteo que
+    declara **más** versiones de las que el group leyó no describe un listado
+    entero, y se rechaza con un `502`.
 - Un listado que el group no puede leer entero —porque el conteo declarado
   declara más versiones de las que el group leyó, porque el upstream dice que
   quedan más y no sirve ninguna, o porque se agotan las 20 páginas del
@@ -257,7 +296,16 @@ del dialecto).
    del conteo (el total de la colección y el tamaño de la ventana), y las
    páginas que el group pide **no se solapan**;
 10. un listado **sin evidencia de que termina** (una página llena y ningún
-    conteo declarado) se rechaza con un `502`.
+    conteo declarado) se rechaza con un `502`;
+11. la página **llena** que el upstream **nombró** —la que se alcanzó por su
+    `links.next`— se sirve con un `200`: el `502` solo salta en la página que
+    el group pidió por su cuenta;
+12. un group **anidado** se aplana en sus hojas: el listado del group que lo
+    contiene se sirve entero y la cabecera `x-hodei-resolved-from` nombra a
+    la **hoja**, no al group anidado;
+13. el `meta.count` que el group publica es el **tamaño de la ventana que
+    sirvió**: con una ventana de una versión de una colección de tres, el
+    conteo que se publica es `1`, y no el total.
 
 Las pruebas del hilo del dialecto **no piden el cliente**: corren contra el
 mismo laboratorio sin `ansible-galaxy` instalado. Las que sí lo usan fallan
