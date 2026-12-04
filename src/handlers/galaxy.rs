@@ -1053,9 +1053,13 @@ async fn the_member_versions(
 ///
 /// The listing of a member is read **whole**: the upstream says how many
 /// versions it holds and the group asks for the pages one after another,
-/// with the page the upstream names. A listing that the group cannot read
-/// whole is not a listing: the group says that it cannot serve it, instead
-/// of answering with a truncated one.
+/// with the page the upstream names. What the group reads is contrasted
+/// with what the upstream declares, and the contrast is over the entries
+/// the upstream's page **carried**: an entry that this group cannot use is
+/// not a listing that was cut.
+///
+/// A listing that the group cannot read whole is not a listing: the group
+/// says that it cannot serve it, instead of answering with a truncated one.
 async fn the_upstream_versions(
     state: &AppState,
     context: &VerifiedContext,
@@ -1066,6 +1070,13 @@ async fn the_upstream_versions(
     let upstream = the_upstream(member)?;
     let route = Route::CollectionVersions(reference.clone());
     let mut entries: Vec<galaxy::VersionEntry> = Vec::new();
+    // The entries the pages carried: the count of what was read is over
+    // the entries the upstream served, not over the ones this group
+    // could use, so that an entry this group filtered out is not
+    // mistaken for a listing that was cut.
+    let mut read = 0usize;
+    // The count the upstream declares, when it declares one.
+    let mut declared: Option<usize> = None;
     let mut offset = 0usize;
     let mut more = false;
     for _ in 0..MAX_MEMBER_PAGES {
@@ -1088,41 +1099,60 @@ async fn the_upstream_versions(
         {
             Ok(document) => document,
             // A 404 from an upstream means that it does not have the
-            // collection: it is a MISS, not a failure.
-            Err(Failure::Raw(RawApiError::NotFound)) => return Ok(TheVersions::Missing),
+            // collection: it is a MISS, not a failure. A 404 in a page
+            // that is not the first one is not a miss: the first page
+            // answered, and the listing it announced cannot be read.
+            Err(Failure::Raw(RawApiError::NotFound)) if offset == 0 => {
+                return Ok(TheVersions::Missing);
+            }
+            Err(Failure::Raw(RawApiError::NotFound)) => {
+                return Err(the_truncated_listing());
+            }
             Err(error) => return Err(error),
         };
         let served = the_entries_of(&document.document);
-        let declared = galaxy::the_upstream_versions(&document.document)
+        let carried = galaxy::the_upstream_versions(&document.document)
             .map(|entries| entries.len())
             .unwrap_or(0);
+        read += carried;
         entries.extend(served);
-        // The pagination is the upstream's: the group asks for the page
-        // the upstream names, and when it names none, it advances by the
-        // entries the upstream served.
-        offset = match galaxy::the_upstream_next(&document.document)
-            .and_then(galaxy::the_next_page_of)
-        {
-            Some(page) => page.offset,
-            None => offset + declared,
-        };
-        more = match galaxy::the_upstream_count(&document.document) {
-            Some(count) => offset < count,
-            None => galaxy::the_upstream_next(&document.document).is_some(),
-        };
+        if let Some(count) = galaxy::the_upstream_count(&document.document) {
+            declared = Some(count);
+        }
+        // The upstream says both how many versions there are and whether
+        // there is a page after this one: the group reads until the two
+        // agree. A page the upstream names is a page there is, whatever
+        // the count says.
+        let next = galaxy::the_upstream_next(&document.document);
+        more = next.is_some() || declared.is_some_and(|count| read < count);
         if !more {
             break;
         }
-        if declared == 0 {
+        if carried == 0 {
             // The upstream says that there are more versions and serves
             // none: the listing cannot be read whole.
             return Err(the_truncated_listing());
         }
+        // The pagination is the upstream's: the group asks for the page
+        // the upstream names, and when it names none, it advances by the
+        // entries the page carried.
+        offset = match next.and_then(galaxy::the_next_page_of) {
+            Some(page) => page.offset,
+            None => offset + carried,
+        };
     }
     if more {
         // The listing of the member is longer than what this group reads:
         // the group says so instead of answering with a listing that is
         // not the whole one.
+        return Err(the_truncated_listing());
+    }
+    // What the group read and what the upstream declares have to be the
+    // same listing: a count that does not square with the pages read is
+    // not a description of this listing.
+    if let Some(count) = declared
+        && read != count
+    {
         return Err(the_truncated_listing());
     }
     Ok(if entries.is_empty() {
@@ -1141,7 +1171,7 @@ fn the_truncated_listing() -> Failure {
     Failure::the_failure(
         StatusCode::BAD_GATEWAY,
         "invalid",
-        "the upstream declares more versions than this group reads",
+        "the upstream declares a listing that this group cannot read whole",
     )
 }
 

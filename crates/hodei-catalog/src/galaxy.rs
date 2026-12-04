@@ -1265,20 +1265,23 @@ mod tests {
     /// and each version belongs to the first member that declares it.
     #[test]
     fn the_composed_versions_keep_the_first_member_that_declares_them() {
-        let at = Utc::now();
+        // The two members declare the same version with a different date:
+        // the date of the member that owns it is the one that composes.
+        let owned = Utc::now() - chrono::Duration::days(2);
+        let other = Utc::now() - chrono::Duration::days(1);
         let composed = compose_versions(&[
             vec![VersionEntry {
                 version: "1.0.0".into(),
-                created_at: at,
+                created_at: owned,
             }],
             vec![
                 VersionEntry {
                     version: "1.0.0".into(),
-                    created_at: at,
+                    created_at: other,
                 },
                 VersionEntry {
                     version: "2.0.0".into(),
-                    created_at: at,
+                    created_at: other,
                 },
             ],
         ]);
@@ -1290,6 +1293,14 @@ mod tests {
             versions,
             vec!["2.0.0", "1.0.0"],
             "each version is declared once, and the listing is newest first"
+        );
+        let kept = composed
+            .iter()
+            .find(|entry| entry.version == "1.0.0")
+            .expect("the version is composed");
+        assert_eq!(
+            kept.created_at, owned,
+            "the version keeps the date of the member that owns it, not the one of the member that also declares it"
         );
     }
 

@@ -310,6 +310,29 @@ fn the_long_collection(namespace: &str, name: &str, artifact: &Path) -> Collecti
     collection
 }
 
+/// The collection of the lab whose declared count does not square with
+/// the versions it serves: the server says three and serves two.
+///
+/// A count that does not square with the entries is not the description
+/// of the listing that was served: the listing that the group reads is
+/// not the listing the upstream announces.
+fn the_incoherent_collection(namespace: &str, name: &str, artifact: &Path) -> Collection {
+    let mut collection = the_collection(namespace, name, artifact).with_version("2.0.0", artifact);
+    collection.declared_count = Some(3);
+    collection
+}
+
+/// The collection of the lab that serves an empty page while it says that
+/// there are more versions: the server announces three and serves none.
+fn the_empty_collection(namespace: &str, name: &str, count: usize) -> Collection {
+    Collection {
+        namespace: namespace.to_string(),
+        name: name.to_string(),
+        versions: Vec::new(),
+        declared_count: Some(count),
+    }
+}
+
 /// The collection of the lab that holds one version with a signature.
 fn the_signed_collection(
     namespace: &str,
@@ -1045,9 +1068,9 @@ fn the_group_refuses_a_collision_and_does_not_fall_back_to_another_member() {
 
     // The listing of a collection that two members declare with different
     // identities is **not** where the collision is refused: the entries
-    // of un listado solo llevan la version y su fecha, y no hay ninguna
-    // identidad que contrastar. La colision se niega donde la
-    // identidad importa: en el documento de version y en el artefacto.
+    // of a listing carry the version and its date only, and there is no
+    // identity to contrast. The collision is refused where the identity
+    // matters: in the version document and in the artifact.
     let listing = request(
         port,
         "GET",
@@ -1073,7 +1096,7 @@ fn the_group_refuses_a_collision_and_does_not_fall_back_to_another_member() {
 
     // Two members that declare the same version with the **same**
     // identity are not a collision: the version belongs to the first
-    // member of the precedence, y aparece una sola vez en el listado.
+    // member of the precedence, and it appears once in the listing.
     let identical = request(
         port,
         "GET",
@@ -1130,6 +1153,13 @@ fn the_group_refuses_a_collision_and_does_not_fall_back_to_another_member() {
         "the group answers the refusal of a member instead of falling back: {}",
         denial.body
     );
+    // The two failures are not the same failure: the answer says whether
+    // the upstream refused the request or did not deliver it.
+    assert!(
+        denial.body.contains("the upstream refused the request"),
+        "the answer says that the upstream refused the request: {}",
+        denial.body
+    );
 
     // A member that fails stops the resolution: the answer would
     // otherwise depend on the health of the members. The second member
@@ -1145,6 +1175,11 @@ fn the_group_refuses_a_collision_and_does_not_fall_back_to_another_member() {
     assert_eq!(
         failure.status, 502,
         "the group answers the failure of a member instead of falling back: {}",
+        failure.body
+    );
+    assert!(
+        failure.body.contains("the upstream did not deliver"),
+        "the answer says that the upstream did not deliver: {}",
         failure.body
     );
 
@@ -1228,4 +1263,88 @@ fn the_group_refuses_a_listing_that_it_cannot_read_whole() {
 
     support::stop(&mut service);
     println!("HSP-376 the listing that cannot be read whole is not served");
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: a listing whose declared count does not square with what it serves
+// ---------------------------------------------------------------------------
+
+/// The count the upstream declares and the entries its pages carry have to
+/// be the same listing.
+///
+/// The group reads the listing of a member whole, and what it reads is
+/// contrasted with what the upstream announces: a count that does not
+/// square with the entries that were served is not the description of that
+/// listing, and a listing that the group cannot read whole is not served.
+#[test]
+fn the_group_refuses_a_listing_whose_count_does_not_square_with_what_it_serves() {
+    require_galaxy();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    let author = Client::new(&root, "author");
+    let artifact = author.build(
+        &the_collection_source(&root, "incoherent", "demo", "1.0.0", ""),
+        &root.join("dist"),
+        "incoherent-demo-1.0.0.tar.gz",
+    );
+
+    // The upstream declares three versions and serves two, and the other
+    // collection announces three versions and serves an empty page.
+    let upstream = Upstream::start(vec![
+        the_incoherent_collection("incoherent", "demo", &artifact),
+        the_empty_collection("empty", "demo", 3),
+    ]);
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "galaxy-upstream",
+        "format": "galaxy",
+        "proxy": a_proxy(upstream.port),
+    })]);
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": "galaxy-all",
+        "members": ["galaxy-upstream"],
+        "format": "galaxy",
+    })]);
+
+    let allowed = allowed_hosts(upstream.port);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    // The count the upstream announces is three and the entries it
+    // serves are two: the group does not serve a listing that is not the
+    // one the upstream announces.
+    let incoherent = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/incoherent/demo/versions/",
+        &token,
+    );
+    assert_eq!(
+        incoherent.status, 502,
+        "the group does not serve a listing whose count does not square with what the upstream serves: {}",
+        incoherent.body
+    );
+    assert!(
+        incoherent.body.contains("cannot read whole"),
+        "the answer says that the listing could not be read whole: {}",
+        incoherent.body
+    );
+
+    // The upstream announces more versions and serves an empty page: the
+    // listing cannot be read whole either.
+    let empty = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/empty/demo/versions/",
+        &token,
+    );
+    assert_eq!(
+        empty.status, 502,
+        "the group does not serve a listing the upstream cuts with an empty page: {}",
+        empty.body
+    );
+
+    support::stop(&mut service);
+    println!("HSP-376 the listing whose count does not square is not served");
 }
