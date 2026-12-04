@@ -55,8 +55,9 @@ mcpServers:
       y el cursor del contrato v0.1. El namespace de un descriptor
       pertenece a la cuenta que lo publica: no se ve lo de otra cuenta.
 
-      Las versiones se ordenan por el momento de la publicación, de la más
-      reciente a la más antigua.
+      El orden es el del contrato: por nombre y luego por versión como
+      texto, en ascendente, de modo que el primer resultado de un
+      servidor no es necesariamente su última versión.
     parameters:
       - name: cursor
         in: query

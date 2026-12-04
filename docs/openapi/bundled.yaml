@@ -1432,7 +1432,7 @@ paths:
       summary: Los descriptores de la cuenta
       description: |
         La página de descriptores de la cuenta que pregunta, con los filtros y el cursor del contrato v0.1. El namespace de un descriptor pertenece a la cuenta que lo publica: no se ve lo de otra cuenta.
-        Las versiones se ordenan por el momento de la publicación, de la más reciente a la más antigua.
+        El orden es el del contrato: por nombre y luego por versión como texto, en ascendente, de modo que el primer resultado de un servidor no es necesariamente su última versión.
       parameters:
         - name: cursor
           in: query
@@ -3337,9 +3337,8 @@ components:
         type:
           type: string
           description: |
-            La clase del problema: `schema` (el esquema del contrato), `semantic` (el significado: un rango, la palabra reservada) o `linter` (las reglas de este registro).
+            La clase del problema: `schema` (el esquema del contrato), `semantic` (el significado: un rango, la palabra reservada) o `linter` (las reglas de este registro). El upstream tiene además `json`, para un documento que no se puede leer como JSON; este registro no lo emite nunca: un cuerpo que no es JSON se rechaza con `400` antes de validar.
           enum:
-            - json
             - schema
             - semantic
             - linter
@@ -3354,7 +3353,8 @@ components:
           example: the version must be a specific version, not a range
         severity:
           type: string
-          description: La gravedad del problema.
+          description: |
+            La gravedad del problema. La enumeración es la del upstream, pero este registro solo emite `error`: un documento con un aviso es un documento válido.
           enum:
             - error
             - warning

@@ -62,11 +62,15 @@ pub fn schema() -> &'static Value {
 /// path where the problem is, a message, a severity and the reference of
 /// the rule that refused it.
 ///
-/// The vocabulary is the one of the contract too: the `type` is one of
-/// `json`, `schema`, `semantic` and `linter`, and the `path` is written
-/// as the contract writes it (`packages[0].transport.url`), so that a
-/// client that reads the answer of this registry reads it the way it
-/// reads the answer of the upstream one.
+/// The vocabulary is the one of the contract too, with the exception of
+/// the class `json`: the `type` is one of `schema`, `semantic` and
+/// `linter`. The upstream has a fourth class (`json`) for a document that
+/// cannot be read as JSON, and this registry never emits it: a body that
+/// is not JSON is refused with a `400` before the validation runs. The
+/// `path` is written as the contract writes it
+/// (`packages[0].transport.url`), so that a client that reads the answer
+/// of this registry reads it the way it reads the answer of the upstream
+/// one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Issue {
     /// The kind of the problem, in the vocabulary of the contract.
@@ -285,12 +289,11 @@ fn looks_like_a_range(version: &str) -> bool {
 
 /// The properties the contract knows at the root of a document.
 ///
-/// The format schema leaves the root open, so that a publisher can carry
-/// its own annotations. The **API** of the contract does not: the
-/// `ServerJSON` of the upstream OpenAPI declares
-/// `additionalProperties: false`, and the body a registry accepts is the
-/// body of that API. The list is read from the embedded schema, so there
-/// is no second truth about what the properties are.
+/// Neither the format schema nor the API of the contract closes the root:
+/// the `ServerDetail` of the upstream OpenAPI does not declare
+/// `additionalProperties: false`, so a publisher can carry its own
+/// annotations. The list is read from the embedded schema, so there is no
+/// second truth about what the properties are.
 pub fn the_properties_of_the_contract() -> Vec<String> {
     let Some(root) = resolve("#/definitions/ServerDetail", schema()) else {
         return Vec::new();

@@ -185,8 +185,11 @@ McpValidationIssue:
       description: >
         La clase del problema: `schema` (el esquema del contrato),
         `semantic` (el significado: un rango, la palabra reservada) o
-        `linter` (las reglas de este registro).
-      enum: [json, schema, semantic, linter]
+        `linter` (las reglas de este registro). El upstream tiene además
+        `json`, para un documento que no se puede leer como JSON; este
+        registro no lo emite nunca: un cuerpo que no es JSON se rechaza
+        con `400` antes de validar.
+      enum: [schema, semantic, linter]
       example: semantic
     path:
       type: string
@@ -198,7 +201,10 @@ McpValidationIssue:
       example: 'the version must be a specific version, not a range'
     severity:
       type: string
-      description: La gravedad del problema.
+      description: >
+        La gravedad del problema. La enumeración es la del upstream, pero
+        este registro solo emite `error`: un documento con un aviso es un
+        documento válido.
       enum: [error, warning, info]
       example: error
     reference:
