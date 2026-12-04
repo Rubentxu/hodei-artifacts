@@ -22,17 +22,33 @@ repositorio raw, y se firman en el momento de servirlas. Una versión cuyo
 bundle o cuyo artefacto no está publicado, o cuya firma no verifica bajo una
 clave de confianza, no se nombra.
 
+### `latest`: la versión activa más alta
+
+Las dos listas nombran las versiones del proyecto y, de cada una, el puntero a
+su bundle. Una versión retirada **no desaparece**: sigue en la lista, marcada
+con `status: "yanked"` y con el motivo de la retirada, que es lo que el
+cliente necesita para decir por qué la rechaza.
+
+El campo `latest` de la lista es **la versión activa más alta**, no la versión
+más alta de la lista: una versión retirada es una versión que el cliente
+rechaza, y recomendarla apuntaría al cliente a una release que no puede
+instalar. Si la lista **no tiene ninguna release activa**, `latest` no se
+declara: el puntero es opcional en la especificación, y un puntero a una
+versión que la lista no lleva la haría inválida.
+
 Los bytes **no** los sirve esta superficie. Los bundles y los artefactos son
 assets de un repositorio raw y los sirve la superficie `raw`, con los mismos
 bytes, el mismo digest y la misma puerta de confianza.
 
 La lista de aprobación se sirve **para el proyecto que nombra la ruta**, y el
-nombre no se valida: la ruta `/.well-known/packslip/{proyecto}.json` se sirve
-tal cual, y lo que se nombra en ella son las releases que ese repositorio
-publica bajo `packslip/{proyecto}/`. En el despliegue de laboratorio el
-proyecto es el mismo que Hodei publica (`mytool.example.com`), y la lista de
-aprobación nombra la release del **fabricante** (2.0.0), no la que Hodei
-publica con su propia clave (1.0.0).
+nombre del proyecto es **un segmento** del path (dos segmentos → `404`) y
+**no** se valida como nombre de host: la ruta
+`/.well-known/packslip/{proyecto}.json` se sirve tal cual, y lo que se nombra
+en ella son las releases que ese repositorio publica bajo
+`packslip/{proyecto}/`. En el despliegue de laboratorio el proyecto es el
+mismo que Hodei publica (`mytool.example.com`), y la lista de aprobación
+nombra la release del **fabricante** (2.0.0), no la que Hodei publica con su
+propia clave (1.0.0).
 
 ### Las credenciales de las dos rutas
 
@@ -314,13 +330,19 @@ rechazo tiene su motivo nombrado, y cada motivo se distingue de los demás:
 
 | Caso | Qué lo provoca | Qué dice el cliente |
 | --- | --- | --- |
-| Instalación | La lista de dominio y la release firmada | Instala y registra como digest el de los bytes publicados |
+| Instalación | La lista de dominio y la release firmada, con el cliente en el modo que **renuncia** a la comprobación del log de transparencia (`allow_unlogged = "true"` en su configuración) | Instala y registra como digest el de los bytes publicados |
 | Pin equivocado | La lista no verifica bajo la clave fijada | `signature does not verify with the pinned key …` |
 | Digest distinto | El digest del artefacto publicado y el que declara el documento firmado **difieren** | La release no se nombra en la lista; el cliente dice `the release list of packslip:<proyecto> has no version <versión>` |
 | Release retirada | La versión está marcada como retirada en la lista | `packslip:<proyecto>@<versión> was withdrawn by the vendor: <motivo>` |
+| Lista de releases sin log (modo estricto) | La lista de releases tampoco lleva entrada de log de transparencia | `verifying the release list of packslip:<proyecto>: bundle has no transparency log entry; pass --allow-unlogged to accept one` |
 | Lista de aprobación sin log | La lista de aprobación no lleva entrada de log de transparencia | `verifying the stamp list from <host>: bundle has no transparency log entry; pass --allow-unlogged to accept one` |
 
-Dos precisiones que el perfil exige y que se miden, no se suponen:
+La fila de la instalación lleva su condición porque **las dos** listas que el
+despliegue firma van sin entrada de log de transparencia: la instalación
+medida se hizo con el cliente en el modo que renuncia a esa comprobación
+(§ 8, límite 2).
+
+Tres precisiones que el perfil exige y que se miden, no se suponen:
 
 - **El orden de las comprobaciones del cliente.** En la ruta del sello, el
   cliente pregunta primero por la **evidencia del log de transparencia** y
@@ -332,6 +354,12 @@ Dos precisiones que el perfil exige y que se miden, no se suponen:
   eso la comparación del pin **no se alcanza** en el camino servido con este
   cliente, y la separación de las identidades se certifica con la
   herramienta de referencia del perfil, como se dice más abajo.
+- **El mismo orden, en la ruta de la lista de releases.** Medido también: en
+  modo estricto, un pin de la clave que firmó la lista de releases y un pin
+  de otra clave producen el **mismo** error (`verifying the release list of
+  packslip:<proyecto>: bundle has no transparency log entry; pass
+  --allow-unlogged to accept one`). La comparación del pin tampoco se
+  alcanza en esta ruta.
 - **La causa del digest la aplica el despliegue antes que el cliente.** El
   cliente nunca llega a comparar un digest propio en este caso: la release
   cuyo artefacto no es el que declara el documento firmado **no se nombra**
@@ -409,6 +437,28 @@ despliegue:
 
 Todo esto se pide por **HTTPS** al host del despliegue.
 
+### La asimetría de la URL de los artefactos entre las dos listas
+
+El control de la URL de los artefactos se aplica **solo en la lista de
+releases**: el despliegue exige que el bundle que nombra un artefacto lo
+apunte a su propia superficie `raw`, y una release que apunte a otro sitio no
+se nombra. **En la lista de aprobación ese control no se aplica**: el bundle
+del fabricante puede declarar cualquier URL de artefacto, y el cliente
+descargaría de ahí.
+
+La asimetría **no rompe la integridad**, porque lo que la salvaguarda es el
+digest: el despliegue verifica que su copia local del artefacto cuadra con el
+digest que declara el documento firmado, y el cliente verifica el digest de lo
+que descarga contra ese mismo documento firmado. Un artefacto que no cuadre se
+rechaza. Lo que la asimetría cambia es **dónde** se descarga, y por eso la
+afirmación de la lista de releases —que los artefactos se sirven por la
+superficie `raw` del despliegue— es una propiedad de **esa** lista, y no de
+las dos.
+
+Lo que la ejecución medida dice es más estrecho: en ella, el contenido que
+las listas señalan **sí** vino de la superficie `raw` del despliegue. Eso es
+una medición de la ejecución, no una garantía de la lista de aprobación.
+
 ## 8. Límites conocidos
 
 Estos límites son reales y no están resueltos en este incremento:
@@ -417,21 +467,36 @@ Estos límites son reales y no están resueltos en este incremento:
    los artefactos por HTTPS desde el host del despliegue. **No hay instalación
    air-gap probada**: sin red, el cliente no resuelve la lista. No se promete
    lo que no se ha medido.
-2. **La lista de aprobación de Hodei no la consume hoy el cliente `mise` en
-   su modo estricto.** El cliente exige evidencia de log de transparencia en
-   la lista de aprobación y la exige **antes** de comparar el pin; el
-   despliegue firma con clave propia y no opera un log. En el camino servido,
-   el cliente rechaza la lista con `bundle has no transparency log entry; pass
-   --allow-unlogged to accept one` y **la comparación del pin no se
-   alcanza**. Es un límite conocido y declarado, no un comportamiento
-   verificado como correcto. La política del stamper está medida con el
-   cliente sobre el fixture del laboratorio (§ 6), que sí lleva esa evidencia.
+2. **Ninguna de las dos listas que firma el despliegue la consume hoy el
+   cliente `mise` en su modo estricto.** El cliente exige evidencia de log de
+   transparencia en el documento que verifica y la exige **antes** de
+   comparar el pin; el despliegue firma con clave propia y no opera un log.
+   **Las dos listas** —la de releases y la de aprobación— van sin entrada de
+   log de transparencia, y en modo estricto el cliente rechaza **las dos**,
+   con el mismo motivo:
+   - lista de releases: `verifying the release list of packslip:<proyecto>:
+     bundle has no transparency log entry; pass --allow-unlogged to accept
+     one`;
+   - lista de aprobación: `verifying the stamp list from <host>: bundle has
+     no transparency log entry; pass --allow-unlogged to accept one`.
+
+   En ambos casos **la comparación del pin no se alcanza**: un pin de la clave
+   que firmó la lista y un pin de otra clave producen el mismo error (§ 6).
+   Es un límite conocido y declarado, no un comportamiento verificado como
+   correcto. La política del stamper está medida con el cliente sobre el
+   fixture del laboratorio (§ 6), que sí lleva esa evidencia.
    **`--allow-unlogged` no arregla el camino servido**: es una opción del
    *consumidor*, y lo que falta en el camino servido es del *despliegue* (la
    entrada del log de transparencia de la lista que el despliegue firma). Con
    esa opción el cliente aceptaría la lista que el despliegue sirve; lo que
    el despliegue no publica es un log de transparencia, y esa es la parte que
    este incremento no resuelve.
+   **La instalación que la prueba de integración midió se hizo con esa
+   renuncia**: el cliente del laboratorio se configura con
+   `allow_unlogged = "true"` en su `mise.toml`, que es lo que le permite
+   instalar la release que el despliegue sirve. La instalación medida es, por
+   tanto, una instalación **con la comprobación del log de transparencia
+   renunciada**, y no una instalación en modo estricto.
 3. **Sin atomicidad entre catálogo y contenido.** El escaneo de assets y las
    lecturas posteriores de contenido no son una instantánea única. Una
    publicación o una retirada concurrente puede dejar la lista a medio
@@ -497,3 +562,22 @@ Estos límites son reales y no están resueltos en este incremento:
     Distinguir al publicador del perfil de otro principal de la misma cuenta
     pide una acción de autorización propia del perfil, y este incremento no la
     introduce.
+13. **Una entrada ilegible del estado tumba las dos listas del proyecto, y no
+    hay vía de reparación por la superficie del perfil.** El estado mantenido
+    se lee entero antes de firmar: una retirada o una secuencia cuyos bytes no
+    se pueden leer, o cuyo texto no es UTF-8 válido, hacen que **las dos**
+    listas del proyecto se respondan con `503`. No es una retirada antigua la
+    que lo provoca: cualquier entrada bajo
+    `packslip/{proyecto}/withdrawn/**` o `packslip/{proyecto}/sequence/**`
+    que no se puede leer basta para tumbarlas, incluso una entrada que no
+    nombra ninguna release. Y como el estado es *append-only* por diseño (la
+    reescritura se rechaza con `409` y el borrado con `405`, § 4), **no se
+    puede reparar por la superficie del perfil**: hay que reparar el almacén,
+    fuera de esta superficie. El despliegue registra el `asset_path`
+    y el digest de la entrada que no pudo leer, para que el operador sepa
+    cuál es, pero el acantilado de disponibilidad es real: un solo byte
+    ilegible deja al proyecto sin listas hasta que se repare el contenido.
+14. **La URL de los artefactos solo está controlada en la lista de releases.**
+    En la lista de aprobación el bundle del fabricante puede declarar
+    cualquier URL de artefacto, y el cliente descargaría de ahí (§ 7). La
+    integridad la salva el digest firmado, y no la URL.
