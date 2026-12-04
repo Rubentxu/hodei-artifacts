@@ -418,6 +418,10 @@ pipeline {
                             "cargo test --workspace " + listOf(
                         "--test hsp218_hf_client",
                         "--test hsp371_apm_hosted_it",
+                        // HSP-379: el proxy del dialecto APM (el cliente `apm` real
+                        // instala por el proxy contra un segundo Hodei y otra vez
+                        // desde la cache con el upstream caido).
+                        "--test hsp379_apm_proxy",
                         // HSP-363: el grupo de Cargo con indice sparse compuesto
                         // (el cliente `cargo` real, la precedencia de los
                         // miembros y el 409 cuando discrepan).

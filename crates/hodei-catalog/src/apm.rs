@@ -58,6 +58,7 @@
 
 use serde_json::{Value, json};
 use std::io::Read as _;
+use url::Url;
 
 /// The manifest every package must carry at the archive root.
 pub const MANIFEST_NAME: &str = "apm.yml";
@@ -163,6 +164,88 @@ impl PackageRef {
         }
         Some(version.to_string())
     }
+
+    /// The path of the versions document, relative to the base of the
+    /// upstream: `v1/packages/{owner}/{name}/versions`.
+    ///
+    /// The path is the one of the dialect, and the owner travels as the
+    /// wire carries it: the segments of an owner that has more than one
+    /// (`gitlab.com/acme`) are joined by `%2F`, because the owner is
+    /// **one** segment of the path and the grammar is the only thing that
+    /// may read a `%2f`.
+    pub fn the_versions_path(&self) -> String {
+        format!(
+            "v1/packages/{}/{}/versions",
+            the_wire_owner(&self.owner),
+            self.name
+        )
+    }
+
+    /// The path of the download of a version, relative to the base of the
+    /// upstream: `v1/packages/{owner}/{name}/versions/{version}/download`.
+    ///
+    /// It is the path of the dialect, and the proxy keeps the upstream's
+    /// path as the asset it caches: the scopes the configuration declares
+    /// are then the paths that may be asked upstream.
+    pub fn the_download_path(&self, version: &str) -> String {
+        format!(
+            "{}/{}/download",
+            self.the_versions_path(),
+            the_wire_version(version)
+        )
+    }
+}
+
+/// The suffix of the path of an archive of a version: the download of
+/// the dialect.
+pub const DOWNLOAD_SUFFIX: &str = "/download";
+
+/// Whether the asset path holds the bytes of a package.
+///
+/// The archive of a version is the **content** of the dialect: its
+/// identity is the package and the version that own it, and the bytes of
+/// a published version do not change. Everything else the surface asks
+/// for — the versions document — is **metadata**: the upstream
+/// republishes it when it publishes a version, and a change in it is an
+/// update and not a breach.
+///
+/// The rule holds for both modalities: the path of the archive in the
+/// hosted surface is the one of the catalog (`{version}.zip`) and the one
+/// of the proxy surface is the path of the download.
+pub fn is_content_path(asset_path: &str) -> bool {
+    asset_path.ends_with(DOWNLOAD_SUFFIX) || asset_path.ends_with(".zip")
+}
+
+/// The owner as the wire carries it: its segments joined by `%2F`.
+fn the_wire_owner(owner: &str) -> String {
+    owner.split('/').collect::<Vec<_>>().join("%2F")
+}
+
+/// The version as the wire carries it: the selector is opaque and the
+/// only character of it that has to travel encoded is the `+` of a build.
+fn the_wire_version(version: &str) -> String {
+    version.replace('+', "%2B")
+}
+
+/// The URL of a path of the dialect in the upstream.
+///
+/// The path carries the encoding of the identity — the owner of more than
+/// one segment travels as one (`%2F`) — and the URL has to carry it as it
+/// is. A URL whose segments are appended one by one encodes the `%` again
+/// (`%252F`) and the upstream would read another identity, so the path is
+/// resolved against the base as the reference it is.
+///
+/// The path is the one the grammar built: a segment that is empty, that is
+/// `.` or that is `..` is not a path of this dialect, and a URL that is
+/// not one is no URL.
+pub fn the_upstream_url(base: &Url, path: &str) -> Option<Url> {
+    if path
+        .split('/')
+        .any(|segment| segment.is_empty() || segment == "." || segment == "..")
+    {
+        return None;
+    }
+    base.join(path).ok()
 }
 
 /// A part of the decoded identity, or the name itself.
@@ -377,6 +460,43 @@ pub fn versions_document(package: &PackageRef, versions: &[VersionEntry]) -> Val
             })
             .collect::<Vec<_>>(),
     })
+}
+
+/// The versions of a versions document, when the document is one.
+///
+/// The document of an upstream is read **fail-closed**: a version whose
+/// selector is not a selector, whose digest is not a sha256, whose size
+/// is not a number or whose timestamp is not a string is not a version,
+/// and a document that carries one is a document this dialect cannot
+/// serve. A proxy does not repair an upstream's document: it refuses it.
+pub fn the_versions_of(document: &Value) -> Option<Vec<VersionEntry>> {
+    let versions = document.get("versions")?.as_array()?;
+    let mut entries = Vec::with_capacity(versions.len());
+    for version in versions {
+        let selector = version.get("version")?.as_str()?;
+        if !valid_version(selector) {
+            return None;
+        }
+        let digest = version.get("digest")?.as_str()?;
+        let digest_hex = digest.strip_prefix("sha256:")?;
+        if !valid_sha256(digest_hex) {
+            return None;
+        }
+        let published_at = version.get("published_at")?.as_str()?.to_string();
+        let size_bytes = version.get("size_bytes")?.as_u64()?;
+        entries.push(VersionEntry {
+            version: selector.to_string(),
+            digest_hex: digest_hex.to_string(),
+            published_at,
+            size_bytes,
+        });
+    }
+    Some(entries)
+}
+
+/// The package a versions document names, when it names one.
+pub fn the_package_of(document: &Value) -> Option<String> {
+    document.get("package")?.as_str().map(str::to_string)
 }
 
 /// The `apm.yml` manifest of a package.
@@ -2211,6 +2331,103 @@ mod tests {
             .expect("the package verifies");
         assert_eq!(verified.manifest.name, "acme/web-skills");
         assert_eq!(verified.skills, vec!["hello".to_string()]);
+    }
+
+    #[test]
+    fn the_paths_of_the_proxy_are_the_paths_of_the_dialect() {
+        let package = the_package();
+        assert_eq!(
+            package.the_versions_path(),
+            "v1/packages/acme/web-skills/versions"
+        );
+        assert_eq!(
+            package.the_download_path("1.0.0"),
+            "v1/packages/acme/web-skills/versions/1.0.0/download"
+        );
+        // The owner of more than one segment travels as one segment: the
+        // grammar is the only thing that may read a `%2f`.
+        let nested = PackageRef {
+            owner: "gitlab.com/acme".to_string(),
+            name: "web-skills".to_string(),
+        };
+        assert_eq!(
+            nested.the_versions_path(),
+            "v1/packages/gitlab.com%2Facme/web-skills/versions"
+        );
+        // The build of a version travels encoded.
+        assert_eq!(
+            package.the_download_path("1.0.0+build"),
+            "v1/packages/acme/web-skills/versions/1.0.0%2Bbuild/download"
+        );
+    }
+
+    #[test]
+    fn the_upstream_url_keeps_the_encoding_of_the_identity() {
+        let upstream = crate::proxy::UpstreamConfig::parse(&serde_json::json!({
+            "id": "apm-upstream",
+            "url": "http://127.0.0.1:8080/apm/mirror/",
+            "scopes": ["v1/packages/"],
+        }))
+        .expect("the upstream is valid");
+        let package = PackageRef {
+            owner: "gitlab.com/acme".to_string(),
+            name: "web-skills".to_string(),
+        };
+        let url = the_upstream_url(&upstream.base, &package.the_versions_path())
+            .expect("the path is one");
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:8080/apm/mirror/v1/packages/gitlab.com%2Facme/web-skills/versions"
+        );
+        // The path of the version travels encoded as well.
+        let url = the_upstream_url(&upstream.base, &package.the_download_path("1.0.0+build"))
+            .expect("the path is one");
+        assert_eq!(
+            url.as_str(),
+            "http://127.0.0.1:8080/apm/mirror/v1/packages/gitlab.com%2Facme/web-skills/versions/1.0.0%2Bbuild/download"
+        );
+        // A path that is not one is no URL.
+        assert!(the_upstream_url(&upstream.base, "v1/packages/../etc/passwd").is_none());
+        assert!(the_upstream_url(&upstream.base, "v1//packages").is_none());
+        // And the scopes of the configuration are the paths that may be
+        // asked upstream.
+        assert!(upstream.in_scope(&package.the_versions_path()));
+        assert!(!upstream.in_scope("elsewhere/thing"));
+    }
+
+    #[test]
+    fn the_versions_of_an_upstream_document_are_read_fail_closed() {
+        let document = versions_document(
+            &the_package(),
+            &[VersionEntry {
+                version: "1.0.0".to_string(),
+                digest_hex: "a".repeat(64),
+                published_at: "2026-12-01T00:00:00Z".to_string(),
+                size_bytes: 24576,
+            }],
+        );
+        let versions = the_versions_of(&document).expect("the document is one");
+        assert_eq!(versions.len(), 1);
+        assert_eq!(versions[0].version, "1.0.0");
+        assert_eq!(versions[0].digest_hex, "a".repeat(64));
+        assert_eq!(versions[0].size_bytes, 24576);
+        assert_eq!(
+            the_package_of(&document).as_deref(),
+            Some("acme/web-skills")
+        );
+
+        // A digest that is not a sha256, a version that is not a selector
+        // and a size that is not a number are all refusals.
+        let mut broken = document.clone();
+        broken["versions"][0]["digest"] = json!("sha256:not-a-digest");
+        assert!(the_versions_of(&broken).is_none());
+        let mut broken = document.clone();
+        broken["versions"][0]["version"] = json!("../escape");
+        assert!(the_versions_of(&broken).is_none());
+        let mut broken = document.clone();
+        broken["versions"][0]["size_bytes"] = json!("big");
+        assert!(the_versions_of(&broken).is_none());
+        assert!(the_versions_of(&json!({"package": "acme/web-skills"})).is_none());
     }
 
     #[test]

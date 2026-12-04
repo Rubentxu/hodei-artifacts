@@ -1,5 +1,6 @@
 //! The **apm** surface: the APM Registry HTTP API v1 dialect
-//! (`apm-registry`, **experimental**) over a **hosted** Hodei repository.
+//! (`apm-registry`, **experimental**) over a **hosted** or **proxy**
+//! Hodei repository.
 //!
 //! Lives at `/apm/{repository}/...` and speaks the wire the Microsoft
 //! `apm` client speaks, fixed by the APM Registry HTTP API v1 reference
@@ -12,13 +13,14 @@
 //!    The `digest` of every version is the sha256 the CAS guarantees when
 //!    serving, and the `size_bytes` the catalog asset declares.
 //! 2. `GET`/`HEAD /v1/packages/{owner}/{repo}/versions/{version}/download`:
-//!    the package ZIP, **streamed** from the CAS in chunks, without a full
-//!    buffer in memory. The `Digest` header (RFC 3230) and the `ETag`
-//!    carry the same sha256, and the bytes that come out are the bytes the
-//!    digest names: integrity is guaranteed by the server's CAS
-//!    (connection with HSP-105), which does not deliver bytes that are not
-//!    its digest. The client verifies the download against the lockfile's
-//!    `resolved_hash` and fails closed on a mismatch.
+//!    the package ZIP. In the **hosted** path it is **streamed** from the
+//!    CAS in chunks, without a full buffer in memory. The `Digest` header
+//!    (RFC 3230) and the `ETag` carry the same sha256, and the bytes that
+//!    come out are the bytes the digest names: integrity is guaranteed by
+//!    the server's CAS (connection with HSP-105), which does not deliver
+//!    bytes that are not its digest. The client verifies the download
+//!    against the lockfile's `resolved_hash` and fails closed on a
+//!    mismatch.
 //! 3. `PUT /v1/packages/{owner}/{repo}/versions/{version}`: the publish,
 //!    **hosted only**, through the shared write gate: Cedar (`upload_asset`)
 //!    decides before the mode, and a proxy or group repository — which
@@ -31,6 +33,18 @@
 //!    reasons in `extensions.errors[]`. Versions are immutable: a second
 //!    publication of the same coordinates with other bytes is a `409`.
 //!    Nothing the package carries is executed, nor extracted to disk.
+//! 4. In the **proxy** path the two reads are resolved against the
+//!    upstream the repository declares, speaking the same dialect: the
+//!    versions document of the upstream, and the archive whose digest that
+//!    document declares. The service keeps the digest and the origin of
+//!    what it downloaded (the receipt names the upstream, the URL it came
+//!    from and the digest), and the archive is validated **fail-closed**
+//!    with the limits of the dialect before it is served. The proxy does
+//!    not publish: the `PUT` is a `405`. What the proxy path does **not**
+//!    do is declared in `docs/community/ecosystems.md`: it does not
+//!    stream (the archive is buffered to validate it), the scope is
+//!    checked on the path that is asked and not on every hop, and it
+//!    reads only the shape of document that Hodei itself writes.
 //!
 //! Authentication is the registry's, mapped to the dialect: the client
 //! carries its token as `Authorization: Bearer <token>` (only over TLS —
@@ -49,12 +63,14 @@ use futures_util::StreamExt as _;
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
     AssetRecord, PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
+    UpstreamConfig,
     apm::{self, PackageRef, Route, VersionEntry},
 };
 use hodei_evidence::domain::content::ContentDigest;
 use hodei_hub::BlobStore;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use url::Url;
 
 use super::raw::{
     RawApiError, Resolved, apply_cache_headers, apply_common_headers, the_admission_error,
@@ -249,35 +265,62 @@ pub async fn handle(
                 crate::actions::download_asset(),
                 &repository,
             )?;
-            // The mode served is hosted: the dialect's proxy and group are
-            // behaviors this release has not verified against the native
-            // client, and they are not declared.
-            if repository.mode != RepositoryMode::Hosted {
-                return Err(Failure::the_absence());
-            }
-            match route {
-                Route::Versions(package) => {
-                    the_versions(&state, &context, &repository, &package, &correlation).await
-                }
-                Route::Download(package, version) => {
-                    the_archive(
-                        &state,
-                        &context,
-                        &repository,
-                        &package,
-                        &version,
-                        method == Method::HEAD,
-                        &correlation,
-                    )
-                    .await
-                }
-                // A `GET` on the publish route is not a read: the route
-                // exists for `PUT` only.
-                Route::Publish(_, _) => Err(Failure::the_problem(
-                    StatusCode::METHOD_NOT_ALLOWED,
-                    "method not allowed",
-                    "the publish route answers PUT only",
-                )),
+            // The mode decides where the answer comes from: the catalog
+            // for a hosted repository, the upstream the configuration
+            // declares for a proxy one. The group is not served for this
+            // dialect.
+            match repository.mode {
+                RepositoryMode::Hosted => match route {
+                    Route::Versions(package) => {
+                        the_versions(&state, &context, &repository, &package, &correlation).await
+                    }
+                    Route::Download(package, version) => {
+                        the_archive(
+                            &state,
+                            &context,
+                            &repository,
+                            &package,
+                            &version,
+                            method == Method::HEAD,
+                            &correlation,
+                        )
+                        .await
+                    }
+                    // A `GET` on the publish route is not a read: the route
+                    // exists for `PUT` only.
+                    Route::Publish(_, _) => Err(Failure::the_problem(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "method not allowed",
+                        "the publish route answers PUT only",
+                    )),
+                },
+                RepositoryMode::Proxy => match route {
+                    Route::Versions(package) => {
+                        the_proxy_versions(&state, &context, &repository, &package, &correlation)
+                            .await
+                    }
+                    Route::Download(package, version) => {
+                        the_proxy_archive(
+                            &state,
+                            &context,
+                            &repository,
+                            &package,
+                            &version,
+                            method == Method::HEAD,
+                            &correlation,
+                        )
+                        .await
+                    }
+                    // A proxy publishes nothing: the route exists for
+                    // `PUT`, and a `PUT` on a proxy is refused by the
+                    // write gate with a `405`.
+                    Route::Publish(_, _) => Err(Failure::the_problem(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "method not allowed",
+                        "the publish route answers PUT only",
+                    )),
+                },
+                RepositoryMode::Group => Err(Failure::the_absence()),
             }
         }
         Method::PUT => {
@@ -737,6 +780,306 @@ async fn the_archive(
             .insert(header::HeaderName::from_static("digest"), value);
     }
     apply_cache_headers(&mut response, &served);
+    apply_common_headers(&mut response, &hex, correlation);
+    // The dialect's `ETag` is the quoted sha256, the form the download is
+    // compared against.
+    if let Ok(value) = HeaderValue::from_str(&format!("\"{hex}\"")) {
+        response.headers_mut().insert(header::ETAG, value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
+    }
+    Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// The proxy
+// ---------------------------------------------------------------------------
+
+/// The upstream of an apm proxy repository.
+///
+/// A proxy without an upstream is not a proxy: there is nothing to
+/// resolve against, and the answer says so instead of pretending.
+fn the_upstream(repository: &RepositoryDescriptor) -> Result<UpstreamConfig, Failure> {
+    UpstreamConfig::of(&repository.config)
+        .ok()
+        .flatten()
+        .ok_or_else(|| {
+            Failure::the_problem(
+                StatusCode::BAD_GATEWAY,
+                "not_configured",
+                "this apm proxy declares no upstream to resolve against",
+            )
+        })
+}
+
+/// The URL of a path of the dialect in the upstream.
+///
+/// The path is the one the grammar built and it carries the encoding of
+/// the identity: the owner of more than one segment travels as one
+/// (`%2F`), and the URL has to carry it as it is. The path is also the
+/// asset the service caches, so the scopes the configuration declares are
+/// the paths that may be asked upstream.
+fn the_upstream_url(upstream: &UpstreamConfig, path: &str) -> Result<Url, Failure> {
+    apm::the_upstream_url(&upstream.base, path).ok_or_else(|| {
+        Failure::the_problem(
+            StatusCode::BAD_GATEWAY,
+            "not_configured",
+            "the upstream has no clean path to address",
+        )
+    })
+}
+
+/// The versions document of the upstream, resolved through the proxy
+/// plane.
+///
+/// The document is **metadata**: the upstream republishes it when it
+/// publishes a version, so the service keeps it under the cache policy
+/// the configuration declares and revalidates it; the archive of a
+/// version is **content**, immutable by its digest.
+async fn the_upstream_document(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    asset_path: &str,
+    url: Url,
+    correlation: &str,
+) -> Result<(Value, crate::resolution::ProxyServed), Failure> {
+    let served = crate::resolution::the_proxy_asset_as_verified(
+        state,
+        context.account().as_str(),
+        context.principal().subject().as_str(),
+        repository,
+        asset_path,
+        Some(url),
+        Some("application/json"),
+        None,
+        false,
+        correlation,
+    )
+    .await?;
+    // The trust gate: a proxy is a repository too, and its channel
+    // decides whether this digest may be served.
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &served.asset.digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
+    let bytes = the_content_store(state)?
+        .get(&served.asset.digest)
+        .await
+        .map_err(|error| the_blob_error(&error))?
+        .to_vec();
+    let document = serde_json::from_slice(&bytes).map_err(|_| {
+        Failure::the_problem(
+            StatusCode::BAD_GATEWAY,
+            "invalid",
+            "the upstream did not answer with a versions document",
+        )
+    })?;
+    Ok((document, served))
+}
+
+/// The versions of the upstream, when the upstream speaks the dialect.
+///
+/// The document of an upstream is read **fail-closed**: a document that
+/// names another package, or that carries a version whose digest is not
+/// a sha256, is a document this dialect cannot serve.
+fn the_upstream_versions(
+    document: &Value,
+    package: &PackageRef,
+) -> Result<Vec<VersionEntry>, Failure> {
+    if apm::the_package_of(document).as_deref() != Some(package.id().as_str()) {
+        return Err(Failure::the_problem(
+            StatusCode::BAD_GATEWAY,
+            "invalid",
+            "the upstream did not answer with the versions document of this package",
+        ));
+    }
+    apm::the_versions_of(document).ok_or_else(|| {
+        Failure::the_problem(
+            StatusCode::BAD_GATEWAY,
+            "invalid",
+            "the upstream did not answer with a versions document this dialect can read",
+        )
+    })
+}
+
+/// The versions the trust channel admits.
+///
+/// The channel of a repository decides which digests may be served: a
+/// version whose archive the channel does not admit is not offered to
+/// the client, because its download would be refused anyway.
+async fn the_admitted_versions(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    versions: Vec<VersionEntry>,
+) -> Result<Vec<VersionEntry>, Failure> {
+    let Some(allowed) = crate::trust::servable(state, context.account().as_str(), repository)
+        .await
+        .map_err(the_admission_error)?
+    else {
+        return Ok(versions);
+    };
+    Ok(versions
+        .into_iter()
+        .filter(|entry| allowed.contains(&entry.digest_hex))
+        .collect())
+}
+
+/// The versions document of a package, resolved against the upstream.
+///
+/// The document is the upstream's: the versions it declares, the digests
+/// it declares and the sizes it declares. What is **not** the upstream's
+/// is the answer when the upstream does not speak the dialect: it is
+/// refused, and never served.
+async fn the_proxy_versions(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    package: &PackageRef,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let upstream = the_upstream(repository)?;
+    let asset_path = package.the_versions_path();
+    let url = the_upstream_url(&upstream, &asset_path)?;
+    let (document, served) =
+        the_upstream_document(state, context, repository, &asset_path, url, correlation).await?;
+    let versions = the_upstream_versions(&document, package)?;
+    let versions = the_admitted_versions(state, context, repository, versions).await?;
+    let document = apm::versions_document(package, &versions);
+    let mut response = json_response(StatusCode::OK, &document, correlation);
+    apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
+    Ok(response)
+}
+
+/// The archive of a version, resolved against the upstream.
+///
+/// The digest is the one the upstream's versions document declares: the
+/// archive of a version is immutable, and bytes that are not the ones the
+/// upstream declared are neither published nor served. The package is
+/// also validated **fail-closed** with the limits of the dialect, on the
+/// proxy path as on the hosted one: an upstream that delivers bytes that
+/// are not a package of this dialect does not get them served.
+async fn the_proxy_archive(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    package: &PackageRef,
+    version: &str,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let upstream = the_upstream(repository)?;
+    // The versions document comes first: the digest the archive must
+    // have is the one the upstream declares for that version.
+    let versions_path = package.the_versions_path();
+    let versions_url = the_upstream_url(&upstream, &versions_path)?;
+    let (document, _) = the_upstream_document(
+        state,
+        context,
+        repository,
+        &versions_path,
+        versions_url,
+        correlation,
+    )
+    .await?;
+    let versions = the_upstream_versions(&document, package)?;
+    let Some(entry) = versions.iter().find(|entry| entry.version == version) else {
+        // The upstream does not have that version: the answer is the
+        // absence, not a failure of the proxy.
+        return Err(Failure::the_absence());
+    };
+    let asset_path = package.the_download_path(version);
+    let url = the_upstream_url(&upstream, &asset_path)?;
+    let served = crate::resolution::the_proxy_asset_as_verified(
+        state,
+        context.account().as_str(),
+        context.principal().subject().as_str(),
+        repository,
+        &asset_path,
+        Some(url),
+        Some("application/zip"),
+        Some(&entry.digest_hex),
+        false,
+        correlation,
+    )
+    .await?;
+    // The trust gate: the channel decides whether this digest may be
+    // served.
+    crate::trust::admit(
+        state,
+        context.account().as_str(),
+        repository,
+        &served.asset.digest,
+    )
+    .await
+    .map_err(the_admission_error)?;
+    let hex = served.asset.digest.value.clone();
+    if !apm::valid_sha256(&hex) {
+        return Err(Failure::the_absence());
+    }
+    // The bytes are the ones the digest names, and the package is one
+    // this dialect accepts: the limits of the dialect (the size of the
+    // archive, the number of entries, the expansion of the entries) are
+    // the limits of the proxy path too.
+    {
+        let bytes = the_content_store(state)?
+            .get(&served.asset.digest)
+            .await
+            .map_err(|error| the_blob_error(&error))?
+            .to_vec();
+        let package_for_verify = package.clone();
+        let version_for_verify = version.to_string();
+        // The validation is CPU-bound: it never stalls the reactor.
+        let verified = tokio::task::spawn_blocking(move || {
+            apm::verify_package(&bytes, &package_for_verify, &version_for_verify)
+        })
+        .await
+        .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+        if let Err(error) = verified {
+            return Err(match error {
+                apm::PackageError::TooLarge => Failure::Raw(RawApiError::PayloadTooLarge),
+                _ => Failure::the_problem(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid",
+                    "the upstream did not deliver a package this dialect accepts",
+                ),
+            });
+        }
+    }
+    let length = served.asset.size_bytes;
+    let body = if head {
+        Body::empty()
+    } else {
+        let bytes = the_content_store(state)?
+            .get(&served.asset.digest)
+            .await
+            .map_err(|error| the_blob_error(&error))?;
+        Body::from(bytes)
+    };
+    let mut response = (StatusCode::OK, body).into_response();
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    response.headers_mut().insert(
+        header::HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    // The RFC 3230 digest: `sha-256=` with the base64 of the raw bytes.
+    if let Some(value) = the_digest_header(&hex)
+        && let Ok(value) = HeaderValue::from_str(&value)
+    {
+        response
+            .headers_mut()
+            .insert(header::HeaderName::from_static("digest"), value);
+    }
+    apply_cache_headers(&mut response, &Some((served.status, served.provenance)));
     apply_common_headers(&mut response, &hex, correlation);
     // The dialect's `ETag` is the quoted sha256, the form the download is
     // compared against.

@@ -48,6 +48,16 @@ use crate::proxy::{ChecksumEvidence, ProvenanceReceipt, ReceiptOutcome, Upstream
 /// The cap on any policy duration: ten years.
 pub const MAX_CACHE_SECS: u64 = 315_360_000;
 
+/// The freshness that the apm dialect applies to its metadata when the
+/// policy of the repository declares none.
+///
+/// The versions document is the **only** index of the registry: a client
+/// that never sees it updated can never install a version that was
+/// published after the first fetch. So the document is revalidated on
+/// every read, and the operator can still declare another freshness in
+/// `settings.cache.ttl`.
+pub const DEFAULT_APM_METADATA_TTL_SECS: u64 = 0;
+
 /// The metadata names that are recognized if the policy does not declare
 /// `metadata_paths`: indexes that the usual formats republish.
 pub const DEFAULT_METADATA_NAMES: &[&str] = &[
@@ -363,6 +373,24 @@ impl CachePolicy {
                     CacheKind::Content
                 }
             }
+            RepositoryFormat::Apm => {
+                // The archive of a version is the content of the dialect:
+                // its identity is the package and the version that own
+                // it, and the bytes of a published version do not change.
+                // The versions document is metadata: the upstream
+                // republishes it when it publishes a version, so a
+                // change in it is an update and not a breach.
+                //
+                // The rule is of the format and not of the operator: a
+                // repository that declares no `metadata_paths` still
+                // revalidates its versions document instead of freezing
+                // the first snapshot it ever saw.
+                if crate::apm::is_content_path(asset_path) {
+                    CacheKind::Content
+                } else {
+                    CacheKind::Metadata
+                }
+            }
             _ => self.kind_of(asset_path),
         }
     }
@@ -373,6 +401,19 @@ impl CachePolicy {
             CacheKind::Content => self.content_ttl,
             CacheKind::Metadata => self.metadata_ttl,
         }
+    }
+
+    /// The freshness that applies to a kind of path in a format.
+    ///
+    /// The policy declares it. When it declares none, the default of the
+    /// format applies: the apm dialect has one for its metadata (see
+    /// [`DEFAULT_APM_METADATA_TTL_SECS`]), because its versions document
+    /// is the only index of the registry.
+    pub fn ttl_of_in(&self, format: RepositoryFormat, kind: CacheKind) -> Option<u64> {
+        self.ttl_of(kind).or(match (format, kind) {
+            (RepositoryFormat::Apm, CacheKind::Metadata) => Some(DEFAULT_APM_METADATA_TTL_SECS),
+            _ => None,
+        })
     }
 }
 
@@ -586,7 +627,7 @@ pub fn decide(ctx: &Context<'_>, entry: Option<&CacheEntry>) -> CacheDecision {
     if forced || confirmation.config_version != ctx.config_version {
         return CacheDecision::Revalidate(known(false));
     }
-    match ctx.policy.ttl_of(kind) {
+    match ctx.policy.ttl_of_in(ctx.format, kind) {
         Some(ttl) if age_secs(confirmation, ctx.now) >= ttl => {
             CacheDecision::Revalidate(known(true))
         }
@@ -613,7 +654,7 @@ pub fn stale_allowed(ctx: &Context<'_>, entry: &CacheEntry) -> bool {
     let kind = ctx
         .kind
         .unwrap_or_else(|| ctx.policy.kind_in(ctx.format, ctx.asset_path));
-    match ctx.policy.ttl_of(kind) {
+    match ctx.policy.ttl_of_in(ctx.format, kind) {
         None => true,
         Some(ttl) => {
             age_secs(confirmation, ctx.now) < ttl.saturating_add(ctx.policy.stale_if_error_secs)
@@ -705,6 +746,49 @@ mod tests {
         assert_eq!(
             policy.kind_in(helm, "charts/demo-0.1.0.tgz.prov"),
             CacheKind::Content
+        );
+    }
+
+    #[test]
+    fn the_apm_document_of_versions_is_metadata_and_its_archives_are_content() {
+        let policy = CachePolicy::default();
+        let apm = RepositoryFormat::Apm;
+        // The document of versions is the only index of the registry: the
+        // upstream republishes it when it publishes a version.
+        assert_eq!(
+            policy.kind_in(apm, "v1/packages/acme/web-skills/versions"),
+            CacheKind::Metadata
+        );
+        // The archive of a version is immutable by its digest.
+        assert_eq!(
+            policy.kind_in(apm, "v1/packages/acme/web-skills/versions/1.0.0/download"),
+            CacheKind::Content
+        );
+        // The hosted layout of the same dialect is the same rule.
+        assert_eq!(
+            policy.kind_in(apm, "acme/web-skills/1.0.0.zip"),
+            CacheKind::Content
+        );
+    }
+
+    #[test]
+    fn the_apm_document_of_versions_revalidates_even_without_a_declared_freshness() {
+        let policy = CachePolicy::default();
+        let apm = RepositoryFormat::Apm;
+        // The policy declares no freshness: the format does, for its
+        // metadata. Zero means "revalidate on every read".
+        assert_eq!(policy.ttl_of(CacheKind::Metadata), None);
+        assert_eq!(
+            policy.ttl_of_in(apm, CacheKind::Metadata),
+            Some(DEFAULT_APM_METADATA_TTL_SECS)
+        );
+        // The content of the dialect keeps the rule of the workspace: no
+        // TTL is no expiry.
+        assert_eq!(policy.ttl_of_in(apm, CacheKind::Content), None);
+        // And the other formats are not touched by the rule of the apm.
+        assert_eq!(
+            policy.ttl_of_in(RepositoryFormat::Npm, CacheKind::Metadata),
+            None
         );
     }
 
