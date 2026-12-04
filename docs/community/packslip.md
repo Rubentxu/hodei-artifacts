@@ -65,6 +65,12 @@ opaco no ocupa su lugar. Si el proyecto **no tiene ninguna versión**, la
 recomendación es el nombre opaco mayor. Y si la versión más alta está
 retirada, la recomendación cae a la siguiente versión activa más alta.
 
+**Límite declarado:** el perfil de `packslip.dev/release/v1` describe el
+puntero `latest` como una cadena semver exacta que nombra una entrada de la
+lista, y el puntero de un proyecto que **no tiene ninguna versión** no es un
+semver: es el nombre opaco mayor. Es la decisión del perfil de Hodei, y no
+una lectura de la especificación.
+
 Los bytes **no** los sirve esta superficie. Los bundles y los artefactos son
 assets de un repositorio raw y los sirve la superficie `raw`, con los mismos
 bytes, el mismo digest y la misma puerta de confianza.
