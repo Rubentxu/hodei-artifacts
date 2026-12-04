@@ -126,10 +126,14 @@
 //!
 //! A binding is a name in a **binding position**, and there are only
 //! two: the pattern of a declaration —what stands between its keyword
-//! and the `=` that ends it— and the parameters of a function. Every
-//! other occurrence of the name is a **read**: the fixture reads its
-//! maps as `MODES[key]`, as `MODES.map(…)`, after `in` or after `of`,
-//! and a read of the binding the guard reads binds nothing.
+//! and the end of what it binds: the `:` of its type, the `=` of its
+//! value, or the `of` of the header of a `for`— and the parameters of
+//! a function —the arrow, the `function`, or the method, whose body
+//! opens a brace behind the signature. Every other occurrence of the
+//! name is a **read**: the fixture reads its maps as `MODES[key]`, as
+//! `MODES.map(…)`, after `in` or after `of`, and a read of the binding
+//! the guard reads binds nothing. The **default value** of a parameter
+//! is a read too: it is evaluated in the scope outside.
 //!
 //! A literal the fixture escapes is read, and read as the value it
 //! spells: a refusal note that says `it isn't` is compared as `it isn't`,
@@ -371,6 +375,13 @@ fn the_is_at_the_start_of_a_statement(text: &str, at: usize) -> bool {
 /// other occurrence of the name is a **read**, and a read of the
 /// binding the guard reads is not a binding at all.
 ///
+/// The pattern of a declaration ends at the `:` of its type, at the `=`
+/// of its value, or at the `of` of the header of a `for` —the header of
+/// a `for` binds the name it walks over. And the parameters of a
+/// function are the parameters of an arrow, of a `function` and of a
+/// method alike: the body of a method opens a brace behind its
+/// signature, and that is what tells it from a call.
+///
 /// The distinction is the one that matters: a binding the guard cannot
 /// see is a binding that can shadow the one the guard reads, and the
 /// shadow can be the one the fixture executes. The guard would tie the
@@ -388,32 +399,25 @@ fn the_is_in_a_declaration_pattern(text: &str, at: usize) -> bool {
     let Some(keyword) = the_last_keyword_before(text, at) else {
         return false;
     };
-    if !the_is_at_the_start_of_a_line(text, keyword) {
-        return false;
-    }
-    let Some(equal) = the_equal_of_the_declaration(text, keyword) else {
+    let Some(end) = the_end_of_the_pattern(text, keyword) else {
         return false;
     };
-    at > keyword && at < equal
+    at > keyword && at < end
 }
 
-/// Whether a position is at the start of a line, or right after
-/// `export`.
+/// Where the pattern of a declaration ends.
 ///
-/// The keyword of a declaration opens a statement of its own. The
-/// keyword of a `for` header does not: it binds the name the loop
-/// walks over, and the name that follows it is a read.
-fn the_is_at_the_start_of_a_line(text: &str, at: usize) -> bool {
-    let line_start = text[..at].rfind('\n').map(|index| index + 1).unwrap_or(0);
-    let before = text[line_start..at].trim();
-    before.is_empty() || before == "export"
-}
-
-/// Where the `=` that ends the pattern of a declaration is.
-///
-/// The `=` is the first one that is not inside braces, brackets or
-/// parentheses: the one of a pattern is the one that closes it.
-fn the_equal_of_the_declaration(text: &str, keyword: usize) -> Option<usize> {
+/// The pattern is what stands between the keyword of the declaration
+/// and the end of what it binds: the `:` of its type, the `=` of its
+/// value, or the `of` of the header of a `for`. A name inside it binds;
+/// a name after it is a read.
+fn the_end_of_the_pattern(text: &str, keyword: usize) -> Option<usize> {
+    if let Some(end) = the_end_of_a_for_header(text, keyword) {
+        return Some(end);
+    }
+    if !the_is_at_the_start_of_a_line(text, keyword) {
+        return None;
+    }
     let literals = the_literal_ranges(text);
     let bytes = text.as_bytes();
     let mut depth = 0usize;
@@ -430,7 +434,7 @@ fn the_equal_of_the_declaration(text: &str, keyword: usize) -> Option<usize> {
         match byte {
             b'{' | b'[' | b'(' => depth += 1,
             b'}' | b']' | b')' => depth = depth.saturating_sub(1),
-            b'=' if depth == 0 => return Some(index),
+            b'=' | b':' if depth == 0 => return Some(index),
             b';' if depth == 0 => return None,
             _ => {}
         }
@@ -439,11 +443,50 @@ fn the_equal_of_the_declaration(text: &str, keyword: usize) -> Option<usize> {
     None
 }
 
+/// Where the header of a `for` ends, when the keyword is in it.
+///
+/// The header of a `for` binds the name it walks over —`for (const { NAME
+/// } of …)` binds `NAME`— and ends at the `of` or the `in` that says
+/// what it walks over.
+fn the_end_of_a_for_header(text: &str, keyword: usize) -> Option<usize> {
+    let line_start = text[..keyword]
+        .rfind('\n')
+        .map(|index| index + 1)
+        .unwrap_or(0);
+    let before = text[line_start..keyword].trim_end();
+    if before.strip_suffix("for (").is_none() && before.strip_suffix("for await (").is_none() {
+        return None;
+    }
+    let after = &text[keyword..];
+    let offset = after.find(" of ").or_else(|| after.find(" in "))?;
+    Some(keyword + offset)
+}
+
+/// Whether a position is at the start of a line, or right after
+/// `export`.
+///
+/// The keyword of a declaration opens a statement of its own. The
+/// keyword of a `for` header does not: it binds the name the loop
+/// walks over, and the name that follows it is a read.
+fn the_is_at_the_start_of_a_line(text: &str, at: usize) -> bool {
+    let line_start = text[..at].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let before = text[line_start..at].trim();
+    before.is_empty() || before == "export"
+}
+
 /// Whether a name is inside the parameters of a function.
 ///
 /// The parameters of a function are the names between the parentheses
 /// that open its signature —`(NAME: Type = …)`— and not the names of
 /// a call: the parentheses of a call close and the call ends.
+///
+/// A signature is the one of an arrow, the one of a `function`, or the
+/// one of a method: the name before the parentheses is not a keyword of
+/// control flow, and what follows the signature is the body of the
+/// method.
+///
+/// The **default value** of a parameter is not a parameter: it is
+/// evaluated in the scope outside, so the name it reads is a read.
 fn the_is_in_a_parameter_list(text: &str, at: usize) -> bool {
     let Some(open) = the_enclosing_parenthesis(text, at) else {
         return false;
@@ -454,6 +497,9 @@ fn the_is_in_a_parameter_list(text: &str, at: usize) -> bool {
     if at <= open || at >= close {
         return false;
     }
+    if text[open + 1..at].trim_end().ends_with('=') {
+        return false;
+    }
     let after = text[close + 1..].trim_start();
     if after.starts_with("=>") {
         return true;
@@ -461,7 +507,55 @@ fn the_is_in_a_parameter_list(text: &str, at: usize) -> bool {
     if after.starts_with(':') && the_arrow_follows(after) {
         return true;
     }
-    the_is_a_function_signature(text, open)
+    let before = text[..open].trim_end();
+    let name = before.split_whitespace().next_back().unwrap_or_default();
+    if !the_is_a_name(name) || the_is_a_keyword_of_control(name) {
+        return false;
+    }
+    the_is_a_body(after)
+}
+
+/// Whether a word is the name of something.
+fn the_is_a_name(word: &str) -> bool {
+    !word.is_empty()
+        && word.chars().all(the_is_a_name_character)
+        && !word
+            .chars()
+            .next()
+            .is_some_and(|character| character.is_numeric())
+}
+
+/// Whether a word is a keyword of control flow.
+///
+/// Those open parentheses that are not a signature: `if (x)`, `while
+/// (x)`, `for (… of …)`, `catch (e)`.
+fn the_is_a_keyword_of_control(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "else" | "while" | "do" | "for" | "switch" | "case" | "catch" | "with" | "return"
+    )
+}
+
+/// Whether what follows a signature is the body of a method: a brace.
+///
+/// The return type comes first, and it can hold braces of its own —
+///`Record<string, string>`— so the braces are counted.
+fn the_is_a_body(text: &str) -> bool {
+    let rest = text
+        .strip_prefix(':')
+        .map(|rest| rest.trim_start())
+        .unwrap_or(text);
+    let mut angles = 0i32;
+    for character in rest.chars() {
+        match character {
+            '<' => angles += 1,
+            '>' => angles -= 1,
+            '{' if angles <= 0 => return true,
+            ';' => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Whether an arrow follows a return type: `): Type => …`.
@@ -471,15 +565,6 @@ fn the_arrow_follows(text: &str) -> bool {
     };
     let between = &text[..offset];
     !between.contains(';') && !between.contains('{')
-}
-
-/// Whether the parentheses that open at a position are the ones of a
-/// function signature: `function name(…)`.
-fn the_is_a_function_signature(text: &str, open: usize) -> bool {
-    let before = text[..open].trim_end();
-    let mut words = before.split_whitespace().rev();
-    let _name = words.next();
-    matches!(words.next(), Some("function"))
 }
 
 /// Where the parenthesis that encloses a position opens.
