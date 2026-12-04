@@ -69,6 +69,9 @@ COMPOSE_GATE = "compose-smoke"
 HELM_GATE = "helm-chart"
 SCRIPTS_GATE = "scripts:python"
 
+# The gate that ties the fixture of the console to the truth of the backend.
+CONSOLE_FIXTURE_GATE = "hsp385_console_fixture"
+
 # Global toolchain/lint/workspace configuration files that affect all crates.
 GLOBAL_TOOLCHAIN_FILES = frozenset({
     "rust-toolchain",
@@ -935,6 +938,24 @@ def build_plan(args, files):
             "cd frontend && npm test",
             "el frontend cambio: sus componentes tienen que seguir pasando",
         )
+        # The fixture of the console is a second truth about the matrix of
+        # capabilities, and the guard that ties it to the backend is a test of
+        # this package. No Rust package owns a file of the frontend, so without
+        # this gate the guard would not run on a change of the fixture and the
+        # drift it watches could slip through.
+        if root_package is not None and any(
+            target["name"] == CONSOLE_FIXTURE_GATE and "test" in target["kind"]
+            for target in root_package.targets
+        ):
+            add_gate(
+                CONSOLE_FIXTURE_GATE,
+                "test",
+                root_package.name,
+                f"cargo test -p {root_package.name} --test {CONSOLE_FIXTURE_GATE}",
+                "el frontend cambio: el fixture de la consola esta atado a la verdad "
+                "del backend y su guarda tiene que seguir verde",
+                target_name=CONSOLE_FIXTURE_GATE,
+            )
     if "deploy" in cause_names:
         add_gate(
             COMPOSE_GATE,
