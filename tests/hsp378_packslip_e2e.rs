@@ -2642,7 +2642,9 @@ fn the_gate_and_the_target_decide_the_laboratory_with_the_same_script() {
     );
 
     // Without the toolchain of the client: the target cannot skip itself,
-    // and the decision says so.
+    // and the decision says so. The word is **FAIL** and not NOT_RUN: the
+    // stage fails here, and a status file that says NOT_RUN would declare a
+    // run that never happened.
     let without_toolchain = the_decision(&script, &tmp.path().join("nothing"), Some("127.0.0.1:1"));
     assert_eq!(
         without_toolchain.0, 3,
@@ -2650,8 +2652,14 @@ fn the_gate_and_the_target_decide_the_laboratory_with_the_same_script() {
         without_toolchain.1
     );
     assert!(
-        without_toolchain.1.contains("NOT_RUN:") && without_toolchain.1.contains("toolchain"),
-        "the decision names the toolchain that is not there\n{}",
+        without_toolchain.1.contains("FAIL:") && without_toolchain.1.contains("toolchain"),
+        "the decision names the toolchain that is not there, and it says that the stage \
+         fails\n{}",
+        without_toolchain.1
+    );
+    assert!(
+        !without_toolchain.1.contains("NOT_RUN:"),
+        "the decision does not declare a run that never happened\n{}",
         without_toolchain.1
     );
 

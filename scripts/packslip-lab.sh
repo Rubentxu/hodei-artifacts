@@ -27,7 +27,9 @@
 # absence of the toolchain is a detail of a stage that is NOT_RUN anyway.
 # The two conditions have different consequences and the exit code is what
 # tells them apart: the absence of the alpha is a NOT_RUN, and the absence
-# of the toolchain is a failure.
+# of the toolchain is a failure. The word that is printed says the same
+# thing as the exit code: NOT_RUN where the stage does not run, and FAIL
+# where it fails.
 set -uo pipefail
 
 root="${1:-${HODEI_PACKSLIP_TOOLCHAIN:-/var/mnt/DiscoAgentic/tools/packslip-toolchain}}"
@@ -48,7 +50,10 @@ if [ -z "${alpha}" ]; then
 fi
 
 if [ "${toolchain_failed}" -ne 0 ]; then
-    echo "NOT_RUN: the toolchain of the client is not there."
+    # The stage FAILS here: the target cannot skip itself because
+    # HODEI_REQUIRE_IT=1, so a NOT_RUN here would declare a run that never
+    # happened. The word says what the exit code says.
+    echo "FAIL: the toolchain of the client is not there."
     echo "${paths}"
     echo "The packslip target FAILS in this stage, because HODEI_REQUIRE_IT=1:"
     echo "a target that skips itself without the real client proves nothing."
