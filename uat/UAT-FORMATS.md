@@ -822,7 +822,7 @@ Afirma que **un cliente `ansible-galaxy` real instala una collection a través d
 
 Las reglas, una por una:
 
-- **Collections v3, no roles.** La modalidad proxy habla la **API v3 de collections**, la misma que la modalidad hosted: el discovery anuncia `available_versions` con `v3` y nada más, y la API legacy de roles no se sirve. La fila de la matriz queda `Galaxy → [Hosted, Proxy]` con el mismo dialecto `ansible-galaxy-v3` en las dos modalidades.
+- **Collections v3, no roles.** La modalidad proxy habla la **API v3 de collections**, la misma que la modalidad hosted: el discovery anuncia `available_versions` con `v3` y nada más, y la API legacy de roles no se sirve. En el momento de HSP-367 la fila de la matriz quedaba `Galaxy → [Hosted, Proxy]` con el mismo dialecto `ansible-galaxy-v3` en las dos modalidades; **HSP-376** añadió la modalidad `group` a esa fila, con el mismo dialecto (ver la sección «GALAXY GROUP» de este mismo fichero).
 - **El upstream se pregunta en la misma tabla de rutas.** `GET /galaxy/{repo}/api/` (respondido por Hodei), `GET /galaxy/{repo}/api/v3/collections/{ns}/{name}/`, `.../versions/` (página DRF) y `.../versions/{version}/` se piden al upstream en `api/v3/collections/{ns}/{name}/...`.
 - **Los enlaces son del proxy.** El `href` de la colección y de cada versión, y el `links.next` de la página, son rutas de Hodei: el cliente sigue el `links.next` y no sale del proxy.
 - **El `download_url` es del proxy.** El URL que declara el upstream puede ser una URL firmada y temporal; el cliente no la ve nunca. La URL que el documento servido declara es `/galaxy/{repo}/artifact/{sha256}/{file}`.
@@ -838,7 +838,7 @@ Las reglas, una por una:
 
 ### 3. Lo que este contrato NO promete
 
-- **No hay proxy de roles.** La superficie es de collections v3; `ansible-galaxy role` no la habla y el modo `group` de Galaxy sigue sin declararse (no está probado con el cliente real).
+- **No hay proxy de roles.** La superficie es de collections v3; `ansible-galaxy role` no la habla. En el momento de HSP-367 el modo `group` de Galaxy **tampoco** se declaraba; HSP-376 lo declara y lo acredita con el cliente real (ver la sección «GALAXY GROUP»).
 - **No hay firma GPG por versión.** Las firmas que el upstream declara se conservan tal cual en el documento de versión, pero la suite no ejercita keyring: la verificación de la firma del lado del cliente es otro contrato.
 - **El upstream real no se ejercita en la suite.** La evidencia es contra un upstream de laboratorio que reproduce el dialecto (documentos v3, `download_url` con redirección firmada). El upstream de referencia (galaxy_ansible/Pulp) queda para el destino integrado.
 
@@ -858,8 +858,10 @@ Las reglas, una por una:
 - **Cada versión la sirve el miembro que la declara.** Un `namespace.name@version` pertenece al **primer** miembro que lo declara: sus bytes, su digest y sus firmas los sirve ese miembro, y el listado de versiones de la collection es la **unión** de los listados de los miembros, con cada versión **una sola vez**.
 - **La dependencia se resuelve contra el mismo servidor.** La colección instalada declara una dependencia y el cliente la instala por el mismo `--server`: la dependencia la resuelve el miembro *proxy* del grupo, por la ruta del grupo.
 - **El grupo no publica.** Un `collection publish` contra el grupo es un `405`; la publicación va contra el miembro *hosted`.
-- **Un miembro que falla o rechaza detiene la resolución.** El cliente recibe un `502` y no la versión de otro miembro: el group no falla abierto.
-- **El listado de un miembro se lee entero o no se sirve.** Un listado que el grupo no puede leer entero —el conteo que el upstream declara no cuadra con las entradas que sirvió, o una página vacía con más versiones por delante— es un `502`, no un listado recortado.
+- **Un miembro que falla o rechaza detiene la resolución.** Cuando el upstream de un miembro *proxy* deja de responder o rechaza la petición, el cliente recibe un `502` y no la versión de otro miembro: el group no falla abierto. **Un `404` no es un fallo**: significa que ese miembro **no tiene** la collection, y el grupo **continúa con el siguiente miembro** (es la convención de los grupos del release, y por eso aquí no se promete un `502` siempre). El coste de esa convención: un `404` puede ser también un destino que la política de salida no permite —una salida fuera de alcance se traduce a `NotFound`—, y entonces es un fallo de configuración del miembro que el grupo trata como una ausencia.
+- **El listado de un miembro se lee entero o no se sirve.** Un listado que el grupo no puede leer entero —el upstream declara **más** versiones de las que el grupo leyó, o dice que quedan más y no sirve ninguna, o no hay evidencia de que la página servida sea la última— es un `502`, no un listado recortado.
+- **El conteo del upstream significa dos cosas, y el grupo sirve el listado bajo las dos.** El `meta.count` de un upstream es el **total** de la colección (lo que declara un servidor Galaxy de la API v3 de collections) o el **tamaño de la ventana** que sirve la página (lo que sirve este release). El grupo contrasta lo que leyó con lo que el upstream declara y solo rechaza el listado cuando el upstream declara **más** de lo que el grupo leyó; un conteo menor es la ventana de una página, no una contradicción.
+- **Las páginas que el grupo pide no se solapan.** El grupo sigue la página que el upstream nombra en `links.next`, con su tamaño y su desplazamiento; si esa página no continúa la que el grupo leyó, el listado se rechaza con un `502` en lugar de leerlo dos veces o de saltarse un trozo.
 - **La colección de la cuenta queda reservada.** Una collection que un repositorio *hosted* de la cuenta ya tiene no la aportan los miembros *proxy`: el upstream ni siquiera se consulta. La reserva **no depende** de que el principal pueda leer ese repositorio *hosted`.
 
 La guía de uso del modo está en [`docs/community/galaxy-group.md`](../docs/community/galaxy-group.md).
@@ -867,7 +869,8 @@ La guía de uso del modo está en [`docs/community/galaxy-group.md`](../docs/com
 ### 2. Cómo se comprobó
 
 - **Suite del cliente real:** `tests/hsp376_galaxy_group.rs` (`GALAXY_BIN`, fijado a `ansible-galaxy` 2.19.x). El cliente construye la collection con `collection build`, la publica contra el miembro *hosted* y la instala con `collection install` por el grupo; `collection verify` sale con «Successfully verified»; y la cabecera `x-hodei-resolved-from` dice qué miembro resolvió cada versión (la propia el *hosted*, la dependencia el *proxy*).
-- **Casos negativos de la misma suite:** dos miembros que declaran la misma versión con distinto digest o con distintas firmas son un `409`; un miembro cuyo upstream deja de responder o rechaza da un `502` (no hay *fallback* a otro miembro); un listado que no se puede leer entero es un `502`; y un `collection publish` contra el grupo es un `405`.
+- **Casos negativos de la misma suite:** dos miembros que declaran la misma versión con distinto digest o con distintas firmas son un `409`; un miembro cuyo upstream deja de responder o rechaza da un `502` (no hay *fallback* a otro miembro); un listado que no se puede leer entero es un `502`; un listado de varias páginas se sirve bajo las dos convenciones del conteo; un listado sin evidencia de que termina (una página llena sin conteo declarado) es un `502`; y un `collection publish` contra el grupo es un `405`.
+- **Casos del hilo del dialecto, sin cliente:** las pruebas de listado de la suite (las declaradas con cliente `http` en la matriz de conformidad) corren contra el mismo laboratorio **sin `ansible-galaxy`**: el listado se lee por el hilo, no por el cliente.
 - **Gramática:** la tabla de rutas y los documentos viven en `hodei_catalog::galaxy` (pura, con sus unitarios) y los efectos en `src/handlers/galaxy.rs`; el reparto por modalidad, en `read_route`.
 
 ### 3. Lo que este contrato NO promete

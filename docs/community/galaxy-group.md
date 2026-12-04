@@ -120,16 +120,30 @@ ansible-galaxy collection publish hodei-own-1.0.0.tar.gz \
   dejaría que un upstream sirviera una colección que la cuenta ya tiene,
   que es justo la impersonación que este apartado prohíbe; y porque
   rompería la coherencia con los grupos de Conan y de Helm.
-- **No falla abierto.** Un miembro que falla (el upstream no responde, la
-  red no está) **detiene** la resolución: la respuesta dependería del estado
-  de salud de los miembros, y una resolución que cambia con la salud de un
-  miembro es una resolución que mezcla. El cliente recibe siempre un
-  **`502`**: el error del miembro se **traduce** a ese estado (una negativa
-  del upstream se traduce a `Untrustworthy`, que también es un `502`), y
-  **no** se sustituye por la versión de otro miembro. La excepción es la
-  **copia verificada** del propio miembro: si su política declara
-  `stale_if_error_secs` (0 por defecto), el miembro contesta desde su
-  caché lo que ya verificó, y lo que contesta sigue siendo suyo.
+- **No falla abierto.** Un miembro *proxy* cuyo upstream **falla** (no
+  responde, la red no está) o **rechaza** la petición (un `403`) **detiene**
+  la resolución: la respuesta dependería del estado de salud de los miembros,
+  y una resolución que cambia con la salud de un miembro es una resolución
+  que mezcla. El cliente recibe un **`502`**: el error del miembro se
+  **traduce** a ese estado (una negativa del upstream se traduce a
+  `Untrustworthy`, que también es un `502`), y **no** se sustituye por la
+  versión de otro miembro; el trail de la resolución nombra al miembro que
+  falló. La excepción es la **copia verificada** del propio miembro: si su
+  política declara `stale_if_error_secs` (0 por defecto), el miembro contesta
+  desde su caché lo que ya verificó, y lo que contesta sigue siendo suyo.
+- **Un `404` del upstream no es un fallo: es una ausencia.** Cuando el
+  upstream de un miembro *proxy* responde `404` a la colección, el group lo
+  lee como lo que es —ese miembro **no tiene** esa colección— y **continúa
+  con el siguiente miembro**: lo que se sirve es lo del miembro que sí la
+  declara. Es la convención de los grupos del release (Conan y Cargo la
+  tienen también), y por eso aquí **no** se promete un `502` siempre. **Con
+  su coste**: un `404` del upstream puede ser también un destino que la
+  **política de salida** del servicio no permite (una salida fuera de alcance
+  se traduce a `NotFound`), y en ese caso no es una ausencia sino un **fallo
+  de configuración** del miembro: el group lo trata como una ausencia y
+  continúa con el siguiente miembro. Quien opera el servicio tiene que
+  permitir ese destino en la política de salida del miembro; el group no
+  distingue los dos `404`.
 - **No compone identidades que se contradicen.** Si dos miembros declaran la
   misma versión con **distinto digest** o con **distintas firmas**, el group
   contesta **409** en lugar de elegir uno: los bytes de una versión no
@@ -173,17 +187,33 @@ ansible-galaxy collection publish hodei-own-1.0.0.tar.gz \
   versión.
 - El listado de versiones de un miembro *proxy* se lee **entero**, página a
   página: el group pregunta con su **propio tamaño de página** (100
-  versiones) y **avanza al desplazamiento que el propio upstream nombra** en
-  `links.next`, no a uno que el group se calcula; si el upstream no nombra
-  página siguiente, el group avanza por las entradas que la página
-  anterior llevó. El group contrasta **lo que leyó con lo que el upstream
-  declara** (`meta.count`), sobre las entradas que las páginas llevaron: un
-  conteo que no cuadra con las entradas leídas no describe ese listado. Un
-  listado que el group no puede leer entero —porque el conteo declarado no
-  cuadra con lo leído, porque el upstream dice que quedan más y no sirve
-  ninguna, o porque se agotan las 20 páginas del presupuesto— se rechaza
-  con un `502`, en lugar de servir un listado recortado: el cliente
-  resolvería contra un conjunto de versiones que no es el del upstream.
+  versiones) y sigue la página que el upstream **nombra** en `links.next`,
+  con su tamaño y su desplazamiento; si el upstream no nombra página
+  siguiente, el group avanza por las entradas que la página anterior llevó.
+  La página que nombra el upstream tiene que **continuar** la que el group
+  leyó: una página que se solapa repetiría entradas y una que empieza
+  después las perdería, y el group rechaza el listado con un `502` en lugar
+  de leerlo dos veces o de saltarse un trozo.
+- El **conteo** que declara el upstream significa dos cosas en el dialecto: el
+  **total** de la colección (lo que declara un servidor Galaxy de la API v3 de
+  collections) o el **tamaño de la ventana** que sirve la página (lo que
+  sirve este release). El group no elige: contrasta **lo que leyó con lo que
+  el upstream declara** y solo rechaza el listado cuando el upstream declara
+  **más** versiones de las que el group leyó; un conteo menor que lo leído es
+  la ventana de una página y no una contradicción. El conteo que se conserva
+  es el de la **primera** página: un conteo que crece mientras el group lee
+  es un upstream que publica, no uno que se contradice.
+- Sin **evidencia de completitud** no se sirve un listado parcial: si el
+  upstream no declara conteo y no nombra página siguiente, el group solo
+  puede servir la página si está **corta** (menos entradas de las que
+  pidió); una página **llena** no prueba que sea la última, y el listado se
+  rechaza con un `502`.
+- Un listado que el group no puede leer entero —porque el conteo declarado
+  declara más versiones de las que el group leyó, porque el upstream dice que
+  quedan más y no sirve ninguna, o porque se agotan las 20 páginas del
+  presupuesto— se rechaza con un `502`, en lugar de servir un listado
+  recortado: el cliente resolvería contra un conjunto de versiones que no es
+  el del upstream.
 - El upstream de un miembro *proxy* es el que ese miembro declara: el group
   no consulta a `galaxy.ansible.com` por su cuenta.
 
@@ -191,7 +221,11 @@ ansible-galaxy collection publish hodei-own-1.0.0.tar.gz \
 
 La suite [`tests/hsp376_galaxy_group.rs`](../../tests/hsp376_galaxy_group.rs)
 usa el **cliente real** (`ansible-galaxy` 2.19.x, en `GALAXY_BIN` o en el
-`PATH`) contra un upstream de laboratorio:
+`PATH`) contra un upstream de laboratorio. La evidencia se separa en dos: lo
+que demuestra el **cliente** y lo que demuestra la **superficie** (el hilo
+del dialecto).
+
+### Evidencia del cliente
 
 1. el cliente construye con `collection build` una colección propia que
    declara una dependencia, la publica contra el miembro *hosted* y la
@@ -199,23 +233,32 @@ usa el **cliente real** (`ansible-galaxy` 2.19.x, en `GALAXY_BIN` o en el
    resuelve contra el mismo servidor y la instala el miembro *proxy*;
 2. `collection verify` compara lo instalado con lo que la superficie sirve y
    sale con «Successfully verified»;
-3. la cabecera `x-hodei-resolved-from` dice qué miembro respondió de cada
+3. un `collection publish` contra el group es un `405`: el group no publica.
+
+### Evidencia de la superficie (el hilo del dialecto)
+
+4. la cabecera `x-hodei-resolved-from` dice qué miembro respondió de cada
    versión: la propia la responde el miembro *hosted* y la dependencia el
    miembro *proxy*;
-4. una versión que dos miembros declaran con **distinto digest** es un
+5. una versión que dos miembros declaran con **distinto digest** es un
    `409`, y con **distintas firmas** también; el **listado** de esa
    colección se sirve, y la versión aparece **una sola vez**;
-5. dos miembros que declaran la misma versión con la **misma** identidad no
+6. dos miembros que declaran la misma versión con la **misma** identidad no
    son una colisión: la versión es del **primer** miembro de la precedencia
    (`x-hodei-resolved-from`) y sale **una sola vez** en el listado;
-6. un miembro cuyo upstream **deja de responder** o **rechaza** la petición
+7. un miembro cuyo upstream **deja de responder** o **rechaza** la petición
    detiene la resolución con un `502`: el group no contesta con la versión
    de otro miembro;
-7. un listado que el group no puede leer entero —el conteo que el upstream
+8. un listado que el group no puede leer entero —el conteo que el upstream
    declara no cuadra con las entradas que sirvió, o una página vacía con más
    versiones por delante— se rechaza con un `502`, en lugar de servir un
    listado recortado;
-8. un `collection publish` contra el group es un `405`: el group no publica.
+9. un listado de **varias páginas** se sirve bajo las **dos** convenciones
+   del conteo (el total de la colección y el tamaño de la ventana), y las
+   páginas que el group pide **no se solapan**;
+10. un listado **sin evidencia de que termina** (una página llena y ningún
+    conteo declarado) se rechaza con un `502`.
 
-La suite del cliente exige el cliente: sin `ansible-galaxy` 2.19.x
-**falla** diciendo que falta, no se salta en verde.
+Las pruebas del hilo del dialecto **no piden el cliente**: corren contra el
+mismo laboratorio sin `ansible-galaxy` instalado. Las que sí lo usan fallan
+sin `ansible-galaxy` 2.19.x, no se saltan en verde.
