@@ -383,11 +383,22 @@ rechazo tiene su motivo nombrado, y cada motivo se distingue de los demás:
 | Release retirada | La versión está marcada como retirada en la lista | `packslip:<proyecto>@<versión> was withdrawn by the vendor: <motivo>` |
 | Lista de releases sin log (modo estricto) | La lista de releases tampoco lleva entrada de log de transparencia | `verifying the release list of packslip:<proyecto>: bundle has no transparency log entry; pass --allow-unlogged to accept one` |
 | Lista de aprobación sin log | La lista de aprobación no lleva entrada de log de transparencia | `verifying the stamp list from <host>: bundle has no transparency log entry; pass --allow-unlogged to accept one` |
+| Release con un nombre que no es una versión | La versión de la release **no es semver estricto** | La release **no se nombra** en la lista. Antes de esa corrección, el cliente rechazaba la **lista entera**: `verifying the release list of packslip:<proyecto>: statement is invalid: version must be semver 2.0.0 (MAJOR.MINOR.PATCH, with an optional prerelease part), got "2.0"` |
 
 La fila de la instalación lleva su condición porque **las dos** listas que el
 despliegue firma van sin entrada de log de transparencia: la instalación
 medida se hizo con el cliente en el modo que renuncia a esa comprobación
 (§ 8, límite 2).
+
+La fila de la release con un nombre que no es una versión se midió **con el
+cliente y con la herramienta de referencia**, sobre la lista que servía
+este despliegue: el veredicto es el del **documento entero**, y no el de una
+entrada. La lista llevaba un puntero `latest` válido y la versión pedida
+estaba en la lista, y aun así el cliente la rechazó entera
+(`statement is invalid: version must be semver 2.0.0 (MAJOR.MINOR.PATCH,
+with an optional prerelease part), got "2.0"`), y `packslip verify` la
+rechazó con el mismo motivo. Por eso el despliegue **no nombra** una
+release cuyo nombre no es una versión (§ 1).
 
 Tres precisiones que el perfil exige y que se miden, no se suponen:
 
