@@ -701,6 +701,63 @@ fn the_bundle(
     out.join("packslip.sigstore.json")
 }
 
+/// The release document of a release whose name is **not** a version.
+///
+/// The reference tooling of the profile refuses a version that is not
+/// strict semver, and the profile of Hodei admits it: a release is named
+/// by the directory it is published in, and a name is not a version
+/// because of how it is spelled. The document is built and signed here,
+/// with the publisher key of the laboratory, so the deployment verifies
+/// it exactly as it verifies any other document.
+fn the_bundle_of_a_name_that_is_not_a_version(
+    toolchain: &Laboratory,
+    artifact: &Path,
+    version: &str,
+    directory: &Path,
+) -> PathBuf {
+    let name = format!("mytool-{version}-linux-x64.tar.gz");
+    let public = keys::PublicKey::read(&toolchain.join("keys/release.pub").to_string_lossy())
+        .expect("the publisher key is read");
+    let secret = keys::SecretKey::read(
+        &toolchain.join("keys/release.key").to_string_lossy(),
+        &public,
+    )
+    .expect("the publisher secret key is read");
+    let release = document::Release {
+        project: PROJECT.to_string(),
+        version: version.to_string(),
+        published_at: "2026-12-04T09:00:00Z".to_string(),
+        artifacts: vec![document::Artifact {
+            name: name.clone(),
+            os: Some("linux".to_string()),
+            arch: Some("x64".to_string()),
+            libc: None,
+            variant: None,
+            size: std::fs::metadata(artifact)
+                .expect("the artifact is measured")
+                .len(),
+            url: Some(format!(
+                "https://{PROJECT}/repository/{REPOSITORY}/packslip/{PROJECT}/{version}/{name}"
+            )),
+            format: Some("tar.gz".to_string()),
+            bin: vec![serde_json::json!({"name": "mytool", "command": "mytool"})],
+        }],
+        identity: document::Identity::of_key(&public),
+    };
+    let subjects = vec![document::Subject {
+        name: name.clone(),
+        digest: document::Digest {
+            sha256: sha256_of(artifact),
+        },
+    }];
+    let statement = document::the_release_statement(&release, subjects);
+    let out = directory.join(format!("bundle-{version}"));
+    std::fs::create_dir_all(&out).expect("the output directory is created");
+    let path = out.join("packslip.sigstore.json");
+    std::fs::write(&path, document::sign(&secret, &statement)).expect("the bundle is written");
+    path
+}
+
 /// The key pair of the manufacturer, generated with the reference tooling of
 /// the profile.
 ///
@@ -2177,6 +2234,124 @@ async fn the_list_served_is_the_list_of_the_deployment_and_not_the_one_of_the_ca
         statement["predicate"]["identity"]["key_id"].as_str(),
         Some(publisher.key_id_hex().as_str()),
         "the list is signed with the identity of the deployment"
+    );
+}
+
+/// A project that has a release whose name is **not** a version serves an
+/// ordered list, and it recommends its highest version.
+///
+/// The profile of Hodei admits a release whose name is not strict semver:
+/// a release is named by the directory it is published in, and the
+/// reference tooling of the profile is stricter than the profile is. The
+/// order of the list is the order a person reads the versions in, and the
+/// recommendation is the highest **version**: a name that is not a
+/// version is an opaque identifier, and it does not take the place of a
+/// version, not even when it sorts higher as a string.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_with_a_release_that_is_not_a_version_serves_an_ordered_list() {
+    let Some(toolchain) = the_laboratory() else {
+        return;
+    };
+    let the_account = the_account();
+    let laboratory = tempfile::tempdir().expect("the laboratory of the run");
+    let (_, manufacturer_public) = the_manufacturer_pair(&toolchain, laboratory.path());
+    let vertical = Vertical::mount(&the_account, &toolchain, &manufacturer_public).await;
+    let port = vertical.serve_over_tcp().await;
+    let work = vertical.tmp.path().join("work");
+    std::fs::create_dir_all(&work).expect("the work directory");
+
+    // The sequence of the list: without it there is no list to serve.
+    let sequence = work.join("sequence-1");
+    std::fs::write(&sequence, b"1\n").unwrap();
+    publish(
+        port,
+        &the_path_of_maintained("sequence", "1"),
+        &sequence,
+        &work,
+    );
+
+    // Three versions, signed by the reference tooling of the profile.
+    for version in ["1.0.0", "2.0.0", "10.0.0"] {
+        let artifact = the_artifact(
+            &work,
+            version,
+            &format!("#!/bin/sh\necho 'mytool {version} - a version'\n"),
+        );
+        let bundle = the_bundle(
+            &toolchain,
+            &artifact,
+            version,
+            &work,
+            &toolchain.join("keys/release.key"),
+        );
+        publish(
+            port,
+            &the_path(version, &format!("mytool-{version}-linux-x64.tar.gz")),
+            &artifact,
+            &work,
+        );
+        publish(
+            port,
+            &the_path(version, "packslip.sigstore.json"),
+            &bundle,
+            &work,
+        );
+    }
+    // And two names that are **not** versions: the tooling of the profile
+    // refuses to sign them, and the profile of Hodei admits them.
+    for version in ["2.0", "9.9"] {
+        let artifact = the_artifact(
+            &work,
+            version,
+            &format!("#!/bin/sh\necho 'mytool {version} - a name'\n"),
+        );
+        let bundle =
+            the_bundle_of_a_name_that_is_not_a_version(&toolchain, &artifact, version, &work);
+        publish(
+            port,
+            &the_path(version, &format!("mytool-{version}-linux-x64.tar.gz")),
+            &artifact,
+            &work,
+        );
+        publish(
+            port,
+            &the_path(version, "packslip.sigstore.json"),
+            &bundle,
+            &work,
+        );
+    }
+
+    // The list is served, and it is ordered: the names that are not
+    // versions come first, and the versions come after, in ascending
+    // order of precedence.
+    let publisher = keys::PublicKey::read(&toolchain.join("keys/release.pub").to_string_lossy())
+        .expect("the publisher key is read");
+    let (status, bytes) = fetch(port, "/.well-known/packslip.json", &work);
+    assert_eq!(
+        status,
+        200,
+        "the list of a project with a release that is not a version is served:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let statement = document::verify(&bytes, &publisher)
+        .expect("the list is signed by the publisher of the deployment");
+    let versions: Vec<&str> = statement["predicate"]["releases"]
+        .as_array()
+        .expect("the list has releases")
+        .iter()
+        .filter_map(|release| release["version"].as_str())
+        .collect();
+    assert_eq!(
+        versions,
+        vec!["2.0", "9.9", "1.0.0", "2.0.0", "10.0.0"],
+        "the names that are not versions come first, and the versions come after in ascending \
+         order"
+    );
+    assert_eq!(
+        statement["predicate"]["latest"].as_str(),
+        Some("10.0.0"),
+        "the recommendation is the highest version, and not the highest name: a name that is \
+         not a version does not take its place"
     );
 }
 
