@@ -196,6 +196,11 @@ pipeline {
                                     "--test hsp134_risk_facts",
                                     // HSP-321 tramo j (HSP-152): exchange OIDC de trusted publishers contra un emisor falso en proceso.
                                     "--test hsp321j_publishers_exchange",
+                                    // HSP-385: el fixture de la consola es la segunda verdad de la
+                                    // matriz de capacidades, y esta comprobacion lo ata a la
+                                    // verdad del backend (los formatos declarados, las celdas
+                                    // que el release no sirve y la acreditacion).
+                                    "--test hsp385_console_fixture",
                                 ).joinToString(" "),
                             )
                         )
