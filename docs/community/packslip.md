@@ -174,7 +174,7 @@ y nunca un reemplazo.
 
 `packslip/{proyecto}/withdrawn/**` y `packslip/{proyecto}/sequence/**` no son
 contenido de una release, y **no son parte de lo que compra un permiso de
-publicación**:
+publicación de otra cuenta**:
 
 - **El estado vive en el repositorio del despliegue, y en su cuenta.** El
   repositorio es el que declara `packslip.repository` y la cuenta es la que
@@ -186,10 +186,15 @@ publicación**:
 - **Una retirada no lleva firma propia**, y el despliegue la lee y la firma
   con su propia identidad: quien escribe el estado escribe lo que el
   despliegue firma después con su nombre. Un permiso de `UploadAsset` de
-  otra cuenta no compra una retirada, porque esa cuenta no llega al estado
-  del despliegue; y quien puede publicar un bundle puede, en cambio,
-  publicar un bundle que el cliente verifica contra la clave del fabricante,
-  y una retirada no la verifica nadie.
+  otra cuenta no compra una retirada ni una secuencia, porque esa cuenta no
+  llega al estado del despliegue; y quien puede publicar un bundle puede, en
+  cambio, publicar un bundle que el cliente verifica contra la clave del
+  fabricante, y una retirada no la verifica nadie.
+- **Dentro de la cuenta del despliegue, el permiso de publicación sí escribe
+  el estado**, y el que lo escribe no tiene que ser el publicador del
+  perfil: el límite 12 lo dice con la consecuencia que tiene. Esa es la
+  **única** respuesta del documento a quién escribe el estado, y esta
+  sección la deja apuntando allí en vez de contestarla por su cuenta.
 - **El estado es *append-only*, y lo es por el perfil y no por el
   repositorio.** Una retirada ya publicada **no se reescribe**: el `PUT` de
   otro contenido sobre la misma dirección se rechaza con `409` y un motivo
@@ -478,7 +483,17 @@ Estos límites son reales y no están resueltos en este incremento:
     perfil y a la cuenta del despliegue (§ 4), y dentro de esa cuenta el
     estado lo escribe quien tenga `UploadAsset` en ese repositorio: una
     retirada **nueva** (no la reescritura de una ya publicada, que se rechaza
-    con `409`, ni el borrado, que se rechaza con `405`) la puede publicar un
-    principal con ese permiso. Distinguir al publicador del perfil de otro
-    principal de la misma cuenta pide una acción de autorización propia del
-    perfil, y este incremento no la introduce.
+    con `409`, ni el borrado, que se rechaza con `405`) **y una secuencia
+    nueva** las puede publicar un principal con ese permiso, sin que ese
+    principal sea el publicador del perfil. La consecuencia de las
+    secuencias es **más dura** que la de las retiradas: el lector toma la
+    **secuencia mayor** publicada, de modo que una secuencia publicada por un
+    principal que no es el publicador **fija el número de la lista** de forma
+    permanente —el publicador no puede bajarlo, porque bajarlo sería
+    publicar una secuencia nueva que el lector no elige— y el despliegue la
+    firma después con su propia identidad, aunque nadie autorizado la
+    publicara. El efecto está medido en la prueba de integración del perfil
+    (`the_state_of_the_profile_is_written_by_any_principal_with_the_permission`).
+    Distinguir al publicador del perfil de otro principal de la misma cuenta
+    pide una acción de autorización propia del perfil, y este incremento no la
+    introduce.

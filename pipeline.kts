@@ -389,17 +389,26 @@ pipeline {
                 // Sin alpha del catalogo no hay IT que correr, y el gate de arriba ya
                 // ha declarado NOT_RUN.
                 //
-                // La deteccion del toolchain es una sola (F5): la del gate y la del
-                // target preguntan al mismo script (`scripts/packslip-toolchain.sh`).
-                // Los mensajes nombran el directorio que se busco, porque un mensaje
-                // que dice que el laboratorio no esta y no donde se busco manda a
-                // buscar a todas partes.
+                // La deteccion del laboratorio es una sola (F5) y tiene **dos**
+                // predicados: el toolchain del cliente esta, y el alpha del catalogo
+                // esta. El gate, este target y el propio test preguntan al mismo
+                // script (`scripts/packslip-lab.sh`), y el codigo de salida dice cual
+                // de las dos falta: sin alpha el target se salta a si mismo (NOT_RUN,
+                // el codigo 2), y sin toolchain corre y falla (HODEI_REQUIRE_IT=1, el
+                // codigo 3). Los mensajes nombran el directorio que se busco, porque
+                // un mensaje que dice que el laboratorio no esta y no donde se busco
+                // manda a buscar a todas partes.
+                //
+                // El `skipStatusFile` es el del packslip y no el del dgraph: su
+                // semantica es la del target de packslip (RUN cuando el target puede
+                // correr de verdad, NOT_RUN cuando no), y lo escribe el gate con la
+                // misma decision que este target.
                     sh(
                         measureShellCmd(
                             "integration (dgraph):packslip",
                             "execution",
-                            "if [ -z \"\$HODEI_GRAPH_IT_ENDPOINT\" ]; then echo \"NOT_RUN: the alpha of the catalog is not there: the packslip target proves nothing; the toolchain of the client was searched at ${packslipToolchain}\"; exit 0; fi; export HODEI_REQUIRE_IT=1; export HODEI_PACKSLIP_TOOLCHAIN=\"${packslipToolchain}\"; cargo test --workspace --test hsp378_packslip_e2e -- --test-threads=1",
-                            skipStatusFile = "target/uat/dgraph-it-status.txt",
+                            "bash scripts/packslip-lab.sh \"${packslipToolchain}\" || code=\$?; if [ \"\${code:-0}\" = 2 ]; then echo \"NOT_RUN: the alpha of the catalog is not there: the packslip target proves nothing; the toolchain of the client was searched at ${packslipToolchain}\"; exit 0; fi; export HODEI_REQUIRE_IT=1; export HODEI_PACKSLIP_TOOLCHAIN=\"${packslipToolchain}\"; cargo test --workspace --test hsp378_packslip_e2e -- --test-threads=1",
+                            skipStatusFile = "target/uat/packslip-it-status.txt",
                         )
                     )
                 // HSP-314 F4 S2a: las suites de comportamiento migradas al harness del

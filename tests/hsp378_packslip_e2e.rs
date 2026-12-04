@@ -120,6 +120,11 @@ const REPOSITORY: &str = "packslip";
 /// The credential of the caller.
 const TOKEN: &str = "alice";
 
+/// The credential of **another principal of the same account**: it is not
+/// the publisher of the profile, and it is the principal that writes the
+/// state of the profile in the case of the reserved namespace.
+const THE_OTHER_TOKEN: &str = "bob";
+
 /// The release Hodei publishes with its **publisher** identity.
 const OWN_RELEASE: &str = "1.0.0";
 
@@ -204,21 +209,29 @@ fn the_root_of_the_laboratory() -> PathBuf {
 
 /// The laboratory of the run, or nothing.
 ///
-/// Without it there is no real `mise` client to certify anything. The
-/// detection is the one of the stage, and the message of a run without it
-/// names the directory that was searched.
+/// The decision is **one**, and it is the decision of the stage: the same
+/// script (`scripts/packslip-lab.sh`) answers for the stage, for the
+/// target and for this test, and it decides with the two predicates that
+/// matter — the toolchain of the client is there, and the alpha of the
+/// catalog is there. Its exit code says which of the two is missing: `2`
+/// is the alpha (there is no IT to run) and `3` is the toolchain (the
+/// target cannot skip itself, because `HODEI_REQUIRE_IT=1`).
+///
+/// Without the laboratory there is no real `mise` client to certify
+/// anything, and the message of the decision names the directory that was
+/// searched.
 fn the_toolchain() -> Option<Laboratory> {
     let root = the_root_of_the_laboratory();
-    let detector = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/packslip-toolchain.sh");
+    let detector = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/packslip-lab.sh");
     let output = Command::new("bash")
         .arg(&detector)
         .arg(&root)
         .output()
-        .expect("the detector of the laboratory runs");
+        .expect("the decision of the laboratory runs");
     if !output.status.success() {
         eprintln!(
             "SKIP: the laboratory of the profile is not there:\n{}",
-            String::from_utf8_lossy(&output.stderr).trim_end()
+            String::from_utf8_lossy(&output.stdout).trim_end()
         );
         return None;
     }
@@ -238,9 +251,9 @@ fn the_toolchain() -> Option<Laboratory> {
     }
     Some(Laboratory {
         root,
-        mise: mise.expect("the detector says where the client is"),
-        packslip: packslip.expect("the detector says where the CLI is"),
-        python: python.expect("the detector says where the interpreter is"),
+        mise: mise.expect("the decision says where the client is"),
+        packslip: packslip.expect("the decision says where the CLI is"),
+        python: python.expect("the decision says where the interpreter is"),
     })
 }
 
@@ -283,20 +296,21 @@ async fn fresh_client() -> Option<std::sync::Arc<GraphClient>> {
 
 /// The laboratory of the test, or nothing.
 ///
-/// The laboratory is the toolchain of the client and the alpha of the
-/// catalog. A test that cannot run is **skipped**: a skip is not a green,
-/// and the stage that runs it says NOT_RUN when the laboratory is not
-/// there. With `HODEI_REQUIRE_IT=1` there is no skip: the test **fails**,
-/// because a stage that declares RUN without having run anything is a
-/// stage that says nothing.
+/// The laboratory is the toolchain of the client **and** the alpha of the
+/// catalog, and the decision about both is the one of the stage: the same
+/// script answers for the stage, for the target and for this test. A test
+/// that cannot run is **skipped**: a skip is not a green, and the stage
+/// that runs it says NOT_RUN when the laboratory is not there. With
+/// `HODEI_REQUIRE_IT=1` there is no skip: the test **fails**, because a
+/// stage that declares RUN without having run anything is a stage that
+/// says nothing.
 ///
 /// The failure names **where** the toolchain was searched: a message that
 /// says that the laboratory is not there, and not where it was looked
 /// for, sends the reader to look everywhere.
 fn the_laboratory() -> Option<Laboratory> {
     let toolchain = the_toolchain();
-    let alpha = std::env::var("HODEI_GRAPH_IT_ENDPOINT").is_ok();
-    if toolchain.is_none() || !alpha {
+    if toolchain.is_none() {
         let searched = the_root_of_the_laboratory();
         let searched = searched.display();
         assert_ne!(
@@ -304,10 +318,6 @@ fn the_laboratory() -> Option<Laboratory> {
             Ok("1"),
             "the Packslip laboratory is required: the toolchain of the client was searched at \
              {searched}, and the alpha of the catalog at HODEI_GRAPH_IT_ENDPOINT"
-        );
-        eprintln!(
-            "SKIP: the Packslip laboratory is not there: the toolchain of the client was searched \
-             at {searched}"
         );
         return None;
     }
@@ -345,11 +355,13 @@ impl PrincipalAuthenticator for ContractAuthenticator {
         credentials: &Credentials,
     ) -> Result<PrincipalClaims, AuthenticationError> {
         match credentials {
-            Credentials::Bearer(token) if token == TOKEN => Ok(PrincipalClaims::new(
-                PrincipalId::new(format!("hrn:hodei:iam::{}:User/{TOKEN}", self.the_account))
-                    .unwrap(),
-                AccountId::new(self.the_account.clone()).unwrap(),
-            )),
+            Credentials::Bearer(token) if token == TOKEN || token == THE_OTHER_TOKEN => {
+                Ok(PrincipalClaims::new(
+                    PrincipalId::new(format!("hrn:hodei:iam::{}:User/{token}", self.the_account))
+                        .unwrap(),
+                    AccountId::new(self.the_account.clone()).unwrap(),
+                ))
+            }
             _ => Err(AuthenticationError::InvalidCredentials),
         }
     }
@@ -396,7 +408,16 @@ fn cedar_of(permits: &[(&str, &str, &str)]) -> Arc<dyn AuthorizerPort> {
 
 /// The principal of the caller of the deployment.
 fn the_principal(the_account: &str) -> String {
-    format!("hrn:hodei:iam::{the_account}:User/{TOKEN}")
+    the_principal_of(the_account, TOKEN)
+}
+
+/// The principal of a caller of the deployment, named by its credential.
+///
+/// The account is the same for every principal: the reservation of the
+/// state of the profile is scoped to the account **and** to the repository,
+/// and a principal of the same account is inside that reservation.
+fn the_principal_of(the_account: &str, token: &str) -> String {
+    format!("hrn:hodei:iam::{the_account}:User/{token}")
 }
 
 /// The repository of an account, as Cedar names it.
@@ -2094,6 +2115,232 @@ async fn the_list_served_is_the_list_of_the_deployment_and_not_the_one_of_the_ca
     );
 }
 
+/// Inside the account of the deployment, the state of the profile is
+/// written by **any** principal with the permission to publish.
+///
+/// The reservation of the state is scoped to the account **and** to the
+/// repository of the profile, and inside that scope the permission to
+/// publish is enough: a principal that is not the publisher of the profile
+/// publishes a withdrawal and a sequence, and the deployment signs what
+/// they say with its own identity. What the profile keeps is that the
+/// state that is published is not rewritten and not erased.
+///
+/// The consequence is sharper for the sequence than for the withdrawal:
+/// the reader takes the **highest** sequence published, so a sequence
+/// published by a principal that is not the publisher **fixes** the number
+/// of the list, and the publisher cannot lower it afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_state_of_the_profile_is_written_by_any_principal_with_the_permission() {
+    let Some(toolchain) = the_laboratory() else {
+        return;
+    };
+    let the_account = the_account();
+    let laboratory = tempfile::tempdir().expect("the laboratory of the run");
+    let (_, manufacturer_public) = the_manufacturer_pair(&toolchain, laboratory.path());
+    let vertical = Vertical::mount(&the_account, &toolchain, &manufacturer_public).await;
+    let work = vertical.tmp.path().join("work");
+    std::fs::create_dir_all(&work).expect("the work directory");
+
+    // The publisher of the profile has all the permissions, and the other
+    // principal of the same account has **only** the one to publish: it is
+    // not the publisher, and it is not a reader.
+    let publisher = the_principal(&the_account);
+    let other = the_principal_of(&the_account, THE_OTHER_TOKEN);
+    let repository = the_repository_hrn(&the_account, REPOSITORY);
+    let port = vertical
+        .serve_as(
+            &the_account,
+            cedar_of(&[
+                (publisher.as_str(), "UploadAsset", repository.as_str()),
+                (publisher.as_str(), "DownloadAsset", repository.as_str()),
+                (publisher.as_str(), "DeleteAsset", repository.as_str()),
+                (other.as_str(), "UploadAsset", repository.as_str()),
+            ]),
+        )
+        .await;
+
+    // The publisher publishes its own release and its sequence: without
+    // them there is no list to serve.
+    let artifact = the_artifact(
+        &work,
+        OWN_RELEASE,
+        "#!/bin/sh\necho 'mytool 1.0.0 - the release of the deployment'\n",
+    );
+    let bundle = the_bundle(
+        &toolchain,
+        &artifact,
+        OWN_RELEASE,
+        &work,
+        &toolchain.join("keys/release.key"),
+    );
+    publish(
+        port,
+        &the_path(
+            OWN_RELEASE,
+            &format!("mytool-{OWN_RELEASE}-linux-x64.tar.gz"),
+        ),
+        &artifact,
+        &work,
+    );
+    publish(
+        port,
+        &the_path(OWN_RELEASE, "packslip.sigstore.json"),
+        &bundle,
+        &work,
+    );
+    let sequence = work.join("sequence-1");
+    std::fs::write(&sequence, b"1\n").unwrap();
+    publish(
+        port,
+        &the_path_of_maintained("sequence", "1"),
+        &sequence,
+        &work,
+    );
+
+    // The other principal publishes a withdrawal **new** and a sequence
+    // **new**: the permission to publish is enough, and the addresses are
+    // new, so the profile accepts them.
+    let withdrawal = work.join("withdrawn-1.0.0");
+    std::fs::write(&withdrawal, "withdrawn by another principal\n").unwrap();
+    let (status, body) = the_answer_of_publication_as(
+        port,
+        &the_path_of_maintained("withdrawn", OWN_RELEASE),
+        &withdrawal,
+        &work,
+        THE_OTHER_TOKEN,
+    );
+    assert_eq!(
+        status, 201,
+        "a withdrawal that is new is published by a principal that is not the publisher:\n{body}"
+    );
+    let sequence_nine = work.join("sequence-9");
+    std::fs::write(&sequence_nine, b"9\n").unwrap();
+    let (status, body) = the_answer_of_publication_as(
+        port,
+        &the_path_of_maintained("sequence", "9"),
+        &sequence_nine,
+        &work,
+        THE_OTHER_TOKEN,
+    );
+    assert_eq!(
+        status, 201,
+        "a sequence that is new is published by a principal that is not the publisher:\n{body}"
+    );
+
+    // The list that the deployment signs carries what that principal
+    // wrote: the release is withdrawn, and the sequence is the one it
+    // published, and not the one the publisher published.
+    let publisher_key =
+        keys::PublicKey::read(&toolchain.join("keys/release.pub").to_string_lossy())
+            .expect("the publisher key is read");
+    let (status, bytes) = fetch(port, "/.well-known/packslip.json", &work);
+    assert_eq!(
+        status,
+        200,
+        "the list is served:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let statement =
+        document::verify(&bytes, &publisher_key).expect("the list is signed by the publisher");
+    assert_eq!(
+        statement["predicate"]["sequence"].as_u64(),
+        Some(9),
+        "the sequence of the list is the one that the other principal published"
+    );
+    let withdrawn = statement["predicate"]["releases"]
+        .as_array()
+        .expect("the list has releases")
+        .iter()
+        .find(|release| release["version"].as_str() == Some(OWN_RELEASE))
+        .expect("the list names the release");
+    assert_eq!(
+        withdrawn["status"].as_str(),
+        Some("yanked"),
+        "the release that the other principal withdrew is marked as withdrawn"
+    );
+    assert_eq!(
+        withdrawn["status_reason"].as_str(),
+        Some("withdrawn by another principal"),
+        "the reason of the withdrawal is the one that the other principal wrote"
+    );
+
+    // The publisher cannot lower the sequence: the reader takes the
+    // highest sequence published, and what is published is not rewritten.
+    let sequence_five = work.join("sequence-5");
+    std::fs::write(&sequence_five, b"5\n").unwrap();
+    let (status, body) = the_answer_of_publication_as(
+        port,
+        &the_path_of_maintained("sequence", "5"),
+        &sequence_five,
+        &work,
+        TOKEN,
+    );
+    assert_eq!(
+        status, 201,
+        "a new sequence is a new address for the publisher too:\n{body}"
+    );
+    let (status, bytes) = fetch(port, "/.well-known/packslip.json", &work);
+    assert_eq!(status, 200, "the list is served");
+    let statement =
+        document::verify(&bytes, &publisher_key).expect("the list is signed by the publisher");
+    assert_eq!(
+        statement["predicate"]["sequence"].as_u64(),
+        Some(9),
+        "the sequence stays fixed at the highest one published: the publisher cannot lower it"
+    );
+
+    // What the profile keeps is that the state that is published is not
+    // rewritten nor erased, and it is the **profile** that refuses it:
+    // the repository of the deployment allows the replacement of its
+    // content (`raw.replace = "allow"`).
+    let rewritten = work.join("withdrawn-1.0.0-rewritten");
+    std::fs::write(&rewritten, "another reason\n").unwrap();
+    let (status, body) = the_answer_of_publication_as(
+        port,
+        &the_path_of_maintained("withdrawn", OWN_RELEASE),
+        &rewritten,
+        &work,
+        THE_OTHER_TOKEN,
+    );
+    assert_eq!(
+        status, 409,
+        "the withdrawal that is published is not rewritten:\n{body}"
+    );
+    assert!(
+        body.contains("append-only"),
+        "the refusal names the profile and not the policy of the repository:\n{body}"
+    );
+    let (status, body) = delete_as(
+        port,
+        &the_path_of_maintained("withdrawn", OWN_RELEASE),
+        &work,
+        THE_OTHER_TOKEN,
+    );
+    assert_eq!(
+        status, 403,
+        "the principal without the permission to delete cannot even try:\n{body}"
+    );
+    let (status, body) = delete_as(
+        port,
+        &the_path_of_maintained("withdrawn", OWN_RELEASE),
+        &work,
+        TOKEN,
+    );
+    assert_eq!(
+        status, 405,
+        "and the one that has it cannot erase the withdrawal that is published:\n{body}"
+    );
+
+    // And the principal that wrote the state cannot read the list that
+    // the deployment signs with it: writing the state and reading its
+    // consequence are two permissions.
+    let (status, _) = fetch_as(port, "/.well-known/packslip.json", &work, THE_OTHER_TOKEN);
+    assert_eq!(
+        status, 403,
+        "the principal that wrote the state cannot read the list that carries it"
+    );
+}
+
 /// The deployment does not boot with two identities that are the same key.
 ///
 /// The separation of the identities is a condition of the boot and not a
@@ -2171,6 +2418,217 @@ fn served_vendor_bundle(port: u16, scratch: &Path) -> Vec<u8> {
 /// The policy of the stamper, measured with the client over the laboratory
 /// fixture.
 ///
+/// The document of the profile answers **once** to who can write the state.
+///
+/// The reservation of the state is scoped to the account **and** to the
+/// repository of the profile, and inside that scope the permission to
+/// publish writes the state: the withdrawals **and** the sequences, and
+/// the sequence that is published fixes the number of the list. The
+/// document had two answers to the same question, one of them
+/// unqualified, and a document that answers twice is a document that
+/// answers wrong.
+#[test]
+fn the_document_answers_once_who_writes_the_state_of_the_profile() {
+    let doc = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/community/packslip.md"),
+    )
+    .expect("the document of the profile is read");
+    let flat = the_flat_text(&doc);
+
+    // The statement of the reserved namespace is qualified with the
+    // account it is about. Without the qualification it would say the
+    // opposite of what the limit says.
+    assert!(
+        flat.contains("**no son parte de lo que compra un permiso de publicación de otra cuenta**"),
+        "the statement about the permission is qualified with the account it is about"
+    );
+    assert!(
+        !flat.contains("**no son parte de lo que compra un permiso de publicación**"),
+        "the statement about the permission is not left without the account it is about: \
+         the document would answer twice to the same question"
+    );
+
+    // The limit that answers it names the withdrawals **and** the
+    // sequences, and it says what a published sequence fixes.
+    let limit = flat
+        .split("12. **Dentro de la cuenta del despliegue")
+        .nth(1)
+        .expect("the limit about the state of the profile is there");
+    for claimed in [
+        "retirada **nueva**",
+        "y una secuencia nueva",
+        "**secuencia mayor** publicada",
+        "**fija el número de la lista**",
+    ] {
+        assert!(
+            limit.contains(claimed),
+            "the limit about the state of the profile says: {claimed}"
+        );
+    }
+}
+
+/// The sources of the profile do not attribute the append-only guarantee
+/// to the policy of the repository.
+///
+/// The guarantee is the **profile's**: the deployment refuses to rewrite
+/// and to erase the state even in a repository that allows the replacement
+/// of its content (`raw.replace = "allow"`), and that is the repository of
+/// the deployment. A comment that says that a raw repository publishes an
+/// address once is false there, and a false comment about the guarantee is
+/// how the next reader draws the wrong conclusion about who keeps it.
+#[test]
+fn the_sources_do_not_attribute_the_append_only_to_the_repository_policy() {
+    for source in ["src/handlers/packslip.rs", "src/packslip/mod.rs"] {
+        let text = std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(source))
+            .expect("the source of the profile is read");
+        for forbidden in [
+            "publishes an address once",
+            "because a raw repository publishes",
+            "publica una dirección una vez",
+        ] {
+            assert!(
+                !text.contains(forbidden),
+                "{source} attributes the append-only guarantee to the policy of the repository: \
+                 the guarantee is the profile's"
+            );
+        }
+        assert!(
+            text.contains("append-only"),
+            "{source} says what the append-only guarantee is"
+        );
+    }
+}
+
+/// The text of a document in one line: the checks about what it says do
+/// not depend on how it is wrapped.
+fn the_flat_text(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The decision about the laboratory is **one**, and the stage, the target
+/// and this test hear the same answer.
+///
+/// The laboratory of the profile has **two** parts: the toolchain of the
+/// client, which lives outside the repository, and the alpha of the
+/// catalog, against which the IT runs. A decision that looks at only one
+/// of them is a decision that can be wrong in the direction that matters:
+/// a stage that declares RUN while the target skips itself, or a target
+/// that skips itself while the stage declares that it ran.
+///
+/// The exit code of the decision says which of the two is missing, because
+/// their consequences are different: without the alpha there is no IT to
+/// run (NOT_RUN), and without the toolchain the target cannot skip itself
+/// and the stage fails.
+#[test]
+fn the_gate_and_the_target_decide_the_laboratory_with_the_same_script() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = root.join("scripts/packslip-lab.sh");
+    assert!(
+        script.exists(),
+        "the decision about the laboratory of the profile is one script"
+    );
+
+    // A toolchain that is there: the detector asks for the paths, and a
+    // file that exists is enough for it.
+    let tmp = tempfile::tempdir().expect("the toolchain of the case");
+    let toolchain = tmp.path().join("toolchain");
+    for needed in [
+        "bin/mise",
+        "bin/packslip",
+        "proxy/tls/ca.pem",
+        "proxy/tls/server.pem",
+        "proxy/tls/server.key",
+        "keys/release.key",
+        "keys/release.pub",
+        "keys/other.key",
+        "keys/other.pub",
+    ] {
+        let path = toolchain.join(needed);
+        std::fs::create_dir_all(path.parent().expect("the parent of the file"))
+            .expect("the directory is created");
+        std::fs::write(&path, b"x").expect("the file of the toolchain is written");
+    }
+
+    // The laboratory is complete: the decision is RUN.
+    let complete = the_decision(&script, &toolchain, Some("127.0.0.1:29080"));
+    assert_eq!(
+        complete.0, 0,
+        "the laboratory is complete: the decision is RUN\n{}",
+        complete.1
+    );
+    assert!(
+        complete.1.contains("RUN:"),
+        "the decision says that the target runs\n{}",
+        complete.1
+    );
+
+    // Without the alpha of the catalog: there is no IT to run, and the
+    // decision says which one is missing.
+    let without_alpha = the_decision(&script, &toolchain, None);
+    assert_eq!(
+        without_alpha.0, 2,
+        "without the alpha there is no IT to run\n{}",
+        without_alpha.1
+    );
+    assert!(
+        without_alpha.1.contains("NOT_RUN:") && without_alpha.1.contains("alpha"),
+        "the decision names the alpha that is not there\n{}",
+        without_alpha.1
+    );
+
+    // Without the toolchain of the client: the target cannot skip itself,
+    // and the decision says so.
+    let without_toolchain = the_decision(&script, &tmp.path().join("nothing"), Some("127.0.0.1:1"));
+    assert_eq!(
+        without_toolchain.0, 3,
+        "without the toolchain the stage fails\n{}",
+        without_toolchain.1
+    );
+    assert!(
+        without_toolchain.1.contains("NOT_RUN:") && without_toolchain.1.contains("toolchain"),
+        "the decision names the toolchain that is not there\n{}",
+        without_toolchain.1
+    );
+
+    // The gate and the target ask the same script, and the status file of
+    // the target is the one of packslip: its semantics are the ones of
+    // this target, and not the ones of the dgraph stage.
+    let gate = std::fs::read_to_string(root.join("scripts/dgraph-it-gate.sh"))
+        .expect("the gate of the dgraph stage is read");
+    assert!(
+        gate.contains("packslip-lab.sh"),
+        "the gate decides about the laboratory with the same script"
+    );
+    let pipeline =
+        std::fs::read_to_string(root.join("pipeline.kts")).expect("the pipeline is read");
+    assert!(
+        pipeline.contains("scripts/packslip-lab.sh"),
+        "the target decides about the laboratory with the same script"
+    );
+    assert!(
+        pipeline.contains("skipStatusFile = \"target/uat/packslip-it-status.txt\""),
+        "the status file of the target is the one of packslip"
+    );
+}
+
+/// The decision of the laboratory, with the alpha of the catalog present or
+/// absent: the code it exits with and what it said.
+fn the_decision(script: &Path, root: &Path, endpoint: Option<&str>) -> (i32, String) {
+    let mut command = Command::new("bash");
+    command
+        .arg(script)
+        .arg(root)
+        .env_remove("HODEI_GRAPH_IT_ENDPOINT");
+    if let Some(endpoint) = endpoint {
+        command.env("HODEI_GRAPH_IT_ENDPOINT", endpoint);
+    }
+    let output = command.output().expect("the decision runs");
+    (
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+    )
+}
+
 /// The deployment signs its approval list with its own key and runs no
 /// transparency log, and the client refuses such an approval before it
 /// compares the pin. To measure what the client does with the pin, the

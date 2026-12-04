@@ -95,10 +95,14 @@ pub const APPEND_ONLY_REASON: &str = "the maintained state of the packslip profi
 /// reads, but it is inside the directory of the state, and it is treated as
 /// state: a stricter reading is safer than a hole.
 ///
-/// The state is **append-only** and it belongs to the account the profile
-/// signs over: a withdrawal that could be removed would put a withdrawn
-/// release back in the list as an active one, and a sequence that could be
-/// pushed would refuse every list that comes after it.
+/// The state is **append-only** — by the profile, and not by the policy of
+/// the repository — and it belongs to the account the profile signs over: a
+/// withdrawal that could be removed would put a withdrawn release back in
+/// the list as an active one, and a published sequence that could be
+/// rewritten would let any principal move the sequence of the list at will.
+/// Publishing a **new** sequence at a **new** address is how the publisher
+/// advances it; what the profile refuses is to rewrite or to erase the one
+/// that is already published.
 pub fn is_maintained_state(path: &str) -> bool {
     let mut segments = path.split('/');
     let (Some(releases), Some(project), Some(kind), Some(name)) = (

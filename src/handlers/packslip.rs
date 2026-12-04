@@ -41,9 +41,13 @@
 //! The state the profile needs between publications — the sequence of the
 //! list and the versions that were withdrawn — lives in the same raw
 //! repository, under `packslip/{project}/sequence/{number}` and
-//! `packslip/{project}/withdrawn/{version}`. It is **append-only**, because
-//! a raw repository publishes an address once: publishing the next sequence
-//! or a new withdrawal is a new address, never a replacement of an old one.
+//! `packslip/{project}/withdrawn/{version}`. It is **append-only**, and it
+//! is append-only **by the profile** and not by the policy of the
+//! repository: the deployment refuses to rewrite a published state and to
+//! delete it, even in a repository that allows the replacement of its
+//! content (`raw.replace = "allow"`). Publishing the next sequence or a new
+//! withdrawal is a new address, and what is published is never replaced nor
+//! erased.
 //! A missing sequence or a withdrawal whose bytes cannot be read is a broken
 //! publisher state and not the absence of state, and the lists are refused
 //! instead of being signed without it.
@@ -146,12 +150,14 @@ const BUNDLE: &str = "packslip.sigstore.json";
 // provisioned before the first list is served; absence is not evidence that
 // a previous sequence was never published.
 //
-// The sequences are **append-only**: each one is a file of its own, at
-// `packslip/{project}/sequence/{number}`, and the current sequence is the
-// highest one published. A raw repository publishes an address once, so a
-// publisher that could only rewrite a single file would be refused the
-// second time with a conflict; with one file per sequence, publishing the
-// next sequence is a new address and never a replacement.
+// The sequences are **append-only**, and it is the **profile** that makes
+// them so and not the policy of the repository: the deployment refuses to
+// rewrite a published sequence (`409`) and to delete it (`405`), even in a
+// repository that allows the replacement of its content. Each sequence is a
+// file of its own, at `packslip/{project}/sequence/{number}`, and the
+// current sequence is the **highest** one published: a sequence that is
+// published at a new address raises the number of the list, and no
+// principal can lower it afterwards.
 //
 // The maintained withdrawals of a project.
 //
@@ -615,9 +621,10 @@ fn the_version_order(left: &str, right: &str) -> std::cmp::Ordering {
 ///
 /// An absent withdrawal is allowed for a project that has not withdrawn one.
 /// The catalog does not record whether an absent withdrawal existed in the
-/// past, and a raw repository that publishes an address once does not let a
-/// withdrawal be rewritten: it is published under the name of its version
-/// and its reason is immutable.
+/// past, and the **profile** does not let a withdrawal be rewritten: it is
+/// published under the name of its version, its reason is immutable, and
+/// the refusal to rewrite it is the profile's and not the policy of the
+/// repository's.
 ///
 /// The name of the file is the version **as written**: a withdrawal is not
 /// dropped because its name does not parse as semver. A withdrawal of
