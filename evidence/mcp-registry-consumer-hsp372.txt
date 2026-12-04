@@ -1,18 +1,26 @@
 # consumidor real del subregistro MCP (HSP-372)
 #
-# fichero introducido en: 5bc92216a38a5fd22dc4240cda91abc88baa25ad
-# corrida ejecutada en: 92a69d1cca743007a3bee3b54e956c744ee2bc8f
-# fecha real de la corrida: 2026-12-04T14:04:10Z (UTC)
-# rama: feat/hsp-372-mcp-registry
-# node: v25.9.0; npm: 11.12.1; podman: 6.2.0
+# corrida ejecutada en: 6f360b164320282aeeed3faaeaee5edadf3a7247
+# fecha real de la corrida: 2026-12-04T22:32:14Z (UTC)
+# rama: feat/hsp-372-mcp-registry (rebased sobre origin/main 7908f06)
+#
+# El commit de arriba es el arbol que se ejecuto: el codigo, el contrato
+# y las pruebas. Este fichero lo introduce el commit que sigue a ese
+# arbol, y no cambia ni un byte del codigo que la corrida midio. La
+# fecha de arriba es la de la corrida, y es anterior al commit que lleva
+# este fichero.
+#
+# node: v25.9.0; npm: 11.12.1; podman: 6.2.0; cargo: 1.99.0
 # alpha: docker.io/dgraph/dgraph:v25.5.1@sha256:f7459f391921c94db78f8205de9b4624210e2396c6b4ef5736838a906a38becb
-#        (ACL con el secreto en un volumen de podman, whitelist 0.0.0.0/0,
-#        alpha propio en 127.0.0.1:19390 (http) y 127.0.0.1:19391 (grpc))
+#        (ACL con el secreto en un volumen de podman, whitelist
+#        127.0.0.1,10.89.0.0/16, alpha propio en 127.0.0.1:19390 (http)
+#        y 127.0.0.1:19391 (grpc))
 # servicio: el binario real (hodei-artifacts-api) sobre RUN_MODE=dgraph y CAS de filesystem
 # comando:
+#   TMPDIR=$PWD/target/tmp \
 #   HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19391 HODEI_GRAPH_IT_USER=groot \
 #   HODEI_GRAPH_IT_PASSWORD=password HODEI_GRAPH_IT_ADMIN=127.0.0.1:19390 \
-#   HODEI_REQUIRE_IT=1 CARGO_TARGET_DIR=$PWD/target-hsp372 \
+#   HODEI_REQUIRE_IT=1 CARGO_TARGET_DIR=$PWD/target \
 #   cargo test --test hsp372_mcp_consumer_it -- --test-threads=1 --nocapture
 #
 # El consumidor es tests/consumer/mcp-registry-consumer.mjs: node + npm, sin una linea
@@ -21,22 +29,30 @@
 # El digest comprobado es el sha256 de los bytes que el servicio sirve para el
 # tarball, y es el mismo que el descriptor declara (fileSha256).
 #
-# La misma corrida comprueba la no-persistencia contra el grafo real: una
-# publicacion fuera del perfil cerrado se rechaza con 422 y no deja fila del
-# repositorio del registro en el grafo ni byte en el CAS.
+# La misma corrida comprueba, contra el grafo y el almacen de contenido
+# REALES, que:
+#
+# - una publicacion fuera del perfil cerrado se rechaza con 422 y no deja
+#   fila del repositorio del registro en el grafo ni byte en el CAS. La
+#   comparacion del CAS no es vacia: el paquete de npm ya esta
+#   publicado, el almacen tiene bytes antes del rechazo, y el rechazo no
+#   anade ninguno.
+# - la republicacion del mismo descriptor con el mismo documento es la
+#   misma publicacion (201) y no escribe ni un byte mas en un almacen
+#   que ya tiene los bytes del descriptor.
 
 the consumer says:
-[consumer] the service is at http://127.0.0.1:37485
-[consumer] the work directory is /var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp372/target-hsp372/tmp/.tmpOtzO8a/consumer
+[consumer] the service is at http://127.0.0.1:34105
+[consumer] the work directory is /var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp372/target/tmp/.tmpVlRwu1/consumer
 [consumer] the listing answers 1 servers
 [consumer] the server is acme/weather
 [consumer] the descriptor of acme/weather@1.0.0 carries 1 packages
 [consumer] the package is weather-mcp@1.0.0
-[consumer] the tarball is at http://127.0.0.1:37485/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz
+[consumer] the tarball is at http://127.0.0.1:34105/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz
 [consumer] the descriptor declares sha256 4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c
 [consumer] the bytes served hash to sha256 4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c (243 bytes)
-[consumer] npm install http://127.0.0.1:37485/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz
-[consumer] added 1 package in 430ms
+[consumer] npm install http://127.0.0.1:34105/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz
+[consumer] added 1 package in 375ms
 [consumer] npm installed weather-mcp@1.0.0
 [consumer] PASS
 
@@ -48,7 +64,7 @@ the consumer says:
     "registryType": "npm",
     "identifier": "weather-mcp",
     "version": "1.0.0",
-    "tarball": "http://127.0.0.1:37485/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz"
+    "tarball": "http://127.0.0.1:34105/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz"
   },
   "declared_sha256": "4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c",
   "downloaded_sha256": "4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c",
@@ -58,7 +74,7 @@ the consumer says:
     "ok": true,
     "installed_name": "weather-mcp",
     "installed_version": "1.0.0",
-    "installed_path": "/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp372/target-hsp372/tmp/.tmpOtzO8a/consumer/node_modules/weather-mcp"
+    "installed_path": "/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp372/target/tmp/.tmpVlRwu1/consumer/node_modules/weather-mcp"
   }
 }
 
@@ -68,4 +84,4 @@ running 2 tests
 test the_catalog_can_be_seeded ... ok
 test a_real_consumer_discovers_a_server_and_installs_its_package ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.62s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.44s
