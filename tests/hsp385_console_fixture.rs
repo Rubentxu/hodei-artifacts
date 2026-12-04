@@ -31,7 +31,21 @@
 //! - the reason the fixture shows for the missing signing keys against
 //!   the reason the backend answers;
 //! - every suite the fixture names against the suites of the workspace:
-//!   a suite that does not exist is a suite nobody can run.
+//!   a suite that does not exist is a suite nobody can run;
+//! - the conformance mock of the fixture against the registry of the
+//!   release: every cell it names is a cell the release serves, every
+//!   case it names is a case the release declares for that very cell —
+//!   with the client and the modality the release declares — and every
+//!   one of them is a real test of the suite it lives in, read from the
+//!   disk with the very check the release itself uses;
+//! - the accreditation of the conformance mock against the release: a
+//!   cell is verified only when the release accredits it with a native
+//!   client, the status of the mock follows the verification, and a
+//!   cell that is not verified says why;
+//! - the keys of the conformance mock against themselves, at every level
+//!   of the mock —the cell, the case, the field—: a key declared twice is
+//!   a truth the guard cannot read, because JavaScript keeps the last one
+//!   and the guard would be reading the first.
 //!
 //! Every truth of the fixture is tied **per cell**, and not per format:
 //! the release names one dialect and one list of requirements per cell,
@@ -45,6 +59,12 @@
 //! fixture, not be loosened to let anything through. A reformat of the
 //! fixture is a legitimate change of the file, and the message names it
 //! as the likeliest cause of a discrepancy.
+//!
+//! A comment is not a shape either. The fixture is allowed to explain
+//! itself —a line of prose inside a map or a list, a remark at the end of
+//! a line— and the guard reads a comment as the space it takes: the
+//! comments come out before any value is read, so a comment never closes
+//! a block, hides a value or passes for a shape the guard cannot read.
 //!
 //! A literal the fixture escapes is read, and read as the value it
 //! spells: a refusal note that says `it isn't` is compared as `it isn't`,
@@ -68,7 +88,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hodei_artifacts_api::handlers::capabilities::{
     SIGNED_URLS_UNAVAILABLE_REASON, required_deployment_features,
 };
-use hodei_catalog::conformance::{Accreditation, cell};
+use hodei_catalog::conformance::{Accreditation, cell, verify_case};
 use hodei_catalog::{RepositoryFormat, RepositoryMode};
 
 /// The fixture of the console that mirrors the matrix of capabilities.
@@ -125,15 +145,21 @@ fn the_fixture() -> String {
 ///
 /// The first line of the block is the remainder of the line that opens
 /// it: the marker of a declaration is never the whole line.
+///
+/// The comments are out before the block is looked for and before it is
+/// read: the lines are the lines of the fixture without them, so a line
+/// that holds a comment and nothing else is empty, and the block ends
+/// where the fixture closes it and not where a comment says it does.
 fn the_block(fixture: &str, start: &str, end: &str) -> Vec<(usize, String)> {
     let from = fixture.find(start).unwrap_or_else(|| {
         panic!("the fixture no longer declares {start:?}: the guard has to be updated")
     }) + start.len();
-    let to = fixture[from..].find(end).unwrap_or_else(|| {
-        panic!("the fixture no longer closes the block of {start:?}: the guard has to be updated")
-    }) + from;
     let first_line = fixture[..from].lines().count();
-    fixture[from..to]
+    let code = the_without_comments(&fixture[from..]);
+    let to = code.find(end).unwrap_or_else(|| {
+        panic!("the fixture no longer closes the block of {start:?}: the guard has to be updated")
+    });
+    code[..to]
         .split('\n')
         .enumerate()
         .map(|(offset, line)| (first_line + offset, line.to_string()))
@@ -246,6 +272,69 @@ fn the_quoted_at(line: &str) -> Result<(String, &str), LiteralError> {
         }
     }
     Err(LiteralError::NotALiteral)
+}
+
+/// The text of the fixture with its comments out, and nothing else moved.
+///
+/// A comment is not a drift: the fixture is allowed to explain itself in
+/// prose, and the guard reads a comment as the space it takes. The
+/// literals stay as they are, so a `//` inside one —a URL, a path— is
+/// part of the value and never starts a comment, and an apostrophe inside
+/// a comment never opens a literal. Every newline a comment holds is
+/// kept, so the line a value is written in is the line the fixture gives
+/// it.
+///
+/// This is the one place the comments come out. Every reader of the
+/// fixture is handed this text, and none of them knows a comment exists:
+/// a comment cannot close a block, hide a value, unbalance a list or pass
+/// for a shape the guard cannot read.
+fn the_without_comments(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut code = String::with_capacity(text.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            quote @ (b'\'' | b'"') => {
+                let start = index;
+                index += 1;
+                while index < bytes.len() {
+                    match bytes[index] {
+                        b'\\' => index += 2,
+                        byte if byte == quote => {
+                            index += 1;
+                            break;
+                        }
+                        _ => index += 1,
+                    }
+                }
+                index = index.min(bytes.len());
+                code.push_str(&text[start..index]);
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'/') => {
+                while bytes.get(index).is_some_and(|byte| *byte != b'\n') {
+                    index += 1;
+                }
+            }
+            b'/' if bytes.get(index + 1) == Some(&b'*') => {
+                index += 2;
+                let closed =
+                    |index: usize| bytes[index] == b'*' && bytes.get(index + 1) == Some(&b'/');
+                while index < bytes.len() && !closed(index) {
+                    if bytes[index] == b'\n' {
+                        code.push('\n');
+                    }
+                    index += 1;
+                }
+                index = (index + 2).min(bytes.len());
+            }
+            _ => {
+                let character = text[index..].chars().next().unwrap_or('\0');
+                code.push(character);
+                index += character.len_utf8();
+            }
+        }
+    }
+    code
 }
 
 /// The quoted literals of a line, or the reason the line cannot be read.
@@ -540,34 +629,376 @@ fn the_cell_requires(fixture: &str) -> BTreeMap<String, Vec<String>> {
 /// The text the fixture declares for a constant.
 ///
 /// The value is the literal that follows the declaration, whether it is
-/// in the same line or in the next one.
+/// in the same line or in the next one, and a comment in between is not
+/// something the constant says.
 fn the_constant(fixture: &str, declaration: &str) -> String {
     let from = fixture.find(declaration).unwrap_or_else(|| {
         panic!("the fixture no longer declares {declaration:?}: the guard has to be updated")
     }) + declaration.len();
     let line = fixture[..from].lines().count();
-    let rest = fixture[from..].trim_start();
+    let rest = the_without_comments(&fixture[from..]);
     let (value, _) =
-        the_quoted_at(rest).unwrap_or_else(|error| the_literal_is_not_read(line, error));
+        the_quoted_at(&rest).unwrap_or_else(|error| the_literal_is_not_read(line, error));
     value
+}
+
+/// The marker of the conformance mock of the fixture.
+const CONFORMANCE: &str = "const CONFORMANCE:";
+
+/// A value of the fixture, as the reader of the conformance mock reads it.
+enum FixtureValue {
+    /// A quoted literal.
+    Text(String),
+    /// A boolean.
+    Flag(bool),
+    /// A list of values.
+    List(Vec<FixtureValue>),
+    /// A map of values, in the order the fixture declares them.
+    Map(Vec<(String, FixtureValue)>),
+}
+
+impl FixtureValue {
+    /// The text of the value, when it is a literal.
+    fn as_text(&self) -> Option<&str> {
+        match self {
+            FixtureValue::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// The boolean of the value, when it is a flag.
+    fn as_flag(&self) -> Option<bool> {
+        match self {
+            FixtureValue::Flag(flag) => Some(*flag),
+            _ => None,
+        }
+    }
+
+    /// The entries of the value, when it is a map.
+    fn as_map(&self) -> Option<&[(String, FixtureValue)]> {
+        match self {
+            FixtureValue::Map(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    /// The values of the value, when it is a list.
+    fn as_list(&self) -> Option<&[FixtureValue]> {
+        match self {
+            FixtureValue::List(values) => Some(values),
+            _ => None,
+        }
+    }
+}
+
+/// The reader of the shape of the fixture: a cursor over the text of the
+/// conformance mock, with the whitespace out of the way.
+///
+/// The reader is strict about what it does not read: a shape it cannot
+/// read is a shape it cannot check, and the reader says so instead of
+/// guessing. It is handed the fixture without its comments, so it never
+/// meets one.
+struct FixtureReader<'a> {
+    /// The text of the block.
+    text: &'a str,
+    /// Where the cursor is.
+    position: usize,
+    /// The number of the line the block starts in.
+    first_line: usize,
+}
+
+impl<'a> FixtureReader<'a> {
+    /// A reader over the text of a block.
+    fn new(text: &'a str, first_line: usize) -> Self {
+        Self {
+            text,
+            position: 0,
+            first_line,
+        }
+    }
+
+    /// The number of the line the cursor is in.
+    fn line(&self) -> usize {
+        self.first_line + self.text[..self.position].matches('\n').count()
+    }
+
+    /// The character the cursor is at.
+    fn peek(&self) -> Option<char> {
+        self.text[self.position..].chars().next()
+    }
+
+    /// The whitespace —spaces and newlines— is out of the way.
+    fn skip_trivia(&mut self) {
+        let rest = &self.text[self.position..];
+        let trimmed = rest.trim_start();
+        self.position += rest.len() - trimmed.len();
+    }
+
+    /// The literal the cursor is at, with the escapes it spells.
+    fn literal(&mut self) -> Result<String, usize> {
+        let line = self.line();
+        let rest = &self.text[self.position..];
+        let (value, tail) = the_quoted_at(rest).map_err(|_| line)?;
+        self.position = self.text.len() - tail.len();
+        Ok(value)
+    }
+
+    /// The key the cursor is at, quoted or bare.
+    fn key(&mut self) -> Result<String, usize> {
+        self.skip_trivia();
+        let line = self.line();
+        match self.peek() {
+            Some('\'') | Some('"') => self.literal(),
+            Some(_) => {
+                let rest = &self.text[self.position..];
+                let end = rest.find(':').ok_or(line)?;
+                let key = rest[..end].trim();
+                if key.is_empty()
+                    || !key
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric() || character == '_')
+                {
+                    return Err(line);
+                }
+                self.position += end;
+                Ok(key.to_string())
+            }
+            None => Err(line),
+        }
+    }
+
+    /// The value the cursor is at.
+    fn value(&mut self) -> Result<FixtureValue, usize> {
+        self.skip_trivia();
+        let line = self.line();
+        match self.peek() {
+            Some('\'') | Some('"') => Ok(FixtureValue::Text(self.literal()?)),
+            Some('[') => self.list(),
+            Some('{') => self.map(),
+            Some('t') if self.text[self.position..].starts_with("true") => {
+                self.position += 4;
+                Ok(FixtureValue::Flag(true))
+            }
+            Some('f') if self.text[self.position..].starts_with("false") => {
+                self.position += 5;
+                Ok(FixtureValue::Flag(false))
+            }
+            Some(_) | None => Err(line),
+        }
+    }
+
+    /// The list the cursor is at.
+    fn list(&mut self) -> Result<FixtureValue, usize> {
+        self.position += 1;
+        let mut values = Vec::new();
+        loop {
+            self.skip_trivia();
+            if self.peek() == Some(']') {
+                self.position += 1;
+                return Ok(FixtureValue::List(values));
+            }
+            values.push(self.value()?);
+            self.skip_trivia();
+            match self.peek() {
+                Some(',') => self.position += 1,
+                Some(']') => {
+                    self.position += 1;
+                    return Ok(FixtureValue::List(values));
+                }
+                _ => return Err(self.line()),
+            }
+        }
+    }
+
+    /// The map the cursor is at.
+    ///
+    /// A key the map already holds stops the reading: the map is not the
+    /// map the fixture holds. The check is made here, and at every map
+    /// the reader meets —the mock, a cell, a case—, because the last one
+    /// winning in JavaScript is a danger at every level, and a reader
+    /// that kept the first would read a case the fixture does not hold.
+    fn map(&mut self) -> Result<FixtureValue, usize> {
+        self.position += 1;
+        let mut entries: Vec<(String, FixtureValue)> = Vec::new();
+        loop {
+            self.skip_trivia();
+            if self.peek() == Some('}') {
+                self.position += 1;
+                return Ok(FixtureValue::Map(entries));
+            }
+            let line = self.line();
+            let key = self.key()?;
+            if entries.iter().any(|(known, _)| *known == key) {
+                the_key_is_declared_twice(&key, "the map of the conformance mock");
+            }
+            self.skip_trivia();
+            if self.peek() != Some(':') {
+                return Err(line);
+            }
+            self.position += 1;
+            let value = self.value()?;
+            entries.push((key, value));
+            self.skip_trivia();
+            match self.peek() {
+                Some(',') => self.position += 1,
+                Some('}') => {
+                    self.position += 1;
+                    return Ok(FixtureValue::Map(entries));
+                }
+                _ => return Err(self.line()),
+            }
+        }
+    }
+}
+
+/// One case the conformance mock of the fixture declares: the four
+/// things the release declares for a case, and nothing the deployment
+/// observes.
+struct ConformanceCase {
+    /// The suite the case lives in.
+    suite: String,
+    /// The name of the test function of the case.
+    case: String,
+    /// The client the case drives.
+    client: String,
+    /// The modality the case exercises.
+    modality: String,
+}
+
+/// One cell the conformance mock of the fixture declares.
+struct Conformance {
+    /// The key of the cell, `format:modality`.
+    key: String,
+    /// Whether the mock says the cell is verified.
+    verified: Option<bool>,
+    /// The status the mock says for the cell.
+    status: Option<String>,
+    /// The reason the mock says for the cell, when it is not verified.
+    reason: Option<String>,
+    /// The cases the mock declares for the cell.
+    cases: Vec<ConformanceCase>,
+}
+
+/// The conformance mock of the fixture after the `=` that opens it, with
+/// the number of that line and without its comments.
+///
+/// The mock is found by its name and by the `=` that opens its value:
+/// the type of the map is the business of the fixture, and the guard
+/// does not read it. What the reader gets is everything that follows the
+/// `=`, and the reader stops at the `}` that closes the map — nothing
+/// after it is read, so a `};` anywhere else cannot end the mock early.
+fn the_conformance_block(fixture: &str) -> (String, usize) {
+    let from = fixture.find(CONFORMANCE).unwrap_or_else(|| {
+        panic!("the fixture no longer declares {CONFORMANCE:?}: the guard has to be updated")
+    }) + CONFORMANCE.len();
+    let at = fixture[from..].find('=').unwrap_or_else(|| {
+        panic!("the fixture no longer declares the conformance mock: the guard has to be updated")
+    }) + from;
+    let first_line = fixture[..at].lines().count();
+    (the_without_comments(&fixture[at + 1..]), first_line)
+}
+
+/// The panic that says the conformance mock of the fixture holds a shape
+/// the guard does not read.
+///
+/// `what` says where: the line the reader stopped in, or the entry of
+/// the mock whose shape is not the one the guard reads.
+fn the_conformance_is_not_read(what: &str) -> ! {
+    panic!(
+        "the shape of the conformance mock of the fixture changed ({what}): \
+         the guard has to be updated, not loosened"
+    )
+}
+
+/// The cells the conformance mock of the fixture declares.
+///
+/// The mock is the evidence the console shows, and it is the second
+/// truth of the release: every cell it names is a cell of the matrix,
+/// and every case it names is a case that really runs. A key declared
+/// twice is a truth the guard cannot read, exactly as in the other maps
+/// of the fixture, and here it is refused at every level of the mock.
+///
+/// Of a case the reader keeps what the release declares and nothing
+/// else: what the mock says about a case —its status, its reason, the
+/// version of the client— is an observation, and an observation is not a
+/// truth of the release the guard could tie it to.
+fn the_conformance_entries(fixture: &str) -> Vec<Conformance> {
+    let (text, first_line) = the_conformance_block(fixture);
+    let mut reader = FixtureReader::new(&text, first_line);
+    let value = reader
+        .value()
+        .unwrap_or_else(|line| the_conformance_is_not_read(&format!("line {line}")));
+    let entries = value
+        .as_map()
+        .unwrap_or_else(|| the_conformance_is_not_read("the mock is not a map"));
+
+    let mut conformances = Vec::new();
+    for (key, value) in entries {
+        // A nested function, and not a closure: a closure that only
+        // diverges does not keep the never type, and the guard would not
+        // compile where a value of another type is expected.
+        fn not_read(key: &str, what: &str) -> ! {
+            the_conformance_is_not_read(&format!("the cell {key} of the mock holds {what}"))
+        }
+        let fields = value
+            .as_map()
+            .unwrap_or_else(|| not_read(key, "something that is not a map"));
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, value)| value)
+        };
+
+        let mut cases = Vec::new();
+        let listed = field("cases")
+            .unwrap_or_else(|| not_read(key, "no `cases`"))
+            .as_list()
+            .unwrap_or_else(|| not_read(key, "a `cases` that is not a list"));
+        for listed in listed {
+            let case_fields = listed
+                .as_map()
+                .unwrap_or_else(|| not_read(key, "a case that is not a map"));
+            let text_of = |name: &str| {
+                case_fields
+                    .iter()
+                    .find(|(field, _)| field == name)
+                    .and_then(|(_, value)| value.as_text())
+            };
+            let required = |name: &str| {
+                text_of(name).map(str::to_string).unwrap_or_else(|| {
+                    not_read(key, &format!("a case whose `{name}` is not a literal"))
+                })
+            };
+            cases.push(ConformanceCase {
+                suite: required("suite"),
+                case: required("case"),
+                client: required("client"),
+                modality: required("modality"),
+            });
+        }
+
+        conformances.push(Conformance {
+            key: key.clone(),
+            verified: field("verified").and_then(FixtureValue::as_flag),
+            status: field("status")
+                .and_then(FixtureValue::as_text)
+                .map(str::to_string),
+            reason: field("reason")
+                .and_then(FixtureValue::as_text)
+                .map(str::to_string),
+            cases,
+        });
+    }
+    conformances
 }
 
 /// The suites the fixture names in its conformance mock.
 fn the_named_suites(fixture: &str) -> Vec<String> {
     let mut suites = Vec::new();
-    for (number, line) in the_block(
-        fixture,
-        "const CONFORMANCE: Record<string, ModeCapability['conformance']> = {",
-        THE_END_OF_A_MAP,
-    ) {
-        let mut from = 0;
-        while let Some(at) = line[from..].find("suite:") {
-            let start = from + at + "suite:".len();
-            let rest = line[start..].trim_start();
-            let (value, _) =
-                the_quoted_at(rest).unwrap_or_else(|error| the_literal_is_not_read(number, error));
-            suites.push(value);
-            from = start;
+    for conformance in the_conformance_entries(fixture) {
+        for case in conformance.cases {
+            suites.push(case.suite);
         }
     }
     suites
@@ -940,6 +1371,7 @@ fn the_fixture_declares_no_duplicated_key() {
     the_refused_dialects(&fixture);
     the_cell_dialects(&fixture);
     the_cell_requires(&fixture);
+    the_conformance_entries(&fixture);
 }
 
 /// The fixture says the reason the backend says for the missing signing
@@ -969,6 +1401,11 @@ fn the_fixture_says_the_reason_the_backend_says_for_the_missing_signing_keys() {
 /// that does not exist is a suite nobody can run: the mock would claim
 /// evidence that does not exist. The suite of a workspace is the file
 /// `tests/<suite>.rs`.
+///
+/// The suite existing says nothing about the case inside it: that the
+/// case is one the release declares, and a real test of the suite, is
+/// what `every_case_the_fixture_names_is_a_case_the_release_declares`
+/// ties.
 #[test]
 fn every_suite_the_fixture_names_is_a_suite_of_the_workspace() {
     let fixture = the_fixture();
@@ -989,5 +1426,182 @@ fn every_suite_the_fixture_names_is_a_suite_of_the_workspace() {
             "the fixture names the suite {suite}, and there is no suite file at \
              {path:?}: a suite that does not exist is evidence nobody can run"
         );
+    }
+}
+
+/// The format and the modality of a cell key, when the release knows
+/// both.
+///
+/// A key the release does not know is not a cell of its matrix, and the
+/// checks of the conformance mock say so with their own message.
+fn the_cell_of_when_known(key: &str) -> Option<(RepositoryFormat, RepositoryMode)> {
+    let (format, mode) = key.split_once(':')?;
+    let format = RepositoryFormat::declared()
+        .iter()
+        .find(|declared| declared.as_str() == format)?;
+    let mode = RepositoryMode::all()
+        .iter()
+        .find(|declared| declared.as_str() == mode)?;
+    Some((*format, *mode))
+}
+
+/// Every case the fixture names is a case the release declares.
+///
+/// The mock of the fixture is the evidence the console shows, and the
+/// release declares the cases it accredits: the suite, the name of the
+/// test, the client it drives and the modality it exercises. A case the
+/// release does not declare is a case nobody ran, and a case that
+/// belongs to another cell is evidence of another cell.
+///
+/// The case is then read from the disk with the very check the release
+/// uses: the suite has to hold the test, the test has to speak of the
+/// cell, and a case that declares a native client has to drive it.
+#[test]
+fn every_case_the_fixture_names_is_a_case_the_release_declares() {
+    let fixture = the_fixture();
+    let conformances = the_conformance_entries(&fixture);
+
+    assert!(
+        !conformances.is_empty(),
+        "the conformance mock of the fixture declares no cell at all: the guard has \
+         to be updated, or the mock has to declare the cells it reports"
+    );
+
+    for conformance in &conformances {
+        let (format, mode) = the_cell_of_when_known(&conformance.key).unwrap_or_else(|| {
+            panic!(
+                "the fixture declares a conformance for the cell {}, and the release \
+                 does not know that cell: the matrix of the release has no such \
+                 format and modality",
+                conformance.key
+            )
+        });
+        let release = cell(format, mode);
+        for case in &conformance.cases {
+            let declared = release.cases.iter().find(|declared| {
+                declared.suite == case.suite
+                    && declared.case == case.case
+                    && declared.client == case.client
+                    && declared.modality == case.modality
+            });
+            let declared = declared.unwrap_or_else(|| {
+                panic!(
+                    "the fixture names the case {}::{} with the client {} and the \
+                     modality {} for the cell {}, and the release does not declare \
+                     it: the release declares {:?}",
+                    case.suite,
+                    case.case,
+                    case.client,
+                    case.modality,
+                    conformance.key,
+                    release.cases
+                )
+            });
+            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests")
+                .join(format!("{}.rs", declared.suite));
+            let content = std::fs::read_to_string(&path).unwrap_or_else(|error| {
+                panic!(
+                    "the suite {} of the case {}::{} is not there ({path:?}): {error}",
+                    declared.suite, case.suite, case.case
+                )
+            });
+            verify_case(&release, declared, &content).unwrap_or_else(|mismatch| {
+                panic!(
+                    "the release refuses the case {}::{} the fixture names for the \
+                     cell {}: {mismatch}",
+                    declared.suite, declared.case, conformance.key
+                )
+            });
+        }
+    }
+}
+
+/// The conformance mock of the fixture names only cells the release
+/// serves.
+///
+/// A conformance is evidence of a served cell: a cell the release
+/// refuses has no evidence to give, and a cell that is not in the
+/// matrix of the release is not a cell at all.
+#[test]
+fn the_conformance_mock_names_only_the_cells_the_release_serves() {
+    let fixture = the_fixture();
+    let conformances = the_conformance_entries(&fixture);
+    let served = the_cells_the_release_serves();
+
+    for conformance in &conformances {
+        assert!(
+            served.contains(&conformance.key),
+            "the fixture declares a conformance for the cell {}, and the release does \
+             not serve that cell: the evidence of a refused cell is evidence of \
+             nothing",
+            conformance.key
+        );
+    }
+}
+
+/// The conformance mock of the fixture accredits every cell the way the
+/// release accredits it.
+///
+/// A cell is shown as verified only when the release accredits it with
+/// a native client: a cell the release accredits by the protocol alone
+/// is never verified in the fixture. The status of the mock says
+/// `verified` if and only if the cell is verified and `unverified`
+/// otherwise, and a cell that is not verified says why.
+///
+/// This is a rule about what the fixture may show, and it is stricter
+/// than the answer of the API: `hodei_catalog::conformance::verify_cell`
+/// verifies any served cell whose every case has a `PASS` on the build,
+/// whatever client the cases drive, so a deployment that carries such a
+/// report does answer `verified` for a cell accredited by the protocol
+/// alone. The fixture is held to the narrower rule.
+#[test]
+fn the_conformance_mock_accredits_every_cell_the_way_the_release_accredits_it() {
+    let fixture = the_fixture();
+    let conformances = the_conformance_entries(&fixture);
+
+    for conformance in &conformances {
+        let (format, mode) = the_cell_of_when_known(&conformance.key).unwrap_or_else(|| {
+            panic!(
+                "the fixture declares a conformance for the cell {}, and the release \
+                 does not know that cell: the matrix of the release has no such \
+                 format and modality",
+                conformance.key
+            )
+        });
+        let release = cell(format, mode);
+        let key = &conformance.key;
+        let verified = conformance.verified.unwrap_or_else(|| {
+            panic!("the fixture does not say whether the cell {key} is verified")
+        });
+        let status = conformance
+            .status
+            .as_deref()
+            .unwrap_or_else(|| panic!("the fixture does not say the status of the cell {key}"));
+
+        assert_eq!(
+            status,
+            if verified { "verified" } else { "unverified" },
+            "the fixture says the status {status:?} for the cell {key} and says the \
+             cell is verified ({verified}): the status is \"verified\" if and only if \
+             the cell is verified, and \"unverified\" otherwise"
+        );
+
+        if verified {
+            assert_eq!(
+                release.status,
+                Accreditation::NativeClient,
+                "the fixture shows the cell {key} as verified, and the release accredits \
+                 that cell as {}: only a cell the release accredits with a native client \
+                 is shown as verified",
+                release.status.wire_str()
+            );
+        } else {
+            let reason = conformance.reason.as_deref().unwrap_or_default();
+            assert!(
+                !reason.trim().is_empty(),
+                "the fixture says the cell {key} is not verified without saying why"
+            );
+        }
     }
 }
