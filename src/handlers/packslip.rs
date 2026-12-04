@@ -668,14 +668,35 @@ async fn the_withdrawals(
             continue;
         }
         let bytes = store.get(&asset.digest).await.map_err(|error| {
-            tracing::error!(target: "hodei_artifacts::packslip", %error, "a withdrawal is unreadable");
+            tracing::error!(
+                target: "hodei_artifacts::packslip",
+                %error,
+                path = %asset.asset_path,
+                digest = %asset.digest.value,
+                "a withdrawal is unreadable"
+            );
             RawApiError::Unavailable
         })?;
-        let reason = std::str::from_utf8(&bytes).map_err(|_| RawApiError::Unavailable)?;
+        let reason = std::str::from_utf8(&bytes).map_err(|error| {
+            tracing::error!(
+                target: "hodei_artifacts::packslip",
+                %error,
+                path = %asset.asset_path,
+                digest = %asset.digest.value,
+                "a withdrawal is not valid UTF-8"
+            );
+            RawApiError::Unavailable
+        })?;
         if reason
             .chars()
             .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         {
+            tracing::error!(
+                target: "hodei_artifacts::packslip",
+                path = %asset.asset_path,
+                digest = %asset.digest.value,
+                "a withdrawal carries characters that are not allowed"
+            );
             return Err(RawApiError::Unavailable);
         }
         withdrawals.push((
@@ -723,12 +744,28 @@ async fn the_sequence(
         // The content of the file is read as well: a sequence whose bytes
         // are gone is not a published sequence.
         store.get(&asset.digest).await.map_err(|error| {
-            tracing::error!(target: "hodei_artifacts::packslip", %error, "a sequence is unreadable");
+            tracing::error!(
+                target: "hodei_artifacts::packslip",
+                %error,
+                path = %asset.asset_path,
+                digest = %asset.digest.value,
+                "a sequence is unreadable"
+            );
             RawApiError::Unavailable
         })?;
         current = Some(current.map_or(sequence, |known: u64| known.max(sequence)));
     }
-    current.ok_or(RawApiError::Unavailable)
+    match current {
+        Some(sequence) => Ok(sequence),
+        None => {
+            tracing::error!(
+                target: "hodei_artifacts::packslip",
+                directory = %directory,
+                "no sequence is published for the project: the list is refused"
+            );
+            Err(RawApiError::Unavailable)
+        }
+    }
 }
 
 /// The timestamp of the profile: RFC 3339, in UTC.
