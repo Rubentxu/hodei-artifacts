@@ -1409,6 +1409,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/McpPing'
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
+      security: []
   /v0.1/version:
     get:
       tags:
@@ -1424,6 +1427,9 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/McpVersion'
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
+      security: []
   /v0.1/servers:
     get:
       tags:
@@ -1486,10 +1492,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/McpServerList'
+        '400':
+          description: |
+            Un filtro no vale: el `limit` no es un número entre 1 y 100, el `cursor` no es un cursor de este registro, el `updated_since` no es un momento RFC 3339, o el `include_deleted` no es un booleano.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '422':
+          description: |
+            La búsqueda es demasiado corta: el upstream también rechaza con un `422` una búsqueda de menos de tres caracteres, antes de mirar nada.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
       security:
         - BearerAuth: []
   /v0.1/servers/{serverName}/versions:
@@ -1499,7 +1519,7 @@ paths:
       operationId: mcpListServerVersions
       summary: Las versiones de un servidor
       description: |
-        Las versiones publicadas del servidor, de la más reciente a la más antigua. La versión `latest` de una respuesta de detalle es la que se publicó por última vez.
+        Las versiones publicadas del servidor, de la más reciente a la más antigua. La versión `latest` de una respuesta de detalle es la que elige la regla del upstream (dos versiones semánticas se comparan como semánticas, una versión semántica gana siempre a una que no lo es, y dos que no lo son se ordenan por la fecha de publicación), y puede no ser la primera de la lista.
       parameters:
         - name: serverName
           in: path
@@ -1521,6 +1541,13 @@ paths:
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
+        '404':
+          description: |
+            El servidor no existe. El upstream responde lo mismo con `404 "Server not found"`, para que un cliente del contrato distinga "no existe" de "no tiene versiones".
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
       security:
         - BearerAuth: []
   /v0.1/servers/{serverName}/versions/{version}:
@@ -1530,7 +1557,7 @@ paths:
       operationId: mcpGetServerVersion
       summary: Una versión de un servidor
       description: |
-        El descriptor de una versión del servidor. La versión `latest` es la que se publicó por última vez.
+        El descriptor de una versión del servidor. La versión `latest` es la que elige la regla del upstream: dos versiones semánticas se comparan como semánticas, una versión semántica gana siempre a una que no lo es, y dos que no lo son se ordenan por la fecha de publicación.
       parameters:
         - name: serverName
           in: path
@@ -1560,7 +1587,12 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
-          $ref: '#/components/responses/NotFound'
+          description: |
+            El servidor o la versión no existen. El upstream responde las dos cosas con `404 "Server not found"`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
       security:
         - BearerAuth: []
   /v0.1/validate:
@@ -1589,6 +1621,148 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+      security:
+        - BearerAuth: []
+  /api/v1/mcp/servers/{name}/versions/{version}:
+    put:
+      tags:
+        - mcp
+      operationId: mcpPublishServerVersion
+      summary: Publicar una versión de un descriptor MCP
+      description: |
+        La publicación de una versión de un servidor: el documento se valida contra el schema fijo del contrato y contra el **perfil cerrado** del registro, los paquetes que apunta tienen que estar realmente ahí, y lo que se guarda es el documento que compone el registro (nunca los bytes del publicador).
+        El perfil es cerrado: el documento lleva el nombre y la versión (que tienen que ser los del camino), la descripción que compone el registro (que se puede omitir, y si se envía tiene que ser exactamente la compuesta), la dirección del proyecto si la hay, y las ranuras de referencia (los paquetes y los remotos). Cualquier otra propiedad se rechaza con `422` **antes de escribir nada**.
+        La publicación es inmutable: republicar la misma versión con el mismo documento es la misma publicación (`201`), y republicarla con otro documento es un `409`.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: 'El nombre del servidor: un namespace y un nombre, con la barra codificada.'
+          schema:
+            type: string
+          example: acme%2Fweather
+        - name: version
+          in: path
+          required: true
+          description: La versión del servidor; una versión, no un rango.
+          schema:
+            type: string
+          example: 1.0.0
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/McpPublicationRequest'
+      responses:
+        '201':
+          description: |
+            El descriptor está publicado. La respuesta lleva el documento que compone el registro, su digest, el momento de la publicación y el veredicto sobre lo que el descriptor apunta.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpPublishedDescriptor'
+        '400':
+          description: |
+            El camino o el documento no valen: el nombre no es un nombre de servidor, la versión no es una versión, el cuerpo no es un documento JSON, o el nombre o la versión del documento no son los del camino.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '401':
+          description: La petición no lleva credencial.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '403':
+          description: |
+            El permiso no está concedido, o el namespace del descriptor no es el de la cuenta que publica.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '409':
+          description: Esa versión ya está publicada con otro documento.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '422':
+          description: |
+            El documento no encaja: no cabe en el perfil cerrado del registro, no es un `server.json` del contrato, o un paquete que apunta no existe o su digest no es el que declara.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '503':
+          description: El catálogo o el almacén de contenido no están disponibles.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+      security:
+        - BearerAuth: []
+    get:
+      tags:
+        - mcp
+      operationId: mcpDescribeServerVersion
+      summary: La resolución de un descriptor MCP
+      description: |
+        La vista de Hodei de un descriptor: el documento que compone el registro, el digest que tiene y **el veredicto del registro sobre lo que el descriptor apunta**.
+        Es la respuesta que dice **dónde** están de verdad los paquetes: los que aloja este despliegue se nombran con el repositorio que los guarda y con su digest, y los que viven en otro sitio se dicen que viven en otro sitio. La versión `latest` es la que elige la regla del upstream (dos versiones semánticas se comparan como semánticas, una versión semántica gana siempre a una que no lo es, y dos que no lo son se ordenan por la fecha de publicación).
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: 'El nombre del servidor: un namespace y un nombre, con la barra codificada.'
+          schema:
+            type: string
+          example: acme%2Fweather
+        - name: version
+          in: path
+          required: true
+          description: La versión del servidor, o `latest`.
+          schema:
+            type: string
+          example: 1.0.0
+      responses:
+        '200':
+          description: El descriptor, con el veredicto sobre lo que apunta.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpPublishedDescriptor'
+        '400':
+          description: El nombre del camino no es un nombre de servidor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '401':
+          description: La petición no lleva credencial.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '403':
+          description: El permiso de leer el registro de la cuenta no está concedido.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '404':
+          description: No hay ningún descriptor con ese nombre y esa versión.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '503':
+          description: El catálogo o el almacén de contenido no están disponibles.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
       security:
         - BearerAuth: []
 components:
@@ -2434,6 +2608,57 @@ components:
           description: Detalle operativo por modalidad (dialecto, declarable, servida y acreditación).
           items:
             $ref: '#/components/schemas/ModeCapability'
+    ProfileCapability:
+      type: object
+      description: |
+        Un perfil del despliegue: una capacidad que no es un formato físico, sino algo que el despliegue publica **sobre** los formatos. El subregistro de descriptores MCP es uno de ellos.
+      required:
+        - name
+        - kind
+        - dialect
+        - served
+        - accreditation
+        - accredited_with_native_client
+        - requires
+        - note
+      properties:
+        name:
+          type: string
+          description: El nombre del perfil.
+          example: mcp-descriptor-registry
+        kind:
+          type: string
+          description: Qué es el perfil.
+          example: descriptor_registry
+        dialect:
+          type: string
+          description: El dialecto que habla el perfil.
+          example: mcp-registry-v0.1
+        served:
+          type: boolean
+          description: Si este despliegue sirve el perfil.
+        accreditation:
+          type: string
+          description: Nivel de acreditación de conformidad del perfil.
+          enum:
+            - native_client
+            - protocol_only
+            - not_supported
+        accredited_with_native_client:
+          type: boolean
+          description: Si existe al menos una suite de conformidad con cliente nativo real.
+        requires:
+          type: array
+          description: |
+            Capacidades de despliegue de las que depende el perfil. Son las mismas que deciden su `served`: un `requires` que dijera una cosa y un `served` que decidiera con otra sería un contrato que miente sobre sí mismo.
+          items:
+            type: string
+        unavailable_reason:
+          type: string
+          description: Motivo explícito cuando el perfil no está disponible en este despliegue.
+        note:
+          type: string
+          description: Qué hace el perfil y qué no.
     DeploymentFeatureCapability:
       type: object
       required:
@@ -2458,6 +2683,7 @@ components:
         - signed_urls
         - trusted_publishers
         - investigations
+        - mcp_registry
       properties:
         repository_creation:
           $ref: '#/components/schemas/DeploymentFeatureCapability'
@@ -2479,6 +2705,8 @@ components:
           $ref: '#/components/schemas/DeploymentFeatureCapability'
         investigations:
           $ref: '#/components/schemas/DeploymentFeatureCapability'
+        mcp_registry:
+          $ref: '#/components/schemas/DeploymentFeatureCapability'
     Capabilities:
       type: object
       required:
@@ -2497,6 +2725,12 @@ components:
             Matriz completa del vocabulario del catálogo, incluidos los formatos no servidos (`helm`, `hf`), con su estado explícito declarable, servido y de acreditación.
           items:
             $ref: '#/components/schemas/FormatCapability'
+        profiles:
+          type: array
+          description: |
+            Los perfiles del despliegue: las capacidades que no son formatos físicos. Van aparte de la matriz de formatos, porque un perfil no es un repositorio que se pueda crear.
+          items:
+            $ref: '#/components/schemas/ProfileCapability'
         deployment:
           $ref: '#/components/schemas/DeploymentCapabilities'
         public_base_url:
@@ -3228,6 +3462,41 @@ components:
           type: string
           description: La dirección del remoto.
           example: https://weather.example.com/mcp
+    McpDescriptor:
+      type: object
+      description: |
+        El documento `server.json` del contrato v0.1, tal y como lo compone el registro. En este registro el perfil de publicación es cerrado: el documento lleva el nombre, la versión, la descripción que compone el registro, la dirección del proyecto si la hay, y las ranuras de referencia (los paquetes y los remotos).
+      properties:
+        $schema:
+          type: string
+          description: El esquema del contrato con el que se valida.
+          example: https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json
+        name:
+          type: string
+          description: 'El nombre del servidor: un namespace y un nombre.'
+          example: acme/weather
+        version:
+          type: string
+          description: La versión del servidor; una versión, no un rango.
+          example: 1.0.0
+        description:
+          type: string
+          description: La descripción, que compone el registro.
+          example: MCP server acme/weather, published in this registry.
+        websiteUrl:
+          type: string
+          description: La dirección del proyecto, si la hay.
+          example: https://weather.example.com
+        packages:
+          type: array
+          description: Los paquetes desde los que se puede instalar el servidor.
+          items:
+            $ref: '#/components/schemas/McpPackage'
+        remotes:
+          type: array
+          description: Los remotos que sirve el servidor.
+          items:
+            $ref: '#/components/schemas/McpRemote'
     McpServerDetail:
       type: object
       description: Un descriptor con los metadatos del registro.
@@ -3235,40 +3504,7 @@ components:
         - server
       properties:
         server:
-          type: object
-          description: |
-            El documento `server.json` del contrato v0.1, tal y como lo compone el registro. En este registro el perfil de publicación es cerrado: el documento lleva el nombre, la versión, la descripción que compone el registro, la dirección del proyecto si la hay, y las ranuras de referencia (los paquetes y los remotos).
-          properties:
-            $schema:
-              type: string
-              description: El esquema del contrato con el que se valida.
-              example: https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json
-            name:
-              type: string
-              description: 'El nombre del servidor: un namespace y un nombre.'
-              example: acme/weather
-            version:
-              type: string
-              description: La versión del servidor; una versión, no un rango.
-              example: 1.0.0
-            description:
-              type: string
-              description: La descripción, que compone el registro.
-              example: MCP server acme/weather, published in this registry.
-            websiteUrl:
-              type: string
-              description: La dirección del proyecto, si la hay.
-              example: https://weather.example.com
-            packages:
-              type: array
-              description: Los paquetes desde los que se puede instalar el servidor.
-              items:
-                $ref: '#/components/schemas/McpPackage'
-            remotes:
-              type: array
-              description: Los remotos que sirve el servidor.
-              items:
-                $ref: '#/components/schemas/McpRemote'
+          $ref: '#/components/schemas/McpDescriptor'
         _meta:
           type: object
           description: Los metadatos del registro, con la clave del upstream.
@@ -3364,10 +3600,42 @@ components:
           type: string
           description: La regla que lo rechazó.
           example: version-looks-like-range
+    McpProblem:
+      type: object
+      description: |
+        La forma del rechazo de la superficie: un **problem** con un título, un estado y un detalle, y los problemas individuales del documento cuando el rechazo es sobre el documento.
+      required:
+        - type
+        - title
+        - status
+        - detail
+      properties:
+        type:
+          type: string
+          description: El tipo del problema.
+          example: about:blank
+        title:
+          type: string
+          description: El título del problema.
+          example: Unprocessable Entity
+        status:
+          type: integer
+          description: El estado HTTP del rechazo.
+          example: 422
+        detail:
+          type: string
+          description: Qué está mal, en palabras.
+          example: the document does not fit the closed publication profile of this registry
+        errors:
+          type: array
+          description: Los problemas del documento, cuando los hay.
+          items:
+            $ref: '#/components/schemas/McpValidationIssue'
     McpValidationResult:
       type: object
       description: |
-        El veredicto de la validación. Son **dos** veredictos porque son dos preguntas: `valid` dice si el documento es un `server.json` del contrato (la semántica del contrato) y `publishable` si este registro lo publicaría (el perfil cerrado, que es más estricto).
+        El veredicto de la validación. Son **dos** veredictos porque son dos preguntas: `valid` dice si el documento es un `server.json` del contrato (el veredicto del contrato: el esquema y sus reglas semánticas) y `publishable` si el documento encaja en el perfil cerrado de este registro (que es más estricto).
+        `publishable` no es una promesa de que la publicación vaya a salir: el veredicto no ve el camino de la publicación, ni el namespace de la cuenta que publica, ni si los paquetes que el descriptor apunta existen de verdad o su digest cuadra.
       required:
         - valid
         - issues
@@ -3385,10 +3653,169 @@ components:
             $ref: '#/components/schemas/McpValidationIssue'
         publishable:
           type: boolean
-          description: Si este registro lo publicaría.
+          description: Si el documento encaja en el perfil cerrado de este registro.
           example: false
         profile_issues:
           type: array
           description: Los problemas del perfil cerrado de este registro.
           items:
             $ref: '#/components/schemas/McpValidationIssue'
+    McpPackageResolution:
+      type: object
+      description: |
+        El veredicto sobre un paquete: si lo aloja este despliegue (y con qué digest) o si es una referencia a otro registro.
+      required:
+        - registry_type
+        - identifier
+        - hosting
+        - digest_verified
+      properties:
+        registry_type:
+          type: string
+          description: El tipo de registro del que viene el paquete.
+          example: npm
+        identifier:
+          type: string
+          description: El nombre del paquete.
+          example: weather-mcp
+        version:
+          type: string
+          nullable: true
+          description: La versión que declara el descriptor, si la declara.
+          example: 1.0.0
+        file_sha256:
+          type: string
+          nullable: true
+          description: El digest que declara el descriptor, si lo declara.
+          example: 4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c
+        hosting:
+          description: |
+            Dónde vive el paquete: `external` cuando es una referencia a otro registro, y `hosted` con el repositorio y el digest cuando lo aloja este despliegue.
+          type: object
+          required:
+            - kind
+          properties:
+            kind:
+              type: string
+              enum:
+                - hosted
+                - external
+              description: Si lo aloja este despliegue o si es una referencia.
+              example: hosted
+            repository:
+              type: string
+              description: El repositorio de la cuenta que lo guarda (con `hosted`).
+              example: npm-hosted
+            digest:
+              type: string
+              description: El digest del artefacto en el catálogo (con `hosted`).
+        digest_verified:
+          type: boolean
+          description: |
+            Si el digest del artefacto se comprobó contra el digest que declara el descriptor.
+          example: true
+    McpRemoteResolution:
+      type: object
+      description: |
+        El veredicto sobre un remoto: un punto HTTP que sirve otro, nunca un artefacto de este despliegue.
+      required:
+        - url
+        - kind
+      properties:
+        url:
+          type: string
+          description: La dirección del remoto.
+          example: https://weather.example.com/mcp
+        transport:
+          type: string
+          nullable: true
+          description: El transporte del remoto, si lo declara.
+          example: streamable-http
+        kind:
+          type: string
+          description: Qué es el remoto.
+          example: remote_http
+    McpResolution:
+      type: object
+      description: |
+        El veredicto del registro sobre lo que el descriptor apunta: los paquetes, uno a uno, y los remotos.
+      required:
+        - packages
+        - remotes
+      properties:
+        packages:
+          type: array
+          description: El veredicto sobre cada paquete.
+          items:
+            $ref: '#/components/schemas/McpPackageResolution'
+        remotes:
+          type: array
+          description: El veredicto sobre cada remoto.
+          items:
+            $ref: '#/components/schemas/McpRemoteResolution'
+    McpPublishedDescriptor:
+      type: object
+      description: |
+        El descriptor publicado: el documento que **compuso** el registro (no los bytes del publicador), su digest, el momento de la publicación y el veredicto del registro sobre lo que el descriptor apunta.
+      required:
+        - server
+        - digest
+        - size_bytes
+        - published_at
+        - resolution
+      properties:
+        server:
+          $ref: '#/components/schemas/McpDescriptor'
+        digest:
+          type: string
+          description: El digest del contenido que se ha almacenado.
+          example: 4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c
+        size_bytes:
+          type: integer
+          description: Los bytes del documento almacenado.
+          example: 243
+        published_at:
+          type: string
+          format: date-time
+          description: El momento de la publicación.
+        resolution:
+          $ref: '#/components/schemas/McpResolution'
+    McpPublicationRequest:
+      type: object
+      description: |
+        El documento que se publica. El perfil de publicación es **cerrado**: el documento lleva el nombre y la versión (que tienen que ser los del camino), la descripción que compone el registro (que se puede omitir, y si se envía tiene que ser exactamente la compuesta), la dirección del proyecto si la hay, y las ranuras de referencia (los paquetes y los remotos). Cualquier otra propiedad se rechaza con `422` antes de escribir nada.
+      required:
+        - name
+        - version
+      properties:
+        $schema:
+          type: string
+          description: El esquema del contrato con el que se valida.
+          example: https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json
+        name:
+          type: string
+          description: 'El nombre del servidor: un namespace y un nombre. Su namespace es el de la cuenta que publica.'
+          example: acme/weather
+        version:
+          type: string
+          description: La versión del servidor; una versión, no un rango.
+          example: 1.0.0
+        description:
+          type: string
+          description: |
+            La descripción que compone el registro. Se puede omitir, y si se envía tiene que ser exactamente la que compone el registro.
+          example: MCP server acme/weather, published in this registry.
+        websiteUrl:
+          type: string
+          description: La dirección del proyecto, si la hay.
+          example: https://weather.example.com
+        packages:
+          type: array
+          description: Los paquetes desde los que se puede instalar el servidor.
+          items:
+            $ref: '#/components/schemas/McpPackage'
+        remotes:
+          type: array
+          description: Los remotos que sirve el servidor.
+          items:
+            $ref: '#/components/schemas/McpRemote'

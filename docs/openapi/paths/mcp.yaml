@@ -31,6 +31,12 @@ mcpPing:
         content:
           application/json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpPing' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
+    # El latido no necesita credencial: el registro contesta sin saber
+    # quién pregunta. El contrato lo dice, porque el contrato declara
+    # una credencial por omisión.
+    security: []
 mcpVersion:
   get:
     tags: [mcp]
@@ -45,6 +51,10 @@ mcpVersion:
         content:
           application/json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpVersion' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
+    # Como el latido, la versión no necesita credencial.
+    security: []
 mcpServers:
   get:
     tags: [mcp]
@@ -100,8 +110,24 @@ mcpServers:
         content:
           application/json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpServerList' }
+      '400':
+        description: >
+          Un filtro no vale: el `limit` no es un número entre 1 y 100, el
+          `cursor` no es un cursor de este registro, el `updated_since` no
+          es un momento RFC 3339, o el `include_deleted` no es un booleano.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '401': { $ref: '../components/responses.yaml#/Unauthorized' }
       '403': { $ref: '../components/responses.yaml#/Forbidden' }
+      '422':
+        description: >
+          La búsqueda es demasiado corta: el upstream también rechaza con
+          un `422` una búsqueda de menos de tres caracteres, antes de
+          mirar nada.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
     security:
       - BearerAuth: []
 mcpServerVersions:
@@ -112,7 +138,10 @@ mcpServerVersions:
     description: >
       Las versiones publicadas del servidor, de la más reciente a la más
       antigua. La versión `latest` de una respuesta de detalle es la que
-      se publicó por última vez.
+      elige la regla del upstream (dos versiones semánticas se comparan
+      como semánticas, una versión semántica gana siempre a una que no lo
+      es, y dos que no lo son se ordenan por la fecha de publicación), y
+      puede no ser la primera de la lista.
     parameters:
       - name: serverName
         in: path
@@ -129,6 +158,14 @@ mcpServerVersions:
       '400': { $ref: '../components/responses.yaml#/BadRequest' }
       '401': { $ref: '../components/responses.yaml#/Unauthorized' }
       '403': { $ref: '../components/responses.yaml#/Forbidden' }
+      '404':
+        description: >
+          El servidor no existe. El upstream responde lo mismo con
+          `404 "Server not found"`, para que un cliente del contrato
+          distinga "no existe" de "no tiene versiones".
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
     security:
       - BearerAuth: []
 mcpServerVersion:
@@ -138,7 +175,10 @@ mcpServerVersion:
     summary: Una versión de un servidor
     description: >
       El descriptor de una versión del servidor. La versión `latest` es la
-      que se publicó por última vez.
+      que elige la regla del upstream: dos versiones semánticas se
+      comparan como semánticas, una versión semántica gana siempre a una
+      que no lo es, y dos que no lo son se ordenan por la fecha de
+      publicación.
     parameters:
       - name: serverName
         in: path
@@ -161,7 +201,13 @@ mcpServerVersion:
       '400': { $ref: '../components/responses.yaml#/BadRequest' }
       '401': { $ref: '../components/responses.yaml#/Unauthorized' }
       '403': { $ref: '../components/responses.yaml#/Forbidden' }
-      '404': { $ref: '../components/responses.yaml#/NotFound' }
+      '404':
+        description: >
+          El servidor o la versión no existen. El upstream responde las dos
+          cosas con `404 "Server not found"`.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
     security:
       - BearerAuth: []
 mcpValidate:

@@ -57,3 +57,8 @@
 /v0.1/servers/{serverName}/versions: { $ref: './mcp.yaml#/mcpServerVersions' }
 /v0.1/servers/{serverName}/versions/{version}: { $ref: './mcp.yaml#/mcpServerVersion' }
 /v0.1/validate: { $ref: './mcp.yaml#/mcpValidate' }
+
+# Y la superficie administrativa del mismo subregistro, en el mismo
+# camino: la publicación de un descriptor (PUT) y la lectura que dice
+# dónde están de verdad los paquetes que el descriptor apunta (GET).
+/api/v1/mcp/servers/{name}/versions/{version}: { $ref: './mcp-admin.yaml#/mcpServerVersion' }

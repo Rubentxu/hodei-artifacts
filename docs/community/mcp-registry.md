@@ -6,14 +6,21 @@ Hodei ofrece un subregistro privado de descriptores `server.json` basado en el c
 
 La API implementa las rutas de lectura/listado, detalle y versiones del contrato v0.1, con filtros y paginación, además de `POST /v0.1/validate` para validar un descriptor. La publicación es administrativa y está protegida por autenticación y autorización Cedar. El namespace del descriptor queda asociado a la cuenta que lo publica; no debe interpretarse como una identidad autenticada por el publisher oficial de MCP.
 
-`POST /v0.1/validate` devuelve **dos** veredictos, porque son dos preguntas distintas: `valid` dice si el documento es un `server.json` del contrato upstream (el veredicto del contrato: el esquema y sus reglas semánticas), y `publishable` dice si este registro lo aceptaría, que es una cosa más estricta (el perfil cerrado de la sección siguiente).
+`POST /v0.1/validate` devuelve **dos** veredictos, porque son dos preguntas distintas: `valid` dice si el documento es un `server.json` del contrato upstream (el veredicto del contrato: el esquema y sus reglas semánticas), y `publishable` dice si el documento encaja en el **perfil cerrado** de este registro, que es una cosa más estricta (la sección siguiente). `publishable` no es una promesa de que la publicación vaya a salir: el veredicto no ve el camino de la publicación, ni el namespace de la cuenta que publica, ni si los paquetes que el descriptor apunta existen de verdad o su digest cuadra.
 
 ### Divergencias respecto al upstream, declaradas
 
 - **La validación exige credencial.** El upstream expone `POST /v0.1/validate` sin autenticación; aquí la superficie entera está autenticada, porque un registro privado que valida documentos de cualquiera es un registro que publica reglas de otro. **Consecuencia práctica:** `mcp-publisher validate` no puede usar esta ruta tal cual: necesita un token de portador, y la ruta no acepta el flujo de autenticación del CLI del upstream.
 - **El contrato no cierra la raíz.** El `valid` de aquí es el veredicto del contrato upstream —el esquema y sus reglas semánticas—, y el esquema del contrato deja la raíz abierta: el `ServerDetail` del OpenAPI del upstream no declara `additionalProperties: false`, así que un publicador del upstream puede llevar sus propias anotaciones. La raíz la cierra el **perfil cerrado** de la publicación, y por eso un documento con una propiedad desconocida sale con `valid: true` y `publishable: false`.
 - **`include_deleted` no hace nada.** El registro no borra: un descriptor publicado lo está para siempre, y la superficie raw tampoco puede borrar en el repositorio de los descriptores (es una clave reservada). La bandera se parsea (un valor que no es booleano es un `400`) para no rechazar al cliente del contrato, y no cambia la respuesta.
-- **El orden de las versiones.** El listado se ordena por nombre y luego por versión **como texto**, en ascendente: es lo que hace el upstream, y por eso `1.10.0` va antes que `1.2.0` y el primer resultado de un servidor no es necesariamente su última versión. El detalle de las versiones de un servidor (`GET /v0.1/servers/{name}/versions`) sí se ordena por **fecha de publicación, de la más reciente a la más antigua**, como lo hace el upstream. Aquí la fecha de publicación es el `updated_at` del activo del catálogo, y es el mismo instante que la publicación porque un descriptor publicado es **inmutable**: republicar la misma versión con otro documento es un `409`, y republicarla con el mismo documento no es una publicación nueva (no se escribe nada y el instante no se mueve). Por eso las versiones no se comparan como texto: `10.0.0` no es más antigua que `2.0.0`, se publicó después.
+- **El orden y la `latest` son dos cosas.** El listado se ordena por nombre y luego por versión **como texto**, en ascendente: es lo que hace el upstream, y por eso `1.10.0` va antes que `1.2.0` y el primer resultado de un servidor no es necesariamente su última versión. El detalle de las versiones de un servidor (`GET /v0.1/servers/{name}/versions`) sí se ordena por **fecha de publicación, de la más reciente a la más antigua**, como lo hace el upstream. Aquí la fecha de publicación es el `updated_at` del activo del catálogo, y es el mismo instante que la publicación porque un descriptor publicado es **inmutable**: republicar la misma versión con otro documento es un `409`, y republicarla con el mismo documento no es una publicación nueva (no se escribe nada y el instante no se mueve). Por eso las versiones no se comparan como texto: `10.0.0` no es más antigua que `2.0.0`, se publicó después.
+- **La `latest` se elige con la regla del upstream, que no es la de la fecha.** Dos versiones semánticas se comparan como semánticas; una versión semántica **gana siempre** a una que no lo es; y dos versiones que no son semánticas se ordenan por la fecha de publicación. Una versión semántica son tres partes (`mayor.menor.parche`), con un prefijo `v` opcional y un prerelease y un build opcionales. Por eso la `latest` **puede no ser la primera de la lista**: con `2.0.0` publicado antes que `1.0.0`, la lista empieza por `1.0.0` y la `latest` es `2.0.0`. Los tres puntos del dialecto que hablan de la última versión (el filtro `version=latest`, el detalle de `latest` y la marca `isLatest` del `_meta`) dicen lo mismo, porque salen de la misma regla.
+
+### Los errores de la lectura
+
+Un servidor que no existe es un `404` con el detalle `Server not found`, como en el upstream: un cliente del contrato tiene que poder distinguir «no existe» de «no tiene versiones». El listado de **todos** los servidores no es un `404`: un registro sin servidores responde una página vacía. Y una versión que no existe es el mismo `404` con el mismo detalle, porque el upstream responde las dos cosas igual.
+
+El listado puede responder además un `400` (un `limit`, un `cursor`, un `updated_since` o un `include_deleted` que no valen) y un `422` (una búsqueda de menos de tres caracteres, que el upstream también rechaza con un `422`).
 
 ### La forma del veredicto
 
@@ -36,7 +43,7 @@ El descriptor se construye desde **valores controlados** (los decide el registro
 | `$schema` | valor controlado | Solo el schema del contrato (`2025-12-11`). |
 | `name` | valor controlado | El nombre del camino de la publicación; su namespace es el de la cuenta. |
 | `version` | valor controlado | La versión del camino; una versión, no un rango. |
-| `description` | valor controlado | La compone el registro a partir del nombre. El publicador no escribe prosa: si la envía tiene que ser exactamente la compuesta, y si la omite la compone el registro. |
+| `description` | valor controlado | La compone el registro a partir del nombre. El publicador no escribe prosa: si la envía tiene que ser exactamente la compuesta, y si la omite la compone el registro. Si el nombre es tan largo que la frase no cabe en los 100 caracteres que admite el contrato, el registro compone la frase con el nombre recortado (y con puntos suspensivos), de modo que un nombre válido nunca es un motivo para rechazar la publicación. |
 | `websiteUrl` | ranura de referencia | Una dirección `http`/`https` sin credenciales, sin consulta y sin fragmento. |
 | `packages` | ranuras de referencia | Cada paquete acepta `registryType`, `identifier`, `version`, `fileSha256`, `registryBaseUrl` y `transport` (solo `type`, y solo `stdio`), con las reglas de la tabla siguiente. |
 | `remotes` | ranuras de referencia | Cada remoto acepta `type` (`streamable-http` o `sse`) y `url`, con las mismas reglas de dirección. |
@@ -84,15 +91,99 @@ Por eso la afirmación «el documento que se almacena es el que compone el regis
 
 ### Subconjunto respecto al contrato upstream v0.1
 
-**La lectura no es un subconjunto**: el listado, el detalle, las versiones, el cursor y los filtros hablan el dialecto v0.1, y un cliente escrito para el contrato encuentra aquí lo que espera. El listado se ordena como el del upstream (por nombre y por versión como texto, en ascendente), el detalle de las versiones se ordena por fecha de publicación de la más reciente a la más antigua, y la versión `latest` es la que se publicó por última vez.
+**La lectura no es un subconjunto**: el listado, el detalle, las versiones, el cursor y los filtros hablan el dialecto v0.1, y un cliente escrito para el contrato encuentra aquí lo que espera. El listado se ordena como el del upstream (por nombre y por versión como texto, en ascendente), el detalle de las versiones se ordena por fecha de publicación de la más reciente a la más antigua, y la `latest` se elige con la regla del upstream (semántica contra semántica, la semántica contra la que no lo es, y la fecha cuando ninguna lo es).
 
 **La publicación sí es un subconjunto**, y se declara: este registro no acepta `title`, `_meta`, `icons`, `repository`, las cabeceras, las variables, los argumentos ni la prosa de la descripción. Un cliente que reenvíe tal cual un `server.json` del contrato upstream con cualquiera de esas propiedades será rechazado con `422` y con el motivo en la respuesta.
+
+## La superficie de publicación
+
+La publicación es **administrativa**: cuelga de `/api/v1` (que es donde el servicio monta la API, y donde cuelgan las demás superficies administrativas del despliegue), la protege la autenticación y la autoriza Cedar, y el namespace del descriptor es el de la cuenta que publica. Las dos rutas están en el contrato público (`docs/openapi/paths/mcp-admin.yaml`).
+
+### El camino
+
+```
+PUT /api/v1/mcp/servers/{name}/versions/{version}
+```
+
+El `{name}` va con la barra codificada (`acme%2Fweather`), como en la superficie de lectura.
+
+### Un ejemplo de petición
+
+El cuerpo es el documento `server.json`. El perfil es cerrado, así que el documento lleva el nombre y la versión (que tienen que ser los del camino), la descripción que compone el registro (que **se puede omitir**, y si se envía tiene que ser exactamente la compuesta), la dirección del proyecto si la hay, y las ranuras de referencia:
+
+```bash
+curl -X PUT "http://127.0.0.1:3000/api/v1/mcp/servers/acme%2Fweather/versions/1.0.0" \
+  -H "authorization: Bearer $TOKEN" \
+  -H 'content-type: application/json' \
+  -d '{
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+        "name": "acme/weather",
+        "version": "1.0.0",
+        "packages": [{
+          "registryType": "npm",
+          "registryBaseUrl": "http://127.0.0.1:3000/npm/npm-hosted",
+          "identifier": "weather-mcp",
+          "version": "1.0.0",
+          "fileSha256": "4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c",
+          "transport": { "type": "stdio" }
+        }]
+      }'
+```
+
+La descripción se puede omitir porque la compone el registro: `MCP server acme/weather, published in this registry.`
+
+### La respuesta
+
+`201 Created` con el **documento que compone el registro** (nunca los bytes del publicador), su digest, el momento de la publicación y el veredicto sobre lo que el descriptor apunta:
+
+```json
+{
+  "server": { "name": "acme/weather", "version": "1.0.0", "...": "..." },
+  "digest": "4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c",
+  "size_bytes": 243,
+  "published_at": "2026-12-05T09:00:00Z",
+  "resolution": {
+    "packages": [{
+      "registry_type": "npm",
+      "identifier": "weather-mcp",
+      "version": "1.0.0",
+      "file_sha256": "4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c",
+      "hosting": { "kind": "hosted", "repository": "npm-hosted", "digest": "4f32..." },
+      "digest_verified": true
+    }],
+    "remotes": []
+  }
+}
+```
+
+### Los errores
+
+| Estado | Cuándo | Qué dice |
+| --- | --- | --- |
+| `400` | El nombre del camino no es un nombre, la versión no es una versión, el cuerpo no es JSON, o el nombre o la versión del documento no son los del camino. | `detail` con el motivo. |
+| `401` | La petición no lleva credencial. | `detail`, y la cabecera `WWW-Authenticate: Bearer`. |
+| `403` | El permiso administrativo no está concedido, o el namespace del descriptor no es el de la cuenta que publica. | `detail` con el motivo. |
+| `409` | Esa versión ya está publicada con **otro** documento. | `detail`: una versión publicada no se reescribe. |
+| `422` | El documento no cabe en el perfil cerrado, no es un `server.json` del contrato, o un paquete que apunta no existe o su digest no es el que declara. | `detail` y `errors[]` con el problema de cada regla que lo rechazó. |
+| `503` | El catálogo o el almacén de contenido no están disponibles. | `detail`. |
+
+Los rechazos son `application/problem+json`: un `type`, un `title`, un `status`, un `detail` y, cuando el rechazo es sobre el documento, los `errors[]` (con `type`, `path`, `message`, `severity` y `reference`).
+
+### La lectura de resolución
+
+```
+GET /api/v1/mcp/servers/{name}/versions/{version}
+```
+
+Es la vista de Hodei de un descriptor: el documento que compone el registro, su digest y **el veredicto del registro sobre lo que el descriptor apunta**. Es la *evidencia de resolución* del AC#3, porque dice **dónde** están de verdad los paquetes: los que aloja este despliegue se nombran con el repositorio que los guarda y con su digest (`"hosting": {"kind": "hosted", ...}`) y con `digest_verified: true`, y los que viven en otro registro se dicen que viven en otro (`"kind": "external"`, `digest_verified: false`). Los remotos son direcciones HTTP que sirve otro: nunca son artefactos de este despliegue.
+
+La versión `latest` de esta lectura es la que elige la regla del upstream, la misma que la superficie de lectura.
 
 ## Namespace
 
 El namespace se deriva del `AccountId` respetando mayúsculas y minúsculas y sustituyendo cada `_` por `.`; los demás caracteres admitidos (los alfanuméricos y el guion) se conservan. Por ejemplo, `Acme`, `acme`, `acme_team` y `acme-team` producen respectivamente `Acme`, `acme`, `acme.team` y `acme-team`. La transformación es reversible porque `.` no es válido en un `AccountId`. Se admiten identificadores de hasta 128 caracteres, incluidos guiones bajos consecutivos (puntos consecutivos en el namespace).
 
-El `AccountId` tiene que caber en esa gramática: el primer carácter alfanumérico y el resto alfanumérico, `_` o `-`. Una cuenta con otro carácter no tiene namespace propio, y su publicación se rechaza con un `403` en vez depublicar en el namespace de otro.
+El `AccountId` tiene que caber en esa gramática: el primer carácter alfanumérico y el resto alfanumérico, `_` o `-`. Una cuenta con otro carácter no tiene namespace propio, y su publicación se rechaza con un `403` en vez de publicar en el namespace de otro.
 
 Esta regla cambió antes de que el registro publicara nada: no hay descriptores publicados con un namespace antiguo, no hay alias ni migración que hacer, y no debe asumirse compatibilidad de lectura o publicación para nombres de una normalización anterior.
 
@@ -146,7 +237,7 @@ HODEI_REQUIRE_IT=1 CARGO_TARGET_DIR=$PWD/target \
 cargo test --test hsp372_mcp_consumer_it -- --test-threads=1 --nocapture
 ```
 
-Los puertos son los del alpha de la corrida que esta en la evidencia; sin `HODEI_GRAPH_IT_ENDPOINT` la prueba se salta a si misma, y con `HODEI_REQUIRE_IT=1` ese salto es un fallo en vez de un verde.
+Los puertos son los del alpha de la corrida que está en la evidencia; sin `HODEI_GRAPH_IT_ENDPOINT` la prueba se salta a sí misma, y con `HODEI_REQUIRE_IT=1` ese salto es un fallo en vez de un verde.
 
 La salida de la última ejecución real está en [`evidence/mcp-registry-consumer-hsp372.txt`](../../evidence/mcp-registry-consumer-hsp372.txt), con el comando, las versiones y el hash que se comprobó.
 

@@ -1,0 +1,169 @@
+# La superficie administrativa del subregistro de descriptores MCP.
+#
+# La lectura es el dialecto del contrato MCP Registry v0.1 (`mcp.yaml`),
+# y la publicación cuelga de `/api/v1`, que es donde el servicio monta la
+# API y donde cuelgan las demás superficies administrativas de este
+# despliegue (`/api/v1/capabilities`, `/api/v1/promotions`,
+# `/api/v1/investigations`).
+#
+# Lo que el contrato y esta superficie **no** comparten, y que se declara
+# aquí y en `docs/community/mcp-registry.md`:
+#
+# - el perfil de publicación es **cerrado**: lo que se publica es lo que
+#   compone el registro, y no se aceptan las propiedades del contrato
+#   que son texto libre del publicador;
+# - la publicación es **administrativa** (Cedar): el namespace del
+#   descriptor es el de la cuenta que publica, y una versión publicada
+#   no se reescribe.
+mcpServerVersion:
+  put:
+    tags: [mcp]
+    operationId: mcpPublishServerVersion
+    summary: Publicar una versión de un descriptor MCP
+    description: >
+      La publicación de una versión de un servidor: el documento se
+      valida contra el schema fijo del contrato y contra el **perfil
+      cerrado** del registro, los paquetes que apunta tienen que estar
+      realmente ahí, y lo que se guarda es el documento que compone el
+      registro (nunca los bytes del publicador).
+
+      El perfil es cerrado: el documento lleva el nombre y la versión
+      (que tienen que ser los del camino), la descripción que compone
+      el registro (que se puede omitir, y si se envía tiene que ser
+      exactamente la compuesta), la dirección del proyecto si la hay, y
+      las ranuras de referencia (los paquetes y los remotos). Cualquier
+      otra propiedad se rechaza con `422` **antes de escribir nada**.
+
+      La publicación es inmutable: republicar la misma versión con el
+      mismo documento es la misma publicación (`201`), y republicarla
+      con otro documento es un `409`.
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: "El nombre del servidor: un namespace y un nombre, con la barra codificada."
+        schema: { type: string }
+        example: 'acme%2Fweather'
+      - name: version
+        in: path
+        required: true
+        description: La versión del servidor; una versión, no un rango.
+        schema: { type: string }
+        example: '1.0.0'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { $ref: '../components/schemas/mcp.yaml#/McpPublicationRequest' }
+    responses:
+      '201':
+        description: >
+          El descriptor está publicado. La respuesta lleva el documento
+          que compone el registro, su digest, el momento de la
+          publicación y el veredicto sobre lo que el descriptor apunta.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpPublishedDescriptor' }
+      '400':
+        description: >
+          El camino o el documento no valen: el nombre no es un nombre de
+          servidor, la versión no es una versión, el cuerpo no es un
+          documento JSON, o el nombre o la versión del documento no son
+          los del camino.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '401':
+        description: La petición no lleva credencial.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '403':
+        description: >
+          El permiso no está concedido, o el namespace del descriptor no
+          es el de la cuenta que publica.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '409':
+        description: Esa versión ya está publicada con otro documento.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '422':
+        description: >
+          El documento no encaja: no cabe en el perfil cerrado del
+          registro, no es un `server.json` del contrato, o un paquete que
+          apunta no existe o su digest no es el que declara.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '503':
+        description: El catálogo o el almacén de contenido no están disponibles.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+    security:
+      - BearerAuth: []
+  get:
+    tags: [mcp]
+    operationId: mcpDescribeServerVersion
+    summary: La resolución de un descriptor MCP
+    description: >
+      La vista de Hodei de un descriptor: el documento que compone el
+      registro, el digest que tiene y **el veredicto del registro sobre
+      lo que el descriptor apunta**.
+
+      Es la respuesta que dice **dónde** están de verdad los paquetes: los
+      que aloja este despliegue se nombran con el repositorio que los
+      guarda y con su digest, y los que viven en otro sitio se dicen que
+      viven en otro sitio. La versión `latest` es la que elige la regla del
+      upstream (dos versiones semánticas se comparan como semánticas, una
+      versión semántica gana siempre a una que no lo es, y dos que no lo
+      son se ordenan por la fecha de publicación).
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: "El nombre del servidor: un namespace y un nombre, con la barra codificada."
+        schema: { type: string }
+        example: 'acme%2Fweather'
+      - name: version
+        in: path
+        required: true
+        description: La versión del servidor, o `latest`.
+        schema: { type: string }
+        example: '1.0.0'
+    responses:
+      '200':
+        description: El descriptor, con el veredicto sobre lo que apunta.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpPublishedDescriptor' }
+      '400':
+        description: El nombre del camino no es un nombre de servidor.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '401':
+        description: La petición no lleva credencial.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '403':
+        description: El permiso de leer el registro de la cuenta no está concedido.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '404':
+        description: No hay ningún descriptor con ese nombre y esa versión.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '503':
+        description: El catálogo o el almacén de contenido no están disponibles.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+    security:
+      - BearerAuth: []
