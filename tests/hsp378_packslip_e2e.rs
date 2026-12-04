@@ -136,6 +136,9 @@ const VENDOR_RELEASE: &str = "2.0.0";
 /// speaks about.
 const TAMPERED_RELEASE: &str = "3.0.0";
 
+/// The prerelease: a version that a consumer skips unless it asks for it.
+const PRERELEASE: &str = "2.0.0-rc.1";
+
 /// The release that a caller publishes in a repository **of its own** with
 /// the same name as the repository of the deployment.
 const CALLER_RELEASE: &str = "9.9.9";
@@ -968,6 +971,22 @@ impl Mise {
     /// permission to read a bundle without transparency-log evidence.
     fn the_config(&self, pubkey: &Path) {
         self.the_config_with(pubkey, &[]);
+    }
+
+    /// The configuration of the client that asks for the **recommended**
+    /// version: the pointer of the list decides what it installs.
+    ///
+    /// A client that pins a version never consults the recommendation, and
+    /// then the recommendation is not what the client resolves.
+    fn the_config_at_latest(&self, pubkey: &Path) {
+        // The age of the release is not what the case measures, and a
+        // release published a moment ago is hidden from a request for the
+        // recommended version: the window is set to zero for the case.
+        let config = format!(
+            "[tools]\n\"packslip:{PROJECT}\" = {{ version = \"latest\", pubkey = \"{}\", allow_unlogged = \"true\", minimum_release_age = \"0\" }}\n",
+            pubkey.display()
+        );
+        std::fs::write(self.root.join("work/mise.toml"), config).expect("the config is written");
     }
 
     /// The configuration of the client in **strict** mode: the pin of the
@@ -2463,6 +2482,150 @@ async fn a_project_without_an_active_version_serves_a_list_without_a_recommendat
     assert!(
         statement["predicate"].get("latest").is_none(),
         "a project without an active version declares no recommendation: the pointer is omitted"
+    );
+
+    // The client, the real one: a list without a pointer is a list the
+    // client accepts, and what it refuses is the withdrawn version, and
+    // not the list.
+    let proxy = Proxy::start(&toolchain, port, &work);
+    let mise = Mise::new(&toolchain, proxy.port, &work);
+    mise.the_config(&toolchain.join("keys/release.pub"));
+    let (ok, text) = mise.run(&["install", "--force"]);
+    assert!(!ok, "every version is withdrawn: nothing installs:\n{text}");
+    assert!(
+        !text.contains("statement is invalid"),
+        "the client accepts a list without a pointer: the refusal is not about the list:\n{text}"
+    );
+    assert!(
+        text.contains("was withdrawn by the vendor"),
+        "the client refuses the withdrawn version, and names why:\n{text}"
+    );
+
+    // And the reference tooling of the profile accepts those bytes: a list
+    // without a pointer is a list the profile admits.
+    let list_file = work.join("list-without-a-pointer.json");
+    std::fs::write(&list_file, &bytes).expect("the list is written");
+    let (verified, report) =
+        the_verification_of(&toolchain, &list_file, &toolchain.join("keys/release.pub"));
+    assert!(
+        verified,
+        "the reference tooling verifies a list without a pointer:\n{report}"
+    );
+    assert!(
+        report.contains("release list"),
+        "the reference tooling reads the list as a list:\n{report}"
+    );
+}
+
+/// A project whose highest active version is a **prerelease** recommends
+/// its highest active stable version.
+///
+/// A consumer skips prereleases unless it asks for them, so a pointer that
+/// names one is a pointer the client does not resolve: the recommendation
+/// the publisher signed would not be the one the client installs. The
+/// prerelease stays in the list, named and marked, and the recommendation
+/// is the stable version.
+///
+/// The case is measured with the client that will be used in production:
+/// the list is served, and the real `mise` installs the stable version
+/// without complaining about a recommendation it did not get.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_prerelease_is_not_recommended_and_the_client_installs_the_stable_version() {
+    let Some(toolchain) = the_laboratory() else {
+        return;
+    };
+    let the_account = the_account();
+    let laboratory = tempfile::tempdir().expect("the laboratory of the run");
+    let (_, manufacturer_public) = the_manufacturer_pair(&toolchain, laboratory.path());
+    let vertical = Vertical::mount(&the_account, &toolchain, &manufacturer_public).await;
+    let port = vertical.serve_over_tcp().await;
+    let work = vertical.tmp.path().join("work");
+    std::fs::create_dir_all(&work).expect("the work directory");
+
+    // The sequence of the list: without it there is no list to serve.
+    let sequence = work.join("sequence-1");
+    std::fs::write(&sequence, b"1\n").unwrap();
+    publish(
+        port,
+        &the_path_of_maintained("sequence", "1"),
+        &sequence,
+        &work,
+    );
+
+    // A stable version, and a prerelease that is higher than it.
+    for version in [OWN_RELEASE, PRERELEASE] {
+        let artifact = the_artifact(
+            &work,
+            version,
+            &format!("#!/bin/sh\necho 'mytool {version} - a release'\n"),
+        );
+        let bundle = the_bundle(
+            &toolchain,
+            &artifact,
+            version,
+            &work,
+            &toolchain.join("keys/release.key"),
+        );
+        publish(
+            port,
+            &the_path(version, &format!("mytool-{version}-linux-x64.tar.gz")),
+            &artifact,
+            &work,
+        );
+        publish(
+            port,
+            &the_path(version, "packslip.sigstore.json"),
+            &bundle,
+            &work,
+        );
+    }
+
+    // The list names both versions, and it recommends the stable one.
+    let publisher = keys::PublicKey::read(&toolchain.join("keys/release.pub").to_string_lossy())
+        .expect("the publisher key is read");
+    let (status, bytes) = fetch(port, "/.well-known/packslip.json", &work);
+    assert_eq!(
+        status,
+        200,
+        "the list of a project with a prerelease is served:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let statement = document::verify(&bytes, &publisher)
+        .expect("the list is signed by the publisher of the deployment");
+    let versions: Vec<&str> = statement["predicate"]["releases"]
+        .as_array()
+        .expect("the list has releases")
+        .iter()
+        .filter_map(|release| release["version"].as_str())
+        .collect();
+    assert_eq!(
+        versions,
+        vec![OWN_RELEASE, PRERELEASE],
+        "the list names the prerelease too: it is a release of the profile"
+    );
+    assert_eq!(
+        statement["predicate"]["latest"].as_str(),
+        Some(OWN_RELEASE),
+        "the recommendation is the stable version: a client skips prereleases unless it asks for \
+         them"
+    );
+
+    // The client of the laboratory installs the stable version, and it does
+    // not complain about a recommendation it did not get. It asks for the
+    // **recommended** version, so the pointer of the list is the one it
+    // resolves.
+    let proxy = Proxy::start(&toolchain, port, &work);
+    let mise = Mise::new(&toolchain, proxy.port, &work);
+    mise.the_config_at_latest(&toolchain.join("keys/release.pub"));
+    let (ok, text) = mise.run(&["install", "--force"]);
+    assert!(ok, "the client installs the stable version:\n{text}");
+    assert!(
+        text.contains(&format!("packslip:mytool.example.com@{OWN_RELEASE}")),
+        "the client installed the stable version:\n{text}"
+    );
+    assert!(
+        !text.contains("skipping recommended"),
+        "the recommendation is one the client resolves, so it does not skip it:\n{text}"
     );
 }
 
