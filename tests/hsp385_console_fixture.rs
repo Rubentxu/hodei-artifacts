@@ -112,6 +112,11 @@
 //! guard refuse what it reads: the declaration has to open a statement
 //! to be one.
 //!
+//! The header of a `for` declares too: `for (const MODES of …)` binds
+//! `MODES` in the body of the loop, and the body would read that
+//! binding and not the one of the module. The guard counts it, because
+//! a shadow that lives there is a shadow the fixture can execute.
+//!
 //! A literal the fixture escapes is read, and read as the value it
 //! spells: a refusal note that says `it isn't` is compared as `it isn't`,
 //! not as `it isn\'t`. An escape the guard does not know is named as
@@ -307,10 +312,18 @@ fn the_keyword_before(text: &str, at: usize) -> Option<usize> {
 ///
 /// A statement opens at the beginning of a line, and the only word that
 /// can come before it is `export`.
+///
+/// The header of a `for` declares too: `for (const MODES of …)` binds
+/// `MODES` in the body of the loop, and the body would read that
+/// binding and not the one of the module. Prettier keeps that shape,
+/// so the guard has to count it.
 fn the_is_at_the_start_of_a_statement(text: &str, at: usize) -> bool {
     let line_start = text[..at].rfind('\n').map(|index| index + 1).unwrap_or(0);
     let before = text[line_start..at].trim();
-    before.is_empty() || before == "export"
+    before.is_empty()
+        || before == "export"
+        || before.ends_with("for (")
+        || before.ends_with("for await (")
 }
 
 /// Whether a character can be part of a name.
