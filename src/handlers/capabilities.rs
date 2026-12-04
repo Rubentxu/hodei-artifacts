@@ -119,10 +119,9 @@ pub struct ProfileCapability {
 /// The profiles of the deployment, apart from the physical formats.
 fn deployment_profiles(wiring: DeploymentWiring) -> Vec<ProfileCapability> {
     let profile = hodei_catalog::mcp::PROFILE;
-    let unavailable_reason = (!wiring.catalog_writer
-        || !wiring.catalog_reader
-        || !wiring.content_store)
-        .then_some("the MCP descriptor registry is not configured in this deployment");
+    let unavailable_reason =
+        (!wiring.catalog_writer || !wiring.catalog_reader || !wiring.content_store)
+            .then_some("the MCP descriptor registry is not configured in this deployment");
     vec![ProfileCapability {
         name: profile.name,
         kind: profile.kind,
@@ -826,7 +825,8 @@ mod tests {
     }
 
     #[test]
-    fn full_deployment_capabilities_match_registry_without_false_promises() {        let caps = capabilities_for_wiring(
+    fn full_deployment_capabilities_match_registry_without_false_promises() {
+        let caps = capabilities_for_wiring(
             full_wiring(),
             Some("https://artifacts.example.com".to_string()),
             None,

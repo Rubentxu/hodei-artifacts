@@ -137,8 +137,7 @@ pub const MAX_DESCRIPTION_LEN: usize = 100;
 pub fn the_description(name: &str) -> String {
     const PREFIX: &str = "MCP server ";
     const SUFFIX: &str = ", published in this registry.";
-    let budget =
-        MAX_DESCRIPTION_LEN - PREFIX.chars().count() - SUFFIX.chars().count();
+    let budget = MAX_DESCRIPTION_LEN - PREFIX.chars().count() - SUFFIX.chars().count();
     if name.chars().count() <= budget {
         return format!("{PREFIX}{name}{SUFFIX}");
     }
@@ -715,7 +714,10 @@ mod tests {
 
         // And a name that fits is not truncated.
         let short = the_description("acme/weather");
-        assert_eq!(short, "MCP server acme/weather, published in this registry.");
+        assert_eq!(
+            short,
+            "MCP server acme/weather, published in this registry."
+        );
 
         // The document of that name passes the profile and the schema.
         let mut document = a_document();

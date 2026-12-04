@@ -1780,7 +1780,11 @@ async fn a_descriptor_with_a_long_name_is_published_with_a_description_that_fits
         .unwrap();
     let status = published.status();
     let text = the_text(published).await;
-    assert_eq!(status, StatusCode::CREATED, "the document is published: {text}");
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the document is published: {text}"
+    );
 
     // And the description que compone el registro cabe en el contrato.
     let response = app
@@ -1795,7 +1799,9 @@ async fn a_descriptor_with_a_long_name_is_published_with_a_description_that_fits
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let body = the_body(response).await;
-    let description = body["server"]["description"].as_str().expect("a description");
+    let description = body["server"]["description"]
+        .as_str()
+        .expect("a description");
     assert!(
         description.chars().count() <= 100,
         "the composed description fits the contract: {description}"
