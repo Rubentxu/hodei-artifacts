@@ -77,17 +77,26 @@
 //! they nest in TypeScript and as they nest in the reader of the
 //! release.
 //!
+//! And a declaration that a **literal** holds is not a declaration of
+//! the fixture either. A string that names the declaration —in a remark,
+//! in a note, in a constant— is a value, and a guard that read it would
+//! read a truth the fixture does not say. The marker has to be found
+//! outside every literal, and the ranges the literals occupy are what
+//! tells the two apart.
+//!
 //! A literal the fixture escapes is read, and read as the value it
 //! spells: a refusal note that says `it isn't` is compared as `it isn't`,
 //! not as `it isn\'t`. An escape the guard does not know is named as
 //! such, so that a fixture nobody can read is never reported as a
-//! fixture the guard cannot read. The literal is read with the quotes it
-//! has, single or double, because prettier rewrites a string that holds
-//! an apostrophe with double quotes, and the guard has to read what
-//! prettier leaves behind. A literal written as a template —between
-//! backticks— is a shape the reader does not read: the guard says that
-//! the shape changed and names the line, which is the right outcome for a
-//! form the guard cannot tie to the truth of the release.
+//! fixture the guard cannot read: the error of a literal is the error of
+//! the literal, and not a change of shape, in a key of a map as well as
+//! in a value. The literal is read with the quotes it has, single or
+//! double, because prettier rewrites a string that holds an apostrophe
+//! with double quotes, and the guard has to read what prettier leaves
+//! behind. A literal written as a template —between backticks— is a
+//! shape the reader does not read: the guard says that the shape changed
+//! and names the line, which is the right outcome for a form the guard
+//! cannot tie to the truth of the release.
 //!
 //! The list of requirements of a cell is compared as a **set**: the order
 //! of the names is not a truth, and a reordering in the backend is not a
@@ -154,6 +163,66 @@ fn the_fixture() -> String {
     })
 }
 
+/// Where a marker is declared, outside every literal.
+///
+/// A marker that a literal holds is not a declaration of the fixture: a
+/// string that names the declaration —in a remark, in a note, in a
+/// constant— is a value, and a guard that read it would tie the fixture
+/// to a truth the fixture does not say. The first occurrence of the
+/// marker is the one the guard has to read, and it is the first one
+/// that is **not** inside a literal.
+///
+/// The ranges the literals occupy are measured in the text without the
+/// comments, which is the text every reader of the fixture reads.
+fn the_declaration_of(text: &str, marker: &str) -> Option<usize> {
+    let literals = the_literal_ranges(text);
+    let mut from = 0;
+    while let Some(offset) = text[from..].find(marker) {
+        let at = from + offset;
+        if !literals
+            .iter()
+            .any(|(start, end)| at >= *start && at < *end)
+        {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
+/// The ranges the literals of a text occupy, in bytes.
+///
+/// A literal opens with a quote —single, double or grave— and closes
+/// with the same quote, and an escaped quote does not close it. The
+/// ranges are what tells a declaration apart from a value that names
+/// it.
+fn the_literal_ranges(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            quote @ (b'\'' | b'"' | b'`') => {
+                let start = index;
+                index += 1;
+                while index < bytes.len() {
+                    match bytes[index] {
+                        b'\\' => index += 2,
+                        byte if byte == quote => {
+                            index += 1;
+                            break;
+                        }
+                        _ => index += 1,
+                    }
+                }
+                ranges.push((start, index.min(bytes.len())));
+            }
+            _ => index += 1,
+        }
+    }
+    ranges
+}
+
 /// The lines of the block the fixture opens with `start` and closes with
 /// `end`, with the number each line has in the file.
 ///
@@ -170,7 +239,7 @@ fn the_fixture() -> String {
 /// declaration of the fixture.
 fn the_block(fixture: &str, start: &str, end: &str) -> Vec<(usize, String)> {
     let whole = the_without_comments(fixture);
-    let from = whole.find(start).unwrap_or_else(|| {
+    let from = the_declaration_of(&whole, start).unwrap_or_else(|| {
         panic!("the fixture no longer declares {start:?}: the guard has to be updated")
     }) + start.len();
     let first_line = whole[..from].lines().count();
@@ -303,6 +372,10 @@ fn the_quoted_at(line: &str) -> Result<(String, &str), LiteralError> {
 /// kept, so the line a value is written in is the line the fixture gives
 /// it.
 ///
+/// The templates are literals too, and they are followed as such: a
+/// `//` inside a template is part of the value, exactly as it is inside
+/// a quoted literal.
+///
 /// This is the one place the comments come out. Every reader of the
 /// fixture is handed this text, and none of them knows a comment exists:
 /// a comment cannot close a block, hide a value, unbalance a list or pass
@@ -313,7 +386,7 @@ fn the_without_comments(text: &str) -> String {
     let mut index = 0;
     while index < bytes.len() {
         match bytes[index] {
-            quote @ (b'\'' | b'"') => {
+            quote @ (b'\'' | b'"' | b'`') => {
                 let start = index;
                 index += 1;
                 while index < bytes.len() {
@@ -444,22 +517,30 @@ fn the_list_is_open(text: &str) -> bool {
 }
 
 /// The key of an entry of a map and the rest of its line.
-fn the_key_of(line: &str, quoted_key: bool) -> Option<(String, &str)> {
+///
+/// The error of a literal is the error of the literal, and not a shape
+/// the guard cannot read: a key that holds an escape the guard does not
+/// know is named as such, exactly as a value that holds one is.
+fn the_key_of(line: &str, quoted_key: bool) -> Result<(String, &str), LiteralError> {
     if quoted_key {
-        let (key, tail) = the_quoted_at(line).ok()?;
-        return Some((key, tail.trim_start().strip_prefix(':')?));
+        let (key, tail) = the_quoted_at(line)?;
+        let tail = tail
+            .trim_start()
+            .strip_prefix(':')
+            .ok_or(LiteralError::NotALiteral)?;
+        return Ok((key, tail));
     }
     let trimmed = line.trim_start();
-    let colon = trimmed.find(':')?;
+    let colon = trimmed.find(':').ok_or(LiteralError::NotALiteral)?;
     let key = trimmed[..colon].trim();
     if key.is_empty()
         || !key
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || character == '_')
     {
-        return None;
+        return Err(LiteralError::NotALiteral);
     }
-    Some((key.to_string(), &trimmed[colon + 1..]))
+    Ok((key.to_string(), &trimmed[colon + 1..]))
 }
 
 /// The values of a list the fixture declares.
@@ -507,8 +588,8 @@ fn the_entries(fixture: &str, start: &str, end: &str, quoted_key: bool) -> Vec<E
     let mut index = 0;
     while index < lines.len() {
         let (number, line) = &lines[index];
-        let (key, rest) =
-            the_key_of(line, quoted_key).unwrap_or_else(|| the_shape_changed(*number));
+        let (key, rest) = the_key_of(line, quoted_key)
+            .unwrap_or_else(|error| the_literal_is_not_read(*number, error));
         let (value, value_line, mut next) = if rest.trim().is_empty() {
             let (value_number, value_line) = lines
                 .get(index + 1)
@@ -669,11 +750,15 @@ fn the_cell_requires(fixture: &str) -> BTreeMap<String, Vec<String>> {
 /// holds is not a declaration of the fixture.
 fn the_constant(fixture: &str, declaration: &str) -> String {
     let whole = the_without_comments(fixture);
-    let from = whole.find(declaration).unwrap_or_else(|| {
+    let from = the_declaration_of(&whole, declaration).unwrap_or_else(|| {
         panic!("the fixture no longer declares {declaration:?}: the guard has to be updated")
     }) + declaration.len();
-    let line = whole[..from].lines().count();
     let rest = &whole[from..];
+    // The line the literal is written in, and not the line the
+    // declaration opens: the value can be in the line that follows, and
+    // an error in it has to name the line the value is in.
+    let literal_at = rest.find(['\'', '"']).unwrap_or(0);
+    let line = whole[..from].matches('\n').count() + 1 + rest[..literal_at].matches('\n').count();
     let (value, _) =
         the_quoted_at(rest).unwrap_or_else(|error| the_literal_is_not_read(line, error));
     value
@@ -947,7 +1032,7 @@ struct Conformance {
 /// real one would otherwise shadow it.
 fn the_conformance_block(fixture: &str) -> (String, usize) {
     let whole = the_without_comments(fixture);
-    let from = whole.find(CONFORMANCE).unwrap_or_else(|| {
+    let from = the_declaration_of(&whole, CONFORMANCE).unwrap_or_else(|| {
         panic!("the fixture no longer declares {CONFORMANCE:?}: the guard has to be updated")
     }) + CONFORMANCE.len();
     let at = whole[from..].find('=').unwrap_or_else(|| {
