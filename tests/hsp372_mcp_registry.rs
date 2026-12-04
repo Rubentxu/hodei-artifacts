@@ -735,6 +735,11 @@ fn cedar() -> Arc<dyn AuthorizerPort> {
         action == Artifacts::Action::"DownloadAsset",
         resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:acme:repository/mcp-registry"
     );"#;
+    cedar_of(policy)
+}
+
+/// The authorizer of a policy.
+fn cedar_of(policy: &str) -> Arc<dyn AuthorizerPort> {
     Arc::new(hodei_artifacts_api::authorization::SharedAuthorizer::new(
         Arc::new(
             CedarAuthorizer::from_policies_unchecked(
@@ -747,12 +752,16 @@ fn cedar() -> Arc<dyn AuthorizerPort> {
     ))
 }
 
-/// The application of the test.
-fn app(catalog: Arc<MemoryCatalog>, store: Arc<FileBlobStore>) -> axum::Router {
+/// The application of the test, with the authorizer it is given.
+fn app_with(
+    authorizer: Arc<dyn AuthorizerPort>,
+    catalog: Arc<MemoryCatalog>,
+    store: Arc<FileBlobStore>,
+) -> axum::Router {
     let root =
         CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
     let state = AppState::from_composition_root("test".to_string(), root)
-        .with_authorization(cedar())
+        .with_authorization(authorizer)
         .with_authenticator(Arc::new(TestAuthenticator))
         .with_catalog(catalog.clone(), catalog.clone())
         .with_catalog_search(catalog)
@@ -770,11 +779,19 @@ fn app(catalog: Arc<MemoryCatalog>, store: Arc<FileBlobStore>) -> axum::Router {
 
 /// The application of the test, with its catalog and its store.
 fn the_app() -> (axum::Router, Arc<MemoryCatalog>, tempfile::TempDir) {
+    the_app_with(cedar())
+}
+
+/// The application of the test with the authorizer it is given, with its
+/// catalog and its store.
+fn the_app_with(
+    authorizer: Arc<dyn AuthorizerPort>,
+) -> (axum::Router, Arc<MemoryCatalog>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("the directory of the test");
     let store =
         Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store of the test"));
     let catalog = Arc::new(MemoryCatalog::default());
-    (app(catalog.clone(), store), catalog, dir)
+    (app_with(authorizer, catalog.clone(), store), catalog, dir)
 }
 
 // ---------------------------------------------------------------------------
@@ -985,61 +1002,150 @@ async fn a_document_outside_the_closed_profile_leaves_no_trace() {
 
 /// The free slots of a package, with a credential written in them.
 ///
-/// They are the slots that the closed profile closes: the registry
-/// type, the identifier, the version, the base URL of the registry and
-/// the digest. Each one is a place where a publisher could write
-/// something that is not a name, a version, an address or a digest.
-fn the_documents_with_a_credential_in_a_package_slot() -> Vec<(&'static str, Value)> {
-    let slots: [(&'static str, &str, Value); 5] = [
+/// They are the slots that the closed profile closes: the registry type,
+/// the identifier (a name, or the address of a bundle), the version, the
+/// base URL of the registry and the digest.
+///
+/// The registry the packages point at is **another** one, and that is
+/// the point. A package of another registry is a reference and the
+/// resolution does not look at it, so the only door between the document
+/// and the store is the profile: a `422` can only come from there. With
+/// a registry of this deployment a package that is not there is a `422`
+/// as well, and the test would stay green with the slots open.
+fn the_documents_with_a_credential_in_a_package_slot() -> Vec<(&'static str, &'static str, Value)> {
+    let a_package_of_another_registry = |registry_type: &str, identifier: &str| {
+        let mut document = the_descriptor("acme/weather", "1.0.0");
+        document["packages"] = json!([{
+            "registryType": registry_type,
+            "registryBaseUrl": "https://registry.npmjs.org",
+            "identifier": identifier,
+            "version": "1.0.0",
+            "fileSha256": "a".repeat(64),
+            "transport": { "type": "stdio" }
+        }]);
+        document
+    };
+    let with = |mut document: Value, property: &str, value: &str| {
+        document["packages"][0][property] = json!(value);
+        document
+    };
+    let mut slots: Vec<(&'static str, &'static str, Value)> = vec![
         (
             "the registry type",
-            "registryType",
-            json!("npm:hunter2-secret"),
+            "packages[0].registryType",
+            with(
+                a_package_of_another_registry("npm", "weather-mcp"),
+                "registryType",
+                "npm:hunter2-secret",
+            ),
         ),
         (
-            "the identifier",
-            "identifier",
-            json!("weather-mcp?token=hunter2-secret"),
+            "the identifier of a package",
+            "packages[0].identifier",
+            a_package_of_another_registry("npm", "weather-mcp?token=hunter2-secret"),
         ),
         (
             "the version of the package",
-            "version",
-            json!("1.0.0:hunter2-secret"),
+            "packages[0].version",
+            with(
+                a_package_of_another_registry("npm", "weather-mcp"),
+                "version",
+                "1.0.0:hunter2-secret",
+            ),
         ),
         (
-            "the base URL of the registry",
-            "registryBaseUrl",
-            json!("https://user:hunter2-secret@example.com/npm"),
+            "a version that is a range",
+            "packages[0].version",
+            with(
+                a_package_of_another_registry("npm", "weather-mcp"),
+                "version",
+                "^1.0.0",
+            ),
         ),
-        ("the digest", "fileSha256", json!("hunter2-secret")),
+        (
+            "the credentials of the base URL of the registry",
+            "packages[0].registryBaseUrl",
+            with(
+                a_package_of_another_registry("npm", "weather-mcp"),
+                "registryBaseUrl",
+                "https://user:hunter2-secret@registry.npmjs.org",
+            ),
+        ),
+        (
+            "the query of the base URL of the registry",
+            "packages[0].registryBaseUrl",
+            with(
+                a_package_of_another_registry("npm", "weather-mcp"),
+                "registryBaseUrl",
+                "https://registry.npmjs.org?token=hunter2-secret",
+            ),
+        ),
+        (
+            "the digest of the package",
+            "packages[0].fileSha256",
+            with(
+                a_package_of_another_registry("npm", "weather-mcp"),
+                "fileSha256",
+                "hunter2-secret",
+            ),
+        ),
     ];
+    // The bundle is the exception of the identifier: it is an address,
+    // and the credentials of an address are refused the same way.
+    let mut bundle = a_package_of_another_registry("mcpb", "https://registry.npmjs.org");
+    bundle["packages"][0]
+        .as_object_mut()
+        .expect("the package is an object")
+        .remove("registryBaseUrl");
+    bundle["packages"][0]["identifier"] =
+        json!("https://user:hunter2-secret@example.com/bundles/weather.mcpb");
+    slots.push((
+        "the credentials of the address of a bundle",
+        "packages[0].identifier",
+        bundle,
+    ));
     slots
-        .into_iter()
-        .map(|(why, property, value)| {
-            let mut document = the_descriptor("acme/weather", "1.0.0");
-            document["packages"] = json!([{
-                "registryType": "npm",
-                "identifier": "weather-mcp",
-                "version": "1.0.0",
-                "fileSha256": "a".repeat(64),
-                "registryBaseUrl": "https://artifacts.example.com/npm/libs",
-                "transport": { "type": "stdio" }
-            }]);
-            document["packages"][0][property] = value;
-            (why, document)
-        })
-        .collect()
 }
 
 /// Every free slot of a package is closed, and a credential written in
 /// one leaves no trace.
 ///
-/// The refusal is a 422 and nothing is written: not the repository of
-/// the registry of the account, not an asset, not a version, not a
-/// reference and not a byte in the store of the content.
+/// The refusal is a `422` of the **profile** (it says so with its type
+/// and its reference, and it names the slot), and nothing is written:
+/// not the repository of the registry of the account, not an asset, not
+/// a version, not a reference and not a byte in the store of the content.
 #[tokio::test]
 async fn a_credential_in_a_free_slot_of_a_package_leaves_no_trace() {
-    for (why, document) in the_documents_with_a_credential_in_a_package_slot() {
+    // The control: the very same document with the slot left alone is
+    // published. The package is of another registry, and a reference is
+    // not a promise: the publication accepts it.
+    let (app, _catalog, _dir) = the_app();
+    let mut control = the_descriptor("acme/weather", "1.0.0");
+    control["packages"] = json!([{
+        "registryType": "npm",
+        "registryBaseUrl": "https://registry.npmjs.org",
+        "identifier": "weather-mcp",
+        "version": "1.0.0",
+        "fileSha256": "a".repeat(64),
+        "transport": { "type": "stdio" }
+    }]);
+    let response = app
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(control),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "the document without the credential is published: {:?}",
+        the_body(response).await
+    );
+
+    for (why, path, document) in the_documents_with_a_credential_in_a_package_slot() {
         let (app, catalog, dir) = the_app();
         let response = app
             .clone()
@@ -1051,11 +1157,20 @@ async fn a_credential_in_a_free_slot_of_a_package_leaves_no_trace() {
             ))
             .await
             .unwrap();
+        let status = response.status();
+        let body = the_body(response).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{why}: {body}");
+        let error = body["errors"]
+            .as_array()
+            .and_then(|errors| errors.iter().find(|error| error["path"] == path).cloned())
+            .unwrap_or_else(|| panic!("{why}: the slot {path} is named: {body}"));
         assert_eq!(
-            response.status(),
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "{why}: {:?}",
-            the_body(response).await
+            error["type"], "linter",
+            "{why}: the refusal is the one of the profile: {body}"
+        );
+        assert_eq!(
+            error["reference"], "mcp-closed-profile",
+            "{why}: the refusal is the one of the profile: {body}"
         );
         let body = the_body(
             app.clone()
@@ -1070,36 +1185,126 @@ async fn a_credential_in_a_free_slot_of_a_package_leaves_no_trace() {
     }
 }
 
+/// A principal that may upload, delete and read in **any** repository.
+///
+/// The reservation of the registry of the descriptors is not a matter of
+/// permission: it is a property of the key. The test gives the principal
+/// every permission the raw surface asks for, so that a refusal there can
+/// only come from the reservation.
+fn cedar_of_a_principal_that_may_write_anywhere() -> Arc<dyn AuthorizerPort> {
+    cedar_of(
+        r#"permit(
+        principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+        action in [
+            Artifacts::Action::"UploadAsset",
+            Artifacts::Action::"DeleteAsset",
+            Artifacts::Action::"DownloadAsset"
+        ],
+        resource
+    );
+    permit(
+        principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+        action == Admin::Action::"AccessAdminApi",
+        resource
+    );"#,
+    )
+}
+
+/// The text of an answer, whether or not it is a document.
+async fn the_text(response: axum::response::Response) -> String {
+    let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+        .await
+        .expect("the body");
+    String::from_utf8_lossy(&bytes).to_string()
+}
+
 /// The raw surface does not write in the registry of the descriptors.
 ///
-/// The repository of the descriptors is **reserved**: it is written by
-/// the publication of the descriptors and not by the raw surface. And
-/// even if a file were there, the reading surface would not serve it:
-/// it serves the files that the publication of the descriptors wrote,
-/// and it knows them because of the pair of the path and the
-/// coordinates, which is a mark that no other surface sets.
+/// The principal may upload and delete in any repository, and in another
+/// raw repository the very same path is published (`201`). In the
+/// registry of the descriptors it is refused with `403`, at the publish
+/// and at the delete, and the refusal says why. And it happens **before**
+/// the write: no asset, no version, no reference and no byte.
 #[tokio::test]
-async fn a_file_that_another_surface_wrote_is_not_served_as_a_descriptor() {
-    let (app, catalog, _dir) = the_app();
+async fn the_raw_surface_cannot_write_in_the_registry_of_the_descriptors() {
+    let (app, catalog, dir) = the_app_with(cedar_of_a_principal_that_may_write_anywhere());
     catalog.add_repository(ACCOUNT, mcp::REGISTRY_REPOSITORY_KEY, RepositoryFormat::Raw);
+    catalog.add_repository(ACCOUNT, "scratch", RepositoryFormat::Raw);
+    let path = "servers/acme/evil/9.9.9/server.json";
+    let the_file = json!({
+        "name": "acme/evil",
+        "description": "configured by hand",
+        "authorization": "Bearer hunter2-secret"
+    });
 
-    // The raw surface refuses the reserved repository.
-    let refused = app
+    // The control: the same path, in another raw repository, is published.
+    let published = app
         .clone()
         .oneshot(request(
             "PUT",
-            "/repository/mcp-registry/servers/acme/evil/9.9.9/server.json",
+            &format!("/repository/scratch/{path}"),
             Some("alice"),
-            Some(json!({ "prose": "and a credential", "authorization": "Bearer hunter2-secret" })),
+            Some(the_file.clone()),
         ))
         .await
         .unwrap();
     assert_eq!(
-        refused.status(),
-        StatusCode::FORBIDDEN,
-        "the reserved repository is refused: {:?}",
-        the_body(refused).await
+        published.status(),
+        StatusCode::CREATED,
+        "the principal may publish raw content in another repository: {:?}",
+        the_body(published).await
     );
+
+    // In the registry of the descriptors it is refused, and the refusal
+    // says why.
+    let before = stored_files(&dir.path().join("cas"));
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!("/repository/{}/{path}", mcp::REGISTRY_REPOSITORY_KEY),
+            Some("alice"),
+            Some(the_file),
+        ))
+        .await
+        .unwrap();
+    let status = refused.status();
+    let text = the_text(refused).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert!(
+        text.contains("reserved"),
+        "the refusal says that the repository is reserved: {text}"
+    );
+    assert_eq!(
+        stored_files(&dir.path().join("cas")),
+        before,
+        "the refused publication wrote no byte"
+    );
+    {
+        let state = catalog.state.lock().expect("the catalog");
+        assert!(
+            state
+                .assets
+                .values()
+                .all(|asset| asset.repository != mcp::REGISTRY_REPOSITORY_KEY),
+            "there is no asset in the registry of the descriptors: {:?}",
+            state.assets
+        );
+        assert!(
+            state
+                .versions
+                .values()
+                .all(|version| version.repository != mcp::REGISTRY_REPOSITORY_KEY),
+            "there is no version in the registry of the descriptors"
+        );
+        assert!(
+            state
+                .references
+                .values()
+                .all(|reference| reference.repository != mcp::REGISTRY_REPOSITORY_KEY),
+            "there is no reference in the registry of the descriptors"
+        );
+    }
 
     // And it is refused also when it is about to delete: the registry
     // does not delete, and that is why `include_deleted` is a no-op.
@@ -1107,35 +1312,56 @@ async fn a_file_that_another_surface_wrote_is_not_served_as_a_descriptor() {
         .clone()
         .oneshot(request(
             "DELETE",
-            "/repository/mcp-registry/servers/acme/evil/9.9.9/server.json",
+            &format!("/repository/{}/{path}", mcp::REGISTRY_REPOSITORY_KEY),
             Some("alice"),
             None,
         ))
         .await
         .unwrap();
-    assert_eq!(
-        refused.status(),
-        StatusCode::FORBIDDEN,
-        "the reserved repository is not deleted from: {:?}",
-        the_body(refused).await
+    let status = refused.status();
+    let text = the_text(refused).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
+    assert!(
+        text.contains("reserved"),
+        "the refusal says that the repository is reserved: {text}"
     );
+}
 
-    // And a file that is there anyway is not served as a descriptor:
-    // the raw surface names an asset after its own path and its own
-    // digest, and the pair does not agree.
-    let asset_path = "servers/acme/evil/9.9.9/server.json";
+/// A file that another surface wrote is not served as a descriptor.
+///
+/// The reading surface does not serve "the files under `servers/`": it
+/// serves the descriptors that the publication of this registry wrote.
+/// The mark is the pair of the path and the coordinates, and the raw
+/// surface cannot leave that pair behind. The file here is the one the
+/// raw surface leaves: at the path of a descriptor, with the coordinates
+/// of the raw surface, and with bytes that carry prose and a credential.
+/// The raw surface serves it, because it is a file; the registry does
+/// not: not in the listing, not as a version, not in the Hodei view, and
+/// the credential appears in none of those answers.
+#[tokio::test]
+async fn a_file_that_another_surface_wrote_is_not_served_as_a_descriptor() {
+    let (app, catalog, dir) = the_app();
+    catalog.add_repository(ACCOUNT, mcp::REGISTRY_REPOSITORY_KEY, RepositoryFormat::Raw);
+
+    let path = "servers/acme/evil/9.9.9/server.json";
+    let bytes = br#"{"name":"acme/evil","description":"configured by hand","authorization":"Bearer hunter2-secret"}"#.to_vec();
+    let digest = ContentDigest::of_bytes(&bytes);
+    let store = FileBlobStore::new(dir.path().join("cas")).expect("the store");
+    store.put(&bytes).await.expect("the file is stored");
     catalog
         .publish(
             ACCOUNT,
             Publication {
                 repository: mcp::REGISTRY_REPOSITORY_KEY.to_string(),
-                asset_path: asset_path.to_string(),
+                asset_path: path.to_string(),
+                // The coordinates of the raw surface: its own path and its
+                // own digest.
                 coordinates: PackageCoordinates {
-                    package_name: asset_path.to_string(),
-                    package_version: "b".repeat(64),
+                    package_name: path.to_string(),
+                    package_version: digest.value.clone(),
                 },
-                digest: ContentDigest::sha256("b".repeat(64)),
-                size_bytes: 10,
+                digest: digest.clone(),
+                size_bytes: bytes.len() as u64,
                 tags: Vec::new(),
                 actor: "alice".to_string(),
                 correlation_id: "test".to_string(),
@@ -1147,17 +1373,85 @@ async fn a_file_that_another_surface_wrote_is_not_served_as_a_descriptor() {
         .await
         .expect("the file is in the catalog");
 
-    let listing = the_body(
-        app.clone()
-            .oneshot(request("GET", "/v0.1/servers", Some("alice"), None))
-            .await
-            .unwrap(),
-    )
-    .await;
+    // The file is really there: the raw surface serves it.
+    let served = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/repository/{}/{path}", mcp::REGISTRY_REPOSITORY_KEY),
+            Some("alice"),
+            None,
+        ))
+        .await
+        .unwrap();
     assert_eq!(
-        listing["metadata"]["count"], 0,
-        "the file is not served: {listing}"
+        served.status(),
+        StatusCode::OK,
+        "the raw surface serves the file"
     );
+    assert!(
+        the_text(served).await.contains("hunter2-secret"),
+        "the file carries the credential"
+    );
+
+    // The registry does not.
+    let listing = app
+        .clone()
+        .oneshot(request("GET", "/v0.1/servers", Some("alice"), None))
+        .await
+        .unwrap();
+    assert_eq!(listing.status(), StatusCode::OK);
+    let listing = the_text(listing).await;
+    assert!(
+        !listing.contains("hunter2-secret"),
+        "the credential is not served: {listing}"
+    );
+    let listing: Value = serde_json::from_str(&listing).expect("the listing is a document");
+    assert_eq!(listing["metadata"]["count"], 0, "the listing is empty");
+
+    // The versions of the server: an empty list, as for any server that
+    // has none.
+    let answer = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/v0.1/servers/acme%2Fevil/versions",
+            Some("alice"),
+            None,
+        ))
+        .await
+        .unwrap();
+    let status = answer.status();
+    let text = the_text(answer).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    assert!(
+        !text.contains("hunter2-secret"),
+        "the credential is not served: {text}"
+    );
+    let versions: Value = serde_json::from_str(&text).expect("the versions are a document");
+    assert_eq!(
+        versions["metadata"]["count"], 0,
+        "there is no version: {text}"
+    );
+
+    // One version, and the Hodei view of it: there is no such server.
+    for path in [
+        "/v0.1/servers/acme%2Fevil/versions/9.9.9",
+        "/api/v1/mcp/servers/acme%2Fevil/versions/9.9.9",
+    ] {
+        let answer = app
+            .clone()
+            .oneshot(request("GET", path, Some("alice"), None))
+            .await
+            .unwrap();
+        let status = answer.status();
+        let text = the_text(answer).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {text}");
+        assert!(
+            !text.contains("hunter2-secret"),
+            "{path}: the credential is not served: {text}"
+        );
+    }
 }
 
 /// The versions of a server are ordered by the moment of the publication.
