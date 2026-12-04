@@ -16,15 +16,22 @@
 //! which is derived from the code:
 //!
 //! - `DECLARED_FORMATS` against `RepositoryFormat::declared()`;
-//! - `MODES` against `RepositoryMode::all()`, and the number of cells of
-//!   the fixture to formats times modalities;
+//! - `MODES` against `RepositoryMode::all()`, and the cells the fixture
+//!   holds against the cells of the matrix of the release;
 //! - the keys of `UNSUPPORTED_NOTES` against the cells the release does
 //!   not serve, and their notes against the note of the release;
 //! - the accreditation of every served cell against the accreditation of
 //!   the release: `protocol_only` for the cells the release accredits by
 //!   protocol alone, `native_client` for the rest, and nothing else;
-//! - the dialects of `DIALECTS` and `REFUSED_DIALECTS` against the
-//!   dialect of the release.
+//! - the dialect of every served cell against the dialect of the
+//!   release, cell by cell, and the dialect of every refused cell
+//!   against the dialect of the release;
+//! - the deployment features every served cell requires against the ones
+//!   the API answers, cell by cell.
+//!
+//! Every truth of the fixture is tied **per cell**, and not per format:
+//! the release names one dialect and one list of requirements per cell,
+//! and a format whose cells differ is not a truth a format can carry.
 //!
 //! The guard is deliberately **narrow**: it reads the fixture with a
 //! parser that recognises the shape the fixture has today, and it is
@@ -35,8 +42,13 @@
 //! fixture is a legitimate change of the file, and the message names it
 //! as the likeliest cause of a discrepancy.
 //!
-//! The drift already happened twice. Without this check it happens again
-//! without any test noticing.
+//! A literal the fixture escapes is read, and read as the value it
+//! spells: a refusal note that says `it isn't` is compared as `it isn't`,
+//! not as `it isn\'t`. An escape the guard does not know is named as
+//! such, so that a fixture nobody can read is never reported as a
+//! fixture the guard cannot read.
+//!
+//! The drift already happened twice. Without this check it happens again.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -53,10 +65,32 @@ const FIXTURE: &str =
 /// `REFUSED_DIALECTS` entry or, when the cell has none, with this word.
 const THE_FALLBACK_DIALECT: &str = "unsupported";
 
+/// The marker of the map of the refusal notes of the fixture.
+const UNSUPPORTED_NOTES: &str = "const UNSUPPORTED_NOTES: Record<string, string> = {";
+
+/// The marker of the map of the dialects of the served cells.
+const CELL_DIALECTS: &str = "const CELL_DIALECTS: Record<string, string> = {";
+
+/// The marker of the map of the dialects of the refused cells.
+const REFUSED_DIALECTS: &str = "const REFUSED_DIALECTS: Record<string, string> = {";
+
+/// The marker that closes a map of the fixture.
+const THE_END_OF_A_MAP: &str = "};";
+
 /// The panic that says the shape of the fixture is not the one the guard
 /// reads: the guard has to be updated, not loosened.
 fn the_shape_changed(line: usize) -> ! {
     panic!("the shape of the fixture changed: the guard has to be updated (line {line})")
+}
+
+/// The panic that says the fixture holds an escape the guard does not
+/// read: the guard has to learn it, not the fixture to be blamed.
+fn the_escape_is_not_read(line: usize, escape: &str) -> ! {
+    panic!(
+        "the fixture holds an escape the guard does not read ({escape:?}, line {line}): \
+         the guard has to learn the escape, or the fixture has to spell the value \
+         another way"
+    )
 }
 
 /// The fixture says nothing: there is nothing to tie to the backend.
@@ -87,25 +121,110 @@ fn the_block(fixture: &str, start: &str, end: &str) -> Vec<(usize, String)> {
         .collect()
 }
 
+/// Why a literal of the fixture could not be read.
+enum LiteralError {
+    /// The text is not a single-quoted literal.
+    NotALiteral,
+    /// The literal holds an escape the guard does not read.
+    UnknownEscape(String),
+}
+
+/// The panic that says the fixture holds a literal the guard cannot read.
+fn the_literal_is_not_read(line: usize, error: LiteralError) -> ! {
+    match error {
+        LiteralError::NotALiteral => the_shape_changed(line),
+        LiteralError::UnknownEscape(escape) => the_escape_is_not_read(line, &escape),
+    }
+}
+
+/// The character an escape sequence spells, and how many bytes it takes
+/// from the escape character on.
+///
+/// The escapes are the ones a TypeScript literal spells, so the value
+/// the guard compares is the value the fixture holds and not the text
+/// the fixture writes.
+fn the_escaped(rest: &str, index: usize) -> Option<(char, usize)> {
+    let bytes = rest.as_bytes();
+    let escaped = *bytes.get(index)?;
+    let simple = match escaped {
+        b'\'' => Some(('\'', 1)),
+        b'\\' => Some(('\\', 1)),
+        b'"' => Some(('"', 1)),
+        b'n' => Some(('\n', 1)),
+        b'r' => Some(('\r', 1)),
+        b't' => Some(('\t', 1)),
+        b'b' => Some(('\u{8}', 1)),
+        b'f' => Some(('\u{c}', 1)),
+        b'v' => Some(('\u{b}', 1)),
+        b'0' => Some(('\0', 1)),
+        _ => None,
+    };
+    if let Some(character) = simple {
+        return Some(character);
+    }
+    match escaped {
+        b'x' => {
+            let hex = rest.get(index + 1..index + 3)?;
+            let code = u32::from_str_radix(hex, 16).ok()?;
+            Some((char::from_u32(code)?, 3))
+        }
+        b'u' => {
+            if rest.get(index + 1..index + 2) == Some("{") {
+                let close = rest[index + 2..].find('}')? + index + 2;
+                let hex = rest.get(index + 2..close)?;
+                let code = u32::from_str_radix(hex, 16).ok()?;
+                Some((char::from_u32(code)?, close - index + 1))
+            } else {
+                let hex = rest.get(index + 1..index + 5)?;
+                let code = u32::from_str_radix(hex, 16).ok()?;
+                Some((char::from_u32(code)?, 5))
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The text of the single-quoted literal a line starts with, and the rest
 /// of the line.
 ///
-/// A literal with an escape is not read: the guard reads the plain
-/// literals the fixture declares today, and anything else is a shape it
-/// has to be taught before it can be checked.
-fn the_quoted_at(line: &str) -> Option<(String, &str)> {
-    let rest = line.trim_start().strip_prefix('\'')?;
-    let end = rest.find('\'')?;
-    let value = &rest[..end];
-    if value.contains('\\') {
-        return None;
+/// The literal is read with its escapes: the value the guard compares is
+/// the value the fixture spells, so a note with an apostrophe is a note
+/// the guard reads and not a shape it cannot read.
+fn the_quoted_at(line: &str) -> Result<(String, &str), LiteralError> {
+    let rest = line
+        .trim_start()
+        .strip_prefix('\'')
+        .ok_or(LiteralError::NotALiteral)?;
+    let bytes = rest.as_bytes();
+    let mut value = String::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'\'' => return Ok((value, &rest[index + 1..])),
+            b'\\' => {
+                let escape = rest
+                    .get(index + 1..index + 2)
+                    .ok_or_else(|| LiteralError::UnknownEscape("\\".to_string()))?;
+                let (character, consumed) = the_escaped(rest, index + 1)
+                    .ok_or_else(|| LiteralError::UnknownEscape(escape.to_string()))?;
+                value.push(character);
+                index += 1 + consumed;
+            }
+            _ => {
+                let character = rest[index..]
+                    .chars()
+                    .next()
+                    .ok_or(LiteralError::NotALiteral)?;
+                value.push(character);
+                index += character.len_utf8();
+            }
+        }
     }
-    Some((value.to_string(), &rest[end + 1..]))
+    Err(LiteralError::NotALiteral)
 }
 
-/// The quoted literals of a line, or `None` when the line says anything
-/// else.
-fn the_quoted_values(line: &str) -> Option<Vec<String>> {
+/// The quoted literals of a line, or the reason the line cannot be read.
+fn the_quoted_values(line: &str) -> Result<Vec<String>, LiteralError> {
     let mut values = Vec::new();
     let mut rest = line.trim();
     while !rest.is_empty() {
@@ -115,15 +234,18 @@ fn the_quoted_values(line: &str) -> Option<Vec<String>> {
         if rest.is_empty() {
             break;
         }
-        rest = rest.strip_prefix(',')?.trim_start();
+        rest = rest
+            .strip_prefix(',')
+            .ok_or(LiteralError::NotALiteral)?
+            .trim_start();
     }
-    Some(values)
+    Ok(values)
 }
 
 /// The key of an entry of a map and the rest of its line.
 fn the_key_of(line: &str, quoted_key: bool) -> Option<(String, &str)> {
     if quoted_key {
-        let (key, tail) = the_quoted_at(line)?;
+        let (key, tail) = the_quoted_at(line).ok()?;
         return Some((key, tail.trim_start().strip_prefix(':')?));
     }
     let trimmed = line.trim_start();
@@ -151,7 +273,9 @@ fn the_values(fixture: &str, start: &str, end: &str) -> Vec<String> {
         if line.trim().is_empty() {
             continue;
         }
-        values.extend(the_quoted_values(&line).unwrap_or_else(|| the_shape_changed(number)));
+        values.extend(
+            the_quoted_values(&line).unwrap_or_else(|error| the_literal_is_not_read(number, error)),
+        );
     }
     values
 }
@@ -160,8 +284,10 @@ fn the_values(fixture: &str, start: &str, end: &str) -> Vec<String> {
 struct Entry {
     /// The key of the entry.
     key: String,
-    /// The value of the entry.
+    /// The text that holds the value of the entry.
     value: String,
+    /// The line the value of the entry is written in.
+    line: usize,
 }
 
 /// The entries of a map the fixture declares.
@@ -180,30 +306,62 @@ fn the_entries(fixture: &str, start: &str, end: &str, quoted_key: bool) -> Vec<E
         let (number, line) = &lines[index];
         let (key, rest) =
             the_key_of(line, quoted_key).unwrap_or_else(|| the_shape_changed(*number));
-        let (value, next) = if rest.trim().is_empty() {
+        let (value, value_line) = if rest.trim().is_empty() {
             let (value_number, value_line) = lines
                 .get(index + 1)
                 .unwrap_or_else(|| the_shape_changed(*number));
-            let value =
-                the_quoted_values(value_line).unwrap_or_else(|| the_shape_changed(*value_number));
-            if value.len() != 1 {
-                the_shape_changed(*value_number);
-            }
-            (value, index + 2)
+            (value_line.clone(), *value_number)
         } else {
-            let value = the_quoted_values(rest).unwrap_or_else(|| the_shape_changed(*number));
-            if value.len() != 1 {
-                the_shape_changed(*number);
-            }
-            (value, index + 1)
+            (rest.to_string(), *number)
         };
         entries.push(Entry {
             key,
-            value: value.into_iter().next().unwrap_or_default(),
+            value,
+            line: value_line,
         });
-        index = next;
+        index += if rest.trim().is_empty() { 2 } else { 1 };
     }
     entries
+}
+
+/// The single value of an entry of a map the fixture declares.
+fn the_single_value(entry: &Entry) -> String {
+    let values = the_quoted_values(entry.value.trim().trim_end_matches(','))
+        .unwrap_or_else(|error| the_literal_is_not_read(entry.line, error));
+    if values.len() != 1 {
+        the_shape_changed(entry.line);
+    }
+    values.into_iter().next().unwrap_or_default()
+}
+
+/// The panic that says the fixture declares a key twice.
+///
+/// A duplicated key is a truth the guard cannot read: in JavaScript the
+/// last one wins, so a wrong entry can hide behind a right one, and the
+/// map the fixture holds is not the map the guard reads.
+fn the_key_is_declared_twice(key: &str, name: &str) -> ! {
+    panic!(
+        "the fixture declares the key {key:?} twice in {name}: the last one wins in \
+         JavaScript, so the guard cannot tell which one the fixture means"
+    )
+}
+
+/// The map the fixture declares, with a check for a duplicated key.
+fn the_map(
+    fixture: &str,
+    start: &str,
+    end: &str,
+    quoted_key: bool,
+    name: &str,
+) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    for entry in the_entries(fixture, start, end, quoted_key) {
+        if map.contains_key(&entry.key) {
+            the_key_is_declared_twice(&entry.key, name);
+        }
+        map.insert(entry.key.clone(), the_single_value(&entry));
+    }
+    map
 }
 
 /// The formats the fixture declares, in the order it declares them.
@@ -218,15 +376,13 @@ fn the_declared_modes(fixture: &str) -> Vec<String> {
 
 /// The cells the fixture refuses, with the note it gives for each one.
 fn the_unsupported_notes(fixture: &str) -> BTreeMap<String, String> {
-    the_entries(
+    the_map(
         fixture,
-        "const UNSUPPORTED_NOTES: Record<string, string> = {",
-        "};",
+        UNSUPPORTED_NOTES,
+        THE_END_OF_A_MAP,
         true,
+        "the map of the refusal notes",
     )
-    .into_iter()
-    .map(|entry| (entry.key, entry.value))
-    .collect()
 }
 
 /// The cells the fixture declares as accredited by protocol only.
@@ -236,30 +392,26 @@ fn the_protocol_only_cells(fixture: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// The dialect the fixture declares for every format it declares.
-fn the_dialects(fixture: &str) -> BTreeMap<String, String> {
-    the_entries(
+/// The dialect the fixture declares for every served cell.
+fn the_cell_dialects(fixture: &str) -> BTreeMap<String, String> {
+    the_map(
         fixture,
-        "const DIALECTS: Record<string, string> = {",
-        "};",
-        false,
+        CELL_DIALECTS,
+        THE_END_OF_A_MAP,
+        true,
+        "the map of the dialects",
     )
-    .into_iter()
-    .map(|entry| (entry.key, entry.value))
-    .collect()
 }
 
 /// The dialect the fixture declares for every cell it refuses.
 fn the_refused_dialects(fixture: &str) -> BTreeMap<String, String> {
-    the_entries(
+    the_map(
         fixture,
-        "const REFUSED_DIALECTS: Record<string, string> = {",
-        "};",
+        REFUSED_DIALECTS,
+        THE_END_OF_A_MAP,
         true,
+        "the map of the refused dialects",
     )
-    .into_iter()
-    .map(|entry| (entry.key, entry.value))
-    .collect()
 }
 
 /// Every cell of the matrix: the declared formats in the declared
@@ -354,18 +506,42 @@ fn the_fixture_declares_exactly_the_modalities_the_release_declares() {
     );
 }
 
-/// The fixture holds one cell per format and per modality.
+/// The fixture holds every cell of the matrix of the release.
+///
+/// The cells the fixture holds are the declared formats in the declared
+/// modalities: they have to be **the same cells** the release holds, and
+/// not the same number of them. The partition is complete too: what the
+/// fixture serves and what it refuses is every cell of the matrix, and
+/// the cells it serves are the cells the release serves.
 #[test]
-fn the_fixture_holds_one_cell_per_format_and_modality() {
+fn the_fixture_holds_every_cell_of_the_matrix_of_the_release() {
     let fixture = the_fixture();
-    let cells = the_declared_formats(&fixture).len() * the_declared_modes(&fixture).len();
-    let canonical = RepositoryFormat::declared().len() * RepositoryMode::all().len();
+    let formats = the_declared_formats(&fixture);
+    let modes = the_declared_modes(&fixture);
+    let mut held = BTreeSet::new();
+    for format in &formats {
+        for mode in &modes {
+            held.insert(format!("{format}:{mode}"));
+        }
+    }
+    let matrix = the_cells_of_the_matrix();
 
     assert_eq!(
-        cells, canonical,
-        "the fixture does not hold one cell per format and per modality of the \
-         release: the guard has to be updated, or the fixture has to hold them \
-         all. A reformat of the fixture can also be the cause"
+        held, matrix,
+        "the fixture does not hold the same cells the release holds: the fixture \
+         holds {held:?} and the release holds {matrix:?}. A reformat of the \
+         fixture can also be the cause"
+    );
+
+    let refused = the_unsupported_notes(&fixture).len();
+    let served_by_fixture = held.len() - refused;
+    let served_by_release = the_cells_the_release_serves().len();
+
+    assert_eq!(
+        served_by_fixture, served_by_release,
+        "the fixture serves {served_by_fixture} cells and the release serves \
+         {served_by_release}: the cells the fixture does not refuse are the cells \
+         the fixture serves, and they have to be the cells the release serves"
     );
 }
 
@@ -511,65 +687,54 @@ fn the_fixture_names_the_dialect_the_release_names_for_every_refused_cell() {
 
 /// The fixture names the dialect the release names for every served cell.
 ///
-/// The release names one dialect per cell, and a format whose served
-/// cells all speak the same dialect is one entry of the map of the
-/// fixture. A format whose served cells speak different dialects —the
-/// provider mirror and the module registry of terraform— is not, and the
-/// fixture resolves it per modality: the dialect the release names has
-/// to be in the fixture either way.
+/// The dialect belongs to the cell and not to the format: the release
+/// names one dialect per cell, and terraform names two —the module
+/// registry in its hosted cell and the provider network mirror in its
+/// proxy one. The fixture therefore declares one entry per served cell,
+/// and every entry has to say exactly what the release says for that
+/// cell: a cell whose dialect is wrong, a cell whose dialect is missing
+/// and a dialect that belongs to another cell are all drift.
 #[test]
 fn the_fixture_names_the_dialect_the_release_names_for_every_served_cell() {
     let fixture = the_fixture();
-    let dialects = the_dialects(&fixture);
+    let dialects = the_cell_dialects(&fixture);
+    let served = the_cells_the_release_serves();
 
-    for key in dialects.keys() {
-        assert!(
-            RepositoryFormat::declared()
-                .iter()
-                .any(|format| format.as_str() == key),
-            "the fixture names a dialect for {key}, and the release does not declare \
-             that format"
+    for key in &served {
+        let (format, mode) = the_cell_of(key);
+        let said = dialects.get(key).unwrap_or_else(|| {
+            panic!("the fixture does not name the dialect of the served cell {key}")
+        });
+        let release = cell(format, mode).dialect;
+
+        assert_eq!(
+            said, release,
+            "the fixture and the release do not name the same dialect for {key}: the \
+             fixture says {said:?} and the release says {release:?}. A reformat of \
+             the fixture can also be the cause"
         );
     }
 
-    for format in RepositoryFormat::declared() {
-        let served: BTreeSet<&str> = RepositoryMode::all()
-            .iter()
-            .filter(|mode| cell(*format, **mode).served)
-            .map(|mode| cell(*format, *mode).dialect)
-            .collect();
-
-        if served.len() == 1 {
-            let release = *served.iter().next().unwrap_or(&"");
-            let said = dialects.get(format.as_str()).unwrap_or_else(|| {
-                panic!(
-                    "the fixture does not name the dialect of the served cells of {}",
-                    format.as_str()
-                )
-            });
-            assert_eq!(
-                said,
-                release,
-                "the fixture and the release do not name the same dialect for the \
-                 served cells of {}: the fixture says {said:?} and the release says \
-                 {release:?}. A reformat of the fixture can also be the cause",
-                format.as_str()
-            );
-        } else {
-            assert!(
-                !dialects.contains_key(format.as_str()),
-                "the fixture names one dialect for {}, and its served cells speak \
-                 different ones. A reformat of the fixture can also be the cause",
-                format.as_str()
-            );
-            for dialect in served {
-                assert!(
-                    fixture.contains(&format!("'{dialect}'")),
-                    "the fixture does not name the dialect {dialect:?} of the served \
-                     cells of {}",
-                    format.as_str()
-                );
-            }
-        }
+    for key in dialects.keys() {
+        assert!(
+            served.contains(key),
+            "the fixture names a dialect for {key}, and the release does not serve \
+             that cell"
+        );
     }
+}
+
+/// The fixture declares no key twice.
+///
+/// A duplicated key is accepted in silence by JavaScript: the last one
+/// wins, so a wrong entry can hide behind a right one, and the guard
+/// would read a map that is not the map the fixture holds.
+#[test]
+fn the_fixture_declares_no_duplicated_key() {
+    let fixture = the_fixture();
+    // Reading the maps is what detects the duplication: each one of them
+    // refuses a key it has already read.
+    the_unsupported_notes(&fixture);
+    the_refused_dialects(&fixture);
+    the_cell_dialects(&fixture);
 }

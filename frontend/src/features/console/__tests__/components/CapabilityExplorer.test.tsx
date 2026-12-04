@@ -84,22 +84,62 @@ const PROTOCOL_ONLY = new Set([
   'rpm:proxy',
 ]);
 
-const DIALECTS: Record<string, string> = {
-  raw: 'raw-http',
-  oci: 'oci-distribution',
-  maven2: 'maven2-http',
-  npm: 'npm-registry',
-  pypi: 'pypi-simple',
-  cargo: 'cargo-sparse-index',
-  nuget: 'nuget-v3',
-  go: 'goproxy',
-  helm: 'helm-classic-index',
-  apt: 'debian-apt',
-  rpm: 'rpm-repomd',
-  conan: 'conan-v2',
-  galaxy: 'ansible-galaxy-v3',
-  hf: 'hf-hub-proxy',
-  apm: 'apm-registry',
+/**
+ * The dialect every served cell speaks.
+ *
+ * The dialect belongs to the cell and not to the format: terraform
+ * speaks the module registry in its hosted cell and the provider
+ * network mirror in its proxy one, so the entry is per cell. The guard
+ * ties every entry to the dialect the release names for that very
+ * cell, so a cell that speaks another dialect cannot hide behind a
+ * cell that speaks the right one.
+ */
+const CELL_DIALECTS: Record<string, string> = {
+  'raw:hosted': 'raw-http',
+  'raw:proxy': 'raw-http',
+  'raw:group': 'raw-http',
+  'oci:hosted': 'oci-distribution',
+  'oci:proxy': 'oci-distribution',
+  'oci:group': 'oci-distribution',
+  'maven2:hosted': 'maven2-http',
+  'maven2:proxy': 'maven2-http',
+  'maven2:group': 'maven2-http',
+  'npm:hosted': 'npm-registry',
+  'npm:proxy': 'npm-registry',
+  'npm:group': 'npm-registry',
+  'pypi:hosted': 'pypi-simple',
+  'pypi:proxy': 'pypi-simple',
+  'pypi:group': 'pypi-simple',
+  'cargo:hosted': 'cargo-sparse-index',
+  'cargo:proxy': 'cargo-sparse-index',
+  'cargo:group': 'cargo-sparse-index',
+  'nuget:hosted': 'nuget-v3',
+  'nuget:proxy': 'nuget-v3',
+  'nuget:group': 'nuget-v3',
+  'go:hosted': 'goproxy',
+  'go:proxy': 'goproxy',
+  'go:group': 'goproxy',
+  'helm:hosted': 'helm-classic-index',
+  'helm:proxy': 'helm-classic-index',
+  'helm:group': 'helm-classic-index',
+  'apt:hosted': 'debian-apt',
+  'apt:proxy': 'debian-apt',
+  'apt:group': 'debian-apt',
+  'rpm:hosted': 'rpm-repomd',
+  'rpm:proxy': 'rpm-repomd',
+  'rpm:group': 'rpm-repomd',
+  'terraform:hosted': 'terraform-module-registry',
+  'terraform:proxy': 'terraform-provider-network-mirror',
+  'conan:hosted': 'conan-v2',
+  'conan:proxy': 'conan-v2',
+  'conan:group': 'conan-v2',
+  'galaxy:hosted': 'ansible-galaxy-v3',
+  'galaxy:proxy': 'ansible-galaxy-v3',
+  'galaxy:group': 'ansible-galaxy-v3',
+  'hf:proxy': 'hf-hub-proxy',
+  'apm:hosted': 'apm-registry',
+  'apm:proxy': 'apm-registry',
+  'apm:group': 'apm-registry',
 };
 
 /**
@@ -298,11 +338,7 @@ const operationOf = (
       : 'native_client';
   const dialect = unsupported
     ? (REFUSED_DIALECTS[key] ?? 'unsupported')
-    : format === 'terraform'
-      ? mode === 'proxy'
-        ? 'terraform-provider-network-mirror'
-        : 'terraform-module-registry'
-      : (DIALECTS[format] ?? `${format}-wire`);
+    : (CELL_DIALECTS[key] ?? 'unsupported');
   return {
     mode,
     dialect,
