@@ -3,12 +3,11 @@
  *
  * The fixture mirrors what `GET /api/v1/capabilities` declares today:
  * the complete matrix of declared formats and modalities, with the cells
- * the release refuses (the seeded hub of hf, the group of hf, of
- * terraform and of galaxy, and the group of the experimental apm) and
- * one degraded cell (the terraform provider mirror without signing
- * keys). Everything the view shows is derived from the fixture, so a
- * format the API adds is a change of the fixture — never of the
- * component.
+ * the release refuses (the seeded hub of hf, the group of hf and the
+ * group of terraform) and one degraded cell (the terraform provider
+ * mirror without signing keys). Everything the view shows is derived
+ * from the fixture, so a format the API adds is a change of the
+ * fixture — never of the component.
  *
  * The oracle of the fixture is the release itself: the cells the
  * release serves are the ones `RepositoryFormat::serves_modes` serves
@@ -59,15 +58,11 @@ const MODES = ['hosted', 'proxy', 'group'] as const;
  */
 const UNSUPPORTED_NOTES: Record<string, string> = {
   'hf:hosted':
-    'hf is read-only seeded content, not a declarable repository modality: there is no API ingestion (the proxy is the only modality that can be created)',
+    'hf seeded content is read-only content that the operator seeds: there is no API ingestion, so it is not a modality that can be declared; the seeded downloads are verified with hf in hsp218_hf_client',
   'hf:group':
     'hf has no group modality: the composition of a resolution across members is not proven with the real client',
   'terraform:group':
     'terraform has no group modality: modules are hosted and providers are mirrored via proxy',
-  'galaxy:group':
-    'galaxy has no group modality: the composition of a resolution across members is not proven with the real client',
-  'apm:group':
-    'experimental format: apm serves hosted and proxy; the group waits for real-client validation',
 };
 
 /**
@@ -114,7 +109,6 @@ const DIALECTS: Record<string, string> = {
 const REFUSED_DIALECTS: Record<string, string> = {
   'hf:hosted': 'hf-hub-seeded-readonly',
   'hf:group': 'hf-group-unsupported',
-  'apm:group': 'apm-registry',
 };
 
 const requiresOf = (format: string, mode: string): string[] => {
@@ -412,7 +406,7 @@ describe('CapabilityExplorer', () => {
     ).toBeInTheDocument();
   });
 
-  it('serves the apm proxy and refuses only the apm group', async () => {
+  it('serves the apm proxy and the apm group', async () => {
     renderExplorer();
 
     // The apm proxy is served: the release resolves the versions document
@@ -421,13 +415,15 @@ describe('CapabilityExplorer', () => {
     expect(within(apmProxy).getByText('Served')).toBeInTheDocument();
     expect(within(apmProxy).getByText('apm-registry')).toBeInTheDocument();
 
-    // The apm group is the only apm cell the release refuses, and its
-    // note says what the release does serve.
+    // The apm group is served too: the group composes the versions its
+    // members declare, and every version is owned by the first member of
+    // the configured precedence.
     const apmGroup = screen.getByTestId('capability-cell-apm-group');
-    expect(within(apmGroup).getAllByText('Not supported')).toHaveLength(2);
+    expect(within(apmGroup).getByText('Served')).toBeInTheDocument();
+    expect(within(apmGroup).getByText('apm-registry')).toBeInTheDocument();
     expect(
-      within(apmGroup).getByText(/apm serves hosted and proxy/)
-    ).toBeInTheDocument();
+      within(apmGroup).queryByText('Not supported')
+    ).not.toBeInTheDocument();
   });
 
   it('keeps served, protocol-only, and observed verification apart', async () => {
@@ -485,7 +481,7 @@ describe('CapabilityExplorer', () => {
     const reasonId = badge?.getAttribute('aria-describedby');
     expect(reasonId).toBeTruthy();
     expect(document.getElementById(reasonId ?? '')?.textContent).toContain(
-      'hf is read-only seeded content'
+      'hf seeded content is read-only content that the operator seeds'
     );
     // A refused cell offers nothing the API would refuse back.
     expect(within(hfHosted).queryByRole('button')).not.toBeInTheDocument();
@@ -622,8 +618,14 @@ describe('CapabilityExplorer', () => {
     expect(rowOf('hf', 'hosted')).toBeInTheDocument();
     expect(rowOf('hf', 'group')).toBeInTheDocument();
     expect(rowOf('terraform', 'group')).toBeInTheDocument();
-    expect(rowOf('galaxy', 'group')).toBeInTheDocument();
-    expect(rowOf('apm', 'group')).toBeInTheDocument();
+    // The galaxy group and the apm group are served now, so they are not
+    // refused cells.
+    expect(
+      screen.queryByTestId('capability-cell-galaxy-group')
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByTestId('capability-cell-apm-group')
+    ).not.toBeInTheDocument();
     // The apm proxy is served, so it is not a refused cell.
     expect(
       screen.queryByTestId('capability-cell-apm-proxy')
