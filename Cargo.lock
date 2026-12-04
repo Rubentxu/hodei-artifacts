@@ -2450,6 +2450,7 @@ dependencies = [
  "chrono",
  "config",
  "dotenvy",
+ "ed25519-dalek",
  "flate2",
  "futures-util",
  "hodei-audit",

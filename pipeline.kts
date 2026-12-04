@@ -79,6 +79,31 @@ fun measureCmd(
     return "python3 $scriptPath measure --out-dir $reportsDir --stage '$stage' --phase $phase$skipFlag -- $command"
 }
 
+// La variante que necesita el entorno: el comando se ejecuta con `bash -c`, y
+// el shell es lo que puede exportar las variables que el target lee. Un
+// comando sin shell no puede exportar nada, y un target que depende del
+// entorno (el cliente real, el toolchain del laboratorio) se saltaria a si
+// mismo sin que nadie lo note.
+fun measureShellCmd(
+    stage: String,
+    phase: String,
+    command: String,
+    skipStatusFile: String? = null,
+    reportsDir: String = "target/reports",
+    scriptPath: String = "scripts/test-cost-history.py",
+): String {
+    val skipFlag = if (skipStatusFile != null) " --skip-status-file '$skipStatusFile'" else ""
+    return "python3 $scriptPath measure --out-dir $reportsDir --stage '$stage' --phase $phase$skipFlag --shell '$command'"
+}
+
+// El toolchain del laboratorio del perfil packslip: el cliente `mise` y la
+// herramienta de referencia `packslip` viven fuera del repositorio, y la
+// etapa dice donde estan para que el target no se salte a si mismo. La ruta
+// se puede cambiar con el entorno, y el valor por defecto es el del
+// laboratorio de esta maquina.
+val packslipToolchain =
+    (System.getenv("HODEI_PACKSLIP_TOOLCHAIN") ?: "/var/mnt/DiscoAgentic/tools/packslip-toolchain").trim()
+
 pipeline {
     stages {
         // The history needs a real start: this stamp is where the duration
@@ -347,6 +372,43 @@ pipeline {
                         "--test hsp314_p2_graph_schema",
                     ).joinToString(" ") + " -- --test-threads=1",
                             skipStatusFile = "target/uat/dgraph-it-status.txt",
+                        )
+                    )
+                // HSP-378: el perfil Packslip (release/v1) con el cliente real `mise`
+                // 2026.12.1 y la herramienta de referencia `packslip` 1.11.6: la lista de
+                // releases firmada por el publisher, la lista de aprobacion firmada por
+                // el stamper y el bundle firmado por el fabricante, con tres claves
+                // reales y distintas, sobre Dgraph real.
+                //
+                // El target va en su propio comando, y no en la lista de la etapa, por
+                // una razon: necesita el toolchain del laboratorio (el cliente `mise` y
+                // la herramienta de referencia), que vive fuera del repositorio. La
+                // etapa exporta el toolchain y `HODEI_REQUIRE_IT=1`: sin el toolchain
+                // el target **falla** en lugar de saltarse, porque una etapa que
+                // declara RUN sin ejecutar ninguna asercion de packslip no dice nada.
+                // Sin alpha del catalogo no hay IT que correr, y el gate de arriba ya
+                // ha declarado NOT_RUN.
+                //
+                // La deteccion del laboratorio es una sola (F5) y tiene **dos**
+                // predicados: el toolchain del cliente esta, y el alpha del catalogo
+                // esta. El gate, este target y el propio test preguntan al mismo
+                // script (`scripts/packslip-lab.sh`), y el codigo de salida dice cual
+                // de las dos falta: sin alpha el target se salta a si mismo (NOT_RUN,
+                // el codigo 2), y sin toolchain corre y falla (HODEI_REQUIRE_IT=1, el
+                // codigo 3). Los mensajes nombran el directorio que se busco, porque
+                // un mensaje que dice que el laboratorio no esta y no donde se busco
+                // manda a buscar a todas partes.
+                //
+                // El `skipStatusFile` es el del packslip y no el del dgraph: su
+                // semantica es la del target de packslip (RUN cuando el target puede
+                // correr de verdad, NOT_RUN cuando no), y lo escribe el gate con la
+                // misma decision que este target.
+                    sh(
+                        measureShellCmd(
+                            "integration (dgraph):packslip",
+                            "execution",
+                            "bash scripts/packslip-lab.sh \"${packslipToolchain}\" || code=\$?; if [ \"\${code:-0}\" = 2 ]; then echo \"NOT_RUN: the alpha of the catalog is not there: the packslip target proves nothing; the toolchain of the client was searched at ${packslipToolchain}\"; exit 0; fi; export HODEI_REQUIRE_IT=1; export HODEI_PACKSLIP_TOOLCHAIN=\"${packslipToolchain}\"; cargo test --workspace --test hsp378_packslip_e2e -- --test-threads=1",
+                            skipStatusFile = "target/uat/packslip-it-status.txt",
                         )
                     )
                 // HSP-314 F4 S2a: las suites de comportamiento migradas al harness del

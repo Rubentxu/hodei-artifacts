@@ -78,7 +78,7 @@ fn the_target(uri: &OriginalUri) -> Result<path::RawTarget, RawApiError> {
 /// empty, travels untouched: the authenticator answers it with a `401`,
 /// as it answers any credential it does not understand. Nothing here
 /// turns a broken credential into an absent one.
-fn the_compatible_headers(headers: &HeaderMap) -> HeaderMap {
+pub(crate) fn the_compatible_headers(headers: &HeaderMap) -> HeaderMap {
     let Some(value) = headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -235,6 +235,28 @@ pub async fn publish(
             "this repository does not accept uploads",
         ));
     }
+    // The maintained state of the packslip profile is **append-only**, and
+    // it is append-only **by the profile**, and not by the policy of the
+    // repository: the withdrawals and the sequences are what the profile
+    // reads to know which versions are withdrawn and which sequence the
+    // list carries, they are signed by the identity of the deployment
+    // without any signature of their own, and a withdrawal that could be
+    // rewritten could also be erased. The repository of the deployment
+    // decides what it does with the content it holds, and the state of the
+    // profile is not content of a release.
+    //
+    // The state lives in the repository the profile publishes in, in the
+    // account the profile signs over, and the reservation is scoped to
+    // that repository: a repository is resolved in the account of whoever
+    // asks, so the state of the deployment is out of the reach of any
+    // other account, and in no other repository of anybody is the shape
+    // reserved.
+    let append_only = crate::packslip::is_the_maintained_state(
+        &state.packslip,
+        context.account().as_str(),
+        &target.repository,
+        &target.asset_path,
+    );
 
     // A Maven 2 repository decides here what is stored and what is only validated.
     let maven_file = if repository.format == RepositoryFormat::Maven2 {
@@ -297,6 +319,11 @@ pub async fn publish(
     // In Maven the replacement is decided by the file's version, not by `raw.replace`.
     let replace = match &maven_file {
         Some((_, replace)) => *replace,
+        // The maintained state of the profile is append-only, and the
+        // policy of the repository does not say otherwise: a repository
+        // that allows the replacement of its content does not get to
+        // rewrite the state of the profile.
+        None if append_only => policy::ReplacePolicy::Deny,
         None => policy::the_replace_policy(&repository.config.config_settings),
     };
     let declared = declared_digest(&headers)?;
@@ -305,6 +332,18 @@ pub async fn publish(
         && let Some(declared) = declared.as_ref()
         && declared != current
     {
+        if append_only {
+            record_audit(
+                &state,
+                context.principal().subject().as_str(),
+                context.account().as_str(),
+                "packslip.maintained_state.refused",
+                &format!("{}/{}", target.repository, target.asset_path),
+                AuditResult::Denied,
+                &correlation,
+            );
+            return Err(RawApiError::Conflict(crate::packslip::APPEND_ONLY_REASON));
+        }
         return Err(RawApiError::Conflict(
             "the path already holds another content",
         ));
@@ -328,7 +367,24 @@ pub async fn publish(
         declared,
         refuse_replacement,
     )
-    .await?;
+    .await
+    .map_err(|error| match error {
+        // The state of the profile is not rewritten, and the refusal says
+        // why: the reason is not the policy of the repository.
+        RawApiError::Conflict(_) if append_only => {
+            record_audit(
+                &state,
+                context.principal().subject().as_str(),
+                context.account().as_str(),
+                "packslip.maintained_state.refused",
+                &format!("{}/{}", target.repository, target.asset_path),
+                AuditResult::Denied,
+                &correlation,
+            );
+            RawApiError::Conflict(crate::packslip::APPEND_ONLY_REASON)
+        }
+        error => error,
+    })?;
 
     // Admission (HSP-153): a repository that declares it decides the digest
     // **before** the catalog is written. A refusal returns here, so nothing is
@@ -601,6 +657,28 @@ pub async fn delete(
         audit(&resource, AuditResult::Failed);
         return Err(RawApiError::MethodNotAllowed(
             "deleting is served for hosted raw repositories only",
+        ));
+    }
+    // The maintained state of the packslip profile is **append-only**: a
+    // withdrawal that could be deleted would put the release back in the
+    // signed list as an active one, and a sequence that could be deleted
+    // would make the list go back. The refusal is explicit: it is not a
+    // deletion that cannot be found, it is a deletion that is not served.
+    //
+    // The state lives in the repository the profile publishes in, in the
+    // account the profile signs over: the reservation is scoped to that
+    // repository, and a deletion of anything else is a deletion of the
+    // content of whoever asks.
+    if crate::packslip::is_the_maintained_state(
+        &state.packslip,
+        context.account().as_str(),
+        &target.repository,
+        &target.asset_path,
+    ) {
+        audit(&resource, AuditResult::Denied);
+        return Err(RawApiError::MethodNotAllowed(
+            "the maintained state of the packslip profile is append-only: a withdrawal and a \
+             sequence cannot be deleted",
         ));
     }
     // A frozen repository refuses a deletion as it refuses a publication

@@ -243,6 +243,14 @@ pub struct AppState {
     /// deployment and not by the request, because a request can be
     /// written by anybody.
     pub(crate) public_url: crate::public_url::PublicUrl,
+    /// The packslip profile of the deployment: the project it publishes,
+    /// the repository where the releases live, and the identities it signs
+    /// the lists with.
+    ///
+    /// A deployment that does not publish packslip releases carries the
+    /// disabled profile, and the well-known paths of the profile answer
+    /// 404 rather than an empty list.
+    pub(crate) packslip: crate::packslip::Profile,
     /// The ring of keys that signs the short-lived URLs of the provider
     /// mirror. Empty by default: a deployment without keys issues none.
     pub(crate) signed_urls: crate::signed_url::SignedUrls,
@@ -429,6 +437,7 @@ impl AppState {
             investigation: None,
             investigation_limits: crate::config::InvestigationConfig::default(),
             public_url: crate::public_url::PublicUrl::default(),
+            packslip: crate::packslip::Profile::disabled(),
             signed_urls: crate::signed_url::SignedUrls::unconfigured(),
             // Silent until the composition root reads the environment:
             // a state built by hand (a test, a binary that composes its
@@ -525,6 +534,7 @@ impl AppState {
             investigation: None,
             investigation_limits: crate::config::InvestigationConfig::default(),
             public_url: crate::public_url::PublicUrl::default(),
+            packslip: crate::packslip::Profile::disabled(),
             signed_urls: crate::signed_url::SignedUrls::unconfigured(),
             // Silent until the composition root reads the environment:
             // a state built by hand (a test, a binary that composes its
@@ -619,6 +629,12 @@ impl AppState {
     /// Set the public address of the deployment.
     pub fn with_public_url(mut self, public_url: crate::public_url::PublicUrl) -> Self {
         self.public_url = public_url;
+        self
+    }
+
+    /// The packslip profile of the deployment.
+    pub fn with_packslip(mut self, packslip: crate::packslip::Profile) -> Self {
+        self.packslip = packslip;
         self
     }
 

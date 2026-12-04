@@ -79,3 +79,34 @@ else
         emit_lab_ownership_metadata
     } | tee "$status"
 fi
+
+# El laboratorio del perfil packslip (HSP-378): el cliente real `mise` y la
+# herramienta de referencia `packslip` viven fuera del repositorio, y su IT
+# necesita ademas el alpha del catalogo. Su estado se declara en su propio
+# fichero, y no en el del gate: una linea NOT_RUN en el fichero del gate
+# marcaria como NO_CORRIDO un target que si se ha corrido.
+#
+# La deteccion del laboratorio es **una** y tiene **dos** predicados: el
+# toolchain del cliente esta, y el alpha del catalogo esta. El gate, el
+# target y el propio test preguntan al mismo script
+# (`scripts/packslip-lab.sh`), y el script decide con los dos: un fichero de
+# estado que declara RUN mientras el target se salta a si mismo, o al reves,
+# es la confusion que este gate existe para evitar.
+#
+# El codigo de salida del script distingue los dos casos, porque sus
+# consecuencias son distintas: sin alpha no hay IT que correr y el target
+# se salta a si mismo (NOT_RUN), y sin toolchain el target no puede
+# saltarse (HODEI_REQUIRE_IT=1) y la etapa falla.
+packslip_status=target/uat/packslip-it-status.txt
+packslip_toolchain="${HODEI_PACKSLIP_TOOLCHAIN:-/var/mnt/DiscoAgentic/tools/packslip-toolchain}"
+packslip_detector="$(dirname "$0")/packslip-lab.sh"
+packslip_code=0
+packslip_paths="$("${packslip_detector}" "${packslip_toolchain}" 2>&1)" || packslip_code=$?
+case "${packslip_code}" in
+    0)
+        echo "${packslip_paths}" | tee "$packslip_status"
+        ;;
+    *)
+        echo "${packslip_paths}" | tee "$packslip_status" >&2
+        ;;
+esac

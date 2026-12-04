@@ -654,6 +654,104 @@ impl PublicUrlConfig {
     }
 }
 
+/// The packslip profile: the signed releases Hodei serves.
+///
+/// The profile is written down at <https://packslip.dev/release/v1/> and it
+/// is what a `mise` client reads through its `packslip:` backend. Hodei is
+/// two things in it, and the two have two different identities:
+///
+/// - the **publisher** of a tool of its own, whose release list is signed
+///   with the publisher key;
+/// - a **stamper**, which approves the releases of other vendors with the
+///   stamper key.
+///
+/// The two keys are two different keys on purpose: an approval signed with
+/// the key of a publisher could be read as the signature of that
+/// publisher, and an approval must never be that.
+///
+/// The keys are named by **path**, and never written here: a key in a
+/// configuration file is a key in every copy of it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PackslipConfig {
+    /// Whether the deployment publishes packslip releases at all.
+    ///
+    /// Default: false. A deployment without it answers 404 at the
+    /// well-known paths of the profile.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The account the deployment publishes in.
+    ///
+    /// The profile signs **always** over this account: the lists it serves
+    /// describe the repository of the deployment and never the repository of
+    /// whoever asks. Without it the deployment would sign, with its own
+    /// publisher key, a list of whatever repository the caller happens to
+    /// have, and that list would be indistinguishable from a list of the
+    /// deployment's own releases.
+    ///
+    /// It is required when the profile is enabled: a deployment that does
+    /// not say in which account it publishes does not boot.
+    #[serde(default)]
+    pub account: String,
+    /// The project Hodei publishes as its own tool: a host name, such as
+    /// `mytool.example.com`.
+    ///
+    /// It must be the host of the public address of the deployment: a
+    /// client reads the release list of a domain project at
+    /// `https://<host>/.well-known/packslip.json`, and a project whose host
+    /// is another one would be read from a place where the deployment does
+    /// not answer.
+    #[serde(default)]
+    pub project: String,
+    /// The hosted raw repository where the bundles and the artifacts live.
+    #[serde(default)]
+    pub repository: String,
+    /// The secret key Hodei signs its own release lists with.
+    #[serde(default)]
+    pub publisher_key_path: String,
+    /// The public key that goes with it.
+    #[serde(default)]
+    pub publisher_public_key_path: String,
+    /// The secret key Hodei signs its approval lists with.
+    #[serde(default)]
+    pub stamper_key_path: String,
+    /// The public key that goes with it.
+    #[serde(default)]
+    pub stamper_public_key_path: String,
+    /// The public keys of the vendors whose bundles Hodei verifies before it
+    /// approves them.
+    #[serde(default)]
+    pub vendor_public_key_paths: Vec<String>,
+    /// How long a signed list is valid, in seconds.
+    ///
+    /// Default: 86400 (a day). A consumer refuses a list that expired, and
+    /// the list is signed when it is served, so the lifetime is the window
+    /// in which a consumer that read it once may act on it.
+    #[serde(default = "the_default_packslip_list_ttl_secs")]
+    pub list_ttl_secs: u64,
+}
+
+impl Default for PackslipConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            account: String::new(),
+            project: String::new(),
+            repository: String::new(),
+            publisher_key_path: String::new(),
+            publisher_public_key_path: String::new(),
+            stamper_key_path: String::new(),
+            stamper_public_key_path: String::new(),
+            vendor_public_key_paths: Vec::new(),
+            list_ttl_secs: the_default_packslip_list_ttl_secs(),
+        }
+    }
+}
+
+fn the_default_packslip_list_ttl_secs() -> u64 {
+    86_400
+}
+
 /// The signing of short-lived URLs.
 ///
 /// Some clients download an archive without any credential (the Terraform
@@ -1291,6 +1389,11 @@ pub struct AppConfig {
     /// told about, and the proxies whose forwarded headers are believed.
     #[serde(default)]
     pub public_url: PublicUrlConfig,
+
+    /// The packslip profile: the signed releases Hodei publishes and the
+    /// approvals it signs.
+    #[serde(default)]
+    pub packslip: PackslipConfig,
 
     /// The authority of the graph: the Dgraph deployment this service
     /// reads and writes. It is the single authority of the metadata and it
@@ -2052,6 +2155,46 @@ mod tests {
             .expect("the text is valid TOML")
             .try_deserialize::<AppConfig>()
             .expect_err("the text lacks required sections")
+    }
+
+    /// Las claves de los fabricantes no se pueden dar por el entorno.
+    ///
+    /// El entorno escribe un valor por variable, y el separador de listas
+    /// solo se aplica a las claves declaradas: `vendor_public_key_paths` no
+    /// es una de ellas, y su valor llega como una cadena donde la
+    /// configuración espera una secuencia. La carga de la configuración
+    /// falla, y con ella el arranque: la lista de claves de los
+    /// fabricantes va en el fichero de configuración.
+    #[test]
+    fn the_vendor_keys_cannot_be_given_by_the_environment() {
+        let mut map = std::collections::HashMap::new();
+        map.insert(
+            "HODEI_PACKSLIP__VENDOR_PUBLIC_KEY_PATHS".to_string(),
+            "/etc/hodei/vendor.pub".to_string(),
+        );
+        let environment = Environment::with_prefix("HODEI")
+            .prefix_separator("_")
+            .separator("__")
+            .try_parsing(true)
+            .list_separator(",")
+            .with_list_parse_key("security.cors_allowed_origins")
+            .with_list_parse_key("proxy.allowed_hosts")
+            .with_list_parse_key("proxy.allowed_credentials")
+            .with_list_parse_key("public_url.trusted_proxies")
+            .source(Some(map));
+        let built = Config::builder()
+            .add_source(File::with_name("config/default").required(false))
+            .add_source(environment)
+            .build()
+            .expect("the configuration is built");
+        let error = built
+            .try_deserialize::<AppConfig>()
+            .expect_err("the list of the vendor keys cannot come from the environment");
+        let text = error.to_string();
+        assert!(
+            text.contains("expected a sequence"),
+            "the failure names the type that the environment wrote: {text}"
+        );
     }
 
     #[test]
