@@ -48,7 +48,12 @@
 //! - the keys of the conformance mock against themselves, at every level
 //!   of the mock —the cell, the case, the field—: a key declared twice is
 //!   a truth the guard cannot read, because JavaScript keeps the last one
-//!   and the guard would be reading the first.
+//!   and the guard would be reading the first;
+//! - the declarations of the fixture against themselves: a declaration
+//!   the fixture holds twice is a truth the guard cannot read either,
+//!   because JavaScript keeps one of the two —the last one in a scope,
+//!   the innermost one when a scope precedes the module-level one— and
+//!   the guard would be reading the other.
 //!
 //! Every truth of the fixture is tied **per cell**, and not per format:
 //! the release names one dialect and one list of requirements per cell,
@@ -83,6 +88,16 @@
 //! read a truth the fixture does not say. The marker has to be found
 //! outside every literal, and the ranges the literals occupy are what
 //! tells the two apart.
+//!
+//! And a declaration the fixture holds **twice** is not a declaration
+//! the guard can read either. The shadow of a declaration does not have
+//! to be a comment nor a string: it can be a second declaration, in an
+//! inner scope, in front of the real one. JavaScript keeps one of the
+//! two, and the guard, reading the first, would tie the fixture to a
+//! truth the fixture does not use —and to the truth of a copy that
+//! nobody runs. The guard refuses to choose between the two: a fixture
+//! that declares the same thing twice is a fixture the guard has to be
+//! told about, not a fixture to guess.
 //!
 //! A literal the fixture escapes is read, and read as the value it
 //! spells: a refusal note that says `it isn't` is compared as `it isn't`,
@@ -168,14 +183,33 @@ fn the_fixture() -> String {
 /// A marker that a literal holds is not a declaration of the fixture: a
 /// string that names the declaration —in a remark, in a note, in a
 /// constant— is a value, and a guard that read it would tie the fixture
-/// to a truth the fixture does not say. The first occurrence of the
-/// marker is the one the guard has to read, and it is the first one
-/// that is **not** inside a literal.
+/// to a truth the fixture does not say.
+///
+/// A marker the fixture declares **twice** is not a declaration the
+/// guard can read either: JavaScript keeps one of the two, and the
+/// guard would be reading the other. The copy that shadows the real one
+/// does not have to be at the top level —an inner scope that precedes
+/// the module-level declaration shadows it— and the copy may even be
+/// the one that is wrong, so the guard refuses to choose.
 ///
 /// The ranges the literals occupy are measured in the text without the
 /// comments, which is the text every reader of the fixture reads.
 fn the_declaration_of(text: &str, marker: &str) -> Option<usize> {
+    let mut declarations = the_declarations_of(text, marker).into_iter();
+    let first = declarations.next();
+    if declarations.next().is_some() {
+        the_declaration_is_repeated(marker);
+    }
+    first
+}
+
+/// Every place a marker is declared, outside every literal.
+///
+/// The positions are the offsets of the marker in the text, and the
+/// order they are found in is the order they appear in the fixture.
+fn the_declarations_of(text: &str, marker: &str) -> Vec<usize> {
     let literals = the_literal_ranges(text);
+    let mut declarations = Vec::new();
     let mut from = 0;
     while let Some(offset) = text[from..].find(marker) {
         let at = from + offset;
@@ -183,11 +217,25 @@ fn the_declaration_of(text: &str, marker: &str) -> Option<usize> {
             .iter()
             .any(|(start, end)| at >= *start && at < *end)
         {
-            return Some(at);
+            declarations.push(at);
         }
         from = at + 1;
     }
-    None
+    declarations
+}
+
+/// The panic that says the fixture declares a declaration twice.
+///
+/// A declaration the fixture holds twice is a truth the guard cannot
+/// read: JavaScript keeps one of them —the last one in a scope, the
+/// innermost one when a scope precedes the module-level declaration—
+/// and the guard, reading the first, would tie the fixture to a truth
+/// the fixture does not use.
+fn the_declaration_is_repeated(marker: &str) -> ! {
+    panic!(
+        "the fixture declares {marker:?} more than once: JavaScript keeps one of \
+         them and the guard cannot tell which one the fixture means"
+    )
 }
 
 /// The ranges the literals of a text occupy, in bytes.
@@ -1532,6 +1580,43 @@ fn the_fixture_declares_no_duplicated_key() {
     the_cell_dialects(&fixture);
     the_cell_requires(&fixture);
     the_conformance_entries(&fixture);
+}
+
+/// The fixture declares no declaration twice.
+///
+/// A declaration the fixture holds twice is a truth the guard cannot
+/// read: JavaScript keeps one of them —the last one in a scope, the
+/// innermost one when a scope precedes the module-level declaration—
+/// and the guard, reading the first, would tie the fixture to a truth
+/// the fixture does not use. The shadow of a declaration does not have
+/// to be a comment nor a string: an inner scope that declares the same
+/// constant shadows the module-level one without saying anything, and
+/// the whole chain of the frontend stays green while the fixture drifts.
+#[test]
+fn the_fixture_declares_no_declaration_twice() {
+    let fixture = the_fixture();
+    let whole = the_without_comments(&fixture);
+    for marker in [
+        "const DECLARED_FORMATS = [",
+        "const MODES = [",
+        "const PROTOCOL_ONLY = new Set([",
+        UNSUPPORTED_NOTES,
+        CELL_DIALECTS,
+        REFUSED_DIALECTS,
+        CELL_REQUIRES,
+        "const SIGNED_URLS_REASON =",
+        CONFORMANCE,
+    ] {
+        let declarations = the_declarations_of(&whole, marker);
+        assert_eq!(
+            declarations.len(),
+            1,
+            "the fixture declares {marker:?} {} times and the guard cannot tell \
+             which one the fixture means: the one at {:?}",
+            declarations.len(),
+            declarations
+        );
+    }
 }
 
 /// The fixture says the reason the backend says for the missing signing
