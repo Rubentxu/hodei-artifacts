@@ -244,24 +244,28 @@ pub fn check(document: &Value) -> Vec<Issue> {
     // The description is composed: it is accepted only when it is the
     // composed one, which is what a descriptor read back from this
     // registry carries.
-    if let (Some(name), Some(Value::String(found))) = (&name, fields.get("description")) {
-        let composed = the_description(name);
-        if *found != composed {
-            issues.push(Issue::new(
-                "/description",
-                format!(
-                    "the description is composed by the registry; the publisher does not \
-                     write prose (the composed description is {composed:?})"
-                ),
-                PROFILE_REFERENCE,
-            ));
+    match fields.get("description") {
+        None => {}
+        Some(Value::String(found)) => {
+            if let Some(name) = &name {
+                let composed = the_description(name);
+                if *found != composed {
+                    issues.push(Issue::new(
+                        "/description",
+                        format!(
+                            "the description is composed by the registry; the publisher does \
+                             not write prose (the composed description is {composed:?})"
+                        ),
+                        PROFILE_REFERENCE,
+                    ));
+                }
+            }
         }
-    } else if fields.get("description").is_some() {
-        issues.push(Issue::new(
+        Some(_) => issues.push(Issue::new(
             "/description",
             "the description of the document is not a text",
             PROFILE_REFERENCE,
-        ));
+        )),
     }
 
     // The schema of the contract is a controlled value: the one of the
