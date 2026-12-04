@@ -28,9 +28,9 @@
 //! the go.sum suite uses), with the client's CA bundle carrying the
 //! bridge certificate.
 //!
-//! The capabilities endpoint exposes `apm-registry` with the hosted
-//! modality served and accredited **with the native client**: what is not
-//! declared (proxy, group) is said as refused, with its note.
+//! The capabilities endpoint exposes `apm-registry` with the hosted, the
+//! proxy (HSP-379) and the group (HSP-382) modalities served and
+//! accredited **with the native client**.
 
 mod support;
 
@@ -540,9 +540,9 @@ fn the_surface_refuses_what_it_does_not_serve_and_says_what_is_accredited() {
     );
 
     // AC: the capabilities endpoint says exactly what the cell is: the
-    // hosted and the proxy modalities are declarable, served and
-    // accredited with the native client (the proxy since HSP-379); the
-    // group is refused, with its note.
+    // hosted, the proxy and the group modalities are declarable, served
+    // and accredited with the native client (the proxy since HSP-379 and
+    // the group since HSP-382).
     let reply = request(port, "GET", "/api/v1/capabilities", Some(&alice), b"");
     assert_eq!(reply.status, 200, "the capabilities are served");
     let capabilities: serde_json::Value =
@@ -565,8 +565,8 @@ fn the_surface_refuses_what_it_does_not_serve_and_says_what_is_accredited() {
         .collect();
     assert_eq!(
         modes,
-        vec!["hosted", "proxy"],
-        "the hosted and the proxy modalities are offered: {apm}"
+        vec!["hosted", "proxy", "group"],
+        "the hosted, the proxy and the group modalities are offered: {apm}"
     );
     for mode in ["hosted", "proxy", "group"] {
         let operation = apm["operations"]
@@ -580,33 +580,18 @@ fn the_surface_refuses_what_it_does_not_serve_and_says_what_is_accredited() {
             operation["experimental"], true,
             "every apm operation is marked experimental: {operation}"
         );
-        if mode == "hosted" || mode == "proxy" {
-            assert_eq!(operation["declarable"], true, "{operation}");
-            assert_eq!(operation["served"], true, "{operation}");
-            assert_eq!(operation["accreditation"], "native_client", "{operation}");
-            assert_eq!(
-                operation["accredited_with_native_client"], true,
-                "{operation}"
-            );
-            let note = operation["note"].as_str().expect("the experimental note");
-            assert!(
-                note.contains("experimental"),
-                "the {mode} note states the experimental status: {note}"
-            );
-        } else {
-            assert_eq!(operation["declarable"], false, "{operation}");
-            assert_eq!(operation["served"], false, "{operation}");
-            assert_eq!(operation["accreditation"], "not_supported", "{operation}");
-            assert_eq!(
-                operation["accredited_with_native_client"], false,
-                "{operation}"
-            );
-            let note = operation["note"].as_str().expect("the note");
-            assert!(
-                note.contains("apm") && note.contains("hosted"),
-                "the note names what is served and what waits: {note}"
-            );
-        }
+        assert_eq!(operation["declarable"], true, "{operation}");
+        assert_eq!(operation["served"], true, "{operation}");
+        assert_eq!(operation["accreditation"], "native_client", "{operation}");
+        assert_eq!(
+            operation["accredited_with_native_client"], true,
+            "{operation}"
+        );
+        let note = operation["note"].as_str().expect("the experimental note");
+        assert!(
+            note.contains("experimental"),
+            "the {mode} note states the experimental status: {note}"
+        );
     }
 
     support::stop(&mut service);
@@ -1606,9 +1591,11 @@ fn raw_http_put_validates_enforces_immutability_idempotency_and_decodes_versions
 /// - unauthorized caller (`carol`) on `apm` proxy/group gets `403` on GET,
 ///   HEAD and PUT (Cedar runs BEFORE mode check — no mode oracle);
 /// - authorized caller (`alice`) on `apm` proxy/group gets `404` on GET
-///   (unsupported mode) and `405` on PUT (no client writes);
-/// - catalog creation API refuses `format: "apm"` with `mode: "proxy"` or
-///   `mode: "group"` with `400`.
+///   (the proxy cannot reach its upstream and the group has nothing to
+///   serve) and `405` on PUT (no client writes);
+/// - catalog creation API accepts `format: "apm"` with `mode: "proxy"` or
+///   `mode: "group"` (201), and refuses a group that declares no members
+///   (400).
 #[test]
 fn proxy_and_group_refusals_and_cedar_before_mode_oracle_defense() {
     let deployment = Deployment::new();
@@ -1684,13 +1671,13 @@ fn proxy_and_group_refusals_and_cedar_before_mode_oracle_defense() {
             "carol PUT on `{repo}` must answer 403"
         );
 
-        // Authorized alice: the group is not served, so a read is an
-        // absence (404). The proxy **is** served since HSP-379, so its
-        // read goes to the upstream that the configuration declares, and
-        // that upstream is not one this deployment may reach (the egress
-        // list is empty): the answer is a 502 and not an absence. The PUT
-        // is a 405 on both (a repository kind that does not accept client
-        // writes).
+        // Authorized alice: the group is served since HSP-382, and its
+        // member holds no package, so the read is an absence (404). The
+        // proxy **is** served since HSP-379, so its read goes to the
+        // upstream that the configuration declares, and that upstream is
+        // not one this deployment may reach (the egress list is empty):
+        // the answer is a 502 and not an absence. The PUT is a 405 on
+        // both (a repository kind that does not accept client writes).
         let expected_get = if repo == "skills-group" { 404 } else { 502 };
         let get_unsupported = request(
             port,
@@ -1729,9 +1716,10 @@ fn proxy_and_group_refusals_and_cedar_before_mode_oracle_defense() {
         );
     }
 
-    // The creation API refuses `apm` with `group` (400) and accepts it
-    // with `proxy` (201), which is a modality the release serves since
-    // HSP-379. The proxy declares the upstream it resolves against.
+    // The creation API accepts `apm` with `proxy` (201), a modality the
+    // release serves since HSP-379, and with `group` (201), a modality it
+    // serves since HSP-382. The proxy declares the upstream it resolves
+    // against; the group declares the members it composes.
     let proxy_body = serde_json::json!({
         "name": "new-apm-proxy",
         "format": "apm",
@@ -1741,7 +1729,7 @@ fn proxy_and_group_refusals_and_cedar_before_mode_oracle_defense() {
                 "upstream": {
                     "id": "upstream-skills",
                     "url": "https://upstream.example.invalid/",
-                    "scopes": ["/"],
+                    "scopes": ["/"]
                 }
             }
         }
@@ -1766,6 +1754,30 @@ fn proxy_and_group_refusals_and_cedar_before_mode_oracle_defense() {
         "name": "new-apm-group",
         "format": "apm",
         "mode": "group",
+        "settings": { "group": { "members": ["skills-hosted"] } }
+    })
+    .to_string();
+    let reply = request_with_content_type(
+        port,
+        "POST",
+        "/api/v1/catalog/repositories",
+        Some(&alice),
+        "application/json",
+        group_body.as_bytes(),
+    );
+    assert_eq!(
+        reply.status,
+        201,
+        "creating an apm group repository must be accepted: {}",
+        String::from_utf8_lossy(&reply.body)
+    );
+
+    // A group that declares no members is refused: a composition without
+    // members would have nothing to compose, and it is not a group.
+    let group_body = serde_json::json!({
+        "name": "new-apm-group-without-members",
+        "format": "apm",
+        "mode": "group",
     })
     .to_string();
     let reply = request_with_content_type(
@@ -1779,13 +1791,13 @@ fn proxy_and_group_refusals_and_cedar_before_mode_oracle_defense() {
     assert_eq!(
         reply.status,
         400,
-        "creating an apm group repository must be refused with 400: {}",
+        "creating an apm group repository without members must be refused with 400: {}",
         String::from_utf8_lossy(&reply.body)
     );
     let text = String::from_utf8_lossy(&reply.body);
     assert!(
-        text.contains("does not serve") && text.contains("group"),
-        "400 refusal must cite unsupported modality `group`: {text}"
+        text.contains("members"),
+        "the 400 refusal names what the group does not declare: {text}"
     );
 
     support::stop(&mut service);

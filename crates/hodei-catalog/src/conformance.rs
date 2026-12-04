@@ -871,10 +871,11 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             // version that two members declare with other bytes is a
             // conflict and not a substitution, a package that the account
             // already published is not resolved from an upstream, a
-            // member the principal cannot read is omitted without saying
-            // it exists, and the group does not publish. They are
-            // protocol cases: they drive the wire with the real `curl`,
-            // not with the native client.
+            // namespace that the group reserves is not resolved from its
+            // public members, a member the principal cannot read is
+            // omitted without saying it exists, and the group does not
+            // publish. They are protocol cases: they drive the wire with
+            // the real `curl`, not with the native client.
             ConformanceCase {
                 suite: "hsp382_apm_group",
                 case: "the_group_refuses_a_version_that_two_members_declare_with_other_bytes",
@@ -884,6 +885,12 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             ConformanceCase {
                 suite: "hsp382_apm_group",
                 case: "the_group_does_not_resolve_a_reserved_package_from_its_proxy_members",
+                client: "curl",
+                modality: "group",
+            },
+            ConformanceCase {
+                suite: "hsp382_apm_group",
+                case: "the_group_does_not_resolve_a_reserved_namespace_from_its_proxy_members",
                 client: "curl",
                 modality: "group",
             },
@@ -1057,7 +1064,7 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
             "experimental format: apm proxy resolves the versions document and the package archive against the upstream registry the repository declares, keeps the digest and the origin of what it downloaded, answers from its own cache when the upstream is gone and never publishes; the client is the pinned apm 0.39.2 and the upstream proven is a second Hodei speaking the same APM Registry HTTP API v1, not a public marketplace"
         }
         (RepositoryFormat::Apm, RepositoryMode::Group) => {
-            "experimental format: apm group composes the versions its members declare, each version is owned by the first member in the configured precedence and is served by it with its digest and its origin, a package the account already holds hosted is never resolved from an upstream, a version two members declare with other bytes is a conflict and not a substitution, a member the principal cannot read is omitted without saying it exists, a member that fails stops the resolution, and the group never publishes; the client is the pinned apm 0.39.2 and the upstream proven is a second Hodei speaking the same APM Registry HTTP API v1, not a public marketplace"
+            "experimental format: apm group composes the versions its members declare, each version is owned by the first member in the configured precedence and is served by it with its digest and its origin, a package the account already holds hosted is never resolved from an upstream, a namespace the group reserves is never resolved from its public members, a version two members declare with other bytes is a conflict and not a substitution, a member the principal cannot read is omitted without saying it exists, a member that fails stops the resolution, and the group never publishes; the client is the pinned apm 0.39.2 and the upstream proven is a second Hodei speaking the same APM Registry HTTP API v1, not a public marketplace"
         }
         _ => "",
     }

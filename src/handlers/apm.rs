@@ -75,8 +75,8 @@ use base64::Engine as _;
 use futures_util::StreamExt as _;
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
-    AssetRecord, PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
-    UpstreamConfig,
+    AssetRecord, CatalogError, PackageCoordinates, RepositoryDescriptor, RepositoryFormat,
+    RepositoryMode, UpstreamConfig,
     apm::{self, PackageRef, Route, VersionEntry},
 };
 use hodei_evidence::domain::content::ContentDigest;
@@ -86,9 +86,9 @@ use std::sync::Arc;
 use url::Url;
 
 use super::raw::{
-    RawApiError, Resolved, apply_cache_headers, apply_common_headers, the_admission_error,
-    the_blob_error, the_catalog, the_content_store, the_current_asset, the_decision,
-    the_publication_error, the_repository_in, the_resolved_asset, write_the_content,
+    RawApiError, Resolved, apply_cache_headers, apply_common_headers, apply_group_headers,
+    the_admission_error, the_blob_error, the_catalog, the_content_store, the_current_asset,
+    the_decision, the_publication_error, the_repository_in, the_resolved_asset, write_the_content,
 };
 use super::raw_group::{Step, record_resolution, trail_text};
 use crate::app_state::AppState;
@@ -97,6 +97,7 @@ use crate::publication::{
     ImmutableAssetPublication, PublicationError, PublicationPorts, WriteGateError, authorize_write,
     publish_immutable_idempotent,
 };
+use crate::resolution::CacheStatus;
 use crate::upload_budget::{UploadBudget, UploadBudgetRefusal, UploadLease};
 
 /// The chunk the CAS delivers per read: the same size the other
@@ -1058,10 +1059,9 @@ async fn the_proxy_archive(
         context,
         repository,
         package,
-        version,
+        entry,
         head,
         correlation,
-        &entry.digest_hex,
     )
     .await
 }
@@ -1074,16 +1074,21 @@ async fn the_proxy_archive(
 /// validated **fail-closed** with the limits of the dialect, on the proxy
 /// path as on the hosted one: an upstream that delivers bytes that are not
 /// a package of this dialect does not get them served.
+///
+/// The version comes with its entry, because the version and the digest it
+/// was declared with are one fact and not two: an archive served for a
+/// digest nobody declared is not the archive of that version.
 async fn the_proxy_archive_of(
     state: &AppState,
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,
     package: &PackageRef,
-    version: &str,
+    entry: &VersionEntry,
     head: bool,
     correlation: &str,
-    digest_hex: &str,
 ) -> Result<Response, Failure> {
+    let version = entry.version.as_str();
+    let digest_hex = entry.digest_hex.as_str();
     let upstream = the_upstream(repository)?;
     let asset_path = package.the_download_path(version);
     let url = the_upstream_url(&upstream, &asset_path)?;
@@ -1187,10 +1192,14 @@ async fn the_proxy_archive_of(
 // The group
 // ---------------------------------------------------------------------------
 
+/// How a member of a group served what it declared: the status of the
+/// cache it answered from and the provenance of what it kept.
+type Served = (CacheStatus, Option<(String, String)>);
+
 /// What a member of a group says about a package.
 enum Declaration {
-    /// The versions that the member declares.
-    Versions(Vec<VersionEntry>),
+    /// The versions that the member declares, and how it served them.
+    Versions(Vec<VersionEntry>, Option<Served>),
     /// The member says with certainty that it does not have the package.
     Missing,
     /// The member failed: the resolution stops there.
@@ -1220,6 +1229,39 @@ struct Composition {
     reserved: Option<Reservation>,
     /// The versions, each one with the member that owns it.
     versions: Vec<apm::OwnedVersion>,
+    /// The members that contributed versions, with how they served them.
+    contributors: Vec<(String, Served)>,
+}
+
+/// How much an answer can be trusted to be current: the lower the rank, the
+/// less it can be trusted.
+///
+/// A member that answered from a stale copy, or offline, makes the composed
+/// answer as stale as it is: the document is a sum of what the members said,
+/// and a stale member contributes stale bytes to it.
+fn the_freshness(status: CacheStatus) -> u8 {
+    match status {
+        CacheStatus::Offline => 0,
+        CacheStatus::Stale => 1,
+        CacheStatus::Hit => 2,
+        CacheStatus::Miss => 3,
+        CacheStatus::Revalidated => 3,
+        CacheStatus::Refreshed => 3,
+    }
+}
+
+/// The cache status the group reports for a composed answer.
+///
+/// The answer is as fresh as its least fresh contributor, and the
+/// provenance named is the one of the member that reached it. A group
+/// whose members answered from their own caches says so, instead of
+/// presenting a composed document as if it had just been fetched.
+fn the_group_cache(contributors: &[(String, Served)]) -> Option<Served> {
+    contributors
+        .iter()
+        .map(|(_, served)| served)
+        .min_by_key(|(status, _)| the_freshness(*status))
+        .cloned()
 }
 
 /// The versions document of a package, resolved through the group.
@@ -1253,7 +1295,11 @@ async fn the_group_versions(
         .map(apm::OwnedVersion::the_entry)
         .collect();
     let document = apm::versions_document(package, &versions);
-    Ok(json_response(StatusCode::OK, &document, correlation))
+    let mut response = json_response(StatusCode::OK, &document, correlation);
+    // The answer says where it came from: the composed document is as
+    // fresh as the least fresh member that contributed to it.
+    apply_cache_headers(&mut response, &the_group_cache(&composition.contributors));
+    Ok(response)
 }
 
 /// The archive of a version, resolved through the group.
@@ -1287,24 +1333,22 @@ async fn the_group_archive(
         // the group is misconfigured and is not resolved halfway.
         return Err(Failure::Raw(RawApiError::Unavailable));
     };
-    match member.mode {
+    let entry = owned.the_entry();
+    let served = match member.mode {
         RepositoryMode::Proxy => {
-            the_proxy_archive_of(
-                state,
-                context,
-                member,
-                package,
-                version,
-                head,
-                correlation,
-                &owned.digest_hex,
-            )
-            .await
+            the_proxy_archive_of(state, context, member, package, &entry, head, correlation).await?
         }
-        _ => {
-            the_archive(state, context, member, package, version, head, correlation).await
-        }
-    }
+        _ => the_archive(state, context, member, package, version, head, correlation).await?,
+    };
+    let mut response = served;
+    // The answer names the member that owns the version: the group does
+    // not serve bytes of its own, it serves the bytes of the member that
+    // declared them.
+    apply_group_headers(
+        &mut response,
+        &Some((owned.owner.clone(), group.config.version)),
+    );
+    Ok(response)
 }
 
 /// The composition of what the members of a group declare for a package.
@@ -1332,6 +1376,7 @@ async fn the_group_composition(
     let reserved = the_hosted_reservation(state, context, package).await?;
 
     let mut offered: Vec<(&str, Vec<VersionEntry>)> = Vec::with_capacity(leaves.len());
+    let mut contributors: Vec<(String, Served)> = Vec::new();
     for member in &leaves {
         let key = member.repo_key.clone();
         if reserved.is_some() && member.mode == RepositoryMode::Proxy {
@@ -1341,8 +1386,11 @@ async fn the_group_composition(
             continue;
         }
         match the_member_versions(state, context, member, package, correlation).await {
-            Declaration::Versions(versions) => {
+            Declaration::Versions(versions, served) => {
                 trail.push((key.clone(), Step::Hit));
+                if let Some(served) = served {
+                    contributors.push((key, served));
+                }
                 offered.push((member.repo_key.as_str(), versions));
             }
             Declaration::Missing => trail.push((key, Step::Miss)),
@@ -1397,6 +1445,7 @@ async fn the_group_composition(
         judgement,
         reserved,
         versions,
+        contributors,
     })
 }
 
@@ -1423,22 +1472,16 @@ async fn the_member_versions(
                 Ok(url) => url,
                 Err(error) => return Declaration::Failed(error),
             };
-            let document = match the_upstream_document(
-                state,
-                context,
-                member,
-                &asset_path,
-                url,
-                correlation,
-            )
-            .await
-            {
-                Ok((document, _)) => document,
-                // A 404 from a proxy means that the upstream does not have
-                // the package: it is a MISS, not a failure.
-                Err(Failure::Raw(RawApiError::NotFound)) => return Declaration::Missing,
-                Err(error) => return Declaration::Failed(error),
-            };
+            let (document, served) =
+                match the_upstream_document(state, context, member, &asset_path, url, correlation)
+                    .await
+                {
+                    Ok(answer) => answer,
+                    // A 404 from a proxy means that the upstream does not have
+                    // the package: it is a MISS, not a failure.
+                    Err(Failure::Raw(RawApiError::NotFound)) => return Declaration::Missing,
+                    Err(error) => return Declaration::Failed(error),
+                };
             let versions = match the_upstream_versions(&document, package) {
                 Ok(versions) => versions,
                 Err(error) => return Declaration::Failed(error),
@@ -1450,11 +1493,11 @@ async fn the_member_versions(
             if versions.is_empty() {
                 Declaration::Missing
             } else {
-                Declaration::Versions(versions)
+                Declaration::Versions(versions, Some((served.status, served.provenance)))
             }
         }
         _ => match the_hosted_versions(state, context, member, package).await {
-            Ok(versions) if !versions.is_empty() => Declaration::Versions(versions),
+            Ok(versions) if !versions.is_empty() => Declaration::Versions(versions, None),
             Ok(_) => Declaration::Missing,
             Err(error) => Declaration::Failed(error),
         },
@@ -1496,10 +1539,21 @@ async fn the_hosted_reservation(
         if repository.format != RepositoryFormat::Apm || repository.mode != RepositoryMode::Hosted {
             continue;
         }
-        let known = reader
+        let known = match reader
             .assets_under(account, &repository.repo_key, &prefix)
             .await
-            .map_err(|error| Failure::from(the_publication_error(&error)))?;
+        {
+            Ok(known) => known,
+            // The catalog denies the listing of a repository the principal
+            // cannot read: the holder is invisible, and what it may hold
+            // is unknown. The package stays reserved and the answer never
+            // says that the repository exists.
+            Err(CatalogError::Denied { .. }) => {
+                invisible = true;
+                continue;
+            }
+            Err(error) => return Err(Failure::from(the_publication_error(&error))),
+        };
         if known.is_empty() {
             continue;
         }

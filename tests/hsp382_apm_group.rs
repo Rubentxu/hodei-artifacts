@@ -82,9 +82,16 @@ const VALID_SKILL_DOC: &[u8] = b"---\nname: hello\ndescription: says hello\n---\
 
 /// A valid package: `apm.yml` at the root and one Agent Skill.
 fn a_package(manifest: &str, skill: &[u8]) -> Vec<u8> {
+    a_package_with_skill(manifest, "hello", skill)
+}
+
+/// A valid package whose Agent Skill has a name of its own: the skill is
+/// deployed under `.apm/skills/<name>/SKILL.md`, so two packages of the
+/// same project do not deploy over each other.
+fn a_package_with_skill(manifest: &str, name: &str, skill: &[u8]) -> Vec<u8> {
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     with_entry(&mut writer, "apm.yml", manifest.as_bytes());
-    with_entry(&mut writer, ".apm/skills/hello/SKILL.md", skill);
+    with_entry(&mut writer, &format!(".apm/skills/{name}/SKILL.md"), skill);
     with_entry(&mut writer, "README.md", b"# a package of the suite\n");
     writer.finish().expect("the zip").into_inner()
 }
@@ -107,16 +114,25 @@ fn sha256_hex(bytes: &[u8]) -> String {
 /// archive of a version is **content** (immutable by its digest). The TTL
 /// is zero on purpose: every read revalidates against the upstream, and
 /// that is what lets the stale copy answer when the upstream is gone.
-fn the_proxy_repository(key: &str, upstream: &str) -> serde_json::Value {
+///
+/// The credential is the one the upstream demands, and it is **not** the
+/// credential of the client: the client of the group never travels to the
+/// upstream of a member.
+fn the_proxy_repository(key: &str, upstream: &str, credential: Option<&str>) -> serde_json::Value {
+    let mut upstream_configuration = serde_json::json!({
+        "id": "apm-upstream",
+        "url": upstream,
+        "scopes": ["v1/packages/"],
+    });
+    if let Some(credential) = credential {
+        upstream_configuration["credential_ref"] =
+            serde_json::Value::String(credential.to_string());
+    }
     serde_json::json!({
         "key": key,
         "format": "apm",
         "proxy": {
-            "upstream": {
-                "id": "apm-upstream",
-                "url": upstream,
-                "scopes": ["v1/packages/"],
-            },
+            "upstream": upstream_configuration,
             "cache": {
                 "metadata_paths": ["versions"],
                 "ttl": { "metadata_secs": 0, "content_secs": 0 },
@@ -125,6 +141,10 @@ fn the_proxy_repository(key: &str, upstream: &str) -> serde_json::Value {
         },
     })
 }
+
+/// The credential that the upstream of a member demands: it is the one of
+/// the account, and it is declared in the environment of the service.
+const THE_UPSTREAM_CREDENTIAL: &str = "env:HODEI_APM_UPSTREAM_TOKEN";
 
 /// The group of the suite: the members in the order of precedence.
 fn the_group(deployment: &Deployment, key: &str, members: &[&str]) {
@@ -399,7 +419,9 @@ fn the_lockfile(project: &Path) -> serde_yaml::Value {
 /// the archive bytes).
 fn the_locked_entry(project: &Path, identity: &str) -> serde_yaml::Value {
     let lock = the_lockfile(project);
-    let dependencies = lock["dependencies"].as_sequence().expect("the dependencies");
+    let dependencies = lock["dependencies"]
+        .as_sequence()
+        .expect("the dependencies");
     let entry = dependencies
         .iter()
         .find(|entry| {
@@ -437,8 +459,12 @@ impl SecondHodei {
     fn start() -> Self {
         let deployment = Deployment::new();
         let root = deployment.directory.path().to_path_buf();
-        let skill = b"---\nname: hello\ndescription: says hello\n---\n\n# the proxy one\n".to_vec();
-        let package = a_package(&the_manifest(THE_PROXY, THE_PROXY_VERSION), &skill);
+        // The skill of the proxy dependency has a name of its own: the
+        // internal root of the account deploys another one, and the two
+        // do not fight over the same path.
+        let skill = b"---\nname: world\ndescription: says hello\n---\n\n# the proxy one\n".to_vec();
+        let package =
+            a_package_with_skill(&the_manifest(THE_PROXY, THE_PROXY_VERSION), "world", &skill);
         let package_path = root.join("tools-2.0.0.zip");
         std::fs::write(&package_path, &package).expect("the package is written");
         deployment.seed_apm(&[(
@@ -475,7 +501,10 @@ fn the_real_apm_client_installs_an_internal_root_and_a_proxy_dependency_through_
     let root = deployment.directory.path().to_path_buf();
     // The internal root: the hosted member of the account publishes it.
     let internal_skill = b"---\nname: hello\ndescription: says hello\n---\n\n# the internal one\n";
-    let internal = a_package(&the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION), internal_skill);
+    let internal = a_package(
+        &the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION),
+        internal_skill,
+    );
     let internal_path = root.join("web-skills-1.0.0.zip");
     std::fs::write(&internal_path, &internal).expect("the package is written");
     deployment.seed_apm(&[(
@@ -486,15 +515,23 @@ fn the_real_apm_client_installs_an_internal_root_and_a_proxy_dependency_through_
     deployment.seed_repositories(&[the_proxy_repository(
         "mirror",
         &upstream.the_upstream_url(),
+        Some(THE_UPSTREAM_CREDENTIAL),
     )]);
     // The group: the hosted member first, the proxy member second.
     the_group(&deployment, "all", &["internal", "mirror"]);
 
     let alice = support::token(FIRST_ACCOUNT, "alice");
-    let mut service = deployment.start(&[(
-        "HODEI_PROXY__ALLOWED_HOSTS",
-        &the_allowed_hosts(&[upstream.service.port]),
-    )]);
+    let mut service = deployment.start(&[
+        (
+            "HODEI_PROXY__ALLOWED_HOSTS",
+            &the_allowed_hosts(&[upstream.service.port]),
+        ),
+        (
+            "HODEI_PROXY__ALLOWED_CREDENTIALS",
+            "HODEI_APM_UPSTREAM_TOKEN",
+        ),
+        ("HODEI_APM_UPSTREAM_TOKEN", &alice),
+    ]);
 
     // The client speaks TLS: the bridge is in front of the service.
     let (bridge, bundle) = the_tls_bridge(&root.join("bridge"), service.port);
@@ -519,13 +556,21 @@ fn the_real_apm_client_installs_an_internal_root_and_a_proxy_dependency_through_
     );
 
     // What is deployed is what each member holds: the skill of the
-    // internal root is the one the hosted member published.
+    // internal root is the one the hosted member published, and the skill
+    // of the proxy dependency is the one the upstream holds.
     let deployed = consumer.join(".agents/skills/hello/SKILL.md");
     assert!(deployed.is_file(), "the skill is deployed: {installed}");
     assert_eq!(
         support::sha256_of(&deployed),
         sha256_hex(internal_skill),
         "the deployed skill is the one of the internal root"
+    );
+    let deployed = consumer.join(".agents/skills/world/SKILL.md");
+    assert!(deployed.is_file(), "the skill is deployed: {installed}");
+    assert_eq!(
+        support::sha256_of(&deployed),
+        sha256_hex(&upstream.skill),
+        "the deployed skill is the one the upstream holds"
     );
 
     // The lockfile fixes the **origin** and the **digest** of each
@@ -604,6 +649,59 @@ fn the_real_apm_client_installs_an_internal_root_and_a_proxy_dependency_through_
         "the version carries the digest the upstream declared"
     );
 
+    // The archive of each version is served by the member that owns it,
+    // and the answer names that member: the group serves the bytes of the
+    // member, not bytes of its own.
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/all/v1/packages/acme/web-skills/versions/1.0.0/download",
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        200,
+        "the archive of the internal root is served: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(
+        answer.header("x-hodei-resolved-from").as_deref(),
+        Some("internal"),
+        "the internal root is served by the member that owns it: {}",
+        answer.headers
+    );
+    assert_eq!(
+        sha256_hex(&answer.body),
+        sha256_hex(&internal),
+        "the bytes served are the ones of the hosted member"
+    );
+
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/all/v1/packages/acme/tools/versions/2.0.0/download",
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        200,
+        "the archive of the proxy dependency is served: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(
+        answer.header("x-hodei-resolved-from").as_deref(),
+        Some("mirror"),
+        "the proxy dependency is served by the member that owns it: {}",
+        answer.headers
+    );
+    assert_eq!(
+        sha256_hex(&answer.body),
+        sha256_hex(&upstream.package),
+        "the bytes served are the ones the upstream holds"
+    );
+
     support::stop(&mut service);
     support::stop(&mut upstream.service);
 }
@@ -618,7 +716,10 @@ fn the_group_replays_the_install_with_the_client_cache_empty_and_the_upstream_go
     let deployment = Deployment::new();
     let root = deployment.directory.path().to_path_buf();
     let internal_skill = b"---\nname: hello\ndescription: says hello\n---\n\n# the internal one\n";
-    let internal = a_package(&the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION), internal_skill);
+    let internal = a_package(
+        &the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION),
+        internal_skill,
+    );
     let internal_path = root.join("web-skills-1.0.0.zip");
     std::fs::write(&internal_path, &internal).expect("the package is written");
     deployment.seed_apm(&[(
@@ -628,14 +729,22 @@ fn the_group_replays_the_install_with_the_client_cache_empty_and_the_upstream_go
     deployment.seed_repositories(&[the_proxy_repository(
         "mirror",
         &upstream.the_upstream_url(),
+        Some(THE_UPSTREAM_CREDENTIAL),
     )]);
     the_group(&deployment, "all", &["internal", "mirror"]);
 
     let alice = support::token(FIRST_ACCOUNT, "alice");
-    let mut service = deployment.start(&[(
-        "HODEI_PROXY__ALLOWED_HOSTS",
-        &the_allowed_hosts(&[upstream.service.port]),
-    )]);
+    let mut service = deployment.start(&[
+        (
+            "HODEI_PROXY__ALLOWED_HOSTS",
+            &the_allowed_hosts(&[upstream.service.port]),
+        ),
+        (
+            "HODEI_PROXY__ALLOWED_CREDENTIALS",
+            "HODEI_APM_UPSTREAM_TOKEN",
+        ),
+        ("HODEI_APM_UPSTREAM_TOKEN", &alice),
+    ]);
     let (bridge, bundle) = the_tls_bridge(&root.join("bridge"), service.port);
     let registry_url = format!("https://127.0.0.1:{}/apm/all", bridge.port);
 
@@ -683,6 +792,23 @@ fn the_group_replays_the_install_with_the_client_cache_empty_and_the_upstream_go
     assert!(
         replay.contains("Installed 2 APM dependencies"),
         "the replayed install reports the two dependencies: {replay}"
+    );
+
+    // What is deployed is what the group served: the skill of the proxy
+    // dependency is the one the upstream holds.
+    let deployed = second_project.join(".agents/skills/world/SKILL.md");
+    assert!(deployed.is_file(), "the skill is deployed: {replay}");
+    assert_eq!(
+        support::sha256_of(&deployed),
+        sha256_hex(&upstream.skill),
+        "the replayed skill is the one the upstream holds"
+    );
+    let deployed = second_project.join(".agents/skills/hello/SKILL.md");
+    assert!(deployed.is_file(), "the skill is deployed: {replay}");
+    assert_eq!(
+        support::sha256_of(&deployed),
+        sha256_hex(internal_skill),
+        "the replayed skill is the one of the internal root"
     );
 
     // The replayed lockfile pins the same digests and the same origin:
@@ -751,7 +877,10 @@ fn the_group_refuses_a_version_that_two_members_declare_with_other_bytes() {
     let deployment = Deployment::new();
     let root = deployment.directory.path().to_path_buf();
     // The same identity and the same version, with two different archives.
-    let one = a_package(&the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION), VALID_SKILL_DOC);
+    let one = a_package(
+        &the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION),
+        VALID_SKILL_DOC,
+    );
     let other = a_package(
         &the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION),
         b"---\nname: hello\ndescription: says hello\n---\n\n# the other one\n",
@@ -832,7 +961,10 @@ fn the_group_does_not_resolve_a_reserved_package_from_its_proxy_members() {
     let deployment = Deployment::new();
     let root = deployment.directory.path().to_path_buf();
     let internal_skill = b"---\nname: hello\ndescription: says hello\n---\n\n# the internal one\n";
-    let internal = a_package(&the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION), internal_skill);
+    let internal = a_package(
+        &the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION),
+        internal_skill,
+    );
     let internal_path = root.join("web-skills-1.0.0.zip");
     std::fs::write(&internal_path, &internal).expect("the package is written");
     deployment.seed_apm(&[(
@@ -865,6 +997,7 @@ fn the_group_does_not_resolve_a_reserved_package_from_its_proxy_members() {
     deployment.seed_repositories(&[the_proxy_repository(
         "mirror",
         &format!("http://127.0.0.1:{}/", upstream.port()),
+        None,
     )]);
     the_group(&deployment, "all", &["internal", "mirror"]);
 
@@ -945,10 +1078,12 @@ fn the_group_omits_a_member_the_principal_cannot_read() {
 
     // The policy of the deployment: alice may read the group, and she may
     // not read the member. The member is omitted from the walk.
+    //
+    // The principal is the HRN the credential carries, region included: the
+    // IAM subjects of the account have no region, and a policy that names
+    // another form does not match the principal that asks.
     deployment.write_policy(&format!(
-        "permit(principal == Iam::User::\"hrn:hodei:iam:{FIRST_ACCOUNT}:User/alice\", \
-         action == Artifacts::Action::\"DownloadAsset\", \
-         resource == Artifacts::Repository::\"hrn:hodei:artifacts:eu:{FIRST_ACCOUNT}:repository/all\");\n"
+        "permit(principal == Iam::User::\"hrn:hodei:iam::{FIRST_ACCOUNT}:User/alice\", action == Artifacts::Action::\"DownloadAsset\", resource == Artifacts::Repository::\"hrn:hodei:artifacts:eu:{FIRST_ACCOUNT}:repository/all\");\n"
     ));
 
     let alice = support::token(FIRST_ACCOUNT, "alice");
@@ -998,10 +1133,17 @@ fn the_group_omits_a_member_the_principal_cannot_read() {
 #[test]
 fn the_group_refuses_the_publication_of_a_package() {
     let deployment = Deployment::new();
+    // The group has a member: a group that points at nothing is a
+    // misconfigured group, and the answer of a misconfigured group would
+    // not be the answer of a group that refuses to publish.
+    deployment.seed_apm(&[("internal", vec![])]);
     the_group(&deployment, "all", &["internal"]);
     let alice = support::token(FIRST_ACCOUNT, "alice");
     let mut service = deployment.start(&[]);
-    let package = a_package(&the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION), VALID_SKILL_DOC);
+    let package = a_package(
+        &the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION),
+        VALID_SKILL_DOC,
+    );
     let archive = deployment.directory.path().join("offered.zip");
     std::fs::write(&archive, &package).expect("the archive is written");
 
@@ -1030,6 +1172,128 @@ fn the_group_refuses_the_publication_of_a_package() {
         &alice,
     );
     assert_eq!(answer.status, 404, "the group published nothing");
+
+    support::stop(&mut service);
+}
+
+/// The namespace that the group reserves is never resolved from its proxy
+/// members.
+///
+/// The group reserves the **owner** of the package: the upstream of the
+/// proxy member declares a package of that owner, and the group does not
+/// ask for it — a reserved namespace is the internal source of the
+/// account, and never the public one. A package of another owner is
+/// resolved from the same upstream, so the refusal is about the
+/// reservation and not about the member.
+#[test]
+fn the_group_does_not_resolve_a_reserved_namespace_from_its_proxy_members() {
+    let upstream = support::lab::Upstream::start();
+    let deployment = Deployment::new();
+    // The hosted member of the group: it publishes nothing, and the
+    // reservation of the namespace is what protects it.
+    deployment.seed_apm(&[("internal", vec![])]);
+    // The upstream declares a package of the reserved owner and one of
+    // another owner.
+    let reserved = a_package(&the_manifest(THE_PROXY, THE_PROXY_VERSION), VALID_SKILL_DOC);
+    let other = a_package(
+        &the_manifest("other/tools", THE_PROXY_VERSION),
+        VALID_SKILL_DOC,
+    );
+    for (package, bytes) in [(THE_PROXY, &reserved), ("other/tools", &other)] {
+        let versions: Vec<u8> = serde_json::to_vec(&serde_json::json!({
+            "package": package,
+            "versions": [{
+                "version": THE_PROXY_VERSION,
+                "digest": format!("sha256:{}", sha256_hex(bytes)),
+                "published_at": "2026-12-01T00:00:00Z",
+                "size_bytes": bytes.len(),
+            }],
+        }))
+        .expect("the versions document");
+        upstream.put(&format!("v1/packages/{package}/versions"), &versions, None);
+        upstream.put(
+            &format!("v1/packages/{package}/versions/{THE_PROXY_VERSION}/download"),
+            bytes,
+            None,
+        );
+    }
+    deployment.seed_repositories(&[the_proxy_repository(
+        "mirror",
+        &format!("http://127.0.0.1:{}/", upstream.port()),
+        None,
+    )]);
+    // The group reserves the namespace of the owner: the reservation is
+    // judged by the name of the namespace, which for this dialect is the
+    // owner of the package.
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": "all",
+        "format": "apm",
+        "members": ["internal", "mirror"],
+        "namespaces": { "reserved": ["acme"] },
+    })]);
+
+    let alice = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &the_allowed_hosts(&[upstream.port()]),
+    )]);
+
+    // The package of the reserved owner is not served.
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/all/v1/packages/acme/tools/versions",
+        &alice,
+    );
+    assert_ne!(
+        answer.status,
+        200,
+        "the reserved namespace was served from the public member: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(
+        upstream.hits("v1/packages/acme/tools/versions"),
+        0,
+        "the reserved namespace never reached the upstream"
+    );
+    // And not by the path of its archive either.
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/all/v1/packages/acme/tools/versions/2.0.0/download",
+        &alice,
+    );
+    assert_ne!(
+        answer.status,
+        200,
+        "the archive of the reserved namespace was served: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+
+    // A package of another owner is resolved from the same upstream: the
+    // refusal is about the reservation, not about the member.
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/all/v1/packages/other/tools/versions",
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        200,
+        "the package of an unreserved owner is served: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let document: Value = serde_json::from_slice(&answer.body).expect("the versions document");
+    assert_eq!(document["package"], "other/tools");
+    assert_eq!(
+        upstream.hits("v1/packages/other/tools/versions"),
+        1,
+        "the unreserved namespace reached the upstream"
+    );
 
     support::stop(&mut service);
 }

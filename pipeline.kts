@@ -422,6 +422,11 @@ pipeline {
                         // instala por el proxy contra un segundo Hodei y otra vez
                         // desde la cache con el upstream caido).
                         "--test hsp379_apm_proxy",
+                        // HSP-382: el grupo del dialecto APM (el cliente `apm` real
+                        // instala una raiz interna y una dependencia de proxy por
+                        // el grupo, y otra vez con la cache del cliente vacia y el
+                        // upstream caido; el grupo nunca publica).
+                        "--test hsp382_apm_group",
                         // HSP-363: el grupo de Cargo con indice sparse compuesto
                         // (el cliente `cargo` real, la precedencia de los
                         // miembros y el 409 cuando discrepan).

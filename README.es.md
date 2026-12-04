@@ -75,7 +75,7 @@ Derivada de [`RepositoryFormat::served()`](crates/hodei-catalog/src/model.rs), [
 | `terraform` | Sí | Sí | No | `/terraform/{repo}/...` |
 | `conan` | Sí | Sí | Sí | `/conan/{repo}/...` |
 | `galaxy` | Sí | Sí | Sí | `/galaxy/{repo}/...` API v3 de collections; el grupo compone sus miembros y cada versión de collection pertenece al miembro que la declara (ver [`docs/community/galaxy-group.md`](docs/community/galaxy-group.md)) |
-| `apm` | Sí | Sí | No | `/apm/{repo}/...` |
+| `apm` | Sí | Sí | Sí | `/apm/{repo}/...` |
 | `helm` | Sí | Sí | Sí | `/helm/{repo}/...` `index.yaml` clásico (hosted derivado por `PUT /helm/{repo}/...` y proxy espejo con verificación de egress/digest/.prov y caché offline; el grupo compone ambos en un solo índice y cada versión de chart pertenece a un miembro, y nunca publica; sin `helm push` clásico); Helm OCI sigue sobre `oci` (`/v2/`) |
 | `hf` | No | Sí | No | `/hf/{repo}/...` dialecto del hub de solo lectura: el proxy de modelos resuelve una revisión contra el hub upstream y fija el commit al que resuelve; el hub sembrado de solo lectura no es una modalidad que se pueda crear |
 

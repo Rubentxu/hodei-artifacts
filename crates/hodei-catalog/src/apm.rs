@@ -544,7 +544,9 @@ impl OwnedVersion {
 /// of a version would depend on which member answered, and a version whose
 /// bytes move is not a version.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("the version {version} of {package} is declared with different bytes by {first} and by {second}")]
+#[error(
+    "the version {version} of {package} is declared with different bytes by {first} and by {second}"
+)]
 pub struct VersionConflict {
     /// The identity of the package.
     pub package: String,
