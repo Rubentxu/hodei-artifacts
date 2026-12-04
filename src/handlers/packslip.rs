@@ -585,6 +585,9 @@ async fn the_list(
             );
         }
     }
+    // The versions are ordered by a total order, so the sort cannot panic:
+    // an intransitive comparator would make it panic, and the order of the
+    // releases is what a reader sees.
     releases.sort_by(|left, right| the_version_order(&left.version, &right.version));
     let latest = the_latest(&releases);
     let now = Utc::now();
@@ -616,18 +619,52 @@ fn the_admitted(servable: Option<&std::collections::HashSet<String>>, digest: &s
 /// are all withdrawn declares no recommendation at all: the pointer is
 /// optional, and a pointer to a version the list does not carry would make
 /// the list invalid.
+///
+/// The recommendation is the highest active version **by the order of
+/// [`the_version_order`]**, and not the last element of the list: the
+/// recommendation does not depend on the position a release happens to
+/// occupy, and it is decided the same way whatever the order the catalog
+/// returned the releases in. A version is higher than an opaque name, so
+/// the recommendation of a project that has any version is a version, and
+/// the recommendation of a project that has none is the highest of its
+/// names.
 fn the_latest(releases: &[ReleaseRef]) -> Option<String> {
     releases
         .iter()
-        .rfind(|release| release.status.is_none())
+        .filter(|release| release.status.is_none())
+        .max_by(|left, right| the_version_order(&left.version, &right.version))
         .map(|release| release.version.clone())
 }
 
 /// The versions of a project, in the order a person reads them.
+///
+/// A name that is not strict semver is an **opaque identifier** and not a
+/// version: the profile admits release names that no semver parser
+/// accepts, and a name is not a version because of how it is spelled. An
+/// opaque name is therefore ordered **before** every version, and among
+/// themselves by their name. Two versions are ordered by their semver
+/// precedence, and two names that carry the same precedence are ordered by
+/// their name.
+///
+/// The order is a **total** order, and it is total by construction: it is
+/// the lexicographic order over the pair (category, key), where the
+/// category is a property of each name on its own and not of the pair
+/// being compared. A comparator that decides the category by the pair is
+/// not transitive, and an intransitive comparator makes the sort of a list
+/// panic. Deciding the category by the name is what makes the order
+/// transitive, antisymmetric and total: every pair of names is comparable,
+/// and the comparison of two names does not depend on any third one.
 fn the_version_order(left: &str, right: &str) -> std::cmp::Ordering {
     match (semver::Version::parse(left), semver::Version::parse(right)) {
-        (Ok(left), Ok(right)) => left.cmp(&right),
-        _ => left.cmp(right),
+        (Ok(left_version), Ok(right_version)) => left_version
+            .cmp_precedence(&right_version)
+            // The precedence does not decide two names that carry the same
+            // one, and the name does: the order of the list is decided,
+            // and it is decided the same way every time.
+            .then_with(|| left.cmp(right)),
+        (Ok(_), Err(_)) => std::cmp::Ordering::Greater,
+        (Err(_), Ok(_)) => std::cmp::Ordering::Less,
+        (Err(_), Err(_)) => left.cmp(right),
     }
 }
 
@@ -941,5 +978,229 @@ mod withdrawal_tests {
             the_sequence(&store, &[missing], prefix).await,
             Err(RawApiError::Unavailable)
         ));
+    }
+}
+
+/// The order of the versions of a project.
+#[cfg(test)]
+mod ordering_tests {
+    use super::*;
+
+    /// A release of the project, active or withdrawn.
+    fn a_release(version: &str, yanked: bool) -> ReleaseRef {
+        ReleaseRef {
+            version: version.to_string(),
+            published_at: "2026-12-04T09:00:00Z".to_string(),
+            packslip: format!("https://example.com/{version}/packslip.sigstore.json"),
+            status: yanked.then(|| "yanked".to_string()),
+            status_reason: yanked.then(|| "withdrawn by the publisher".to_string()),
+        }
+    }
+
+    /// The names of a project that has versions and opaque names.
+    ///
+    /// The opaque names are the ones the profile admits and no semver
+    /// parser accepts, and one of them sits **between** two versions when
+    /// they are compared as strings: `2024-01-01` is greater than
+    /// `10.0.0` and lower than `3.0.0` as a string, and the other way
+    /// round as a version. A comparator that decides the category by the
+    /// pair is intransitive with names like these.
+    fn the_mixed_names() -> Vec<&'static str> {
+        vec![
+            "nightly",
+            "10.0.0",
+            "2.0",
+            "6.0.0",
+            "19.0.0",
+            "3.0.0",
+            "22.0.0",
+            "21.0.0",
+            "v3",
+            "1a",
+            "15.0.0",
+            "8.0.0",
+            "0.1",
+            "1.5",
+            "11.0.0",
+            "12.0.0",
+            "1.0.0",
+            "2024-01-01",
+            "14.0.0",
+            "release-candidate",
+            "1.x",
+        ]
+    }
+
+    /// The order of the names of [`the_mixed_names`].
+    ///
+    /// The opaque names come first, among themselves by their name, and
+    /// the versions come after, in ascending order of precedence.
+    fn the_expected_order() -> Vec<&'static str> {
+        vec![
+            "0.1",
+            "1.5",
+            "1.x",
+            "1a",
+            "2.0",
+            "2024-01-01",
+            "nightly",
+            "release-candidate",
+            "v3",
+            "1.0.0",
+            "3.0.0",
+            "6.0.0",
+            "8.0.0",
+            "10.0.0",
+            "11.0.0",
+            "12.0.0",
+            "14.0.0",
+            "15.0.0",
+            "19.0.0",
+            "21.0.0",
+            "22.0.0",
+        ]
+    }
+
+    /// The order of the versions is a **total** order: it decides every
+    /// pair, and the decision of a pair does not depend on any third name.
+    ///
+    /// The three properties are the ones a comparator of a sort needs:
+    /// antisymmetry (a pair is decided one way and not the other),
+    /// transitivity (a name that is between two names is between them
+    /// whatever the third one is) and totality (no pair is incomparable).
+    #[test]
+    fn the_version_order_is_a_total_order() {
+        let names = the_mixed_names();
+        for left in &names {
+            for right in &names {
+                let forward = the_version_order(left, right);
+                let backward = the_version_order(right, left);
+                assert_eq!(
+                    forward,
+                    backward.reverse(),
+                    "the order of {left} and {right} is not antisymmetric"
+                );
+                for third in &names {
+                    if the_version_order(left, third) == std::cmp::Ordering::Greater
+                        && the_version_order(third, right) == std::cmp::Ordering::Greater
+                    {
+                        assert_eq!(
+                            the_version_order(left, right),
+                            std::cmp::Ordering::Greater,
+                            "the order is not transitive: {left} is above {third} and {third} is \
+                             above {right}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The order of the versions of a mixed project is the expected one,
+    /// and it is the same whatever the order the catalog returned them in.
+    #[test]
+    fn the_versions_of_a_mixed_project_are_ordered_with_the_opaque_names_first() {
+        let mut names = the_mixed_names();
+        names.sort_by(|left, right| the_version_order(left, right));
+        assert_eq!(
+            names,
+            the_expected_order(),
+            "the opaque names come first and the versions come after, in ascending order"
+        );
+        // The reversed order of the catalog sorts into the same result.
+        let mut reversed = the_mixed_names();
+        reversed.reverse();
+        reversed.sort_by(|left, right| the_version_order(left, right));
+        assert_eq!(
+            reversed,
+            the_expected_order(),
+            "the order of the list does not depend on the order the catalog returned"
+        );
+    }
+
+    /// A mixed project is sorted **without panicking**.
+    ///
+    /// The sort of the standard library panics when the comparator is not
+    /// a total order, and the names of this project are the ones that
+    /// make it so: `10.0.0` is above `2.0` as a version and below it as
+    /// a name, and `15.0` is between them. This list is the one that
+    /// panicked with a comparator that decided the category by the pair.
+    #[test]
+    fn a_mixed_project_is_sorted_without_panicking() {
+        let mut names = the_mixed_names();
+        names.sort_by(|left, right| the_version_order(left, right));
+        assert_eq!(
+            names,
+            the_expected_order(),
+            "the list of a mixed project is sorted, and it is the expected order"
+        );
+    }
+
+    /// A project that has a version and an opaque name serves the version
+    /// first, and it recommends the version.
+    ///
+    /// The two names are the ones the profile admits and no semver parser
+    /// accepts, and the version is the one that is a version.
+    #[test]
+    fn a_version_is_above_an_opaque_name() {
+        assert_eq!(
+            the_version_order("2.0.0", "2.0"),
+            std::cmp::Ordering::Greater,
+            "a version is above a name that is not a version"
+        );
+        assert_eq!(
+            the_version_order("2.0", "2.0.0"),
+            std::cmp::Ordering::Less,
+            "a name that is not a version is below a version"
+        );
+        assert_eq!(
+            the_latest(&[a_release("2.0", false), a_release("2.0.0", false)]),
+            Some("2.0.0".to_string()),
+            "the recommendation of a project that has a version is the version"
+        );
+        assert_eq!(
+            the_latest(&[a_release("2.0.0", false), a_release("2.0", false)]),
+            Some("2.0.0".to_string()),
+            "the recommendation does not depend on the position of the release"
+        );
+    }
+
+    /// A project that has no version recommends its highest name.
+    #[test]
+    fn a_project_without_versions_recommends_its_highest_name() {
+        assert_eq!(
+            the_latest(&[a_release("nightly", false), a_release("v3", false)]),
+            Some("v3".to_string()),
+            "the highest name of a project without versions is the one recommended"
+        );
+    }
+
+    /// The recommendation falls to the next active version when the
+    /// highest one is withdrawn.
+    #[test]
+    fn the_recommendation_falls_to_the_next_active_version() {
+        assert_eq!(
+            the_latest(&[
+                a_release("1.0.0", false),
+                a_release("2.0.0", true),
+                a_release("3.0.0", true),
+            ]),
+            Some("1.0.0".to_string()),
+            "a withdrawn version is not recommended, and the next active one is"
+        );
+        assert_eq!(
+            the_latest(&[
+                a_release("2.0", false),
+                a_release("2.0.0", true),
+                a_release("1.0.0", false),
+            ]),
+            Some("1.0.0".to_string()),
+            "a name is not a version: it does not take the place of the version that is left"
+        );
+        assert_eq!(
+            the_latest(&[a_release("2.0", false), a_release("1.0", false)]),
+            Some("2.0".to_string()),
+            "a project without versions recommends its highest name"
+        );
     }
 }
