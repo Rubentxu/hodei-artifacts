@@ -498,7 +498,6 @@ async fn the_list(
                 repository = %repository.repo_key,
                 project = %project,
                 version = %version,
-                declared_version = %release.version,
                 "a packslip release is not listed: its version is not a semver, and a list that \
                  carries one is refused by the consumers of the profile"
             );
@@ -641,15 +640,18 @@ fn the_admitted(servable: Option<&std::collections::HashSet<String>>, digest: &s
 /// optional, and a pointer to a version the list does not carry would make
 /// the list invalid.
 ///
+/// A prerelease is one the client skips unless it asks for them, and
+/// recommending it would point the client at a release it will not install.
+///
 /// The recommendation is a **version** and never a name: the profile
 /// describes the pointer as an exact semver string that names an entry of
 /// the list, and a name that is not strict semver is not a version. A
 /// project that has no version therefore declares **no recommendation**, and
 /// the pointer is left out of the list. A pointer the profile does not
-/// allow is a pointer the client cannot honor: the client drops every
-/// entry whose version is not semver, so a recommendation that names one of
-/// them is skipped, and the recommendation the publisher signed is not the
-/// one the client resolves.
+/// allow is a pointer the client cannot honor: a client that honours the
+/// profile refuses the **whole list** when one entry carries a name that is
+/// not strict semver, so a recommendation that names one of them would take
+/// the client out of the list entirely.
 ///
 /// The recommendation is the highest active version **by the order of
 /// [`the_version_order`]**, and not the last element of the list: the
@@ -661,8 +663,20 @@ fn the_latest(releases: &[ReleaseRef]) -> Option<String> {
         .iter()
         .filter(|release| release.status.is_none())
         .filter(|release| the_version_is_nameable(&release.version))
+        .filter(|release| !the_version_is_a_prerelease(&release.version))
         .max_by(|left, right| the_version_order(&left.version, &right.version))
         .map(|release| release.version.clone())
+}
+
+/// Whether a release with this version is a **prerelease**.
+///
+/// A consumer skips prereleases unless it asks for them, so a
+/// recommendation that names one is skipped, and the recommendation the
+/// publisher signed is not the one the client resolves.
+fn the_version_is_a_prerelease(version: &str) -> bool {
+    semver::Version::parse(version)
+        .map(|parsed| !parsed.pre.is_empty())
+        .unwrap_or(false)
 }
 
 /// Whether a release with this version can be **named** in the list.
@@ -683,10 +697,13 @@ fn the_version_is_nameable(version: &str) -> bool {
 /// every entry to carry a semver version, and a consumer refuses the whole
 /// list when one entry carries another thing. The order is defined for
 /// those names all the same, because the order of the list is not the only
-/// thing the comparator is asked for: an opaque name is ordered **before**
-/// every version, and among themselves by their name. Two versions are
-/// ordered by their semver precedence, and two names that carry the same
-/// precedence are ordered by their name.
+/// thing the comparator is asked for: it is asked for **any** pair of
+/// names, and the answer must be the same for the same pair whatever the
+/// third one is. A name that is not a version is therefore ordered **before**
+/// every version, and among themselves by their name, so that the order
+/// stays total over every pair of names and not only over the pairs the
+/// served list carries. Two versions are ordered by their semver precedence,
+/// and two names that carry the same precedence are ordered by their name.
 ///
 /// The order is a **total** order, and it is total by construction: it is
 /// the lexicographic order over the pair (category, key), where the
@@ -1142,10 +1159,11 @@ mod ordering_tests {
         }
     }
 
-    /// The order of the versions of a mixed project is the expected one,
-    /// and it is the same whatever the order the catalog returned them in.
+    /// The order the comparator decides is the same for every pair of
+    /// names, including the pairs a served list never carries, and it is
+    /// the same whatever the order the catalog returned the releases in.
     #[test]
-    fn the_versions_of_a_mixed_project_are_ordered_with_the_opaque_names_first() {
+    fn the_comparator_orders_every_pair_of_names_the_same_way() {
         let mut names = the_mixed_names();
         names.sort_by(|left, right| the_version_order(left, right));
         assert_eq!(
@@ -1236,8 +1254,8 @@ mod ordering_tests {
     /// The pointer of the list is an exact semver string that names an
     /// entry of the list, and a name that is not strict semver is not a
     /// version: recommending one is a pointer the profile does not allow,
-    /// and one the client cannot honor (it drops every entry whose version
-    /// is not semver).
+    /// and one the client cannot honor (it refuses the whole list when an
+    /// entry carries a name that is not strict semver).
     #[test]
     fn a_project_without_versions_recommends_nothing() {
         assert_eq!(
@@ -1249,6 +1267,31 @@ mod ordering_tests {
             the_latest(&[a_release("2.0", false), a_release("1.0", false)]),
             None,
             "a name is not a version, and it is not recommended"
+        );
+    }
+
+    /// A prerelease is **not recommended**: a client skips prereleases
+    /// unless it asks for them, so a pointer that names one is a pointer
+    /// the client does not resolve.
+    #[test]
+    fn a_prerelease_is_not_recommended() {
+        assert!(
+            the_version_is_a_prerelease("2.0.0-rc.1"),
+            "2.0.0-rc.1 is a prerelease"
+        );
+        assert!(
+            !the_version_is_a_prerelease("2.0.0"),
+            "2.0.0 is not a prerelease"
+        );
+        assert_eq!(
+            the_latest(&[a_release("1.0.0", false), a_release("2.0.0-rc.1", false),]),
+            Some("1.0.0".to_string()),
+            "the highest stable version is the recommendation, and not the prerelease"
+        );
+        assert_eq!(
+            the_latest(&[a_release("2.0.0-rc.1", false)]),
+            None,
+            "a project whose only active version is a prerelease recommends nothing"
         );
     }
 
