@@ -48,6 +48,12 @@ El orden es el de la precedencia semver (`1.0.0` < `2.0.0` < `10.0.0`), y dos
 versiones con la misma precedencia se ordenan por su nombre, de modo que el
 orden de la lista es el mismo en cada respuesta.
 
+Y este orden es una decisión de **Hodei**, no una exigencia del perfil: el
+perfil dice que el orden de la lista de releases **no se consulta** y que el
+cliente ordena por precedencia semver. El orden que Hodei sirve es, por tanto,
+una decisión de presentación, y su único efecto es que la lista sea la misma
+en cada respuesta.
+
 Y una **versión** es un nombre que es semver estricto. El perfil de
 `packslip.dev/release/v1` lo dice: *"`version` is a semver 2.0.0 version …
 `packslip create` refuses anything else, and so does a consumer"*, y el
@@ -80,6 +86,11 @@ versión más alta está retirada, la recomendación cae a la siguiente versión
 activa más alta. Un proyecto **sin ninguna versión activa** declara
 **ninguna recomendación**: el puntero `latest` se omite de la lista, y el
 puntero es opcional en el perfil.
+
+Un proyecto cuyo release activo más alto es un **prerelease** (`2.0.0-rc.1`)
+recomienda, sin embargo, la release estable más alta: un cliente salta los
+prereleases salvo que los pida, y un puntero que nombra uno es un puntero
+que el cliente no resuelve.
 
 Los bytes **no** los sirve esta superficie. Los bundles y los artefactos son
 assets de un repositorio raw y los sirve la superficie `raw`, con los mismos
@@ -383,12 +394,21 @@ rechazo tiene su motivo nombrado, y cada motivo se distingue de los demás:
 | Release retirada | La versión está marcada como retirada en la lista | `packslip:<proyecto>@<versión> was withdrawn by the vendor: <motivo>` |
 | Lista de releases sin log (modo estricto) | La lista de releases tampoco lleva entrada de log de transparencia | `verifying the release list of packslip:<proyecto>: bundle has no transparency log entry; pass --allow-unlogged to accept one` |
 | Lista de aprobación sin log | La lista de aprobación no lleva entrada de log de transparencia | `verifying the stamp list from <host>: bundle has no transparency log entry; pass --allow-unlogged to accept one` |
+| Release activo que es un prerelease | La release activa más alta es un prerelease (`2.0.0-rc.1`) y el cliente salta los prereleases salvo que los pida | `packslip:<proyecto>: skipping recommended 2.0.0-rc.1: absent, withdrawn, or excluded prerelease`: el cliente instala la release estable y la recomendación firmada no es la que resuelve |
 | Release con un nombre que no es una versión | La versión de la release **no es semver estricto** | La release **no se nombra** en la lista. Antes de esa corrección, el cliente rechazaba la **lista entera**: `verifying the release list of packslip:<proyecto>: statement is invalid: version must be semver 2.0.0 (MAJOR.MINOR.PATCH, with an optional prerelease part), got "2.0"` |
 
 La fila de la instalación lleva su condición porque **las dos** listas que el
 despliegue firma van sin entrada de log de transparencia: la instalación
 medida se hizo con el cliente en el modo que renuncia a esa comprobación
 (§ 8, límite 2).
+
+La fila del prerelease se midió con el cliente real: una lista que recomienda
+un prerelease es **válida** —el perfil lo permite, y el veredicto es el del
+documento, no el de la entrada—, pero el cliente **salta** la recomendación
+(`skipping recommended 2.0.0-rc.1: absent, withdrawn, or excluded
+prerelease`) e instala la release estable. La recomendación que el publicador
+firmó no es la que el cliente resuelve, y por eso el despliegue no la firma:
+recomienda la release estable más alta (§ 1).
 
 La fila de la release con un nombre que no es una versión se midió **con el
 cliente y con la herramienta de referencia**, sobre la lista que servía
@@ -644,11 +664,22 @@ Estos límites son reales y no están resueltos en este incremento:
     (`packslip.dev/release/v1`) exige que la versión de cada entrada de la
     lista sea un semver estricto, y un cliente conforme **rechaza la lista
     entera** cuando una entrada lleva otro nombre: el veredicto es el del
-    documento, no el de la entrada, y el puntero `latest` válido no lo
-    salva (§ 1). Por eso una release publicada
-    bajo un nombre que no es semver (`2.0`, `nightly`, `2024-01-01`) **no se
-    nombra**: se registra con un aviso y la lista sigue siendo una lista que
-    el cliente acepta. Y una lista cuyas versiones están **todas retiradas**
-    se sirve **sin puntero `latest`**: el puntero es opcional en el perfil, y
-    un puntero a una versión que el cliente rechaza es peor que no tener
-    puntero.
+    documento, no el de la entrada, y un puntero `latest` válido no lo
+    salva (§ 1). Por eso una release publicada bajo un nombre que no es
+    semver (`2.0`, `nightly`, `2024-01-01`) **no se nombra**: se registra con
+    un aviso y la lista sigue siendo una lista que el cliente acepta. Y una
+    lista cuyas versiones están **todas retiradas** se sirve **sin puntero
+    `latest`**: el puntero es opcional en el perfil, y un puntero a una
+    versión que el cliente rechaza es peor que no tener puntero.
+    Y una release con un nombre que no es una versión **queda publicada**:
+    el despliegue la acepta, sus bytes los sirve la superficie `raw` con el
+    mismo digest, y el catálogo la registra, pero **no aparece en ninguna
+    lista** —ni en la de releases ni en la de aprobación—, porque ninguna
+    lista nombra un nombre que no es una versión. La única señal es el aviso
+    del despliegue (`hodei_artifacts::packslip`), que nombra el repositorio,
+    el proyecto y la versión; el operador que la publicó la ve **solo en el
+    log**, y no hay ninguna superficie del perfil que liste lo publicado y no
+    nombrado. Silenciar en la lectura es lo que salvaguarda al cliente; el
+    hueco que deja es de visibilidad del operador, y cerrarlo rechazando en
+    la publicación —no aceptando una release que el perfil no admite— es una
+    decisión de producto aparte.
