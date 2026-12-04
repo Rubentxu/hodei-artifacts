@@ -31,8 +31,8 @@ use serde_json::Value;
 /// `(format, mode)` pairs listed by [`RepositoryFormat::served`] and
 /// [`RepositoryFormat::serves_modes`] are declarable and served in this
 /// release. The combinations that are not served are refused on creation: the
-/// seeded read-only hub of `hf` is not a modality, and `terraform` has no
-/// `group`.
+/// seeded read-only hub of `hf` is not a modality, `hf` has no `group`, and
+/// `terraform` has no `group`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RepositoryFormat {
@@ -85,13 +85,17 @@ pub enum RepositoryFormat {
     /// Conan 2, with recipes and binaries identified by recipe revision,
     /// `package_id` and package revision.
     ///
-    /// The served modality is the hosted one: a Conan 2 client publishes with
-    /// `conan upload` and resolves with `conan install` against the Hodei
-    /// remote. The proxy resolves a recipe revision against the upstream the
-    /// repository declares, and the group composes the members of the
-    /// account, with every recipe revision belonging to the member that owns
-    /// it. The evidence is `hsp159_conan_client` (hosted and proxy) and
-    /// `hsp375_conan_group` (group), both with the real client.
+    /// Three modalities are served:
+    ///
+    /// - **hosted**: a Conan 2 client publishes with `conan upload` and
+    ///   resolves with `conan install` against the Hodei remote. The evidence
+    ///   is `hsp159_conan_client`.
+    /// - **proxy**: the client resolves a recipe revision against the upstream
+    ///   the repository declares, and the service keeps what it downloaded.
+    ///   The evidence is `hsp159_conan_client`, with the real client.
+    /// - **group**: the group composes the members of the account, with every
+    ///   recipe revision belonging to the member that owns it. The evidence is
+    ///   `hsp375_conan_group`, with the real client.
     Conan,
     /// Ansible Galaxy, collections via API v3.
     ///
@@ -158,10 +162,11 @@ pub enum RepositoryFormat {
     ///   precedence. The evidence is `hsp382_apm_group`: the real client
     ///   installs an internal root and a proxy dependency through the
     ///   group, and the install is replayed with the client cache empty
-    ///   and the upstream gone. The upstream that was really tested is
-    ///   **a second Hodei** speaking the same dialect, so no
-    ///   compatibility with another implementation of the dialect is
-    ///   claimed.
+    ///   and the upstream gone; the precedence itself is proven at the
+    ///   protocol level by `the_first_member_in_the_precedence_owns_the_version`.
+    ///   The upstream that was really tested is **a second Hodei** speaking
+    ///   the same dialect, so no compatibility with another implementation of
+    ///   the dialect is claimed.
     Apm,
 }
 
@@ -236,11 +241,11 @@ impl RepositoryFormat {
     ///   Galaxy server) and `group`: the group composes the members of the
     ///   account, and every collection version belongs to the member that
     ///   owns it (HSP-376).
-    /// - `helm` (classic chart index) serves `hosted` and `proxy`: the hosted
-    ///   index is derived from the committed assets and the proxy mirrors an
-    ///   upstream index.yaml with digest and .prov verification; the `group`
-    ///   composes the hosted and the proxy members into one index, and every
-    ///   chart version belongs to the member that owns it (HSP-374).
+    /// - `helm` (classic chart index) serves `hosted`, `proxy`, and `group`: the
+    ///   hosted index is derived from the committed assets and the proxy
+    ///   mirrors an upstream index.yaml with digest and .prov verification; the
+    ///   `group` composes the hosted and the proxy members into one index, and
+    ///   every chart version belongs to the member that owns it (HSP-374).
     /// - `hf` serves `proxy`: the client resolves a model against the
     ///   upstream hub the repository declares, and the revision that moves
     ///   is pinned to the commit it resolves to. The seeded read-only hub
