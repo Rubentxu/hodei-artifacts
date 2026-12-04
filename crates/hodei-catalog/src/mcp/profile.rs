@@ -295,8 +295,16 @@ pub fn check(document: &Value) -> Vec<Issue> {
         )),
     }
 
-    if let Some(website_url) = fields.get("websiteUrl") {
-        check_an_address(website_url, "websiteUrl", &mut issues);
+    match fields.get("websiteUrl") {
+        Some(Value::String(website_url)) => {
+            check_an_address(website_url, "websiteUrl", &mut issues)
+        }
+        Some(_) => issues.push(Issue::linter(
+            "websiteUrl",
+            "the address is not a text",
+            PROFILE_REFERENCE,
+        )),
+        None => {}
     }
 
     if let Some(packages) = fields.get("packages") {
@@ -396,11 +404,9 @@ fn check_packages(packages: &Value, issues: &mut Vec<Issue>) {
         // address, and it is checked as one.
         match fields.get("identifier") {
             Some(Value::String(found)) => match registry_type.as_deref() {
-                Some("mcpb") => check_an_address(
-                    &Value::String(found.clone()),
-                    &schema::field(&path, "identifier"),
-                    issues,
-                ),
+                Some("mcpb") => {
+                    check_an_address(found, &schema::field(&path, "identifier"), issues)
+                }
                 Some(registry_type) if !super::the_identifier_is_sane(registry_type, found) => {
                     issues.push(Issue::linter(
                         &schema::field(&path, "identifier"),
@@ -447,8 +453,16 @@ fn check_packages(packages: &Value, issues: &mut Vec<Issue>) {
         }
 
         // The base URL of the registry is an address.
-        if let Some(base_url) = fields.get("registryBaseUrl") {
-            check_an_address(base_url, &schema::field(&path, "registryBaseUrl"), issues);
+        match fields.get("registryBaseUrl") {
+            Some(Value::String(base_url)) => {
+                check_an_address(base_url, &schema::field(&path, "registryBaseUrl"), issues)
+            }
+            Some(_) => issues.push(Issue::linter(
+                &schema::field(&path, "registryBaseUrl"),
+                "the base URL of the registry is not a text",
+                PROFILE_REFERENCE,
+            )),
+            None => {}
         }
 
         // The digest is a digest.
@@ -563,7 +577,12 @@ fn check_remotes(remotes: &Value, issues: &mut Vec<Issue>) {
             )),
         }
         match fields.get("url") {
-            Some(url) => check_an_address(url, &schema::field(&path, "url"), issues),
+            Some(Value::String(url)) => check_an_address(url, &schema::field(&path, "url"), issues),
+            Some(_) => issues.push(Issue::linter(
+                &schema::field(&path, "url"),
+                "the address of the remote is not a text",
+                PROFILE_REFERENCE,
+            )),
             None => issues.push(Issue::linter(
                 &schema::field(&path, "url"),
                 "the address of the remote is required by the contract",
@@ -579,15 +598,7 @@ fn check_remotes(remotes: &Value, issues: &mut Vec<Issue>) {
 /// credentials is not a reference: the address has to be an address, and
 /// nothing else. A userinfo, a query and a fragment are refused, and
 /// with them the three places where a credential is usually written.
-fn check_an_address(value: &Value, path: &str, issues: &mut Vec<Issue>) {
-    let Some(text) = value.as_str() else {
-        issues.push(Issue::linter(
-            path,
-            "the address is not a text",
-            PROFILE_REFERENCE,
-        ));
-        return;
-    };
+fn check_an_address(text: &str, path: &str, issues: &mut Vec<Issue>) {
     if text.chars().any(char::is_whitespace) {
         issues.push(Issue::linter(
             path,
