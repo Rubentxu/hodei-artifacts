@@ -388,11 +388,17 @@ pipeline {
                 // declara RUN sin ejecutar ninguna asercion de packslip no dice nada.
                 // Sin alpha del catalogo no hay IT que correr, y el gate de arriba ya
                 // ha declarado NOT_RUN.
+                //
+                // La deteccion del toolchain es una sola (F5): la del gate y la del
+                // target preguntan al mismo script (`scripts/packslip-toolchain.sh`).
+                // Los mensajes nombran el directorio que se busco, porque un mensaje
+                // que dice que el laboratorio no esta y no donde se busco manda a
+                // buscar a todas partes.
                     sh(
                         measureShellCmd(
                             "integration (dgraph):packslip",
                             "execution",
-                            "if [ -z \"\$HODEI_GRAPH_IT_ENDPOINT\" ]; then echo \"NOT_RUN: the alpha of the catalog is not there: the packslip target proves nothing\"; exit 0; fi; export HODEI_REQUIRE_IT=1; export HODEI_PACKSLIP_TOOLCHAIN=\"${packslipToolchain}\"; cargo test --workspace --test hsp378_packslip_e2e -- --test-threads=1",
+                            "if [ -z \"\$HODEI_GRAPH_IT_ENDPOINT\" ]; then echo \"NOT_RUN: the alpha of the catalog is not there: the packslip target proves nothing; the toolchain of the client was searched at ${packslipToolchain}\"; exit 0; fi; export HODEI_REQUIRE_IT=1; export HODEI_PACKSLIP_TOOLCHAIN=\"${packslipToolchain}\"; cargo test --workspace --test hsp378_packslip_e2e -- --test-threads=1",
                             skipStatusFile = "target/uat/dgraph-it-status.txt",
                         )
                     )

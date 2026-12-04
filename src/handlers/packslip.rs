@@ -51,9 +51,11 @@
 //! The state is also a **reserved namespace**: the withdrawals and the
 //! sequences carry no signature of their own, and the deployment signs what
 //! they say with its own identity, so they are not part of what an upload
-//! permission buys. Only the account the profile signs over may write them,
-//! and **nobody may delete them**: a withdrawal that could be deleted would
-//! put its release back in the signed list as an active one.
+//! permission buys. The state lives in the repository the profile publishes
+//! in, in the account the profile signs over, and it is **append-only**
+//! there: a withdrawal that could be rewritten could also be deleted, and a
+//! withdrawal that could be deleted would put its release back in the signed
+//! list as an active one.
 //!
 //! # The usage
 //!
@@ -75,10 +77,12 @@
 //! signed when it is served.
 //!
 //! The publisher of all three is the account the profile signs over, and it
-//! is the only one that may write that state: the withdrawals and the
-//! sequences are read by the deployment and signed with its identity, and a
-//! withdrawal written by anybody else would be a withdrawal that the
-//! deployment signs as its own.
+//! publishes that state in the repository the profile declares: a
+//! repository is resolved in the account of whoever asks, so the state of
+//! the deployment is out of the reach of any other account. The withdrawals
+//! and the sequences are read by the deployment and signed with its
+//! identity, and a withdrawal written in the state of the deployment would
+//! be a withdrawal that the deployment signs as its own.
 //!
 //! # The rotation of the keys
 //!
@@ -115,7 +119,7 @@ use crate::handlers::raw::RawApiError;
 use crate::handlers::{correlation_id, record_audit};
 use crate::packslip::document::{self, Digest, Identity, ReleaseList, ReleaseRef, Subject};
 use crate::packslip::profile::Signer;
-use crate::packslip::{RELEASES, SEQUENCE, WITHDRAWN};
+use crate::packslip::{RELEASES, SEQUENCE, WITHDRAWN, the_origin_serves_the_project};
 use crate::resolution::{
     the_admission_error, the_blob_error, the_catalog, the_content_store, the_context, the_decision,
     the_repository_of,
@@ -326,29 +330,22 @@ async fn the_approval_list_of(
     .await
 }
 
-/// Whether the public address of the deployment is the host of the project.
-///
-/// The comparison is of the **host**: the port and the scheme say how the
-/// deployment is reached, and not which host the client is reading. A
-/// deployment that serves on a port publishes the list of the same host it
-/// serves, and a comparison of the whole address would refuse a list that
-/// the client reads correctly.
-fn the_origin_serves_the_project(origin: &str, project: &str) -> bool {
-    url::Url::parse(origin)
-        .ok()
-        .and_then(|url| url.host_str().map(str::to_string))
-        .is_some_and(|host| host.eq_ignore_ascii_case(project))
-}
-
 /// The project a path of the approval surface names.
 ///
 /// The path is `/.well-known/packslip/{project}.json`, and the project is
 /// everything before the suffix. A path that does not name a project
 /// names nothing.
+///
+/// The project is **one segment**, and this is not a formality: the state
+/// of the profile is at `packslip/{proyecto}/...`, and the project of the
+/// path is the project of that state. A project of two segments would read
+/// a state at `packslip/a/b/...`, a shape that the reservation of the
+/// state does not cover, and the reader and the reservation would not be
+/// talking about the same thing.
 fn the_project_of(path: &str) -> Option<String> {
     let rest = path.strip_prefix("/.well-known/packslip/")?;
     let project = rest.strip_suffix(".json")?;
-    if project.is_empty() {
+    if project.is_empty() || project.contains('/') {
         return None;
     }
     Some(project.to_string())

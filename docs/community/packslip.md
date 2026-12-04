@@ -153,7 +153,7 @@ servir una lista que el cliente lee bien.
 
 ## 4. El estado mantenido del perfil
 
-Dentro del repositorio raw, bajo `packslip/{proyecto}/`:
+Dentro del repositorio raw **del despliegue**, bajo `packslip/{proyecto}/`:
 
 | Ruta | Qué es |
 | --- | --- |
@@ -163,10 +163,12 @@ Dentro del repositorio raw, bajo `packslip/{proyecto}/`:
 | `withdrawn/{version}` | La retirada de `{version}`, con su motivo |
 
 Las secuencias y las retiradas son **append-only**: cada valor es una
-dirección propia. Un repositorio raw publica una dirección una vez, así que un
-publicador que solo pudiera reescribir un fichero recibiría un conflicto
-(`409`) la segunda vez; con un fichero por valor, publicar la siguiente
-secuencia o una nueva retirada es una dirección nueva y nunca un reemplazo.
+dirección propia. Lo garantiza el **perfil**, y no la política del
+repositorio: un repositorio que permite el reemplazo de su contenido
+(`raw.replace = "allow"`) reescribe lo que guarda en una dirección, y el
+estado del perfil no se reescribe ni se borra. Con un fichero por valor,
+publicar la siguiente secuencia o una nueva retirada es una dirección nueva
+y nunca un reemplazo.
 
 ### El estado mantenido es un espacio de nombres reservado
 
@@ -174,30 +176,46 @@ secuencia o una nueva retirada es una dirección nueva y nunca un reemplazo.
 contenido de una release, y **no son parte de lo que compra un permiso de
 publicación**:
 
-- Una retirada no lleva firma propia, y el despliegue la lee y la firma con
-  su propia identidad. **Solo la cuenta que declara `packslip.account` puede
-  escribirlas**; cualquier otra cuenta recibe `403` con el motivo del
-  rechazo. Un permiso de `UploadAsset` no compra una retirada: quien puede
-  publicar un bundle puede, en cambio, publicar un bundle que el cliente
-  verifica contra la clave del fabricante, y una retirada no la verifica
-  nadie.
+- **El estado vive en el repositorio del despliegue, y en su cuenta.** El
+  repositorio es el que declara `packslip.repository` y la cuenta es la que
+  declara `packslip.account`; una cuenta que no es esa no llega al estado del
+  despliegue, porque un repositorio se resuelve **en la cuenta de quien lo
+  pide**. La reserva está **acotada a ese repositorio**: en el repositorio de
+  otra cuenta, la forma `packslip/**/withdrawn/**` es contenido ordinario, y
+  un despliegue sin perfil no reserva nada.
+- **Una retirada no lleva firma propia**, y el despliegue la lee y la firma
+  con su propia identidad: quien escribe el estado escribe lo que el
+  despliegue firma después con su nombre. Un permiso de `UploadAsset` de
+  otra cuenta no compra una retirada, porque esa cuenta no llega al estado
+  del despliegue; y quien puede publicar un bundle puede, en cambio,
+  publicar un bundle que el cliente verifica contra la clave del fabricante,
+  y una retirada no la verifica nadie.
+- **El estado es *append-only*, y lo es por el perfil y no por el
+  repositorio.** Una retirada ya publicada **no se reescribe**: el `PUT` de
+  otro contenido sobre la misma dirección se rechaza con `409` y un motivo
+  explícito (`the maintained state of the packslip profile is append-only`),
+  **aunque el repositorio permita el reemplazo** (`raw.replace = "allow"`).
+  La política del repositorio decide qué pasa con el contenido que guarda;
+  el estado del perfil no es contenido de una release, y el motivo de una
+  retirada está **dentro de la lista firmada**: una retirada que se pudiera
+  reescribir se podría también borrar.
 - **Una retirada no se puede borrar.** El `DELETE` de una retirada o de una
-  secuencia se rechaza con `405` y un motivo explícito
-  (`the maintained state of the packslip profile is append-only`), no con un
-  `404` que se pudiera leer como una dirección que no está. Borrar una
+  secuencia del repositorio del perfil se rechaza con `405` y un motivo
+  explícito (`the maintained state of the packslip profile is append-only`), no
+  con un `404` que se pudiera leer como una dirección que no está. Borrar una
   retirada volvería a poner su release en la lista firmada **como activa**, y
   una release activa es una release que cualquiera puede instalar.
 
-Un despliegue sin perfil reserva el espacio de nombres igualmente: no hay
-nadie que sea su dueño, y un espacio de nombres que está abierto con el
-perfil apagado es un espacio de nombres que se abre otra vez con el perfil
-encendido.
+Un despliegue **sin perfil** no reserva nada: no hay estado que mantener, y
+la forma del estado es contenido ordinario en sus repositorios.
 
 Consecuencias:
 
 - **Una retirada no se puede reescribir** (el `PUT` de otro contenido sobre
   la misma dirección se rechaza con `409`) ni **borrar**, y el motivo de una
-  retirada es inmutable.
+  retirada es inmutable. El rechazo lo dice el **perfil**, y no la política
+  del repositorio: un repositorio con `raw.replace = "allow"` reescribe el
+  contenido de una dirección, y no reescribe el estado del perfil.
 - **La secuencia debe existir antes de la primera lista.** Si no hay ninguna
   secuencia publicada, la lista se responde con `503` en vez de firmarse con
   una secuencia inventada: la ausencia de una secuencia no prueba que nunca
@@ -244,8 +262,12 @@ actual**: es el número más alto publicado bajo `sequence/`, y el lector no
 exige que las secuencias publicadas formen una serie sin huecos. En
 consecuencia:
 
-- la secuencia **puede bajar** si el activo de la secuencia más alta se borra
-  del catálogo, porque lo que se lee es lo que hay;
+- la secuencia **puede bajar** si el activo de la secuencia más alta deja de
+  estar en el catálogo, porque lo que se lee es lo que hay. Lo que **no** puede
+  hacer un cliente es producir ese borrado por la superficie `raw`: el
+  `DELETE` del estado del perfil se rechaza con `405` y una secuencia
+  publicada tampoco se reescribe, de modo que la secuencia sólo baja si el
+  catálogo deja de tener el activo;
 - la **continuidad la comprueba el cliente**, no el despliegue. Lo dice la
   especificación del perfil (`predicate.sequence`: *"A consumer refuses a list
   whose sequence is lower than one it has accepted"*), y el cliente la
@@ -423,9 +445,12 @@ Estos límites son reales y no están resueltos en este incremento:
    está medido es que **no se contacta ningún host distinto del despliegue**
    (§ 7).
 7. **La dirección de una retirada es inmutable.** Sobrescribir una retirada
-   ya publicada se rechaza con `409` (`the path already holds another
-   content`) y no se puede corregir su motivo; por eso el diseño es
-   *append-only* y por eso una nueva retirada es una dirección nueva.
+   ya publicada se rechaza con `409` (`the maintained state of the packslip
+   profile is append-only`) y no se puede corregir su motivo; por eso el
+   diseño es *append-only* y por eso una nueva retirada es una dirección
+   nueva. El rechazo lo dice el **perfil** y no la política del repositorio:
+   un repositorio con `raw.replace = "allow"` reescribe el contenido de una
+   dirección, y el estado del perfil no.
 8. **La puerta de confianza se ejercita en el canal `Open`.** El E2E corre
    con el canal por defecto, `Open`, y en ese canal la admisión no retira
    ningún activo: el comportamiento fail-closed del canal `Trusted` (donde un
@@ -448,3 +473,12 @@ Estos límites son reales y no están resueltos en este incremento:
     registro) no puede leer las listas de este despliegue: el perfil no es un
     servicio público de listas, y por eso no se ha medido con un cliente de
     otra cuenta.
+12. **Dentro de la cuenta del despliegue, el permiso de publicación escribe el
+    estado.** La reserva del estado mantenido está acotada al repositorio del
+    perfil y a la cuenta del despliegue (§ 4), y dentro de esa cuenta el
+    estado lo escribe quien tenga `UploadAsset` en ese repositorio: una
+    retirada **nueva** (no la reescritura de una ya publicada, que se rechaza
+    con `409`, ni el borrado, que se rechaza con `405`) la puede publicar un
+    principal con ese permiso. Distinguir al publicador del perfil de otro
+    principal de la misma cuenta pide una acción de autorización propia del
+    perfil, y este incremento no la introduce.

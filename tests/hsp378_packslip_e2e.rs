@@ -167,89 +167,81 @@ fn another_account() -> String {
     )
 }
 
-/// The toolchain of the laboratory, or nothing: without it there is no real
-/// `mise` client to certify anything.
+/// The laboratory of the profile: the client `mise`, the CLI of the
+/// reference tooling, the interpreter of the proxy, and the root where the
+/// material of the run lives.
 ///
-/// The toolchain is read from the environment, and the stage that runs
-/// this test says in which directory it is. The binaries are looked for
-/// under `bin/`, which is the layout the laboratory publishes, and under
-/// the path of the installation, which is the layout it was built with.
-fn the_toolchain() -> Option<PathBuf> {
-    let root = std::env::var("HODEI_PACKSLIP_TOOLCHAIN")
-        .ok()
-        .unwrap_or_else(|| "/var/mnt/DiscoAgentic/tools/packslip-toolchain".to_string());
-    let root = PathBuf::from(root);
-    for needed in [
-        "proxy/tls/ca.pem",
-        "proxy/tls/server.pem",
-        "proxy/tls/server.key",
-        "keys/release.key",
-        "keys/release.pub",
-        "keys/other.key",
-        "keys/other.pub",
-    ] {
-        if !root.join(needed).exists() {
-            eprintln!("SKIP: the toolchain has no {needed}");
-            return None;
-        }
-    }
-    if !the_mise_of(&root).exists() {
-        eprintln!("SKIP: the toolchain has no mise");
-        return None;
-    }
-    if !the_packslip_cli(&root).exists() {
-        eprintln!("SKIP: the toolchain has no packslip CLI");
-        return None;
-    }
-    if !the_python().exists() {
-        eprintln!("SKIP: the laboratory proxy needs python3");
-        return None;
-    }
-    Some(root)
+/// The laboratory is **one detection**: the stage that runs this target
+/// and this target ask the same script (`scripts/packslip-toolchain.sh`),
+/// so a status file that declares NOT_RUN while the target runs is not
+/// possible. The script decides what "the laboratory is there" means, and
+/// the two of them hear the same answer.
+struct Laboratory {
+    root: PathBuf,
+    mise: PathBuf,
+    packslip: PathBuf,
+    python: PathBuf,
 }
 
-/// The client of the laboratory: the `mise` of the toolchain.
-///
-/// The binary is looked for under `bin/`, which is the layout the
-/// laboratory publishes, and under the installation, which is the layout
-/// it was built with.
-fn the_mise_of(root: &Path) -> PathBuf {
-    for candidate in ["bin/mise", "mise/bin/mise"] {
-        let path = root.join(candidate);
-        if path.exists() {
-            return path;
-        }
+impl std::ops::Deref for Laboratory {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.root
     }
-    root.join("bin/mise")
 }
 
-/// The CLI of the reference tooling of the profile.
+/// The directory the laboratory is searched in.
 ///
-/// It is looked for under `bin/`, which is the layout the laboratory
-/// publishes, and under the installation of the release, which is the
-/// layout it was built with.
-fn the_packslip_cli(root: &Path) -> PathBuf {
-    for candidate in [
-        "bin/packslip",
-        "mise-data/installs/github-jdx-packslip/1.11.6/packslip",
-    ] {
-        let path = root.join(candidate);
-        if path.exists() {
-            return path;
-        }
-    }
-    root.join("bin/packslip")
+/// The stage that runs this target exports it, and the default is the
+/// directory the laboratory is published in.
+fn the_root_of_the_laboratory() -> PathBuf {
+    PathBuf::from(
+        std::env::var("HODEI_PACKSLIP_TOOLCHAIN")
+            .unwrap_or_else(|_| "/var/mnt/DiscoAgentic/tools/packslip-toolchain".to_string()),
+    )
 }
 
-/// The interpreter of the laboratory proxy.
-fn the_python() -> PathBuf {
-    for candidate in ["/usr/bin/python3", "/usr/local/bin/python3"] {
-        let path = PathBuf::from(candidate);
-        if path.exists() {
-            return path;
+/// The laboratory of the run, or nothing.
+///
+/// Without it there is no real `mise` client to certify anything. The
+/// detection is the one of the stage, and the message of a run without it
+/// names the directory that was searched.
+fn the_toolchain() -> Option<Laboratory> {
+    let root = the_root_of_the_laboratory();
+    let detector = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/packslip-toolchain.sh");
+    let output = Command::new("bash")
+        .arg(&detector)
+        .arg(&root)
+        .output()
+        .expect("the detector of the laboratory runs");
+    if !output.status.success() {
+        eprintln!(
+            "SKIP: the laboratory of the profile is not there:\n{}",
+            String::from_utf8_lossy(&output.stderr).trim_end()
+        );
+        return None;
+    }
+    let mut mise = None;
+    let mut packslip = None;
+    let mut python = None;
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key {
+            "mise" => mise = Some(PathBuf::from(value)),
+            "packslip" => packslip = Some(PathBuf::from(value)),
+            "python" => python = Some(PathBuf::from(value)),
+            _ => {}
         }
     }
-    PathBuf::new()
+    Some(Laboratory {
+        root,
+        mise: mise.expect("the detector says where the client is"),
+        packslip: packslip.expect("the detector says where the CLI is"),
+        python: python.expect("the detector says where the interpreter is"),
+    })
 }
 
 /// The gRPC endpoint from the environment, or nothing: without it the suite
@@ -297,17 +289,26 @@ async fn fresh_client() -> Option<std::sync::Arc<GraphClient>> {
 /// there. With `HODEI_REQUIRE_IT=1` there is no skip: the test **fails**,
 /// because a stage that declares RUN without having run anything is a
 /// stage that says nothing.
-fn the_laboratory() -> Option<PathBuf> {
+///
+/// The failure names **where** the toolchain was searched: a message that
+/// says that the laboratory is not there, and not where it was looked
+/// for, sends the reader to look everywhere.
+fn the_laboratory() -> Option<Laboratory> {
     let toolchain = the_toolchain();
     let alpha = std::env::var("HODEI_GRAPH_IT_ENDPOINT").is_ok();
     if toolchain.is_none() || !alpha {
+        let searched = the_root_of_the_laboratory();
+        let searched = searched.display();
         assert_ne!(
             std::env::var("HODEI_REQUIRE_IT").as_deref(),
             Ok("1"),
-            "the Packslip laboratory is required: the toolchain of the client and the alpha of the \
-             catalog"
+            "the Packslip laboratory is required: the toolchain of the client was searched at \
+             {searched}, and the alpha of the catalog at HODEI_GRAPH_IT_ENDPOINT"
         );
-        eprintln!("SKIP: the Packslip laboratory is not there");
+        eprintln!(
+            "SKIP: the Packslip laboratory is not there: the toolchain of the client was searched \
+             at {searched}"
+        );
         return None;
     }
     toolchain
@@ -416,6 +417,19 @@ fn a_raw_descriptor(the_account: &str, repo_key: &str) -> RepositoryDescriptor {
     }
 }
 
+/// A raw repository whose addresses **can** be replaced.
+///
+/// The policy of the repository says `raw.replace = "allow"`, and the
+/// repository of the deployment is one of these: the case of the state of
+/// the profile has to be **discriminating**, and it only is when the
+/// repository would replace the content of an address. A repository that
+/// publishes once says nothing about who refuses the rewrite.
+fn a_replaceable_raw_descriptor(the_account: &str, repo_key: &str) -> RepositoryDescriptor {
+    let mut descriptor = a_raw_descriptor(the_account, repo_key);
+    descriptor.config.config_settings = serde_json::json!({ "raw": { "replace": "allow" } });
+    descriptor
+}
+
 /// The deployment under test.
 struct Vertical {
     app: Router,
@@ -431,7 +445,7 @@ impl Vertical {
     /// publisher and the stamper are the two keys of the laboratory, and
     /// the vendor is the key the reference tooling generated for the
     /// manufacturer.
-    async fn mount(the_account: &str, toolchain: &Path, vendor_public_key: &Path) -> Self {
+    async fn mount(the_account: &str, toolchain: &Laboratory, vendor_public_key: &Path) -> Self {
         let client = fresh_client().await.expect("the dgraph client connects");
         let tmp = tempfile::tempdir().expect("temp dir");
         let content = Arc::new(FileBlobStore::new(tmp.path().join("cas")).expect("the CAS"));
@@ -441,7 +455,10 @@ impl Vertical {
                 .with_probe(Arc::new(BlobStoreProbe::new(content.clone()))),
         );
         store
-            .create_repository(the_account, a_raw_descriptor(the_account, REPOSITORY))
+            .create_repository(
+                the_account,
+                a_replaceable_raw_descriptor(the_account, REPOSITORY),
+            )
             .await
             .expect("the raw hosted repository is created");
 
@@ -627,7 +644,7 @@ fn sha256_of(path: &Path) -> String {
 /// publisher for a release Hodei publishes, and the manufacturer for a
 /// release Hodei only approves.
 fn the_bundle(
-    toolchain: &Path,
+    toolchain: &Laboratory,
     artifact: &Path,
     version: &str,
     directory: &Path,
@@ -637,7 +654,7 @@ fn the_bundle(
     std::fs::create_dir_all(&out).expect("the output directory is created");
     let url_base =
         format!("https://{PROJECT}/repository/{REPOSITORY}/packslip/{PROJECT}/{version}");
-    let output = Command::new(the_packslip_cli(toolchain))
+    let output = Command::new(&toolchain.packslip)
         .arg("create")
         .arg("--project")
         .arg(PROJECT)
@@ -668,9 +685,9 @@ fn the_bundle(
 ///
 /// The pair is written in the temporary directory of the run and never in
 /// the repository: a key in a repository is a key in every clone of it.
-fn the_manufacturer_pair(toolchain: &Path, directory: &Path) -> (PathBuf, PathBuf) {
+fn the_manufacturer_pair(toolchain: &Laboratory, directory: &Path) -> (PathBuf, PathBuf) {
     let secret = directory.join("manufacturer.key");
-    let output = Command::new(the_packslip_cli(toolchain))
+    let output = Command::new(&toolchain.packslip)
         .arg("keygen")
         .arg("--out")
         .arg(&secret)
@@ -767,12 +784,12 @@ struct Proxy {
 }
 
 impl Proxy {
-    fn start(toolchain: &Path, upstream: u16, directory: &Path) -> Self {
+    fn start(toolchain: &Laboratory, upstream: u16, directory: &Path) -> Self {
         let requests = directory.join("requests.log");
         let script =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/packslip_mitm_proxy.py");
         let port = the_free_port();
-        let child = Command::new(the_python())
+        let child = Command::new(&toolchain.python)
             .arg(&script)
             .arg(PROJECT)
             .arg(upstream.to_string())
@@ -848,7 +865,7 @@ struct Mise {
 }
 
 impl Mise {
-    fn new(toolchain: &Path, proxy_port: u16, directory: &Path) -> Self {
+    fn new(toolchain: &Laboratory, proxy_port: u16, directory: &Path) -> Self {
         let root = directory.join("mise");
         std::fs::create_dir_all(root.join("home")).expect("the home of the client");
         std::fs::create_dir_all(root.join("work")).expect("the work of the client");
@@ -862,9 +879,9 @@ impl Mise {
         )
         .expect("the netrc is written");
         Self {
-            binary: the_mise_of(toolchain),
+            binary: toolchain.mise.clone(),
             root,
-            toolchain: toolchain.to_path_buf(),
+            toolchain: toolchain.root.clone(),
             proxy_port,
         }
     }
@@ -939,8 +956,8 @@ impl Mise {
 /// The document is verified with the reference tooling of the profile, and
 /// not with the reader of Hodei: the point is to certify the bytes the
 /// deployment serves with the tooling a client uses.
-fn the_verification_of(toolchain: &Path, document: &Path, pubkey: &Path) -> (bool, String) {
-    let output = Command::new(the_packslip_cli(toolchain))
+fn the_verification_of(toolchain: &Laboratory, document: &Path, pubkey: &Path) -> (bool, String) {
+    let output = Command::new(&toolchain.packslip)
         .arg("verify")
         .arg(document)
         .arg("--pubkey")
@@ -1082,6 +1099,16 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
             "a missing sequence fails closed at {path}"
         );
     }
+    // A project of two segments names **no** project: the project is one
+    // segment of the path of the state, and a project of two segments
+    // would read a state at `packslip/a/b/...`, a shape that the
+    // reservation of the state does not cover. The reader and the
+    // reservation would not be talking about the same thing.
+    assert_eq!(
+        fetch(port, "/.well-known/packslip/a/b.json", &work).0,
+        404,
+        "a project of two segments names no project"
+    );
     let sequence_file = work.join("sequence-1");
     std::fs::write(&sequence_file, b"1\n").unwrap();
     publish(
@@ -1499,13 +1526,16 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
         &work,
     );
 
-    // The contract of an address that is published once: the same content is
-    // accepted, and another content is refused, and the refusal says why.
-    // The blockage that was known — a withdrawal that could not be published
-    // again — is a property of the address and not of the profile: the
-    // layout is append-only, one address per value, so publishing the next
-    // sequence or the next withdrawal is a new address and never a
-    // replacement.
+    // The contract of an address that holds a withdrawal: the same content
+    // is accepted, and another content is refused, and the refusal says
+    // why.
+    //
+    // The repository of the deployment **allows** the replacement of the
+    // content of an address (`raw.replace = "allow"`), and the withdrawal
+    // is not rewritten anyway: the refusal is the one of the profile, and
+    // not the one of the policy of the repository. The reason of a
+    // withdrawal is inside the list that the deployment signs, and a
+    // withdrawal that could be rewritten could also be erased.
     let rewritten = work.join("withdrawn-1.0.0-rewritten");
     std::fs::write(&rewritten, "another reason\n").unwrap();
     let (status, body) = the_answer_of_publication(
@@ -1519,8 +1549,28 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
         "an address that holds a withdrawal refuses another content:\n{body}"
     );
     assert!(
-        body.contains("the path already holds another content"),
-        "the refusal names the reason:\n{body}"
+        body.contains("append-only"),
+        "the refusal names the reason of the profile:\n{body}"
+    );
+    // The case is discriminating: the repository replaces the content of an
+    // address, and the state of the profile is not rewritten. The file is
+    // one that the reader of the lists does not read: the list names the
+    // releases, and not the notes of the publisher.
+    let notes = work.join("notes.txt");
+    std::fs::write(&notes, "the first note\n").unwrap();
+    publish(port, &the_path(OWN_RELEASE, "notes.txt"), &notes, &work);
+    let other_notes = work.join("notes-again.txt");
+    std::fs::write(&other_notes, "the second note\n").unwrap();
+    let (status, body) = the_answer_of_publication(
+        port,
+        &the_path(OWN_RELEASE, "notes.txt"),
+        &other_notes,
+        &work,
+    );
+    assert_eq!(
+        status, 200,
+        "the repository of the deployment replaces the content of an address, and the state of \
+         the profile is not content of that policy:\n{body}"
     );
     let (status, body) = the_answer_of_publication(
         port,
@@ -1574,11 +1624,13 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
     );
 
     // Another account, with a repository of the same name: the maintained
-    // state of the profile is a **reserved namespace**, and it is not part
-    // of what an upload permission buys. A withdrawal that anybody could
-    // publish would be a withdrawal that anybody could fabricate, and a
-    // sequence that anybody could push would refuse every list that comes
-    // after it.
+    // state of the profile is a **reserved namespace**, and it is reserved
+    // in the repository the profile publishes in, and in the account the
+    // profile signs over. A repository is resolved in the account of
+    // whoever asks, so the withdrawal of another account lands in the
+    // repository of that account, and the state of the deployment is out of
+    // its reach: the reservation is not a global one, and the shape of the
+    // state is ordinary content in the repository of anybody else.
     let other_account = another_account();
     vertical
         .store
@@ -1610,20 +1662,19 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
             ]),
         )
         .await;
+    let withdrawal_of_the_caller = work.join("withdrawn-1.0.0-of-the-caller");
+    std::fs::write(&withdrawal_of_the_caller, "withdrawn by the caller\n").unwrap();
     let (status, body) = the_answer_of_publication_as(
         other_port,
-        &the_path_of_maintained("withdrawn", VENDOR_RELEASE),
-        &withdrawal_of_2,
+        &the_path_of_maintained("withdrawn", OWN_RELEASE),
+        &withdrawal_of_the_caller,
         &work,
         TOKEN,
     );
     assert_eq!(
-        status, 403,
-        "another account cannot write a withdrawal:\n{body}"
-    );
-    assert!(
-        body.contains("reserved"),
-        "the refusal names the reason:\n{body}"
+        status, 201,
+        "another account publishes a withdrawal in its own repository, and the reservation of the \
+         state is not a global one:\n{body}"
     );
     let (status, body) = the_answer_of_publication_as(
         other_port,
@@ -1633,8 +1684,8 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
         TOKEN,
     );
     assert_eq!(
-        status, 403,
-        "another account cannot push the sequence:\n{body}"
+        status, 201,
+        "another account publishes a sequence in its own repository:\n{body}"
     );
 
     // The lists of the profile are **well-known paths**, and they are not
@@ -1685,10 +1736,16 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
          refused did not put it back as an active one"
     );
     assert_eq!(
+        withdrawn["status_reason"].as_str(),
+        Some("withdrawn by the publisher"),
+        "the reason of the withdrawal is the one of the deployment, and not the one another \
+         account published in the repository of that account"
+    );
+    assert_eq!(
         statement["predicate"]["sequence"].as_u64(),
         Some(2),
         "the sequence of the list is the one the deployment published: the sequence another \
-         account tried to push was refused"
+         account published in its own repository did not reach the state of the deployment"
     );
     let withdrawn_request = format!("packslip:mytool.example.com@{OWN_RELEASE}");
     let (ok, text) = mise.run(&["install", &withdrawn_request, "--force"]);
@@ -2166,7 +2223,7 @@ fn the_client_installs_the_release_the_pinned_stamper_approves_and_refuses_the_r
 
     // The upstream that answers the domain of the project.
     let upstream = the_free_port();
-    let _server = Upstream::start(&the_python(), upstream, &served);
+    let _server = Upstream::start(&toolchain.python, upstream, &served);
     let proxy = Proxy::start(&toolchain, upstream, tmp.path());
 
     // The stamper that signed the approval list is the one that is pinned:

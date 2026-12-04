@@ -85,15 +85,23 @@ fi
 # se declara en su propio fichero, y no en el del gate: una linea NOT_RUN en
 # el fichero del gate marcaria como NO_CORRIDO un target que si se ha
 # corrido.
+#
+# La deteccion del laboratorio es **una**: el gate y el target preguntan al
+# mismo script (`scripts/packslip-toolchain.sh`). Un fichero de estado que
+# declara NOT_RUN mientras el target se corre, o al reves, es la confusion
+# que este gate existe para evitar.
 packslip_status=target/uat/packslip-it-status.txt
 packslip_toolchain="${HODEI_PACKSLIP_TOOLCHAIN:-/var/mnt/DiscoAgentic/tools/packslip-toolchain}"
-if [ -x "${packslip_toolchain}/bin/mise" ] && [ -x "${packslip_toolchain}/bin/packslip" ]; then
+packslip_detector="$(dirname "$0")/packslip-toolchain.sh"
+if packslip_paths="$("${packslip_detector}" "${packslip_toolchain}" 2>&1)"; then
     {
         echo "RUN: the packslip target runs with the client of ${packslip_toolchain}"
+        echo "${packslip_paths}"
     } | tee "$packslip_status"
 else
     {
         echo "NOT_RUN: the packslip toolchain is not there (${packslip_toolchain})."
+        echo "${packslip_paths}"
         echo "The packslip target FAILS in this stage, because HODEI_REQUIRE_IT=1:"
         echo "a target that skips itself without the client real proves nothing."
     } | tee "$packslip_status" >&2
