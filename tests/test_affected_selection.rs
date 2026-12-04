@@ -136,8 +136,11 @@ const CASES: &[Case] = &[
         cause: "frontend",
         file: "frontend/src/App.tsx",
         content: "export const App = () => null;\n",
-        // The frontend is not Rust: its own gate, and no Rust package.
-        gates: &["frontend"],
+        // The frontend is not Rust: its own gate, and no Rust package. The
+        // guard of the fixture of the console is a test of the API package
+        // all the same, because no Rust package owns a file of the
+        // frontend.
+        gates: &["frontend", "hsp385_console_fixture"],
         crates: &[],
     },
 ];
@@ -308,6 +311,13 @@ fn fixture_with(root_extra: &str, api_dependency: &str) -> Fixture {
     write(
         &repository.join("tests/ci_suites.rs"),
         "#[test]\nfn the_suites_are_the_ones_the_pipeline_declares() {\n    assert!(true);\n}\n",
+    );
+    // The guard of the fixture of the console: no Rust package owns a file
+    // of the frontend, so this target is the only way the planner can test
+    // the fixture of the console when the frontend changes.
+    write(
+        &repository.join("tests/hsp385_console_fixture.rs"),
+        "#[test]\nfn the_fixture_of_the_console_is_tied_to_the_backend() {\n    assert!(true);\n}\n",
     );
     write(
         &repository.join("config/default.toml"),

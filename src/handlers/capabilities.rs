@@ -397,7 +397,10 @@ impl DeploymentWiring {
 
 /// Why `signed_urls` is unavailable, shared by the deployment feature and the
 /// `(terraform, proxy)` cell so the two never drift apart.
-const SIGNED_URLS_UNAVAILABLE_REASON: &str = "no signing key is configured in [signing]; terraform provider mirror archive URLs require signing keys";
+///
+/// It is public so that the guard of the console fixture can tie the text the
+/// fixture shows to this one, and not to a copy of it.
+pub const SIGNED_URLS_UNAVAILABLE_REASON: &str = "no signing key is configured in [signing]; terraform provider mirror archive URLs require signing keys";
 
 /// Pure check for whether a release-supported `(format, mode)` is blocked by a
 /// missing deployment dependency.
@@ -458,7 +461,22 @@ pub(crate) fn trusted_channel_unavailable_reason(state: &AppState) -> Option<&'s
     None
 }
 
-fn required_deployment_features(
+/// The deployment features a cell of the matrix needs to be served.
+///
+/// It takes the format and the modality of one cell of the matrix, and it
+/// returns the names of the deployment features that cell needs: the ones
+/// the capabilities answer lists in `requires`. The list is empty for a
+/// cell that is not served, and it is empty for a served cell that needs
+/// nothing.
+///
+/// It cannot fail and has no side effect: the names are constants of the
+/// registry.
+///
+/// This is the truth of the `requires` field of the capabilities answer:
+/// a client that reads the matrix has to learn the same list the API
+/// answers, and the guard of the console fixture ties its own list to
+/// this one so that the two cannot drift apart.
+pub fn required_deployment_features(
     format: RepositoryFormat,
     mode: RepositoryMode,
 ) -> Vec<&'static str> {
