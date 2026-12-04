@@ -112,6 +112,11 @@
 //! guard refuse what it reads: the declaration has to open a statement
 //! to be one.
 //!
+//! And the guard ties what the fixture **declares**, not what it runs:
+//! a statement that mutates one of the bindings —`Object.assign(MODES,
+//! …)`— changes what the console renders without changing what the
+//! fixture declares, and that is a shape the guard does not read.
+//!
 //! The header of a `for` declares too: `for (const MODES of …)` binds
 //! `MODES` in the body of the loop, and the body would read that
 //! binding and not the one of the module. The guard counts it, because
