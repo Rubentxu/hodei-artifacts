@@ -330,6 +330,12 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         // the upstream gone. The protocol suite is the one that proves
         // the refusals of AC-2.
         (RepositoryFormat::Apm, RepositoryMode::Proxy) => &["hsp379_apm_proxy"],
+        // The group is proven with the same real client: the suite
+        // installs an internal root and a proxy dependency through the
+        // group, and installs them again with the client cache empty and
+        // the upstream gone. The protocol suite is the one that proves
+        // the refusals of AC-2.
+        (RepositoryFormat::Apm, RepositoryMode::Group) => &["hsp382_apm_group"],
         // The proxy is proven with the same real client: the suite
         // installs a collection through the proxy against a Galaxy
         // upstream that delivers the artifact through a signed
@@ -844,6 +850,65 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
                 modality: "proxy",
             },
         ],
+        (Apm, Group) => &[
+            // The group is accredited with the real client: the pinned
+            // `apm` 0.39.2 installs an internal root and a proxy
+            // dependency through the group, and installs them again with
+            // the client cache empty and the upstream gone.
+            ConformanceCase {
+                suite: "hsp382_apm_group",
+                case: "the_real_apm_client_installs_an_internal_root_and_a_proxy_dependency_through_the_group",
+                client: "apm",
+                modality: "group",
+            },
+            ConformanceCase {
+                suite: "hsp382_apm_group",
+                case: "the_group_replays_the_install_with_the_client_cache_empty_and_the_upstream_gone",
+                client: "apm",
+                modality: "group",
+            },
+            // The refusals of the group are proven in the same suite: a
+            // version that two members declare with other bytes is a
+            // conflict and not a substitution, a package that the account
+            // already published is not resolved from an upstream, a
+            // member the principal cannot read is omitted without saying
+            // it exists, and the group does not publish. They are
+            // protocol cases: they drive the wire with the real `curl`,
+            // not with the native client.
+            ConformanceCase {
+                suite: "hsp382_apm_group",
+                case: "the_group_refuses_a_version_that_two_members_declare_with_other_bytes",
+                client: "curl",
+                modality: "group",
+            },
+            ConformanceCase {
+                suite: "hsp382_apm_group",
+                case: "the_group_does_not_resolve_a_reserved_package_from_its_proxy_members",
+                client: "curl",
+                modality: "group",
+            },
+            ConformanceCase {
+                suite: "hsp382_apm_group",
+                case: "the_group_omits_a_member_the_principal_cannot_read",
+                client: "curl",
+                modality: "group",
+            },
+            ConformanceCase {
+                suite: "hsp382_apm_group",
+                case: "the_group_refuses_the_publication_of_a_package",
+                client: "curl",
+                modality: "group",
+            },
+            // The accreditation of the cell is the contract that was
+            // tested: the dialect, the client and the suites are read
+            // from the profile and not written beside it.
+            ConformanceCase {
+                suite: "hsp382_apm_group",
+                case: "the_group_cell_is_accredited_for_the_dialect_that_was_proven",
+                client: "curl",
+                modality: "group",
+            },
+        ],
         (Terraform, Proxy) => &[ConformanceCase {
             suite: "hsp304_terraform_init",
             case: "the_real_terraform_inits_a_provider_through_the_https_mirror",
@@ -992,7 +1057,7 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
             "experimental format: apm proxy resolves the versions document and the package archive against the upstream registry the repository declares, keeps the digest and the origin of what it downloaded, answers from its own cache when the upstream is gone and never publishes; the client is the pinned apm 0.39.2 and the upstream proven is a second Hodei speaking the same APM Registry HTTP API v1, not a public marketplace"
         }
         (RepositoryFormat::Apm, RepositoryMode::Group) => {
-            "experimental format: apm serves hosted and proxy; the group waits for real-client validation"
+            "experimental format: apm group composes the versions its members declare, each version is owned by the first member in the configured precedence and is served by it with its digest and its origin, a package the account already holds hosted is never resolved from an upstream, a version two members declare with other bytes is a conflict and not a substitution, a member the principal cannot read is omitted without saying it exists, a member that fails stops the resolution, and the group never publishes; the client is the pinned apm 0.39.2 and the upstream proven is a second Hodei speaking the same APM Registry HTTP API v1, not a public marketplace"
         }
         _ => "",
     }

@@ -332,9 +332,14 @@ impl RepositoryFormat {
             // the upstream registry that the repository declares, and the
             // service keeps the digest and the origin of what it
             // downloaded, answering from its own cache when the upstream
-            // is gone. The group needs a composed resolution proven,
-            // before it can be promised.
-            RepositoryFormat::Apm => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
+            // is gone. The group composes the members of the account: the
+            // member that declares a version owns it, with its digest and
+            // its origin, and the group never publishes.
+            RepositoryFormat::Apm => &[
+                RepositoryMode::Hosted,
+                RepositoryMode::Proxy,
+                RepositoryMode::Group,
+            ],
         }
     }
 
@@ -373,11 +378,12 @@ impl RepositoryFormat {
                 // the operator and there is no API ingestion.
                 (RepositoryFormat::Hf, RepositoryMode::Hosted) => "hf-hub-seeded-readonly",
                 (RepositoryFormat::Hf, _) => "hf-group-unsupported",
-                // The dialect the surface speaks for the modalities that
-                // are not declarable (proxy, group): the name on the wire
-                // is the one the APM Registry HTTP API v1 fixes, and the
-                // capabilities endpoint shows it to say what is
-                // experimental, not what is served.
+                // The dialect the surface speaks for a modality that is
+                // not declarable: the name on the wire is the one the APM
+                // Registry HTTP API v1 fixes, and the capabilities endpoint
+                // shows it to say what is experimental, not what is served.
+                // Today every modality of `apm` is declarable, so this arm
+                // is the promise the format keeps for the next one.
                 (RepositoryFormat::Apm, _) => "apm-registry",
                 _ => "unsupported",
             };
@@ -409,13 +415,14 @@ impl RepositoryFormat {
                 RepositoryFormat::Galaxy,
                 RepositoryMode::Hosted | RepositoryMode::Proxy | RepositoryMode::Group,
             ) => "ansible-galaxy-v3",
-            // The hosted cell and the proxy cell speak the APM Registry
-            // HTTP API v1, the name the client fixes; the modality that is
-            // not declarable answers above with the same name, as what is
-            // experimental.
-            (RepositoryFormat::Apm, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
-                "apm-registry"
-            }
+            // The hosted cell, the proxy cell and the group cell speak the
+            // APM Registry HTTP API v1, the name the client fixes; the
+            // modality that is not declarable answers above with the same
+            // name, as what is experimental.
+            (
+                RepositoryFormat::Apm,
+                RepositoryMode::Hosted | RepositoryMode::Proxy | RepositoryMode::Group,
+            ) => "apm-registry",
             (
                 RepositoryFormat::Helm,
                 RepositoryMode::Hosted | RepositoryMode::Proxy | RepositoryMode::Group,

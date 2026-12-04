@@ -57,6 +57,7 @@
 //!   (64 KiB). The native `apm` CLI emits strictly within this subset.
 
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::io::Read as _;
 use url::Url;
 
@@ -497,6 +498,109 @@ pub fn the_versions_of(document: &Value) -> Option<Vec<VersionEntry>> {
 /// The package a versions document names, when it names one.
 pub fn the_package_of(document: &Value) -> Option<String> {
     document.get("package")?.as_str().map(str::to_string)
+}
+
+// ---------------------------------------------------------------------------
+// The composition of a group
+// ---------------------------------------------------------------------------
+
+/// A version of a package and the member of a group that **owns** it.
+///
+/// The owner is the first member in the order of precedence that declares
+/// the version: the group does not compose a version out of two members,
+/// it names the one that owns it. That member serves the archive, with its
+/// digest and from its own origin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnedVersion {
+    /// The version selector.
+    pub version: String,
+    /// The sha256 of the archive, lowercase hex.
+    pub digest_hex: String,
+    /// The `published_at` timestamp, already in the wire format.
+    pub published_at: String,
+    /// The size of the archive in bytes.
+    pub size_bytes: u64,
+    /// The key of the member that owns this version.
+    pub owner: String,
+}
+
+impl OwnedVersion {
+    /// The entry of the versions document this version is.
+    pub fn the_entry(&self) -> VersionEntry {
+        VersionEntry {
+            version: self.version.clone(),
+            digest_hex: self.digest_hex.clone(),
+            published_at: self.published_at.clone(),
+            size_bytes: self.size_bytes,
+        }
+    }
+}
+
+/// Two members that declare the same version with different bytes.
+///
+/// A version is an identity and not a name: two members that declare the
+/// same version have to declare the same archive, and when they do not the
+/// group refuses instead of composing one identity out of two — the bytes
+/// of a version would depend on which member answered, and a version whose
+/// bytes move is not a version.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("the version {version} of {package} is declared with different bytes by {first} and by {second}")]
+pub struct VersionConflict {
+    /// The identity of the package.
+    pub package: String,
+    /// The version selector.
+    pub version: String,
+    /// The key of the member that declared it first.
+    pub first: String,
+    /// The key of the member that declared it with other bytes.
+    pub second: String,
+}
+
+/// Composes the versions that the members of a group declare.
+///
+/// The members are offered in the order of precedence and the **first**
+/// member that declares a version owns it: the version is served by that
+/// member and by no other. A later member that declares the same version
+/// with the **same** bytes adds nothing —one origin, one set of bytes— and
+/// a later member that declares it with **other** bytes is a
+/// [`VersionConflict`]: a composition that silently chose would serve bytes
+/// that no member is sure about.
+///
+/// The result is ordered by the version selector, the same order the
+/// hosted surface uses.
+pub fn compose_versions(
+    package: &PackageRef,
+    offered: &[(&str, Vec<VersionEntry>)],
+) -> Result<Vec<OwnedVersion>, VersionConflict> {
+    let mut owners: BTreeMap<String, OwnedVersion> = BTreeMap::new();
+    for (member, entries) in offered {
+        for entry in entries {
+            match owners.get(&entry.version) {
+                Some(known) if known.digest_hex != entry.digest_hex => {
+                    return Err(VersionConflict {
+                        package: package.id(),
+                        version: entry.version.clone(),
+                        first: known.owner.clone(),
+                        second: (*member).to_string(),
+                    });
+                }
+                Some(_) => {}
+                None => {
+                    owners.insert(
+                        entry.version.clone(),
+                        OwnedVersion {
+                            version: entry.version.clone(),
+                            digest_hex: entry.digest_hex.clone(),
+                            published_at: entry.published_at.clone(),
+                            size_bytes: entry.size_bytes,
+                            owner: (*member).to_string(),
+                        },
+                    );
+                }
+            }
+        }
+    }
+    Ok(owners.into_values().collect())
 }
 
 /// The `apm.yml` manifest of a package.
@@ -2213,6 +2317,90 @@ mod tests {
             owner: "acme".to_string(),
             name: "web-skills".to_string(),
         }
+    }
+
+    /// A version entry of the dialect, for the composition of a group.
+    fn the_entry(version: &str, digest: &str) -> VersionEntry {
+        VersionEntry {
+            version: version.to_string(),
+            digest_hex: digest.to_string(),
+            published_at: "2026-12-01T00:00:00Z".to_string(),
+            size_bytes: 42,
+        }
+    }
+
+    #[test]
+    fn the_first_member_that_declares_a_version_owns_it() {
+        let digest = "a".repeat(64);
+        let other = "b".repeat(64);
+        let composed = compose_versions(
+            &the_package(),
+            &[
+                ("internal", vec![the_entry("1.0.0", &digest)]),
+                ("mirror", vec![the_entry("1.1.0", &other)]),
+            ],
+        )
+        .expect("the composition holds");
+        assert_eq!(composed.len(), 2, "both versions are offered");
+        assert_eq!(composed[0].version, "1.0.0");
+        assert_eq!(composed[0].owner, "internal");
+        assert_eq!(composed[1].version, "1.1.0");
+        assert_eq!(composed[1].owner, "mirror");
+    }
+
+    #[test]
+    fn a_version_that_two_members_declare_with_the_same_bytes_has_one_owner() {
+        let digest = "a".repeat(64);
+        let composed = compose_versions(
+            &the_package(),
+            &[
+                ("internal", vec![the_entry("1.0.0", &digest)]),
+                ("mirror", vec![the_entry("1.0.0", &digest)]),
+            ],
+        )
+        .expect("the composition holds");
+        assert_eq!(composed.len(), 1, "one origin, one set of bytes");
+        assert_eq!(composed[0].owner, "internal", "the first member owns it");
+    }
+
+    #[test]
+    fn a_version_that_two_members_declare_with_other_bytes_is_a_conflict() {
+        let digest = "a".repeat(64);
+        let other = "b".repeat(64);
+        let conflict = compose_versions(
+            &the_package(),
+            &[
+                ("internal", vec![the_entry("1.0.0", &digest)]),
+                ("mirror", vec![the_entry("1.0.0", &other)]),
+            ],
+        )
+        .expect_err("the bytes of a version do not depend on the member that answers");
+        assert_eq!(conflict.package, "acme/web-skills");
+        assert_eq!(conflict.version, "1.0.0");
+        assert_eq!(conflict.first, "internal");
+        assert_eq!(conflict.second, "mirror");
+    }
+
+    #[test]
+    fn the_composition_is_ordered_by_the_version_selector() {
+        let digest = "a".repeat(64);
+        let composed = compose_versions(
+            &the_package(),
+            &[(
+                "internal",
+                vec![
+                    the_entry("1.10.0", &digest),
+                    the_entry("1.2.0", &digest),
+                    the_entry("1.0.0", &digest),
+                ],
+            )],
+        )
+        .expect("the composition holds");
+        let versions: Vec<&str> = composed
+            .iter()
+            .map(|owned| owned.version.as_str())
+            .collect();
+        assert_eq!(versions, vec!["1.0.0", "1.10.0", "1.2.0"]);
     }
 
     #[test]
