@@ -1205,6 +1205,94 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// The digest of a version of the laboratory.
+    fn the_digest() -> String {
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_string()
+    }
+
+    /// An identity of a version, as a member declares it.
+    fn the_identity(size: u64, signatures: Value) -> VersionIdentity {
+        VersionIdentity {
+            digest: the_digest(),
+            size,
+            dependencies: Some(json!({})),
+            signatures,
+        }
+    }
+
+    /// The identity of a version is its digest and its signatures: two
+    /// members that declare the same bytes with the same signatures
+    /// declare the same version.
+    #[test]
+    fn the_identity_of_a_version_is_its_digest_and_its_signatures() {
+        assert!(
+            the_same_identity(&the_identity(10, json!([])), &the_identity(10, json!([]))),
+            "the same digest and the same signatures are the same identity"
+        );
+        let other = VersionIdentity {
+            digest: "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_string(),
+            ..the_identity(10, json!([]))
+        };
+        assert!(
+            !the_same_identity(&the_identity(10, json!([])), &other),
+            "a different digest is a different identity"
+        );
+        assert!(
+            !the_same_identity(
+                &the_identity(10, json!([])),
+                &the_identity(10, json!([{ "signature": "a-signature" }]))
+            ),
+            "different signatures are a different identity"
+        );
+    }
+
+    /// The size of the artifact is **not** part of the identity: two
+    /// members that declare the same digest with different sizes are the
+    /// same version, and the group does not refuse them.
+    ///
+    /// The limit is declared in the guide of the group: the size is not
+    /// contrasted between members, and the digest is what says which
+    /// bytes the version is.
+    #[test]
+    fn the_identity_does_not_contrast_the_size_of_the_artifact() {
+        assert!(
+            the_same_identity(&the_identity(10, json!([])), &the_identity(4096, json!([]))),
+            "the size is not part of the identity: the digest says which bytes the version is"
+        );
+    }
+
+    /// The versions of a group are the union of what its members declare,
+    /// and each version belongs to the first member that declares it.
+    #[test]
+    fn the_composed_versions_keep_the_first_member_that_declares_them() {
+        let at = Utc::now();
+        let composed = compose_versions(&[
+            vec![VersionEntry {
+                version: "1.0.0".into(),
+                created_at: at,
+            }],
+            vec![
+                VersionEntry {
+                    version: "1.0.0".into(),
+                    created_at: at,
+                },
+                VersionEntry {
+                    version: "2.0.0".into(),
+                    created_at: at,
+                },
+            ],
+        ]);
+        let versions: Vec<&str> = composed
+            .iter()
+            .map(|entry| entry.version.as_str())
+            .collect();
+        assert_eq!(
+            versions,
+            vec!["2.0.0", "1.0.0"],
+            "each version is declared once, and the listing is newest first"
+        );
+    }
+
     fn the_ref() -> CollectionRef {
         CollectionRef {
             namespace: "hodei".into(),

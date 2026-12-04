@@ -23,10 +23,17 @@ Consecuencias, que son el contrato entero:
 - Una versión **nunca** se compone con partes de otro miembro: los bytes que
   el cliente descarga son los del miembro dueño, y el `sha256` que declara el
   documento de versión es el de esos mismos bytes.
-- El listado de las versiones de una colección
+- El listado de las versiones de **una** colección
   (`/api/v3/collections/{ns}/{name}/versions/`) es la **unión** de lo que
-  declaran los miembros: una colección de la cuenta y una colección de un
-  upstream están las dos en el listado, y cada versión la sirve su miembro.
+  declaran los miembros *de esa colección*: cada versión aparece **una
+  sola vez**, la del primer miembro que la declara, y la sirve ese
+  miembro. Las colecciones distintas tienen listados distintos: la de la
+  cuenta y la de un upstream no se mezclan en un mismo listado, y el
+  cliente las pide una por una.
+- El listado **no** es donde se niegan las colisiones: sus entradas solo
+  llevan la versión y su fecha, y no hay ninguna identidad que contrastar.
+  La colisión se niega donde la identidad importa: en el **documento de
+  versión** y en el **artefacto**.
 - El cliente resuelve **las dependencias** de la colección instalada contra el
   **mismo** servidor: el group. Una dependencia que solo tiene un upstream
   la resuelve el miembro *proxy* del group, y sus bytes los baja el cliente
@@ -40,18 +47,30 @@ que sirve viene de un miembro.
 
 ## 2. Cómo se declara el repositorio
 
-El repositorio se declara con el formato `galaxy` y el modo `group`, con la
-lista ordenada de sus miembros en `config_settings.group`:
+El repositorio se declara con `POST /api/v1/catalog/repositories`, con el
+formato `galaxy`, el modo `group` y la lista ordenada de sus miembros en
+`settings.group`:
 
 ```json
 {
-  "key": "galaxy-all",
+  "name": "galaxy-all",
   "format": "galaxy",
-  "group": {
-    "members": ["galaxy-owned", "galaxy-upstream"]
+  "mode": "group",
+  "settings": {
+    "group": {
+      "members": ["galaxy-owned", "galaxy-upstream"]
+    }
   }
 }
 ```
+
+- `name` es la clave del repositorio dentro de la cuenta, y es la que va
+  después de `/galaxy/` en la ruta del cliente.
+- `settings.group.members` es la lista de las **claves** de los repositorios
+  miembro, en el orden de la precedencia.
+- Los miembros tienen que ser **del mismo formato** que el group: un
+  miembro de otro formato hace que el group no se resuelva, y se contesta
+  con un error de disponibilidad en vez de con una respuesta a medias.
 
 El **orden es la precedencia**: se consulta a los miembros en ese orden. Los
 miembros pueden ser repositorios *hosted* y *proxy* de la misma cuenta (un
@@ -79,20 +98,38 @@ ansible-galaxy collection publish hodei-own-1.0.0.tar.gz \
 
 - **No publica.** Un `ansible-galaxy collection publish` contra el group es
   un `405`: se publica contra el miembro *hosted*, nunca contra el group.
+  El `405` es lo que contesta la superficie cuando el principal **puede**
+  escribir; sin permiso de escritura, Cedar deniega antes y lo que se
+  contesta es un `403`.
 - **No deja que un upstream impersone a la cuenta.** Una colección que un
   repositorio *hosted* de la cuenta ya tiene es **reservada**: los miembros
   *proxy* del group no aportan nada para ella, ni en vivo ni desde la caché,
   y el upstream ni siquiera se consulta. La reserva manda sobre la
-  precedencia de todos los miembros *proxy*.
+  precedencia de todos los miembros *proxy*. La reserva **no depende de que
+  el principal pueda leer** el repositorio *hosted* que la tiene: el
+  recorrido descubre todos los repositorios de la cuenta, y uno que el
+  principal no puede leer también reserva. El coste de esa regla, dicho
+  sin rodeos, es un **oráculo sobre el contenido de la propia cuenta** del
+  principal —y solo de la propia—: quien puede leer el *hosted* ve la
+  versión de la cuenta, y quien no puede leerlo obtiene un `404` donde un
+  grupo sin la reserva devolvería la versión del upstream. No dice nada de
+  la cuenta de nadie más, y es la misma regla que aplican los grupos de
+  Conan y de Helm.
 - **No falla abierto.** Un miembro que falla (el upstream no responde, la
   red no está) **detiene** la resolución: la respuesta dependería del estado
   de salud de los miembros, y una resolución que cambia con la salud de un
   miembro es una resolución que mezcla. El error del miembro es el que se
-  contesta, y **no** se sustituye por la versión de otro miembro.
+  contesta, y **no** se sustituye por la versión de otro miembro. La
+  excepción es la **copia verificada** del propio miembro: si su política
+  declara `stale_if_error_secs` (0 por defecto), el miembro contesta desde
+  su caché lo que ya verificó, y lo que contesta sigue siendo suyo.
 - **No compone identidades que se contradicen.** Si dos miembros declaran la
   misma versión con **distinto digest** o con **distintas firmas**, el group
   contesta **409** en lugar de elegir uno: los bytes de una versión no
-  pueden depender de qué miembro respondió.
+  pueden depender de qué miembro respondió. La negativa es del **documento
+  de versión** y del **artefacto**, que son donde la identidad importa; el
+  listado de las versiones se sirve, y sus entradas solo llevan la versión
+  y su fecha.
 - **No sirve la API de roles.** La superficie es de collections v3; la API
   legacy de roles no se anuncia ni se responde.
 - **No entrega la URL del upstream.** El `download_url` que el group
@@ -123,10 +160,17 @@ ansible-galaxy collection publish hodei-own-1.0.0.tar.gz \
   contrastan entre miembros, y las que se sirven son las del miembro dueño
   (las que declara el upstream en el caso de un miembro *proxy*, y las que
   lleva el `MANIFEST.json` del artefacto en el caso de un miembro *hosted*).
-- El listado de versiones de un miembro *proxy* se lee **página a página**
-  (hasta 20 páginas de 100 versiones): un upstream que declara más versiones
-  de las que el group lee se rechaza con un `502` en lugar de servir un
-  listado recortado.
+- El **tamaño** del artefacto tampoco se contrasta entre miembros: dos
+  miembros que declaran el mismo digest con tamaños distintos son la misma
+  versión para el group. El digest es lo que dice qué bytes son los de la
+  versión.
+- El listado de versiones de un miembro *proxy* se lee **entero**, página a
+  página (hasta 20 páginas de 100 versiones), con la página que el propio
+  upstream nombra. Un listado que el group no puede leer entero —porque el
+  upstream declara más versiones de las que el group lee, o porque sirve una
+  página vacía y dice que quedan más— se rechaza con un `502`, en lugar de
+  servir un listado recortado: el cliente resolvería contra un conjunto de
+  versiones que no es el del upstream.
 - El upstream de un miembro *proxy* es el que ese miembro declara: el group
   no consulta a `galaxy.ansible.com` por su cuenta.
 
@@ -146,12 +190,17 @@ usa el **cliente real** (`ansible-galaxy` 2.19.x, en `GALAXY_BIN` o en el
    versión: la propia la responde el miembro *hosted* y la dependencia el
    miembro *proxy*;
 4. una versión que dos miembros declaran con **distinto digest** es un
-   `409`, y con **distintas firmas** también;
-5. un miembro cuyo upstream **deja de responder** o **rechaza** la petición
+   `409`, y con **distintas firmas** también; el **listado** de esa
+   colección se sirve, y la versión aparece **una sola vez**;
+5. dos miembros que declaran la misma versión con la **misma** identidad no
+   son una colisión: la versión es del **primer** miembro de la precedencia
+   (`x-hodei-resolved-from`) y sale **una sola vez** en el listado;
+6. un miembro cuyo upstream **deja de responder** o **rechaza** la petición
    detiene la resolución con un `502`: el group no contesta con la versión
    de otro miembro;
-6. un `collection publish` contra el group es rechazado: el group no
-   publica.
+7. un listado que el group no puede leer entero se rechaza con un `502`, en
+   lugar de servir un listado recortado;
+8. un `collection publish` contra el group es un `405`: el group no publica.
 
 La suite del cliente exige el cliente: sin `ansible-galaxy` 2.19.x
 **falla** diciendo que falta, no se salta en verde.

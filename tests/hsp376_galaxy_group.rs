@@ -266,6 +266,10 @@ struct Collection {
     name: String,
     /// The versions it holds.
     versions: Vec<Version>,
+    /// How many versions the server declares, when it declares more than
+    /// it serves: the listing is then longer than what a client reads in
+    /// one page.
+    declared_count: Option<usize>,
 }
 
 /// The collection of the lab that holds one version of one artifact.
@@ -280,7 +284,30 @@ fn the_collection(namespace: &str, name: &str, artifact: &Path) -> Collection {
             bytes,
             signatures: Vec::new(),
         }],
+        declared_count: None,
     }
+}
+
+impl Collection {
+    /// Adds a version to the collection, with the bytes of an artifact.
+    fn with_version(mut self, version: &str, artifact: &Path) -> Self {
+        self.versions.push(Version {
+            version: version.to_string(),
+            digest: sha256_of(artifact),
+            bytes: std::fs::read(artifact).expect("the artifact bytes"),
+            signatures: Vec::new(),
+        });
+        self
+    }
+}
+
+/// The collection of the lab whose listing is longer than what it
+/// serves: the server declares two hundred and fifty versions and serves
+/// one in every page.
+fn the_long_collection(namespace: &str, name: &str, artifact: &Path) -> Collection {
+    let mut collection = the_collection(namespace, name, artifact);
+    collection.declared_count = Some(250);
+    collection
 }
 
 /// The collection of the lab that holds one version with a signature.
@@ -461,7 +488,9 @@ fn the_answer(method: &str, path: &str, base: &str, collections: &[Collection]) 
             json_answer(
                 200,
                 &serde_json::json!({
-                    "meta": { "count": data.len() },
+                    "meta": {
+                        "count": collection.declared_count.unwrap_or(data.len()),
+                    },
                     "links": { "next": serde_json::Value::Null },
                     "data": data,
                 }),
@@ -694,9 +723,16 @@ fn the_galaxy_client_installs_an_own_collection_and_a_dependency_through_the_gro
         "external-dep-1.0.0.tar.gz",
     );
 
-    // The upstream of the lab holds the dependency and nothing else: it
-    // is the member that answers for it.
-    let upstream = Upstream::start(vec![the_collection("external", "dep", &dependency)]);
+    // The upstream of the lab holds the dependency: it is the member that
+    // answers for it. It also declares the **own** collection with other
+    // bytes: the collection that the account publishes is reserved, and
+    // the proxy member does not answer for it.
+    let upstream = Upstream::start(vec![
+        // The dependency has two versions, so that the listing of the
+        // group has a page after the first one.
+        the_collection("external", "dep", &dependency).with_version("1.1.0", &dependency),
+        the_collection("hodei", "own", &dependency),
+    ]);
 
     deployment.seed_repositories(&[
         serde_json::json!({ "key": "galaxy-owned", "format": "galaxy" }),
@@ -782,6 +818,17 @@ fn the_galaxy_client_installs_an_own_collection_and_a_dependency_through_the_gro
         "the own version declares the digest of the published artifact: {}",
         own_version.body
     );
+    // The upstream declares the own collection with other bytes: the
+    // collection that the account publishes is **reserved**, and the proxy
+    // member does not answer for it. Without the reservation the two
+    // members would declare the same version with different identities,
+    // and the answer would be a 409 instead of the version of the
+    // account.
+    assert!(
+        !own_version.body.contains(&sha256_of(&dependency)),
+        "the own version is not the one the upstream declares: {}",
+        own_version.body
+    );
 
     let dependency_version = request(
         port,
@@ -806,9 +853,9 @@ fn the_galaxy_client_installs_an_own_collection_and_a_dependency_through_the_gro
         dependency_version.body
     );
 
-    // The listing of the dependency is the union of what the members
-    // declare, and it is the listing of the group and not the one of a
-    // member.
+    // The listing of the dependency is the listing of the group and not
+    // the one of a member: its links are the group's, so that the client
+    // stays here.
     let listing = request(
         port,
         "GET",
@@ -824,6 +871,39 @@ fn the_galaxy_client_installs_an_own_collection_and_a_dependency_through_the_gro
         listing.body.contains("1.0.0"),
         "the listing holds the version of the proxy member: {}",
         listing.body
+    );
+    let document: serde_json::Value =
+        serde_json::from_str(&listing.body).expect("the listing is a document");
+    let href = document["data"][0]["href"]
+        .as_str()
+        .expect("the href of the entry");
+    assert!(
+        href.starts_with("/galaxy/galaxy-all/api/v3/collections/external/dep/versions/"),
+        "the href of the listing is the group's: {href}"
+    );
+    assert_eq!(
+        document["links"]["first"]
+            .as_str()
+            .expect("the first link of the listing"),
+        "/galaxy/galaxy-all/api/v3/collections/external/dep/versions/?limit=100&offset=0",
+        "the pagination of the listing is the group's"
+    );
+    // A page of one version leaves a page after it: the link that follows
+    // is the group's too, and the client follows it here.
+    let page = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/external/dep/versions/?limit=1&offset=0",
+        &token,
+    );
+    assert_eq!(page.status, 200, "the page is served: {}", page.body);
+    let page: serde_json::Value = serde_json::from_str(&page.body).expect("the page is a document");
+    assert_eq!(
+        page["links"]["next"]
+            .as_str()
+            .expect("the next link of the page"),
+        "/galaxy/galaxy-all/api/v3/collections/external/dep/versions/?limit=1&offset=1",
+        "the link that follows is the group's, and not the upstream's"
     );
 
     support::stop(&mut service);
@@ -857,14 +937,18 @@ fn the_group_refuses_a_collision_and_does_not_fall_back_to_another_member() {
     );
 
     // The first upstream holds the collection with the bytes of one
-    // artifact; the second holds it with the bytes of another one.
+    // artifact; the second holds it with the bytes of another one. Both
+    // hold the collection with the **same** identity: that one is not a
+    // collision, and it belongs to the first member.
     let first = Upstream::start(vec![
         the_collection("collide", "demo", &one),
         the_collection("signed", "demo", &one),
+        the_signed_collection("identical", "demo", &one, "a-signature-of-the-lab"),
     ]);
     let second = Upstream::start(vec![
         the_collection("collide", "demo", &other),
         the_signed_collection("signed", "demo", &one, "a-signature-of-the-lab"),
+        the_signed_collection("identical", "demo", &one, "a-signature-of-the-lab"),
         // The collections of the members that fail and of the one that
         // refuses: the second member holds them too, so a group that
         // walked past the member that fails would answer with the bytes
@@ -936,6 +1020,13 @@ fn the_group_refuses_a_collision_and_does_not_fall_back_to_another_member() {
         "the group refuses a version that two members declare with different bytes: {}",
         collision.body
     );
+    // The refusal names the two members whose declarations do not agree:
+    // the answer says which members collide.
+    assert!(
+        collision.body.contains("galaxy-first") && collision.body.contains("galaxy-second"),
+        "the refusal names the members that collide: {}",
+        collision.body
+    );
 
     // The signatures are part of the identity of a version: two members
     // that declare the same bytes with other signatures do not declare
@@ -952,23 +1043,81 @@ fn the_group_refuses_a_collision_and_does_not_fall_back_to_another_member() {
         signatures.body
     );
 
-    // A member that fails stops the resolution: the answer would
-    // otherwise depend on the health of the members.
-    failing.kill();
-    let failure = request(
+    // The listing of a collection that two members declare with different
+    // identities is **not** where the collision is refused: the entries
+    // of un listado solo llevan la version y su fecha, y no hay ninguna
+    // identidad que contrastar. La colision se niega donde la
+    // identidad importa: en el documento de version y en el artefacto.
+    let listing = request(
         port,
         "GET",
-        "/galaxy/galaxy-all/api/v3/collections/gone/demo/versions/1.0.0/",
+        "/galaxy/galaxy-all/api/v3/collections/collide/demo/versions/",
         &token,
     );
     assert_eq!(
-        failure.status, 502,
-        "the group answers the failure of a member instead of falling back: {}",
-        failure.body
+        listing.status, 200,
+        "the listing of a collection with a collision is served: {}",
+        listing.body
+    );
+    let document: serde_json::Value =
+        serde_json::from_str(&listing.body).expect("the listing is a document");
+    let entries = document["data"]
+        .as_array()
+        .expect("the entries of the listing")
+        .len();
+    assert_eq!(
+        entries, 1,
+        "the version is declared once, by the member that owns it: {}",
+        listing.body
+    );
+
+    // Two members that declare the same version with the **same**
+    // identity are not a collision: the version belongs to the first
+    // member of the precedence, y aparece una sola vez en el listado.
+    let identical = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/identical/demo/versions/1.0.0/",
+        &token,
+    );
+    assert_eq!(
+        identical.status, 200,
+        "two members that declare the same identity are the same version: {}",
+        identical.body
+    );
+    assert_eq!(
+        identical.header("x-hodei-resolved-from"),
+        Some("galaxy-first"),
+        "the version belongs to the first member of the precedence"
+    );
+    let identical_listing = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/identical/demo/versions/",
+        &token,
+    );
+    assert_eq!(
+        identical_listing.status, 200,
+        "the listing is served: {}",
+        identical_listing.body
+    );
+    let document: serde_json::Value =
+        serde_json::from_str(&identical_listing.body).expect("the listing is a document");
+    let entries = document["data"]
+        .as_array()
+        .expect("the entries of the listing")
+        .len();
+    assert_eq!(
+        entries, 1,
+        "the version that two members declare with the same identity is listed once: {}",
+        identical_listing.body
     );
 
     // A member that refuses stops the resolution too: a refusal is not
-    // a miss, and the group does not walk past it.
+    // a miss, and the group does not walk past it. The member that
+    // refuses is asked **while every member is alive**, and the second
+    // member declares the same collection: if the refusal were a miss,
+    // the answer would be the version of that member and not a 502.
     refusing.refuse();
     let denial = request(
         port,
@@ -982,8 +1131,37 @@ fn the_group_refuses_a_collision_and_does_not_fall_back_to_another_member() {
         denial.body
     );
 
-    // The group does not publish: the client cannot upload into it.
+    // A member that fails stops the resolution: the answer would
+    // otherwise depend on the health of the members. The second member
+    // declares the same collection, so a fallback would answer with its
+    // version and not with the failure of the member that is gone.
+    failing.kill();
+    let failure = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/gone/demo/versions/1.0.0/",
+        &token,
+    );
+    assert_eq!(
+        failure.status, 502,
+        "the group answers the failure of a member instead of falling back: {}",
+        failure.body
+    );
+
+    // The group does not publish: the client cannot upload into it, and
+    // the surface says why with its status.
     let server = format!("http://127.0.0.1:{port}/galaxy/galaxy-all");
+    let published = request(
+        port,
+        "POST",
+        "/galaxy/galaxy-all/api/v3/artifacts/collections/",
+        &token,
+    );
+    assert_eq!(
+        published.status, 405,
+        "a galaxy group does not publish collections: {}",
+        published.body
+    );
     let published = author.publish(&one, &server, &token);
     assert!(
         !published.ok,
@@ -993,4 +1171,61 @@ fn the_group_refuses_a_collision_and_does_not_fall_back_to_another_member() {
 
     support::stop(&mut service);
     println!("HSP-376 the collisions are refused and no member falls back");
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: a listing that cannot be read whole is not served
+// ---------------------------------------------------------------------------
+
+/// The listing of a member is read whole, and a listing that the group
+/// cannot read whole is not served: the client would resolve against a
+/// set of versions that is not the upstream's, and the resolution would
+/// depend on how far the reading got.
+#[test]
+fn the_group_refuses_a_listing_that_it_cannot_read_whole() {
+    require_galaxy();
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    let author = Client::new(&root, "author");
+    let artifact = author.build(
+        &the_collection_source(&root, "long", "demo", "1.0.0", ""),
+        &root.join("dist"),
+        "long-demo-1.0.0.tar.gz",
+    );
+
+    // The upstream declares two hundred and fifty versions and serves
+    // one in every page: the listing is longer than what the group
+    // reads.
+    let upstream = Upstream::start(vec![the_long_collection("long", "demo", &artifact)]);
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "galaxy-upstream",
+        "format": "galaxy",
+        "proxy": a_proxy(upstream.port),
+    })]);
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": "galaxy-all",
+        "members": ["galaxy-upstream"],
+        "format": "galaxy",
+    })]);
+
+    let allowed = allowed_hosts(upstream.port);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    let listing = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/long/demo/versions/",
+        &token,
+    );
+    assert_eq!(
+        listing.status, 502,
+        "the group does not serve a listing that it cannot read whole: {}",
+        listing.body
+    );
+
+    support::stop(&mut service);
+    println!("HSP-376 the listing that cannot be read whole is not served");
 }

@@ -641,12 +641,31 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
         // installs a collection of the account and a dependency that only
         // the upstream holds through one server, and the version of each
         // one comes from the member that owns it.
-        (Galaxy, Group) => &[ConformanceCase {
-            suite: "hsp376_galaxy_group",
-            case: "the_galaxy_client_installs_an_own_collection_and_a_dependency_through_the_group",
-            client: "ansible",
-            modality: "group",
-        }],
+        (Galaxy, Group) => &[
+            ConformanceCase {
+                suite: "hsp376_galaxy_group",
+                case: "the_galaxy_client_installs_an_own_collection_and_a_dependency_through_the_group",
+                client: "ansible",
+                modality: "group",
+            },
+            // The collisions, the failures and the refusal to publish:
+            // the suite drives the real client against the group and
+            // reads the wire of the refusals.
+            ConformanceCase {
+                suite: "hsp376_galaxy_group",
+                case: "the_group_refuses_a_collision_and_does_not_fall_back_to_another_member",
+                client: "ansible",
+                modality: "group",
+            },
+            // The listing of a member is read whole or not served: the
+            // case drives the wire of the dialect.
+            ConformanceCase {
+                suite: "hsp376_galaxy_group",
+                case: "the_group_refuses_a_listing_that_it_cannot_read_whole",
+                client: "http",
+                modality: "group",
+            },
+        ],
         // The galaxy proxy is proven with the real client too: the suite
         // installs a collection through the proxy against an upstream that
         // answers with a signed redirection, and again with the upstream
@@ -885,9 +904,10 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
             "galaxy group of the members of the account: the member that declares a collection \
              version owns it, with its artifact, its digest and its signatures, so a version \
              never comes from two members; a version that two members declare with a different \
-             identity is an explicit 409, a collection a hosted repository of the account holds \
-             is never resolved from the proxy members, a member that fails stops the \
-             resolution, and the group never publishes (hsp376_galaxy_group)"
+             identity is an explicit 409 in its version document and in its artifact, a \
+             collection a hosted repository of the account holds is never resolved from the \
+             proxy members, a member that fails stops the resolution, a listing that cannot be \
+             read whole is not served, and the group never publishes (hsp376_galaxy_group)"
         }
         (RepositoryFormat::Hf, RepositoryMode::Hosted) => {
             "hf seeded content is read-only content that the operator seeds: there is no API ingestion, so it is not a modality that can be declared; the seeded downloads are verified with hf in hsp218_hf_client"

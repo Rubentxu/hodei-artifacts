@@ -1050,6 +1050,12 @@ async fn the_member_versions(
 
 /// The versions of a collection that the upstream of a proxy member
 /// declares.
+///
+/// The listing of a member is read **whole**: the upstream says how many
+/// versions it holds and the group asks for the pages one after another,
+/// with the page the upstream names. A listing that the group cannot read
+/// whole is not a listing: the group says that it cannot serve it, instead
+/// of answering with a truncated one.
 async fn the_upstream_versions(
     state: &AppState,
     context: &VerifiedContext,
@@ -1061,6 +1067,7 @@ async fn the_upstream_versions(
     let route = Route::CollectionVersions(reference.clone());
     let mut entries: Vec<galaxy::VersionEntry> = Vec::new();
     let mut offset = 0usize;
+    let mut more = false;
     for _ in 0..MAX_MEMBER_PAGES {
         let page = galaxy::Page {
             limit: galaxy::MAX_PAGE_SIZE,
@@ -1086,32 +1093,56 @@ async fn the_upstream_versions(
             Err(error) => return Err(error),
         };
         let served = the_entries_of(&document.document);
-        let count = served.len();
+        let declared = galaxy::the_upstream_versions(&document.document)
+            .map(|entries| entries.len())
+            .unwrap_or(0);
         entries.extend(served);
-        if count == 0 {
-            break;
-        }
-        offset += count;
-        let more = match galaxy::the_upstream_count(&document.document) {
+        // The pagination is the upstream's: the group asks for the page
+        // the upstream names, and when it names none, it advances by the
+        // entries the upstream served.
+        offset = match galaxy::the_upstream_next(&document.document)
+            .and_then(galaxy::the_next_page_of)
+        {
+            Some(page) => page.offset,
+            None => offset + declared,
+        };
+        more = match galaxy::the_upstream_count(&document.document) {
             Some(count) => offset < count,
             None => galaxy::the_upstream_next(&document.document).is_some(),
         };
         if !more {
             break;
         }
-        if offset >= galaxy::MAX_PAGE_SIZE * MAX_MEMBER_PAGES {
-            return Err(Failure::the_failure(
-                StatusCode::BAD_GATEWAY,
-                "invalid",
-                "the upstream declares more versions than this group reads",
-            ));
+        if declared == 0 {
+            // The upstream says that there are more versions and serves
+            // none: the listing cannot be read whole.
+            return Err(the_truncated_listing());
         }
+    }
+    if more {
+        // The listing of the member is longer than what this group reads:
+        // the group says so instead of answering with a listing that is
+        // not the whole one.
+        return Err(the_truncated_listing());
     }
     Ok(if entries.is_empty() {
         TheVersions::Missing
     } else {
         TheVersions::Declared(entries)
     })
+}
+
+/// The answer of a listing that this group cannot read whole.
+///
+/// A listing that is cut is not a listing: the client would resolve
+/// against a set of versions that is not the upstream's, and the
+/// resolution would depend on how far the reading got.
+fn the_truncated_listing() -> Failure {
+    Failure::the_failure(
+        StatusCode::BAD_GATEWAY,
+        "invalid",
+        "the upstream declares more versions than this group reads",
+    )
 }
 
 /// The entries of a page of versions, as the group reads them.
