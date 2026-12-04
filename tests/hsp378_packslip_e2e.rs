@@ -2237,18 +2237,19 @@ async fn the_list_served_is_the_list_of_the_deployment_and_not_the_one_of_the_ca
     );
 }
 
-/// A project that has a release whose name is **not** a version serves an
-/// ordered list, and it recommends its highest version.
+/// A release whose name is **not** a version is not named, and the list
+/// the deployment serves is one the client accepts.
 ///
-/// The profile of Hodei admits a release whose name is not strict semver:
-/// a release is named by the directory it is published in, and the
-/// reference tooling of the profile is stricter than the profile is. The
-/// order of the list is the order a person reads the versions in, and the
-/// recommendation is the highest **version**: a name that is not a
-/// version is an opaque identifier, and it does not take the place of a
-/// version, not even when it sorts higher as a string.
+/// The profile of the document asks every entry of the list to carry a
+/// strict semver version, and a consumer that honours the profile refuses
+/// the **whole list** when one entry carries another thing: the list would
+/// be unusable for the client it is written for. A release published under
+/// a name that is not a version is therefore not named at all.
+///
+/// The case is measured with the client that will be used in production:
+/// the list is served, and the real `mise` installs from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_project_with_a_release_that_is_not_a_version_serves_an_ordered_list() {
+async fn a_release_whose_name_is_not_a_version_is_not_named() {
     let Some(toolchain) = the_laboratory() else {
         return;
     };
@@ -2298,7 +2299,8 @@ async fn a_project_with_a_release_that_is_not_a_version_serves_an_ordered_list()
         );
     }
     // And two names that are **not** versions: the tooling of the profile
-    // refuses to sign them, and the profile of Hodei admits them.
+    // refuses to sign them, and the profile of Hodei admits what is
+    // published. They are not named in the list.
     for version in ["2.0", "9.9"] {
         let artifact = the_artifact(
             &work,
@@ -2321,9 +2323,8 @@ async fn a_project_with_a_release_that_is_not_a_version_serves_an_ordered_list()
         );
     }
 
-    // The list is served, and it is ordered: the names that are not
-    // versions come first, and the versions come after, in ascending
-    // order of precedence.
+    // The list names the versions and not the names, and it recommends the
+    // highest version.
     let publisher = keys::PublicKey::read(&toolchain.join("keys/release.pub").to_string_lossy())
         .expect("the publisher key is read");
     let (status, bytes) = fetch(port, "/.well-known/packslip.json", &work);
@@ -2343,15 +2344,125 @@ async fn a_project_with_a_release_that_is_not_a_version_serves_an_ordered_list()
         .collect();
     assert_eq!(
         versions,
-        vec!["2.0", "9.9", "1.0.0", "2.0.0", "10.0.0"],
-        "the names that are not versions come first, and the versions come after in ascending \
-         order"
+        vec!["1.0.0", "2.0.0", "10.0.0"],
+        "the names that are not versions are not named: a list that carries one is refused by \
+         the consumers of the profile"
     );
     assert_eq!(
         statement["predicate"]["latest"].as_str(),
         Some("10.0.0"),
-        "the recommendation is the highest version, and not the highest name: a name that is \
-         not a version does not take its place"
+        "the recommendation is the highest version"
+    );
+
+    // The client of the laboratory installs from that list: the document
+    // is one the client accepts, and not only one that verifies.
+    let proxy = Proxy::start(&toolchain, port, &work);
+    let mise = Mise::new(&toolchain, proxy.port, &work);
+    mise.the_config(&toolchain.join("keys/release.pub"));
+    let (ok, text) = mise.run(&["install", "--force"]);
+    assert!(
+        ok,
+        "the client installs from the list of a project that has a release which is not a \
+         version:\n{text}"
+    );
+    assert!(
+        text.contains("packslip:mytool.example.com@1.0.0"),
+        "the client installed the release:\n{text}"
+    );
+}
+
+/// A project whose versions are all withdrawn serves a list **without** a
+/// recommendation.
+///
+/// The pointer of the list is optional, and a pointer to a version the
+/// client refuses is worse than no pointer: the list is served, it names
+/// the withdrawn version, and it declares no recommendation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_without_an_active_version_serves_a_list_without_a_recommendation() {
+    let Some(toolchain) = the_laboratory() else {
+        return;
+    };
+    let the_account = the_account();
+    let laboratory = tempfile::tempdir().expect("the laboratory of the run");
+    let (_, manufacturer_public) = the_manufacturer_pair(&toolchain, laboratory.path());
+    let vertical = Vertical::mount(&the_account, &toolchain, &manufacturer_public).await;
+    let port = vertical.serve_over_tcp().await;
+    let work = vertical.tmp.path().join("work");
+    std::fs::create_dir_all(&work).expect("the work directory");
+
+    // The sequence of the list.
+    let sequence = work.join("sequence-1");
+    std::fs::write(&sequence, b"1\n").unwrap();
+    publish(
+        port,
+        &the_path_of_maintained("sequence", "1"),
+        &sequence,
+        &work,
+    );
+
+    // One version, withdrawn by its publisher.
+    let artifact = the_artifact(
+        &work,
+        OWN_RELEASE,
+        "#!/bin/sh\necho 'mytool 1.0.0 - withdrawn'\n",
+    );
+    let bundle = the_bundle(
+        &toolchain,
+        &artifact,
+        OWN_RELEASE,
+        &work,
+        &toolchain.join("keys/release.key"),
+    );
+    publish(
+        port,
+        &the_path(
+            OWN_RELEASE,
+            &format!("mytool-{OWN_RELEASE}-linux-x64.tar.gz"),
+        ),
+        &artifact,
+        &work,
+    );
+    publish(
+        port,
+        &the_path(OWN_RELEASE, "packslip.sigstore.json"),
+        &bundle,
+        &work,
+    );
+    let withdrawal = work.join("withdrawn-1.0.0");
+    std::fs::write(&withdrawal, "withdrawn by the publisher\n").unwrap();
+    publish(
+        port,
+        &the_path_of_maintained("withdrawn", OWN_RELEASE),
+        &withdrawal,
+        &work,
+    );
+
+    // The list is served, it names the withdrawn version, and it declares
+    // no recommendation: the client refuses that version.
+    let publisher = keys::PublicKey::read(&toolchain.join("keys/release.pub").to_string_lossy())
+        .expect("the publisher key is read");
+    let (status, bytes) = fetch(port, "/.well-known/packslip.json", &work);
+    assert_eq!(
+        status,
+        200,
+        "the list of a project whose version is withdrawn is served:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    let statement = document::verify(&bytes, &publisher)
+        .expect("the list is signed by the publisher of the deployment");
+    assert_eq!(
+        statement["predicate"]["releases"][0]["version"].as_str(),
+        Some(OWN_RELEASE),
+        "the list names the withdrawn version: it stays in the list, marked as withdrawn"
+    );
+    assert_eq!(
+        statement["predicate"]["releases"][0]["status"].as_str(),
+        Some("yanked"),
+        "the withdrawn version is marked as withdrawn"
+    );
+    assert!(
+        statement["predicate"].get("latest").is_none(),
+        "a project without an active version declares no recommendation: the pointer is omitted"
     );
 }
 

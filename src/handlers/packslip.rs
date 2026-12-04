@@ -167,11 +167,13 @@ const BUNDLE: &str = "packslip.sigstore.json";
 // disappeared would look like a version that never was.
 //
 // The name of the file is the version **as written**, and not a version
-// that parses as semver: a withdrawal of `1.0` withdraws the release whose
-// version is `1.0`, and a withdrawal that names no release is kept and
+// that parses as semver: a withdrawal is kept under the name it was
+// published with, and a withdrawal that names no release of the project is
 // reported rather than dropped. A withdrawal that is dropped is a
 // withdrawal that never happens, and a release that stays listed as active
-// is a release that anybody may install.
+// is a release that anybody may install. A withdrawal whose name is not a
+// version names no release either, because a release whose name is not a
+// version is not named in the list.
 //
 // Like the sequences, the withdrawals are **append-only**: a withdrawal is
 // published once, and its reason is never rewritten, because a withdrawal
@@ -483,6 +485,25 @@ async fn the_list(
             );
             continue;
         }
+        // A release whose version is not strict semver is **not named**.
+        // The profile of the document asks every entry of the list to carry
+        // a semver version, and a consumer that honours the profile refuses
+        // the **whole list** when one entry carries another thing: the list
+        // would be unusable for the client it is written for. A release
+        // published under a name that is not a version is not a release of
+        // the profile, and it is reported rather than dropped in silence.
+        if !the_version_is_nameable(&release.version) {
+            tracing::warn!(
+                target: "hodei_artifacts::packslip",
+                repository = %repository.repo_key,
+                project = %project,
+                version = %version,
+                declared_version = %release.version,
+                "a packslip release is not listed: its version is not a semver, and a list that \
+                 carries one is refused by the consumers of the profile"
+            );
+            continue;
+        }
         // Every artifact the document names must be committed, with the
         // digest the document states. A release that names an artifact that
         // is not there would send the client to a 404 after it has
@@ -612,39 +633,60 @@ fn the_admitted(servable: Option<&std::collections::HashSet<String>>, digest: &s
     servable.is_none_or(|served| served.contains(digest))
 }
 
-/// The version the list recommends: the highest **active** one.
+/// The version the list recommends: the highest **active** version.
 ///
 /// A withdrawn version is one the client refuses, and recommending it would
-/// point the client at a release it cannot install. A list whose releases
+/// point the client at a release it cannot install. A list whose versions
 /// are all withdrawn declares no recommendation at all: the pointer is
 /// optional, and a pointer to a version the list does not carry would make
 /// the list invalid.
+///
+/// The recommendation is a **version** and never a name: the profile
+/// describes the pointer as an exact semver string that names an entry of
+/// the list, and a name that is not strict semver is not a version. A
+/// project that has no version therefore declares **no recommendation**, and
+/// the pointer is left out of the list. A pointer the profile does not
+/// allow is a pointer the client cannot honor: the client drops every
+/// entry whose version is not semver, so a recommendation that names one of
+/// them is skipped, and the recommendation the publisher signed is not the
+/// one the client resolves.
 ///
 /// The recommendation is the highest active version **by the order of
 /// [`the_version_order`]**, and not the last element of the list: the
 /// recommendation does not depend on the position a release happens to
 /// occupy, and it is decided the same way whatever the order the catalog
-/// returned the releases in. A version is higher than an opaque name, so
-/// the recommendation of a project that has any version is a version, and
-/// the recommendation of a project that has none is the highest of its
-/// names.
+/// returned the releases in.
 fn the_latest(releases: &[ReleaseRef]) -> Option<String> {
     releases
         .iter()
         .filter(|release| release.status.is_none())
+        .filter(|release| the_version_is_nameable(&release.version))
         .max_by(|left, right| the_version_order(&left.version, &right.version))
         .map(|release| release.version.clone())
+}
+
+/// Whether a release with this version can be **named** in the list.
+///
+/// The profile of the document asks every entry of the list to carry a
+/// strict semver version, and a consumer that honours the profile refuses
+/// the whole list when one entry carries another thing. A name that is not
+/// a version is an opaque identifier, and it is not named: the list is
+/// written for a client that reads it.
+fn the_version_is_nameable(version: &str) -> bool {
+    semver::Version::parse(version).is_ok()
 }
 
 /// The versions of a project, in the order a person reads them.
 ///
 /// A name that is not strict semver is an **opaque identifier** and not a
-/// version: the profile admits release names that no semver parser
-/// accepts, and a name is not a version because of how it is spelled. An
-/// opaque name is therefore ordered **before** every version, and among
-/// themselves by their name. Two versions are ordered by their semver
-/// precedence, and two names that carry the same precedence are ordered by
-/// their name.
+/// version, and the list does not name it: the profile of the document asks
+/// every entry to carry a semver version, and a consumer refuses the whole
+/// list when one entry carries another thing. The order is defined for
+/// those names all the same, because the order of the list is not the only
+/// thing the comparator is asked for: an opaque name is ordered **before**
+/// every version, and among themselves by their name. Two versions are
+/// ordered by their semver precedence, and two names that carry the same
+/// precedence are ordered by their name.
 ///
 /// The order is a **total** order, and it is total by construction: it is
 /// the lexicographic order over the pair (category, key), where the
@@ -679,9 +721,11 @@ fn the_version_order(left: &str, right: &str) -> std::cmp::Ordering {
 ///
 /// The name of the file is the version **as written**: a withdrawal is not
 /// dropped because its name does not parse as semver. A withdrawal of
-/// `1.0` withdraws the release whose version is `1.0`, and a withdrawal
-/// that names no release at all is kept and reported by the caller, because
-/// a withdrawal that is discarded is a withdrawal that never happens.
+/// `1.0` is read under that name and kept, and it names no release of the
+/// list, because a release whose name is not a version is not named. A
+/// withdrawal that names no release at all is kept and reported by the
+/// caller, because a withdrawal that is discarded is a withdrawal that never
+/// happens.
 async fn the_withdrawals(
     store: &std::sync::Arc<dyn hodei_hub::blob::BlobStore>,
     assets: &[hodei_catalog::AssetRecord],
@@ -865,15 +909,17 @@ mod withdrawal_tests {
     }
 
     /// A withdrawal whose name is not strict semver is a withdrawal, and it
-    /// is not dropped: the version is the name as written.
+    /// is not dropped: the version is the name as written, and it names no
+    /// release of the list (a release whose name is not a version is not
+    /// named).
     #[tokio::test]
     async fn a_withdrawal_whose_version_is_not_semver_is_not_dropped() {
         let tmp = tempfile::tempdir().unwrap();
         let file = Arc::new(FileBlobStore::new(tmp.path()).unwrap());
         let store: Arc<dyn BlobStore> = file.clone();
         let prefix = "packslip/example.com/";
-        // `1.0` is not strict semver, and it is a version the catalog can
-        // name: a release published under that directory.
+        // `1.0` is not strict semver, and it is a name the catalog can
+        // hold: a withdrawal published under that directory.
         let reason = b"withdrawn by the publisher\n";
         file.put(reason).await.unwrap();
         let path = format!("{prefix}withdrawn/1.0");
@@ -882,7 +928,7 @@ mod withdrawal_tests {
                 .await
                 .unwrap(),
             vec![("1.0".into(), "withdrawn by the publisher".into())],
-            "a withdrawal of a version that is not semver is read, and it withdraws that version"
+            "a withdrawal of a version that is not semver is read, and it is kept"
         );
         // A name that is not a version at all is read as the version it
         // names, and it is kept: it is the caller's business to report it.
@@ -999,12 +1045,12 @@ mod ordering_tests {
 
     /// The names of a project that has versions and opaque names.
     ///
-    /// The opaque names are the ones the profile admits and no semver
-    /// parser accepts, and one of them sits **between** two versions when
-    /// they are compared as strings: `2024-01-01` is greater than
-    /// `10.0.0` and lower than `3.0.0` as a string, and the other way
-    /// round as a version. A comparator that decides the category by the
-    /// pair is intransitive with names like these.
+    /// The opaque names are the ones no semver parser accepts, and one of
+    /// them sits **between** two versions when they are compared as
+    /// strings: `2024-01-01` is greater than `10.0.0` and lower than
+    /// `3.0.0` as a string, and the other way round as a version. A
+    /// comparator that decides the category by the pair is intransitive
+    /// with names like these.
     fn the_mixed_names() -> Vec<&'static str> {
         vec![
             "nightly",
@@ -1139,8 +1185,8 @@ mod ordering_tests {
     /// A project that has a version and an opaque name serves the version
     /// first, and it recommends the version.
     ///
-    /// The two names are the ones the profile admits and no semver parser
-    /// accepts, and the version is the one that is a version.
+    /// The opaque name is the one no semver parser accepts, and the version
+    /// is the one that is a version.
     #[test]
     fn a_version_is_above_an_opaque_name() {
         assert_eq!(
@@ -1165,13 +1211,44 @@ mod ordering_tests {
         );
     }
 
-    /// A project that has no version recommends its highest name.
+    /// A name that is not a version is **not nameable**.
+    ///
+    /// The profile of the document asks every entry of the list to carry a
+    /// strict semver version, and a consumer that honours the profile
+    /// refuses the whole list when one entry carries another thing.
     #[test]
-    fn a_project_without_versions_recommends_its_highest_name() {
+    fn a_name_that_is_not_a_version_is_not_nameable() {
+        assert!(the_version_is_nameable("1.0.0"), "a version is nameable");
+        assert!(
+            the_version_is_nameable("1.0.0-rc.1"),
+            "a prerelease is a version, and it is nameable"
+        );
+        for name in ["2.0", "nightly", "2024-01-01", "v3", ""] {
+            assert!(
+                !the_version_is_nameable(name),
+                "the name {name} is not a version, and it is not nameable"
+            );
+        }
+    }
+
+    /// A project that has no version recommends **nothing**.
+    ///
+    /// The pointer of the list is an exact semver string that names an
+    /// entry of the list, and a name that is not strict semver is not a
+    /// version: recommending one is a pointer the profile does not allow,
+    /// and one the client cannot honor (it drops every entry whose version
+    /// is not semver).
+    #[test]
+    fn a_project_without_versions_recommends_nothing() {
         assert_eq!(
             the_latest(&[a_release("nightly", false), a_release("v3", false)]),
-            Some("v3".to_string()),
-            "the highest name of a project without versions is the one recommended"
+            None,
+            "a project without versions declares no recommendation"
+        );
+        assert_eq!(
+            the_latest(&[a_release("2.0", false), a_release("1.0", false)]),
+            None,
+            "a name is not a version, and it is not recommended"
         );
     }
 
@@ -1198,9 +1275,13 @@ mod ordering_tests {
             "a name is not a version: it does not take the place of the version that is left"
         );
         assert_eq!(
-            the_latest(&[a_release("2.0", false), a_release("1.0", false)]),
-            Some("2.0".to_string()),
-            "a project without versions recommends its highest name"
+            the_latest(&[
+                a_release("1.0.0", false),
+                a_release("2.0.0", false),
+                a_release("9.9", false),
+            ]),
+            Some("2.0.0".to_string()),
+            "the highest active version is the recommendation, and not the highest name"
         );
     }
 }
