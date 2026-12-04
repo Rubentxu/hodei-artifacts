@@ -1101,6 +1101,25 @@ async fn a_file_that_another_surface_wrote_is_not_served_as_a_descriptor() {
         the_body(refused).await
     );
 
+    // And it is refused also when it is about to delete: the registry
+    // does not delete, and that is why `include_deleted` is a no-op.
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "DELETE",
+            "/repository/mcp-registry/servers/acme/evil/9.9.9/server.json",
+            Some("alice"),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
+        "the reserved repository is not deleted from: {:?}",
+        the_body(refused).await
+    );
+
     // And a file that is there anyway is not served as a descriptor:
     // the raw surface names an asset after its own path and its own
     // digest, and the pair does not agree.
