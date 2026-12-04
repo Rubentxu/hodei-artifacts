@@ -30,8 +30,9 @@ use serde_json::Value;
 /// does **not** mean a repository of that format can be created: only the
 /// `(format, mode)` pairs listed by [`RepositoryFormat::served`] and
 /// [`RepositoryFormat::serves_modes`] are declarable and served in this
-/// release. Formats without a served repository modality (`helm` classic chart
-/// indexes and `hf` read-only seeded hubs) are refused on creation.
+/// release. The combinations that are not served are refused on creation: the
+/// seeded read-only hub of `hf` is not a modality, and `terraform` has no
+/// `group`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RepositoryFormat {
@@ -54,14 +55,16 @@ pub enum RepositoryFormat {
     Go,
     /// Helm classic chart index repository (`index.yaml`).
     ///
-    /// Served in `hosted` and `proxy` modalities: `helm repo add` / `helm repo
-    /// update` / `helm pull` read either a derived `index.yaml` (hosted, with
-    /// publication via Hodei's API — there is no classic `helm push`) or a
-    /// verified mirror of an upstream `index.yaml` (proxy, with egress
-    /// allowlist/SSRF validation, digest and `.prov` verification, offline
-    /// cache, and publication refused). Helm charts over OCI keep riding the
-    /// `oci` surface (`helm push` / `helm pull` with `oci://`), which is a
-    /// different dialect announced apart.
+    /// Served in `hosted`, `proxy` and `group` modalities: `helm repo add` /
+    /// `helm repo update` / `helm pull` read either a derived `index.yaml`
+    /// (hosted, with publication via Hodei's API — there is no classic
+    /// `helm push`) or a verified mirror of an upstream `index.yaml` (proxy,
+    /// with egress allowlist/SSRF validation, digest and `.prov`
+    /// verification, offline cache, and publication refused); the `group`
+    /// composes the hosted and the proxy members into one index, and every
+    /// chart version belongs to the member that owns it. Helm charts over OCI
+    /// keep riding the `oci` surface (`helm push` / `helm pull` with
+    /// `oci://`), which is a different dialect announced apart.
     Helm,
     /// APT, with indexes and signatures.
     Apt,
@@ -84,16 +87,33 @@ pub enum RepositoryFormat {
     ///
     /// The served modality is the hosted one: a Conan 2 client publishes with
     /// `conan upload` and resolves with `conan install` against the Hodei
-    /// remote. Neither proxy nor group is served until validated with a real
-    /// client.
+    /// remote. The proxy resolves a recipe revision against the upstream the
+    /// repository declares, and the group composes the members of the
+    /// account, with every recipe revision belonging to the member that owns
+    /// it. The evidence is `hsp159_conan_client` (hosted and proxy) and
+    /// `hsp375_conan_group` (group), both with the real client.
     Conan,
     /// Ansible Galaxy, collections via API v3.
     ///
-    /// The served modality is the hosted one: an `ansible-galaxy` client
-    /// publishes with `collection publish` and resolves with `collection
-    /// install`/`verify` against Hodei's v3 surface. Neither proxy nor group
-    /// is served: the upstream delivers through signed redirects and has not
-    /// been proven with a real client.
+    /// Three modalities are served:
+    ///
+    /// - **hosted**: an `ansible-galaxy` client publishes with `collection
+    ///   publish` and resolves with `collection install`/`verify` against
+    ///   Hodei's v3 surface. The evidence is `hsp217_galaxy_client`.
+    /// - **proxy**: the client resolves a collection version against the
+    ///   upstream the repository declares, and the service keeps what it
+    ///   downloaded, following the signed redirections of the upstream
+    ///   under the egress policy of the service. The evidence is
+    ///   `hsp217_galaxy_client` (the real client) and
+    ///   `hsp367_galaxy_proxy` (the wire).
+    /// - **group**: the group composes the members of the account, and
+    ///   every collection version belongs to the member that owns it. The
+    ///   evidence is `hsp376_galaxy_group`, with the real client.
+    ///
+    /// The upstream that was really tested is a server of the lab that
+    /// speaks the collections API v3, not a public Galaxy service, so no
+    /// compatibility with another implementation of the dialect is
+    /// claimed.
     Galaxy,
     /// Hugging Face, models via the hub's read dialect.
     ///
@@ -118,7 +138,7 @@ pub enum RepositoryFormat {
     /// manifest (`apm.yml`) names the package and whose content is Agent
     /// Skills (`SKILL.md` under `.apm/skills/`).
     ///
-    /// Two modalities are served:
+    /// Three modalities are served:
     ///
     /// - **hosted**: accredited with the real client — `apm` 0.39.2 (the
     ///   pinned version) publishes (`PUT`) and installs from the registry,
@@ -133,9 +153,15 @@ pub enum RepositoryFormat {
     ///   tested is **a second Hodei** speaking the same dialect, so no
     ///   compatibility with another implementation of the dialect is
     ///   claimed.
-    ///
-    /// The `group` modality is not served: the composed resolution has
-    /// not been proven with a real client.
+    /// - **group**: the group composes the members of the account, and
+    ///   every version belongs to the first member of the configured
+    ///   precedence. The evidence is `hsp382_apm_group`: the real client
+    ///   installs an internal root and a proxy dependency through the
+    ///   group, and the install is replayed with the client cache empty
+    ///   and the upstream gone. The upstream that was really tested is
+    ///   **a second Hodei** speaking the same dialect, so no
+    ///   compatibility with another implementation of the dialect is
+    ///   claimed.
     Apm,
 }
 
@@ -203,16 +229,18 @@ impl RepositoryFormat {
     ///   index across members is verified with the real client (HSP-363).
     /// - `terraform` serves `proxy` (provider network mirror; not a provider
     ///   origin) and `hosted` (private module registry); `group` is refused.
-    /// - `conan` serves `hosted` and `proxy`; `group` is refused until a
-    ///   composed resolution across members is proven with a real client.
+    /// - `conan` serves `hosted`, `proxy`, and `group`: the group composes the
+    ///   members of the account, and every recipe revision belongs to the
+    ///   member that owns it (HSP-375).
     /// - `galaxy` serves `hosted` and `proxy` (the collections API v3 of a
     ///   Galaxy server) and `group`: the group composes the members of the
     ///   account, and every collection version belongs to the member that
     ///   owns it (HSP-376).
     /// - `helm` (classic chart index) serves `hosted` and `proxy`: the hosted
     ///   index is derived from the committed assets and the proxy mirrors an
-    ///   upstream index.yaml with digest and .prov verification; `group` is
-    ///   refused until proven with a real client.
+    ///   upstream index.yaml with digest and .prov verification; the `group`
+    ///   composes the hosted and the proxy members into one index, and every
+    ///   chart version belongs to the member that owns it (HSP-374).
     /// - `hf` serves `proxy`: the client resolves a model against the
     ///   upstream hub the repository declares, and the revision that moves
     ///   is pinned to the commit it resolves to. The seeded read-only hub
@@ -224,8 +252,9 @@ impl RepositoryFormat {
     ///   client resolves the versions document and the package archive
     ///   against the upstream registry the repository declares, and the
     ///   service keeps the digest and the origin of what it downloaded.
-    ///   `group` is refused until the composed resolution is proven with
-    ///   a real client.
+    ///   It also serves `group`: the client resolves a package through a
+    ///   composition of the members of the account, and every version is
+    ///   served by the member that owns it (HSP-382).
     ///
     /// Note that whether a served modality is accredited with a real native
     /// client or only by protocol-level suites is tracked separately in
