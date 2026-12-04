@@ -202,7 +202,8 @@ pipeline {
                                     // que el release no sirve y la acreditacion).
                                     "--test hsp385_console_fixture",
                                     // HSP-372: subregistro MCP probado en memoria, sin Dgraph ni servicios externos.
-                                    "--test hsp372_mcp_registry",                                ).joinToString(" "),
+                                    "--test hsp372_mcp_registry",
+                                ).joinToString(" "),
                             )
                         )
                     }
