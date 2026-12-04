@@ -1,6 +1,6 @@
 //! The **apm** surface: the APM Registry HTTP API v1 dialect
-//! (`apm-registry`, **experimental**) over a **hosted** or **proxy**
-//! Hodei repository.
+//! (`apm-registry`, **experimental**) over a **hosted**, **proxy** or
+//! **group** Hodei repository.
 //!
 //! Lives at `/apm/{repository}/...` and speaks the wire the Microsoft
 //! `apm` client speaks, fixed by the APM Registry HTTP API v1 reference
@@ -45,6 +45,19 @@
 //!    stream (the archive is buffered to validate it), the scope is
 //!    checked on the path that is asked and not on every hop, and it
 //!    reads only the shape of document that Hodei itself writes.
+//! 5. In the **group** path the two reads are **composed** from what the
+//!    members declare. The group stores nothing: it is an ordered list of
+//!    repositories of the same format and a read rule, and the rule of
+//!    the dialect is the **identity of the version**: the member that
+//!    declares a version owns it, and the archive of that version —with
+//!    its digest and from its own origin— is served by that member and by
+//!    no other. A package that a hosted repository of the account already
+//!    published is **reserved**: the proxy members of the group never
+//!    answer for it. A member the principal cannot read is omitted
+//!    without saying it exists, a member that fails stops the resolution,
+//!    and two members that declare the same version with other bytes are
+//!    an explicit `409`, never a silent substitution. The group does not
+//!    publish either: the `PUT` is a `405`.
 //!
 //! Authentication is the registry's, mapped to the dialect: the client
 //! carries its token as `Authorization: Bearer <token>` (only over TLS —
@@ -62,8 +75,8 @@ use base64::Engine as _;
 use futures_util::StreamExt as _;
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
-    AssetRecord, PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
-    UpstreamConfig,
+    AssetRecord, CatalogError, PackageCoordinates, RepositoryDescriptor, RepositoryFormat,
+    RepositoryMode, UpstreamConfig,
     apm::{self, PackageRef, Route, VersionEntry},
 };
 use hodei_evidence::domain::content::ContentDigest;
@@ -73,16 +86,18 @@ use std::sync::Arc;
 use url::Url;
 
 use super::raw::{
-    RawApiError, Resolved, apply_cache_headers, apply_common_headers, the_admission_error,
-    the_blob_error, the_catalog, the_content_store, the_current_asset, the_decision,
-    the_publication_error, the_repository_in, the_resolved_asset, write_the_content,
+    RawApiError, Resolved, apply_cache_headers, apply_common_headers, apply_group_headers,
+    the_admission_error, the_blob_error, the_catalog, the_content_store, the_current_asset,
+    the_decision, the_publication_error, the_repository_in, the_resolved_asset, write_the_content,
 };
+use super::raw_group::{Step, record_resolution, trail_text};
 use crate::app_state::AppState;
 use crate::handlers::{bearer_token, correlation_id};
 use crate::publication::{
     ImmutableAssetPublication, PublicationError, PublicationPorts, WriteGateError, authorize_write,
     publish_immutable_idempotent,
 };
+use crate::resolution::CacheStatus;
 use crate::upload_budget::{UploadBudget, UploadBudgetRefusal, UploadLease};
 
 /// The chunk the CAS delivers per read: the same size the other
@@ -320,7 +335,32 @@ pub async fn handle(
                         "the publish route answers PUT only",
                     )),
                 },
-                RepositoryMode::Group => Err(Failure::the_absence()),
+                RepositoryMode::Group => match route {
+                    Route::Versions(package) => {
+                        the_group_versions(&state, &context, &repository, &package, &correlation)
+                            .await
+                    }
+                    Route::Download(package, version) => {
+                        the_group_archive(
+                            &state,
+                            &context,
+                            &repository,
+                            &package,
+                            &version,
+                            method == Method::HEAD,
+                            &correlation,
+                        )
+                        .await
+                    }
+                    // A group publishes nothing: the route exists for
+                    // `PUT`, and a `PUT` on a group is refused by the
+                    // write gate with a `405`.
+                    Route::Publish(_, _) => Err(Failure::the_problem(
+                        StatusCode::METHOD_NOT_ALLOWED,
+                        "method not allowed",
+                        "the publish route answers PUT only",
+                    )),
+                },
             }
         }
         Method::PUT => {
@@ -681,6 +721,27 @@ async fn the_versions(
     package: &PackageRef,
     correlation: &str,
 ) -> Result<Response, Failure> {
+    let versions = the_hosted_versions(state, context, repository, package).await?;
+    let document = apm::versions_document(package, &versions);
+    Ok(json_response(StatusCode::OK, &document, correlation))
+}
+
+/// The versions that a **hosted** repository declares for a package.
+///
+/// The versions are derived from the listing under the package's prefix,
+/// one archive per version, in the deterministic order of the version
+/// selector. A record whose digest is not a sha256 is not a version: it
+/// does not go into the document, because a `digest` the client cannot
+/// verify against the download is a promise without bytes.
+///
+/// The trust channel of the repository decides which of them may be
+/// served: a version whose archive the channel hides is not offered.
+async fn the_hosted_versions(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    package: &PackageRef,
+) -> Result<Vec<VersionEntry>, Failure> {
     let prefix = package.asset_prefix();
     let (reader, _) = the_catalog(state)?;
     let records = reader
@@ -714,8 +775,7 @@ async fn the_versions(
         })
         .collect();
     versions.sort_by(|left, right| left.version.cmp(&right.version));
-    let document = apm::versions_document(package, &versions);
-    Ok(json_response(StatusCode::OK, &document, correlation))
+    Ok(versions)
 }
 
 /// The package ZIP of a version, served from the CAS.
@@ -994,6 +1054,42 @@ async fn the_proxy_archive(
         // absence, not a failure of the proxy.
         return Err(Failure::the_absence());
     };
+    the_proxy_archive_of(
+        state,
+        context,
+        repository,
+        package,
+        entry,
+        head,
+        correlation,
+    )
+    .await
+}
+
+/// The archive of a version of a proxy, with the digest it must have.
+///
+/// The digest is the one the versions document declared: the archive of a
+/// version is immutable, and bytes that are not the ones that were
+/// declared are neither published nor served. The package is also
+/// validated **fail-closed** with the limits of the dialect, on the proxy
+/// path as on the hosted one: an upstream that delivers bytes that are not
+/// a package of this dialect does not get them served.
+///
+/// The version comes with its entry, because the version and the digest it
+/// was declared with are one fact and not two: an archive served for a
+/// digest nobody declared is not the archive of that version.
+async fn the_proxy_archive_of(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    package: &PackageRef,
+    entry: &VersionEntry,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let version = entry.version.as_str();
+    let digest_hex = entry.digest_hex.as_str();
+    let upstream = the_upstream(repository)?;
     let asset_path = package.the_download_path(version);
     let url = the_upstream_url(&upstream, &asset_path)?;
     let served = crate::resolution::the_proxy_asset_as_verified(
@@ -1004,7 +1100,7 @@ async fn the_proxy_archive(
         &asset_path,
         Some(url),
         Some("application/zip"),
-        Some(&entry.digest_hex),
+        Some(digest_hex),
         false,
         correlation,
     )
@@ -1090,6 +1186,427 @@ async fn the_proxy_archive(
         response.headers_mut().insert(header::CONTENT_LENGTH, value);
     }
     Ok(response)
+}
+
+// ---------------------------------------------------------------------------
+// The group
+// ---------------------------------------------------------------------------
+
+/// How a member of a group served what it declared: the status of the
+/// cache it answered from and the provenance of what it kept.
+type Served = (CacheStatus, Option<(String, String)>);
+
+/// What a member of a group says about a package.
+enum Declaration {
+    /// The versions that the member declares, and how it served them.
+    Versions(Vec<VersionEntry>, Option<Served>),
+    /// The member says with certainty that it does not have the package.
+    Missing,
+    /// The member failed: the resolution stops there.
+    Failed(Failure),
+}
+
+/// The reservation of the account over a package.
+///
+/// That a package is held is a fact of the account — what an upstream
+/// must never impersonate, whoever asks. Who holds it is **not**: a holder
+/// the principal cannot read is invisible to the answer, which is then
+/// indistinguishable from a package nobody has.
+struct Reservation {
+    /// The holder, when the principal may read it.
+    holder: Option<String>,
+}
+
+/// What the members of a group declare for a package.
+struct Composition {
+    /// The members that were consulted, in the order of precedence.
+    leaves: Vec<RepositoryDescriptor>,
+    /// The members that the group's own reservation left out.
+    denied: Vec<String>,
+    /// The judgement of the group's own reservation, when it reserved.
+    judgement: Option<hodei_catalog::Judgement>,
+    /// The reservation of the account over this package.
+    reserved: Option<Reservation>,
+    /// The versions, each one with the member that owns it.
+    versions: Vec<apm::OwnedVersion>,
+    /// The members that contributed versions, with how they served them.
+    contributors: Vec<(String, Served)>,
+}
+
+/// How much an answer can be trusted to be current: the lower the rank, the
+/// less it can be trusted.
+///
+/// A member that answered from a stale copy, or offline, makes the composed
+/// answer as stale as it is: the document is a sum of what the members said,
+/// and a stale member contributes stale bytes to it.
+fn the_freshness(status: CacheStatus) -> u8 {
+    match status {
+        CacheStatus::Offline => 0,
+        CacheStatus::Stale => 1,
+        CacheStatus::Hit => 2,
+        CacheStatus::Miss => 3,
+        CacheStatus::Revalidated => 3,
+        CacheStatus::Refreshed => 3,
+    }
+}
+
+/// The cache status the group reports for a composed answer.
+///
+/// The answer is as fresh as its least fresh contributor, and the
+/// provenance named is the one of the member that reached it. A group
+/// whose members answered from their own caches says so, instead of
+/// presenting a composed document as if it had just been fetched.
+fn the_group_cache(contributors: &[(String, Served)]) -> Option<Served> {
+    contributors
+        .iter()
+        .map(|(_, served)| served)
+        .min_by_key(|(status, _)| the_freshness(*status))
+        .cloned()
+}
+
+/// The versions document of a package, resolved through the group.
+///
+/// The group is a **composition**: it stores nothing, it is an ordered
+/// list of repositories of the same format and a read rule. The rule of
+/// the APM dialect is the **identity of the version**: the member that
+/// declares a version owns it, and the archive of that version —with its
+/// digest and from its own origin— is served by that member and by no
+/// other.
+///
+/// The members are asked in the order of precedence and each one is asked
+/// the question it would have been asked alone: the versions it declares
+/// for the package. A member that **fails** stops the resolution: the
+/// answer would depend on the health of the members, and a resolution
+/// that changes with the health of a member is a resolution that mixes.
+async fn the_group_versions(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    package: &PackageRef,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let composition = the_group_composition(state, context, group, package, correlation).await?;
+    if composition.versions.is_empty() {
+        return Err(the_unserved(group, package, &composition));
+    }
+    let versions: Vec<VersionEntry> = composition
+        .versions
+        .iter()
+        .map(apm::OwnedVersion::the_entry)
+        .collect();
+    let document = apm::versions_document(package, &versions);
+    let mut response = json_response(StatusCode::OK, &document, correlation);
+    // The answer says where it came from: the composed document is as
+    // fresh as the least fresh member that contributed to it.
+    apply_cache_headers(&mut response, &the_group_cache(&composition.contributors));
+    Ok(response)
+}
+
+/// The archive of a version, resolved through the group.
+///
+/// The version the client names belongs to the member that declares it:
+/// that member serves the bytes, with the digest the group announced. A
+/// version that no member declares is an absence.
+async fn the_group_archive(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    package: &PackageRef,
+    version: &str,
+    head: bool,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let composition = the_group_composition(state, context, group, package, correlation).await?;
+    let Some(owned) = composition
+        .versions
+        .iter()
+        .find(|owned| owned.version == version)
+    else {
+        return Err(the_unserved(group, package, &composition));
+    };
+    let Some(member) = composition
+        .leaves
+        .iter()
+        .find(|member| member.repo_key == owned.owner)
+    else {
+        // The composition names a member that is not among the leaves:
+        // the group is misconfigured and is not resolved halfway.
+        return Err(Failure::Raw(RawApiError::Unavailable));
+    };
+    let entry = owned.the_entry();
+    let served = match member.mode {
+        RepositoryMode::Proxy => {
+            the_proxy_archive_of(state, context, member, package, &entry, head, correlation).await?
+        }
+        _ => the_archive(state, context, member, package, version, head, correlation).await?,
+    };
+    let mut response = served;
+    // The answer names the member that owns the version: the group does
+    // not serve bytes of its own, it serves the bytes of the member that
+    // declared them.
+    apply_group_headers(
+        &mut response,
+        &Some((owned.owner.clone(), group.config.version)),
+    );
+    Ok(response)
+}
+
+/// The composition of what the members of a group declare for a package.
+async fn the_group_composition(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &RepositoryDescriptor,
+    package: &PackageRef,
+    correlation: &str,
+) -> Result<Composition, Failure> {
+    let mut trail: Vec<(String, Step)> = Vec::new();
+    // The namespace of the dialect is the **owner** of the package: the
+    // reservation of the group leaves the public members out for the
+    // packages of a reserved owner, and it is consulted before looking at
+    // what each member has.
+    let (leaves, denied, judgement) =
+        super::raw_group::the_governed_leaves(state, context, group, &package.owner)
+            .await
+            .map_err(Failure::from)?;
+    for key in &denied {
+        trail.push((key.clone(), Step::Deny));
+    }
+    // The reservation of the account: a package that a hosted repository
+    // of the account already published is not resolved from an upstream.
+    let reserved = the_hosted_reservation(state, context, package).await?;
+
+    let mut offered: Vec<(&str, Vec<VersionEntry>)> = Vec::with_capacity(leaves.len());
+    let mut contributors: Vec<(String, Served)> = Vec::new();
+    for member in &leaves {
+        let key = member.repo_key.clone();
+        if reserved.is_some() && member.mode == RepositoryMode::Proxy {
+            // The reservation outranks the precedence of every proxy
+            // member, readable holder or not.
+            trail.push((key, Step::Deny));
+            continue;
+        }
+        match the_member_versions(state, context, member, package, correlation).await {
+            Declaration::Versions(versions, served) => {
+                trail.push((key.clone(), Step::Hit));
+                if let Some(served) = served {
+                    contributors.push((key, served));
+                }
+                offered.push((member.repo_key.as_str(), versions));
+            }
+            Declaration::Missing => trail.push((key, Step::Miss)),
+            Declaration::Failed(error) => {
+                trail.push((key, Step::Error));
+                record_resolution(
+                    state,
+                    context,
+                    group,
+                    &package.id(),
+                    &trail_text(&trail),
+                    false,
+                    correlation,
+                );
+                return Err(error);
+            }
+        }
+    }
+    let versions = match apm::compose_versions(package, &offered) {
+        Ok(versions) => versions,
+        Err(conflict) => {
+            // Two members declare the same version with other bytes: the
+            // group refuses instead of composing one identity out of two.
+            record_resolution(
+                state,
+                context,
+                group,
+                &package.id(),
+                &trail_text(&trail),
+                false,
+                correlation,
+            );
+            return Err(Failure::the_problem(
+                StatusCode::CONFLICT,
+                "conflict",
+                &conflict.to_string(),
+            ));
+        }
+    };
+    record_resolution(
+        state,
+        context,
+        group,
+        &package.id(),
+        &trail_text(&trail),
+        !versions.is_empty(),
+        correlation,
+    );
+    Ok(Composition {
+        leaves,
+        denied,
+        judgement,
+        reserved,
+        versions,
+        contributors,
+    })
+}
+
+/// The versions that a member declares for a package.
+///
+/// A hosted member answers with what it holds; a proxy member answers with
+/// what its upstream declares, and the group does not translate the
+/// dialect: it asks the member the question it would have asked alone.
+async fn the_member_versions(
+    state: &AppState,
+    context: &VerifiedContext,
+    member: &RepositoryDescriptor,
+    package: &PackageRef,
+    correlation: &str,
+) -> Declaration {
+    match member.mode {
+        RepositoryMode::Proxy => {
+            let upstream = match the_upstream(member) {
+                Ok(upstream) => upstream,
+                Err(error) => return Declaration::Failed(error),
+            };
+            let asset_path = package.the_versions_path();
+            let url = match the_upstream_url(&upstream, &asset_path) {
+                Ok(url) => url,
+                Err(error) => return Declaration::Failed(error),
+            };
+            let (document, served) =
+                match the_upstream_document(state, context, member, &asset_path, url, correlation)
+                    .await
+                {
+                    Ok(answer) => answer,
+                    // A 404 from a proxy means that the upstream does not have
+                    // the package: it is a MISS, not a failure.
+                    Err(Failure::Raw(RawApiError::NotFound)) => return Declaration::Missing,
+                    Err(error) => return Declaration::Failed(error),
+                };
+            let versions = match the_upstream_versions(&document, package) {
+                Ok(versions) => versions,
+                Err(error) => return Declaration::Failed(error),
+            };
+            let versions = match the_admitted_versions(state, context, member, versions).await {
+                Ok(versions) => versions,
+                Err(error) => return Declaration::Failed(error),
+            };
+            if versions.is_empty() {
+                Declaration::Missing
+            } else {
+                Declaration::Versions(versions, Some((served.status, served.provenance)))
+            }
+        }
+        _ => match the_hosted_versions(state, context, member, package).await {
+            Ok(versions) if !versions.is_empty() => Declaration::Versions(versions, None),
+            Ok(_) => Declaration::Missing,
+            Err(error) => Declaration::Failed(error),
+        },
+    }
+}
+
+/// The package that a hosted repository of the account holds, if any.
+///
+/// A package that a **hosted** apm repository of the same account already
+/// knows is reserved: the proxy members of the group resolve neither its
+/// versions nor its archive against the upstream, neither live nor from
+/// the cache. An upstream that answered for a package the hosted one
+/// already published would be an impersonation.
+///
+/// Cedar decides whether the holder may be **named**: the walk discovers
+/// every holder of the account, and a repository the principal cannot read
+/// still reserves the package — but the answer never says it exists.
+async fn the_hosted_reservation(
+    state: &AppState,
+    context: &VerifiedContext,
+    package: &PackageRef,
+) -> Result<Option<Reservation>, Failure> {
+    let search = state
+        .catalog_search
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let reader = state
+        .catalog_reader
+        .as_ref()
+        .ok_or(RawApiError::Unavailable)?;
+    let account = context.account().as_str();
+    let repositories = search
+        .repositories(account)
+        .await
+        .map_err(|error| Failure::from(the_publication_error(&error)))?;
+    let prefix = package.asset_prefix();
+    let mut invisible = false;
+    for repository in repositories {
+        if repository.format != RepositoryFormat::Apm || repository.mode != RepositoryMode::Hosted {
+            continue;
+        }
+        let known = match reader
+            .assets_under(account, &repository.repo_key, &prefix)
+            .await
+        {
+            Ok(known) => known,
+            // The catalog denies the listing of a repository the principal
+            // cannot read: the holder is invisible, and what it may hold
+            // is unknown. The package stays reserved and the answer never
+            // says that the repository exists.
+            Err(CatalogError::Denied { .. }) => {
+                invisible = true;
+                continue;
+            }
+            Err(error) => return Err(Failure::from(the_publication_error(&error))),
+        };
+        if known.is_empty() {
+            continue;
+        }
+        let readable =
+            super::raw_group::can_read(state, context, &repository).map_err(Failure::from)?;
+        if !readable {
+            invisible = true;
+            continue;
+        }
+        return Ok(Some(Reservation {
+            holder: Some(repository.repo_key),
+        }));
+    }
+    Ok(invisible.then_some(Reservation { holder: None }))
+}
+
+/// Why nobody served a package, when nobody did.
+///
+/// The order is the order of the explanations: the reservation that can be
+/// named, the namespace rule that denied the members, and only then the
+/// absence: a package that nobody holds, a holder the caller cannot read
+/// and a holder the trust channel hides answer byte for byte the same
+/// verdict.
+fn the_unserved(
+    group: &RepositoryDescriptor,
+    package: &PackageRef,
+    composition: &Composition,
+) -> Failure {
+    if let Some(Reservation {
+        holder: Some(holder),
+    }) = composition.reserved.as_ref()
+    {
+        return Failure::the_problem(
+            StatusCode::CONFLICT,
+            "conflict",
+            &format!(
+                "the package {} is reserved by the hosted repository {holder}: the group does \
+                 not resolve it from its proxy members",
+                package.id()
+            ),
+        );
+    }
+    if let Some(judgement) = composition.judgement.as_ref()
+        && !composition.denied.is_empty()
+    {
+        return super::raw_group::the_group_reservation_explanation(
+            group,
+            judgement,
+            &composition.denied,
+        )
+        .into();
+    }
+    Failure::the_absence()
 }
 
 /// The `Digest` header of an archive: `sha-256=` with the base64 of the
