@@ -118,14 +118,18 @@
 //! a shadow that lives there is a shadow the fixture can execute.
 //!
 //! And a binding the guard does not model is a binding the guard
-//! cannot see: a destructuring —`const { MODES } = …`— or a parameter
-//! —`MODES: Type = …`— binds the name in a scope of its own, and the
-//! fixture can execute that shadow. The guard refuses to go on when it
-//! finds one, because a guard that ties the fixture to a truth the
-//! fixture does not use is worse than no guard. A **read** of the
-//! binding is not a binding, and the fixture reads its maps as
-//! `MODES[key]`, as `MODES.map(…)`, after `in` or after `of`: those are
-//! reads of the one the guard reads.
+//! cannot see: a destructuring —`const { MODES } = …`, `const { …MODES }
+//! = …`— or a parameter —`(MODES: Type = …)`— binds the name in a scope
+//! of its own, and the fixture can execute that shadow. The guard
+//! refuses to go on when it finds one, because a guard that ties the
+//! fixture to a truth the fixture does not use is worse than no guard.
+//!
+//! A binding is a name in a **binding position**, and there are only
+//! two: the pattern of a declaration —what stands between its keyword
+//! and the `=` that ends it— and the parameters of a function. Every
+//! other occurrence of the name is a **read**: the fixture reads its
+//! maps as `MODES[key]`, as `MODES.map(…)`, after `in` or after `of`,
+//! and a read of the binding the guard reads binds nothing.
 //!
 //! A literal the fixture escapes is read, and read as the value it
 //! spells: a refusal note that says `it isn't` is compared as `it isn't`,
@@ -359,53 +363,191 @@ fn the_is_at_the_start_of_a_statement(text: &str, at: usize) -> bool {
 /// the guard does not know: a destructuring, a parameter, a function. A
 /// binding the guard cannot see is a binding that can shadow the one
 /// the guard reads, so the guard refuses to go on.
-/// Whether an occurrence binds the name in a shape the guard does not
-/// read.
+/// Whether an occurrence of the name binds it.
 ///
-/// A binding the guard cannot see is a binding that can shadow the one
-/// the guard reads, and the shadow can be the one the fixture executes:
-/// the guard would tie the fixture to a truth the fixture does not use.
-/// So the guard refuses to go on.
+/// A binding is a name in a **binding position**, and there are two:
+/// the pattern of a declaration —`const { NAME } = …`, `const { ...NAME }
+/// = …`— and the parameters of a function —`(NAME: Type = …)`. Every
+/// other occurrence of the name is a **read**, and a read of the
+/// binding the guard reads is not a binding at all.
 ///
-/// The shapes are the ones a shadow takes in a test file:
-///
-/// - a parameter with a type or with a default value —`NAME: Type = …`—;
-/// - a destructuring —`const { NAME } = …`—.
-///
-/// A **read** of the binding is not a binding: the fixture reads its
-/// maps as `NAME[key]`, as `NAME.map(…)`, after `in` or after `of`, and
-/// those are reads of the one the guard reads.
-fn the_binds_the_name_in_another_shape(text: &str, at: usize, name: &str) -> bool {
-    let after = text[at + name.len()..].trim_start();
-    if after.starts_with(':') || after.starts_with('=') {
-        return true;
-    }
-    the_is_in_a_binding_pattern(text, at)
+/// The distinction is the one that matters: a binding the guard cannot
+/// see is a binding that can shadow the one the guard reads, and the
+/// shadow can be the one the fixture executes. The guard would tie the
+/// fixture to a truth the fixture does not use, so it refuses to go on.
+fn the_binds_the_name(text: &str, at: usize) -> bool {
+    the_is_in_a_declaration_pattern(text, at) || the_is_in_a_parameter_list(text, at)
 }
 
-/// Whether a name is inside a binding pattern: `const { NAME } = …`.
+/// Whether a name is inside the pattern of a declaration.
 ///
-/// The pattern is what stands between the keyword and the name, and it
-/// only holds what a pattern holds: braces, brackets, commas, colons
-/// and spaces.
-fn the_is_in_a_binding_pattern(text: &str, at: usize) -> bool {
+/// The pattern of a declaration is what stands between its keyword and
+/// the `=` that ends it: `const { NAME } = …` binds `NAME`, and the
+/// value that follows binds nothing.
+fn the_is_in_a_declaration_pattern(text: &str, at: usize) -> bool {
     let Some(keyword) = the_last_keyword_before(text, at) else {
         return false;
     };
-    let between = &text[keyword..at];
-    between.chars().all(|character| {
-        matches!(
-            character,
-            '{' | '}' | '[' | ']' | ',' | ':' | ' ' | '\t' | '\r' | '\n'
-        )
-    }) && the_is_at_the_start_of_a_statement(text, keyword)
+    if !the_is_at_the_start_of_a_line(text, keyword) {
+        return false;
+    }
+    let Some(equal) = the_equal_of_the_declaration(text, keyword) else {
+        return false;
+    };
+    at > keyword && at < equal
+}
+
+/// Whether a position is at the start of a line, or right after
+/// `export`.
+///
+/// The keyword of a declaration opens a statement of its own. The
+/// keyword of a `for` header does not: it binds the name the loop
+/// walks over, and the name that follows it is a read.
+fn the_is_at_the_start_of_a_line(text: &str, at: usize) -> bool {
+    let line_start = text[..at].rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let before = text[line_start..at].trim();
+    before.is_empty() || before == "export"
+}
+
+/// Where the `=` that ends the pattern of a declaration is.
+///
+/// The `=` is the first one that is not inside braces, brackets or
+/// parentheses: the one of a pattern is the one that closes it.
+fn the_equal_of_the_declaration(text: &str, keyword: usize) -> Option<usize> {
+    let literals = the_literal_ranges(text);
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut index = keyword;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if literals
+            .iter()
+            .any(|(start, end)| index >= *start && index < *end)
+        {
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'{' | b'[' | b'(' => depth += 1,
+            b'}' | b']' | b')' => depth = depth.saturating_sub(1),
+            b'=' if depth == 0 => return Some(index),
+            b';' if depth == 0 => return None,
+            _ => {}
+        }
+        index += 1;
+    }
+    None
+}
+
+/// Whether a name is inside the parameters of a function.
+///
+/// The parameters of a function are the names between the parentheses
+/// that open its signature —`(NAME: Type = …)`— and not the names of
+/// a call: the parentheses of a call close and the call ends.
+fn the_is_in_a_parameter_list(text: &str, at: usize) -> bool {
+    let Some(open) = the_enclosing_parenthesis(text, at) else {
+        return false;
+    };
+    let Some(close) = the_matching_parenthesis(text, open) else {
+        return false;
+    };
+    if at <= open || at >= close {
+        return false;
+    }
+    let after = text[close + 1..].trim_start();
+    if after.starts_with("=>") {
+        return true;
+    }
+    if after.starts_with(':') && the_arrow_follows(after) {
+        return true;
+    }
+    the_is_a_function_signature(text, open)
+}
+
+/// Whether an arrow follows a return type: `): Type => …`.
+fn the_arrow_follows(text: &str) -> bool {
+    let Some(offset) = text.find("=>") else {
+        return false;
+    };
+    let between = &text[..offset];
+    !between.contains(';') && !between.contains('{')
+}
+
+/// Whether the parentheses that open at a position are the ones of a
+/// function signature: `function name(…)`.
+fn the_is_a_function_signature(text: &str, open: usize) -> bool {
+    let before = text[..open].trim_end();
+    let mut words = before.split_whitespace().rev();
+    let _name = words.next();
+    matches!(words.next(), Some("function"))
+}
+
+/// Where the parenthesis that encloses a position opens.
+fn the_enclosing_parenthesis(text: &str, at: usize) -> Option<usize> {
+    let literals = the_literal_ranges(text);
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut index = at;
+    while index > 0 {
+        index -= 1;
+        let byte = bytes[index];
+        if literals
+            .iter()
+            .any(|(start, end)| index >= *start && index < *end)
+        {
+            continue;
+        }
+        match byte {
+            b')' => depth += 1,
+            b'(' => {
+                if depth == 0 {
+                    return Some(index);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Where the parenthesis that opens at a position closes.
+fn the_matching_parenthesis(text: &str, open: usize) -> Option<usize> {
+    let literals = the_literal_ranges(text);
+    let bytes = text.as_bytes();
+    let mut depth = 0usize;
+    let mut index = open;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if literals
+            .iter()
+            .any(|(start, end)| index >= *start && index < *end)
+        {
+            index += 1;
+            continue;
+        }
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(index);
+                }
+            }
+            _ => {}
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Where the last keyword before a position starts.
 ///
-/// The keyword is `const`, `let` or `var`, and it has to be a whole
-/// word.
+/// The keyword is `const`, `let` or `var`, it has to be a whole word,
+/// and it has to be outside every literal: a `const` that a string
+/// holds is not a keyword of the fixture.
 fn the_last_keyword_before(text: &str, at: usize) -> Option<usize> {
+    let literals = the_literal_ranges(text);
     let before = &text[..at];
     let mut found: Option<usize> = None;
     for keyword in ["const", "let", "var"] {
@@ -413,6 +555,12 @@ fn the_last_keyword_before(text: &str, at: usize) -> Option<usize> {
         while let Some(offset) = before[from..].find(keyword) {
             let position = from + offset;
             from = position + 1;
+            if literals
+                .iter()
+                .any(|(start, end)| position >= *start && position < *end)
+            {
+                continue;
+            }
             let after = position + keyword.len();
             let whole_word = before[..position]
                 .chars()
@@ -442,7 +590,7 @@ fn the_unknown_use_is_not_read(text: &str, name: &str) {
         if the_keyword_of(text, at).is_some() {
             continue;
         }
-        if !the_binds_the_name_in_another_shape(text, at, name) {
+        if !the_binds_the_name(text, at) {
             continue;
         }
         let line = text[..at].matches('\n').count() + 1;
