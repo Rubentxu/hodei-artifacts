@@ -23,10 +23,13 @@
 //!   it kept, and the answer says so (`x-hodei-cache`).
 //! - **AC#2** — the same owner/repo/version declared with **other bytes**
 //!   by two members is an explicit conflict and never a silent
-//!   substitution; a package that the account already holds **hosted** is
-//!   never resolved from an upstream; a member the principal cannot read
-//!   is omitted without saying it exists; and the group **does not
-//!   publish**.
+//!   substitution, and a version two members declare with the **same**
+//!   bytes belongs to the first member of the configured precedence; a
+//!   package that the account already holds **hosted** is never resolved
+//!   from an upstream; a member that **fails** stops the resolution
+//!   instead of degrading to the content of another member; a member the
+//!   principal cannot read is omitted without saying it exists; and the
+//!   group **does not publish**.
 //! - **AC#3** — the cell is accredited for the dialect that was really
 //!   tested (`apm-registry`, **experimental**) and with the clients that
 //!   were really used (`apm` 0.39.2 and `curl`), and the conformance cell
@@ -949,6 +952,143 @@ fn the_group_refuses_a_version_that_two_members_declare_with_other_bytes() {
     support::stop(&mut service);
 }
 
+/// The order of the configuration is the precedence: the **first** member
+/// that declares a version owns it.
+///
+/// Two members of the account declare the **same** version of the same
+/// package with the **same** bytes: there is nothing to refuse, and the
+/// version belongs to the first member of the configured precedence, not
+/// to the last one that answered.
+#[test]
+fn the_first_member_in_the_precedence_owns_the_version() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    // The same archive, in two members of the account: the bytes agree,
+    // so the version has one identity and one owner.
+    let package = a_package(
+        &the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION),
+        VALID_SKILL_DOC,
+    );
+    let one_path = root.join("web-skills-1.0.0-one.zip");
+    let other_path = root.join("web-skills-1.0.0-other.zip");
+    std::fs::write(&one_path, &package).expect("the package is written");
+    std::fs::write(&other_path, &package).expect("the package is written");
+    deployment.seed_apm(&[
+        (
+            "internal-one",
+            vec![("acme", "web-skills", THE_INTERNAL_VERSION, one_path)],
+        ),
+        (
+            "internal-two",
+            vec![("acme", "web-skills", THE_INTERNAL_VERSION, other_path)],
+        ),
+    ]);
+    // The same two members, in the two orders: the order of the
+    // configuration is the only thing that changes.
+    deployment.seed_groups_raw(&[
+        serde_json::json!({
+            "key": "all",
+            "format": "apm",
+            "members": ["internal-one", "internal-two"],
+        }),
+        serde_json::json!({
+            "key": "all-reversed",
+            "format": "apm",
+            "members": ["internal-two", "internal-one"],
+        }),
+    ]);
+
+    let alice = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[]);
+    let port = service.port;
+
+    // The document of the group composes the version once: the members
+    // agree about the bytes, so there is one identity.
+    let answer = the_answer(
+        &deployment,
+        port,
+        "GET",
+        "/apm/all/v1/packages/acme/web-skills/versions",
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        200,
+        "the versions document is served: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    let document: Value = serde_json::from_slice(&answer.body).expect("the versions document");
+    let versions = document["versions"].as_array().expect("the versions");
+    assert_eq!(
+        versions.len(),
+        1,
+        "the version is composed once: {document:?}"
+    );
+    assert_eq!(
+        versions[0]["digest"],
+        format!("sha256:{}", sha256_hex(&package)),
+        "the composed version carries the agreed digest: {document:?}"
+    );
+
+    // The archive is served by the **first** member of the configuration,
+    // and the answer names the owner.
+    let answer = the_answer(
+        &deployment,
+        port,
+        "GET",
+        &format!("/apm/all/v1/packages/acme/web-skills/versions/{THE_INTERNAL_VERSION}/download"),
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        200,
+        "the archive is served: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(
+        answer.header("x-hodei-resolved-from").as_deref(),
+        Some("internal-one"),
+        "the first member of the precedence does not own the version: {}",
+        answer.headers
+    );
+    assert_eq!(
+        sha256_hex(&answer.body),
+        sha256_hex(&package),
+        "the bytes served are the ones the owner holds"
+    );
+
+    // And the order of the configuration is what decides: the same two
+    // members in the other order own the version with the other one.
+    let answer = the_answer(
+        &deployment,
+        port,
+        "GET",
+        &format!(
+            "/apm/all-reversed/v1/packages/acme/web-skills/versions/{THE_INTERNAL_VERSION}/download"
+        ),
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        200,
+        "the archive is served: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(
+        answer.header("x-hodei-resolved-from").as_deref(),
+        Some("internal-two"),
+        "the order of the configuration did not change the owner: {}",
+        answer.headers
+    );
+    assert_eq!(
+        sha256_hex(&answer.body),
+        sha256_hex(&package),
+        "the bytes served are the ones the owner holds"
+    );
+
+    support::stop(&mut service);
+}
+
 /// A package that the account already holds **hosted** is never resolved
 /// from an upstream.
 ///
@@ -1049,6 +1189,154 @@ fn the_group_does_not_resolve_a_reserved_package_from_its_proxy_members() {
         sha256_hex(&answer.body),
         sha256_hex(&foreign),
         "the bytes of the upstream are not served"
+    );
+
+    support::stop(&mut service);
+}
+
+/// A member that **fails** stops the composition: the group does not
+/// answer with the content of another member.
+///
+/// The hosted member of the group works, and the upstream of the proxy
+/// member is gone. The composition asks the members in the order of the
+/// precedence and the failure of the proxy member stops it: the answer is
+/// not the `200` of the member that works, and it is not the absence of a
+/// package that nobody has either — somebody holds it, and the member
+/// that holds it could not be reached.
+#[test]
+fn a_member_that_fails_stops_the_composition() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    // The member that works: it holds a package of its own.
+    let internal_skill = b"---\nname: hello\ndescription: says hello\n---\n\n# the internal one\n";
+    let internal = a_package(
+        &the_manifest(THE_INTERNAL, THE_INTERNAL_VERSION),
+        internal_skill,
+    );
+    let internal_path = root.join("web-skills-1.0.0.zip");
+    std::fs::write(&internal_path, &internal).expect("the package is written");
+    deployment.seed_apm(&[(
+        "internal",
+        vec![("acme", "web-skills", THE_INTERNAL_VERSION, internal_path)],
+    )]);
+    // The member that fails: its upstream holds the proxy dependency.
+    let upstream = support::lab::Upstream::start();
+    let foreign = a_package(
+        &the_manifest(THE_PROXY, THE_PROXY_VERSION),
+        b"---\nname: world\ndescription: says hello\n---\n\n# the foreign one\n",
+    );
+    let versions: Vec<u8> = serde_json::to_vec(&serde_json::json!({
+        "package": THE_PROXY,
+        "versions": [{
+            "version": THE_PROXY_VERSION,
+            "digest": format!("sha256:{}", sha256_hex(&foreign)),
+            "published_at": "2026-12-01T00:00:00Z",
+            "size_bytes": foreign.len(),
+        }],
+    }))
+    .expect("the versions document");
+    upstream.put("v1/packages/acme/tools/versions", &versions, None);
+    upstream.put(
+        "v1/packages/acme/tools/versions/2.0.0/download",
+        &foreign,
+        None,
+    );
+    deployment.seed_repositories(&[the_proxy_repository(
+        "mirror",
+        &format!("http://127.0.0.1:{}/", upstream.port()),
+        None,
+    )]);
+    the_group(&deployment, "all", &["internal", "mirror"]);
+
+    let alice = support::token(FIRST_ACCOUNT, "alice");
+    let mut service = deployment.start(&[(
+        "HODEI_PROXY__ALLOWED_HOSTS",
+        &the_allowed_hosts(&[upstream.port()]),
+    )]);
+
+    // The upstream of the proxy member is gone, and it has no copy of its
+    // own: the member cannot answer for the package it would hold.
+    support::lab::Upstream::disconnect(&upstream);
+
+    // The member that works still serves what it holds: the failure is
+    // about the other member.
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/all/v1/packages/acme/web-skills/versions",
+        &alice,
+    );
+    assert_eq!(
+        answer.status,
+        200,
+        "the member that works does not serve what it holds: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+
+    // The package of the failed member stops the composition: the answer
+    // is the failure, not a document composed out of what the other
+    // members hold.
+    let answer = the_answer(
+        &deployment,
+        service.port,
+        "GET",
+        "/apm/all/v1/packages/acme/tools/versions",
+        &alice,
+    );
+    assert!(
+        matches!(answer.status, 502 | 503),
+        "the group answered a failed member with the status {}: {}",
+        answer.status,
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_ne!(
+        answer.status,
+        200,
+        "the group degraded a failed member into a document: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_ne!(
+        answer.status,
+        404,
+        "the group answered a failed member as an absence: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    // And the body carries neither the content of the member that works
+    // nor the content of the member that failed: the answer is the
+    // failure, not a document composed out of what the other members
+    // hold.
+    let body = String::from_utf8_lossy(&answer.body).into_owned();
+    assert!(
+        !body.contains(&sha256_hex(&internal)),
+        "the answer of the failed composition carries the digest of the member that works: {body}"
+    );
+    assert!(
+        !body.contains(&sha256_hex(&foreign)),
+        "the answer of the failed composition carries the digest of the member that failed: {body}"
+    );
+    assert!(
+        !body.contains("versions"),
+        "the answer of the failed composition is a document of versions: {body}"
+    );
+    let problem: Value = serde_json::from_str(&body).expect("the failure is a problem document");
+    assert!(
+        problem.get("versions").is_none(),
+        "the answer of the failed composition is a document of versions: {body}"
+    );
+    assert!(
+        !body
+            .as_bytes()
+            .windows(16)
+            .any(|window| window == b"# the internal on"),
+        "the answer of the failed composition carries the bytes of the member that works: {body}"
+    );
+    assert!(
+        !body
+            .as_bytes()
+            .windows(15)
+            .any(|window| window == b"# the foreign on"),
+        "the answer of the failed composition carries the bytes of the member that failed: {body}"
     );
 
     support::stop(&mut service);
@@ -1238,7 +1526,9 @@ fn the_group_does_not_resolve_a_reserved_namespace_from_its_proxy_members() {
         &the_allowed_hosts(&[upstream.port()]),
     )]);
 
-    // The package of the reserved owner is not served.
+    // The package of the reserved owner is not served: the answer is the
+    // refusal of the reserved namespace, which names the rule and the
+    // members it left out.
     let answer = the_answer(
         &deployment,
         service.port,
@@ -1246,10 +1536,10 @@ fn the_group_does_not_resolve_a_reserved_namespace_from_its_proxy_members() {
         "/apm/all/v1/packages/acme/tools/versions",
         &alice,
     );
-    assert_ne!(
+    assert_eq!(
         answer.status,
-        200,
-        "the reserved namespace was served from the public member: {}",
+        403,
+        "the reserved namespace was not refused with a 403: {}",
         String::from_utf8_lossy(&answer.body)
     );
     assert_eq!(
@@ -1265,10 +1555,10 @@ fn the_group_does_not_resolve_a_reserved_namespace_from_its_proxy_members() {
         "/apm/all/v1/packages/acme/tools/versions/2.0.0/download",
         &alice,
     );
-    assert_ne!(
+    assert_eq!(
         answer.status,
-        200,
-        "the archive of the reserved namespace was served: {}",
+        403,
+        "the archive of the reserved namespace was not refused with a 403: {}",
         String::from_utf8_lossy(&answer.body)
     );
 
