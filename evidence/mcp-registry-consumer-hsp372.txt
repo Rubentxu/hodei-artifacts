@@ -1,7 +1,7 @@
 # consumidor real del subregistro MCP (HSP-372)
 #
-# corrida ejecutada en: 6f360b164320282aeeed3faaeaee5edadf3a7247
-# fecha real de la corrida: 2026-12-04T22:32:14Z (UTC)
+# corrida ejecutada en: 49fa9fe9ebc91b61ac6a7801ef48030356a8a5e7
+# fecha real de la corrida: 2026-12-04T22:37:07Z (UTC)
 # rama: feat/hsp-372-mcp-registry (rebased sobre origin/main 7908f06)
 #
 # El commit de arriba es el arbol que se ejecuto: el codigo, el contrato
@@ -42,17 +42,17 @@
 #   que ya tiene los bytes del descriptor.
 
 the consumer says:
-[consumer] the service is at http://127.0.0.1:34105
-[consumer] the work directory is /var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp372/target/tmp/.tmpVlRwu1/consumer
+[consumer] the service is at http://127.0.0.1:35051
+[consumer] the work directory is /var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp372/target/tmp/.tmp4eRFko/consumer
 [consumer] the listing answers 1 servers
 [consumer] the server is acme/weather
 [consumer] the descriptor of acme/weather@1.0.0 carries 1 packages
 [consumer] the package is weather-mcp@1.0.0
-[consumer] the tarball is at http://127.0.0.1:34105/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz
+[consumer] the tarball is at http://127.0.0.1:35051/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz
 [consumer] the descriptor declares sha256 4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c
 [consumer] the bytes served hash to sha256 4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c (243 bytes)
-[consumer] npm install http://127.0.0.1:34105/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz
-[consumer] added 1 package in 375ms
+[consumer] npm install http://127.0.0.1:35051/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz
+[consumer] added 1 package in 370ms
 [consumer] npm installed weather-mcp@1.0.0
 [consumer] PASS
 
@@ -64,7 +64,7 @@ the consumer says:
     "registryType": "npm",
     "identifier": "weather-mcp",
     "version": "1.0.0",
-    "tarball": "http://127.0.0.1:34105/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz"
+    "tarball": "http://127.0.0.1:35051/npm/npm-hosted/weather-mcp/-/weather-mcp-1.0.0.tgz"
   },
   "declared_sha256": "4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c",
   "downloaded_sha256": "4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c",
@@ -74,7 +74,7 @@ the consumer says:
     "ok": true,
     "installed_name": "weather-mcp",
     "installed_version": "1.0.0",
-    "installed_path": "/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp372/target/tmp/.tmpVlRwu1/consumer/node_modules/weather-mcp"
+    "installed_path": "/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp372/target/tmp/.tmp4eRFko/consumer/node_modules/weather-mcp"
   }
 }
 
@@ -84,4 +84,4 @@ running 2 tests
 test the_catalog_can_be_seeded ... ok
 test a_real_consumer_discovers_a_server_and_installs_its_package ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.44s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.05s
