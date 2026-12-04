@@ -586,7 +586,7 @@ async fn the_list(
         }
     }
     releases.sort_by(|left, right| the_version_order(&left.version, &right.version));
-    let latest = releases.last().map(|release| release.version.clone());
+    let latest = the_latest(&releases);
     let now = Utc::now();
     let list = ReleaseList {
         project: project.to_string(),
@@ -607,6 +607,20 @@ async fn the_list(
 /// Whether the digest is one the channel of the repository admits.
 fn the_admitted(servable: Option<&std::collections::HashSet<String>>, digest: &str) -> bool {
     servable.is_none_or(|served| served.contains(digest))
+}
+
+/// The version the list recommends: the highest **active** one.
+///
+/// A withdrawn version is one the client refuses, and recommending it would
+/// point the client at a release it cannot install. A list whose releases
+/// are all withdrawn declares no recommendation at all: the pointer is
+/// optional, and a pointer to a version the list does not carry would make
+/// the list invalid.
+fn the_latest(releases: &[ReleaseRef]) -> Option<String> {
+    releases
+        .iter()
+        .rfind(|release| release.status.is_none())
+        .map(|release| release.version.clone())
 }
 
 /// The versions of a project, in the order a person reads them.
@@ -813,6 +827,34 @@ mod withdrawal_tests {
                 .unwrap()
                 .is_empty(),
             "a withdrawal under a subdirectory names no version and is not read"
+        );
+    }
+
+    /// The recommendation of the list is the highest **active** version: a
+    /// withdrawn version is one the client refuses to install.
+    #[test]
+    fn the_latest_is_the_highest_active_version() {
+        let release = |version: &str, yanked: bool| ReleaseRef {
+            version: version.to_string(),
+            published_at: "2026-12-03T09:00:00Z".to_string(),
+            packslip: format!("https://example.com/{version}/packslip.sigstore.json"),
+            status: yanked.then(|| "yanked".to_string()),
+            status_reason: yanked.then(|| "withdrawn by the publisher".to_string()),
+        };
+        assert_eq!(
+            the_latest(&[release("1.0.0", false), release("2.0.0", false)]),
+            Some("2.0.0".to_string()),
+            "the highest active version is the one recommended"
+        );
+        assert_eq!(
+            the_latest(&[release("1.0.0", false), release("2.0.0", true)]),
+            Some("1.0.0".to_string()),
+            "a withdrawn version is not recommended: the client refuses it"
+        );
+        assert_eq!(
+            the_latest(&[release("1.0.0", true)]),
+            None,
+            "a list with no active version recommends none"
         );
     }
 

@@ -1167,6 +1167,11 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
         "the release list names the release that Hodei publishes with its own key, and not the \
          release of the manufacturer"
     );
+    assert_eq!(
+        statement["predicate"]["latest"].as_str(),
+        Some(OWN_RELEASE),
+        "the list recommends the release it names, and it is an active one"
+    );
     let served = statement["predicate"]["releases"][0]["packslip"].as_str();
     assert_eq!(
         served,
@@ -1767,6 +1772,16 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
         Some(2),
         "the sequence of the list is the one the deployment published: the sequence another \
          account published in its own repository did not reach the state of the deployment"
+    );
+    // `latest` is the highest **active** version, and the only version this
+    // list names is withdrawn: the recommendation is not declared at all.
+    // Recommending a withdrawn version would point the client at a release
+    // it refuses to install.
+    assert!(
+        statement["predicate"].get("latest").is_none(),
+        "a list whose only version is withdrawn declares no recommendation: the pointer is \
+         optional, and a pointer to a withdrawn version would recommend a release the client \
+         rejects\n{statement:?}"
     );
     let withdrawn_request = format!("packslip:mytool.example.com@{OWN_RELEASE}");
     let (ok, text) = mise.run(&["install", &withdrawn_request, "--force"]);
