@@ -1821,3 +1821,314 @@ fn the_group_follows_the_page_that_the_upstream_names() {
     support::stop(&mut service);
     println!("HSP-376 the pages the group asks for do not overlap");
 }
+
+// ---------------------------------------------------------------------------
+// AC#2: a full page that the upstream named is served
+// ---------------------------------------------------------------------------
+
+/// An upstream that says nothing about how many versions there are leaves
+/// the group without evidence that the listing ends where the page it
+/// served ends —**unless** the page is one the upstream **named**: a page
+/// the upstream enumerated and pointed at is the end of what it enumerated.
+///
+/// The two collections of the upstream are the two sides of that rule: the
+/// last page of one of them is full and **named** by the upstream, and the
+/// only page of the other one is full and **asked for by the group itself**.
+///
+/// The case drives the wire of the dialect and does not need the client.
+#[test]
+fn the_group_serves_a_full_page_that_the_upstream_named() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    let artifact = the_artifact_of_the_lab(&root, "named-demo.tar.gz");
+
+    // Neither collection declares a count. The first one holds two
+    // hundred versions in two full pages, and the upstream names the
+    // second one; the second one holds a hundred versions in one full
+    // page, and nobody names it.
+    let upstream = Upstream::start(vec![
+        the_silent_collection("named", "demo", &artifact, 200),
+        the_silent_collection("unnamed", "demo", &artifact, 100),
+    ]);
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "galaxy-upstream",
+        "format": "galaxy",
+        "proxy": a_proxy(upstream.port),
+    })]);
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": "galaxy-all",
+        "members": ["galaxy-upstream"],
+        "format": "galaxy",
+    })]);
+
+    let allowed = allowed_hosts(upstream.port);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    // The last page of the listing is full and the upstream named it: the
+    // group serves the listing instead of refusing it.
+    let named = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/named/demo/versions/",
+        &token,
+    );
+    assert_eq!(
+        named.status, 200,
+        "the group serves a listing whose last full page the upstream named: {}",
+        named.body
+    );
+    // The listing was read whole: the pages the group serves hold every
+    // version the upstream holds.
+    assert_eq!(
+        the_entries_of(&named).len(),
+        100,
+        "the first page of the listing is the window the group asks for: {}",
+        named.body
+    );
+    let mut served = the_entries_of(&named).len();
+    let mut next = page_document(&named)["links"]["next"]
+        .as_str()
+        .expect("the link that follows")
+        .to_string();
+    while !next.is_empty() {
+        let page = request(port, "GET", &next, &token);
+        assert_eq!(
+            page.status, 200,
+            "the page that follows is served: {}",
+            page.body
+        );
+        served += the_entries_of(&page).len();
+        next = page_document(&page)["links"]["next"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+    }
+    assert_eq!(
+        served, 200,
+        "the group read the listing whole, the two pages of the upstream: {served}"
+    );
+
+    // The only page of the other listing is full and the group asked for
+    // it on its own: the group cannot prove that it ends there, and it
+    // refuses the listing.
+    let unnamed = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/unnamed/demo/versions/",
+        &token,
+    );
+    assert_eq!(
+        unnamed.status, 502,
+        "the group does not serve a full page that it asked for on its own: {}",
+        unnamed.body
+    );
+    assert!(
+        unnamed
+            .body
+            .contains("does not say whether the listing ends"),
+        "the answer says why the listing was refused: {}",
+        unnamed.body
+    );
+
+    support::stop(&mut service);
+    println!("HSP-376 the full page that the upstream named is served");
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: a nested group is flattened into its leaves
+// ---------------------------------------------------------------------------
+
+/// A group can hold other groups, and a nested group does not change what
+/// is served: it is flattened into its leaves, and the group that is
+/// consulted decides the reservation of the namespace and the precedence.
+///
+/// The case drives the wire of the dialect and does not need the client.
+#[test]
+fn the_group_flattens_a_nested_group_into_its_leaves() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    let artifact = the_artifact_of_the_lab(&root, "nested-demo.tar.gz");
+
+    // The leaf holds a long listing: two hundred and fifty versions in
+    // three pages. The group that is consulted has to read it whole, and
+    // the group that is nested in the middle does not make it harder.
+    let upstream = Upstream::start(vec![the_paged_collection("nested", "demo", &artifact, 250)]);
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "galaxy-leaf",
+        "format": "galaxy",
+        "proxy": a_proxy(upstream.port),
+    })]);
+    // The outer group holds the inner one, and the inner one holds the
+    // leaf.
+    deployment.seed_groups_raw(&[
+        serde_json::json!({
+            "key": "galaxy-inner",
+            "members": ["galaxy-leaf"],
+            "format": "galaxy",
+        }),
+        serde_json::json!({
+            "key": "galaxy-outer",
+            "members": ["galaxy-inner"],
+            "format": "galaxy",
+        }),
+    ]);
+
+    let allowed = allowed_hosts(upstream.port);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    // The listing of the group that holds a nested group is the listing
+    // of the leaves of that nested group: it is served, and not refused.
+    let mut page = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-outer/api/v3/collections/nested/demo/versions/",
+        &token,
+    );
+    assert_eq!(
+        page.status, 200,
+        "the listing of a group that holds a nested group is served: {}",
+        page.body
+    );
+    // What answers is the **leaf**: the nested group is not a member of
+    // its own, it is flattened into the leaves it holds.
+    assert_eq!(
+        page.header("x-hodei-resolved-from"),
+        Some("galaxy-leaf"),
+        "the leaf of the nested group is what answers"
+    );
+
+    // The whole listing is served: the group read every page of the leaf.
+    let mut served = 0usize;
+    loop {
+        served += the_entries_of(&page).len();
+        let Some(next) = page_document(&page)["links"]["next"]
+            .as_str()
+            .map(str::to_string)
+        else {
+            break;
+        };
+        page = request(port, "GET", &next, &token);
+        assert_eq!(
+            page.status, 200,
+            "the page that follows is served: {}",
+            page.body
+        );
+    }
+    assert_eq!(
+        served, 250,
+        "the listing of the group that holds a nested group holds every version of the leaf"
+    );
+
+    support::stop(&mut service);
+    println!("HSP-376 a nested group is flattened into its leaves");
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: the count the group publishes is the size of the window it serves
+// ---------------------------------------------------------------------------
+
+/// The `meta.count` that the group publishes is the **size of the window it
+/// served**, and not the total of the collection it composes.
+///
+/// The dialect `ansible-galaxy-v3` reads that field as the total of the
+/// collection, and this release publishes it with the convention of the
+/// window —the same one its *hosted* surface uses—. The client
+/// `ansible-galaxy` 2.19.x does not read the field, and the case fixes the
+/// value that the group publishes so that the contract is not implicit.
+///
+/// The case drives the wire of the dialect and does not need the client.
+#[test]
+fn the_group_publishes_the_size_of_the_window_it_serves() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    let artifact = the_artifact_of_the_lab(&root, "counted-demo.tar.gz");
+
+    // The member holds three versions of one collection.
+    let upstream = Upstream::start(vec![
+        the_collection("counted", "demo", &artifact)
+            .with_version("1.1.0", &artifact)
+            .with_version("1.2.0", &artifact),
+    ]);
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "galaxy-upstream",
+        "format": "galaxy",
+        "proxy": a_proxy(upstream.port),
+    })]);
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": "galaxy-all",
+        "members": ["galaxy-upstream"],
+        "format": "galaxy",
+    })]);
+
+    let allowed = allowed_hosts(upstream.port);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    // A window of one version: the count the group publishes is the size
+    // of the window it served, and not the total of the collection.
+    let window = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/counted/demo/versions/?limit=1",
+        &token,
+    );
+    assert_eq!(
+        window.status, 200,
+        "the window of the listing is served: {}",
+        window.body
+    );
+    assert_eq!(
+        the_entries_of(&window).len(),
+        1,
+        "the window holds the one version that was asked for: {}",
+        window.body
+    );
+    assert_eq!(
+        page_document(&window)["meta"]["count"].as_u64(),
+        Some(1),
+        "the count the group publishes is the size of the window it served: {}",
+        window.body
+    );
+    assert!(
+        page_document(&window)["links"]["next"].is_string(),
+        "the window names the page that follows: {}",
+        window.body
+    );
+
+    // The whole listing: the count is then the size of the window too,
+    // which is the whole collection.
+    let whole = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/counted/demo/versions/",
+        &token,
+    );
+    assert_eq!(
+        whole.status, 200,
+        "the whole listing is served: {}",
+        whole.body
+    );
+    assert_eq!(
+        the_entries_of(&whole).len(),
+        3,
+        "the whole listing holds the three versions of the member: {}",
+        whole.body
+    );
+    assert_eq!(
+        page_document(&whole)["meta"]["count"].as_u64(),
+        Some(3),
+        "the count the group publishes is the size of the window it served: {}",
+        whole.body
+    );
+
+    support::stop(&mut service);
+    println!("HSP-376 the count the group publishes is the size of the window it serves");
+}

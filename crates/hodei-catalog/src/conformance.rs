@@ -699,6 +699,30 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
                 client: "http",
                 modality: "group",
             },
+            // The full page that the upstream named is served: the case
+            // drives the wire of the dialect.
+            ConformanceCase {
+                suite: "hsp376_galaxy_group",
+                case: "the_group_serves_a_full_page_that_the_upstream_named",
+                client: "http",
+                modality: "group",
+            },
+            // A nested group is flattened into its leaves: the case
+            // drives the wire of the dialect.
+            ConformanceCase {
+                suite: "hsp376_galaxy_group",
+                case: "the_group_flattens_a_nested_group_into_its_leaves",
+                client: "http",
+                modality: "group",
+            },
+            // The count the group publishes is the size of the window it
+            // served: the case drives the wire of the dialect.
+            ConformanceCase {
+                suite: "hsp376_galaxy_group",
+                case: "the_group_publishes_the_size_of_the_window_it_serves",
+                client: "http",
+                modality: "group",
+            },
         ],
         // The galaxy proxy is proven with the real client too: the suite
         // installs a collection through the proxy against an upstream that
