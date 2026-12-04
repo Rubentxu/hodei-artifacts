@@ -36,6 +36,35 @@ instalar. Si la lista **no tiene ninguna release activa**, `latest` no se
 declara: el puntero es opcional en la especificación, y un puntero a una
 versión que la lista no lleva la haría inválida.
 
+### El orden de las versiones y lo que es una versión
+
+Las listas ordenan las versiones, y el orden es **un orden total**: cualquier
+par de nombres se compara, y la comparación de dos nombres no depende de un
+tercero. Un orden que decidiese la categoría de un nombre **por el par**
+comparado no sería transitivo, y el orden de la lista dejaría de estar
+decidido.
+
+El orden tiene dos categorías, y la categoría de un nombre es una propiedad
+**del nombre**, no de la comparación:
+
+- Un nombre que **no** es semver estricto (`2.0`, `nightly`, `2024-01-01`) es
+  un **identificador opaco**, no una versión. El perfil admite a propósito
+  nombres de release que no son semver estricto, y un nombre no es una
+  versión por cómo esté escrito.
+- Una **versión** es un nombre que es semver estricto, y las versiones se
+  ordenan por su precedencia semver (`1.0.0` < `2.0.0` < `10.0.0`).
+
+Los nombres opacos van **antes** que las versiones, y entre ellos se ordenan
+por su nombre; las versiones van después, en orden de precedencia. Dos
+nombres con la misma precedencia se ordenan por su nombre, de modo que el
+orden de la lista es el mismo en cada respuesta.
+
+`latest` es la **versión activa más alta** por ese mismo orden: si el
+proyecto tiene alguna versión, la recomendación es una versión, y un nombre
+opaco no ocupa su lugar. Si el proyecto **no tiene ninguna versión**, la
+recomendación es el nombre opaco mayor. Y si la versión más alta está
+retirada, la recomendación cae a la siguiente versión activa más alta.
+
 Los bytes **no** los sirve esta superficie. Los bundles y los artefactos son
 assets de un repositorio raw y los sirve la superficie `raw`, con los mismos
 bytes, el mismo digest y la misma puerta de confianza.
