@@ -165,12 +165,9 @@ fn the_fixture() -> String {
 /// that holds a comment and nothing else is empty, and the block ends
 /// where the fixture closes it and not where a comment says it does.
 ///
-/// The marker is looked for in the text **without** the comments, and not
-/// in the raw text of the fixture: a declaration that a comment holds is
-/// not a declaration of the fixture, and a guard that read it would be
-/// reading a truth the fixture does not say. A commented-out copy of a
-/// declaration in front of the real one would otherwise shadow it, and
-/// the guard would tie the fixture to nothing at all.
+/// The marker is looked for in that same text, and not in the raw text
+/// of the fixture: a declaration that a comment holds is not a
+/// declaration of the fixture.
 fn the_block(fixture: &str, start: &str, end: &str) -> Vec<(usize, String)> {
     let whole = the_without_comments(fixture);
     let from = whole.find(start).unwrap_or_else(|| {
