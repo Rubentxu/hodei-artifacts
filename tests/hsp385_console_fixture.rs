@@ -38,6 +38,9 @@
 //!   with the client and the modality the release declares — and every
 //!   one of them is a real test of the suite it lives in, read from the
 //!   disk with the very check the release itself uses;
+//! - the cases of every cell the conformance mock shows: a cell is shown
+//!   with at least one case, because the API answers no block with an
+//!   empty list and the release declares a case for every cell it serves;
 //! - the accreditation of the conformance mock against the release: a
 //!   cell is verified only when the release accredits it with a native
 //!   client, the status of the mock follows the verification, and a
@@ -73,7 +76,10 @@
 //! fixture the guard cannot read. The literal is read with the quotes it
 //! has, single or double, because prettier rewrites a string that holds
 //! an apostrophe with double quotes, and the guard has to read what
-//! prettier leaves behind.
+//! prettier leaves behind. A literal written as a template —between
+//! backticks— is a shape the reader does not read: the guard says that
+//! the shape changed and names the line, which is the right outcome for a
+//! form the guard cannot tie to the truth of the release.
 //!
 //! The list of requirements of a cell is compared as a **set**: the order
 //! of the names is not a truth, and a reordering in the backend is not a
@@ -1514,6 +1520,37 @@ fn every_case_the_fixture_names_is_a_case_the_release_declares() {
                 )
             });
         }
+    }
+}
+
+/// Every cell the conformance mock shows is shown with a case.
+///
+/// The API answers no conformance block with an empty list of cases: a
+/// cell that declares no case gets no block at all, and the release
+/// declares a case for every cell it serves. A cell of the mock with no
+/// case is a cell shown with the evidence stripped out of it — the
+/// console would print "Verified (observed)" over a cell for which it
+/// lists no observation.
+///
+/// A comment is not a case: a list that holds a remark and nothing else
+/// is an empty list, and an entry written between comment marks is not
+/// an entry.
+#[test]
+fn every_cell_the_conformance_mock_shows_is_shown_with_a_case() {
+    let fixture = the_fixture();
+    let conformances = the_conformance_entries(&fixture);
+
+    for conformance in &conformances {
+        let declared = the_cell_of_when_known(&conformance.key)
+            .map(|(format, mode)| cell(format, mode).cases)
+            .unwrap_or(&[]);
+        assert!(
+            !conformance.cases.is_empty(),
+            "the fixture shows the cell {} in the conformance mock with no case at all: \
+             a cell of the mock is shown with the evidence that sustains it, and the \
+             release declares {declared:?} for that cell",
+            conformance.key
+        );
     }
 }
 
