@@ -38,38 +38,48 @@ versión que la lista no lleva la haría inválida.
 
 ### El orden de las versiones y lo que es una versión
 
-Las listas ordenan las versiones, y el orden es **un orden total**: cualquier
-par de nombres se compara, y la comparación de dos nombres no depende de un
-tercero. Un orden que decidiese la categoría de un nombre **por el par**
-comparado no sería transitivo, y el orden de la lista dejaría de estar
-decidido.
+Las listas nombran **versiones**, y el orden en que las nombran es un orden
+**total**: cualquier par de versiones se compara, y la comparación de dos
+versiones no depende de un tercero. Un orden que decidiese la categoría de
+un nombre **por el par** comparado no sería transitivo, y el orden de la
+lista dejaría de estar decidido.
 
-El orden tiene dos categorías, y la categoría de un nombre es una propiedad
-**del nombre**, no de la comparación:
-
-- Un nombre que **no** es semver estricto (`2.0`, `nightly`, `2024-01-01`) es
-  un **identificador opaco**, no una versión. El perfil admite a propósito
-  nombres de release que no son semver estricto, y un nombre no es una
-  versión por cómo esté escrito.
-- Una **versión** es un nombre que es semver estricto, y las versiones se
-  ordenan por su precedencia semver (`1.0.0` < `2.0.0` < `10.0.0`).
-
-Los nombres opacos van **antes** que las versiones, y entre ellos se ordenan
-por su nombre; las versiones van después, en orden de precedencia. Dos
-nombres con la misma precedencia se ordenan por su nombre, de modo que el
+El orden es el de la precedencia semver (`1.0.0` < `2.0.0` < `10.0.0`), y dos
+versiones con la misma precedencia se ordenan por su nombre, de modo que el
 orden de la lista es el mismo en cada respuesta.
 
-`latest` es la **versión activa más alta** por ese mismo orden: si el
-proyecto tiene alguna versión, la recomendación es una versión, y un nombre
-opaco no ocupa su lugar. Si el proyecto **no tiene ninguna versión**, la
-recomendación es el nombre opaco mayor. Y si la versión más alta está
-retirada, la recomendación cae a la siguiente versión activa más alta.
+Y una **versión** es un nombre que es semver estricto. El perfil de
+`packslip.dev/release/v1` lo dice: *"`version` is a semver 2.0.0 version …
+`packslip create` refuses anything else, and so does a consumer"*, y el
+esquema de referencia exige que la versión de cada entrada de la lista sea un
+semver estricto. Una release publicada bajo un nombre que no es semver
+(`2.0`, `nightly`, `2024-01-01`) es un **identificador opaco**, no una
+versión del perfil, y **no se nombra** en la lista.
 
-**Límite declarado:** el perfil de `packslip.dev/release/v1` describe el
-puntero `latest` como una cadena semver exacta que nombra una entrada de la
-lista, y el puntero de un proyecto que **no tiene ninguna versión** no es un
-semver: es el nombre opaco mayor. Es la decisión del perfil de Hodei, y no
-una lectura de la especificación.
+No es una herejía del perfil de Hodei: una lista que lleva una entrada con un
+nombre que no es semver **no la acepta el cliente**, ni siquiera cuando el
+puntero `latest` es válido y la versión pedida está en la lista. Medido con
+el cliente de referencia (`mise` 2026.12.1) sobre la lista que servía este
+despliegue:
+
+```
+mise ERROR Failed to install packslip:mytool.example.com@1.0.0: verifying the release list of
+packslip:mytool.example.com: statement is invalid: version must be semver 2.0.0
+(MAJOR.MINOR.PATCH, with an optional prerelease part), got "2.0"
+```
+
+El mismo veredicto lo da la herramienta de referencia (`packslip verify` 1.11.6):
+*verification failed: statement is invalid: version must be semver 2.0.0
+(MAJOR.MINOR.PATCH, with an optional prerelease part), got "2.0"*. El
+veredicto es el del **documento entero**, no el de una entrada: una lista que
+el cliente rechaza no es una lista, es un documento que nadie puede usar.
+
+`latest` es la **versión activa más alta** por ese mismo orden: la
+recomendación es una **versión**, y nunca un identificador opaco. Si la
+versión más alta está retirada, la recomendación cae a la siguiente versión
+activa más alta. Un proyecto **sin ninguna versión activa** declara
+**ninguna recomendación**: el puntero `latest` se omite de la lista, y el
+puntero es opcional en el perfil.
 
 Los bytes **no** los sirve esta superficie. Los bundles y los artefactos son
 assets de un repositorio raw y los sirve la superficie `raw`, con los mismos
@@ -277,12 +287,15 @@ Consecuencias:
   una secuencia inventada: la ausencia de una secuencia no prueba que nunca
   hubo una.
 - **Una retirada se aplica a la versión que nombra, tal cual se escribe.** El
-  nombre del fichero es la versión: una retirada de `1.0` retira la release
-  cuya versión es `1.0`, aunque `1.0` no sea semver estricto. Una retirada
-  que no es semver **no se descarta en silencio**: se lee, y si no
-  corresponde a ninguna release se avisa de ello, pero no se pierde. Una
-  retirada perdida es una retirada que no ocurrió, y una release que sigue
-  listada como activa es una release que cualquiera puede instalar.
+  nombre del fichero es la versión, y la retirada se lee bajo ese nombre.
+  Una retirada que no es semver estricto **no se descarta en silencio**: se
+  lee, y si no corresponde a ninguna release se avisa de ello, pero no se
+  pierde. Y no puede corresponder a ninguna: una release cuyo nombre no es
+  semver estricto **no se nombra** en la lista (§ *El orden de las
+  versiones*), de modo que una retirada de `1.0` nombra una release que la
+  lista no lleva. Una retirada perdida es una retirada que no ocurrió, y una
+  release que sigue listada como activa es una release que cualquiera puede
+  instalar.
 - **El número de la secuencia es el del nombre del fichero**, no el de su
   contenido. El contenido se lee además, para saber que los bytes del
   fichero están: una secuencia cuyos bytes han desaparecido no es una
@@ -616,3 +629,16 @@ Estos límites son reales y no están resueltos en este incremento:
     En la lista de aprobación el bundle del fabricante puede declarar
     cualquier URL de artefacto, y el cliente descargaría de ahí (§ 7). La
     integridad la salva el digest firmado, y no la URL.
+15. **Una release cuyo nombre no es una versión no se nombra, y una lista sin
+    versiones activas no declara recomendación.** El perfil del documento
+    (`packslip.dev/release/v1`) exige que la versión de cada entrada de la
+    lista sea un semver estricto, y un cliente conforme **rechaza la lista
+    entera** cuando una entrada lleva otro nombre: el veredicto es el del
+    documento, no el de la entrada, y el puntero `latest` válido no lo
+    salva (§ *El orden de las versiones*). Por eso una release publicada
+    bajo un nombre que no es semver (`2.0`, `nightly`, `2024-01-01`) **no se
+    nombra**: se registra con un aviso y la lista sigue siendo una lista que
+    el cliente acepta. Y una lista cuyas versiones están **todas retiradas**
+    se sirve **sin puntero `latest`**: el puntero es opcional en el perfil, y
+    un puntero a una versión que el cliente rechaza es peor que no tener
+    puntero.
