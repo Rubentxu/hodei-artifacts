@@ -1051,15 +1051,21 @@ async fn the_member_versions(
 /// The versions of a collection that the upstream of a proxy member
 /// declares.
 ///
-/// The listing of a member is read **whole**: the upstream says how many
-/// versions it holds and the group asks for the pages one after another,
-/// with the page the upstream names. What the group reads is contrasted
-/// with what the upstream declares, and the contrast is over the entries
-/// the upstream's page **carried**: an entry that this group cannot use is
-/// not a listing that was cut.
+/// The listing of a member is read **whole**: the group asks for the
+/// pages one after another, with the page the upstream names, and what it
+/// reads is contrasted with what the upstream declares.
 ///
-/// A listing that the group cannot read whole is not a listing: the group
-/// says that it cannot serve it, instead of answering with a truncated one.
+/// The count an upstream declares means two things in the dialect: the
+/// **total** of the collection (the collections API v3 of a Galaxy
+/// server) or the **size of the window** the page serves (what this
+/// release serves). The group does not choose: it refuses a listing only
+/// when the upstream declares **more** versions than the group read, and
+/// never the other way round, because a count that is smaller than what
+/// was read is the window of a page and not a contradiction.
+///
+/// A listing that the group cannot prove whole is not a listing: the
+/// group says that it cannot serve it, instead of answering with a
+/// truncated one.
 async fn the_upstream_versions(
     state: &AppState,
     context: &VerifiedContext,
@@ -1075,15 +1081,23 @@ async fn the_upstream_versions(
     // could use, so that an entry this group filtered out is not
     // mistaken for a listing that was cut.
     let mut read = 0usize;
-    // The count the upstream declares, when it declares one.
+    // The count the upstream declares, when it declares one. The count
+    // of the **first** page is the one that describes the listing: a
+    // count that grows while the group reads is an upstream that
+    // published, not an upstream that contradicts itself.
     let mut declared: Option<usize> = None;
-    let mut offset = 0usize;
+    // The page the group asks for: the first one is the group's own
+    // page size, and the next ones are the pages the upstream names.
+    let mut page = galaxy::Page {
+        limit: galaxy::MAX_PAGE_SIZE,
+        offset: 0,
+    };
+    // Whether the page being read is one the upstream named: a page the
+    // group asked for on its own is a page whose end the upstream did
+    // not state.
+    let mut named = false;
     let mut more = false;
     for _ in 0..MAX_MEMBER_PAGES {
-        let page = galaxy::Page {
-            limit: galaxy::MAX_PAGE_SIZE,
-            offset,
-        };
         let (asset_path, url) = the_document_target(&upstream, &route, page)?;
         let document = match the_document(
             state,
@@ -1102,7 +1116,7 @@ async fn the_upstream_versions(
             // collection: it is a MISS, not a failure. A 404 in a page
             // that is not the first one is not a miss: the first page
             // answered, and the listing it announced cannot be read.
-            Err(Failure::Raw(RawApiError::NotFound)) if offset == 0 => {
+            Err(Failure::Raw(RawApiError::NotFound)) if page.offset == 0 => {
                 return Ok(TheVersions::Missing);
             }
             Err(Failure::Raw(RawApiError::NotFound)) => {
@@ -1116,16 +1130,26 @@ async fn the_upstream_versions(
             .unwrap_or(0);
         read += carried;
         entries.extend(served);
-        if let Some(count) = galaxy::the_upstream_count(&document.document) {
-            declared = Some(count);
+        if declared.is_none() {
+            declared = galaxy::the_upstream_count(&document.document);
         }
-        // The upstream says both how many versions there are and whether
-        // there is a page after this one: the group reads until the two
-        // agree. A page the upstream names is a page there is, whatever
-        // the count says.
+        // The upstream says whether there is a page after this one and,
+        // when it declares a count, how many versions there are: the
+        // group reads until the count is covered. A page the upstream
+        // names is a page there is, whatever the count says.
         let next = galaxy::the_upstream_next(&document.document);
         more = next.is_some() || declared.is_some_and(|count| read < count);
         if !more {
+            // The upstream says that there is no page after this one.
+            // Without a count, a page that is full is not the end of the
+            // listing: the group cannot know that there are no more, and
+            // a listing it cannot prove whole is not served. A short
+            // page is the last one by the convention of the pagination,
+            // and a page the upstream named is the end of what it
+            // enumerated.
+            if declared.is_none() && carried == page.limit && !named {
+                return Err(the_unproven_listing());
+            }
             break;
         }
         if carried == 0 {
@@ -1134,12 +1158,26 @@ async fn the_upstream_versions(
             return Err(the_truncated_listing());
         }
         // The pagination is the upstream's: the group asks for the page
-        // the upstream names, and when it names none, it advances by the
-        // entries the page carried.
-        offset = match next.and_then(galaxy::the_next_page_of) {
-            Some(page) => page.offset,
-            None => offset + carried,
+        // the upstream names, with its limit and its offset, so that the
+        // windows it asks for never overlap and never leave a hole. A
+        // page the upstream does not name is a page the group advances
+        // by itself, with its own size.
+        let served_end = page.offset + carried;
+        let next_page = next.and_then(galaxy::the_next_page_of);
+        page = match next_page {
+            // The page the upstream names has to continue the one the
+            // group read: a page that overlaps it repeats entries, and a
+            // page that starts after it loses them.
+            Some(next) if next.offset != served_end => {
+                return Err(the_broken_pagination());
+            }
+            Some(next) => next,
+            None => galaxy::Page {
+                limit: page.limit,
+                offset: served_end,
+            },
         };
+        named = next_page.is_some();
     }
     if more {
         // The listing of the member is longer than what this group reads:
@@ -1147,11 +1185,13 @@ async fn the_upstream_versions(
         // not the whole one.
         return Err(the_truncated_listing());
     }
-    // What the group read and what the upstream declares have to be the
-    // same listing: a count that does not square with the pages read is
-    // not a description of this listing.
+    // What the group read cannot be less than what the upstream
+    // declares: an upstream that announces more versions than it serves
+    // describes a listing that this group did not read whole. The other
+    // way round is not a contradiction: the count of a page is the size
+    // of the window it serves.
     if let Some(count) = declared
-        && read != count
+        && read < count
     {
         return Err(the_truncated_listing());
     }
@@ -1172,6 +1212,32 @@ fn the_truncated_listing() -> Failure {
         StatusCode::BAD_GATEWAY,
         "invalid",
         "the upstream declares a listing that this group cannot read whole",
+    )
+}
+
+/// The answer of a listing that this group cannot prove whole.
+///
+/// An upstream that says nothing about how many versions there are and
+/// names no page after the one it serves leaves the group without any
+/// evidence that the listing ends there.
+fn the_unproven_listing() -> Failure {
+    Failure::the_failure(
+        StatusCode::BAD_GATEWAY,
+        "invalid",
+        "the upstream does not say whether the listing ends at the page it served",
+    )
+}
+
+/// The answer of a listing whose pages do not line up.
+///
+/// The page the upstream names has to continue the one the group read: a
+/// page that overlaps it repeats entries, and a page that starts after
+/// it loses them.
+fn the_broken_pagination() -> Failure {
+    Failure::the_failure(
+        StatusCode::BAD_GATEWAY,
+        "invalid",
+        "the upstream names a page that does not continue the listing this group read",
     )
 }
 

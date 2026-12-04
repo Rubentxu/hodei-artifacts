@@ -665,6 +665,40 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
                 client: "http",
                 modality: "group",
             },
+            // The count that the upstream declares and the entries it
+            // served have to be the same listing: the case drives the
+            // wire of the dialect.
+            ConformanceCase {
+                suite: "hsp376_galaxy_group",
+                case: "the_group_refuses_a_listing_whose_count_does_not_square_with_what_it_serves",
+                client: "http",
+                modality: "group",
+            },
+            // The listing of several pages is served under the two
+            // conventions of the count: the case drives the wire of the
+            // dialect.
+            ConformanceCase {
+                suite: "hsp376_galaxy_group",
+                case: "the_group_serves_a_listing_of_several_pages_under_both_count_conventions",
+                client: "http",
+                modality: "group",
+            },
+            // A listing without evidence that it ends is not served: the
+            // case drives the wire of the dialect.
+            ConformanceCase {
+                suite: "hsp376_galaxy_group",
+                case: "the_group_refuses_a_listing_without_evidence_that_it_ends",
+                client: "http",
+                modality: "group",
+            },
+            // The pages the group asks for do not overlap: the case
+            // drives the wire of the dialect.
+            ConformanceCase {
+                suite: "hsp376_galaxy_group",
+                case: "the_group_follows_the_page_that_the_upstream_names",
+                client: "http",
+                modality: "group",
+            },
         ],
         // The galaxy proxy is proven with the real client too: the suite
         // installs a collection through the proxy against an upstream that

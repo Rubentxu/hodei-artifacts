@@ -258,6 +258,23 @@ struct Version {
     signatures: Vec<String>,
 }
 
+/// How the upstream of the lab declares the count of its listing.
+///
+/// The dialect knows two conventions and the lab serves both: the count
+/// of the **total** of the collection (what a Galaxy server of the
+/// collections API v3 declares) and the count of the **window** the page
+/// serves (what this release serves). An upstream can also declare no
+/// count at all.
+#[derive(Clone, Copy, PartialEq)]
+enum TheCount {
+    /// The count is the total of the collection.
+    Total,
+    /// The count is the size of the window the page serves.
+    Window,
+    /// The upstream declares no count.
+    None,
+}
+
 /// A collection of the lab, as a Galaxy server declares it.
 struct Collection {
     /// The namespace.
@@ -266,10 +283,29 @@ struct Collection {
     name: String,
     /// The versions it holds.
     versions: Vec<Version>,
-    /// How many versions the server declares, when it declares more than
-    /// it serves: the listing is then longer than what a client reads in
-    /// one page.
+    /// How the upstream declares the count of the listing.
+    count: TheCount,
+    /// The count the upstream declares, when it declares one that does
+    /// not describe the collection it serves: an upstream that announces
+    /// more versions than it holds.
     declared_count: Option<usize>,
+    /// The page size the upstream paginates with, when it is not the one
+    /// the client asks for.
+    page_size: Option<usize>,
+    /// The size the upstream names in the page that follows, when it is
+    /// not the size of the window it serves: the pagination of the
+    /// upstream does not line up with what it serves.
+    named_size: Option<usize>,
+}
+
+/// The bytes of an artifact that the lab serves, when the test does not
+/// need a real collection: the listing of a collection does not read the
+/// bytes of its versions, and a test that only reads listings does not
+/// need the client that builds a collection.
+fn the_artifact_of_the_lab(root: &Path, name: &str) -> PathBuf {
+    let path = root.join(name);
+    std::fs::write(&path, b"the bytes of a collection of the lab").expect("the artifact");
+    path
 }
 
 /// The collection of the lab that holds one version of one artifact.
@@ -284,7 +320,10 @@ fn the_collection(namespace: &str, name: &str, artifact: &Path) -> Collection {
             bytes,
             signatures: Vec::new(),
         }],
+        count: TheCount::Total,
         declared_count: None,
+        page_size: None,
+        named_size: None,
     }
 }
 
@@ -297,6 +336,50 @@ impl Collection {
             bytes: std::fs::read(artifact).expect("the artifact bytes"),
             signatures: Vec::new(),
         });
+        self
+    }
+
+    /// Adds the versions the collection holds, with the bytes of the
+    /// first one: the listing of a collection does not read the bytes.
+    fn with_versions(mut self, count: usize) -> Self {
+        let bytes = self.versions[0].bytes.clone();
+        let digest = self.versions[0].digest.clone();
+        for index in 1..count {
+            self.versions.push(Version {
+                version: format!("1.{index}.0"),
+                bytes: bytes.clone(),
+                digest: digest.clone(),
+                signatures: Vec::new(),
+            });
+        }
+        self
+    }
+
+    /// The upstream declares the count as the size of the window it
+    /// serves, and not as the total of the collection.
+    fn with_window_count(mut self) -> Self {
+        self.count = TheCount::Window;
+        self
+    }
+
+    /// The upstream declares no count at all.
+    fn without_count(mut self) -> Self {
+        self.count = TheCount::None;
+        self
+    }
+
+    /// The upstream paginates with a page size of its own, and not with
+    /// the one the client asks for.
+    fn with_page_size(mut self, size: usize) -> Self {
+        self.page_size = Some(size);
+        self
+    }
+
+    /// The upstream names the page that follows with a size of its own,
+    /// and serves the window the client asks for: its pagination does
+    /// not line up with what it serves.
+    fn with_named_page_size(mut self, size: usize) -> Self {
+        self.named_size = Some(size);
         self
     }
 }
@@ -329,8 +412,36 @@ fn the_empty_collection(namespace: &str, name: &str, count: usize) -> Collection
         namespace: namespace.to_string(),
         name: name.to_string(),
         versions: Vec::new(),
+        count: TheCount::Total,
         declared_count: Some(count),
+        page_size: None,
+        named_size: None,
     }
+}
+
+/// The collection of the lab that holds many versions, so that its
+/// listing is more than one page.
+fn the_paged_collection(
+    namespace: &str,
+    name: &str,
+    artifact: &Path,
+    versions: usize,
+) -> Collection {
+    the_collection(namespace, name, artifact).with_versions(versions)
+}
+
+/// The collection of the lab whose listing says nothing about how many
+/// versions there are: the server declares no count and names no page
+/// after the one it serves.
+fn the_silent_collection(
+    namespace: &str,
+    name: &str,
+    artifact: &Path,
+    versions: usize,
+) -> Collection {
+    the_collection(namespace, name, artifact)
+        .with_versions(versions)
+        .without_count()
 }
 
 /// The collection of the lab that holds one version with a signature.
@@ -370,9 +481,6 @@ impl Upstream {
         let the_base = Arc::clone(&base);
         let port = start_server(move |request| {
             let (method, target) = request.split_once(' ').unwrap_or(("", ""));
-            // The path of the dialect ends with a slash, and the segments
-            // of the grammar do not carry it.
-            let path = target.split('?').next().unwrap_or(target).trim_matches('/');
             if !*is_alive.lock().expect("the alive flag") {
                 return b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
             }
@@ -381,7 +489,7 @@ impl Upstream {
                     .to_vec();
             }
             let base = the_base.lock().expect("the base").clone();
-            the_answer(method, path, &base, &collections)
+            the_answer(method, target, &base, &collections)
         });
         *base.lock().expect("the base") = format!("http://127.0.0.1:{port}");
         Upstream {
@@ -466,7 +574,10 @@ fn bytes_answer(status: u16, bytes: &[u8]) -> Vec<u8> {
 }
 
 /// The answer of the lab to what the client asked.
-fn the_answer(method: &str, path: &str, base: &str, collections: &[Collection]) -> Vec<u8> {
+fn the_answer(method: &str, target: &str, base: &str, collections: &[Collection]) -> Vec<u8> {
+    // The path of the dialect ends with a slash, and the segments of the
+    // grammar do not carry it. The query says the page that is asked for.
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     let not_found =
         || b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec();
@@ -494,8 +605,15 @@ fn the_answer(method: &str, path: &str, base: &str, collections: &[Collection]) 
             let Some(collection) = the_one(collections, namespace, name) else {
                 return not_found();
             };
-            let data: Vec<serde_json::Value> = collection
-                .versions
+            // The upstream serves **the window it is asked for**: the page
+            // it names is the page it serves, and its pagination says
+            // which pages are left.
+            let (limit, offset) = the_page_of(query);
+            let size = collection.page_size.unwrap_or(limit);
+            let total = collection.versions.len();
+            let start = offset.min(total);
+            let end = (offset + size).min(total);
+            let data: Vec<serde_json::Value> = collection.versions[start..end]
                 .iter()
                 .map(|version| {
                     serde_json::json!({
@@ -508,13 +626,28 @@ fn the_answer(method: &str, path: &str, base: &str, collections: &[Collection]) 
                     })
                 })
                 .collect();
+            let count = match collection.count {
+                TheCount::Total => Some(collection.declared_count.unwrap_or(total)),
+                TheCount::Window => Some(collection.declared_count.unwrap_or(data.len())),
+                TheCount::None => None,
+            };
+            let mut meta = serde_json::Map::new();
+            if let Some(count) = count {
+                meta.insert("count".to_string(), serde_json::Value::from(count));
+            }
+            let next = if end < total {
+                // The page that follows is the one the upstream names:
+                // with a size of its own when it has one.
+                let named = collection.named_size.unwrap_or(size);
+                serde_json::Value::from(format!("?limit={named}&offset={}", offset + named))
+            } else {
+                serde_json::Value::Null
+            };
             json_answer(
                 200,
                 &serde_json::json!({
-                    "meta": {
-                        "count": collection.declared_count.unwrap_or(data.len()),
-                    },
-                    "links": { "next": serde_json::Value::Null },
+                    "meta": serde_json::Value::Object(meta),
+                    "links": { "next": next },
                     "data": data,
                 }),
             )
@@ -602,6 +735,30 @@ fn the_answer(method: &str, path: &str, base: &str, collections: &[Collection]) 
     }
 }
 
+/// The page the client asks for, as the upstream reads it.
+///
+/// The size of the page is the one of the client, and the offset is
+/// where the page starts: the upstream serves that window and not
+/// another one.
+fn the_page_of(query: &str) -> (usize, usize) {
+    let mut limit = 100usize;
+    let mut offset = 0usize;
+    for pair in query.split('&') {
+        let Some((name, value)) = pair.split_once('=') else {
+            continue;
+        };
+        let Ok(number) = value.parse::<usize>() else {
+            continue;
+        };
+        match name {
+            "limit" => limit = number.clamp(1, 100),
+            "offset" => offset = number,
+            _ => {}
+        }
+    }
+    (limit, offset)
+}
+
 /// The collection of the lab with that namespace and name.
 fn the_one<'a>(
     collections: &'a [Collection],
@@ -654,6 +811,30 @@ impl Answer {
             .find(|(header, _)| header == name)
             .map(|(_, value)| value.as_str())
     }
+}
+
+/// The document of a listing, as the group serves it.
+fn page_document(answer: &Answer) -> serde_json::Value {
+    serde_json::from_str(&answer.body).expect("the listing is a document")
+}
+
+/// The versions of a listing, with their date, in the order the listing
+/// declares them.
+///
+/// The entries of a listing carry the version and its date and nothing
+/// else, and the order of the listing is part of what it says.
+fn the_entries_of(answer: &Answer) -> Vec<(String, String)> {
+    page_document(answer)["data"]
+        .as_array()
+        .expect("the entries of the listing")
+        .iter()
+        .map(|entry| {
+            (
+                entry["version"].as_str().expect("the version").to_string(),
+                entry["created_at"].as_str().expect("the date").to_string(),
+            )
+        })
+        .collect()
 }
 
 /// A raw request against the galaxy surface.
@@ -890,13 +1071,18 @@ fn the_galaxy_client_installs_an_own_collection_and_a_dependency_through_the_gro
         "the listing is served: {}",
         listing.body
     );
-    assert!(
-        listing.body.contains("1.0.0"),
-        "the listing holds the version of the proxy member: {}",
+    // The entries of a listing carry the version and its date, and the
+    // order of the listing is part of what it says: the newest first.
+    assert_eq!(
+        the_entries_of(&listing),
+        vec![
+            ("1.1.0".to_string(), "2024-01-02T00:00:00Z".to_string()),
+            ("1.0.0".to_string(), "2024-01-02T00:00:00Z".to_string()),
+        ],
+        "the listing holds the versions of the proxy member, newest first: {}",
         listing.body
     );
-    let document: serde_json::Value =
-        serde_json::from_str(&listing.body).expect("the listing is a document");
+    let document = page_document(&listing);
     let href = document["data"][0]["href"]
         .as_str()
         .expect("the href of the entry");
@@ -1216,19 +1402,15 @@ fn the_group_refuses_a_collision_and_does_not_fall_back_to_another_member() {
 /// cannot read whole is not served: the client would resolve against a
 /// set of versions that is not the upstream's, and the resolution would
 /// depend on how far the reading got.
+///
+/// The case drives the wire of the dialect and does not need the client.
 #[test]
 fn the_group_refuses_a_listing_that_it_cannot_read_whole() {
-    require_galaxy();
     let deployment = Deployment::new();
     let root = deployment.directory.path().to_path_buf();
     let token = support::token(FIRST_ACCOUNT, "alice");
 
-    let author = Client::new(&root, "author");
-    let artifact = author.build(
-        &the_collection_source(&root, "long", "demo", "1.0.0", ""),
-        &root.join("dist"),
-        "long-demo-1.0.0.tar.gz",
-    );
+    let artifact = the_artifact_of_the_lab(&root, "long-demo.tar.gz");
 
     // The upstream declares two hundred and fifty versions and serves
     // one in every page: the listing is longer than what the group
@@ -1273,22 +1455,19 @@ fn the_group_refuses_a_listing_that_it_cannot_read_whole() {
 /// be the same listing.
 ///
 /// The group reads the listing of a member whole, and what it reads is
-/// contrasted with what the upstream announces: a count that does not
-/// square with the entries that were served is not the description of that
-/// listing, and a listing that the group cannot read whole is not served.
+/// contrasted with what the upstream announces: an upstream that
+/// announces **more** versions than it serves describes a listing that
+/// this group did not read whole, and a listing that the group cannot
+/// read whole is not served.
+///
+/// The case drives the wire of the dialect and does not need the client.
 #[test]
 fn the_group_refuses_a_listing_whose_count_does_not_square_with_what_it_serves() {
-    require_galaxy();
     let deployment = Deployment::new();
     let root = deployment.directory.path().to_path_buf();
     let token = support::token(FIRST_ACCOUNT, "alice");
 
-    let author = Client::new(&root, "author");
-    let artifact = author.build(
-        &the_collection_source(&root, "incoherent", "demo", "1.0.0", ""),
-        &root.join("dist"),
-        "incoherent-demo-1.0.0.tar.gz",
-    );
+    let artifact = the_artifact_of_the_lab(&root, "incoherent-demo.tar.gz");
 
     // The upstream declares three versions and serves two, and the other
     // collection announces three versions and serves an empty page.
@@ -1347,4 +1526,298 @@ fn the_group_refuses_a_listing_whose_count_does_not_square_with_what_it_serves()
 
     support::stop(&mut service);
     println!("HSP-376 the listing whose count does not square is not served");
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: the count of the upstream means two things, and the listing is
+// served under both
+// ---------------------------------------------------------------------------
+
+/// The count that an upstream declares means two things in the dialect:
+/// the **total** of the collection (what a Galaxy server of the
+/// collections API v3 declares) and the **size of the window** the page
+/// serves (what this release serves).
+///
+/// The group reads the listing of a member whole under both
+/// conventions, and it refuses it only when the upstream announces
+/// **more** versions than the group read: a count that is smaller than
+/// what was read is the window of a page and not a contradiction.
+#[test]
+fn the_group_serves_a_listing_of_several_pages_under_both_count_conventions() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    let artifact = the_artifact_of_the_lab(&root, "paged-demo.tar.gz");
+
+    // The upstream holds a hundred and fifty versions, and the listing is
+    // two pages with the size the group asks for. One collection declares
+    // the total of the collection and the other the size of the window
+    // it serves: the two conventions of the count.
+    let upstream = Upstream::start(vec![
+        the_paged_collection("total", "demo", &artifact, 150),
+        the_paged_collection("window", "demo", &artifact, 150).with_window_count(),
+    ]);
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "galaxy-upstream",
+        "format": "galaxy",
+        "proxy": a_proxy(upstream.port),
+    })]);
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": "galaxy-all",
+        "members": ["galaxy-upstream"],
+        "format": "galaxy",
+    })]);
+
+    let allowed = allowed_hosts(upstream.port);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    for namespace in ["total", "window"] {
+        // The first page of the listing: the group serves the window it
+        // composes, and the link that follows is the group's.
+        let page = request(
+            port,
+            "GET",
+            &format!("/galaxy/galaxy-all/api/v3/collections/{namespace}/demo/versions/"),
+            &token,
+        );
+        assert_eq!(
+            page.status, 200,
+            "the listing of {namespace} is served under its count convention: {}",
+            page.body
+        );
+        let entries = the_entries_of(&page);
+        assert_eq!(
+            entries.len(),
+            100,
+            "the first page of {namespace} holds the window the group asks for: {}",
+            page.body
+        );
+        let next = page_document(&page)["links"]["next"]
+            .as_str()
+            .expect("the link that follows")
+            .to_string();
+        assert!(
+            next.starts_with(&format!(
+                "/galaxy/galaxy-all/api/v3/collections/{namespace}/demo/versions/"
+            )),
+            "the link that follows is the group's: {next}"
+        );
+
+        // The second page: the upstream declared a hundred and fifty
+        // versions and the group read all of them.
+        let second = request(port, "GET", &next, &token);
+        assert_eq!(
+            second.status, 200,
+            "the second page of {namespace} is served: {}",
+            second.body
+        );
+        let entries = the_entries_of(&second);
+        assert_eq!(
+            entries.len(),
+            50,
+            "the second page of {namespace} holds what was left: {}",
+            second.body
+        );
+        assert!(
+            page_document(&second)["links"]["next"].is_null(),
+            "the last page of {namespace} names no page after it: {}",
+            second.body
+        );
+    }
+
+    support::stop(&mut service);
+    println!("HSP-376 the listing of several pages is served under both count conventions");
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: a listing without evidence that it ends is not served
+// ---------------------------------------------------------------------------
+
+/// An upstream that says nothing about how many versions there are, and
+/// names no page after the one it serves, leaves the group without any
+/// evidence that the listing ends there.
+///
+/// A page that is **full** is not the end of a listing: the group cannot
+/// know that there are no more, and a listing it cannot prove whole is
+/// not served. A page that is **short** is the last one by the convention
+/// of the pagination, and it is served.
+#[test]
+fn the_group_refuses_a_listing_without_evidence_that_it_ends() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    let artifact = the_artifact_of_the_lab(&root, "silent-demo.tar.gz");
+
+    // The upstream declares no count and names no page: the first
+    // collection fills the page the group asks for and the second one
+    // does not.
+    let upstream = Upstream::start(vec![
+        the_silent_collection("silent", "demo", &artifact, 100),
+        the_silent_collection("short", "demo", &artifact, 2),
+    ]);
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "galaxy-upstream",
+        "format": "galaxy",
+        "proxy": a_proxy(upstream.port),
+    })]);
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": "galaxy-all",
+        "members": ["galaxy-upstream"],
+        "format": "galaxy",
+    })]);
+
+    let allowed = allowed_hosts(upstream.port);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    // The page is full and the upstream says nothing: the group cannot
+    // know that there are no more versions, and it does not serve a
+    // listing it cannot prove whole.
+    let silent = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/silent/demo/versions/",
+        &token,
+    );
+    assert_eq!(
+        silent.status, 502,
+        "the group does not serve a listing it cannot prove whole: {}",
+        silent.body
+    );
+    assert!(
+        silent
+            .body
+            .contains("does not say whether the listing ends"),
+        "the answer says why the listing was refused: {}",
+        silent.body
+    );
+
+    // The page is short: it is the last one by the convention of the
+    // pagination, and the listing is served.
+    let short = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/short/demo/versions/",
+        &token,
+    );
+    assert_eq!(
+        short.status, 200,
+        "the group serves a listing whose last page is short: {}",
+        short.body
+    );
+    assert_eq!(
+        the_entries_of(&short).len(),
+        2,
+        "the listing holds the versions the short page carried: {}",
+        short.body
+    );
+
+    support::stop(&mut service);
+    println!("HSP-376 the listing without evidence that it ends is not served");
+}
+
+// ---------------------------------------------------------------------------
+// AC#2: the pages the group asks for do not overlap
+// ---------------------------------------------------------------------------
+
+/// The pagination is the upstream's: the group asks for the page the
+/// upstream names, with its size and its offset, so that the windows it
+/// asks for never overlap and never leave a hole.
+///
+/// An upstream whose pagination does not line up with what it serves is
+/// an upstream the group cannot read whole, and the group says so.
+#[test]
+fn the_group_follows_the_page_that_the_upstream_names() {
+    let deployment = Deployment::new();
+    let root = deployment.directory.path().to_path_buf();
+    let token = support::token(FIRST_ACCOUNT, "alice");
+
+    let artifact = the_artifact_of_the_lab(&root, "paging-demo.tar.gz");
+
+    // The upstream paginates with pages of ten versions and names the
+    // page that follows with that size: "?limit=10&offset=10". The third
+    // collection names a page that does not continue the one it served.
+    let upstream = Upstream::start(vec![
+        the_paged_collection("paged", "demo", &artifact, 25).with_page_size(10),
+        the_paged_collection("window", "demo", &artifact, 25)
+            .with_page_size(10)
+            .with_window_count(),
+        the_paged_collection("broken", "demo", &artifact, 150).with_named_page_size(10),
+    ]);
+    deployment.seed_repositories(&[serde_json::json!({
+        "key": "galaxy-upstream",
+        "format": "galaxy",
+        "proxy": a_proxy(upstream.port),
+    })]);
+    deployment.seed_groups_raw(&[serde_json::json!({
+        "key": "galaxy-all",
+        "members": ["galaxy-upstream"],
+        "format": "galaxy",
+    })]);
+
+    let allowed = allowed_hosts(upstream.port);
+    let mut service = deployment.start(&[("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str())]);
+    let port = service.port;
+
+    for namespace in ["paged", "window"] {
+        // The group followed the pages the upstream named, with the size
+        // it named: every version is served, and none twice.
+        let listing = request(
+            port,
+            "GET",
+            &format!("/galaxy/galaxy-all/api/v3/collections/{namespace}/demo/versions/"),
+            &token,
+        );
+        assert_eq!(
+            listing.status, 200,
+            "the listing the upstream paginates is served: {}",
+            listing.body
+        );
+        let entries = the_entries_of(&listing);
+        assert_eq!(
+            entries.len(),
+            25,
+            "the group read every page of the listing: {}",
+            listing.body
+        );
+        let mut versions: Vec<&str> = entries
+            .iter()
+            .map(|(version, _)| version.as_str())
+            .collect();
+        versions.sort_unstable();
+        versions.dedup();
+        assert_eq!(
+            versions.len(),
+            25,
+            "the windows the group asked for do not overlap: {}",
+            listing.body
+        );
+    }
+
+    // The upstream names a page that does not continue the one it served:
+    // the group refuses the listing instead of reading it twice.
+    let broken = request(
+        port,
+        "GET",
+        "/galaxy/galaxy-all/api/v3/collections/broken/demo/versions/",
+        &token,
+    );
+    assert_eq!(
+        broken.status, 502,
+        "the group does not read a listing whose pages do not line up: {}",
+        broken.body
+    );
+    assert!(
+        broken
+            .body
+            .contains("does not continue the listing this group read"),
+        "the answer says that the pages do not line up: {}",
+        broken.body
+    );
+
+    support::stop(&mut service);
+    println!("HSP-376 the pages the group asks for do not overlap");
 }
