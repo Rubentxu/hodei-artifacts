@@ -455,6 +455,12 @@ pub struct ListQuery {
     /// The moment the records are filtered from.
     pub updated_since: Option<DateTime<Utc>>,
     /// Whether the deleted records are in the answer.
+    ///
+    /// The registry does not delete: a descriptor that is published is
+    /// published for good, and the raw surface cannot delete it either
+    /// because the repository of the descriptors is reserved. The flag
+    /// is parsed so that a client of the contract that sends it is not
+    /// refused, and it does not change the answer.
     pub include_deleted: bool,
 }
 

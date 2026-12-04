@@ -9,8 +9,9 @@
 //!   written for the contract finds here what it expects. It is
 //!   authenticated, because a private registry that lists the descriptors
 //!   of every account to everybody is not a private registry.
-//! - The **publication** is administrative: `PUT /v0.1/servers/{name}/versions/{version}`
-//!   is behind the administrative gate, and Cedar decides it. There is no
+//! - The **publication** is administrative: `PUT
+//!   /api/v1/mcp/servers/{name}/versions/{version}` is behind the
+//!   administrative gate, and Cedar decides it. There is no
 //!   OAuth of GitHub here and no identity of the public registry: the
 //!   namespace of an account belongs to that account, and the publication
 //!   is an act of the administration of the deployment.
@@ -748,7 +749,7 @@ async fn the_body(request: axum::extract::Request<Body>) -> Result<Value, Failur
 // The administrative publication
 // ---------------------------------------------------------------------------
 
-/// `PUT /v0.1/servers/{name}/versions/{version}`
+/// `PUT /api/v1/mcp/servers/{name}/versions/{version}`
 ///
 /// The publication of one version of one server.
 ///

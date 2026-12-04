@@ -401,9 +401,7 @@ fn check_packages(packages: &Value, issues: &mut Vec<Issue>) {
                     &schema::field(&path, "identifier"),
                     issues,
                 ),
-                Some(registry_type)
-                    if !super::the_identifier_is_sane(registry_type, found) =>
-                {
+                Some(registry_type) if !super::the_identifier_is_sane(registry_type, found) => {
                     issues.push(Issue::linter(
                         &schema::field(&path, "identifier"),
                         format!(

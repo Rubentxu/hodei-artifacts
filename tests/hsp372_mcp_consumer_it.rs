@@ -27,6 +27,7 @@ mod support;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use hodei_catalog::CatalogReader;
 use sha2::{Digest, Sha256};
 use support::{Curl, Deployment, FIRST_ACCOUNT};
 
@@ -98,6 +99,24 @@ fn sha256_of(bytes: &[u8]) -> String {
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect()
+}
+
+/// The files that a directory holds, at any depth.
+fn stored_files(path: &Path) -> usize {
+    std::fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    if entry.path().is_dir() {
+                        stored_files(&entry.path())
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
 /// A package of npm, ready to be published.
@@ -185,6 +204,88 @@ fn a_real_consumer_discovers_a_server_and_installs_its_package() {
 
     let root = deployment.directory.path();
     std::fs::create_dir_all(root.join("home")).expect("the home of the client");
+
+    // A document that does not fit the closed profile leaves no trace in
+    // the **real** graph and in the **real** content store: no
+    // repository of the registry of the account, no asset, no byte.
+    let bytes_before = stored_files(Path::new(&deployment.cas));
+    let outside = root.join("outside.json");
+    std::fs::write(
+        &outside,
+        serde_json::json!({
+            "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+            "name": "acme/outside",
+            "description": "MCP server acme/outside, published in this registry.",
+            "version": "1.0.0",
+            "remotes": [{
+                "type": "streamable-http",
+                "url": "https://weather.example.com/mcp",
+                "headers": [{ "name": "Authorization", "value": "Bearer hunter2-secret" }]
+            }]
+        })
+        .to_string(),
+    )
+    .expect("the document is written");
+    let answer = Curl::call(
+        port,
+        "PUT",
+        "/api/v1/mcp/servers/acme%2Foutside/versions/1.0.0",
+        &token,
+        Some(&outside),
+        Some("application/json"),
+        Some(&root.join("outside-answer.json")),
+    )
+    .run();
+    assert_eq!(
+        answer.status,
+        422,
+        "the document outside the closed profile is refused: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+
+    // The graph has no row of the registry of the account.
+    let tenant = deployment
+        .graph
+        .as_ref()
+        .expect("the harness runs on the graph profile");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("the runtime");
+    let catalog = runtime.block_on(async { tenant.catalog_store().await });
+    assert!(
+        matches!(
+            runtime.block_on(catalog.repository(FIRST_ACCOUNT, "mcp-registry")),
+            Err(hodei_catalog::CatalogError::Missing { .. })
+        ),
+        "the registry of the account was not created in the graph"
+    );
+
+    // And the content store has no byte that came from the refusal.
+    assert_eq!(
+        stored_files(Path::new(&deployment.cas)),
+        bytes_before,
+        "the refused publication wrote no byte"
+    );
+
+    // And the listing is empty: nothing of the refusal is served.
+    let answer = Curl::call(
+        port,
+        "GET",
+        "/v0.1/servers",
+        &token,
+        None,
+        None,
+        Some(&root.join("listing.json")),
+    )
+    .run();
+    assert_eq!(answer.status, 200, "the listing answers");
+    let listing: serde_json::Value =
+        serde_json::from_slice(&answer.body).expect("the listing is a document");
+    assert_eq!(
+        listing["metadata"]["count"], 0,
+        "the listing is empty: {listing}"
+    );
 
     // The package is published with the real client.
     let package_dir = root.join("package");

@@ -57,3 +57,11 @@ InvestigationError: { $ref: './investigation.yaml#/InvestigationError' }
 FreshnessRequest: { $ref: './investigation.yaml#/FreshnessRequest' }
 FreshnessResponse: { $ref: './investigation.yaml#/FreshnessResponse' }
 InvestigationChangedReference: { $ref: './investigation.yaml#/InvestigationChangedReference' }
+McpServerList: { $ref: './mcp.yaml#/McpServerList' }
+McpServerDetail: { $ref: './mcp.yaml#/McpServerDetail' }
+McpPackage: { $ref: './mcp.yaml#/McpPackage' }
+McpRemote: { $ref: './mcp.yaml#/McpRemote' }
+McpValidationResult: { $ref: './mcp.yaml#/McpValidationResult' }
+McpValidationIssue: { $ref: './mcp.yaml#/McpValidationIssue' }
+McpPing: { $ref: './mcp.yaml#/McpPing' }
+McpVersion: { $ref: './mcp.yaml#/McpVersion' }

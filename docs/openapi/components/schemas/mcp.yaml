@@ -1,0 +1,231 @@
+# Los esquemas del subregistro de descriptores MCP.
+#
+# El dialecto es el del contrato de lectura MCP Registry v0.1: las
+# respuestas se llaman como las llama el upstream, con el descriptor
+# dentro de `server` y los metadatos del registro dentro de `_meta`.
+#
+# Lo que el contrato no dice y aquí se declara: la superficie es
+# **privada**, así que las lecturas exigen credencial, y el documento
+# que se sirve es el que compone el registro a partir de su perfil
+# cerrado (ver `docs/community/mcp-registry.md`).
+McpServerList:
+  type: object
+  description: La página de descriptores de la cuenta.
+  required: [servers, metadata]
+  properties:
+    servers:
+      type: array
+      description: Los descriptores de la página.
+      items: { $ref: '#/McpServerDetail' }
+    metadata:
+      type: object
+      description: Lo que la página dice de sí misma.
+      required: [count]
+      properties:
+        count:
+          type: integer
+          description: Cuántos descriptores trae la página.
+          example: 1
+        nextCursor:
+          type: string
+          description: El cursor de la página siguiente, si la hay.
+          example: 'acme/weather:1.0.0'
+McpServerDetail:
+  type: object
+  description: Un descriptor con los metadatos del registro.
+  required: [server]
+  properties:
+    server:
+      type: object
+      description: >
+        El documento `server.json` del contrato v0.1, tal y como lo
+        compone el registro. En este registro el perfil de publicación
+        es cerrado: el documento lleva el nombre, la versión, la
+        descripción que compone el registro, la dirección del proyecto
+        si la hay, y las ranuras de referencia (los paquetes y los
+        remotos).
+      properties:
+        $schema:
+          type: string
+          description: El esquema del contrato con el que se valida.
+          example: 'https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json'
+        name:
+          type: string
+          description: "El nombre del servidor: un namespace y un nombre."
+          example: 'acme/weather'
+        version:
+          type: string
+          description: La versión del servidor; una versión, no un rango.
+          example: '1.0.0'
+        description:
+          type: string
+          description: La descripción, que compone el registro.
+          example: 'MCP server acme/weather, published in this registry.'
+        websiteUrl:
+          type: string
+          description: La dirección del proyecto, si la hay.
+          example: 'https://weather.example.com'
+        packages:
+          type: array
+          description: Los paquetes desde los que se puede instalar el servidor.
+          items: { $ref: '#/McpPackage' }
+        remotes:
+          type: array
+          description: Los remotos que sirve el servidor.
+          items: { $ref: '#/McpRemote' }
+    _meta:
+      type: object
+      description: Los metadatos del registro, con la clave del upstream.
+      properties:
+        'io.modelcontextprotocol.registry/official':
+          type: object
+          description: El estado del descriptor en el registro.
+          properties:
+            status:
+              type: string
+              enum: [active]
+              description: El estado del descriptor.
+            statusChangedAt:
+              type: string
+              format: date-time
+              description: Cuándo cambió el estado.
+            publishedAt:
+              type: string
+              format: date-time
+              description: Cuándo se publicó.
+            updatedAt:
+              type: string
+              format: date-time
+              description: Cuándo se movió por última vez.
+            isLatest:
+              type: boolean
+              description: Si es la última versión publicada del servidor.
+McpPackage:
+  type: object
+  description: Un paquete al que apunta el descriptor.
+  required: [registryType, identifier]
+  properties:
+    registryType:
+      type: string
+      description: El tipo de registro del que viene el paquete.
+      enum: [npm, pypi, cargo, nuget, oci, mcpb]
+      example: npm
+    identifier:
+      type: string
+      description: El nombre del paquete, o la dirección del bundle.
+      example: 'weather-mcp'
+    version:
+      type: string
+      description: La versión exacta del paquete.
+      example: '1.0.0'
+    fileSha256:
+      type: string
+      description: El SHA-256 del fichero del paquete.
+      example: '4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c'
+    registryBaseUrl:
+      type: string
+      description: La dirección del registro del que viene el paquete.
+      example: 'https://artifacts.example.com/npm/libs'
+    transport:
+      type: object
+      description: El transporte con el que se habla con el paquete.
+      properties:
+        type:
+          type: string
+          enum: [stdio]
+          description: El transporte, que en este perfil es siempre `stdio`.
+McpRemote:
+  type: object
+  description: Un remoto que sirve el servidor.
+  required: [type, url]
+  properties:
+    type:
+      type: string
+      description: El transporte del remoto.
+      enum: [streamable-http, sse]
+      example: streamable-http
+    url:
+      type: string
+      description: La dirección del remoto.
+      example: 'https://weather.example.com/mcp'
+McpValidationResult:
+  type: object
+  description: >
+    El veredicto de la validación. Son **dos** veredictos porque son dos
+    preguntas: `valid` dice si el documento es un `server.json` del
+    contrato (la semántica del contrato) y `publishable` si este
+    registro lo publicaría (el perfil cerrado, que es más estricto).
+  required: [valid, issues, publishable, profile_issues]
+  properties:
+    valid:
+      type: boolean
+      description: Si el documento es un `server.json` del contrato.
+      example: true
+    issues:
+      type: array
+      description: Los problemas del contrato.
+      items: { $ref: '#/McpValidationIssue' }
+    publishable:
+      type: boolean
+      description: Si este registro lo publicaría.
+      example: false
+    profile_issues:
+      type: array
+      description: Los problemas del perfil cerrado de este registro.
+      items: { $ref: '#/McpValidationIssue' }
+McpValidationIssue:
+  type: object
+  description: >
+    Un problema de un documento, con la forma del upstream: el tipo, el
+    camino, el mensaje, la gravedad y la regla que lo rechazó.
+  required: [type, path, message, severity, reference]
+  properties:
+    type:
+      type: string
+      description: >
+        La clase del problema: `schema` (el esquema del contrato),
+        `semantic` (el significado: un rango, la palabra reservada) o
+        `linter` (las reglas de este registro).
+      enum: [json, schema, semantic, linter]
+      example: semantic
+    path:
+      type: string
+      description: El camino del valor, como lo escribe el upstream.
+      example: 'packages[0].transport.url'
+    message:
+      type: string
+      description: Qué está mal, en palabras.
+      example: 'the version must be a specific version, not a range'
+    severity:
+      type: string
+      description: La gravedad del problema.
+      enum: [error, warning, info]
+      example: error
+    reference:
+      type: string
+      description: La regla que lo rechazó.
+      example: 'version-looks-like-range'
+McpPing:
+  type: object
+  description: La respuesta del latido del registro.
+  properties:
+    pong:
+      type: boolean
+      description: Siempre `true` cuando el registro contesta.
+      example: true
+McpVersion:
+  type: object
+  description: La versión del registro.
+  properties:
+    version:
+      type: string
+      description: La versión de esta construcción.
+      example: '0.2.0'
+    git_commit:
+      type: string
+      description: El commit de la construcción, o `unknown` si no lo lleva.
+      example: 'unknown'
+    build_time:
+      type: string
+      description: La hora de la construcción, o `unknown` si no la lleva.
+      example: 'unknown'

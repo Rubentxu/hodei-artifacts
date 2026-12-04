@@ -640,6 +640,17 @@ pub async fn delete(
     let headers = the_compatible_headers(&headers);
     let context = the_context(&state, &headers).await?;
     let target = the_target(&uri)?;
+    // The registry of the descriptors is reserved, and it is reserved
+    // for writing **and** for deleting: a descriptor that is published
+    // is published for good, and the registry does not delete. The
+    // refusal is the same one the publication gets.
+    if target.repository == mcp::REGISTRY_REPOSITORY_KEY {
+        return Err(RawApiError::ReservedNamespace(
+            "the registry of the descriptors is reserved: it is written by the \
+             publication of the descriptors and not by the raw surface"
+                .to_string(),
+        ));
+    }
     let repository = the_repository(&state, &context, &target.repository).await?;
     let action = crate::actions::delete_asset();
     let resource = format!("{}/{}", target.repository, target.asset_path);

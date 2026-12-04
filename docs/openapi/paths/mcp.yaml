@@ -1,0 +1,195 @@
+# El subregistro de descriptores MCP: la superficie de lectura.
+#
+# Son las rutas del contrato de lectura MCP Registry v0.1, con el
+# dialecto del upstream: los caminos, los filtros, el cursor y la forma
+# de las respuestas son los del contrato, para que un cliente escrito
+# para el contrato encuentre aquí lo que espera.
+#
+# Lo que el contrato y esta superficie **no** comparten, y que se
+# declara aquí y en `docs/community/mcp-registry.md`:
+#
+# - el registro es **privado**: las lecturas exigen credencial, y la
+#   validación también (el upstream la expone sin autenticación, así que
+#   `mcp-publisher validate` no puede usar esta ruta tal cual);
+# - la publicación es **administrativa** (Cedar) y no está en este
+#   contrato público: los caminos de publicación son
+#   `/api/v1/mcp/servers/{name}/versions/{version}`;
+# - el perfil de publicación es **cerrado**: lo que se publica es lo que
+#   compone el registro, y no se aceptan las propiedades del contrato
+#   que son texto libre del publicador.
+mcpPing:
+  get:
+    tags: [mcp]
+    operationId: mcpPing
+    summary: El latido del registro de descriptores
+    description: >
+      Dice que el registro contesta. No dice nada de la cuenta ni del
+      contenido, y no necesita credencial.
+    responses:
+      '200':
+        description: El registro contesta.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpPing' }
+mcpVersion:
+  get:
+    tags: [mcp]
+    operationId: mcpVersion
+    summary: La versión del registro de descriptores
+    description: >
+      La versión de esta construcción. La construcción no lleva el commit
+      del que se hizo, y el registro lo dice en vez de inventarlo.
+    responses:
+      '200':
+        description: La versión del registro.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpVersion' }
+mcpServers:
+  get:
+    tags: [mcp]
+    operationId: mcpListServers
+    summary: Los descriptores de la cuenta
+    description: >
+      La página de descriptores de la cuenta que pregunta, con los filtros
+      y el cursor del contrato v0.1. El namespace de un descriptor
+      pertenece a la cuenta que lo publica: no se ve lo de otra cuenta.
+
+      Las versiones se ordenan por el momento de la publicación, de la más
+      reciente a la más antigua.
+    parameters:
+      - name: cursor
+        in: query
+        required: false
+        description: El cursor de la página anterior.
+        schema: { type: string }
+        example: 'acme/weather:1.0.0'
+      - name: limit
+        in: query
+        required: false
+        description: Cuántos descriptores trae la página (1 a 100).
+        schema: { type: integer, minimum: 1, maximum: 100, default: 30 }
+      - name: search
+        in: query
+        required: false
+        description: El texto con el que se buscan los nombres (tres caracteres o más).
+        schema: { type: string, minLength: 3 }
+        example: weather
+      - name: version
+        in: query
+        required: false
+        description: "La versión por la que se filtra: una exacta o `latest`."
+        schema: { type: string }
+        example: latest
+      - name: updated_since
+        in: query
+        required: false
+        description: El momento (RFC 3339) desde el que se filtran los descriptores.
+        schema: { type: string, format: date-time }
+      - name: include_deleted
+        in: query
+        required: false
+        description: >
+          Lo declara el contrato, y aquí no hace nada: el registro no
+          borra, y la bandera no cambia la respuesta.
+        schema: { type: boolean }
+    responses:
+      '200':
+        description: La página de descriptores.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpServerList' }
+      '401': { $ref: '../components/responses.yaml#/Unauthorized' }
+      '403': { $ref: '../components/responses.yaml#/Forbidden' }
+    security:
+      - BearerAuth: []
+mcpServerVersions:
+  get:
+    tags: [mcp]
+    operationId: mcpListServerVersions
+    summary: Las versiones de un servidor
+    description: >
+      Las versiones publicadas del servidor, de la más reciente a la más
+      antigua. La versión `latest` de una respuesta de detalle es la que
+      se publicó por última vez.
+    parameters:
+      - name: serverName
+        in: path
+        required: true
+        description: "El nombre del servidor: un namespace y un nombre, con la barra codificada."
+        schema: { type: string }
+        example: 'acme%2Fweather'
+    responses:
+      '200':
+        description: Las versiones del servidor.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpServerList' }
+      '400': { $ref: '../components/responses.yaml#/BadRequest' }
+      '401': { $ref: '../components/responses.yaml#/Unauthorized' }
+      '403': { $ref: '../components/responses.yaml#/Forbidden' }
+    security:
+      - BearerAuth: []
+mcpServerVersion:
+  get:
+    tags: [mcp]
+    operationId: mcpGetServerVersion
+    summary: Una versión de un servidor
+    description: >
+      El descriptor de una versión del servidor. La versión `latest` es la
+      que se publicó por última vez.
+    parameters:
+      - name: serverName
+        in: path
+        required: true
+        description: "El nombre del servidor: un namespace y un nombre, con la barra codificada."
+        schema: { type: string }
+        example: 'acme%2Fweather'
+      - name: version
+        in: path
+        required: true
+        description: La versión del servidor, o `latest`.
+        schema: { type: string }
+        example: '1.0.0'
+    responses:
+      '200':
+        description: El descriptor de la versión.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpServerDetail' }
+      '400': { $ref: '../components/responses.yaml#/BadRequest' }
+      '401': { $ref: '../components/responses.yaml#/Unauthorized' }
+      '403': { $ref: '../components/responses.yaml#/Forbidden' }
+      '404': { $ref: '../components/responses.yaml#/NotFound' }
+    security:
+      - BearerAuth: []
+mcpValidate:
+  post:
+    tags: [mcp]
+    operationId: mcpValidateServer
+    summary: Validar un descriptor sin publicarlo
+    description: >
+      La validación de un documento que no se publica: nada se escribe.
+      Devuelve **dos** veredictos, porque son dos preguntas: `valid` dice
+      si el documento es un `server.json` del contrato v0.1 y
+      `publishable` si este registro lo publicaría, que es más estricto:
+      el perfil de publicación es cerrado.
+
+      A diferencia del upstream, esta ruta **exige credencial**: el
+      registro es privado. `mcp-publisher validate` no puede usarla tal
+      cual.
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema: { type: object }
+    responses:
+      '200':
+        description: Los dos veredictos.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpValidationResult' }
+      '400': { $ref: '../components/responses.yaml#/BadRequest' }
+      '401': { $ref: '../components/responses.yaml#/Unauthorized' }
+    security:
+      - BearerAuth: []
