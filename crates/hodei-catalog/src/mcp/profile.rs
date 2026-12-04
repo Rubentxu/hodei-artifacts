@@ -931,4 +931,83 @@ mod tests {
             );
         }
     }
+
+    /// The registry type is a controlled value: it is one of the
+    /// enumeration, written exactly as the enumeration writes it. A type
+    /// in capitals or padded would be stored and served as written, and
+    /// a client compares it as written.
+    #[test]
+    fn a_registry_type_that_is_not_written_exactly_is_refused() {
+        for registry_type in ["NPM", "Npm", "npm ", " npm"] {
+            let mut document = a_document_with_a_package();
+            document["packages"][0]["registryType"] = json!(registry_type);
+            let issues = check(&document);
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue.path == "packages[0].registryType"
+                        && issue.r#type == "linter"
+                        && issue.reference == PROFILE_REFERENCE),
+                "{registry_type:?} is reported: {issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_identifier_of_every_ecosystem_with_a_credential_in_it_is_refused() {
+        for (registry_type, identifier) in [
+            ("npm", "weather mcp"),
+            ("npm", "weather-mcp?token=hunter2-secret"),
+            ("pypi", "demo?token=hunter2-secret"),
+            ("cargo", "demo:hunter2-secret"),
+            ("nuget", "Demo.Token=hunter2-secret"),
+            ("oci", "registry:5000/image"),
+            ("oci", "image?token=hunter2-secret"),
+        ] {
+            let mut document = a_document_with_a_package();
+            document["packages"][0]["registryType"] = json!(registry_type);
+            document["packages"][0]["identifier"] = json!(identifier);
+            let issues = check(&document);
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue.path == "packages[0].identifier"),
+                "the identifier {identifier:?} of {registry_type} is reported: {issues:?}"
+            );
+        }
+    }
+
+    /// An image is the repository that holds it: its identifier is a key
+    /// of this deployment, and a key may carry capitals and underscores.
+    #[test]
+    fn an_image_is_named_after_its_repository() {
+        for identifier in ["private-image", "My_Image", "team.image"] {
+            let mut document = a_document_with_a_package();
+            document["packages"][0]["registryType"] = json!("oci");
+            document["packages"][0]["identifier"] = json!(identifier);
+            assert_eq!(
+                check(&document),
+                Vec::new(),
+                "{identifier} is a key of a repository"
+            );
+        }
+    }
+
+    /// A name that arrives padded is not stored padded: some grammars
+    /// read around the whitespace, and the profile does not.
+    #[test]
+    fn an_identifier_that_arrives_padded_is_refused() {
+        for (registry_type, identifier) in [("pypi", " demo"), ("oci", " image")] {
+            let mut document = a_document_with_a_package();
+            document["packages"][0]["registryType"] = json!(registry_type);
+            document["packages"][0]["identifier"] = json!(identifier);
+            let issues = check(&document);
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue.path == "packages[0].identifier"),
+                "the identifier {identifier:?} of {registry_type} is reported: {issues:?}"
+            );
+        }
+    }
 }

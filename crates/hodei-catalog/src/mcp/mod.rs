@@ -293,23 +293,49 @@ pub fn the_format_of(registry_type: &str) -> Option<RepositoryFormat> {
     }
 }
 
+/// The grammar of the key of a repository of this deployment.
+///
+/// A key is a **name**: it carries no slash, no escaping, no whitespace
+/// and no symbol that another system could read as a separator. It is the
+/// one grammar every surface of the deployment reads a repository key
+/// with, and it lives here so that there is one truth about it.
+pub fn repository_key_is_sane(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= 128
+        && key != "."
+        && key != ".."
+        && key.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
+        })
+}
+
 /// Whether an identifier is the identifier of a package of a registry.
 ///
 /// The identifier is a **reference slot**: it names a package that exists
 /// somewhere, and the name of a package has a grammar per ecosystem. The
-/// grammar is the one the deployment uses to publish and to resolve that
-/// ecosystem, so a package that is named the way this deployment would
-/// name it is accepted and anything else is refused.
+/// grammar is the one the deployment **itself** reads that name with when
+/// it resolves the package, so a package that is named the way this
+/// deployment would name it is accepted and anything else is refused:
+/// there is no second grammar that could disagree with the first.
+///
+/// - npm, PyPI, Cargo and NuGet name a package, and the grammar is the
+///   one of the ecosystem as the deployment reads it;
+/// - an image **is** the repository that holds it, so the identifier is
+///   the key of a repository of the account ([`repository_key_is_sane`]);
+/// - the MCPB bundle is not a name but an address. It is checked as an
+///   address by the profile, and this function says `false` for it.
 ///
 /// The rule is not there to be strict with the ecosystem: it is there
 /// because a name is a **name** and a free text is not. A credential
 /// written in this slot has characters that no name of any ecosystem
 /// admits, and it is refused before it is stored.
-///
-/// The MCPB bundle is not a name but an address, and it is checked as
-/// one; this function says `false` for it because the address has rules
-/// of its own.
 pub fn the_identifier_is_sane(registry_type: &str, identifier: &str) -> bool {
+    // A name is stored as it is read. Some grammars read around the
+    // whitespace (PyPI trims); the profile does not, because an identifier
+    // that arrives padded is stored padded and served padded.
+    if identifier.trim() != identifier || identifier.chars().any(char::is_control) {
+        return false;
+    }
     match registry_type.to_ascii_lowercase().as_str() {
         // The names that already exist are accepted as they are: a proxy
         // serves what the upstream published, and the upstream published
@@ -319,35 +345,9 @@ pub fn the_identifier_is_sane(registry_type: &str, identifier: &str) -> bool {
         "pypi" => crate::pypi::ProjectName::parse(identifier).is_ok(),
         "cargo" => crate::cargo::normalize(identifier).is_ok(),
         "nuget" => crate::nuget::valid_id(identifier).is_ok(),
-        "oci" => oci_name_is_sane(identifier),
+        "oci" => repository_key_is_sane(identifier),
         _ => false,
     }
-}
-
-/// The grammar of the name of an image.
-///
-/// It is the grammar of the distribution specification: components of
-/// lowercase alphanumerics separated by dots, dashes or underscores, that
-/// begin and end with an alphanumeric.
-fn oci_name_is_sane(name: &str) -> bool {
-    if name.is_empty() || name.len() > 255 {
-        return false;
-    }
-    name.split('/').all(|component| {
-        !component.is_empty()
-            && component.len() <= 63
-            && component.chars().next().is_some_and(|character| {
-                character.is_ascii_lowercase() || character.is_ascii_digit()
-            })
-            && component.chars().last().is_some_and(|character| {
-                character.is_ascii_lowercase() || character.is_ascii_digit()
-            })
-            && component.chars().all(|character| {
-                character.is_ascii_lowercase()
-                    || character.is_ascii_digit()
-                    || matches!(character, '.' | '-' | '_')
-            })
-    })
 }
 
 /// The canonical bytes of a descriptor.
@@ -915,5 +915,115 @@ mod tests {
             "http://artifacts.example.com/npm/libs",
             Some("https://artifacts.example.com")
         ));
+    }
+
+    #[test]
+    fn the_path_of_a_descriptor_carries_its_name_and_its_version() {
+        assert_eq!(
+            the_descriptor_at("servers/acme/weather/1.0.0/server.json"),
+            Some(("acme/weather".to_string(), "1.0.0".to_string()))
+        );
+    }
+
+    #[test]
+    fn a_path_that_is_not_the_path_of_a_descriptor_carries_nothing() {
+        // The shape of a file another surface wrote: its own path.
+        for path in [
+            "bundle.mcpb",
+            "servers/acme/weather/1.0.0/other.json",
+            "servers/acme/weather/1.0.0/server.json/extra",
+            "servers/acme/weather/1.0.0",
+            "servers/acme/a/b/1.0.0/server.json",
+            // A version that is not a version, and the reserved word.
+            "servers/acme/weather/^1.0.0/server.json",
+            "servers/acme/weather/latest/server.json",
+            // A name that walks up the tree, and one with a space.
+            "servers/../weather/1.0.0/server.json",
+            "servers/acme/bad name/1.0.0/server.json",
+        ] {
+            assert_eq!(the_descriptor_at(path), None, "{path} is not a descriptor");
+        }
+    }
+
+    #[test]
+    fn a_repository_key_is_a_name_and_not_a_path() {
+        for key in ["npm-hosted", "My_Image", "mcp-registry", "a", "x.y-z_w"] {
+            assert!(repository_key_is_sane(key), "{key} is a key");
+        }
+        for key in [
+            "", ".", "..", "a/b", "a b", "a:b", "a@b", "a?b", "a#b", "a\nb",
+        ] {
+            assert!(!repository_key_is_sane(key), "{key:?} is not a key");
+        }
+        assert!(!repository_key_is_sane(&"a".repeat(129)));
+        assert!(repository_key_is_sane(&"a".repeat(128)));
+    }
+
+    #[test]
+    fn an_identifier_is_a_name_of_its_ecosystem() {
+        for (registry_type, identifier) in [
+            ("npm", "weather-mcp"),
+            ("npm", "@modelcontextprotocol/server-brave-search"),
+            ("pypi", "demo"),
+            ("pypi", "Flask_Login"),
+            ("cargo", "demo"),
+            ("cargo", "my__crate"),
+            ("nuget", "Demo"),
+            ("oci", "private-image"),
+            // An image is the repository that holds it, and a key of this
+            // deployment may carry capitals and underscores.
+            ("oci", "My_Image"),
+        ] {
+            assert!(
+                the_identifier_is_sane(registry_type, identifier),
+                "{identifier} is a name of {registry_type}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_identifier_with_a_credential_in_it_is_not_a_name_of_any_ecosystem() {
+        for (registry_type, identifier) in [
+            ("npm", "weather-mcp?token=hunter2-secret"),
+            ("npm", "https://user:hunter2-secret@example.com/x"),
+            ("npm", "weather mcp"),
+            ("pypi", "demo?token=hunter2-secret"),
+            ("pypi", "demo:hunter2-secret"),
+            ("cargo", "demo?token=hunter2-secret"),
+            ("cargo", "demo:hunter2-secret"),
+            ("nuget", "Demo.Token=hunter2-secret"),
+            ("nuget", "demo:hunter2-secret"),
+            ("oci", "image?token=hunter2-secret"),
+            ("oci", "image:hunter2-secret"),
+            ("oci", "registry:5000/image"),
+            ("oci", "user@sha256:abc"),
+            ("oci", "a/b"),
+            // A registry type the deployment does not know has no grammar
+            // to be a name of.
+            ("npm:hunter2-secret", "weather-mcp"),
+            ("mcpb", "https://example.com/bundle.mcpb"),
+        ] {
+            assert!(
+                !the_identifier_is_sane(registry_type, identifier),
+                "{identifier:?} is not a name of {registry_type}"
+            );
+        }
+    }
+
+    /// A name that arrives padded is not stored padded: some grammars
+    /// read around the whitespace, and the profile does not.
+    #[test]
+    fn an_identifier_that_arrives_padded_is_not_a_name() {
+        for (registry_type, identifier) in [
+            ("pypi", " demo"),
+            ("pypi", "demo "),
+            ("pypi", "demo\n"),
+            ("oci", " image"),
+        ] {
+            assert!(
+                !the_identifier_is_sane(registry_type, identifier),
+                "{identifier:?} is not a name of {registry_type}"
+            );
+        }
     }
 }

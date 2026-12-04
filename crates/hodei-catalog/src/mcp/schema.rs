@@ -116,9 +116,14 @@ impl Issue {
     /// A problem of the **rules of this registry**.
     ///
     /// The closed profile of the publication is not the schema of the
-    /// contract: it is a rule of the deployment, and it is reported as
-    /// a lint, which is the kind the contract reserves for the rules
-    /// that are not the schema.
+    /// contract: it is a rule of the deployment. It is reported with the
+    /// `linter` kind, which is part of the vocabulary of the contract
+    /// (see `ValidationIssueType` upstream) and is the one that tells a
+    /// client "this comes from a rule of the registry, not from the
+    /// contract". The validators of the upstream registry that this
+    /// registry read do not emit that kind themselves: the choice of it
+    /// for the rules of the profile is of this registry, and it is
+    /// declared in its document.
     pub fn linter(path: &str, message: impl Into<String>, reference: impl Into<String>) -> Self {
         Self {
             r#type: "linter".to_string(),

@@ -188,14 +188,13 @@ fn is_a_pchar(character: char) -> bool {
 ///
 /// The same criterion used by the administrative surface: a name is
 /// a name, and a name with slashes is a disguised path.
+///
+/// The rule itself lives in the catalog, because the publication profile
+/// of the MCP descriptors reads an image identifier with the very same
+/// grammar (an image is the repository that holds it), and two copies of
+/// a rule are two rules.
 pub fn valid_repository_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= 128
-        && name != "."
-        && name != ".."
-        && name.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.')
-        })
+    hodei_catalog::mcp::repository_key_is_sane(name)
 }
 
 /// Decodes a segment, and checks that it hides nothing.
