@@ -913,6 +913,21 @@ impl Mise {
         self.the_config_with(pubkey, &[]);
     }
 
+    /// The configuration of the client in **strict** mode: the pin of the
+    /// signer, and no permission to read a document without
+    /// transparency-log evidence.
+    ///
+    /// The strict mode is what a client that demands log evidence runs in,
+    /// and it is the mode in which the lists the deployment signs are
+    /// refused.
+    fn the_config_strict(&self, pubkey: &Path) {
+        let config = format!(
+            "[tools]\n\"packslip:{PROJECT}\" = {{ version = \"{OWN_RELEASE}\", pubkey = \"{}\" }}\n",
+            pubkey.display()
+        );
+        std::fs::write(self.root.join("work/mise.toml"), config).expect("the config is written");
+    }
+
     /// The configuration of the client with the stampers it trusts.
     ///
     /// A stamper is written `host=PIN`: the host whose approval list is
@@ -1390,6 +1405,41 @@ async fn the_mise_client_installs_a_release_hodei_publishes_and_refuses_the_rest
     assert!(
         text.contains("signature does not verify with the pinned key"),
         "the refusal names the signature:\n{text}"
+    );
+
+    // The strict mode of the client: the **release list** of the deployment
+    // carries no transparency-log entry either, and the client refuses it
+    // for that reason. The pin here is the right one, so what refuses the
+    // list is the missing evidence and not the signature.
+    let strict = Mise::new(&toolchain, proxy.port, &work.join("strict"));
+    strict.the_config_strict(&toolchain.join("keys/release.pub"));
+    let (ok, text) = strict.run(&["install", "--force"]);
+    assert!(
+        !ok,
+        "the client refuses a release list without transparency-log evidence:\n{text}"
+    );
+    assert!(
+        text.contains(
+            "verifying the release list of packslip:mytool.example.com: bundle has no \
+             transparency log entry; pass --allow-unlogged to accept one"
+        ),
+        "the refusal names the list it consulted and the evidence it asks for:\n{text}"
+    );
+
+    // The order of the checks of the client, measured on the release list
+    // too: the evidence of the transparency log is asked **before** the
+    // pin is compared, so a pin that is not the signer's produces the very
+    // same refusal and not the one of the signature.
+    let strict_mispinned = Mise::new(&toolchain, proxy.port, &work.join("strict-mispinned"));
+    strict_mispinned.the_config_strict(&toolchain.join("keys/other.pub"));
+    let (ok, text) = strict_mispinned.run(&["install", "--force"]);
+    assert!(
+        !ok,
+        "the client refuses the release list in strict mode with any pin:\n{text}"
+    );
+    assert!(
+        text.contains("bundle has no transparency log entry; pass --allow-unlogged to accept one"),
+        "the cause is the same: the evidence is asked before the pin:\n{text}"
     );
 
     // The stamper policy of the client, measured with the client itself.
