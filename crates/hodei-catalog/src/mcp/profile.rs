@@ -32,6 +32,18 @@
 //! where, and **nothing is stored**: not a row, not an attribute, not a
 //! byte.
 //!
+//! The slots of a package are closed too, because they are the slots
+//! where a free text would hide:
+//!
+//! - the **registry type** is one of the enumeration of the deployment;
+//! - the **identifier** is a name of that ecosystem, with the grammar
+//!   that ecosystem gives to its names, or an address when the ecosystem
+//!   is the bundle (MCPB);
+//! - the **version** is a version and not a range;
+//! - the **base URL** of the registry is an address, and an address of
+//!   this profile has no userinfo, no query and no fragment;
+//! - the **digest** is a digest.
+//!
 //! # What this costs
 //!
 //! The publication is a **subset** of the contract of the upstream
@@ -42,7 +54,7 @@
 
 use serde_json::Value;
 
-use crate::mcp::schema::{Issue, SERVER_SCHEMA_ID};
+use crate::mcp::schema::{self, Issue, SERVER_SCHEMA_ID};
 
 /// The reference of the rules of the profile in a refusal.
 ///
@@ -151,7 +163,6 @@ pub fn the_document(
     }
     Value::Object(document)
 }
-
 /// The problems of a document against the closed profile.
 ///
 /// An empty answer means the document is a document this registry
@@ -162,10 +173,14 @@ pub fn the_document(
 /// whether the document says the same thing is a question about the
 /// publication and not about the shape of the document, and it is
 /// answered with a different refusal.
+///
+/// The paths of the refusals are written as the contract writes them
+/// (`packages[0].identifier`), so that a client that reads them does not
+/// have to learn a second dialect.
 pub fn check(document: &Value) -> Vec<Issue> {
     let mut issues = Vec::new();
     let Some(fields) = document.as_object() else {
-        issues.push(Issue::new(
+        issues.push(Issue::linter(
             "",
             "the document is not an object of properties",
             PROFILE_REFERENCE,
@@ -175,8 +190,8 @@ pub fn check(document: &Value) -> Vec<Issue> {
 
     for property in fields.keys() {
         if !ACCEPTED_PROPERTIES.contains(&property.as_str()) {
-            issues.push(Issue::new(
-                &format!("/{property}"),
+            issues.push(Issue::linter(
+                property,
                 format!(
                     "the property {property} is not part of the closed publication profile; \
                      the registry composes the descriptor from controlled values and \
@@ -192,8 +207,8 @@ pub fn check(document: &Value) -> Vec<Issue> {
     let name = match fields.get("name") {
         Some(Value::String(found)) => {
             if super::ServerName::parse(found).is_err() {
-                issues.push(Issue::new(
-                    "/name",
+                issues.push(Issue::linter(
+                    "name",
                     "the name of the document is not the name of a server",
                     PROFILE_REFERENCE,
                 ));
@@ -201,16 +216,16 @@ pub fn check(document: &Value) -> Vec<Issue> {
             Some(found.clone())
         }
         Some(_) => {
-            issues.push(Issue::new(
-                "/name",
+            issues.push(Issue::linter(
+                "name",
                 "the name of the document is not a text",
                 PROFILE_REFERENCE,
             ));
             None
         }
         None => {
-            issues.push(Issue::new(
-                "/name",
+            issues.push(Issue::linter(
+                "name",
                 "the name of the document is required",
                 PROFILE_REFERENCE,
             ));
@@ -222,20 +237,20 @@ pub fn check(document: &Value) -> Vec<Issue> {
     match fields.get("version") {
         Some(Value::String(found)) => {
             if !super::version_is_sane(found) {
-                issues.push(Issue::new(
-                    "/version",
+                issues.push(Issue::linter(
+                    "version",
                     "the version of the document is a range and not a version",
                     PROFILE_REFERENCE,
                 ));
             }
         }
-        Some(_) => issues.push(Issue::new(
-            "/version",
+        Some(_) => issues.push(Issue::linter(
+            "version",
             "the version of the document is not a text",
             PROFILE_REFERENCE,
         )),
-        None => issues.push(Issue::new(
-            "/version",
+        None => issues.push(Issue::linter(
+            "version",
             "the version of the document is required",
             PROFILE_REFERENCE,
         )),
@@ -250,8 +265,8 @@ pub fn check(document: &Value) -> Vec<Issue> {
             if let Some(name) = &name {
                 let composed = the_description(name);
                 if *found != composed {
-                    issues.push(Issue::new(
-                        "/description",
+                    issues.push(Issue::linter(
+                        "description",
                         format!(
                             "the description is composed by the registry; the publisher does \
                              not write prose (the composed description is {composed:?})"
@@ -261,8 +276,8 @@ pub fn check(document: &Value) -> Vec<Issue> {
                 }
             }
         }
-        Some(_) => issues.push(Issue::new(
-            "/description",
+        Some(_) => issues.push(Issue::linter(
+            "description",
             "the description of the document is not a text",
             PROFILE_REFERENCE,
         )),
@@ -273,15 +288,15 @@ pub fn check(document: &Value) -> Vec<Issue> {
     match fields.get("$schema") {
         None => {}
         Some(Value::String(found)) if found == SERVER_SCHEMA_ID => {}
-        Some(_) => issues.push(Issue::new(
-            "/$schema",
+        Some(_) => issues.push(Issue::linter(
+            "$schema",
             "the schema of the document is not the schema of the contract",
             PROFILE_REFERENCE,
         )),
     }
 
     if let Some(website_url) = fields.get("websiteUrl") {
-        check_an_address(website_url, "/websiteUrl", &mut issues);
+        check_an_address(website_url, "websiteUrl", &mut issues);
     }
 
     if let Some(packages) = fields.get("packages") {
@@ -296,19 +311,30 @@ pub fn check(document: &Value) -> Vec<Issue> {
 }
 
 /// The packages of a document against the profile.
+///
+/// Every slot of a package is checked, and none of them is free text:
+///
+/// - the **registry type** is one of the enumeration of the deployment;
+/// - the **identifier** is a name of that ecosystem, or an address when
+///   the ecosystem is the bundle (MCPB);
+/// - the **version** is a version and not a range;
+/// - the **base URL** of the registry is an address, and an address has
+///   no userinfo, no query and no fragment: those are the three places
+///   where a credential is written;
+/// - the **digest** is a digest.
 fn check_packages(packages: &Value, issues: &mut Vec<Issue>) {
     let Some(entries) = packages.as_array() else {
-        issues.push(Issue::new(
-            "/packages",
+        issues.push(Issue::linter(
+            "packages",
             "the packages of the document are not a list",
             PROFILE_REFERENCE,
         ));
         return;
     };
-    for (index, entry) in entries.iter().enumerate() {
-        let path = format!("/packages/{index}");
+    for (position, entry) in entries.iter().enumerate() {
+        let path = schema::index("packages", position);
         let Some(fields) = entry.as_object() else {
-            issues.push(Issue::new(
+            issues.push(Issue::linter(
                 &path,
                 "the package is not an object of properties",
                 PROFILE_REFERENCE,
@@ -317,8 +343,8 @@ fn check_packages(packages: &Value, issues: &mut Vec<Issue>) {
         };
         for property in fields.keys() {
             if !ACCEPTED_PACKAGE_PROPERTIES.contains(&property.as_str()) {
-                issues.push(Issue::new(
-                    &format!("{path}/{property}"),
+                issues.push(Issue::linter(
+                    &schema::field(&path, property),
                     format!(
                         "the property {property} is not part of the closed publication \
                          profile of a package"
@@ -327,11 +353,128 @@ fn check_packages(packages: &Value, issues: &mut Vec<Issue>) {
                 ));
             }
         }
+
+        // The registry type decides what the other slots mean, so it is
+        // checked first: an unknown type has no grammar to check the
+        // identifier against.
+        let registry_type = match fields.get("registryType") {
+            Some(Value::String(found)) if super::REGISTRY_TYPES.contains(&found.as_str()) => {
+                Some(found.clone())
+            }
+            Some(Value::String(found)) => {
+                issues.push(Issue::linter(
+                    &schema::field(&path, "registryType"),
+                    format!(
+                        "the registry type {found:?} is not one of the registries of this \
+                         deployment ({})",
+                        super::REGISTRY_TYPES.join(", ")
+                    ),
+                    PROFILE_REFERENCE,
+                ));
+                None
+            }
+            Some(_) => {
+                issues.push(Issue::linter(
+                    &schema::field(&path, "registryType"),
+                    "the registry type of the package is not a text",
+                    PROFILE_REFERENCE,
+                ));
+                None
+            }
+            None => {
+                issues.push(Issue::linter(
+                    &schema::field(&path, "registryType"),
+                    "the registry type of the package is required by the contract",
+                    PROFILE_REFERENCE,
+                ));
+                None
+            }
+        };
+
+        // The identifier is a reference slot: it names a package, and a
+        // name has a grammar. The bundle is the exception: it is an
+        // address, and it is checked as one.
+        match fields.get("identifier") {
+            Some(Value::String(found)) => match registry_type.as_deref() {
+                Some("mcpb") => check_an_address(
+                    &Value::String(found.clone()),
+                    &schema::field(&path, "identifier"),
+                    issues,
+                ),
+                Some(registry_type)
+                    if !super::the_identifier_is_sane(registry_type, found) =>
+                {
+                    issues.push(Issue::linter(
+                        &schema::field(&path, "identifier"),
+                        format!(
+                            "the identifier {found:?} is not a name of a package of the \
+                             registry {registry_type}"
+                        ),
+                        PROFILE_REFERENCE,
+                    ));
+                }
+                _ => {}
+            },
+            Some(_) => issues.push(Issue::linter(
+                &schema::field(&path, "identifier"),
+                "the identifier of the package is not a text",
+                PROFILE_REFERENCE,
+            )),
+            None => issues.push(Issue::linter(
+                &schema::field(&path, "identifier"),
+                "the identifier of the package is required by the contract",
+                PROFILE_REFERENCE,
+            )),
+        }
+
+        // The version of the package is a version and not a range.
+        match fields.get("version") {
+            None => {}
+            Some(Value::String(found)) => {
+                if !super::version_is_sane(found) {
+                    issues.push(Issue::linter(
+                        &schema::field(&path, "version"),
+                        format!(
+                            "the version {found:?} of the package is a range and not a version"
+                        ),
+                        PROFILE_REFERENCE,
+                    ));
+                }
+            }
+            Some(_) => issues.push(Issue::linter(
+                &schema::field(&path, "version"),
+                "the version of the package is not a text",
+                PROFILE_REFERENCE,
+            )),
+        }
+
+        // The base URL of the registry is an address.
+        if let Some(base_url) = fields.get("registryBaseUrl") {
+            check_an_address(base_url, &schema::field(&path, "registryBaseUrl"), issues);
+        }
+
+        // The digest is a digest.
+        if let Some(digest) = fields.get("fileSha256") {
+            match digest.as_str() {
+                Some(text) if is_a_sha256(text) => {}
+                Some(_) => issues.push(Issue::linter(
+                    &schema::field(&path, "fileSha256"),
+                    "the digest of the package is not a SHA-256 digest",
+                    PROFILE_REFERENCE,
+                )),
+                None => issues.push(Issue::linter(
+                    &schema::field(&path, "fileSha256"),
+                    "the digest of the package is not a text",
+                    PROFILE_REFERENCE,
+                )),
+            }
+        }
+
         match fields.get("transport") {
             Some(transport) => {
                 let Some(transport_fields) = transport.as_object() else {
-                    issues.push(Issue::new(
-                        &format!("{path}/transport"),
+                    issues.push(Issue::linter(
+                        &schema::field(&path, "transport"),
                         "the transport of the package is not an object of properties",
                         PROFILE_REFERENCE,
                     ));
@@ -339,8 +482,8 @@ fn check_packages(packages: &Value, issues: &mut Vec<Issue>) {
                 };
                 for property in transport_fields.keys() {
                     if !ACCEPTED_PACKAGE_TRANSPORT_PROPERTIES.contains(&property.as_str()) {
-                        issues.push(Issue::new(
-                            &format!("{path}/transport/{property}"),
+                        issues.push(Issue::linter(
+                            &schema::field(&schema::field(&path, "transport"), property),
                             format!(
                                 "the property {property} is not part of the closed \
                                  publication profile of a transport"
@@ -352,8 +495,8 @@ fn check_packages(packages: &Value, issues: &mut Vec<Issue>) {
                 if transport_fields.get("type").and_then(Value::as_str)
                     != Some(PACKAGE_TRANSPORT_TYPE)
                 {
-                    issues.push(Issue::new(
-                        &format!("{path}/transport/type"),
+                    issues.push(Issue::linter(
+                        &schema::field(&schema::field(&path, "transport"), "type"),
                         format!(
                             "the transport of a package is {PACKAGE_TRANSPORT_TYPE:?} in \
                              this profile"
@@ -362,8 +505,8 @@ fn check_packages(packages: &Value, issues: &mut Vec<Issue>) {
                     ));
                 }
             }
-            None => issues.push(Issue::new(
-                &format!("{path}/transport"),
+            None => issues.push(Issue::linter(
+                &schema::field(&path, "transport"),
                 "the transport of the package is required by the contract",
                 PROFILE_REFERENCE,
             )),
@@ -371,20 +514,25 @@ fn check_packages(packages: &Value, issues: &mut Vec<Issue>) {
     }
 }
 
+/// Whether a text is a SHA-256 digest.
+fn is_a_sha256(text: &str) -> bool {
+    text.len() == 64 && text.chars().all(|character| character.is_ascii_hexdigit())
+}
+
 /// The remotes of a document against the profile.
 fn check_remotes(remotes: &Value, issues: &mut Vec<Issue>) {
     let Some(entries) = remotes.as_array() else {
-        issues.push(Issue::new(
-            "/remotes",
+        issues.push(Issue::linter(
+            "remotes",
             "the remotes of the document are not a list",
             PROFILE_REFERENCE,
         ));
         return;
     };
-    for (index, entry) in entries.iter().enumerate() {
-        let path = format!("/remotes/{index}");
+    for (position, entry) in entries.iter().enumerate() {
+        let path = schema::index("remotes", position);
         let Some(fields) = entry.as_object() else {
-            issues.push(Issue::new(
+            issues.push(Issue::linter(
                 &path,
                 "the remote is not an object of properties",
                 PROFILE_REFERENCE,
@@ -393,8 +541,8 @@ fn check_remotes(remotes: &Value, issues: &mut Vec<Issue>) {
         };
         for property in fields.keys() {
             if !ACCEPTED_REMOTE_PROPERTIES.contains(&property.as_str()) {
-                issues.push(Issue::new(
-                    &format!("{path}/{property}"),
+                issues.push(Issue::linter(
+                    &schema::field(&path, property),
                     format!(
                         "the property {property} is not part of the closed publication \
                          profile of a remote"
@@ -405,21 +553,21 @@ fn check_remotes(remotes: &Value, issues: &mut Vec<Issue>) {
         }
         match fields.get("type").and_then(Value::as_str) {
             Some(found) if REMOTE_TRANSPORT_TYPES.contains(&found) => {}
-            Some(found) => issues.push(Issue::new(
-                &format!("{path}/type"),
+            Some(found) => issues.push(Issue::linter(
+                &schema::field(&path, "type"),
                 format!("the transport {found:?} of a remote is not part of the contract"),
                 PROFILE_REFERENCE,
             )),
-            None => issues.push(Issue::new(
-                &format!("{path}/type"),
+            None => issues.push(Issue::linter(
+                &schema::field(&path, "type"),
                 "the type of the remote is required by the contract",
                 PROFILE_REFERENCE,
             )),
         }
         match fields.get("url") {
-            Some(url) => check_an_address(url, &format!("{path}/url"), issues),
-            None => issues.push(Issue::new(
-                &format!("{path}/url"),
+            Some(url) => check_an_address(url, &schema::field(&path, "url"), issues),
+            None => issues.push(Issue::linter(
+                &schema::field(&path, "url"),
                 "the address of the remote is required by the contract",
                 PROFILE_REFERENCE,
             )),
@@ -435,7 +583,7 @@ fn check_remotes(remotes: &Value, issues: &mut Vec<Issue>) {
 /// with them the three places where a credential is usually written.
 fn check_an_address(value: &Value, path: &str, issues: &mut Vec<Issue>) {
     let Some(text) = value.as_str() else {
-        issues.push(Issue::new(
+        issues.push(Issue::linter(
             path,
             "the address is not a text",
             PROFILE_REFERENCE,
@@ -443,7 +591,7 @@ fn check_an_address(value: &Value, path: &str, issues: &mut Vec<Issue>) {
         return;
     };
     if text.chars().any(char::is_whitespace) {
-        issues.push(Issue::new(
+        issues.push(Issue::linter(
             path,
             "the address has whitespace in it",
             PROFILE_REFERENCE,
@@ -451,7 +599,7 @@ fn check_an_address(value: &Value, path: &str, issues: &mut Vec<Issue>) {
         return;
     }
     let Ok(url) = url::Url::parse(text) else {
-        issues.push(Issue::new(
+        issues.push(Issue::linter(
             path,
             "the address is not an address",
             PROFILE_REFERENCE,
@@ -459,28 +607,28 @@ fn check_an_address(value: &Value, path: &str, issues: &mut Vec<Issue>) {
         return;
     };
     if !matches!(url.scheme(), "http" | "https") {
-        issues.push(Issue::new(
+        issues.push(Issue::linter(
             path,
             "the address is not an HTTP address",
             PROFILE_REFERENCE,
         ));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        issues.push(Issue::new(
+        issues.push(Issue::linter(
             path,
             "the address carries credentials in it",
             PROFILE_REFERENCE,
         ));
     }
     if url.query().is_some() {
-        issues.push(Issue::new(
+        issues.push(Issue::linter(
             path,
             "the address carries a query in it",
             PROFILE_REFERENCE,
         ));
     }
     if url.fragment().is_some() {
-        issues.push(Issue::new(
+        issues.push(Issue::linter(
             path,
             "the address carries a fragment in it",
             PROFILE_REFERENCE,
@@ -515,9 +663,7 @@ mod tests {
             document[property] = json!("anything");
             let issues = check(&document);
             assert!(
-                issues
-                    .iter()
-                    .any(|issue| issue.path == format!("/{property}")),
+                issues.iter().any(|issue| issue.path == property),
                 "the property {property} is reported: {issues:?}"
             );
         }
@@ -529,7 +675,7 @@ mod tests {
         document["description"] = json!("Configure the token in your client, never publish it.");
         let issues = check(&document);
         assert!(
-            issues.iter().any(|issue| issue.path == "/description"),
+            issues.iter().any(|issue| issue.path == "description"),
             "the description is reported: {issues:?}"
         );
     }
@@ -544,7 +690,7 @@ mod tests {
         assert!(
             issues
                 .iter()
-                .any(|issue| issue.path == "/remotes/0/headers"),
+                .any(|issue| issue.path == "remotes[0].headers"),
             "the headers are reported: {issues:?}"
         );
     }
@@ -564,7 +710,7 @@ mod tests {
         assert!(
             issues
                 .iter()
-                .any(|issue| issue.path == "/packages/0/environmentVariables"),
+                .any(|issue| issue.path == "packages[0].environmentVariables"),
             "the environment variables are reported: {issues:?}"
         );
     }
@@ -580,7 +726,7 @@ mod tests {
             document["remotes"][0]["url"] = json!(address);
             let issues = check(&document);
             assert!(
-                issues.iter().any(|issue| issue.path == "/remotes/0/url"),
+                issues.iter().any(|issue| issue.path == "remotes[0].url"),
                 "the address {address} is reported: {issues:?}"
             );
         }
@@ -592,14 +738,14 @@ mod tests {
         document["name"] = json!("not a name of a server");
         let issues = check(&document);
         assert!(
-            issues.iter().any(|issue| issue.path == "/name"),
+            issues.iter().any(|issue| issue.path == "name"),
             "the name is reported: {issues:?}"
         );
         let mut document = a_document();
         document["version"] = json!("^1.0.0");
         let issues = check(&document);
         assert!(
-            issues.iter().any(|issue| issue.path == "/version"),
+            issues.iter().any(|issue| issue.path == "version"),
             "the version is reported: {issues:?}"
         );
     }
@@ -635,5 +781,145 @@ mod tests {
             the_description("acme/weather"),
             the_description("acme/other")
         );
+    }
+
+    /// A document with a package, as the profile accepts it.
+    fn a_document_with_a_package() -> Value {
+        let mut document = a_document();
+        document["packages"] = json!([{
+            "registryType": "npm",
+            "identifier": "weather-mcp",
+            "version": "1.0.0",
+            "fileSha256": "a".repeat(64),
+            "registryBaseUrl": "https://artifacts.example.com/npm/libs",
+            "transport": { "type": "stdio" }
+        }]);
+        document
+    }
+
+    #[test]
+    fn a_package_of_the_profile_is_accepted() {
+        assert_eq!(check(&a_document_with_a_package()), Vec::new());
+    }
+
+    #[test]
+    fn a_registry_type_that_is_not_of_the_deployment_is_refused() {
+        let mut document = a_document_with_a_package();
+        document["packages"][0]["registryType"] = json!("cargo-registry-with-a-credential");
+        let issues = check(&document);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.path == "packages[0].registryType"),
+            "the registry type is reported: {issues:?}"
+        );
+    }
+
+    #[test]
+    fn an_identifier_that_is_not_a_name_is_refused() {
+        for identifier in [
+            "weather-mcp?token=a-secret",
+            "weather mcp",
+            "weather-mcp:hunter2-secret",
+        ] {
+            let mut document = a_document_with_a_package();
+            document["packages"][0]["identifier"] = json!(identifier);
+            let issues = check(&document);
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue.path == "packages[0].identifier"),
+                "the identifier {identifier} is reported: {issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_identifier_of_a_bundle_is_an_address_and_not_a_name() {
+        let mut document = a_document_with_a_package();
+        document["packages"][0]["registryType"] = json!("mcpb");
+        document["packages"][0]["identifier"] =
+            json!("https://user:hunter2-secret@example.com/weather.mcpb");
+        let issues = check(&document);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.path == "packages[0].identifier"),
+            "the address of the bundle is reported: {issues:?}"
+        );
+
+        let mut document = a_document_with_a_package();
+        document["packages"][0]["registryType"] = json!("mcpb");
+        document["packages"][0]["identifier"] = json!("https://example.com/weather.mcpb");
+        assert_eq!(
+            check(&document),
+            Vec::new(),
+            "the address of a bundle without credentials is accepted"
+        );
+    }
+
+    #[test]
+    fn a_base_url_with_credentials_in_it_is_refused() {
+        for address in [
+            "https://user:secret@example.com/npm",
+            "https://example.com/npm?token=secret",
+            "https://example.com/npm#secret",
+        ] {
+            let mut document = a_document_with_a_package();
+            document["packages"][0]["registryBaseUrl"] = json!(address);
+            let issues = check(&document);
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue.path == "packages[0].registryBaseUrl"),
+                "the base URL {address} is reported: {issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_version_of_a_package_that_is_a_range_is_refused() {
+        for version in [
+            "^1.0.0",
+            "~1.0.0",
+            ">=1.0.0",
+            "1.x",
+            "latest",
+            "1.0.0 || 2.0.0",
+        ] {
+            let mut document = a_document_with_a_package();
+            document["packages"][0]["version"] = json!(version);
+            let issues = check(&document);
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue.path == "packages[0].version"),
+                "the version {version} is reported: {issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_digest_that_is_not_a_digest_is_refused() {
+        let mut document = a_document_with_a_package();
+        document["packages"][0]["fileSha256"] = json!("not-a-digest");
+        let issues = check(&document);
+        assert!(
+            issues
+                .iter()
+                .any(|issue| issue.path == "packages[0].fileSha256"),
+            "the digest is reported: {issues:?}"
+        );
+    }
+
+    #[test]
+    fn the_accepted_properties_are_properties_of_the_contract() {
+        let known = crate::mcp::schema::the_properties_of_the_contract();
+        for property in ACCEPTED_PROPERTIES {
+            assert!(
+                known.contains(&property.to_string()),
+                "{property} is a property of the contract"
+            );
+        }
     }
 }

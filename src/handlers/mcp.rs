@@ -300,6 +300,14 @@ fn the_catalog(
 /// The order is by name and then by version, and the versions are
 /// compared **as text**: that is what the contract says, and a client
 /// that sorts them as numbers would disagree with it.
+///
+/// The set is **not** the set of the files that are under `servers/`: it
+/// is the set of the files that this registry published as descriptors.
+/// A file is one of them when it is at the path of a descriptor **and**
+/// carries the coordinates of that descriptor, and that pair is the mark
+/// that only the publication of this registry sets: the raw surface
+/// names an asset after its own path and its own digest, so a file that
+/// another surface wrote cannot carry it, whatever its bytes say.
 async fn the_records(
     state: &AppState,
     context: &VerifiedContext,
@@ -310,13 +318,30 @@ async fn the_records(
         .assets_under(context.account().as_str(), &repository.repo_key, "servers/")
         .await
         .map_err(|error| the_catalog_error(&error))?;
-    let mut records: Vec<Record> = assets.iter().map(Record::of).collect();
+    let mut records: Vec<Record> = assets
+        .iter()
+        .filter(|asset| is_a_descriptor(asset))
+        .map(Record::of)
+        .collect();
     records.sort_by(|one, other| {
         one.name
             .cmp(&other.name)
             .then_with(|| one.version.cmp(&other.version))
     });
     Ok(records)
+}
+
+/// Whether an asset is a descriptor that this registry published.
+///
+/// The mark is the **pair**: the path of a descriptor and the
+/// coordinates of the server it describes. A file that another surface
+/// wrote is at a path and carries the coordinates of that path, and the
+/// two do not agree.
+fn is_a_descriptor(asset: &hodei_catalog::AssetRecord) -> bool {
+    let Some((name, version)) = mcp::the_descriptor_at(&asset.asset_path) else {
+        return false;
+    };
+    asset.coordinates.package_name == name && asset.coordinates.package_version == version
 }
 
 fn the_catalog_error(error: &CatalogError) -> Failure {
@@ -539,6 +564,11 @@ pub async fn list_servers(
 /// `GET /v0.1/servers/{name}/versions`
 ///
 /// The versions of one server.
+///
+/// The order is the order of the contract: **the most recent first**
+/// (`ORDER BY published_at DESC`). The versions are not compared as
+/// texts here: `10.0.0` is not older than `2.0.0`, it was published
+/// later.
 pub async fn list_versions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -552,8 +582,21 @@ pub async fn list_versions(
     the_decision(&state, &context, &repository)?;
     let records = the_records(&state, &context, &repository).await?;
     let latest = the_latest(&records);
+    let mut versions: Vec<&Record> = records
+        .iter()
+        .filter(|record| record.name == name.as_str())
+        .collect();
+    // The most recent first, and the version settles the tie: two
+    // versions published in the same instant are ordered by their text,
+    // so that the answer is the same for every client.
+    versions.sort_by(|one, other| {
+        other
+            .published_at
+            .cmp(&one.published_at)
+            .then_with(|| one.version.cmp(&other.version))
+    });
     let mut servers = Vec::new();
-    for record in records.iter().filter(|record| record.name == name.as_str()) {
+    for record in versions {
         let document = the_document(&state, &record.digest).await?;
         servers.push(the_server_response(record, &document, &latest));
     }
@@ -1129,18 +1172,11 @@ async fn the_package(
 
 /// The format of the deployment that serves a kind of package.
 ///
-/// The MCPB bundle is served as **raw**: it is an archive at a path, and
-/// the raw surface is what serves it.
+/// The enumeration is the one of the catalog, so that the profile of the
+/// publication and the resolution of the packages speak about the same
+/// registries.
 fn the_format_of(registry_type: &str) -> Option<RepositoryFormat> {
-    match registry_type.to_ascii_lowercase().as_str() {
-        "npm" => Some(RepositoryFormat::Npm),
-        "pypi" => Some(RepositoryFormat::PyPi),
-        "cargo" => Some(RepositoryFormat::Cargo),
-        "nuget" => Some(RepositoryFormat::NuGet),
-        "oci" => Some(RepositoryFormat::Oci),
-        "mcpb" => Some(RepositoryFormat::Raw),
-        _ => None,
-    }
+    mcp::the_format_of(registry_type)
 }
 
 /// The artifact of the deployment that a package points at.

@@ -61,11 +61,18 @@ pub fn schema() -> &'static Value {
 /// The shape is the one of the contract's validation result: a type, the
 /// path where the problem is, a message, a severity and the reference of
 /// the rule that refused it.
+///
+/// The vocabulary is the one of the contract too: the `type` is one of
+/// `json`, `schema`, `semantic` and `linter`, and the `path` is written
+/// as the contract writes it (`packages[0].transport.url`), so that a
+/// client that reads the answer of this registry reads it the way it
+/// reads the answer of the upstream one.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Issue {
-    /// The kind of the problem.
-    pub kind: String,
-    /// The path of the offending value, in JSON pointer form.
+    /// The kind of the problem, in the vocabulary of the contract.
+    #[serde(rename = "type")]
+    pub r#type: String,
+    /// The path of the offending value, in the form of the contract.
     pub path: String,
     /// What is wrong, in words.
     pub message: String,
@@ -79,9 +86,42 @@ pub struct Issue {
 impl Issue {
     /// A problem of a document, with the path where it is and the rule
     /// that refused it.
+    ///
+    /// It is a problem of the **schema** of the contract.
     pub fn new(path: &str, message: impl Into<String>, reference: impl Into<String>) -> Self {
         Self {
-            kind: "schema".to_string(),
+            r#type: "schema".to_string(),
+            path: path.to_string(),
+            message: message.into(),
+            severity: "error".to_string(),
+            reference: reference.into(),
+        }
+    }
+
+    /// A problem of the **meaning** of a document.
+    ///
+    /// It is a problem that the schema cannot see: a version that is a
+    /// range is a text that satisfies the schema and does not name a
+    /// version.
+    pub fn semantic(path: &str, message: impl Into<String>, reference: impl Into<String>) -> Self {
+        Self {
+            r#type: "semantic".to_string(),
+            path: path.to_string(),
+            message: message.into(),
+            severity: "error".to_string(),
+            reference: reference.into(),
+        }
+    }
+
+    /// A problem of the **rules of this registry**.
+    ///
+    /// The closed profile of the publication is not the schema of the
+    /// contract: it is a rule of the deployment, and it is reported as
+    /// a lint, which is the kind the contract reserves for the rules
+    /// that are not the schema.
+    pub fn linter(path: &str, message: impl Into<String>, reference: impl Into<String>) -> Self {
+        Self {
+            r#type: "linter".to_string(),
             path: path.to_string(),
             message: message.into(),
             severity: "error".to_string(),
@@ -90,12 +130,36 @@ impl Issue {
     }
 }
 
+/// The path of a field of a value, in the form of the contract.
+///
+/// The contract writes the path of a property with a dot and the path of
+/// an element of a list with brackets: `packages[0].transport.url`.
+pub fn field(path: &str, name: &str) -> String {
+    if path.is_empty() {
+        name.to_string()
+    } else {
+        format!("{path}.{name}")
+    }
+}
+
+/// The path of an element of a list, in the form of the contract.
+pub fn index(path: &str, position: usize) -> String {
+    format!("{path}[{position}]")
+}
+
 /// The problems against the fixed schema.
 ///
 /// An empty answer means the document is a `server.json` of the contract.
 /// The rules of the **publication** are not here: they are the closed
 /// profile of the registry ([`crate::mcp::profile`]), and they are a
 /// stricter thing than the contract of the upstream registry.
+///
+/// The answer is the **verdict of the contract**, and not the verdict of
+/// this registry: the schema of the contract does not close the root, so
+/// a document with a property the contract does not know is a document
+/// the contract admits, and it is the closed profile of the publication
+/// that refuses it. The two verdicts are told apart in the answer of the
+/// validation surface.
 pub fn validate(document: &Value) -> Vec<Issue> {
     let root = schema();
     let mut issues = Vec::new();
@@ -112,8 +176,106 @@ pub fn validate(document: &Value) -> Vec<Issue> {
         return issues;
     }
     issues.extend(check(document, root, "", root));
-    issues.extend(check_the_root_is_closed(document));
+    issues.extend(the_semantic_issues(document));
     issues
+}
+
+/// The problems of the **meaning** of a document.
+///
+/// The schema cannot see them: a version that is a range and a version
+/// that is the word `latest` are texts that satisfy the schema and do
+/// not name a version.
+///
+/// The rules are the ones of the upstream registry, with the references
+/// it uses, so that a client that reads the verdict of this registry
+/// reads it the way it reads the verdict of the upstream one.
+fn the_semantic_issues(document: &Value) -> Vec<Issue> {
+    let mut issues = Vec::new();
+    let Some(fields) = document.as_object() else {
+        return issues;
+    };
+
+    // The name of the server: a namespace and a name, and nothing else.
+    if let Some(name) = fields.get("name").and_then(Value::as_str)
+        && super::ServerName::parse(name).is_err()
+    {
+        issues.push(Issue::semantic(
+            "name",
+            format!("the name {name:?} is not the name of a server"),
+            "invalid-server-name",
+        ));
+    }
+
+    // The version of the server: a version, and not a range.
+    if let Some(version) = fields.get("version").and_then(Value::as_str) {
+        if version == "latest" {
+            issues.push(Issue::semantic(
+                "version",
+                "the version string 'latest' is reserved and cannot be used",
+                "reserved-version-string",
+            ));
+        } else if looks_like_a_range(version) {
+            issues.push(Issue::semantic(
+                "version",
+                format!("the version must be a specific version, not a range: {version:?}"),
+                "version-looks-like-range",
+            ));
+        }
+    }
+
+    issues
+}
+
+/// Whether a version is a range and not a version.
+///
+/// The rules are the ones of the upstream registry: a comparator, a
+/// hyphen range, an `or` range and a wildcard in a dotted version are
+/// all ranges, and a range names several versions at once.
+fn looks_like_a_range(version: &str) -> bool {
+    static COMPARATOR: OnceLock<Regex> = OnceLock::new();
+    static HYPHEN: OnceLock<Regex> = OnceLock::new();
+    static OR: OnceLock<Regex> = OnceLock::new();
+    static DOTTED: OnceLock<Regex> = OnceLock::new();
+
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let comparator = COMPARATOR.get_or_init(|| {
+        Regex::new(r"^\s*(?:\^|~|>=|<=|>|<|=)\s*v?\d+(?:\.\d+){0,3}(?:-[0-9A-Za-z.-]+)?\s*$")
+            .expect("the comparator range pattern compiles")
+    });
+    if comparator.is_match(trimmed) {
+        return true;
+    }
+    let hyphen = HYPHEN.get_or_init(|| {
+        Regex::new(
+            r"^\s*v?\d+(?:\.\d+){0,3}(?:-[0-9A-Za-z.-]+)?\s-\s*v?\d+(?:\.\d+){0,3}(?:-[0-9A-Za-z.-]+)?\s*$",
+        )
+        .expect("the hyphen range pattern compiles")
+    });
+    if hyphen.is_match(trimmed) {
+        return true;
+    }
+    let or_range = OR.get_or_init(|| {
+        Regex::new(
+            r"^\s*(?:v?\d+(?:\.\d+){0,3}(?:-[0-9A-Za-z.-]+)?\s*)(?:\|\|\s*v?\d+(?:\.\d+){0,3}(?:-[0-9A-Za-z.-]+)?\s*)+$",
+        )
+        .expect("the or range pattern compiles")
+    });
+    if or_range.is_match(trimmed) {
+        return true;
+    }
+    let dotted = DOTTED.get_or_init(|| {
+        Regex::new(r"^\s*(?:v?\d+|x|X|\*)(?:\.(?:\d+|x|X|\*)){1,2}(?:-[0-9A-Za-z.-]+)?\s*$")
+            .expect("the dotted version pattern compiles")
+    });
+    if dotted.is_match(trimmed)
+        && (trimmed.contains('x') || trimmed.contains('X') || trimmed.contains('*'))
+    {
+        return true;
+    }
+    false
 }
 
 /// The properties the contract knows at the root of a document.
@@ -124,7 +286,7 @@ pub fn validate(document: &Value) -> Vec<Issue> {
 /// `additionalProperties: false`, and the body a registry accepts is the
 /// body of that API. The list is read from the embedded schema, so there
 /// is no second truth about what the properties are.
-fn the_properties_of_the_contract() -> Vec<String> {
+pub fn the_properties_of_the_contract() -> Vec<String> {
     let Some(root) = resolve("#/definitions/ServerDetail", schema()) else {
         return Vec::new();
     };
@@ -132,25 +294,6 @@ fn the_properties_of_the_contract() -> Vec<String> {
         .and_then(Value::as_object)
         .map(|properties| properties.keys().cloned().collect())
         .unwrap_or_default()
-}
-
-/// The refusal of a property the contract does not know.
-fn check_the_root_is_closed(document: &Value) -> Vec<Issue> {
-    let Some(fields) = document.as_object() else {
-        return Vec::new();
-    };
-    let known = the_properties_of_the_contract();
-    fields
-        .keys()
-        .filter(|name| !known.contains(name))
-        .map(|name| {
-            Issue::new(
-                &format!("/{name}"),
-                format!("the property {name} is not part of the contract"),
-                SERVER_SCHEMA_ID,
-            )
-        })
-        .collect()
 }
 
 /// The keywords of the schema that this validator does not implement.
@@ -320,7 +463,7 @@ fn check(instance: &Value, schema: &Value, path: &str, root: &Value) -> Vec<Issu
                 for name in required.iter().filter_map(Value::as_str) {
                     if !fields.contains_key(name) {
                         issues.push(Issue::new(
-                            &join(path, name),
+                            &field(path, name),
                             format!("the property {name} is required"),
                             format!("{path}/required"),
                         ));
@@ -329,7 +472,7 @@ fn check(instance: &Value, schema: &Value, path: &str, root: &Value) -> Vec<Issu
             }
             let properties = object.get("properties").and_then(Value::as_object);
             for (name, value) in fields {
-                let child = join(path, name);
+                let child = field(path, name);
                 if let Some(subschema) = properties.and_then(|all| all.get(name)) {
                     issues.extend(check(value, subschema, &child, root));
                     continue;
@@ -349,8 +492,8 @@ fn check(instance: &Value, schema: &Value, path: &str, root: &Value) -> Vec<Issu
         }
         Value::Array(items) => {
             if let Some(subschema) = object.get("items") {
-                for (index, item) in items.iter().enumerate() {
-                    issues.extend(check(item, subschema, &format!("{path}/{index}"), root));
+                for (position, item) in items.iter().enumerate() {
+                    issues.extend(check(item, subschema, &index(path, position), root));
                 }
             }
         }
@@ -424,15 +567,6 @@ fn matches_single_type(instance: &Value, name: &str) -> bool {
         "boolean" => instance.is_boolean(),
         "null" => instance.is_null(),
         _ => true,
-    }
-}
-
-/// The path of a child of a value.
-fn join(path: &str, name: &str) -> String {
-    if path.is_empty() {
-        format!("/{name}")
-    } else {
-        format!("{path}/{name}")
     }
 }
 
@@ -519,7 +653,7 @@ mod tests {
         let document = json!({ "description": "no name", "version": "1.0.0" });
         let issues = validate(&document);
         assert!(
-            issues.iter().any(|issue| issue.path == "/name"),
+            issues.iter().any(|issue| issue.path == "name"),
             "the missing name is reported: {issues:?}"
         );
     }
@@ -533,23 +667,82 @@ mod tests {
         });
         let issues = validate(&document);
         assert!(
-            issues.iter().any(|issue| issue.path == "/name"),
+            issues.iter().any(|issue| issue.path == "name"),
             "the bad name is reported: {issues:?}"
         );
     }
 
     #[test]
-    fn a_property_that_is_not_part_of_the_contract_is_refused() {
+    fn the_schema_of_the_contract_does_not_close_the_root() {
+        // The contract leaves the root open: a publisher may carry its
+        // own annotations. It is the closed profile of the publication
+        // that refuses them, and the two verdicts are told apart.
         let document = json!({
             "name": "io.github.user/weather",
             "description": "Weather data",
             "version": "1.0.2",
             "surprise": true
         });
+        assert_eq!(
+            validate(&document),
+            Vec::new(),
+            "the contract admits a property it does not know"
+        );
+        assert!(
+            crate::mcp::profile::check(&document)
+                .iter()
+                .any(|issue| issue.path == "surprise"),
+            "the closed profile refuses it"
+        );
+    }
+
+    #[test]
+    fn a_version_that_is_a_range_is_refused_as_a_semantic_problem() {
+        for version in ["^1.0.0", "~1.0.0", ">=1.0.0", "1.x", "1.0.0 || 2.0.0"] {
+            let document = json!({
+                "name": "io.github.user/weather",
+                "description": "Weather data",
+                "version": version
+            });
+            let issues = validate(&document);
+            assert!(
+                issues.iter().any(|issue| issue.path == "version"
+                    && issue.r#type == "semantic"
+                    && issue.reference == "version-looks-like-range"),
+                "the range {version} is reported: {issues:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_reserved_version_string_is_refused_as_a_semantic_problem() {
+        let document = json!({
+            "name": "io.github.user/weather",
+            "description": "Weather data",
+            "version": "latest"
+        });
         let issues = validate(&document);
         assert!(
-            issues.iter().any(|issue| issue.path == "/surprise"),
-            "the unknown property is reported: {issues:?}"
+            issues.iter().any(|issue| issue.path == "version"
+                && issue.r#type == "semantic"
+                && issue.reference == "reserved-version-string"),
+            "the reserved version is reported: {issues:?}"
+        );
+    }
+
+    #[test]
+    fn a_name_that_is_not_a_name_is_refused_as_a_semantic_problem() {
+        let document = json!({
+            "name": "not/a/name/with/slashes",
+            "description": "Weather data",
+            "version": "1.0.2"
+        });
+        let issues = validate(&document);
+        assert!(
+            issues.iter().any(|issue| issue.path == "name"
+                && issue.r#type == "semantic"
+                && issue.reference == "invalid-server-name"),
+            "the name is reported: {issues:?}"
         );
     }
 
@@ -581,7 +774,7 @@ mod tests {
         assert!(
             issues
                 .iter()
-                .any(|issue| issue.path == "/packages/0/transport"),
+                .any(|issue| issue.path == "packages[0].transport"),
             "the missing transport is reported: {issues:?}"
         );
     }
@@ -603,7 +796,7 @@ mod tests {
         assert!(
             issues
                 .iter()
-                .any(|issue| issue.path == "/packages/0/fileSha256"),
+                .any(|issue| issue.path == "packages[0].fileSha256"),
             "the bad digest is reported: {issues:?}"
         );
     }
@@ -618,7 +811,7 @@ mod tests {
         });
         let issues = validate(&document);
         assert!(
-            issues.iter().any(|issue| issue.path == "/websiteUrl"),
+            issues.iter().any(|issue| issue.path == "websiteUrl"),
             "the bad address is reported: {issues:?}"
         );
     }

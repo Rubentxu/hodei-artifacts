@@ -29,7 +29,7 @@ use axum::{
 use hodei_authz::VerifiedContext;
 use hodei_catalog::{
     AssetDisposition, CatalogError, CatalogWriter, PackageCoordinates, Publication,
-    RepositoryDescriptor, RepositoryFormat, RepositoryMode,
+    RepositoryDescriptor, RepositoryFormat, RepositoryMode, mcp,
 };
 use hodei_evidence::domain::content::ContentDigest;
 
@@ -215,6 +215,21 @@ pub async fn publish(
     )
     .await?;
     let target = the_target(&uri)?;
+    // The repository of the descriptors is **reserved**. Its content is
+    // the set of the descriptors that the registry of descriptors
+    // composed, and the publication of the descriptors is what writes
+    // there. The raw surface writes bytes at a path, and a byte that
+    // nobody composed is not a descriptor: it would be a file that the
+    // reading surface would have to recognize and refuse. The refusal
+    // is here, at the door, and it is a 403: the repository has an
+    // owner and this surface is not it.
+    if target.repository == mcp::REGISTRY_REPOSITORY_KEY {
+        return Err(RawApiError::ReservedNamespace(
+            "the registry of the descriptors is reserved: it is written by the \
+             publication of the descriptors and not by the raw surface"
+                .to_string(),
+        ));
+    }
     let repository = the_repository(&state, &context, &target.repository).await?;
     // The credential of a publisher IS its grant (the registry record an
     // administrator authorized with `ManageTrustedPublishers`), already

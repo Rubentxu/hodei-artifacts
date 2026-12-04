@@ -50,6 +50,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::conformance::Accreditation;
+use crate::model::RepositoryFormat;
 
 /// The version of the contract this registry speaks.
 pub const API_VERSION: &str = "v0.1";
@@ -239,6 +240,114 @@ pub fn version_is_sane(version: &str) -> bool {
 /// The path of the asset that holds a descriptor.
 pub fn asset_path(namespace: &str, name: &str, version: &str) -> String {
     format!("servers/{namespace}/{name}/{version}/server.json")
+}
+
+/// The name and the version that the path of a descriptor carries.
+///
+/// The path of a descriptor is `servers/{namespace}/{name}/{version}/server.json`
+/// and the coordinates of the asset that holds it are the name of the
+/// server and its version. **Both** at the same time is the mark of a
+/// descriptor that this registry published: the raw surface names an
+/// asset after its own path and its own digest, so a file that another
+/// surface wrote cannot carry that mark, whatever its bytes say.
+///
+/// It is the reason the reading surface can serve a set of descriptors
+/// without trusting the bytes of the files it finds: it serves the ones
+/// this registry composed, and nothing else.
+pub fn the_descriptor_at(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("servers/")?;
+    let mut segments = rest.split('/');
+    let namespace = segments.next()?;
+    let name = segments.next()?;
+    let version = segments.next()?;
+    if segments.next()? != "server.json" || segments.next().is_some() {
+        return None;
+    }
+    if !namespace_is_sane(namespace) || !name_is_sane(name) || !version_is_sane(version) {
+        return None;
+    }
+    Some((format!("{namespace}/{name}"), version.to_string()))
+}
+
+/// The kinds of registry a package may come from.
+///
+/// It is the enumeration of the deployment: a package that names another
+/// kind of registry is refused before it is stored, because the registry
+/// does not know how to resolve it and would have to answer "external"
+/// about a thing it does not even understand.
+pub const REGISTRY_TYPES: &[&str] = &["npm", "pypi", "cargo", "nuget", "oci", "mcpb"];
+
+/// The format of the deployment that serves a kind of package.
+///
+/// The MCPB bundle is served as **raw**: it is an archive at a path, and
+/// the raw surface is what serves it.
+pub fn the_format_of(registry_type: &str) -> Option<RepositoryFormat> {
+    match registry_type.to_ascii_lowercase().as_str() {
+        "npm" => Some(RepositoryFormat::Npm),
+        "pypi" => Some(RepositoryFormat::PyPi),
+        "cargo" => Some(RepositoryFormat::Cargo),
+        "nuget" => Some(RepositoryFormat::NuGet),
+        "oci" => Some(RepositoryFormat::Oci),
+        "mcpb" => Some(RepositoryFormat::Raw),
+        _ => None,
+    }
+}
+
+/// Whether an identifier is the identifier of a package of a registry.
+///
+/// The identifier is a **reference slot**: it names a package that exists
+/// somewhere, and the name of a package has a grammar per ecosystem. The
+/// grammar is the one the deployment uses to publish and to resolve that
+/// ecosystem, so a package that is named the way this deployment would
+/// name it is accepted and anything else is refused.
+///
+/// The rule is not there to be strict with the ecosystem: it is there
+/// because a name is a **name** and a free text is not. A credential
+/// written in this slot has characters that no name of any ecosystem
+/// admits, and it is refused before it is stored.
+///
+/// The MCPB bundle is not a name but an address, and it is checked as
+/// one; this function says `false` for it because the address has rules
+/// of its own.
+pub fn the_identifier_is_sane(registry_type: &str, identifier: &str) -> bool {
+    match registry_type.to_ascii_lowercase().as_str() {
+        // The names that already exist are accepted as they are: a proxy
+        // serves what the upstream published, and the upstream published
+        // names with capital letters before the rule of the new packages
+        // was written.
+        "npm" => crate::npm::PackageName::parse(identifier, false).is_ok(),
+        "pypi" => crate::pypi::ProjectName::parse(identifier).is_ok(),
+        "cargo" => crate::cargo::normalize(identifier).is_ok(),
+        "nuget" => crate::nuget::valid_id(identifier).is_ok(),
+        "oci" => oci_name_is_sane(identifier),
+        _ => false,
+    }
+}
+
+/// The grammar of the name of an image.
+///
+/// It is the grammar of the distribution specification: components of
+/// lowercase alphanumerics separated by dots, dashes or underscores, that
+/// begin and end with an alphanumeric.
+fn oci_name_is_sane(name: &str) -> bool {
+    if name.is_empty() || name.len() > 255 {
+        return false;
+    }
+    name.split('/').all(|component| {
+        !component.is_empty()
+            && component.len() <= 63
+            && component.chars().next().is_some_and(|character| {
+                character.is_ascii_lowercase() || character.is_ascii_digit()
+            })
+            && component.chars().last().is_some_and(|character| {
+                character.is_ascii_lowercase() || character.is_ascii_digit()
+            })
+            && component.chars().all(|character| {
+                character.is_ascii_lowercase()
+                    || character.is_ascii_digit()
+                    || matches!(character, '.' | '-' | '_')
+            })
+    })
 }
 
 /// The canonical bytes of a descriptor.

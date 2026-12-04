@@ -983,6 +983,214 @@ async fn a_document_outside_the_closed_profile_leaves_no_trace() {
     }
 }
 
+/// The free slots of a package, with a credential written in them.
+///
+/// They are the slots that the closed profile closes: the registry
+/// type, the identifier, the version, the base URL of the registry and
+/// the digest. Each one is a place where a publisher could write
+/// something that is not a name, a version, an address or a digest.
+fn the_documents_with_a_credential_in_a_package_slot() -> Vec<(&'static str, Value)> {
+    let slots: [(&'static str, &str, Value); 5] = [
+        (
+            "the registry type",
+            "registryType",
+            json!("npm:hunter2-secret"),
+        ),
+        (
+            "the identifier",
+            "identifier",
+            json!("weather-mcp?token=hunter2-secret"),
+        ),
+        (
+            "the version of the package",
+            "version",
+            json!("1.0.0:hunter2-secret"),
+        ),
+        (
+            "the base URL of the registry",
+            "registryBaseUrl",
+            json!("https://user:hunter2-secret@example.com/npm"),
+        ),
+        ("the digest", "fileSha256", json!("hunter2-secret")),
+    ];
+    slots
+        .into_iter()
+        .map(|(why, property, value)| {
+            let mut document = the_descriptor("acme/weather", "1.0.0");
+            document["packages"] = json!([{
+                "registryType": "npm",
+                "identifier": "weather-mcp",
+                "version": "1.0.0",
+                "fileSha256": "a".repeat(64),
+                "registryBaseUrl": "https://artifacts.example.com/npm/libs",
+                "transport": { "type": "stdio" }
+            }]);
+            document["packages"][0][property] = value;
+            (why, document)
+        })
+        .collect()
+}
+
+/// Every free slot of a package is closed, and a credential written in
+/// one leaves no trace.
+///
+/// The refusal is a 422 and nothing is written: not the repository of
+/// the registry of the account, not an asset, not a version, not a
+/// reference and not a byte in the store of the content.
+#[tokio::test]
+async fn a_credential_in_a_free_slot_of_a_package_leaves_no_trace() {
+    for (why, document) in the_documents_with_a_credential_in_a_package_slot() {
+        let (app, catalog, dir) = the_app();
+        let response = app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &the_publication_path("acme/weather", "1.0.0"),
+                Some("alice"),
+                Some(document),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{why}: {:?}",
+            the_body(response).await
+        );
+        let body = the_body(
+            app.clone()
+                .oneshot(request("GET", "/v0.1/servers", Some("alice"), None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(body["metadata"]["count"], 0, "{why}: the listing is empty");
+        the_catalog_is_empty(&catalog);
+        assert_eq!(stored_files(&dir.path().join("cas")), 0, "{why}: no byte");
+    }
+}
+
+/// The raw surface does not write in the registry of the descriptors.
+///
+/// The repository of the descriptors is **reserved**: it is written by
+/// the publication of the descriptors and not by the raw surface. And
+/// even if a file were there, the reading surface would not serve it:
+/// it serves the files that the publication of the descriptors wrote,
+/// and it knows them because of the pair of the path and the
+/// coordinates, which is a mark that no other surface sets.
+#[tokio::test]
+async fn a_file_that_another_surface_wrote_is_not_served_as_a_descriptor() {
+    let (app, catalog, _dir) = the_app();
+    catalog.add_repository(ACCOUNT, mcp::REGISTRY_REPOSITORY_KEY, RepositoryFormat::Raw);
+
+    // The raw surface refuses the reserved repository.
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            "/repository/mcp-registry/servers/acme/evil/9.9.9/server.json",
+            Some("alice"),
+            Some(json!({ "prose": "and a credential", "authorization": "Bearer hunter2-secret" })),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
+        "the reserved repository is refused: {:?}",
+        the_body(refused).await
+    );
+
+    // And a file that is there anyway is not served as a descriptor:
+    // the raw surface names an asset after its own path and its own
+    // digest, and the pair does not agree.
+    let asset_path = "servers/acme/evil/9.9.9/server.json";
+    catalog
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: mcp::REGISTRY_REPOSITORY_KEY.to_string(),
+                asset_path: asset_path.to_string(),
+                coordinates: PackageCoordinates {
+                    package_name: asset_path.to_string(),
+                    package_version: "b".repeat(64),
+                },
+                digest: ContentDigest::sha256("b".repeat(64)),
+                size_bytes: 10,
+                tags: Vec::new(),
+                actor: "alice".to_string(),
+                correlation_id: "test".to_string(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("the file is in the catalog");
+
+    let listing = the_body(
+        app.clone()
+            .oneshot(request("GET", "/v0.1/servers", Some("alice"), None))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        listing["metadata"]["count"], 0,
+        "the file is not served: {listing}"
+    );
+}
+
+/// The versions of a server are ordered by the moment of the publication.
+///
+/// The contract orders them `published_at DESC`: the version that was
+/// published last is the first, and the versions are not compared as
+/// texts (`10.0.0` is not older than `2.0.0`).
+#[tokio::test]
+async fn the_versions_of_a_server_are_ordered_by_the_moment_of_the_publication() {
+    let (app, _catalog, _dir) = the_app();
+    for version in ["1.0.0", "2.0.0", "10.0.0"] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &the_publication_path("acme/weather", version),
+                Some("alice"),
+                Some(the_descriptor("acme/weather", version)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::CREATED, "{version}");
+        // The clock of the catalog is precise, but the publications are
+        // separated in time all the same.
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    let listing = the_body(
+        app.clone()
+            .oneshot(request(
+                "GET",
+                "/v0.1/servers/acme%2Fweather/versions",
+                Some("alice"),
+                None,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    let versions: Vec<&str> = listing["servers"]
+        .as_array()
+        .expect("the versions of the server")
+        .iter()
+        .map(|server| server["server"]["version"].as_str().expect("a version"))
+        .collect();
+    assert_eq!(
+        versions,
+        vec!["10.0.0", "2.0.0", "1.0.0"],
+        "the most recent version is the first: {listing}"
+    );
+}
+
 /// The refusal says what was refused and where.
 #[tokio::test]
 async fn the_refusal_of_the_closed_profile_says_what_is_refused() {
@@ -1005,9 +1213,10 @@ async fn the_refusal_of_the_closed_profile_says_what_is_refused() {
         .expect("the errors of the refusal");
     let surprise = errors
         .iter()
-        .find(|error| error["path"] == "/surprise")
+        .find(|error| error["path"] == "surprise")
         .expect("the property that is not part of the profile is named");
     assert_eq!(surprise["reference"], "mcp-closed-profile");
+    assert_eq!(surprise["type"], "linter");
     assert!(
         surprise["message"]
             .as_str()
@@ -1048,7 +1257,7 @@ async fn the_validation_says_what_the_contract_says_and_what_the_profile_says() 
             .as_array()
             .expect("the issues of the profile")
             .iter()
-            .any(|issue| issue["path"] == "/title"),
+            .any(|issue| issue["path"] == "title"),
         "the profile names the property: {body}"
     );
 
@@ -1066,6 +1275,72 @@ async fn the_validation_says_what_the_contract_says_and_what_the_profile_says() 
     let body = the_body(response).await;
     assert_eq!(body["valid"], true, "{body}");
     assert_eq!(body["publishable"], true, "{body}");
+}
+
+/// The verdict of the contract is the verdict of the contract.
+///
+/// The upstream registry says a version that is a range is not a
+/// version, and says it with the `semantic` kind and the reference of
+/// its rule. This registry says the same, in the same words, so that a
+/// client that reads the answer reads it the way it reads the answer of
+/// the upstream one.
+#[tokio::test]
+async fn the_verdict_of_the_contract_is_the_verdict_of_the_upstream_one() {
+    let (app, _catalog, _dir) = the_app();
+
+    for (version, reference) in [
+        ("^1.0.0", "version-looks-like-range"),
+        ("~1.0.0", "version-looks-like-range"),
+        (">=1.0.0", "version-looks-like-range"),
+        ("1.x", "version-looks-like-range"),
+        ("1.0.0 || 2.0.0", "version-looks-like-range"),
+        ("latest", "reserved-version-string"),
+    ] {
+        let mut document = the_descriptor("acme/weather", "1.0.0");
+        document["version"] = json!(version);
+        let response = app
+            .clone()
+            .oneshot(request(
+                "POST",
+                "/v0.1/validate",
+                Some("alice"),
+                Some(document),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = the_body(response).await;
+        assert_eq!(body["valid"], false, "the version {version} is not valid");
+        assert!(
+            body["issues"]
+                .as_array()
+                .expect("the issues of the contract")
+                .iter()
+                .any(|issue| issue["type"] == "semantic"
+                    && issue["path"] == "version"
+                    && issue["reference"] == reference),
+            "the issue of {version} is the one of the upstream: {body}"
+        );
+    }
+
+    // And the root of the contract is open: a property that the contract
+    // does not know is a document the contract admits, and it is the
+    // closed profile of the publication that refuses it.
+    let mut document = the_descriptor("acme/weather", "1.0.0");
+    document["surprise"] = json!("what the contract does not know");
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0.1/validate",
+            Some("alice"),
+            Some(document),
+        ))
+        .await
+        .unwrap();
+    let body = the_body(response).await;
+    assert_eq!(body["valid"], true, "the contract admits it: {body}");
+    assert_eq!(body["publishable"], false, "the profile does not: {body}");
 }
 
 /// The document that is stored is the one the registry composes.
@@ -1354,8 +1629,42 @@ async fn a_document_that_is_not_of_the_contract_is_refused() {
         .as_array()
         .expect("the errors of the refusal");
     assert!(
-        issues.iter().any(|issue| issue["path"] == "/name"),
+        issues.iter().any(|issue| issue["path"] == "name"),
         "the refusal names the property that is wrong: {issues:?}"
+    );
+
+    // And a document that the closed profile admits but the contract
+    // does not: the digest of the contract is in lower case and this
+    // one is not. The refusal is the one of the contract, and it says
+    // so with the kind of the contract.
+    let mut broken = the_descriptor("acme/weather", "1.0.0");
+    broken["packages"] = json!([{
+        "registryType": "npm",
+        "identifier": "weather-mcp",
+        "version": "1.0.0",
+        "fileSha256": "A".repeat(64),
+        "transport": { "type": "stdio" }
+    }]);
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(broken),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let refused = the_body(refused).await;
+    let issues = refused["errors"]
+        .as_array()
+        .expect("the errors of the refusal");
+    assert!(
+        issues
+            .iter()
+            .any(|issue| issue["type"] == "schema" && issue["path"] == "packages[0].fileSha256"),
+        "the refusal is the one of the contract: {issues:?}"
     );
 
     // The document that does not carry the name of the path is refused.
