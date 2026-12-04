@@ -1438,8 +1438,8 @@ async fn a_file_that_another_surface_wrote_is_not_served_as_a_descriptor() {
     let listing: Value = serde_json::from_str(&listing).expect("the listing is a document");
     assert_eq!(listing["metadata"]["count"], 0, "the listing is empty");
 
-    // The versions of the server: an empty list, as for any server that
-    // has none.
+    // The versions of the server: there is no such server, and the
+    // upstream answers a server that does not exist with a 404.
     let answer = app
         .clone()
         .oneshot(request(
@@ -1452,15 +1452,15 @@ async fn a_file_that_another_surface_wrote_is_not_served_as_a_descriptor() {
         .unwrap();
     let status = answer.status();
     let text = the_text(answer).await;
-    assert_eq!(status, StatusCode::OK, "{text}");
+    assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
     assert!(
         !text.contains("hunter2-secret"),
         "the credential is not served: {text}"
     );
     let versions: Value = serde_json::from_str(&text).expect("the versions are a document");
     assert_eq!(
-        versions["metadata"]["count"], 0,
-        "there is no version: {text}"
+        versions["detail"], "Server not found",
+        "the refusal is the one of the upstream: {text}"
     );
 
     // One version, and the Hodei view of it: there is no such server.
@@ -1531,6 +1531,227 @@ async fn the_versions_of_a_server_are_ordered_by_the_moment_of_the_publication()
         vec!["10.0.0", "2.0.0", "1.0.0"],
         "the most recent version is the first: {listing}"
     );
+}
+
+/// The publication of a version.
+async fn publish(app: axum::Router, name: &str, version: &str) {
+    let response = app
+        .oneshot(request(
+            "PUT",
+            &the_publication_path(name, version),
+            Some("alice"),
+            Some(the_descriptor(name, version)),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(response.status(), StatusCode::CREATED, "{version}");
+    // The clock of the catalog is precise, but the publications are
+    // separated in time all the same.
+    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+}
+
+/// The versions of a server, as the registry serves them.
+async fn the_versions(app: axum::Router) -> Vec<Value> {
+    let response = app
+        .oneshot(request(
+            "GET",
+            "/v0.1/servers/acme%2Fweather/versions",
+            Some("alice"),
+            None,
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = the_body(response).await;
+    body["servers"]
+        .as_array()
+        .expect("the versions of the server")
+        .clone()
+}
+
+/// The version of the detail of a version, or `latest`.
+async fn the_detail_of(app: axum::Router, version: &str) -> Value {
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/v0.1/servers/acme%2Fweather/versions/{version}"),
+            Some("alice"),
+            None,
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(response.status(), StatusCode::OK, "{version}");
+    the_body(response).await
+}
+
+/// The three points of the dialect that talk about the latest version.
+///
+/// The filter of the listing, the detail of `latest` and the mark of
+/// `isLatest` have to say the same thing: they are three ways of
+/// asking the same question.
+async fn the_latest_of_three_points(app: axum::Router) -> (String, String, bool) {
+    let versions = the_versions(app.clone()).await;
+    // The filter of the listing.
+    let listing = the_body(
+        app.clone()
+            .oneshot(request(
+                "GET",
+                "/v0.1/servers?version=latest",
+                Some("alice"),
+                None,
+            ))
+            .await
+            .expect("the response"),
+    )
+    .await;
+    let filtered: Vec<&str> = listing["servers"]
+        .as_array()
+        .expect("the listing of the latest")
+        .iter()
+        .map(|server| server["server"]["version"].as_str().expect("a version"))
+        .collect();
+    // The detail of `latest`.
+    let detail = the_detail_of(app.clone(), "latest").await;
+    let latest = detail["server"]["version"]
+        .as_str()
+        .expect("a version")
+        .to_string();
+    // The mark of `isLatest`.
+    let marked: Vec<&str> = versions
+        .iter()
+        .filter(|server| {
+            server["_meta"]["io.modelcontextprotocol.registry/official"]["isLatest"] == true
+        })
+        .map(|server| server["server"]["version"].as_str().expect("a version"))
+        .collect();
+    assert_eq!(
+        filtered,
+        vec![latest.as_str()],
+        "the filter of the listing brings the latest one: {listing}"
+    );
+    assert_eq!(
+        marked,
+        vec![latest.as_str()],
+        "the mark of isLatest is in the latest one: {versions:?}"
+    );
+    (
+        latest,
+        versions
+            .first()
+            .and_then(|server| server["server"]["version"].as_str())
+            .expect("a version")
+            .to_string(),
+        marked.len() == 1,
+    )
+}
+
+/// The latest version is the one the rule of the upstream chooses.
+///
+/// The upstream compares two semantic versions as semantic versions, a
+/// semantic version always beats one that is not, and two versions that
+/// are not semantic are ordered by the moment of their publication. This
+/// registry follows that rule, and the order of the listing stays the
+/// one of the contract: by the moment of the publication.
+#[tokio::test]
+async fn the_latest_version_is_the_greatest_semantic_one() {
+    let (app, _catalog, _dir) = the_app();
+    // The greater version is published FIRST: the date says the other
+    // one is the latest, and the rule of the upstream says this one.
+    publish(app.clone(), "acme/weather", "2.0.0").await;
+    publish(app.clone(), "acme/weather", "1.0.0").await;
+
+    let (latest, first_of_the_listing, one_mark) = the_latest_of_three_points(app.clone()).await;
+    assert_eq!(
+        latest, "2.0.0",
+        "the greatest semantic version is the latest, even when it was published first"
+    );
+    assert_eq!(
+        first_of_the_listing, "1.0.0",
+        "the listing is ordered by the moment of the publication: the latest is not the first"
+    );
+    assert!(one_mark, "there is one and only one marked version");
+}
+
+/// Two versions that are not semantic are ordered by the moment of their
+/// publication.
+#[tokio::test]
+async fn the_latest_of_two_versions_that_are_not_semantic_is_the_most_recent_one() {
+    let (app, _catalog, _dir) = the_app();
+    publish(app.clone(), "acme/weather", "2026-01-01").await;
+    publish(app.clone(), "acme/weather", "2026-12-04").await;
+
+    let (latest, _, _) = the_latest_of_three_points(app.clone()).await;
+    assert_eq!(
+        latest, "2026-12-04",
+        "the most recent publication is the latest"
+    );
+}
+
+/// A semantic version is the latest even when a version that is not
+/// semantic was published later.
+#[tokio::test]
+async fn a_semantic_version_is_the_latest_even_when_a_plain_one_is_more_recent() {
+    let (app, _catalog, _dir) = the_app();
+    publish(app.clone(), "acme/weather", "1.0.0").await;
+    publish(app.clone(), "acme/weather", "2026-12-04").await;
+
+    let (latest, _, _) = the_latest_of_three_points(app.clone()).await;
+    assert_eq!(
+        latest, "1.0.0",
+        "the semantic version is the latest, even when the other one is more recent"
+    );
+}
+
+/// A server that does not exist is a 404, as in the upstream.
+///
+/// The listing of all the servers is not a 404: a registry with no
+/// server answers an empty listing. The versions of a server that does
+/// not exist are a 404, and so is a version that does not exist.
+#[tokio::test]
+async fn a_server_that_does_not_exist_is_not_found() {
+    let (app, _catalog, _dir) = the_app();
+
+    // The listing of all the servers answers, empty.
+    let listing = app
+        .clone()
+        .oneshot(request("GET", "/v0.1/servers", Some("alice"), None))
+        .await
+        .unwrap();
+    assert_eq!(listing.status(), StatusCode::OK);
+    let listing = the_body(listing).await;
+    assert_eq!(listing["metadata"]["count"], 0, "{listing}");
+
+    // The versions of a server that does not exist are a 404.
+    let answer = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/v0.1/servers/acme%2Fnothing/versions",
+            Some("alice"),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(answer.status(), StatusCode::NOT_FOUND);
+    let body = the_body(answer).await;
+    assert_eq!(body["detail"], "Server not found", "{body}");
+
+    // And a version that does not exist is a 404 too, with the same
+    // message: the upstream answers the two cases the same way.
+    publish(app.clone(), "acme/weather", "1.0.0").await;
+    for path in [
+        "/v0.1/servers/acme%2Fweather/versions/9.9.9",
+        "/v0.1/servers/acme%2Fnothing/versions/1.0.0",
+    ] {
+        let answer = app
+            .clone()
+            .oneshot(request("GET", path, Some("alice"), None))
+            .await
+            .unwrap();
+        assert_eq!(answer.status(), StatusCode::NOT_FOUND, "{path}");
+        let body = the_body(answer).await;
+        assert_eq!(body["detail"], "Server not found", "{path}: {body}");
+    }
 }
 
 /// The refusal says what was refused and where.

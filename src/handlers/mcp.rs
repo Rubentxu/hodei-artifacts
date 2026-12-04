@@ -94,6 +94,14 @@ type CatalogWriterPort<'a> = &'a Arc<dyn CatalogWriter>;
 /// was touched and whether it is the latest version of its server.
 const REGISTRY_META: &str = "io.modelcontextprotocol.registry/official";
 
+/// The detail of the `404` of a server that does not exist.
+///
+/// It is the message of the upstream, and the upstream answers with it
+/// both for a server that does not exist and for a version that does not
+/// exist: a client of the contract reads the status, and the message is
+/// the same one the contract says.
+const SERVER_NOT_FOUND: &str = "Server not found";
+
 // ---------------------------------------------------------------------------
 // Failures
 // ---------------------------------------------------------------------------
@@ -357,24 +365,22 @@ fn the_catalog_error(error: &CatalogError) -> Failure {
 
 /// The latest version of every server, by name.
 ///
-/// The latest is the one published last. The contract compares the
-/// versions as text when it orders them, but the *latest* is the one
-/// that was published most recently: a version published later is the
-/// newer one even when its text sorts before.
+/// The latest is the one the **rule of the upstream** chooses: two
+/// semantic versions are compared as semantic versions, a semantic
+/// version always beats one that is not, and two versions that are not
+/// semantic are ordered by the moment of their publication.
+///
+/// It is not the same thing as the first of the listing: the listing of
+/// the versions of a server is ordered by the moment of the publication,
+/// and the latest version may not be that first one.
 fn the_latest(records: &[Record]) -> BTreeMap<String, String> {
-    let mut latest: BTreeMap<String, (chrono::DateTime<chrono::Utc>, &str)> = BTreeMap::new();
-    for record in records {
-        let entry = latest
-            .entry(record.name.clone())
-            .or_insert((record.published_at, &record.version));
-        if (record.published_at, record.version.as_str()) > (entry.0, entry.1) {
-            *entry = (record.published_at, &record.version);
-        }
-    }
-    latest
-        .into_iter()
-        .map(|(name, (_, version))| (name, version.to_string()))
-        .collect()
+    mcp::the_latest_versions(records.iter().map(|record| {
+        (
+            record.name.as_str(),
+            record.version.as_str(),
+            record.published_at,
+        )
+    }))
 }
 
 /// The page of records the query asks for.
@@ -570,6 +576,11 @@ pub async fn list_servers(
 /// (`ORDER BY published_at DESC`). The versions are not compared as
 /// texts here: `10.0.0` is not older than `2.0.0`, it was published
 /// later.
+///
+/// A server that does not exist is a `404`, as in the upstream: a client
+/// of the contract has to be able to tell "this server does not exist"
+/// from "this server has no versions", and the upstream answers the first
+/// with `404 "Server not found"`.
 pub async fn list_versions(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -578,7 +589,7 @@ pub async fn list_versions(
     let context = authenticate(&state, &headers).await?;
     let name = the_server_name(&name)?;
     let Some(repository) = the_registry(&state, &context).await? else {
-        return Ok(Json(json!({ "servers": [], "metadata": { "count": 0 } })));
+        return Err(Failure::not_found(SERVER_NOT_FOUND));
     };
     the_decision(&state, &context, &repository)?;
     let records = the_records(&state, &context, &repository).await?;
@@ -587,6 +598,9 @@ pub async fn list_versions(
         .iter()
         .filter(|record| record.name == name.as_str())
         .collect();
+    if versions.is_empty() {
+        return Err(Failure::not_found(SERVER_NOT_FOUND));
+    }
     // The most recent first, and the version settles the tie: two
     // versions published in the same instant are ordered by their text,
     // so that the answer is the same for every client.
@@ -607,8 +621,13 @@ pub async fn list_versions(
 
 /// `GET /v0.1/servers/{name}/versions/{version}`
 ///
-/// One version of one server. The version `latest` is the one that was
-/// published last.
+/// One version of one server. The version `latest` is the one that the
+/// rule of the upstream chooses (see [`the_latest`]).
+///
+/// A server or a version that does not exist is a `404 "Server not
+/// found"`, as in the upstream: the upstream answers the two cases with
+/// the same message, and a client of the contract reads the status and
+/// not the prose.
 pub async fn get_version(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -617,7 +636,7 @@ pub async fn get_version(
     let context = authenticate(&state, &headers).await?;
     let name = the_server_name(&name)?;
     let Some(repository) = the_registry(&state, &context).await? else {
-        return Err(Failure::not_found("there is no such server"));
+        return Err(Failure::not_found(SERVER_NOT_FOUND));
     };
     the_decision(&state, &context, &repository)?;
     let records = the_records(&state, &context, &repository).await?;
@@ -628,12 +647,12 @@ pub async fn get_version(
         Some(version.clone())
     };
     let Some(wanted) = wanted else {
-        return Err(Failure::not_found("there is no such version"));
+        return Err(Failure::not_found(SERVER_NOT_FOUND));
     };
     let record = records
         .iter()
         .find(|record| record.name == name.as_str() && record.version == wanted)
-        .ok_or_else(|| Failure::not_found("there is no such version"))?;
+        .ok_or_else(|| Failure::not_found(SERVER_NOT_FOUND))?;
     let document = the_document(&state, &record.digest).await?;
     Ok(Json(the_server_response(record, &document, &latest)))
 }

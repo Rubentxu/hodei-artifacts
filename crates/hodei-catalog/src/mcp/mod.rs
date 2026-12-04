@@ -45,6 +45,9 @@
 pub mod profile;
 pub mod schema;
 
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -235,6 +238,138 @@ pub fn version_is_sane(version: &str) -> bool {
         return false;
     }
     true
+}
+
+/// The rank of a version for the choice of the latest one.
+///
+/// The rank is decided **per version**, not per pair of versions: a
+/// version is categorized once (semantic or not) and the comparison never
+/// parses a version again. A comparator that parses inside the
+/// comparison is the one that panicked in a `sort_by` with twenty-one
+/// elements in this repository (HSP-378): the panic does not belong to a
+/// rule, it belongs to a shape.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VersionRank {
+    /// A semantic version: it always beats a version that is not one.
+    Semantic {
+        /// The version, parsed.
+        version: semver::Version,
+        /// When it was published: it settles a tie between two versions
+        /// with the same semantic version.
+        published_at: DateTime<Utc>,
+    },
+    /// A version that is not a semantic version: the moment of the
+    /// publication decides between two of them.
+    Other {
+        /// When it was published.
+        published_at: DateTime<Utc>,
+        /// The version as it is written: it settles a tie between two
+        /// versions published in the same instant.
+        version: String,
+    },
+}
+
+impl VersionRank {
+    /// The rank of a version, with the rule of the upstream.
+    pub fn of(version: &str, published_at: DateTime<Utc>) -> Self {
+        match parse_a_semantic_version(version) {
+            Some(parsed) => Self::Semantic {
+                version: parsed,
+                published_at,
+            },
+            None => Self::Other {
+                published_at,
+                version: version.to_string(),
+            },
+        }
+    }
+}
+
+impl Ord for VersionRank {
+    fn cmp(&self, other: &Self) -> Ordering {
+        match (self, other) {
+            (
+                Self::Semantic {
+                    version: one,
+                    published_at: one_at,
+                },
+                Self::Semantic {
+                    version: two,
+                    published_at: two_at,
+                },
+            ) => one.cmp(two).then_with(|| one_at.cmp(two_at)),
+            (Self::Semantic { .. }, Self::Other { .. }) => Ordering::Greater,
+            (Self::Other { .. }, Self::Semantic { .. }) => Ordering::Less,
+            (
+                Self::Other {
+                    published_at: one_at,
+                    version: one,
+                },
+                Self::Other {
+                    published_at: two_at,
+                    version: two,
+                },
+            ) => one_at.cmp(two_at).then_with(|| one.cmp(two)),
+        }
+    }
+}
+
+impl PartialOrd for VersionRank {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Whether a version is a semantic version, with the rule of the upstream.
+///
+/// The upstream accepts an optional `v` prefix and demands exactly three
+/// parts (`major.minor.patch`), with an optional prerelease and an
+/// optional build. A version with two parts (`1.2`) or with four (`1.2.3.4`)
+/// is not a semantic version.
+pub fn is_a_semantic_version(version: &str) -> bool {
+    parse_a_semantic_version(version).is_some()
+}
+
+/// The version, parsed, when it is a semantic version.
+///
+/// The `v` prefix that the upstream accepts is removed before the parse,
+/// because the parser of this workspace does not take it.
+fn parse_a_semantic_version(version: &str) -> Option<semver::Version> {
+    let without_prefix = version.strip_prefix('v').unwrap_or(version);
+    semver::Version::parse(without_prefix).ok()
+}
+
+/// The latest version of every server, with the rule of the upstream.
+///
+/// The rule is the one of the upstream registry:
+///
+/// 1. two semantic versions are compared as semantic versions;
+/// 2. a semantic version always beats one that is not;
+/// 3. two versions that are not semantic are ordered by the moment of
+///    their publication.
+///
+/// The **order of the listing** is a different thing and does not follow
+/// this rule: the listing of the versions of a server is ordered by the
+/// moment of the publication, and the latest version may well not be the
+/// first of that list.
+pub fn the_latest_versions<'a, I>(versions: I) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str, DateTime<Utc>)>,
+{
+    let mut latest: BTreeMap<String, (&'a str, VersionRank)> = BTreeMap::new();
+    for (name, version, published_at) in versions {
+        let rank = VersionRank::of(version, published_at);
+        match latest.get(name) {
+            Some((_, best)) if *best >= rank => {}
+            _ => {
+                latest.insert(name.to_string(), (version, rank));
+            }
+        }
+    }
+    latest
+        .into_iter()
+        .map(|(name, (version, _))| (name, version.to_string()))
+        .collect()
 }
 
 /// The path of the asset that holds a descriptor.
@@ -1025,5 +1160,129 @@ mod tests {
                 "{identifier:?} is not a name of {registry_type}"
             );
         }
+    }
+
+    /// A semantic version is the one the upstream calls semantic: exactly
+    /// three parts, with an optional `v` prefix and an optional
+    /// prerelease and build.
+    #[test]
+    fn a_semantic_version_is_the_one_of_the_upstream() {
+        for version in [
+            "1.2.3",
+            "v1.2.3",
+            "1.2.3-alpha.1",
+            "v1.2.3-alpha.1+build.7",
+            "0.0.0",
+            "10.20.30",
+        ] {
+            assert!(
+                is_a_semantic_version(version),
+                "{version} is a semantic version"
+            );
+        }
+        for version in [
+            "1.2",
+            "1",
+            "1.2.3.4",
+            "2026-12-04",
+            "latest",
+            "V1.2.3",
+            "1.2.x",
+            "01.2.3",
+        ] {
+            assert!(
+                !is_a_semantic_version(version),
+                "{version} is not a semantic version"
+            );
+        }
+    }
+
+    /// The latest of two semantic versions is the greater one, even when
+    /// it was published before.
+    #[test]
+    fn the_latest_of_two_semantic_versions_is_the_greater_one() {
+        let older = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        let newer = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        let latest = the_latest_versions([
+            ("acme/weather", "1.0.0", newer),
+            ("acme/weather", "2.0.0", older),
+        ]);
+        assert_eq!(
+            latest.get("acme/weather").map(String::as_str),
+            Some("2.0.0"),
+            "the greater semantic version is the latest, even when it was published first"
+        );
+    }
+
+    /// A semantic version beats a version that is not one, even when the
+    /// other one was published later.
+    #[test]
+    fn the_latest_of_a_semantic_and_a_plain_version_is_the_semantic_one() {
+        let older = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        let newer = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        let latest = the_latest_versions([
+            ("acme/weather", "1.0.0", older),
+            ("acme/weather", "2026-12-04", newer),
+        ]);
+        assert_eq!(
+            latest.get("acme/weather").map(String::as_str),
+            Some("1.0.0"),
+            "the semantic version is the latest, even when the other one is newer"
+        );
+    }
+
+    /// Two versions that are not semantic are ordered by the moment of
+    /// their publication.
+    #[test]
+    fn the_latest_of_two_plain_versions_is_the_most_recent_one() {
+        let older = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        let newer = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        let latest = the_latest_versions([
+            ("acme/weather", "2026-01-01", older),
+            ("acme/weather", "2026-12-04", newer),
+        ]);
+        assert_eq!(
+            latest.get("acme/weather").map(String::as_str),
+            Some("2026-12-04"),
+            "the most recent publication is the latest"
+        );
+    }
+
+    /// The rank is a total order: it does not depend on the order in
+    /// which the versions arrive, and it never parses a version twice.
+    #[test]
+    fn the_rank_is_a_total_order() {
+        let older = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        let newer = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        let versions = [
+            ("acme/weather", "1.0.0", newer),
+            ("acme/weather", "2.0.0", older),
+            ("acme/weather", "2026-12-04", newer),
+            ("acme/weather", "0.9.0", older),
+        ];
+        let forward = the_latest_versions(versions);
+        let backward = the_latest_versions(versions.into_iter().rev());
+        assert_eq!(forward, backward, "the order of arrival does not decide");
+        assert_eq!(
+            forward.get("acme/weather").map(String::as_str),
+            Some("2.0.0"),
+            "the greatest semantic version is the latest"
+        );
     }
 }
