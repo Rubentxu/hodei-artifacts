@@ -206,7 +206,9 @@ impl RepositoryFormat {
     /// - `conan` serves `hosted` and `proxy`; `group` is refused until a
     ///   composed resolution across members is proven with a real client.
     /// - `galaxy` serves `hosted` and `proxy` (the collections API v3 of a
-    ///   Galaxy server); `group` is refused until proven with a real client.
+    ///   Galaxy server) and `group`: the group composes the members of the
+    ///   account, and every collection version belongs to the member that
+    ///   owns it (HSP-376).
     /// - `helm` (classic chart index) serves `hosted` and `proxy`: the hosted
     ///   index is derived from the committed assets and the proxy mirrors an
     ///   upstream index.yaml with digest and .prov verification; `group` is
@@ -292,9 +294,15 @@ impl RepositoryFormat {
             // serves the proxy one: the client resolves a collection version
             // against the upstream and the service keeps what it downloaded,
             // following the signed redirections of the upstream under its own
-            // egress policy and without publishing anything. The group needs a
-            // composed resolution proven, before it can be promised.
-            RepositoryFormat::Galaxy => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
+            // egress policy and without publishing anything. The group composes
+            // the members of the account: the member that declares a version
+            // owns it, with its artifact, its digest and its signatures, and it
+            // never publishes.
+            RepositoryFormat::Galaxy => &[
+                RepositoryMode::Hosted,
+                RepositoryMode::Proxy,
+                RepositoryMode::Group,
+            ],
             // Hf serves the proxy one: the client resolves a model against
             // the upstream hub the repository declares and the service
             // keeps what it downloads, checking the bytes against the
@@ -393,12 +401,14 @@ impl RepositoryFormat {
                 RepositoryFormat::Conan,
                 RepositoryMode::Hosted | RepositoryMode::Proxy | RepositoryMode::Group,
             ) => "conan-v2",
-            // The dialect is the collections API v3 in both modalities:
+            // The dialect is the collections API v3 in every modality:
             // the proxy speaks the same v3 collections the hosted one
-            // speaks. The legacy roles API is not served in any of them.
-            (RepositoryFormat::Galaxy, RepositoryMode::Hosted | RepositoryMode::Proxy) => {
-                "ansible-galaxy-v3"
-            }
+            // speaks, and the group composes them. The legacy roles API
+            // is not served in any of them.
+            (
+                RepositoryFormat::Galaxy,
+                RepositoryMode::Hosted | RepositoryMode::Proxy | RepositoryMode::Group,
+            ) => "ansible-galaxy-v3",
             // The hosted cell and the proxy cell speak the APM Registry
             // HTTP API v1, the name the client fixes; the modality that is
             // not declarable answers above with the same name, as what is

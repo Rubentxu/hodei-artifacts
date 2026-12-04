@@ -74,7 +74,7 @@ Derived from [`RepositoryFormat::served()`](crates/hodei-catalog/src/model.rs), 
 | `rpm` | Yes | Yes | Yes | `/yum/{repo}/...` |
 | `terraform` | Yes | Yes | No | `/terraform/{repo}/...` |
 | `conan` | Yes | Yes | Yes | `/conan/{repo}/...` |
-| `galaxy` | Yes | Yes | No | `/galaxy/{repo}/...` |
+| `galaxy` | Yes | Yes | Yes | `/galaxy/{repo}/...` collections API v3; the group composes its members and every collection version belongs to the member that declares it (see [`docs/community/galaxy-group.md`](docs/community/galaxy-group.md)) |
 | `apm` | Yes | Yes | No | `/apm/{repo}/...` |
 | `helm` | Yes | Yes | Yes | `/helm/{repo}/...` classic `index.yaml` (hosted derived index via `PUT /helm/{repo}/...` and proxy mirror with egress/digest/.prov verification & offline cache; the group composes both into one index whose chart versions each belong to one member, never publishes; no classic `helm push`); Helm OCI keeps riding `oci` (`/v2/`) |
 | `hf` | No | Yes | No | `/hf/{repo}/...` read-only hub dialect: the proxy of models resolves a revision against the upstream hub and pins the commit it resolves to; the seeded read-only hub is not a modality that can be created |

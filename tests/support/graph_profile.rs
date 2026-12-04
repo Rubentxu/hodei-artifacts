@@ -639,7 +639,7 @@ pub async fn seed_groups(tenant: &GraphTenant, groups: &[serde_json::Value]) {
             // refuses it once the authorization has been decided.
             Some(
                 name @ ("npm" | "maven2" | "pypi" | "go" | "nuget" | "oci" | "rpm" | "cargo"
-                | "conan" | "helm" | "apm"),
+                | "conan" | "helm" | "apm" | "galaxy"),
             ) => format_of(Some(name)),
             _ => RepositoryFormat::Raw,
         };

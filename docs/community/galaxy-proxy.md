@@ -208,9 +208,8 @@ del artefacto se dejan como están.
   upstream ni publica contenido propio.
 - **No sirve la API de roles.** La superficie es de collections v3; la API
   legacy de roles no se anuncia ni se responde.
-- **No compone grupos.** El modo `group` de Galaxy sigue sin declararse:
-  componer una resolución entre varios miembros no está probado con el
-  cliente real.
+- **No compone grupos.** El modo `group` de Galaxy es otro modo, con su
+  propia referencia: [`galaxy-group.md`](galaxy-group.md).
 - **No entrega la URL del upstream.** Ni en el documento de versión ni en
   la respuesta del artefacto: el cliente no ve el upstream.
 - **No certifica el contenido de los textos opacos.** Lo que el upstream

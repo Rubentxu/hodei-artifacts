@@ -522,6 +522,11 @@ pipeline {
                         // remote, y cada revision viene del miembro que la
                         // posee).
                         "--test hsp375_conan_group",
+                        // HSP-376: el grupo de collections de Ansible Galaxy (el
+                        // cliente `ansible-galaxy` real instala una collection
+                        // propia y su dependencia por un solo servidor, y cada
+                        // version viene del miembro que la posee).
+                        "--test hsp376_galaxy_group",
                         "--test hsp217_galaxy_client",
                         "--test hsp232_go_group",
                         "--test hsp235_rpm_proxy",
