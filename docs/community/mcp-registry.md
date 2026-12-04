@@ -138,12 +138,15 @@ El informe JSON sale por la salida estándar y la traza por la estándar de erro
 `tests/hsp372_mcp_consumer_it.rs` es la prueba que monta el recorrido entero: levanta el **binario real** sobre un **Dgraph real**, publica el paquete con el **cliente npm real**, publica el descriptor por HTTP (con Cedar real) y ejecuta el consumidor de arriba. Es un target `*_it`: sin `HODEI_GRAPH_IT_ENDPOINT` se salta a sí mismo (el gate del pipeline declara `NOT_RUN`), y sin `node` o `npm` **falla**, porque un cliente que no está nunca es un verde.
 
 ```bash
-HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19080 \
+HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19391 \
 HODEI_GRAPH_IT_USER=groot \
 HODEI_GRAPH_IT_PASSWORD=password \
-HODEI_GRAPH_IT_ADMIN=127.0.0.1:18098 \
+HODEI_GRAPH_IT_ADMIN=127.0.0.1:19390 \
+HODEI_REQUIRE_IT=1 CARGO_TARGET_DIR=$PWD/target \
 cargo test --test hsp372_mcp_consumer_it -- --test-threads=1 --nocapture
 ```
+
+Los puertos son los del alpha de la corrida que esta en la evidencia; sin `HODEI_GRAPH_IT_ENDPOINT` la prueba se salta a si misma, y con `HODEI_REQUIRE_IT=1` ese salto es un fallo en vez de un verde.
 
 La salida de la última ejecución real está en [`evidence/mcp-registry-consumer-hsp372.txt`](../../evidence/mcp-registry-consumer-hsp372.txt), con el comando, las versiones y el hash que se comprobó.
 
