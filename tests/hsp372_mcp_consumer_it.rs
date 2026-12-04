@@ -205,10 +205,57 @@ fn a_real_consumer_discovers_a_server_and_installs_its_package() {
     let root = deployment.directory.path();
     std::fs::create_dir_all(root.join("home")).expect("the home of the client");
 
+    // The package is published with the real client, first: the content
+    // store has to hold bytes **before** the refusal is measured, because
+    // "no byte" is what an empty store says before anything happens.
+    let package_dir = root.join("package");
+    the_package(&package_dir);
+    let rc = the_npmrc(root, port, &token);
+    let published = Command::new("timeout")
+        .args([
+            "120",
+            npm.to_str().expect("the npm"),
+            "--userconfig",
+            rc.to_str().expect("the npmrc"),
+            "--globalconfig",
+            root.join("no-global-config")
+                .to_str()
+                .expect("the global config"),
+            "--cache",
+            root.join("cache").to_str().expect("the cache"),
+            "--no-audit",
+            "--no-fund",
+            "--loglevel=warn",
+            "--fetch-timeout=20000",
+            "--fetch-retries=0",
+            "publish",
+            "--access",
+            "public",
+        ])
+        .env("HOME", root.join("home"))
+        .current_dir(&package_dir)
+        .output()
+        .expect("npm runs");
+    eprintln!(
+        "npm publish:\n{}{}",
+        String::from_utf8_lossy(&published.stdout),
+        String::from_utf8_lossy(&published.stderr)
+    );
+    assert!(
+        published.status.success(),
+        "npm publish failed:\n{}{}",
+        String::from_utf8_lossy(&published.stdout),
+        String::from_utf8_lossy(&published.stderr)
+    );
+
     // A document that does not fit the closed profile leaves no trace in
     // the **real** graph and in the **real** content store: no
     // repository of the registry of the account, no asset, no byte.
     let bytes_before = stored_files(Path::new(&deployment.cas));
+    assert!(
+        bytes_before > 0,
+        "the content store holds bytes: the comparison that follows is not vacuous"
+    );
     let outside = root.join("outside.json");
     std::fs::write(
         &outside,
@@ -287,47 +334,6 @@ fn a_real_consumer_discovers_a_server_and_installs_its_package() {
         "the listing is empty: {listing}"
     );
 
-    // The package is published with the real client.
-    let package_dir = root.join("package");
-    the_package(&package_dir);
-    let rc = the_npmrc(root, port, &token);
-    let published = Command::new("timeout")
-        .args([
-            "120",
-            npm.to_str().expect("the npm"),
-            "--userconfig",
-            rc.to_str().expect("the npmrc"),
-            "--globalconfig",
-            root.join("no-global-config")
-                .to_str()
-                .expect("the global config"),
-            "--cache",
-            root.join("cache").to_str().expect("the cache"),
-            "--no-audit",
-            "--no-fund",
-            "--loglevel=warn",
-            "--fetch-timeout=20000",
-            "--fetch-retries=0",
-            "publish",
-            "--access",
-            "public",
-        ])
-        .env("HOME", root.join("home"))
-        .current_dir(&package_dir)
-        .output()
-        .expect("npm runs");
-    eprintln!(
-        "npm publish:\n{}{}",
-        String::from_utf8_lossy(&published.stdout),
-        String::from_utf8_lossy(&published.stderr)
-    );
-    assert!(
-        published.status.success(),
-        "npm publish failed:\n{}{}",
-        String::from_utf8_lossy(&published.stdout),
-        String::from_utf8_lossy(&published.stderr)
-    );
-
     // The digest of the descriptor is the digest of the bytes the service
     // serves: it is read from the service and not declared by hand.
     let tarball = root.join(format!("{PACKAGE}-{VERSION}.tgz"));
@@ -384,6 +390,37 @@ fn a_real_consumer_discovers_a_server_and_installs_its_package() {
         201,
         "the descriptor is published: {}",
         String::from_utf8_lossy(&answer.body)
+    );
+
+    // The publication wrote its bytes, and the republication of the same
+    // document writes none: the case of "nothing changed" is measured
+    // against a content store that holds bytes, and not against an empty
+    // one.
+    let bytes_after = stored_files(Path::new(&deployment.cas));
+    assert!(
+        bytes_after > bytes_before,
+        "the publication wrote the bytes of the descriptor: {bytes_before} -> {bytes_after}"
+    );
+    let answer = Curl::call(
+        port,
+        "PUT",
+        &format!("/api/v1/mcp/servers/acme%2Fweather/versions/{VERSION}"),
+        &token,
+        Some(&body),
+        Some("application/json"),
+        Some(&root.join("answer-again.json")),
+    )
+    .run();
+    assert_eq!(
+        answer.status,
+        201,
+        "the republication of the same descriptor is the same publication: {}",
+        String::from_utf8_lossy(&answer.body)
+    );
+    assert_eq!(
+        stored_files(Path::new(&deployment.cas)),
+        bytes_after,
+        "the republication wrote no byte in the content store that already held the bytes"
     );
 
     // And now the consumer, which is a program of its own.

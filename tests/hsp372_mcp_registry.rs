@@ -843,6 +843,35 @@ fn the_publication_path(name: &str, version: &str) -> String {
     )
 }
 
+/// The moments of a published version, as the registry serves them.
+///
+/// The `publishedAt` and the `updatedAt` of the metadata of the contract:
+/// the first is when it was published, the second is when it last moved.
+async fn the_moment_of(app: axum::Router, version: &str) -> (String, String) {
+    let response = app
+        .oneshot(request(
+            "GET",
+            &format!("/v0.1/servers/acme%2Fweather/versions/{version}"),
+            Some("alice"),
+            None,
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = the_body(response).await;
+    let official = &body["_meta"]["io.modelcontextprotocol.registry/official"];
+    (
+        official["publishedAt"]
+            .as_str()
+            .expect("the moment of the publication")
+            .to_string(),
+        official["updatedAt"]
+            .as_str()
+            .expect("the moment of the last move")
+            .to_string(),
+    )
+}
+
 // ---------------------------------------------------------------------------
 // The publication and the discovery
 // ---------------------------------------------------------------------------
@@ -1918,6 +1947,83 @@ async fn the_namespace_of_another_account_is_refused() {
     assert_eq!(traversal.status(), StatusCode::BAD_REQUEST);
 }
 
+/// A principal that may publish a descriptor in **any** namespace.
+///
+/// The namespace of a descriptor is a rule of the registry, and a rule
+/// that is not a permission has to be proved with a principal that **has**
+/// the permission: otherwise the refusal could be the permission and the
+/// rule would prove nothing. The policy gives the principal every
+/// permission the publication surface asks for.
+fn cedar_of_a_principal_that_may_publish_anywhere() -> Arc<dyn AuthorizerPort> {
+    cedar_of(
+        r#"permit(
+        principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+        action in [
+            Admin::Action::"AccessAdminApi",
+            Artifacts::Action::"CreateRepository",
+            Artifacts::Action::"UploadAsset",
+            Artifacts::Action::"DeleteAsset",
+            Artifacts::Action::"DownloadAsset"
+        ],
+        resource
+    );"#,
+    )
+}
+
+/// The refusal of the namespace is the rule of the namespace and not the
+/// permission of the principal.
+///
+/// The principal has every permission the publication asks for, and it
+/// publishes in its own namespace (`201`). The refusal of another
+/// namespace can then only come from the rule of the namespace, and the
+/// refusal says so.
+#[tokio::test]
+async fn a_principal_that_may_publish_anywhere_is_refused_in_the_namespace_of_another_account() {
+    let (app, _catalog, _dir) = the_app_with(cedar_of_a_principal_that_may_publish_anywhere());
+
+    // The control: the very same principal publishes in its own namespace.
+    let published = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(the_descriptor("acme/weather", "1.0.0")),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(
+        published.status(),
+        StatusCode::CREATED,
+        "the principal may publish: the refusal that follows is not a permission"
+    );
+
+    // And the namespace of another account is refused.
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("other/weather", "1.0.0"),
+            Some("alice"),
+            Some(the_descriptor("other/weather", "1.0.0")),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(
+        refused.status(),
+        StatusCode::FORBIDDEN,
+        "the namespace of another account is refused"
+    );
+    let body = the_body(refused).await;
+    assert!(
+        body["detail"]
+            .as_str()
+            .expect("the detail of the refusal")
+            .contains("namespace"),
+        "the refusal says that the namespace is what is refused: {body}"
+    );
+}
+
 /// A document that is not a `server.json` of the contract is refused, and
 /// the refusal says what is wrong.
 #[tokio::test]
@@ -2171,6 +2277,244 @@ async fn a_document_can_be_validated_without_publishing_it() {
     assert!(
         !invalid["issues"].as_array().expect("the issues").is_empty(),
         "the refusal says what is wrong"
+    );
+}
+
+/// The validation of a document without a credential is refused.
+///
+/// The upstream exposes `POST /v0.1/validate` without authentication; this
+/// registry does not, and the divergence is declared. The refusal has to
+/// come **before** the document is read: a validation without credential
+/// does not even parse the body, and it does not write anything.
+#[tokio::test]
+async fn the_validation_without_a_credential_is_unauthorized() {
+    let (app, catalog, dir) = the_app();
+
+    let refused = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0.1/validate",
+            None,
+            Some(the_descriptor("acme/weather", "1.0.0")),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(
+        refused.status(),
+        StatusCode::UNAUTHORIZED,
+        "the validation of a private registry asks for a credential"
+    );
+    let body = the_body(refused).await;
+    assert_eq!(body["title"], "Unauthorized", "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .expect("the detail of the refusal")
+            .contains("credential"),
+        "the refusal says that the credential is what is missing: {body}"
+    );
+
+    // The refusal leaves nothing behind: no repository of the registry of
+    // the account and no byte in the content store.
+    let state = catalog.state.lock().expect("the catalog");
+    assert!(
+        state.repositories.is_empty(),
+        "the refusal did not create the registry of the account"
+    );
+    drop(state);
+    assert_eq!(
+        stored_files(&dir.path().join("cas")),
+        0,
+        "the refusal wrote no byte in the content store"
+    );
+}
+
+/// The version of a server that was published is immutable, and the moment
+/// of the publication is the one the ordering uses.
+///
+/// The order of the versions of a server is the moment of the publication,
+/// and the moment that the registry serves is the `updated_at` of the
+/// asset of the catalog. Those are the same instant **because** a
+/// published version is never rewritten: a republication with another
+/// document is a conflict, and a republication with the same document is
+/// not a new publication. Without that, the ordering would follow the
+/// last write and not the publication.
+#[tokio::test]
+async fn a_published_version_keeps_its_moment_and_its_order() {
+    let (app, _catalog, _dir) = the_app();
+
+    for version in ["1.0.0", "2.0.0"] {
+        let published = app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &the_publication_path("acme/weather", version),
+                Some("alice"),
+                Some(the_descriptor("acme/weather", version)),
+            ))
+            .await
+            .expect("the response");
+        assert_eq!(published.status(), StatusCode::CREATED, "{version}");
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+
+    // The moment of each version, as the registry serves it.
+    let (published_at, updated_at) = the_moment_of(app.clone(), "1.0.0").await;
+    assert_eq!(
+        published_at, updated_at,
+        "the moment of the publication is the moment of the last move: the descriptor is not \
+         rewritten"
+    );
+
+    // The republication with the same document is not a new publication:
+    // it is a `201`, and it does not move the moment.
+    let same = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(the_descriptor("acme/weather", "1.0.0")),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(same.status(), StatusCode::CREATED);
+    assert_eq!(
+        the_moment_of(app.clone(), "1.0.0").await,
+        (published_at.clone(), updated_at.clone()),
+        "the republication did not move the moment of the version"
+    );
+
+    // And the republication with another document is a conflict, and it
+    // does not move it either.
+    let mut changed = the_descriptor("acme/weather", "1.0.0");
+    changed["websiteUrl"] = json!("https://weather.example.com");
+    let conflict = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(changed),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(conflict.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        the_moment_of(app.clone(), "1.0.0").await,
+        (published_at.clone(), updated_at.clone()),
+        "the conflict did not move the moment of the version"
+    );
+
+    // The order is the one of the moments, and the last version published
+    // is the latest one: the republication of an older version did not
+    // make it the latest.
+    let listing = the_body(
+        app.clone()
+            .oneshot(request(
+                "GET",
+                "/v0.1/servers/acme%2Fweather/versions",
+                Some("alice"),
+                None,
+            ))
+            .await
+            .expect("the response"),
+    )
+    .await;
+    let versions: Vec<&str> = listing["servers"]
+        .as_array()
+        .expect("the versions of the server")
+        .iter()
+        .map(|server| server["server"]["version"].as_str().expect("a version"))
+        .collect();
+    assert_eq!(
+        versions,
+        vec!["2.0.0", "1.0.0"],
+        "the most recent publication is the first: {listing}"
+    );
+    let latest = the_body(
+        app.clone()
+            .oneshot(request(
+                "GET",
+                "/v0.1/servers/acme%2Fweather/versions/latest",
+                Some("alice"),
+                None,
+            ))
+            .await
+            .expect("the response"),
+    )
+    .await;
+    assert_eq!(
+        latest["server"]["version"], "2.0.0",
+        "the latest is the version published last: {latest}"
+    );
+}
+
+/// The republication of a descriptor does not write a byte in the content
+/// store, and the store that is compared is not empty.
+///
+/// A check of the content store against an empty store proves nothing:
+/// "no byte" is what an empty store says before anything happens. The
+/// case that matters is the one where the store **holds** the bytes of a
+/// published descriptor and a republication does not add one more.
+#[tokio::test]
+async fn a_republication_writes_no_byte_in_a_content_store_that_holds_bytes() {
+    let (app, _catalog, dir) = the_app();
+    let store = dir.path().join("cas");
+
+    let published = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(the_descriptor("acme/weather", "1.0.0")),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(published.status(), StatusCode::CREATED);
+    let after_the_first = stored_files(&store);
+    assert!(
+        after_the_first > 0,
+        "the store holds the bytes of the published descriptor: the comparison that follows is \
+         not vacuous"
+    );
+
+    // A second version: the store grows, so the growth is measurable.
+    let published = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "2.0.0"),
+            Some("alice"),
+            Some(the_descriptor("acme/weather", "2.0.0")),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(published.status(), StatusCode::CREATED);
+    let after_the_second = stored_files(&store);
+    assert!(
+        after_the_second > after_the_first,
+        "a new version writes its bytes: {after_the_first} -> {after_the_second}"
+    );
+
+    // The republication of the first version does not write one more.
+    let same = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(the_descriptor("acme/weather", "1.0.0")),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(same.status(), StatusCode::CREATED);
+    assert_eq!(
+        stored_files(&store),
+        after_the_second,
+        "the republication wrote no byte in the store that already held the bytes"
     );
 }
 
