@@ -878,22 +878,34 @@ pub(crate) async fn verified_distribution(
     declared: &str,
 ) -> Result<Option<String>, Failure> {
     the_decision(state, context, crate::actions::download_asset(), repository)?;
-    let Some(version) = pypi::canonical_version(version) else { return Ok(None) };
+    let Some(version) = pypi::canonical_version(version) else {
+        return Ok(None);
+    };
     let view = match the_project(state, context, repository, project, "mcp-resolution").await {
         Ok(view) => view,
         Err(Failure::Raw(RawApiError::NotFound)) => return Ok(None),
         Err(error) => return Err(error),
     };
     for file in &view.files {
-        let Ok(distribution) = pypi::Distribution::parse(&file.entry.filename) else { continue };
-        if distribution.project != *project || distribution.version != version
-            || !file.entry.sha256.eq_ignore_ascii_case(declared) { continue; }
+        let Ok(distribution) = pypi::Distribution::parse(&file.entry.filename) else {
+            continue;
+        };
+        if distribution.project != *project
+            || distribution.version != version
+            || !file.entry.sha256.eq_ignore_ascii_case(declared)
+        {
+            continue;
+        }
         let path = format!("{project}/{}", file.entry.filename);
-        let asset = the_distribution(state, context, &file.owner, &path, file, "mcp-resolution").await?;
+        let asset =
+            the_distribution(state, context, &file.owner, &path, file, "mcp-resolution").await?;
         if asset.digest.value.eq_ignore_ascii_case(&file.entry.sha256) {
             return Ok(Some(asset.digest.value));
         }
-        return Err(RawApiError::BadGateway("the distribution does not match the hash the index published").into());
+        return Err(RawApiError::BadGateway(
+            "the distribution does not match the hash the index published",
+        )
+        .into());
     }
     Ok(None)
 }

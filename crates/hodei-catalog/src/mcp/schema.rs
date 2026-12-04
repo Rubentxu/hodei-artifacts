@@ -77,7 +77,9 @@ pub struct Issue {
 }
 
 impl Issue {
-    fn new(path: &str, message: impl Into<String>, reference: impl Into<String>) -> Self {
+    /// A problem of a document, with the path where it is and the rule
+    /// that refused it.
+    pub fn new(path: &str, message: impl Into<String>, reference: impl Into<String>) -> Self {
         Self {
             kind: "schema".to_string(),
             path: path.to_string(),
@@ -88,10 +90,12 @@ impl Issue {
     }
 }
 
-/// The problems against the fixed schema and the registry credential policy.
+/// The problems against the fixed schema.
 ///
-/// An empty answer means the document passes both checks. The policy cannot
-/// identify arbitrary secrets disguised as ordinary content.
+/// An empty answer means the document is a `server.json` of the contract.
+/// The rules of the **publication** are not here: they are the closed
+/// profile of the registry ([`crate::mcp::profile`]), and they are a
+/// stricter thing than the contract of the upstream registry.
 pub fn validate(document: &Value) -> Vec<Issue> {
     let root = schema();
     let mut issues = Vec::new();
@@ -109,72 +113,7 @@ pub fn validate(document: &Value) -> Vec<Issue> {
     }
     issues.extend(check(document, root, "", root));
     issues.extend(check_the_root_is_closed(document));
-    check_credentials(document, "", false, &mut issues);
     issues
-}
-
-// The schema allows values in inputs and arbitrary annotations. This policy
-// rejects credentials in identifiable slots, not secrets hidden in arbitrary prose.
-fn check_credentials(node: &Value, path: &str, sensitive: bool, issues: &mut Vec<Issue>) {
-    match node {
-        Value::Object(fields) => {
-            let secret_input = sensitive
-                || fields.get("isSecret").and_then(Value::as_bool) == Some(true)
-                || fields.get("name").and_then(Value::as_str).is_some_and(credential_name);
-            for (key, value) in fields {
-                let child = join(path, &key.replace('~', "~0").replace('/', "~1"));
-                if key == "variables" && secret_input && let Some(variables) = value.as_object() {
-                    for (name, input) in variables {
-                        let variable_path = join(&child, &name.replace('~', "~0").replace('/', "~1"));
-                        check_credentials(input, &variable_path, true, issues);
-                    }
-                    continue;
-                }
-                let secret_value = (secret_input && matches!(key.as_str(), "value" | "default" | "choices"))
-                    || credential_name(key);
-                check_credentials(value, &child, secret_value, issues);
-            }
-        }
-        Value::Array(values) => {
-            for (index, value) in values.iter().enumerate() {
-                check_credentials(value, &format!("{path}/{index}"), sensitive, issues);
-            }
-        }
-        Value::String(value) => {
-            if sensitive && !credential_template(value) {
-                issues.push(Issue::new(path, "literal credentials are not allowed; use a variable reference", "credential-policy"));
-            }
-            if let Ok(url) = url::Url::parse(value) {
-                let userinfo = (!url.username().is_empty() && !encoded_credential_template(url.username()))
-                    || url.password().is_some_and(|password| !encoded_credential_template(password));
-                let secret_query = url.query_pairs().any(|(key, value)| credential_name(&key) && !credential_template(&value));
-                if userinfo || secret_query {
-                    issues.push(Issue::new(path, "URLs must not contain literal credentials", "credential-policy"));
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn credential_name(name: &str) -> bool {
-    let normalized = name.to_ascii_lowercase().replace(['-', '.', ' '], "_");
-    let words: Vec<_> = normalized.split('_').filter(|part| !part.is_empty()).collect();
-    words.iter().any(|word| matches!(*word, "authorization" | "cookie" | "password" | "passwd" | "secret" | "token" | "credential" | "credentials"))
-        || words.windows(2).any(|pair| matches!(pair, ["api", "key"] | ["access", "key"] | ["private", "key"]))
-        || matches!(normalized.as_str(), "apikey" | "accesstoken" | "clientsecret" | "xapikey")
-}
-
-fn encoded_credential_template(value: &str) -> bool {
-    let encoded = format!("value={value}");
-    url::form_urlencoded::parse(encoded.as_bytes())
-        .next()
-        .is_some_and(|(_, decoded)| credential_template(&decoded))
-}
-
-fn credential_template(value: &str) -> bool {
-    static TEMPLATE: OnceLock<Regex> = OnceLock::new();
-    TEMPLATE.get_or_init(|| Regex::new(r"^(?i:(?:bearer|basic)\s+)?\{[A-Za-z_][A-Za-z0-9_]*\}$").unwrap()).is_match(value)
 }
 
 /// The properties the contract knows at the root of a document.
@@ -306,23 +245,23 @@ fn check(instance: &Value, schema: &Value, path: &str, root: &Value) -> Vec<Issu
 
     let mut issues = Vec::new();
 
-    if let Some(expected) = object.get("type") {
-        if !matches_type(instance, expected) {
-            issues.push(Issue::new(
-                path,
-                format!(
-                    "the value must be of the type {}",
-                    expected
-                        .as_str()
-                        .map(str::to_string)
-                        .unwrap_or_else(|| expected.to_string())
-                ),
-                format!("{path}/type"),
-            ));
-            // A value of the wrong type cannot be checked against the rest
-            // of the rules: the rules speak about a value of that type.
-            return issues;
-        }
+    if let Some(expected) = object.get("type")
+        && !matches_type(instance, expected)
+    {
+        issues.push(Issue::new(
+            path,
+            format!(
+                "the value must be of the type {}",
+                expected
+                    .as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| expected.to_string())
+            ),
+            format!("{path}/type"),
+        ));
+        // A value of the wrong type cannot be checked against the rest
+        // of the rules: the rules speak about a value of that type.
+        return issues;
     }
 
     if let Some(expected) = object.get("const")
@@ -540,7 +479,10 @@ mod tests {
 
     #[test]
     fn the_embedded_schema_is_the_one_of_the_contract() {
-        assert_eq!(schema().get("$id").and_then(Value::as_str), Some(SERVER_SCHEMA_ID));
+        assert_eq!(
+            schema().get("$id").and_then(Value::as_str),
+            Some(SERVER_SCHEMA_ID)
+        );
         assert_eq!(
             schema().get("$schema").and_then(Value::as_str),
             Some("http://json-schema.org/draft-07/schema#")
@@ -614,7 +556,14 @@ mod tests {
     #[test]
     fn the_properties_of_the_contract_are_the_ones_of_the_schema() {
         let known = the_properties_of_the_contract();
-        for name in ["name", "description", "version", "packages", "remotes", "_meta"] {
+        for name in [
+            "name",
+            "description",
+            "version",
+            "packages",
+            "remotes",
+            "_meta",
+        ] {
             assert!(known.contains(&name.to_string()), "{name} is a property");
         }
         assert!(!known.contains(&"surprise".to_string()));
@@ -630,7 +579,9 @@ mod tests {
         });
         let issues = validate(&document);
         assert!(
-            issues.iter().any(|issue| issue.path == "/packages/0/transport"),
+            issues
+                .iter()
+                .any(|issue| issue.path == "/packages/0/transport"),
             "the missing transport is reported: {issues:?}"
         );
     }
@@ -650,7 +601,9 @@ mod tests {
         });
         let issues = validate(&document);
         assert!(
-            issues.iter().any(|issue| issue.path == "/packages/0/fileSha256"),
+            issues
+                .iter()
+                .any(|issue| issue.path == "/packages/0/fileSha256"),
             "the bad digest is reported: {issues:?}"
         );
     }

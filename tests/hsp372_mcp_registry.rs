@@ -270,14 +270,10 @@ impl CatalogWriter for MemoryCatalog {
         principal_account: &str,
         descriptor: RepositoryDescriptor,
     ) -> Result<RepositoryDescriptor, CatalogError> {
-        self.state
-            .lock()
-            .expect("the catalog")
-            .repositories
-            .insert(
-                (principal_account.to_string(), descriptor.repo_key.clone()),
-                descriptor.clone(),
-            );
+        self.state.lock().expect("the catalog").repositories.insert(
+            (principal_account.to_string(), descriptor.repo_key.clone()),
+            descriptor.clone(),
+        );
         Ok(descriptor)
     }
 
@@ -408,18 +404,14 @@ impl CatalogWriter for MemoryCatalog {
             coordinates,
             updated_at: now,
         };
-        self.state
-            .lock()
-            .expect("the catalog")
-            .tags
-            .insert(
-                (
-                    principal_account.to_string(),
-                    repository.to_string(),
-                    tag_name.to_string(),
-                ),
-                tag.clone(),
-            );
+        self.state.lock().expect("the catalog").tags.insert(
+            (
+                principal_account.to_string(),
+                repository.to_string(),
+                tag_name.to_string(),
+            ),
+            tag.clone(),
+        );
         Ok(tag)
     }
 
@@ -524,11 +516,7 @@ impl CatalogSearch for MemoryCatalog {
         });
         let total = results.len();
         let limit = query.limit.min(query.limit.max(1));
-        let page: Vec<SearchHit> = results
-            .into_iter()
-            .skip(query.offset)
-            .take(limit)
-            .collect();
+        let page: Vec<SearchHit> = results.into_iter().skip(query.offset).take(limit).collect();
         Ok(SearchPage {
             total: Some(total),
             more: false,
@@ -593,9 +581,11 @@ impl hodei_iam::features::create_policy::ports::CreatePolicyPort for StubPolicyA
         hodei_iam::features::create_policy::dto::CreatedPolicy,
         hodei_iam::features::create_policy::error::CreatePolicyError,
     > {
-        Err(hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
-            "stub".into(),
-        ))
+        Err(
+            hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
+                "stub".into(),
+            ),
+        )
     }
 }
 
@@ -608,9 +598,7 @@ impl hodei_iam::features::get_policy::ports::PolicyReader for StubPolicyAdapter 
         hodei_iam::features::get_policy::dto::PolicyView,
         hodei_iam::features::get_policy::error::GetPolicyError,
     > {
-        Err(hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound(
-            "stub".into(),
-        ))
+        Err(hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound("stub".into()))
     }
 }
 
@@ -643,9 +631,11 @@ impl hodei_iam::features::update_policy::ports::UpdatePolicyPort for StubPolicyA
         hodei_iam::features::update_policy::dto::PolicyView,
         hodei_iam::features::update_policy::error::UpdatePolicyError,
     > {
-        Err(hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
-            "stub".into(),
-        ))
+        Err(
+            hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
+                "stub".into(),
+            ),
+        )
     }
 }
 
@@ -745,22 +735,22 @@ fn cedar() -> Arc<dyn AuthorizerPort> {
         action == Artifacts::Action::"DownloadAsset",
         resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:acme:repository/mcp-registry"
     );"#;
-    Arc::new(hodei_artifacts_api::authorization::SharedAuthorizer::new(Arc::new(
-        CedarAuthorizer::from_policies_unchecked(
-            policy,
-            Entities::empty(),
-            Arc::new(HrnCedarMapper),
-        )
-        .expect("the authorizer of the test"),
-    )))
+    Arc::new(hodei_artifacts_api::authorization::SharedAuthorizer::new(
+        Arc::new(
+            CedarAuthorizer::from_policies_unchecked(
+                policy,
+                Entities::empty(),
+                Arc::new(HrnCedarMapper),
+            )
+            .expect("the authorizer of the test"),
+        ),
+    ))
 }
 
 /// The application of the test.
 fn app(catalog: Arc<MemoryCatalog>, store: Arc<FileBlobStore>) -> axum::Router {
-    let root = CompositionRoot::production(
-        Arc::new(StubSchemaStorage),
-        Arc::new(StubPolicyAdapter),
-    );
+    let root =
+        CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
     let state = AppState::from_composition_root("test".to_string(), root)
         .with_authorization(cedar())
         .with_authenticator(Arc::new(TestAuthenticator))
@@ -781,7 +771,8 @@ fn app(catalog: Arc<MemoryCatalog>, store: Arc<FileBlobStore>) -> axum::Router {
 /// The application of the test, with its catalog and its store.
 fn the_app() -> (axum::Router, Arc<MemoryCatalog>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("the directory of the test");
-    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store of the test"));
+    let store =
+        Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store of the test"));
     let catalog = Arc::new(MemoryCatalog::default());
     (app(catalog.clone(), store), catalog, dir)
 }
@@ -814,11 +805,14 @@ async fn the_body(response: axum::response::Response) -> Value {
 }
 
 /// The descriptor of a server, as it is published.
+///
+/// The description is the one the registry composes: the publication
+/// profile is closed, and the publisher does not write prose.
 fn the_descriptor(name: &str, version: &str) -> Value {
     json!({
         "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
         "name": name,
-        "description": "The weather, as an MCP server",
+        "description": mcp::profile::the_description(name),
         "version": version,
         "remotes": [{ "type": "streamable-http", "url": "https://weather.example.com/mcp" }]
     })
@@ -837,64 +831,332 @@ fn the_publication_path(name: &str, version: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn stored_files(path: &std::path::Path) -> usize {
-    std::fs::read_dir(path).map(|entries| entries.flatten().map(|entry| {
-        if entry.path().is_dir() { stored_files(&entry.path()) } else { 1 }
-    }).sum()).unwrap_or(0)
+    std::fs::read_dir(path)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| {
+                    if entry.path().is_dir() {
+                        stored_files(&entry.path())
+                    } else {
+                        1
+                    }
+                })
+                .sum()
+        })
+        .unwrap_or(0)
 }
 
-#[tokio::test]
-async fn literal_secret_is_rejected_before_cas_write() {
-    let (app, _catalog, dir) = the_app();
+/// What the catalog holds after a publication that was refused.
+///
+/// The proof of the no-persistence is not the absence of a file: it is
+/// the absence of **everything**: no repository of the registry of the
+/// account, no asset, no version, no reference and no byte in the store.
+fn the_catalog_is_empty(catalog: &MemoryCatalog) {
+    let state = catalog.state.lock().expect("the catalog");
+    assert!(
+        !state.repositories.contains_key(&(
+            ACCOUNT.to_string(),
+            mcp::REGISTRY_REPOSITORY_KEY.to_string()
+        )),
+        "the registry of the account was not created"
+    );
+    assert!(
+        state.assets.is_empty(),
+        "there is no asset: {:?}",
+        state.assets
+    );
+    assert!(state.versions.is_empty(), "there is no version");
+    assert!(state.references.is_empty(), "there is no reference");
+}
+
+/// A document that carries a property the closed profile does not have.
+fn a_document_with_a_property_outside_the_profile() -> Value {
+    let mut document = the_descriptor("acme/weather", "1.0.0");
+    document["surprise"] = json!("what the profile does not have");
+    document
+}
+
+/// A document that carries a literal where a slot of a credential goes.
+fn a_document_with_a_literal_credential() -> Value {
     let mut document = the_descriptor("acme/weather", "1.0.0");
     document["remotes"][0]["headers"] = json!([{
         "name": "Authorization", "isSecret": true, "value": "Bearer identifiable-test-secret"
     }]);
-    let response = app.oneshot(request("PUT", &the_publication_path("acme/weather", "1.0.0"), Some("alice"), Some(document))).await.unwrap();
-    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(stored_files(&dir.path().join("cas")), 0);
+    document
 }
 
+/// A document whose description is prose written by the publisher.
+fn a_document_with_a_free_description() -> Value {
+    let mut document = the_descriptor("acme/weather", "1.0.0");
+    document["description"] = json!("Configure the token in your client, never publish it.");
+    document
+}
+
+/// A document whose address carries a credential in it.
+fn a_document_with_a_credential_in_the_address() -> Value {
+    let mut document = the_descriptor("acme/weather", "1.0.0");
+    document["remotes"][0]["url"] = json!("https://user:identifiable-test-secret@example.com/mcp");
+    document
+}
+
+/// A document whose package carries environment variables.
+fn a_document_with_environment_variables() -> Value {
+    let mut document = the_descriptor("acme/weather", "1.0.0");
+    document["packages"] = json!([{
+        "registryType": "npm",
+        "identifier": "weather-mcp",
+        "version": "1.0.0",
+        "fileSha256": "a".repeat(64),
+        "transport": { "type": "stdio" },
+        "environmentVariables": [{ "name": "API_KEY", "value": "identifiable-test-secret" }]
+    }]);
+    document
+}
+
+/// The documents that the closed profile refuses, and why.
+///
+/// The list is the list of the slots of the contract where a publisher
+/// could write something: the prose of the description, the headers of a
+/// remote, the environment variables of a package and the credentials of
+/// an address.
+fn the_documents_outside_the_profile() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "a property that is not part of the profile",
+            a_document_with_a_property_outside_the_profile(),
+        ),
+        (
+            "a literal credential in a header",
+            a_document_with_a_literal_credential(),
+        ),
+        (
+            "a description written by the publisher",
+            a_document_with_a_free_description(),
+        ),
+        (
+            "a credential in the address of a remote",
+            a_document_with_a_credential_in_the_address(),
+        ),
+        (
+            "environment variables in a package",
+            a_document_with_environment_variables(),
+        ),
+    ]
+}
+
+/// A document that does not fit the closed profile leaves no trace.
+///
+/// Nothing is written: not the repository of the registry of the
+/// account, not an asset, not a version, not a reference and not a byte
+/// in the store of the content.
 #[tokio::test]
-async fn credential_policy_covers_inputs_urls_and_placeholders() {
-    let (app, _catalog, dir) = the_app();
-    let base = the_descriptor("acme/weather", "1.0.0");
-    let mut cases = Vec::new();
-    let mut doc = base.clone();
-    doc["remotes"][0]["headers"] = json!([{ "name": "Authorization", "value": "Bearer identifiable-test-secret" }]);
-    cases.push(doc);
-    let mut doc = base.clone();
-    doc["remotes"][0]["url"] = json!("https://user:identifiable-test-secret@example.com/mcp");
-    cases.push(doc);
-    let mut doc = base.clone();
-    doc["remotes"][0]["url"] = json!("https://example.com/mcp?access%5Ftoken=identifiable-test-secret");
-    cases.push(doc);
-    let mut doc = base.clone();
-    doc["remotes"][0]["variables"] = json!({"API_TOKEN": {"default": "identifiable-test-secret"}});
-    cases.push(doc);
-    let mut doc = base.clone();
-    doc["remotes"][0]["headers"] = json!([{ "name": "Authorization", "value": "Bearer {x}", "variables": {"x": {"value": "identifiable-test-secret"}} }]);
-    cases.push(doc);
-    let mut doc = base.clone();
-    doc["packages"] = json!([{ "registryType": "npm", "identifier": "weather", "transport": {"type":"stdio"}, "environmentVariables": [{"name":"API_KEY", "value":"identifiable-test-secret"}] }]);
-    cases.push(doc);
-    for doc in cases {
-        let response = app.clone().oneshot(request("POST", "/v0.1/validate", Some("alice"), Some(doc.clone()))).await.unwrap();
-        let body = the_body(response).await;
-        assert_eq!(body["valid"], false, "{body}");
-        assert!(body["issues"].to_string().contains("credential-policy"), "{body}");
-        assert!(!body.to_string().contains("identifiable-test-secret"));
-        let response = app.clone().oneshot(request("PUT", &the_publication_path("acme/weather", "1.0.0"), Some("alice"), Some(doc))).await.unwrap();
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert_eq!(stored_files(&dir.path().join("cas")), 0);
+async fn a_document_outside_the_closed_profile_leaves_no_trace() {
+    for (why, document) in the_documents_outside_the_profile() {
+        let (app, catalog, dir) = the_app();
+        let response = app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &the_publication_path("acme/weather", "1.0.0"),
+                Some("alice"),
+                Some(document),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{why}: {:?}",
+            the_body(response).await
+        );
+        let body = the_body(
+            app.clone()
+                .oneshot(request("GET", "/v0.1/servers", Some("alice"), None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(body["metadata"]["count"], 0, "{why}: the listing is empty");
+        the_catalog_is_empty(&catalog);
+        assert_eq!(stored_files(&dir.path().join("cas")), 0, "{why}: no byte");
     }
-    let mut doc = base;
-    doc["description"] = json!("Configure the token in your client, never publish it.");
-    doc["remotes"][0]["url"] = json!("https://example.com/mcp?access_token={token}&page=1");
-    doc["remotes"][0]["headers"] = json!([{ "name": "Authorization", "value": "Bearer {token}", "variables": {"token": {"isSecret": true, "placeholder": "your token"}} }]);
-    let validation = app.clone().oneshot(request("POST", "/v0.1/validate", Some("alice"), Some(doc.clone()))).await.unwrap();
-    assert_eq!(the_body(validation).await["valid"], true);
-    let publication = app.oneshot(request("PUT", &the_publication_path("acme/weather", "1.0.0"), Some("alice"), Some(doc))).await.unwrap();
-    assert_eq!(publication.status(), StatusCode::CREATED);
+}
+
+/// The refusal says what was refused and where.
+#[tokio::test]
+async fn the_refusal_of_the_closed_profile_says_what_is_refused() {
+    let (app, _catalog, _dir) = the_app();
+    let document = a_document_with_a_property_outside_the_profile();
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(document),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let body = the_body(response).await;
+    let errors = body["errors"]
+        .as_array()
+        .expect("the errors of the refusal");
+    let surprise = errors
+        .iter()
+        .find(|error| error["path"] == "/surprise")
+        .expect("the property that is not part of the profile is named");
+    assert_eq!(surprise["reference"], "mcp-closed-profile");
+    assert!(
+        surprise["message"]
+            .as_str()
+            .unwrap()
+            .contains("closed publication profile"),
+        "the refusal says what the profile is: {surprise:?}"
+    );
+}
+
+/// The validation of a document tells the two verdicts apart.
+#[tokio::test]
+async fn the_validation_says_what_the_contract_says_and_what_the_profile_says() {
+    let (app, _catalog, _dir) = the_app();
+
+    // A document of the contract that this registry would not publish:
+    // the upstream contract carries a title, this profile does not.
+    let mut document = the_descriptor("acme/weather", "1.0.0");
+    document["title"] = json!("The weather");
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0.1/validate",
+            Some("alice"),
+            Some(document),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = the_body(response).await;
+    assert_eq!(body["valid"], true, "the contract accepts it: {body}");
+    assert_eq!(
+        body["publishable"], false,
+        "the closed profile does not: {body}"
+    );
+    assert!(
+        body["profile_issues"]
+            .as_array()
+            .expect("the issues of the profile")
+            .iter()
+            .any(|issue| issue["path"] == "/title"),
+        "the profile names the property: {body}"
+    );
+
+    // And a document of the profile is publishable.
+    let response = app
+        .clone()
+        .oneshot(request(
+            "POST",
+            "/v0.1/validate",
+            Some("alice"),
+            Some(the_descriptor("acme/weather", "1.0.0")),
+        ))
+        .await
+        .unwrap();
+    let body = the_body(response).await;
+    assert_eq!(body["valid"], true, "{body}");
+    assert_eq!(body["publishable"], true, "{body}");
+}
+
+/// The document that is stored is the one the registry composes.
+#[tokio::test]
+async fn the_stored_descriptor_is_the_one_the_registry_composes() {
+    let (app, _catalog, _dir) = the_app();
+
+    let published = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(the_descriptor("acme/weather", "1.0.0")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(published.status(), StatusCode::CREATED);
+    let published = the_body(published).await;
+    assert_eq!(
+        published["server"]["description"],
+        json!(mcp::profile::the_description("acme/weather")),
+        "the stored document carries the composed description"
+    );
+
+    // The digest is the digest of the composed document, and the
+    // publisher's bytes are not stored.
+    let composed = mcp::profile::the_document(
+        "acme/weather",
+        "1.0.0",
+        &mcp::profile::the_description("acme/weather"),
+        None,
+        &[],
+        &[json!({ "type": "streamable-http", "url": "https://weather.example.com/mcp" })],
+    );
+    let digest =
+        hodei_evidence::domain::content::ContentDigest::of_bytes(&mcp::canonical_bytes(&composed));
+    assert_eq!(published["digest"], json!(digest.to_string()));
+
+    // And what is served is that document.
+    let listing = app
+        .clone()
+        .oneshot(request("GET", "/v0.1/servers", Some("alice"), None))
+        .await
+        .unwrap();
+    let listing = the_body(listing).await;
+    assert_eq!(listing["servers"][0]["server"], composed);
+}
+
+/// A descriptor that is read back can be published again.
+#[tokio::test]
+async fn a_descriptor_that_is_read_back_can_be_published_again() {
+    let (app, _catalog, _dir) = the_app();
+
+    let published = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(the_descriptor("acme/weather", "1.0.0")),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(published.status(), StatusCode::CREATED);
+    let digest = the_body(published).await["digest"]
+        .as_str()
+        .expect("the digest")
+        .to_string();
+
+    let listing = app
+        .clone()
+        .oneshot(request("GET", "/v0.1/servers", Some("alice"), None))
+        .await
+        .unwrap();
+    let listing = the_body(listing).await;
+    let served = listing["servers"][0]["server"].clone();
+
+    let again = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(served),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(again.status(), StatusCode::CREATED);
+    let again = the_body(again).await;
+    assert_eq!(again["digest"], json!(digest), "it is the same publication");
 }
 
 /// A descriptor is published, listed and served.
@@ -913,7 +1175,9 @@ async fn a_descriptor_is_published_listed_and_served() {
         .await
         .expect("the response");
     let status = published.status();
-    let raw = axum::body::to_bytes(published.into_body(), 100000).await.unwrap();
+    let raw = axum::body::to_bytes(published.into_body(), 100000)
+        .await
+        .unwrap();
     assert_eq!(status, StatusCode::CREATED);
     let published: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     assert_eq!(published["server"]["name"], "acme/weather");
@@ -1015,12 +1279,23 @@ async fn case_distinct_accounts_publish_only_their_own_namespace() {
         ("alice", "Acme/weather", StatusCode::FORBIDDEN),
         ("alice", "acme/weather", StatusCode::CREATED),
     ] {
-        let response = app.clone().oneshot(request(
-            "PUT", &the_publication_path(name, "1.0.0"), Some(token),
-            Some(the_descriptor(name, "1.0.0")),
-        )).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &the_publication_path(name, "1.0.0"),
+                Some(token),
+                Some(the_descriptor(name, "1.0.0")),
+            ))
+            .await
+            .unwrap();
         let status = response.status();
-        assert_eq!(status, expected, "{token} {name}: {:?}", the_body(response).await);
+        assert_eq!(
+            status,
+            expected,
+            "{token} {name}: {:?}",
+            the_body(response).await
+        );
     }
 }
 
@@ -1075,7 +1350,9 @@ async fn a_document_that_is_not_of_the_contract_is_refused() {
         .expect("the response");
     assert_eq!(refused.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let refused = the_body(refused).await;
-    let issues = refused["errors"].as_array().expect("the errors of the refusal");
+    let issues = refused["errors"]
+        .as_array()
+        .expect("the errors of the refusal");
     assert!(
         issues.iter().any(|issue| issue["path"] == "/name"),
         "the refusal names the property that is wrong: {issues:?}"
@@ -1126,7 +1403,7 @@ async fn a_published_version_is_not_rewritten() {
     assert_eq!(published.status(), StatusCode::CREATED);
 
     let mut changed = the_descriptor("acme/weather", "1.0.0");
-    changed["description"] = json!("Another description, and another digest");
+    changed["websiteUrl"] = json!("https://weather.example.com");
     let conflict = app
         .clone()
         .oneshot(request(
@@ -1209,7 +1486,12 @@ async fn the_listing_pages_with_the_cursor_of_the_contract() {
     // so before it looks at anything.
     let short = app
         .clone()
-        .oneshot(request("GET", "/v0.1/servers?search=ab", Some("alice"), None))
+        .oneshot(request(
+            "GET",
+            "/v0.1/servers?search=ab",
+            Some("alice"),
+            None,
+        ))
         .await
         .expect("the response");
     assert_eq!(short.status(), StatusCode::UNPROCESSABLE_ENTITY);
@@ -1337,7 +1619,10 @@ async fn a_consumer_discovers_a_server_and_obtains_its_package() {
     catalog.add_repository(ACCOUNT, "npm-packages", RepositoryFormat::Npm);
     let digest = ContentDigest::sha256(the_tarball_digest());
     let store = FileBlobStore::new(dir.path().join("cas")).expect("the store");
-    store.put(&the_tarball()).await.expect("the tarball is stored");
+    store
+        .put(&the_tarball())
+        .await
+        .expect("the tarball is stored");
 
     catalog
         .publish(
@@ -1450,41 +1735,127 @@ async fn pypi_resolution_uses_index_version_digest_repository_and_permissions() 
     let document = json!({"meta":{"api-version":"1.0"},"name":"demo","files":[
         {"filename":"demo-1.0.0.tar.gz","url":"/unused","hashes":{"sha256":"a".repeat(64)}},
         {"filename":filename,"url":"/unused","hashes":{"sha256":file_digest.value}}
-    ]}).to_string().into_bytes();
+    ]})
+    .to_string()
+    .into_bytes();
     let document_digest = store.put(&document).await.unwrap();
-    for (path, digest, size) in [("demo", document_digest, document.len()), ("demo/demo-1.0.0-py3-none-any.whl", file_digest.clone(), wheel.len())] {
-        catalog.publish(ACCOUNT, Publication {
-            repository: "source".into(), asset_path: path.into(),
-            coordinates: PackageCoordinates { package_name: "demo".into(), package_version: "1.0.0".into() },
-            digest, size_bytes: size as u64, tags: Vec::new(), actor: "alice".into(), correlation_id: "test".into(),
-            overwrite: false, precondition: None, subject: None,
-        }).await.unwrap();
+    for (path, digest, size) in [
+        ("demo", document_digest, document.len()),
+        (
+            "demo/demo-1.0.0-py3-none-any.whl",
+            file_digest.clone(),
+            wheel.len(),
+        ),
+    ] {
+        catalog
+            .publish(
+                ACCOUNT,
+                Publication {
+                    repository: "source".into(),
+                    asset_path: path.into(),
+                    coordinates: PackageCoordinates {
+                        package_name: "demo".into(),
+                        package_version: "1.0.0".into(),
+                    },
+                    digest,
+                    size_bytes: size as u64,
+                    tags: Vec::new(),
+                    actor: "alice".into(),
+                    correlation_id: "test".into(),
+                    overwrite: false,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .unwrap();
     }
     for (repository, digest, version, user, expected) in [
-        ("source", file_digest.value.clone(), "1.0.0", "alice", StatusCode::CREATED),
-        ("empty", file_digest.value.clone(), "1.0.0", "alice", StatusCode::UNPROCESSABLE_ENTITY),
-        ("source", "b".repeat(64), "1.0.0", "alice", StatusCode::UNPROCESSABLE_ENTITY),
-        ("source", file_digest.value.clone(), "2.0.0", "alice", StatusCode::UNPROCESSABLE_ENTITY),
-        ("source", file_digest.value.clone(), "1.0.0", "dave", StatusCode::FORBIDDEN),
+        (
+            "source",
+            file_digest.value.clone(),
+            "1.0.0",
+            "alice",
+            StatusCode::CREATED,
+        ),
+        (
+            "empty",
+            file_digest.value.clone(),
+            "1.0.0",
+            "alice",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "source",
+            "b".repeat(64),
+            "1.0.0",
+            "alice",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "source",
+            file_digest.value.clone(),
+            "2.0.0",
+            "alice",
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "source",
+            file_digest.value.clone(),
+            "1.0.0",
+            "dave",
+            StatusCode::FORBIDDEN,
+        ),
     ] {
         let mut descriptor = the_descriptor("acme/weather", "1.0.0");
         descriptor["packages"] = json!([{ "registryType":"pypi", "registryBaseUrl":format!("{PUBLIC_BASE_URL}/pypi/{repository}/simple/"), "identifier":"demo", "version":version, "fileSha256":digest, "transport":{"type":"stdio"} }]);
-        let response = app.clone().oneshot(request("PUT", &the_publication_path("acme/weather", "1.0.0"), Some(user), Some(descriptor))).await.unwrap();
-        assert_eq!(response.status(), expected, "repository={repository} version={version} user={user}");
+        let response = app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &the_publication_path("acme/weather", "1.0.0"),
+                Some(user),
+                Some(descriptor),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "repository={repository} version={version} user={user}"
+        );
         if expected == StatusCode::CREATED {
             let body = the_body(response).await;
             assert_eq!(body["resolution"]["packages"][0]["digest_verified"], true);
-            assert_eq!(body["resolution"]["packages"][0]["hosting"]["repository"], "source");
-            let listing = app.clone().oneshot(request("GET", "/v0.1/servers", Some("alice"), None)).await.unwrap();
+            assert_eq!(
+                body["resolution"]["packages"][0]["hosting"]["repository"],
+                "source"
+            );
+            let listing = app
+                .clone()
+                .oneshot(request("GET", "/v0.1/servers", Some("alice"), None))
+                .await
+                .unwrap();
             assert_eq!(listing.status(), StatusCode::OK);
             let listing = the_body(listing).await;
             let package = &listing["servers"][0]["server"]["packages"][0];
             assert_eq!(package["identifier"], "demo");
             assert_eq!(package["version"], "1.0.0");
             assert_eq!(package["fileSha256"], file_digest.value);
-            let download = app.clone().oneshot(request("GET", "/pypi/source/files/demo/demo-1.0.0-py3-none-any.whl", Some("alice"), None)).await.unwrap();
+            let download = app
+                .clone()
+                .oneshot(request(
+                    "GET",
+                    "/pypi/source/files/demo/demo-1.0.0-py3-none-any.whl",
+                    Some("alice"),
+                    None,
+                ))
+                .await
+                .unwrap();
             assert_eq!(download.status(), StatusCode::OK);
-            let bytes = axum::body::to_bytes(download.into_body(), 1024 * 1024).await.unwrap();
+            let bytes = axum::body::to_bytes(download.into_body(), 1024 * 1024)
+                .await
+                .unwrap();
             use sha2::{Digest, Sha256};
             let digest = format!("{:x}", Sha256::digest(&bytes));
             assert_eq!(digest, package["fileSha256"].as_str().unwrap());
@@ -1499,72 +1870,213 @@ async fn pypi_registry_url_must_not_credit_a_file_from_another_repository() {
     catalog.add_repository(ACCOUNT, "source", RepositoryFormat::PyPi);
     catalog.add_repository(ACCOUNT, "empty", RepositoryFormat::PyPi);
     let path = "demo/demo-1.0.0-py3-none-any.whl";
-    catalog.publish(ACCOUNT, Publication {
-        repository: "source".to_string(),
-        asset_path: path.to_string(),
-        coordinates: PackageCoordinates { package_name: path.to_string(), package_version: "1.0.0".to_string() },
-        digest: ContentDigest::sha256(the_tarball_digest()),
-        size_bytes: the_tarball().len() as u64,
-        tags: Vec::new(), actor: "alice".to_string(), correlation_id: "test".to_string(),
-        overwrite: false, precondition: None, subject: None,
-    }).await.expect("distribution published");
+    catalog
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: "source".to_string(),
+                asset_path: path.to_string(),
+                coordinates: PackageCoordinates {
+                    package_name: path.to_string(),
+                    package_version: "1.0.0".to_string(),
+                },
+                digest: ContentDigest::sha256(the_tarball_digest()),
+                size_bytes: the_tarball().len() as u64,
+                tags: Vec::new(),
+                actor: "alice".to_string(),
+                correlation_id: "test".to_string(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("distribution published");
     let mut descriptor = the_descriptor("acme/weather", "1.0.0");
     descriptor["packages"] = json!([{
         "registryType": "pypi", "registryBaseUrl": format!("{PUBLIC_BASE_URL}/pypi/empty/simple/"),
         "identifier": path, "version": "1.0.0",
         "fileSha256": the_tarball_digest(), "transport": { "type": "stdio" }
     }]);
-    let response = app.oneshot(request("PUT", &the_publication_path("acme/weather", "1.0.0"), Some("alice"), Some(descriptor))).await.expect("response");
+    let response = app
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(descriptor),
+        ))
+        .await
+        .expect("response");
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
 #[tokio::test]
 async fn cargo_nuget_resolution_is_bound_to_the_served_repository() {
     for (kind, format, path, identifier, asset_path) in [
-        ("cargo", RepositoryFormat::Cargo, "/cargo/source/", "demo", "demo/-/demo-1.0.0.crate"),
-        ("nuget", RepositoryFormat::NuGet, "/nuget/source/v3/index.json", "Demo", "flatcontainer/demo/1.0.0/demo.nupkg"),
+        (
+            "cargo",
+            RepositoryFormat::Cargo,
+            "/cargo/source/",
+            "demo",
+            "demo/-/demo-1.0.0.crate",
+        ),
+        (
+            "nuget",
+            RepositoryFormat::NuGet,
+            "/nuget/source/v3/index.json",
+            "Demo",
+            "flatcontainer/demo/1.0.0/demo.nupkg",
+        ),
     ] {
         let (app, catalog, dir) = the_app();
         let store = FileBlobStore::new(dir.path().join("cas")).unwrap();
-        assert_eq!(store.put(&the_tarball()).await.unwrap().value, the_tarball_digest());
+        assert_eq!(
+            store.put(&the_tarball()).await.unwrap().value,
+            the_tarball_digest()
+        );
         catalog.add_repository(ACCOUNT, "source", format);
         catalog.add_repository(ACCOUNT, "empty", format);
-        catalog.publish(ACCOUNT, Publication {
-            repository: "source".into(), asset_path: asset_path.into(),
-            coordinates: PackageCoordinates { package_name: "demo".into(), package_version: "1.0.0".into() },
-            digest: ContentDigest::sha256(the_tarball_digest()), size_bytes: 10,
-            tags: Vec::new(), actor: "alice".into(), correlation_id: "test".into(),
-            overwrite: false, precondition: None, subject: None,
-        }).await.unwrap();
+        catalog
+            .publish(
+                ACCOUNT,
+                Publication {
+                    repository: "source".into(),
+                    asset_path: asset_path.into(),
+                    coordinates: PackageCoordinates {
+                        package_name: "demo".into(),
+                        package_version: "1.0.0".into(),
+                    },
+                    digest: ContentDigest::sha256(the_tarball_digest()),
+                    size_bytes: 10,
+                    tags: Vec::new(),
+                    actor: "alice".into(),
+                    correlation_id: "test".into(),
+                    overwrite: false,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .unwrap();
         for mode in [RepositoryMode::Proxy, RepositoryMode::Group] {
-            catalog.state.lock().unwrap().repositories.get_mut(&(ACCOUNT.to_string(), "source".to_string())).unwrap().mode = mode;
+            catalog
+                .state
+                .lock()
+                .unwrap()
+                .repositories
+                .get_mut(&(ACCOUNT.to_string(), "source".to_string()))
+                .unwrap()
+                .mode = mode;
             let mut descriptor = the_descriptor("acme/weather", "1.0.0");
             descriptor["packages"] = json!([{ "registryType": kind, "registryBaseUrl": format!("{PUBLIC_BASE_URL}{path}"), "identifier": identifier, "version": "1.0.0", "fileSha256": the_tarball_digest(), "transport": {"type":"stdio"} }]);
-            let response = app.clone().oneshot(request("PUT", &the_publication_path("acme/weather", "1.0.0"), Some("alice"), Some(descriptor))).await.unwrap();
+            let response = app
+                .clone()
+                .oneshot(request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("alice"),
+                    Some(descriptor),
+                ))
+                .await
+                .unwrap();
             assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-            assert!(the_body(response).await["detail"].as_str().unwrap().contains("proxy or group"));
+            assert!(
+                the_body(response).await["detail"]
+                    .as_str()
+                    .unwrap()
+                    .contains("proxy or group")
+            );
         }
-        catalog.state.lock().unwrap().repositories.get_mut(&(ACCOUNT.to_string(), "source".to_string())).unwrap().mode = RepositoryMode::Hosted;
+        catalog
+            .state
+            .lock()
+            .unwrap()
+            .repositories
+            .get_mut(&(ACCOUNT.to_string(), "source".to_string()))
+            .unwrap()
+            .mode = RepositoryMode::Hosted;
         for (url_path, version, digest, user, expected) in [
-            (path.to_string(), "1.0.0", the_tarball_digest(), "alice", StatusCode::CREATED),
-            (path.replace("source", "empty"), "1.0.0", the_tarball_digest(), "alice", StatusCode::UNPROCESSABLE_ENTITY),
-            (format!("{path}/extra"), "1.0.0", the_tarball_digest(), "alice", StatusCode::UNPROCESSABLE_ENTITY),
-            (path.to_string(), "2.0.0", the_tarball_digest(), "alice", StatusCode::UNPROCESSABLE_ENTITY),
-            (path.to_string(), "1.0.0", "b".repeat(64), "alice", StatusCode::UNPROCESSABLE_ENTITY),
-            (path.to_string(), "1.0.0", the_tarball_digest(), "dave", StatusCode::FORBIDDEN),
+            (
+                path.to_string(),
+                "1.0.0",
+                the_tarball_digest(),
+                "alice",
+                StatusCode::CREATED,
+            ),
+            (
+                path.replace("source", "empty"),
+                "1.0.0",
+                the_tarball_digest(),
+                "alice",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                format!("{path}/extra"),
+                "1.0.0",
+                the_tarball_digest(),
+                "alice",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                path.to_string(),
+                "2.0.0",
+                the_tarball_digest(),
+                "alice",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                path.to_string(),
+                "1.0.0",
+                "b".repeat(64),
+                "alice",
+                StatusCode::UNPROCESSABLE_ENTITY,
+            ),
+            (
+                path.to_string(),
+                "1.0.0",
+                the_tarball_digest(),
+                "dave",
+                StatusCode::FORBIDDEN,
+            ),
         ] {
             let mut descriptor = the_descriptor("acme/weather", "1.0.0");
             descriptor["packages"] = json!([{ "registryType": kind, "registryBaseUrl": format!("{PUBLIC_BASE_URL}{url_path}"), "identifier": identifier, "version": version, "fileSha256": digest, "transport": {"type":"stdio"} }]);
-            let response = app.clone().oneshot(request("PUT", &the_publication_path("acme/weather", "1.0.0"), Some(user), Some(descriptor))).await.unwrap();
-            assert_eq!(response.status(), expected, "{kind} {url_path} {version} {user}");
+            let response = app
+                .clone()
+                .oneshot(request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some(user),
+                    Some(descriptor),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                expected,
+                "{kind} {url_path} {version} {user}"
+            );
             if expected == StatusCode::CREATED {
                 let body = the_body(response).await;
-                assert_eq!(body["resolution"]["packages"][0]["hosting"]["repository"], "source");
+                assert_eq!(
+                    body["resolution"]["packages"][0]["hosting"]["repository"],
+                    "source"
+                );
                 assert_eq!(body["resolution"]["packages"][0]["digest_verified"], true);
-                let download_path = if kind == "cargo" { "/cargo/source/api/v1/crates/demo/1.0.0/download" } else { "/nuget/source/flatcontainer/demo/1.0.0/demo.nupkg" };
-                let download = app.clone().oneshot(request("GET", download_path, Some("alice"), None)).await.unwrap();
+                let download_path = if kind == "cargo" {
+                    "/cargo/source/api/v1/crates/demo/1.0.0/download"
+                } else {
+                    "/nuget/source/flatcontainer/demo/1.0.0/demo.nupkg"
+                };
+                let download = app
+                    .clone()
+                    .oneshot(request("GET", download_path, Some("alice"), None))
+                    .await
+                    .unwrap();
                 assert_eq!(download.status(), StatusCode::OK, "{kind} download");
-                let bytes = axum::body::to_bytes(download.into_body(), 1024 * 1024).await.unwrap();
+                let bytes = axum::body::to_bytes(download.into_body(), 1024 * 1024)
+                    .await
+                    .unwrap();
                 assert_eq!(bytes.as_ref(), the_tarball().as_slice());
             }
         }
@@ -1576,25 +2088,57 @@ async fn npm_registry_url_must_name_the_repository_holding_the_package() {
     let (app, catalog, _dir) = the_app();
     catalog.add_repository(ACCOUNT, "source", RepositoryFormat::Npm);
     catalog.add_repository(ACCOUNT, "empty", RepositoryFormat::Npm);
-    catalog.publish(ACCOUNT, Publication {
-        repository: "source".to_string(),
-        asset_path: "weather-mcp/-/weather-mcp-1.0.0.tgz".to_string(),
-        coordinates: PackageCoordinates { package_name: "weather-mcp".to_string(), package_version: "1.0.0".to_string() },
-        digest: ContentDigest::sha256(the_tarball_digest()),
-        size_bytes: the_tarball().len() as u64,
-        tags: Vec::new(), actor: "alice".to_string(), correlation_id: "test".to_string(),
-        overwrite: false, precondition: None, subject: None,
-    }).await.expect("package published");
+    catalog
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: "source".to_string(),
+                asset_path: "weather-mcp/-/weather-mcp-1.0.0.tgz".to_string(),
+                coordinates: PackageCoordinates {
+                    package_name: "weather-mcp".to_string(),
+                    package_version: "1.0.0".to_string(),
+                },
+                digest: ContentDigest::sha256(the_tarball_digest()),
+                size_bytes: the_tarball().len() as u64,
+                tags: Vec::new(),
+                actor: "alice".to_string(),
+                correlation_id: "test".to_string(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("package published");
 
-    for path in ["/npm/empty", "/npm/missing", "/not-npm/source", "/npm/source/extra", "/npm/source?query=1"] {
+    for path in [
+        "/npm/empty",
+        "/npm/missing",
+        "/not-npm/source",
+        "/npm/source/extra",
+        "/npm/source?query=1",
+    ] {
         let mut descriptor = the_descriptor("acme/weather", "1.0.0");
         descriptor["packages"] = json!([{
             "registryType": "npm", "registryBaseUrl": format!("{PUBLIC_BASE_URL}{path}"),
             "identifier": "weather-mcp", "version": "1.0.0",
             "fileSha256": the_tarball_digest(), "transport": { "type": "stdio" }
         }]);
-        let response = app.clone().oneshot(request("PUT", &the_publication_path("acme/weather", "1.0.0"), Some("alice"), Some(descriptor))).await.expect("response");
-        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY, "path {path}");
+        let response = app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &the_publication_path("acme/weather", "1.0.0"),
+                Some("alice"),
+                Some(descriptor),
+            ))
+            .await
+            .expect("response");
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "path {path}"
+        );
     }
 }
 
@@ -1714,14 +2258,28 @@ async fn mcpb_local_raw_targets_are_not_accepted_as_verified() {
         (OTHER, "private", "c".repeat(64)),
     ] {
         catalog.add_repository(account, repository, RepositoryFormat::Raw);
-        catalog.publish(account, Publication {
-            repository: repository.to_string(),
-            asset_path: "bundle.mcpb".to_string(),
-            coordinates: PackageCoordinates { package_name: "bundle.mcpb".to_string(), package_version: "1.0.0".to_string() },
-            digest: ContentDigest::sha256(digest), size_bytes: 1, tags: Vec::new(),
-            actor: "test".to_string(), correlation_id: "test".to_string(),
-            overwrite: false, precondition: None, subject: None,
-        }).await.expect("publish fixture");
+        catalog
+            .publish(
+                account,
+                Publication {
+                    repository: repository.to_string(),
+                    asset_path: "bundle.mcpb".to_string(),
+                    coordinates: PackageCoordinates {
+                        package_name: "bundle.mcpb".to_string(),
+                        package_version: "1.0.0".to_string(),
+                    },
+                    digest: ContentDigest::sha256(digest),
+                    size_bytes: 1,
+                    tags: Vec::new(),
+                    actor: "test".to_string(),
+                    correlation_id: "test".to_string(),
+                    overwrite: false,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("publish fixture");
     }
     let mut descriptor = the_descriptor("acme/bundle", "1.0.0");
     descriptor["packages"] = json!([{
@@ -1730,17 +2288,50 @@ async fn mcpb_local_raw_targets_are_not_accepted_as_verified() {
         "version": "1.0.0", "fileSha256": "b".repeat(64), "transport": { "type": "stdio" }
     }]);
     let path = the_publication_path("acme/bundle", "1.0.0");
-    let published = app.clone().oneshot(request("PUT", &path, Some("alice"), Some(descriptor.clone()))).await.unwrap();
-    assert_eq!(published.status(), StatusCode::UNPROCESSABLE_ENTITY, "{:?}", the_body(published).await);
+    let published = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &path,
+            Some("alice"),
+            Some(descriptor.clone()),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        published.status(),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{:?}",
+        the_body(published).await
+    );
 
     descriptor["version"] = json!("2.0.0");
     descriptor["packages"][0]["fileSha256"] = json!("c".repeat(64));
-    let response = app.clone().oneshot(request("PUT", &the_publication_path("acme/bundle", "2.0.0"), Some("alice"), Some(descriptor.clone()))).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/bundle", "2.0.0"),
+            Some("alice"),
+            Some(descriptor.clone()),
+        ))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    descriptor["packages"][0]["identifier"] = json!(format!("{PUBLIC_BASE_URL}/repository/visible/private/bundle.mcpb"));
+    descriptor["packages"][0]["identifier"] = json!(format!(
+        "{PUBLIC_BASE_URL}/repository/visible/private/bundle.mcpb"
+    ));
     descriptor["packages"][0]["fileSha256"] = json!("b".repeat(64));
-    let response = app.oneshot(request("PUT", &the_publication_path("acme/bundle", "2.0.0"), Some("alice"), Some(descriptor))).await.unwrap();
+    let response = app
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/bundle", "2.0.0"),
+            Some("alice"),
+            Some(descriptor),
+        ))
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
 }
 
@@ -1749,14 +2340,28 @@ async fn mcpb_raw_digest_does_not_verify_declared_package_version() {
     let (app, catalog, _dir) = the_app();
     let digest = "a".repeat(64);
     catalog.add_repository(ACCOUNT, "visible", RepositoryFormat::Raw);
-    catalog.publish(ACCOUNT, Publication {
-        repository: "visible".to_string(),
-        asset_path: "bundle.mcpb".to_string(),
-        coordinates: PackageCoordinates { package_name: "bundle.mcpb".to_string(), package_version: digest.clone() },
-        digest: ContentDigest::sha256(digest.clone()), size_bytes: 1, tags: Vec::new(),
-        actor: "test".to_string(), correlation_id: "test".to_string(),
-        overwrite: false, precondition: None, subject: None,
-    }).await.expect("publish raw fixture");
+    catalog
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: "visible".to_string(),
+                asset_path: "bundle.mcpb".to_string(),
+                coordinates: PackageCoordinates {
+                    package_name: "bundle.mcpb".to_string(),
+                    package_version: digest.clone(),
+                },
+                digest: ContentDigest::sha256(digest.clone()),
+                size_bytes: 1,
+                tags: Vec::new(),
+                actor: "test".to_string(),
+                correlation_id: "test".to_string(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("publish raw fixture");
 
     for version in ["1.0.0", "2.0.0"] {
         let mut descriptor = the_descriptor("acme/bundle", version);
@@ -1765,10 +2370,33 @@ async fn mcpb_raw_digest_does_not_verify_declared_package_version() {
             "identifier": format!("{PUBLIC_BASE_URL}/repository/visible/bundle.mcpb"),
             "version": version, "fileSha256": digest, "transport": { "type": "stdio" }
         }]);
-        let response = app.clone().oneshot(request("PUT", &the_publication_path("acme/bundle", version), Some("alice"), Some(descriptor))).await.unwrap();
+        let response = app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &the_publication_path("acme/bundle", version),
+                Some("alice"),
+                Some(descriptor),
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(the_body(response).await["detail"].as_str().unwrap().contains("MCPB version cannot be verified"));
-        let response = app.clone().oneshot(request("GET", &the_publication_path("acme/bundle", version), Some("alice"), None)).await.unwrap();
+        assert!(
+            the_body(response).await["detail"]
+                .as_str()
+                .unwrap()
+                .contains("MCPB version cannot be verified")
+        );
+        let response = app
+            .clone()
+            .oneshot(request(
+                "GET",
+                &the_publication_path("acme/bundle", version),
+                Some("alice"),
+                None,
+            ))
+            .await
+            .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
 }
@@ -1779,14 +2407,28 @@ async fn oci_resolution_rejects_local_registry_with_unserved_path() {
     let repository = "private-image";
     let digest = "b".repeat(64);
     catalog.add_repository(ACCOUNT, repository, RepositoryFormat::Oci);
-    catalog.publish(ACCOUNT, Publication {
-        repository: repository.to_string(),
-        asset_path: "manifests/1.0.0".to_string(),
-        coordinates: PackageCoordinates { package_name: repository.to_string(), package_version: "1.0.0".to_string() },
-        digest: ContentDigest::sha256(digest.clone()), size_bytes: 1, tags: Vec::new(),
-        actor: "test".to_string(), correlation_id: "test".to_string(),
-        overwrite: false, precondition: None, subject: None,
-    }).await.expect("publish manifest");
+    catalog
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: repository.to_string(),
+                asset_path: "manifests/1.0.0".to_string(),
+                coordinates: PackageCoordinates {
+                    package_name: repository.to_string(),
+                    package_version: "1.0.0".to_string(),
+                },
+                digest: ContentDigest::sha256(digest.clone()),
+                size_bytes: 1,
+                tags: Vec::new(),
+                actor: "test".to_string(),
+                correlation_id: "test".to_string(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("publish manifest");
 
     for (descriptor_version, registry_path, expected) in [
         ("1.0.0", "/v2", StatusCode::CREATED),
@@ -1798,8 +2440,22 @@ async fn oci_resolution_rejects_local_registry_with_unserved_path() {
             "identifier": repository, "version": "1.0.0",
             "fileSha256": digest, "transport": { "type": "stdio" }
         }]);
-        let response = app.clone().oneshot(request("PUT", &the_publication_path("acme/image-path", descriptor_version), Some("alice"), Some(descriptor))).await.unwrap();
-        assert_eq!(response.status(), expected, "{:?}", the_body(response).await);
+        let response = app
+            .clone()
+            .oneshot(request(
+                "PUT",
+                &the_publication_path("acme/image-path", descriptor_version),
+                Some("alice"),
+                Some(descriptor),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "{:?}",
+            the_body(response).await
+        );
     }
 }
 
@@ -1809,17 +2465,40 @@ async fn oci_resolution_requires_repository_download_permission() {
     let repository = "private-image";
     let digest = "b".repeat(64);
     catalog.add_repository(ACCOUNT, repository, RepositoryFormat::Oci);
-    catalog.publish(ACCOUNT, Publication {
-        repository: repository.to_string(),
-        asset_path: "manifests/1.0.0".to_string(),
-        coordinates: PackageCoordinates { package_name: repository.to_string(), package_version: "1.0.0".to_string() },
-        digest: ContentDigest::sha256(digest.clone()), size_bytes: 1, tags: Vec::new(),
-        actor: "test".to_string(), correlation_id: "test".to_string(),
-        overwrite: false, precondition: None, subject: None,
-    }).await.expect("publish manifest");
-    catalog.move_tag(ACCOUNT, repository, "stable", PackageCoordinates {
-        package_name: repository.to_string(), package_version: "1.0.0".to_string(),
-    }).await.expect("publish tag");
+    catalog
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: repository.to_string(),
+                asset_path: "manifests/1.0.0".to_string(),
+                coordinates: PackageCoordinates {
+                    package_name: repository.to_string(),
+                    package_version: "1.0.0".to_string(),
+                },
+                digest: ContentDigest::sha256(digest.clone()),
+                size_bytes: 1,
+                tags: Vec::new(),
+                actor: "test".to_string(),
+                correlation_id: "test".to_string(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("publish manifest");
+    catalog
+        .move_tag(
+            ACCOUNT,
+            repository,
+            "stable",
+            PackageCoordinates {
+                package_name: repository.to_string(),
+                package_version: "1.0.0".to_string(),
+            },
+        )
+        .await
+        .expect("publish tag");
 
     for (descriptor_version, package_version) in [("1.0.0", "1.0.0"), ("2.0.0", "stable")] {
         let mut descriptor = the_descriptor("acme/image", descriptor_version);
@@ -1829,33 +2508,82 @@ async fn oci_resolution_requires_repository_download_permission() {
             "fileSha256": digest, "transport": { "type": "stdio" }
         }]);
         let path = the_publication_path("acme/image", descriptor_version);
-        let published = app.clone().oneshot(request("PUT", &path, Some("alice"), Some(descriptor))).await.unwrap();
-        assert_eq!(published.status(), StatusCode::CREATED, "{:?}", the_body(published).await);
-        let allowed = app.clone().oneshot(request("GET", &path, Some("alice"), None)).await.unwrap();
+        let published = app
+            .clone()
+            .oneshot(request("PUT", &path, Some("alice"), Some(descriptor)))
+            .await
+            .unwrap();
+        assert_eq!(
+            published.status(),
+            StatusCode::CREATED,
+            "{:?}",
+            the_body(published).await
+        );
+        let allowed = app
+            .clone()
+            .oneshot(request("GET", &path, Some("alice"), None))
+            .await
+            .unwrap();
         assert_eq!(allowed.status(), StatusCode::OK);
         let allowed = the_body(allowed).await;
-        assert_eq!(allowed["resolution"]["packages"][0]["hosting"]["digest"], digest);
-        assert_eq!(allowed["resolution"]["packages"][0]["digest_verified"], true);
-        let denied = app.clone().oneshot(request("GET", &path, Some("bob"), None)).await.unwrap();
+        assert_eq!(
+            allowed["resolution"]["packages"][0]["hosting"]["digest"],
+            digest
+        );
+        assert_eq!(
+            allowed["resolution"]["packages"][0]["digest_verified"],
+            true
+        );
+        let denied = app
+            .clone()
+            .oneshot(request("GET", &path, Some("bob"), None))
+            .await
+            .unwrap();
         assert_eq!(denied.status(), StatusCode::FORBIDDEN);
         let denied_body = the_body(denied).await;
         assert!(!denied_body.to_string().contains(&digest));
-        {
-            let mut state = catalog.state.lock().unwrap();
-            let assets = std::mem::take(&mut state.assets);
-            let tags = std::mem::take(&mut state.tags);
-            // Preserve descriptor records while hiding the OCI manifest and tag.
-            state.assets = assets.iter().filter(|(_, asset)| asset.repository != repository)
-                .map(|(key, asset)| (key.clone(), asset.clone())).collect();
-            drop(state);
-            let missing = app.clone().oneshot(request("GET", &path, Some("bob"), None)).await.unwrap();
-            assert_eq!(missing.status(), StatusCode::FORBIDDEN);
-            assert_eq!(the_body(missing).await, denied_body);
-            let mut state = catalog.state.lock().unwrap();
-            state.assets = assets;
-            state.tags = tags;
-        }
+        let hidden = hide(&catalog, repository);
+        let missing = app
+            .clone()
+            .oneshot(request("GET", &path, Some("bob"), None))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::FORBIDDEN);
+        assert_eq!(the_body(missing).await, denied_body);
+        restore(&catalog, hidden);
     }
+}
+
+/// The assets of the catalog of the test.
+type Assets = BTreeMap<(String, String, String), AssetRecord>;
+
+/// The tags of the catalog of the test.
+type Tags = BTreeMap<(String, String, String), MutableTag>;
+
+/// Hides the assets and the tags of a repository, and returns what was
+/// there.
+///
+/// The lock of the catalog is taken and released inside: the test that
+/// uses this waits for answers of the service with the lock released.
+fn hide(catalog: &MemoryCatalog, repository: &str) -> (Assets, Tags) {
+    let mut state = catalog.state.lock().expect("the catalog");
+    let assets = std::mem::take(&mut state.assets);
+    let tags = std::mem::take(&mut state.tags);
+    // The records of the descriptors stay: what is hidden is the manifest
+    // of the image and its tag.
+    state.assets = assets
+        .iter()
+        .filter(|(_, asset)| asset.repository != repository)
+        .map(|(key, asset)| (key.clone(), asset.clone()))
+        .collect();
+    (assets, tags)
+}
+
+/// Puts back what [`hide`] took away.
+fn restore(catalog: &MemoryCatalog, hidden: (Assets, Tags)) {
+    let mut state = catalog.state.lock().expect("the catalog");
+    state.assets = hidden.0;
+    state.tags = hidden.1;
 }
 
 /// The namespace of the account is derived from the account and from
@@ -1864,8 +2592,14 @@ async fn oci_resolution_requires_repository_download_permission() {
 fn the_namespace_of_the_account_is_the_one_of_the_account() {
     assert!(AccountId::new("Acme").is_ok());
     assert!(AccountId::new("acme").is_ok());
-    assert_ne!(mcp::namespace_of_account("Acme"), mcp::namespace_of_account("acme"));
-    assert_ne!(mcp::namespace_of_account("acme_team"), mcp::namespace_of_account("acme-team"));
+    assert_ne!(
+        mcp::namespace_of_account("Acme"),
+        mcp::namespace_of_account("acme")
+    );
+    assert_ne!(
+        mcp::namespace_of_account("acme_team"),
+        mcp::namespace_of_account("acme-team")
+    );
     assert_eq!(
         mcp::namespace_of_account(ACCOUNT).as_deref(),
         Some("acme"),

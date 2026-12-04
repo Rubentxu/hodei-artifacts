@@ -17,24 +17,31 @@
 //!
 //! # What a publication does
 //!
-//! 1. The document is validated against the **fixed** schema of the
-//!    contract ([`hodei_catalog::mcp::schema`]). A document that is not a
-//!    `server.json` of the contract is refused, and the refusal says what
-//!    is wrong and where.
-//! 2. The name and the version of the path are the name and the version of
+//! 1. The name and the version of the path are the name and the version of
 //!    the document. A document that says another thing is refused: a
 //!    descriptor published under a name it does not have is a descriptor
 //!    that cannot be found.
-//! 3. The namespace of the document is the namespace of the account. The
+//! 2. The document is checked against the **closed profile** of this
+//!    registry ([`hodei_catalog::mcp::profile`]): only the controlled
+//!    values and the reference slots it declares are accepted, and
+//!    everything else is refused **before** anything is written.
+//! 3. The document is validated against the **fixed** schema of the
+//!    contract ([`hodei_catalog::mcp::schema`]). A document that is not a
+//!    `server.json` of the contract is refused, and the refusal says what
+//!    is wrong and where.
+//! 4. The namespace of the document is the namespace of the account. The
 //!    namespace of one account is not publishable by another.
-//! 4. The packages the document points at are **resolved**: the ones that
+//! 5. The packages the document points at are **resolved**: the ones that
 //!    point at this deployment have to be really there, with the version
 //!    and the digest the document declares. The ones that point somewhere
 //!    else are recorded as references and are not pretended to be
 //!    verified.
-//! 5. The document is stored as an asset of the registry of the account,
-//!    with its digest, its version and without the possibility of being
-//!    rewritten.
+//! 6. The document is **composed** by the registry from the accepted
+//!    slots, and it is that composed document that is stored, with its
+//!    digest, its version and without the possibility of being rewritten.
+//!
+//! Every refusal happens **before** the first write: a refused publication
+//! leaves no repository, no row, no attribute and no byte behind it.
 //!
 //! # What it does not do
 //!
@@ -53,9 +60,8 @@ use axum::{
 };
 use hodei_authz::VerifiedContext;
 use hodei_catalog::{
-    CatalogError, CatalogReader, CatalogWriter, DigestScope, PackageCoordinates,
-    Publication, RepositoryConfig, RepositoryDescriptor, RepositoryFormat, RepositoryMode, mcp,
-    repository_hrn,
+    CatalogError, CatalogReader, CatalogWriter, DigestScope, PackageCoordinates, Publication,
+    RepositoryConfig, RepositoryDescriptor, RepositoryFormat, RepositoryMode, mcp, repository_hrn,
 };
 use hodei_evidence::domain::content::ContentDigest;
 use serde::Deserialize;
@@ -73,6 +79,12 @@ pub const MAX_DOCUMENT_BYTES: usize = 256 * 1024;
 
 /// The region of the repositories of the deployment.
 const DEFAULT_REGION: &str = "eu";
+
+/// The reader of the catalog of the deployment.
+type CatalogReaderPort<'a> = &'a Arc<dyn CatalogReader>;
+
+/// The writer of the catalog of the deployment.
+type CatalogWriterPort<'a> = &'a Arc<dyn CatalogWriter>;
 
 /// The key under which the registry of the contract manages its metadata.
 ///
@@ -240,10 +252,7 @@ impl ListingParameters {
             self.include_deleted.as_deref(),
         )
         .map_err(|error| match error {
-            mcp::QueryError::ShortSearch => Failure::unprocessable(
-                error.to_string(),
-                Vec::new(),
-            ),
+            mcp::QueryError::ShortSearch => Failure::unprocessable(error.to_string(), Vec::new()),
             mcp::QueryError::Invalid(detail) => Failure::bad_request(detail),
         })
     }
@@ -263,10 +272,7 @@ async fn the_registry(
 ) -> Result<Option<RepositoryDescriptor>, Failure> {
     let (reader, _) = the_catalog(state)?;
     match reader
-        .repository(
-            context.account().as_str(),
-            mcp::REGISTRY_REPOSITORY_KEY,
-        )
+        .repository(context.account().as_str(), mcp::REGISTRY_REPOSITORY_KEY)
         .await
     {
         // A repository of another format under the same key is not a
@@ -278,7 +284,9 @@ async fn the_registry(
     }
 }
 
-fn the_catalog(state: &AppState) -> Result<(&Arc<dyn CatalogReader>, &Arc<dyn CatalogWriter>), Failure> {
+fn the_catalog(
+    state: &AppState,
+) -> Result<(CatalogReaderPort<'_>, CatalogWriterPort<'_>), Failure> {
     match (&state.catalog_reader, &state.catalog_writer) {
         (Some(reader), Some(writer)) => Ok((reader, writer)),
         _ => Err(Failure::unavailable(
@@ -299,11 +307,7 @@ async fn the_records(
 ) -> Result<Vec<Record>, Failure> {
     let (reader, _) = the_catalog(state)?;
     let assets = reader
-        .assets_under(
-            context.account().as_str(),
-            &repository.repo_key,
-            "servers/",
-        )
+        .assets_under(context.account().as_str(), &repository.repo_key, "servers/")
         .await
         .map_err(|error| the_catalog_error(&error))?;
     let mut records: Vec<Record> = assets.iter().map(Record::of).collect();
@@ -348,10 +352,7 @@ fn the_latest(records: &[Record]) -> BTreeMap<String, String> {
 }
 
 /// The page of records the query asks for.
-fn the_page(
-    records: Vec<Record>,
-    query: &mcp::ListQuery,
-) -> (Vec<Record>, Option<mcp::Cursor>) {
+fn the_page(records: Vec<Record>, query: &mcp::ListQuery) -> (Vec<Record>, Option<mcp::Cursor>) {
     let latest = the_latest(&records);
     let mut filtered: Vec<Record> = records
         .into_iter()
@@ -384,9 +385,7 @@ fn the_page(
     if let Some(cursor) = &query.cursor {
         let position = filtered
             .iter()
-            .position(|record| {
-                record.name == cursor.name && record.version == cursor.version
-            });
+            .position(|record| record.name == cursor.name && record.version == cursor.version);
         filtered = match position {
             Some(position) => filtered.split_off(position + 1),
             None => filtered
@@ -477,7 +476,11 @@ async fn the_document(state: &AppState, digest: &ContentDigest) -> Result<Value,
 }
 
 /// The answer of a record: the document and the metadata of the registry.
-fn the_server_response(record: &Record, document: &Value, latest: &BTreeMap<String, String>) -> Value {
+fn the_server_response(
+    record: &Record,
+    document: &Value,
+    latest: &BTreeMap<String, String>,
+) -> Value {
     let moment = record.published_at.to_rfc3339();
     json!({
         "server": document,
@@ -550,10 +553,7 @@ pub async fn list_versions(
     let records = the_records(&state, &context, &repository).await?;
     let latest = the_latest(&records);
     let mut servers = Vec::new();
-    for record in records
-        .iter()
-        .filter(|record| record.name == name.as_str())
-    {
+    for record in records.iter().filter(|record| record.name == name.as_str()) {
         let document = the_document(&state, &record.digest).await?;
         servers.push(the_server_response(record, &document, &latest));
     }
@@ -631,7 +631,7 @@ pub async fn describe(
     let document = the_document(&state, &record.digest).await?;
     let descriptor = mcp::Descriptor::of(&document)
         .ok_or_else(|| Failure::unavailable("the descriptor is not a descriptor"))?;
-    let resolution = the_resolution(&state, &context, &repository, &descriptor).await?;
+    let resolution = the_resolution(&state, &context, &descriptor).await?;
     Ok(Json(json!({
         "server": document,
         "digest": record.digest.to_string(),
@@ -645,6 +645,12 @@ pub async fn describe(
 ///
 /// The validation of a document that is not published: the same rules the
 /// publication applies, and nothing is written.
+///
+/// The answer carries **two** verdicts, because they are two different
+/// questions: `valid` says whether the document is a `server.json` of the
+/// contract of the upstream registry, and `publishable` says whether this
+/// registry would accept it, which is a stricter thing: the profile of
+/// the publication is closed.
 pub async fn validate(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -653,9 +659,12 @@ pub async fn validate(
     let _context = authenticate(&state, &headers).await?;
     let document = the_body(request).await?;
     let issues = mcp::schema::validate(&document);
+    let profile_issues = mcp::profile::check(&document);
     Ok(Json(json!({
         "valid": issues.is_empty(),
         "issues": issues,
+        "publishable": profile_issues.is_empty(),
+        "profile_issues": profile_issues,
     })))
 }
 
@@ -703,8 +712,11 @@ async fn the_body(request: axum::extract::Request<Body>) -> Result<Value, Failur
 /// The administrative gate has already decided that the caller may
 /// publish; what is left is the content of the publication: the document
 /// has to be a document of the contract, its name and its version have to
-/// be the ones of the path, its namespace has to be the one of the
-/// account, and the packages it points at have to be really there.
+/// be the ones of the path, it has to fit the **closed profile** of this
+/// registry, its namespace has to be the one of the account, and the
+/// packages it points at have to be really there.
+///
+/// Nothing is written before every one of those checks has passed.
 pub async fn publish(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
@@ -724,33 +736,43 @@ pub async fn publish(
 
     let document = the_body(request).await?;
 
-    // The document is a document of the contract, or it is nothing.
-    let issues = mcp::schema::validate(&document);
-    if !issues.is_empty() {
+    // The profile is closed: only the controlled values and the reference
+    // slots it declares are accepted, and a document that carries anything
+    // else is refused before anything is written.
+    let profile_issues = mcp::profile::check(&document);
+    if !profile_issues.is_empty() {
         record_audit(
             &state,
             &actor,
             &account,
             "mcp.publish",
-            &name.as_str(),
+            name.as_str(),
             AuditResult::Denied,
             &correlation,
         );
         return Err(Failure::unprocessable(
-            "the document is not a server.json of the contract",
-            issues,
+            "the document does not fit the closed publication profile of this registry",
+            profile_issues,
         ));
     }
-    let descriptor = mcp::Descriptor::of(&document)
-        .ok_or_else(|| Failure::unprocessable("the document is not a descriptor", Vec::new()))?;
 
     // The name and the version of the path are the ones of the document.
-    if descriptor.name != name.as_str() {
+    // The profile has already said that both are there and that they are
+    // texts.
+    let document_name = document
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let document_version = document
+        .get("version")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if document_name != name.as_str() {
         return Err(Failure::bad_request(
             "the name of the document is not the name of the path",
         ));
     }
-    if descriptor.version != version {
+    if document_version != version {
         return Err(Failure::bad_request(
             "the version of the document is not the version of the path",
         ));
@@ -766,7 +788,7 @@ pub async fn publish(
             &actor,
             &account,
             "mcp.publish",
-            &name.as_str(),
+            name.as_str(),
             AuditResult::Denied,
             &correlation,
         );
@@ -776,13 +798,51 @@ pub async fn publish(
         )));
     }
 
-    let repository = the_registry_of(&state, &context, &namespace).await?;
-    let resolution = the_resolution(&state, &context, &repository, &descriptor).await?;
+    // The document the registry stores is the one it composes: the values
+    // the profile accepted and nothing else. The publisher's bytes are
+    // never stored.
+    let composed = mcp::profile::the_document(
+        name.as_str(),
+        &version,
+        &mcp::profile::the_description(name.as_str()),
+        document.get("websiteUrl").and_then(Value::as_str),
+        &the_list(&document, "packages"),
+        &the_list(&document, "remotes"),
+    );
+
+    // The document that is stored is a document of the contract, or it is
+    // nothing: the contract is checked on the composed document, which is
+    // the one that is stored and the one that is served.
+    let issues = mcp::schema::validate(&composed);
+    if !issues.is_empty() {
+        record_audit(
+            &state,
+            &actor,
+            &account,
+            "mcp.publish",
+            name.as_str(),
+            AuditResult::Denied,
+            &correlation,
+        );
+        return Err(Failure::unprocessable(
+            "the document is not a server.json of the contract",
+            issues,
+        ));
+    }
+    let descriptor = mcp::Descriptor::of(&composed)
+        .ok_or_else(|| Failure::unprocessable("the document is not a descriptor", Vec::new()))?;
+
+    // The packages are resolved **before** the registry of the account is
+    // created: a publication that is refused leaves nothing behind it, not
+    // even a repository that was created for it.
+    let resolution = the_resolution(&state, &context, &descriptor).await?;
+    let repository = the_registry_of(&state, &context).await?;
 
     // The bytes that are stored are the canonical ones: the document
-    // parsed and written back. Two publications of the same document have
-    // the same digest, and the digest is the identity of what is stored.
-    let canonical = mcp::canonical_bytes(&document);
+    // composed and written back. Two publications of the same descriptor
+    // have the same digest, and the digest is the identity of what is
+    // stored.
+    let canonical = mcp::canonical_bytes(&composed);
     let digest = ContentDigest::of_bytes(&canonical);
     let asset_path = mcp::asset_path(name.namespace(), name.name(), &version);
 
@@ -828,7 +888,7 @@ pub async fn publish(
         &actor,
         &account,
         "mcp.publish",
-        &name.as_str(),
+        name.as_str(),
         AuditResult::Allowed,
         &correlation,
     );
@@ -839,13 +899,22 @@ pub async fn publish(
     Ok((
         StatusCode::CREATED,
         Json(json!({
-            "server": document,
+            "server": composed,
             "digest": digest.to_string(),
             "size_bytes": canonical.len(),
             "published_at": published_at.to_rfc3339(),
             "resolution": resolution,
         })),
     ))
+}
+
+/// The list of a property of a document, or an empty list.
+fn the_list(document: &Value, property: &str) -> Vec<Value> {
+    document
+        .get(property)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// The registry of the account, created when it does not exist.
@@ -857,7 +926,6 @@ pub async fn publish(
 async fn the_registry_of(
     state: &AppState,
     context: &VerifiedContext,
-    namespace: &str,
 ) -> Result<RepositoryDescriptor, Failure> {
     if let Some(repository) = the_registry(state, context).await? {
         return Ok(repository);
@@ -890,12 +958,11 @@ async fn the_registry_of(
         created_at: now,
         updated_at: now,
     };
-    let (_, writer) = the_catalog(&state)?;
+    let (_, writer) = the_catalog(state)?;
     writer
         .create_repository(account, descriptor.clone())
         .await
         .map_err(|error| the_catalog_error(&error))?;
-    let _ = namespace;
     Ok(descriptor)
 }
 
@@ -908,11 +975,7 @@ async fn the_current_asset(
 ) -> Result<Option<hodei_catalog::AssetRecord>, Failure> {
     let (reader, _) = the_catalog(state)?;
     match reader
-        .asset(
-            context.account().as_str(),
-            &repository.repo_key,
-            asset_path,
-        )
+        .asset(context.account().as_str(), &repository.repo_key, asset_path)
         .await
     {
         Ok(asset) => Ok(Some(asset)),
@@ -932,9 +995,7 @@ async fn write_the_content(
     crate::resolution::write_the_content(state, account, body, Some(digest), None)
         .await
         .map(|_| ())
-        .map_err(|error| {
-            Failure::unavailable(format!("the content cannot be written: {error:?}"))
-        })
+        .map_err(|error| Failure::unavailable(format!("the content cannot be written: {error:?}")))
 }
 
 // ---------------------------------------------------------------------------
@@ -945,7 +1006,6 @@ async fn write_the_content(
 async fn the_resolution(
     state: &AppState,
     context: &VerifiedContext,
-    repository: &RepositoryDescriptor,
     descriptor: &mcp::Descriptor,
 ) -> Result<mcp::Resolution, Failure> {
     let public_base_url = state.public_url.public_base_url();
@@ -974,7 +1034,6 @@ async fn the_resolution(
                 .collect()
         })
         .unwrap_or_default();
-    let _ = repository;
     Ok(mcp::Resolution { packages, remotes })
 }
 
@@ -1099,13 +1158,33 @@ async fn the_artifact_of(
     let account = context.account().as_str();
     match format {
         RepositoryFormat::PyPi => {
-            let Some(url) = package.registry_base_url.as_deref().and_then(|value| url::Url::parse(value).ok()) else { return Ok(None) };
-            if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() { return Ok(None); }
+            let Some(url) = package
+                .registry_base_url
+                .as_deref()
+                .and_then(|value| url::Url::parse(value).ok())
+            else {
+                return Ok(None);
+            };
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Ok(None);
+            }
             let parts: Vec<_> = url.path().trim_end_matches('/').split('/').collect();
-            let ["", "pypi", repository_key, "simple"] = parts.as_slice() else { return Ok(None) };
-            if repository_key.is_empty() { return Ok(None); }
-            let Ok(project) = hodei_catalog::pypi::ProjectName::parse(&package.identifier) else { return Ok(None) };
-            let Some(declared) = package.file_sha256.as_deref() else { return Ok(None) };
+            let ["", "pypi", repository_key, "simple"] = parts.as_slice() else {
+                return Ok(None);
+            };
+            if repository_key.is_empty() {
+                return Ok(None);
+            }
+            let Ok(project) = hodei_catalog::pypi::ProjectName::parse(&package.identifier) else {
+                return Ok(None);
+            };
+            let Some(declared) = package.file_sha256.as_deref() else {
+                return Ok(None);
+            };
             let (reader, _) = the_catalog(state)?;
             let repository = match reader.repository(account, repository_key).await {
                 Ok(repository) if repository.format == RepositoryFormat::PyPi => repository,
@@ -1113,21 +1192,35 @@ async fn the_artifact_of(
                 Err(error) => return Err(the_catalog_error(&error)),
             };
             if the_permitted(state, context, vec![repository.clone()])?.is_empty() {
-                return Err(Failure::forbidden("the permission to read the package was denied"));
+                return Err(Failure::forbidden(
+                    "the permission to read the package was denied",
+                ));
             }
-            let digest = super::pypi::verified_distribution(state, context, &repository, &project, version, declared)
-                .await.map_err(|error| {
-                    let (status, _) = error.status_and_message();
-                    if status == StatusCode::FORBIDDEN { Failure::forbidden("the permission to read the package was denied") }
-                    else { Failure::unavailable("the PyPI distribution could not be verified") }
-                })?;
+            let digest = super::pypi::verified_distribution(
+                state,
+                context,
+                &repository,
+                &project,
+                version,
+                declared,
+            )
+            .await
+            .map_err(|error| {
+                let (status, _) = error.status_and_message();
+                if status == StatusCode::FORBIDDEN {
+                    Failure::forbidden("the permission to read the package was denied")
+                } else {
+                    Failure::unavailable("the PyPI distribution could not be verified")
+                }
+            })?;
             Ok(digest.map(|digest| ((*repository_key).to_string(), digest)))
-        },
+        }
         RepositoryFormat::Npm => {
             let Some(repository_key) = the_npm_repository_of_the_address(package) else {
                 return Ok(None);
             };
-            let Ok(name) = hodei_catalog::npm::PackageName::parse(&package.identifier, false) else {
+            let Ok(name) = hodei_catalog::npm::PackageName::parse(&package.identifier, false)
+            else {
                 return Ok(None);
             };
             let asset_path = name.tarball_path(version);
@@ -1141,11 +1234,15 @@ async fn the_artifact_of(
                 Err(error) => return Err(the_catalog_error(&error)),
             };
             if the_permitted(state, context, vec![repository])?.is_empty() {
-                return Err(Failure::forbidden("the permission to read the package was denied"));
+                return Err(Failure::forbidden(
+                    "the permission to read the package was denied",
+                ));
             }
             match reader.asset(account, &repository_key, &asset_path).await {
-                Ok(asset) if asset.coordinates.package_name == package.identifier
-                    && asset.coordinates.package_version == version => {
+                Ok(asset)
+                    if asset.coordinates.package_name == package.identifier
+                        && asset.coordinates.package_version == version =>
+                {
                     Ok(Some((repository_key, asset.digest.value.clone())))
                 }
                 Ok(_) | Err(CatalogError::Missing { .. }) => Ok(None),
@@ -1155,11 +1252,18 @@ async fn the_artifact_of(
         // An image is the repository itself: the OCI surface names the
         // repository after the image.
         RepositoryFormat::Oci => {
-            let Some(url) = package.registry_base_url.as_deref().and_then(|value| url::Url::parse(value).ok()) else {
+            let Some(url) = package
+                .registry_base_url
+                .as_deref()
+                .and_then(|value| url::Url::parse(value).ok())
+            else {
                 return Ok(None);
             };
-            if !url.username().is_empty() || url.password().is_some() || url.query().is_some()
-                || url.fragment().is_some() || !matches!(url.path(), "/" | "/v2" | "/v2/")
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+                || !matches!(url.path(), "/" | "/v2" | "/v2/")
             {
                 return Ok(None);
             }
@@ -1170,10 +1274,15 @@ async fn the_artifact_of(
                 Err(error) => return Err(the_catalog_error(&error)),
             };
             if the_permitted(state, context, vec![repository])?.is_empty() {
-                return Err(Failure::forbidden("the permission to read the package was denied"));
+                return Err(Failure::forbidden(
+                    "the permission to read the package was denied",
+                ));
             }
             let asset_path = format!("manifests/{version}");
-            let asset = match reader.asset(account, &package.identifier, &asset_path).await {
+            let asset = match reader
+                .asset(account, &package.identifier, &asset_path)
+                .await
+            {
                 Ok(asset) => asset,
                 Err(CatalogError::Missing { .. }) => {
                     let tag = match reader.tag(account, &package.identifier, version).await {
@@ -1213,9 +1322,14 @@ async fn the_artifact_of(
                 Err(error) => return Err(the_catalog_error(&error)),
             };
             if the_permitted(state, context, vec![repository])?.is_empty() {
-                return Err(Failure::forbidden("the permission to read the package was denied"));
+                return Err(Failure::forbidden(
+                    "the permission to read the package was denied",
+                ));
             }
-            match reader.asset(account, &target.repository, &target.asset_path).await {
+            match reader
+                .asset(account, &target.repository, &target.asset_path)
+                .await
+            {
                 // Raw publication records the digest as its catalog version, not
                 // an authenticated association to the declared MCPB version.
                 Ok(_) => Err(Failure::unprocessable(
@@ -1227,15 +1341,34 @@ async fn the_artifact_of(
             }
         }
         RepositoryFormat::Cargo | RepositoryFormat::NuGet => {
-            let Some(url) = package.registry_base_url.as_deref().and_then(|value| url::Url::parse(value).ok()) else { return Ok(None) };
-            if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() { return Ok(None); }
+            let Some(url) = package
+                .registry_base_url
+                .as_deref()
+                .and_then(|value| url::Url::parse(value).ok())
+            else {
+                return Ok(None);
+            };
+            if !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+            {
+                return Ok(None);
+            }
             let parts: Vec<_> = url.path().split('/').collect();
             let repository_key = match (format, parts.as_slice()) {
                 (RepositoryFormat::Cargo, ["", "cargo", key] | ["", "cargo", key, ""]) => *key,
-                (RepositoryFormat::NuGet, ["", "nuget", key] | ["", "nuget", key, ""] | ["", "nuget", key, "v3", "index.json"]) => *key,
+                (
+                    RepositoryFormat::NuGet,
+                    ["", "nuget", key]
+                    | ["", "nuget", key, ""]
+                    | ["", "nuget", key, "v3", "index.json"],
+                ) => *key,
                 _ => return Ok(None),
             };
-            if !crate::raw::path::valid_repository_name(repository_key) { return Ok(None); }
+            if !crate::raw::path::valid_repository_name(repository_key) {
+                return Ok(None);
+            }
             let (reader, _) = the_catalog(state)?;
             let repository = match reader.repository(account, repository_key).await {
                 Ok(repository) if repository.format == format => repository,
@@ -1243,28 +1376,63 @@ async fn the_artifact_of(
                 Err(error) => return Err(the_catalog_error(&error)),
             };
             if the_permitted(state, context, vec![repository.clone()])?.is_empty() {
-                return Err(Failure::forbidden("the permission to read the package was denied"));
+                return Err(Failure::forbidden(
+                    "the permission to read the package was denied",
+                ));
             }
             if repository.mode != RepositoryMode::Hosted {
-                return Err(Failure::unprocessable("verification of Cargo and NuGet proxy or group repositories is not supported", Vec::new()));
+                return Err(Failure::unprocessable(
+                    "verification of Cargo and NuGet proxy or group repositories is not supported",
+                    Vec::new(),
+                ));
             }
             let (asset_path, expected_name, expected_version) = match format {
                 RepositoryFormat::Cargo => {
-                    let Ok(name) = hodei_catalog::cargo::normalize(&package.identifier) else { return Ok(None) };
-                    if !hodei_catalog::cargo::valid_version(version) { return Ok(None); }
-                    if hodei_catalog::cargo::Route::parse(&format!("api/v1/crates/{name}/{version}/download")).is_err() { return Ok(None); }
-                    (format!("{name}/-/{name}-{version}.crate"), name, version.to_string())
+                    let Ok(name) = hodei_catalog::cargo::normalize(&package.identifier) else {
+                        return Ok(None);
+                    };
+                    if !hodei_catalog::cargo::valid_version(version) {
+                        return Ok(None);
+                    }
+                    if hodei_catalog::cargo::Route::parse(&format!(
+                        "api/v1/crates/{name}/{version}/download"
+                    ))
+                    .is_err()
+                    {
+                        return Ok(None);
+                    }
+                    (
+                        format!("{name}/-/{name}-{version}.crate"),
+                        name,
+                        version.to_string(),
+                    )
                 }
                 RepositoryFormat::NuGet => {
-                    if hodei_catalog::nuget::valid_id(&package.identifier).is_err() { return Ok(None); }
+                    if hodei_catalog::nuget::valid_id(&package.identifier).is_err() {
+                        return Ok(None);
+                    }
                     let name = hodei_catalog::nuget::normalize_id(&package.identifier);
-                    let Some(version) = hodei_catalog::nuget::normalize_version(version) else { return Ok(None) };
-                    (hodei_catalog::nuget::package_asset_path(&name, &version), name, version)
+                    let Some(version) = hodei_catalog::nuget::normalize_version(version) else {
+                        return Ok(None);
+                    };
+                    (
+                        hodei_catalog::nuget::package_asset_path(&name, &version),
+                        name,
+                        version,
+                    )
                 }
                 _ => unreachable!(),
             };
             match reader.asset(account, repository_key, &asset_path).await {
-                Ok(asset) if asset.coordinates.package_name == expected_name && asset.coordinates.package_version == expected_version => Ok(Some((repository_key.to_string(), asset.digest.value.clone()))),
+                Ok(asset)
+                    if asset.coordinates.package_name == expected_name
+                        && asset.coordinates.package_version == expected_version =>
+                {
+                    Ok(Some((
+                        repository_key.to_string(),
+                        asset.digest.value.clone(),
+                    )))
+                }
                 Ok(_) | Err(CatalogError::Missing { .. }) => Ok(None),
                 Err(error) => Err(the_catalog_error(&error)),
             }
@@ -1275,7 +1443,11 @@ async fn the_artifact_of(
 
 fn the_npm_repository_of_the_address(package: &mcp::Package) -> Option<String> {
     let url = url::Url::parse(package.registry_base_url.as_deref()?).ok()?;
-    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return None;
     }
     let path = url.path().strip_prefix("/npm/")?;
@@ -1289,7 +1461,11 @@ fn the_npm_repository_of_the_address(package: &mcp::Package) -> Option<String> {
 /// Resolve precisely the same repository and asset path as the raw surface.
 fn the_raw_target_of_the_address(package: &mcp::Package) -> Option<crate::raw::path::RawTarget> {
     let url = url::Url::parse(&package.identifier).ok()?;
-    if !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
         return None;
     }
     crate::raw::path::the_target(url.path()).ok()
@@ -1315,7 +1491,7 @@ fn the_permitted(
             hodei_authz::AuthorizationOutcome::Permit => permitted.push(repository),
             hodei_authz::AuthorizationOutcome::Deny(_) => {}
             hodei_authz::AuthorizationOutcome::Indeterminate(_) => {
-                return Err(Failure::unavailable("the authorization cannot be asked"))
+                return Err(Failure::unavailable("the authorization cannot be asked"));
             }
         }
     }

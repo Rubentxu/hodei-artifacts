@@ -33,7 +33,16 @@
 //! a signature and does not keep a credential. It publishes a document,
 //! checks that the packages it points at are really there, and serves the
 //! document.
+//!
+//! # The publication profile is closed
+//!
+//! What a publisher may write is **declared and enumerated** in
+//! [`profile`]: a set of controlled values and a set of reference slots.
+//! Everything else is refused before anything is written, and the reason
+//! is not a heuristic about what a text looks like: it is that there is
+//! no slot where free text could be written at all.
 
+pub mod profile;
 pub mod schema;
 
 use chrono::{DateTime, Utc};
@@ -155,9 +164,9 @@ fn namespace_is_sane(namespace: &str) -> bool {
         && namespace.len() <= MAX_NAMESPACE_LEN
         && namespace != "."
         && namespace != ".."
-        && namespace
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || character == '.' || character == '-')
+        && namespace.chars().all(|character| {
+            character.is_ascii_alphanumeric() || character == '.' || character == '-'
+        })
 }
 
 const MAX_SERVER_COMPONENT_LEN: usize = 100;
@@ -186,7 +195,9 @@ pub fn namespace_of_account(account: &str) -> Option<String> {
     if account.is_empty()
         || account.len() > MAX_NAMESPACE_LEN
         || !account.as_bytes()[0].is_ascii_alphanumeric()
-        || !account.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
+        || !account
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
     {
         return None;
     }
@@ -383,7 +394,7 @@ impl ListQuery {
                     .trim()
                     .parse()
                     .map_err(|_| QueryError::Invalid("the limit is not a number".to_string()))?;
-                if parsed < 1 || parsed > MAX_LIMIT {
+                if !(1..=MAX_LIMIT).contains(&parsed) {
                     return Err(QueryError::Invalid(format!(
                         "the limit must be between 1 and {MAX_LIMIT}"
                     )));
@@ -393,7 +404,7 @@ impl ListQuery {
         };
         let cursor = match cursor {
             None => None,
-            Some(text) if text.is_empty() => None,
+            Some("") => None,
             Some(text) => Some(Cursor::parse(text).ok_or_else(|| {
                 QueryError::Invalid("the cursor is not a cursor of this registry".to_string())
             })?),
@@ -658,10 +669,9 @@ pub fn address_is_ours(address: &str, public_base_url: Option<&str>) -> bool {
     let Some(public_base_url) = public_base_url else {
         return false;
     };
-    let (Ok(address), Ok(public_base_url)) = (
-        url::Url::parse(address),
-        url::Url::parse(public_base_url),
-    ) else {
+    let (Ok(address), Ok(public_base_url)) =
+        (url::Url::parse(address), url::Url::parse(public_base_url))
+    else {
         return false;
     };
     address.scheme() == public_base_url.scheme()
@@ -684,7 +694,14 @@ mod tests {
 
     #[test]
     fn a_name_that_walks_up_the_tree_is_not_a_name() {
-        for candidate in ["../admin", "..%2Fadmin", "ns/../../etc", "ns/..", "/leading", "no-slash"] {
+        for candidate in [
+            "../admin",
+            "..%2Fadmin",
+            "ns/../../etc",
+            "ns/..",
+            "/leading",
+            "no-slash",
+        ] {
             assert!(
                 ServerName::parse(candidate).is_err(),
                 "{candidate} is not a name of a server"
@@ -701,11 +718,19 @@ mod tests {
     fn the_namespace_of_an_account_is_derived_and_sane() {
         assert_eq!(namespace_of_account("acme").as_deref(), Some("acme"));
         assert_eq!(namespace_of_account("Acme").as_deref(), Some("Acme"));
-        assert_eq!(namespace_of_account("acme__team").as_deref(), Some("acme..team"));
+        assert_eq!(
+            namespace_of_account("acme__team").as_deref(),
+            Some("acme..team")
+        );
         assert!(ServerName::parse("acme..team/server").is_ok());
         assert_eq!(namespace_of_account("Acme Corp"), None);
         assert_eq!(namespace_of_account("com.acme"), None);
-        assert_eq!(namespace_of_account(&format!("a{}", "_".repeat(127))).unwrap().len(), 128);
+        assert_eq!(
+            namespace_of_account(&format!("a{}", "_".repeat(127)))
+                .unwrap()
+                .len(),
+            128
+        );
         assert_eq!(namespace_of_account(""), None);
         assert_eq!(namespace_of_account("///"), None);
     }
