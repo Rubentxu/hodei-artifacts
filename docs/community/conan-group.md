@@ -35,17 +35,23 @@ Consecuencias, que son el contrato entero:
 ## 2. Cómo se declara el repositorio
 
 El repositorio se declara con el formato `conan` y el modo `group`, con la
-lista ordenada de sus miembros en `config_settings.group`:
+lista ordenada de sus miembros en `settings.group`:
 
 ```json
 {
-  "key": "conan-all",
+  "name": "conan-all",
   "format": "conan",
-  "group": {
-    "members": ["conan-owned", "conan-upstream"]
+  "mode": "group",
+  "settings": {
+    "group": {
+      "members": ["conan-owned", "conan-upstream"]
+    }
   }
 }
 ```
+
+Los miembros tienen que ser **del mismo formato** que el group: un miembro
+de otro formato hace que el group no se resuelva.
 
 El **orden es la precedencia**: se consulta a los miembros en ese orden. Los
 miembros pueden ser repositorios *hosted* y *proxy* de la misma cuenta (un

@@ -842,6 +842,43 @@ Las reglas, una por una:
 - **No hay firma GPG por versión.** Las firmas que el upstream declara se conservan tal cual en el documento de versión, pero la suite no ejercita keyring: la verificación de la firma del lado del cliente es otro contrato.
 - **El upstream real no se ejercita en la suite.** La evidencia es contra un upstream de laboratorio que reproduce el dialecto (documentos v3, `download_url` con redirección firmada). El upstream de referencia (galaxy_ansible/Pulp) queda para el destino integrado.
 
+## GALAXY GROUP — repositorios Ansible Galaxy group (collections v3) — HSP-376
+
+**Tarea:** HSP-376 (Ansible Galaxy Group) · **Servicio medido:** `hodei-artifacts 0.2.0` · **Cliente fijado:** `ansible-galaxy` 2.19.x (venv propio, fijado por `GALAXY_BIN`)
+
+### 1. Qué afirma este contrato
+
+Afirma que **un cliente `ansible-galaxy` real instala una collection propia y su dependencia por un mismo servidor**, cuando ese servidor es un repositorio Galaxy en modo **group** que compone un miembro *hosted* y un miembro *proxy*.
+
+Las reglas, una por una:
+
+- **El grupo es un servidor de collections v3.** La fila de la matriz queda `Galaxy → [Hosted, Proxy, Group]` con el dialecto `ansible-galaxy-v3` en las tres modalidades: discovery, documento de la collection, página de versiones, documento de versión y bytes son los que el cliente lee.
+- **El grupo se declara por la API de repositorios.** `POST /api/v1/catalog/repositories` con el cuerpo `{"name": …, "format": "galaxy", "mode": "group", "settings": {"group": {"members": [...]}}}`; `settings.group.members` son las claves de los repositorios miembro de la cuenta, **en el orden de precedencia**, y los miembros tienen que ser **del mismo formato** que el grupo.
+- **El cliente se apunta al grupo.** `ansible-galaxy collection install hodei.own:1.0.0 --server https://artifacts.example.com/galaxy/galaxy-all --api-key "$HODEI_TOKEN"`.
+- **Cada versión la sirve el miembro que la declara.** Un `namespace.name@version` pertenece al **primer** miembro que lo declara: sus bytes, su digest y sus firmas los sirve ese miembro, y el listado de versiones de la collection es la **unión** de los listados de los miembros, con cada versión **una sola vez**.
+- **La dependencia se resuelve contra el mismo servidor.** La colección instalada declara una dependencia y el cliente la instala por el mismo `--server`: la dependencia la resuelve el miembro *proxy* del grupo, por la ruta del grupo.
+- **El grupo no publica.** Un `collection publish` contra el grupo es un `405`; la publicación va contra el miembro *hosted`.
+- **Un miembro que falla o rechaza detiene la resolución.** El cliente recibe un `502` y no la versión de otro miembro: el group no falla abierto.
+- **El listado de un miembro se lee entero o no se sirve.** Un listado que el grupo no puede leer entero —el conteo que el upstream declara no cuadra con las entradas que sirvió, o una página vacía con más versiones por delante— es un `502`, no un listado recortado.
+- **La colección de la cuenta queda reservada.** Una collection que un repositorio *hosted* de la cuenta ya tiene no la aportan los miembros *proxy`: el upstream ni siquiera se consulta. La reserva **no depende** de que el principal pueda leer ese repositorio *hosted`.
+
+La guía de uso del modo está en [`docs/community/galaxy-group.md`](../docs/community/galaxy-group.md).
+
+### 2. Cómo se comprobó
+
+- **Suite del cliente real:** `tests/hsp376_galaxy_group.rs` (`GALAXY_BIN`, fijado a `ansible-galaxy` 2.19.x). El cliente construye la collection con `collection build`, la publica contra el miembro *hosted* y la instala con `collection install` por el grupo; `collection verify` sale con «Successfully verified»; y la cabecera `x-hodei-resolved-from` dice qué miembro resolvió cada versión (la propia el *hosted*, la dependencia el *proxy*).
+- **Casos negativos de la misma suite:** dos miembros que declaran la misma versión con distinto digest o con distintas firmas son un `409`; un miembro cuyo upstream deja de responder o rechaza da un `502` (no hay *fallback* a otro miembro); un listado que no se puede leer entero es un `502`; y un `collection publish` contra el grupo es un `405`.
+- **Gramática:** la tabla de rutas y los documentos viven en `hodei_catalog::galaxy` (pura, con sus unitarios) y los efectos en `src/handlers/galaxy.rs`; el reparto por modalidad, en `read_route`.
+
+### 3. Lo que este contrato NO promete
+
+- **No hay grupo de roles.** La superficie es de collections v3; la API legacy de roles no se anuncia ni se responde, y `ansible-galaxy role` no la habla.
+- **El grupo no ejecuta el contenido de una collection.** El artefacto se valida (sha256 e identidad del `MANIFEST.json`) y se sirve; lo que el cliente instala, lo ejecuta el cliente donde lo instala.
+- **La colisión de identidad no se niega en el listado.** El listado de una collection con dos declaraciones distintas de la misma versión **se sirve**; el `409` es del documento de versión y del artefacto, que son donde la identidad importa.
+- **No hay firma GPG por versión.** Las firmas que declara el upstream se conservan tal cual en el documento de versión, pero la suite no ejercita keyring: la verificación de la firma del lado del cliente es otro contrato.
+- **El upstream real no se ejercita en la suite.** El cliente es real; el upstream es uno de laboratorio que reproduce el dialecto (documentos v3, `data`, `meta.count`, `links.next`). El upstream de referencia (galaxy_ansible/Pulp) queda para el destino integrado.
+- **La reserva de la cuenta tiene un coste.** Como no depende de la legibilidad del *hosted*, la resolución es un oráculo sobre el contenido de la **propia** cuenta del principal: quien no puede leer el *hosted* obtiene un `404` donde un grupo sin la reserva devolvería la versión del upstream. Está dicho sin rodeos en la guía del grupo.
+
 ## TERRAFORM — registry de módulos privado (hosted) — FMT-04
 
 **Tareas:** HSP-158 (HAE-25, registry de módulos privado) sobre el mirror de HSP-157 (HAE-24) · **Servicio medido:** `hodei-artifacts 0.2.0` · **Cliente fijado:** `terraform 1.10.1` (asdf, `.tool-versions` del worktree)
