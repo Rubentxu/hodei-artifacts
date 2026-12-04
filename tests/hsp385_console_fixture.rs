@@ -117,6 +117,16 @@
 //! binding and not the one of the module. The guard counts it, because
 //! a shadow that lives there is a shadow the fixture can execute.
 //!
+//! And a binding the guard does not model is a binding the guard
+//! cannot see: a destructuring —`const { MODES } = …`— or a parameter
+//! —`MODES: Type = …`— binds the name in a scope of its own, and the
+//! fixture can execute that shadow. The guard refuses to go on when it
+//! finds one, because a guard that ties the fixture to a truth the
+//! fixture does not use is worse than no guard. A **read** of the
+//! binding is not a binding, and the fixture reads its maps as
+//! `MODES[key]`, as `MODES.map(…)`, after `in` or after `of`: those are
+//! reads of the one the guard reads.
+//!
 //! A literal the fixture escapes is read, and read as the value it
 //! spells: a refusal note that says `it isn't` is compared as `it isn't`,
 //! not as `it isn\'t`. An escape the guard does not know is named as
@@ -230,6 +240,7 @@ fn the_declaration_of(text: &str, marker: &str) -> Option<usize> {
     if !text[at..].starts_with(marker) {
         the_declaration_is_in_another_form(name, marker, &the_declaration_at(text, at));
     }
+    the_unknown_use_is_not_read(text, name);
     Some(at)
 }
 
@@ -251,8 +262,22 @@ fn the_binding_of(marker: &str) -> &str {
 /// the name has to be the whole word: a mention of the name is not a
 /// declaration, and neither is a name that a literal holds.
 fn the_declarations_of(text: &str, name: &str) -> Vec<usize> {
-    let literals = the_literal_ranges(text);
     let mut declarations = Vec::new();
+    for at in the_occurrences_of(text, name) {
+        if let Some(keyword) = the_keyword_of(text, at)
+            && the_is_at_the_start_of_a_statement(text, keyword)
+        {
+            declarations.push(keyword);
+        }
+    }
+    declarations
+}
+
+/// Every place a name appears, as a whole word and outside every
+/// literal.
+fn the_occurrences_of(text: &str, name: &str) -> Vec<usize> {
+    let literals = the_literal_ranges(text);
+    let mut occurrences = Vec::new();
     let mut from = 0;
     while let Some(offset) = text[from..].find(name) {
         let at = from + offset;
@@ -277,32 +302,23 @@ fn the_declarations_of(text: &str, name: &str) -> Vec<usize> {
         {
             continue;
         }
-        if let Some(declaration) = the_keyword_before(text, at) {
-            declarations.push(declaration);
-        }
+        occurrences.push(at);
     }
-    declarations
+    occurrences
 }
 
-/// Where the declaration keyword of a name starts.
+/// Where the keyword that declares a name starts, when the keyword is
+/// the word right before it.
 ///
-/// The keyword is `const`, `let` or `var`, and it is the word right
-/// before the name: `export const MODES` declares `MODES` too.
-///
-/// The keyword has to open a **statement**: it is the first word of its
-/// line, or `export` is. A `const` that a value holds —the body of a
-/// regex, the text of a markup— is not a declaration of the fixture,
-/// even when it spells the declaration exactly.
-fn the_keyword_before(text: &str, at: usize) -> Option<usize> {
+/// The keyword is `const`, `let` or `var`: `export const MODES` declares
+/// `MODES` too.
+fn the_keyword_of(text: &str, at: usize) -> Option<usize> {
     let before = text[..at].trim_end();
     let keyword = before
         .rsplit(|character: char| !character.is_alphanumeric() && character != '_')
         .next()
         .unwrap_or_default();
     if !matches!(keyword, "const" | "let" | "var") {
-        return None;
-    }
-    if !the_is_at_the_start_of_a_statement(text, before.len() - keyword.len()) {
         return None;
     }
     Some(before.len() - keyword.len())
@@ -316,14 +332,126 @@ fn the_keyword_before(text: &str, at: usize) -> Option<usize> {
 /// The header of a `for` declares too: `for (const MODES of …)` binds
 /// `MODES` in the body of the loop, and the body would read that
 /// binding and not the one of the module. Prettier keeps that shape,
-/// so the guard has to count it.
+/// so the guard has to count it. The header of the `for` opens a
+/// statement too: a `for (const …)` that a regex holds is a value, and
+/// not a declaration of the fixture.
 fn the_is_at_the_start_of_a_statement(text: &str, at: usize) -> bool {
     let line_start = text[..at].rfind('\n').map(|index| index + 1).unwrap_or(0);
     let before = text[line_start..at].trim();
-    before.is_empty()
-        || before == "export"
-        || before.ends_with("for (")
-        || before.ends_with("for await (")
+    for header in ["for await (", "for ("] {
+        if let Some(rest) = before.strip_suffix(header) {
+            let rest = rest.trim();
+            return rest.is_empty() || rest == "export";
+        }
+    }
+    before.is_empty() || before == "export"
+}
+
+/// Whether an occurrence of a name is a read of the binding.
+///
+/// A read is the name in an expression: it comes after a bracket, after
+/// a dot —the spread of an array is a read too— or it is indexed. The
+/// fixture reads its bindings in brackets —`[CELL_DIALECTS][key]`— and
+/// wraps them in an array where the type says `as const`, because a
+/// readonly array has no `map`.
+///
+/// An occurrence that is not a read and not a declaration is a shape
+/// the guard does not know: a destructuring, a parameter, a function. A
+/// binding the guard cannot see is a binding that can shadow the one
+/// the guard reads, so the guard refuses to go on.
+/// Whether an occurrence binds the name in a shape the guard does not
+/// read.
+///
+/// A binding the guard cannot see is a binding that can shadow the one
+/// the guard reads, and the shadow can be the one the fixture executes:
+/// the guard would tie the fixture to a truth the fixture does not use.
+/// So the guard refuses to go on.
+///
+/// The shapes are the ones a shadow takes in a test file:
+///
+/// - a parameter with a type or with a default value —`NAME: Type = …`—;
+/// - a destructuring —`const { NAME } = …`—.
+///
+/// A **read** of the binding is not a binding: the fixture reads its
+/// maps as `NAME[key]`, as `NAME.map(…)`, after `in` or after `of`, and
+/// those are reads of the one the guard reads.
+fn the_binds_the_name_in_another_shape(text: &str, at: usize, name: &str) -> bool {
+    let after = text[at + name.len()..].trim_start();
+    if after.starts_with(':') || after.starts_with('=') {
+        return true;
+    }
+    the_is_in_a_binding_pattern(text, at)
+}
+
+/// Whether a name is inside a binding pattern: `const { NAME } = …`.
+///
+/// The pattern is what stands between the keyword and the name, and it
+/// only holds what a pattern holds: braces, brackets, commas, colons
+/// and spaces.
+fn the_is_in_a_binding_pattern(text: &str, at: usize) -> bool {
+    let Some(keyword) = the_last_keyword_before(text, at) else {
+        return false;
+    };
+    let between = &text[keyword..at];
+    between.chars().all(|character| {
+        matches!(
+            character,
+            '{' | '}' | '[' | ']' | ',' | ':' | ' ' | '\t' | '\r' | '\n'
+        )
+    }) && the_is_at_the_start_of_a_statement(text, keyword)
+}
+
+/// Where the last keyword before a position starts.
+///
+/// The keyword is `const`, `let` or `var`, and it has to be a whole
+/// word.
+fn the_last_keyword_before(text: &str, at: usize) -> Option<usize> {
+    let before = &text[..at];
+    let mut found: Option<usize> = None;
+    for keyword in ["const", "let", "var"] {
+        let mut from = 0;
+        while let Some(offset) = before[from..].find(keyword) {
+            let position = from + offset;
+            from = position + 1;
+            let after = position + keyword.len();
+            let whole_word = before[..position]
+                .chars()
+                .next_back()
+                .is_none_or(|character| !the_is_a_name_character(character))
+                && before[after..]
+                    .chars()
+                    .next()
+                    .is_none_or(|character| !the_is_a_name_character(character));
+            if whole_word {
+                found = Some(found.map_or(position, |last| last.max(position)));
+            }
+        }
+    }
+    found
+}
+
+/// The panic that says the fixture uses a binding in a shape the guard
+/// does not read.
+///
+/// The binding can be shadowed in a shape the guard does not model —a
+/// destructuring, a parameter— and the shadow can be the one the
+/// fixture executes. The guard refuses to go on: the guard has to be
+/// updated, not loosened.
+fn the_unknown_use_is_not_read(text: &str, name: &str) {
+    for at in the_occurrences_of(text, name) {
+        if the_keyword_of(text, at).is_some() {
+            continue;
+        }
+        if !the_binds_the_name_in_another_shape(text, at, name) {
+            continue;
+        }
+        let line = text[..at].matches('\n').count() + 1;
+        panic!(
+            "the fixture binds the binding {name:?} in a shape the guard does not read \
+             (line {line}): {}. The guard has to be updated",
+            the_declaration_at(text, at)
+        );
+    }
 }
 
 /// Whether a character can be part of a name.
@@ -1741,8 +1869,8 @@ fn the_fixture_declares_no_duplicated_key() {
     the_conformance_entries(&fixture);
 }
 
-/// The fixture declares every binding the guard reads once, and in the
-/// form the guard reads.
+/// The fixture declares every binding the guard reads once, in the form
+/// the guard reads, and uses it only in the shapes the guard reads.
 ///
 /// A binding the fixture declares twice is a truth the guard cannot
 /// read: JavaScript keeps one of them —the last one in a scope, the
@@ -1752,6 +1880,11 @@ fn the_fixture_declares_no_duplicated_key() {
 /// to be a comment nor a string: an inner scope that declares the same
 /// constant shadows the module-level one without saying anything, and
 /// the whole chain of the frontend stays green while the fixture drifts.
+///
+/// A use of the binding in a shape the guard does not read is the same
+/// danger from the other side: a destructuring or a parameter can bind
+/// the name in a scope the guard does not model, and the fixture can
+/// execute that shadow. The guard refuses to go on.
 ///
 /// A mention of the binding is not a declaration: a regex or a text of
 /// the markup that names it does not declare it twice.
@@ -1787,6 +1920,7 @@ fn the_fixture_declares_every_binding_the_guard_reads_once() {
              reads {marker:?} and the fixture declares {:?}",
             the_declaration_at(&whole, at)
         );
+        the_unknown_use_is_not_read(&whole, name);
     }
 }
 
