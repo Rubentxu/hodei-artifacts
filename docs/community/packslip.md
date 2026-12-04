@@ -291,11 +291,10 @@ Consecuencias:
   Una retirada que no es semver estricto **no se descarta en silencio**: se
   lee, y si no corresponde a ninguna release se avisa de ello, pero no se
   pierde. Y no puede corresponder a ninguna: una release cuyo nombre no es
-  semver estricto **no se nombra** en la lista (§ *El orden de las
-  versiones*), de modo que una retirada de `1.0` nombra una release que la
-  lista no lleva. Una retirada perdida es una retirada que no ocurrió, y una
-  release que sigue listada como activa es una release que cualquiera puede
-  instalar.
+  semver estricto **no se nombra** en la lista (§ 1), de modo que una
+  retirada de `1.0` nombra una release que la lista no lleva. Una retirada
+  perdida es una retirada que no ocurrió, y una release que sigue listada
+  como activa es una release que cualquiera puede instalar.
 - **El número de la secuencia es el del nombre del fichero**, no el de su
   contenido. El contenido se lee además, para saber que los bytes del
   fichero están: una secuencia cuyos bytes han desaparecido no es una
@@ -635,7 +634,7 @@ Estos límites son reales y no están resueltos en este incremento:
     lista sea un semver estricto, y un cliente conforme **rechaza la lista
     entera** cuando una entrada lleva otro nombre: el veredicto es el del
     documento, no el de la entrada, y el puntero `latest` válido no lo
-    salva (§ *El orden de las versiones*). Por eso una release publicada
+    salva (§ 1). Por eso una release publicada
     bajo un nombre que no es semver (`2.0`, `nightly`, `2024-01-01`) **no se
     nombra**: se registra con un aviso y la lista sigue siendo una lista que
     el cliente acepta. Y una lista cuyas versiones están **todas retiradas**
