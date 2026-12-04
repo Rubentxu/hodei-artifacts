@@ -151,21 +151,32 @@ const REFUSED_DIALECTS: Record<string, string> = {
   'hf:group': 'hf-group-unsupported',
 };
 
-const requiresOf = (format: string, mode: string): string[] => {
-  const requires: string[] = [];
-  if (mode === 'proxy') {
-    requires.push('proxy');
-  }
-  if (format === 'apt' && mode === 'group') {
-    requires.push('apt_snapshots');
-  }
-  if (format === 'rpm' && mode === 'proxy') {
-    requires.push('rpm_snapshots');
-  }
-  if (format === 'terraform' && mode === 'proxy') {
-    requires.push('signed_urls');
-  }
-  return requires;
+/**
+ * The deployment features every served cell needs.
+ *
+ * Only the cells that need something have an entry: a cell that needs
+ * nothing has an empty list, and the guard reads it as such. The list
+ * is the one the API answers, and the guard ties it to the API so that
+ * the two cannot drift apart.
+ */
+const CELL_REQUIRES: Record<string, string[]> = {
+  'raw:proxy': ['proxy'],
+  'oci:proxy': ['proxy'],
+  'maven2:proxy': ['proxy'],
+  'npm:proxy': ['proxy'],
+  'pypi:proxy': ['proxy'],
+  'cargo:proxy': ['proxy'],
+  'nuget:proxy': ['proxy'],
+  'go:proxy': ['proxy'],
+  'helm:proxy': ['proxy'],
+  'apt:proxy': ['proxy'],
+  'apt:group': ['apt_snapshots'],
+  'rpm:proxy': ['proxy', 'rpm_snapshots'],
+  'terraform:proxy': ['proxy', 'signed_urls'],
+  'conan:proxy': ['proxy'],
+  'galaxy:proxy': ['proxy'],
+  'hf:proxy': ['proxy'],
+  'apm:proxy': ['proxy'],
 };
 
 const SIGNED_URLS_REASON =
@@ -346,7 +357,7 @@ const operationOf = (
     served: !unsupported && degradedReason === undefined,
     accreditation,
     accredited_with_native_client: accreditation === 'native_client',
-    requires: requiresOf(format, mode),
+    requires: CELL_REQUIRES[key] ?? [],
     unavailable_reason: degradedReason,
     note,
     conformance: CONFORMANCE[key],

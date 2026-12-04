@@ -52,6 +52,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use hodei_artifacts_api::handlers::capabilities::required_deployment_features;
 use hodei_catalog::conformance::{Accreditation, cell};
 use hodei_catalog::{RepositoryFormat, RepositoryMode};
 
@@ -73,6 +74,9 @@ const CELL_DIALECTS: &str = "const CELL_DIALECTS: Record<string, string> = {";
 
 /// The marker of the map of the dialects of the refused cells.
 const REFUSED_DIALECTS: &str = "const REFUSED_DIALECTS: Record<string, string> = {";
+
+/// The marker of the map of the requirements of the served cells.
+const CELL_REQUIRES: &str = "const CELL_REQUIRES: Record<string, string[]> = {";
 
 /// The marker that closes a map of the fixture.
 const THE_END_OF_A_MAP: &str = "};";
@@ -242,6 +246,22 @@ fn the_quoted_values(line: &str) -> Result<Vec<String>, LiteralError> {
     Ok(values)
 }
 
+/// The quoted literals of a list the fixture declares.
+///
+/// The list is written between brackets, and the comma that closes the
+/// entry is not part of it.
+fn the_list_values(line: &str) -> Result<Vec<String>, LiteralError> {
+    let trimmed = line.trim().trim_end_matches(',').trim();
+    let inner = trimmed
+        .strip_prefix('[')
+        .and_then(|rest| rest.strip_suffix(']'))
+        .ok_or(LiteralError::NotALiteral)?;
+    if inner.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    the_quoted_values(inner)
+}
+
 /// The key of an entry of a map and the rest of its line.
 fn the_key_of(line: &str, quoted_key: bool) -> Option<(String, &str)> {
     if quoted_key {
@@ -364,6 +384,27 @@ fn the_map(
     map
 }
 
+/// The map of lists the fixture declares, with a check for a duplicated
+/// key.
+fn the_lists_map(
+    fixture: &str,
+    start: &str,
+    end: &str,
+    quoted_key: bool,
+    name: &str,
+) -> BTreeMap<String, Vec<String>> {
+    let mut map = BTreeMap::new();
+    for entry in the_entries(fixture, start, end, quoted_key) {
+        if map.contains_key(&entry.key) {
+            the_key_is_declared_twice(&entry.key, name);
+        }
+        let values = the_list_values(&entry.value)
+            .unwrap_or_else(|error| the_literal_is_not_read(entry.line, error));
+        map.insert(entry.key, values);
+    }
+    map
+}
+
 /// The formats the fixture declares, in the order it declares them.
 fn the_declared_formats(fixture: &str) -> Vec<String> {
     the_values(fixture, "const DECLARED_FORMATS = [", "]")
@@ -411,6 +452,17 @@ fn the_refused_dialects(fixture: &str) -> BTreeMap<String, String> {
         THE_END_OF_A_MAP,
         true,
         "the map of the refused dialects",
+    )
+}
+
+/// The deployment features the fixture declares for every served cell.
+fn the_cell_requires(fixture: &str) -> BTreeMap<String, Vec<String>> {
+    the_lists_map(
+        fixture,
+        CELL_REQUIRES,
+        THE_END_OF_A_MAP,
+        true,
+        "the map of the requirements",
     )
 }
 
@@ -724,6 +776,42 @@ fn the_fixture_names_the_dialect_the_release_names_for_every_served_cell() {
     }
 }
 
+/// The fixture requires what the release requires for every served cell.
+///
+/// The API answers the deployment features a cell needs in its `requires`
+/// field, and the fixture used to answer them out of a rule of its own:
+/// a rule that drifts without anybody noticing, which is the very thing
+/// this guard exists to stop. Every served cell has to name exactly the
+/// features the API names for it, and no cell the release does not serve
+/// may name any.
+#[test]
+fn the_fixture_requires_what_the_release_requires_for_every_served_cell() {
+    let fixture = the_fixture();
+    let requires = the_cell_requires(&fixture);
+    let served = the_cells_the_release_serves();
+
+    for key in &served {
+        let (format, mode) = the_cell_of(key);
+        let said = requires.get(key).cloned().unwrap_or_default();
+        let release = required_deployment_features(format, mode);
+
+        assert_eq!(
+            said, release,
+            "the fixture and the release do not require the same deployment features \
+             for {key}: the fixture says {said:?} and the release says {release:?}. \
+             A reformat of the fixture can also be the cause"
+        );
+    }
+
+    for key in requires.keys() {
+        assert!(
+            served.contains(key),
+            "the fixture declares the requirements of {key}, and the release does \
+             not serve that cell"
+        );
+    }
+}
+
 /// The fixture declares no key twice.
 ///
 /// A duplicated key is accepted in silence by JavaScript: the last one
@@ -737,4 +825,5 @@ fn the_fixture_declares_no_duplicated_key() {
     the_unsupported_notes(&fixture);
     the_refused_dialects(&fixture);
     the_cell_dialects(&fixture);
+    the_cell_requires(&fixture);
 }

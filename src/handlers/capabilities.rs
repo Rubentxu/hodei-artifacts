@@ -458,7 +458,13 @@ pub(crate) fn trusted_channel_unavailable_reason(state: &AppState) -> Option<&'s
     None
 }
 
-fn required_deployment_features(
+/// The deployment features a cell of the matrix needs to be served.
+///
+/// This is the truth of the `requires` field of the capabilities answer:
+/// a client that reads the matrix has to learn the same list the API
+/// answers, and the guard of the console fixture ties its own list to
+/// this one so that the two cannot drift apart.
+pub fn required_deployment_features(
     format: RepositoryFormat,
     mode: RepositoryMode,
 ) -> Vec<&'static str> {
