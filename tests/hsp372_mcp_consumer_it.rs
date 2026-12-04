@@ -250,11 +250,17 @@ fn a_real_consumer_discovers_a_server_and_installs_its_package() {
 
     // A document that does not fit the closed profile leaves no trace in
     // the **real** graph and in the **real** content store: no
-    // repository of the registry of the account, no asset, no byte.
+    // repository of the registry of the account, no asset, and no file
+    // added to the store.
+    //
+    // The store is addressed by content, so the count of files proves that
+    // no **new** content was stored and not that nothing was written. The
+    // comparison is not vacuous all the same: the store holds the
+    // content of the package of npm before the refusal.
     let bytes_before = stored_files(Path::new(&deployment.cas));
     assert!(
         bytes_before > 0,
-        "the content store holds bytes: the comparison that follows is not vacuous"
+        "the content store holds content: the comparison that follows is not vacuous"
     );
     let outside = root.join("outside.json");
     std::fs::write(
@@ -312,7 +318,7 @@ fn a_real_consumer_discovers_a_server_and_installs_its_package() {
     assert_eq!(
         stored_files(Path::new(&deployment.cas)),
         bytes_before,
-        "the refused publication wrote no byte"
+        "the refused publication added no file to the content store"
     );
 
     // And the listing is empty: nothing of the refusal is served.
@@ -392,14 +398,16 @@ fn a_real_consumer_discovers_a_server_and_installs_its_package() {
         String::from_utf8_lossy(&answer.body)
     );
 
-    // The publication wrote its bytes, and the republication of the same
-    // document writes none: the case of "nothing changed" is measured
-    // against a content store that holds bytes, and not against an empty
-    // one.
+    // The publication stored its content, and the republication of the
+    // same document does not add a file to a store that already holds it.
+    // The store is addressed by content: this proves that there is no
+    // second copy of the content, and not that nothing was written. What
+    // proves that nothing was written is the moment of the publication,
+    // that does not move.
     let bytes_after = stored_files(Path::new(&deployment.cas));
     assert!(
         bytes_after > bytes_before,
-        "the publication wrote the bytes of the descriptor: {bytes_before} -> {bytes_after}"
+        "the publication stored the content of the descriptor: {bytes_before} -> {bytes_after}"
     );
     let answer = Curl::call(
         port,
@@ -420,7 +428,7 @@ fn a_real_consumer_discovers_a_server_and_installs_its_package() {
     assert_eq!(
         stored_files(Path::new(&deployment.cas)),
         bytes_after,
-        "the republication wrote no byte in the content store that already held the bytes"
+        "the republication added no file to the content store that already held the content"
     );
 
     // And now the consumer, which is a program of its own.

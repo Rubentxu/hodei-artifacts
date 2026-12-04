@@ -114,6 +114,12 @@ pub const PACKAGE_TRANSPORT_TYPE: &str = "stdio";
 /// They are the two of the contract for a remote context.
 pub const REMOTE_TRANSPORT_TYPES: &[&str] = &["streamable-http", "sse"];
 
+/// The maximum length of the description of the contract.
+///
+/// The schema of the contract limits the description to a hundred
+/// characters, and the name of a server can be longer than that.
+pub const MAX_DESCRIPTION_LEN: usize = 100;
+
 /// The description the registry composes for a descriptor.
 ///
 /// The publisher does not write it: a description is prose, and prose is
@@ -121,8 +127,23 @@ pub const REMOTE_TRANSPORT_TYPES: &[&str] = &["streamable-http", "sse"];
 /// is a function of the name, so the same descriptor published twice is
 /// the same document with the same digest, and a descriptor that is read
 /// back can be published again unchanged.
+///
+/// The name can be longer than the description the contract admits, and
+/// the registry composes a description that **fits** the contract: the
+/// name is truncated (with an ellipsis) when it does not. A valid name
+/// is never a reason to refuse a publication with the blame on the
+/// publisher's document, and the text that the registry composes is
+/// never the text that breaks the contract.
 pub fn the_description(name: &str) -> String {
-    format!("MCP server {name}, published in this registry.")
+    const PREFIX: &str = "MCP server ";
+    const SUFFIX: &str = ", published in this registry.";
+    let budget =
+        MAX_DESCRIPTION_LEN - PREFIX.chars().count() - SUFFIX.chars().count();
+    if name.chars().count() <= budget {
+        return format!("{PREFIX}{name}{SUFFIX}");
+    }
+    let truncated: String = name.chars().take(budget - 1).collect();
+    format!("{PREFIX}{truncated}…{SUFFIX}")
 }
 
 /// The document the registry composes from the accepted slots.
@@ -663,6 +684,49 @@ mod tests {
     #[test]
     fn a_document_of_the_profile_is_accepted() {
         assert_eq!(check(&a_document()), Vec::new());
+    }
+
+    /// The composed description fits the contract, even with the longest
+    /// name the contract admits.
+    ///
+    /// The name of a server can be two hundred characters, and the
+    /// description of the contract admits a hundred. The registry composes
+    /// a description that fits: it truncates the name.
+    #[test]
+    fn the_composed_description_fits_the_contract_with_the_longest_name() {
+        // The longest name the contract admits: a namespace of ninety-nine
+        // characters, a slash, and a name of a hundred.
+        let longest = format!("{}/{}", "n".repeat(99), "w".repeat(100));
+        assert_eq!(longest.len(), 200, "the longest name of the contract");
+        let description = the_description(&longest);
+        assert!(
+            description.chars().count() <= MAX_DESCRIPTION_LEN,
+            "the composed description fits the contract: {} characters",
+            description.chars().count()
+        );
+        assert!(
+            description.starts_with("MCP server nnn"),
+            "the description carries the name: {description}"
+        );
+        assert!(
+            description.ends_with("…, published in this registry."),
+            "the truncated name is marked: {description}"
+        );
+
+        // And a name that fits is not truncated.
+        let short = the_description("acme/weather");
+        assert_eq!(short, "MCP server acme/weather, published in this registry.");
+
+        // The document of that name passes the profile and the schema.
+        let mut document = a_document();
+        document["name"] = json!(longest);
+        document["description"] = json!(the_description(&longest));
+        assert_eq!(check(&document), Vec::new());
+        assert_eq!(
+            crate::mcp::schema::validate(&document),
+            Vec::new(),
+            "the document of the longest name is a server.json of the contract"
+        );
     }
 
     #[test]

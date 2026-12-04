@@ -119,7 +119,9 @@ pub struct ProfileCapability {
 /// The profiles of the deployment, apart from the physical formats.
 fn deployment_profiles(wiring: DeploymentWiring) -> Vec<ProfileCapability> {
     let profile = hodei_catalog::mcp::PROFILE;
-    let unavailable_reason = (!wiring.catalog_writer || !wiring.content_store)
+    let unavailable_reason = (!wiring.catalog_writer
+        || !wiring.catalog_reader
+        || !wiring.content_store)
         .then_some("the MCP descriptor registry is not configured in this deployment");
     vec![ProfileCapability {
         name: profile.name,
@@ -128,7 +130,10 @@ fn deployment_profiles(wiring: DeploymentWiring) -> Vec<ProfileCapability> {
         served: unavailable_reason.is_none(),
         accreditation: profile.accreditation.wire_str(),
         accredited_with_native_client: profile.accreditation.is_native_client_accredited(),
-        requires: vec!["catalog_writer", "content_store"],
+        // The same capabilities that decide `served`: a `requires` that
+        // says one thing and a `served` that decides with another is a
+        // contract that lies about itself.
+        requires: vec!["catalog_writer", "catalog_reader", "content_store"],
         unavailable_reason,
         note: profile.note,
     }]
@@ -423,6 +428,7 @@ pub struct Capabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeploymentWiring {
     pub catalog_writer: bool,
+    pub catalog_reader: bool,
     pub catalog_search: bool,
     pub proxy_plane: bool,
     pub apt_snapshot_store: bool,
@@ -439,6 +445,7 @@ impl DeploymentWiring {
     pub(crate) fn from_state(state: &AppState) -> Self {
         Self {
             catalog_writer: state.catalog_writer.is_some(),
+            catalog_reader: state.catalog_reader.is_some(),
             catalog_search: state.catalog_search.is_some(),
             proxy_plane: state.proxy_plane.is_some(),
             apt_snapshot_store: state.apt_snapshot_store.is_some(),
@@ -633,7 +640,7 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
             "artifact investigations are not configured in this deployment",
         ),
         mcp_registry: DeploymentFeatureCapability::from_flag(
-            wiring.catalog_writer && wiring.content_store,
+            wiring.catalog_writer && wiring.catalog_reader && wiring.content_store,
             "the MCP descriptor registry is not configured in this deployment",
         ),
     }
@@ -743,6 +750,7 @@ mod tests {
     fn full_wiring() -> DeploymentWiring {
         DeploymentWiring {
             catalog_writer: true,
+            catalog_reader: true,
             catalog_search: true,
             proxy_plane: true,
             apt_snapshot_store: true,
@@ -756,9 +764,69 @@ mod tests {
         }
     }
 
+    /// The `requires` of a profile and the `served` of that profile have
+    /// to look at the same capabilities.
+    ///
+    /// A `requires` that says one thing and a `served` that decides with
+    /// another is a contract that lies about itself: a client that reads
+    /// the `requires` to know what a deployment needs would not know
+    /// what it is missing.
     #[test]
-    fn full_deployment_capabilities_match_registry_without_false_promises() {
-        let caps = capabilities_for_wiring(
+    fn the_requires_of_a_profile_are_the_capabilities_that_decide_that_it_is_served() {
+        let caps = capabilities_for_wiring(full_wiring(), None, None);
+        let profile = caps
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "mcp-descriptor-registry")
+            .expect("the profile of the descriptor registry");
+        assert!(profile.served);
+        assert_eq!(
+            profile.requires,
+            vec!["catalog_writer", "catalog_reader", "content_store"],
+            "the requires are the capabilities that the served looks at"
+        );
+        assert!(caps.deployment.mcp_registry.available);
+
+        // Without one of them the profile is not served, and the
+        // deployment says the same thing.
+        for missing in ["catalog_writer", "catalog_reader", "content_store"] {
+            let wiring = DeploymentWiring {
+                catalog_writer: missing != "catalog_writer",
+                catalog_reader: missing != "catalog_reader",
+                catalog_search: true,
+                proxy_plane: true,
+                apt_snapshot_store: true,
+                rpm_snapshot_store: true,
+                trust_ledger: true,
+                trust_plane: true,
+                signed_urls: true,
+                publishers: true,
+                investigation: true,
+                content_store: missing != "content_store",
+            };
+            let caps = capabilities_for_wiring(wiring, None, None);
+            let profile = caps
+                .profiles
+                .iter()
+                .find(|profile| profile.name == "mcp-descriptor-registry")
+                .expect("the profile of the descriptor registry");
+            assert!(
+                !profile.served,
+                "without {missing} the profile is not served"
+            );
+            assert!(
+                !caps.deployment.mcp_registry.available,
+                "without {missing} the deployment does not serve the registry"
+            );
+            assert!(
+                profile.unavailable_reason.is_some(),
+                "without {missing} the profile says why"
+            );
+        }
+    }
+
+    #[test]
+    fn full_deployment_capabilities_match_registry_without_false_promises() {        let caps = capabilities_for_wiring(
             full_wiring(),
             Some("https://artifacts.example.com".to_string()),
             None,

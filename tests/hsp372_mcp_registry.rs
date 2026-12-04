@@ -1754,6 +1754,54 @@ async fn a_server_that_does_not_exist_is_not_found() {
     }
 }
 
+/// The composed description fits the contract, even with a long name.
+///
+/// The name of a server can be longer than the description that the
+/// contract admits, and the description is composed by the registry
+/// itself: a valid name cannot be a reason to refuse the publication
+/// blaming the publisher's document.
+#[tokio::test]
+async fn a_descriptor_with_a_long_name_is_published_with_a_description_that_fits() {
+    let (app, _catalog, _dir) = the_app();
+    // The longest name the account can publish: its namespace and a name
+    // of a hundred characters.
+    let name = format!("acme/{}", "w".repeat(100));
+    assert_eq!(name.len(), 105);
+
+    let published = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path(&name, "1.0.0"),
+            Some("alice"),
+            Some(the_descriptor(&name, "1.0.0")),
+        ))
+        .await
+        .unwrap();
+    let status = published.status();
+    let text = the_text(published).await;
+    assert_eq!(status, StatusCode::CREATED, "the document is published: {text}");
+
+    // And the description que compone el registro cabe en el contrato.
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            &format!("/v0.1/servers/acme%2F{}/versions/1.0.0", "w".repeat(100)),
+            Some("alice"),
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = the_body(response).await;
+    let description = body["server"]["description"].as_str().expect("a description");
+    assert!(
+        description.chars().count() <= 100,
+        "the composed description fits the contract: {description}"
+    );
+}
+
 /// The refusal says what was refused and where.
 #[tokio::test]
 async fn the_refusal_of_the_closed_profile_says_what_is_refused() {
@@ -2672,15 +2720,20 @@ async fn a_published_version_keeps_its_moment_and_its_order() {
     );
 }
 
-/// The republication of a descriptor does not write a byte in the content
+/// The republication of a descriptor does not add a file to the content
 /// store, and the store that is compared is not empty.
 ///
 /// A check of the content store against an empty store proves nothing:
 /// "no byte" is what an empty store says before anything happens. The
-/// case that matters is the one where the store **holds** the bytes of a
-/// published descriptor and a republication does not add one more.
+/// case that matters is the one where the store **holds** the content of
+/// a published descriptor and a republication does not add one more.
+///
+/// The store is addressed by content, so this proves that there is no
+/// second copy of the content and not that nothing was written. What
+/// proves that nothing was written is the moment of the publication,
+/// which does not move (the test of the immutability).
 #[tokio::test]
-async fn a_republication_writes_no_byte_in_a_content_store_that_holds_bytes() {
+async fn a_republication_does_not_add_a_file_to_a_content_store_that_holds_content() {
     let (app, _catalog, dir) = the_app();
     let store = dir.path().join("cas");
 
@@ -2720,7 +2773,14 @@ async fn a_republication_writes_no_byte_in_a_content_store_that_holds_bytes() {
         "a new version writes its bytes: {after_the_first} -> {after_the_second}"
     );
 
-    // The republication of the first version does not write one more.
+    // The republication of the first version does not add a file to the
+    // store.
+    //
+    // The store is addressed by content: writing the same bytes again
+    // does not change the count of files, so this proves that there is
+    // no **second** copy of the content, and not that nothing was
+    // written. What proves that nothing was written is the moment of the
+    // publication, that does not move (the test of the immutability).
     let same = app
         .clone()
         .oneshot(request(
@@ -2735,7 +2795,7 @@ async fn a_republication_writes_no_byte_in_a_content_store_that_holds_bytes() {
     assert_eq!(
         stored_files(&store),
         after_the_second,
-        "the republication wrote no byte in the store that already held the bytes"
+        "the republication did not add a file to the store that already held the content"
     );
 }
 
