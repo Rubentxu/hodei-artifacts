@@ -872,13 +872,33 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             // conflict and not a substitution, a package that the account
             // already published is not resolved from an upstream, a
             // namespace that the group reserves is not resolved from its
-            // public members, a member the principal cannot read is
-            // omitted without saying it exists, and the group does not
-            // publish. They are protocol cases: they drive the wire with
-            // the real `curl`, not with the native client.
+            // public members, a member that fails stops the resolution, a
+            // member the principal cannot read is omitted without saying
+            // it exists, and the group does not publish. They are protocol
+            // cases: they drive the wire with the real `curl`, not with
+            // the native client.
             ConformanceCase {
                 suite: "hsp382_apm_group",
                 case: "the_group_refuses_a_version_that_two_members_declare_with_other_bytes",
+                client: "curl",
+                modality: "group",
+            },
+            // The precedence itself is proven in the same suite: a version
+            // that two members declare with the **same** bytes belongs to
+            // the first member of the configured precedence, and the order
+            // of the configuration is what decides.
+            ConformanceCase {
+                suite: "hsp382_apm_group",
+                case: "the_first_member_in_the_precedence_owns_the_version",
+                client: "curl",
+                modality: "group",
+            },
+            // And a member that fails stops the resolution: the group does
+            // not degrade to a document composed out of what the other
+            // members hold.
+            ConformanceCase {
+                suite: "hsp382_apm_group",
+                case: "a_member_that_fails_stops_the_composition",
                 client: "curl",
                 modality: "group",
             },
