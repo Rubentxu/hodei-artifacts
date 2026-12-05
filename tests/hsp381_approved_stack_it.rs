@@ -117,16 +117,27 @@ fn the_approved_stack_is_installed_verified_and_revoked() {
     // protocol is a contract of bytes, and a hand-written publication
     // would not prove that the client and the service agree.
     let npm_digest = publish_the_npm_package(&deployment, port, &token);
-    let release_path = format!(
-        "mise/{TOOL}/{TOOL_VERSION}/{TOOL}-{TOOL_VERSION}-linux-x64.tar.gz"
-    );
+    let release_path = format!("mise/{TOOL}/{TOOL_VERSION}/{TOOL}-{TOOL_VERSION}-linux-x64.tar.gz");
     let sidecar_path = format!("{release_path}.sha256");
-    let status = publish_raw(&release_file, port, &token, &release_path, Some(&release_digest));
+    let status = publish_raw(
+        &release_file,
+        port,
+        &token,
+        &release_path,
+        Some(&release_digest),
+    );
     assert_eq!(status, 201, "the release is published");
     let status = publish_raw(&sidecar, port, &token, &sidecar_path, None);
     assert_eq!(status, 201, "the checksum of the release is published");
 
-    let status = publish_apm(&skill_file, port, &token, SKILL_OWNER, SKILL_NAME, SKILL_VERSION);
+    let status = publish_apm(
+        &skill_file,
+        port,
+        &token,
+        SKILL_OWNER,
+        SKILL_NAME,
+        SKILL_VERSION,
+    );
     assert_eq!(status, 201, "the skill package is published");
 
     // The pins of the example are the pins of this run: a file that
@@ -225,9 +236,18 @@ fn the_approved_stack_is_installed_verified_and_revoked() {
     // not a graph of executions.
     let published = the_descriptor(port, &token);
     let package = &published["packages"][0];
-    assert_eq!(package["registryType"], "npm", "the descriptor names the registry");
-    assert_eq!(package["identifier"], NPM_PACKAGE, "the descriptor names the package");
-    assert_eq!(package["version"], NPM_VERSION, "the descriptor names the version");
+    assert_eq!(
+        package["registryType"], "npm",
+        "the descriptor names the registry"
+    );
+    assert_eq!(
+        package["identifier"], NPM_PACKAGE,
+        "the descriptor names the package"
+    );
+    assert_eq!(
+        package["version"], NPM_VERSION,
+        "the descriptor names the version"
+    );
     assert_eq!(
         package["fileSha256"], npm_digest,
         "the descriptor pins the digest of the artifact: {published}"
@@ -323,11 +343,8 @@ fn the_approved_stack_is_installed_verified_and_revoked() {
     // is the raw material to write it.
     let evidence_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
     fs::create_dir_all(&evidence_path).expect("the target directory");
-    fs::write(
-        evidence_path.join("hsp381-approved-stack.txt"),
-        evidence,
-    )
-    .expect("the evidence is written");
+    fs::write(evidence_path.join("hsp381-approved-stack.txt"), evidence)
+        .expect("the evidence is written");
 
     drop(service);
 }
@@ -383,7 +400,8 @@ permit(principal == Iam::User::"hrn:hodei:iam::{FIRST_ACCOUNT}:User/alice", acti
 fn the_trust_policy(deployment: &Deployment) -> String {
     let policy = hodei_trust_policy::TrustPolicy::new("default", "1", Vec::new());
     let path = deployment.directory.path().join("trust-policy.json");
-    fs::write(&path, serde_json::to_vec(&policy).expect("the policy")).expect("the policy is written");
+    fs::write(&path, serde_json::to_vec(&policy).expect("the policy"))
+        .expect("the policy is written");
     path.to_string_lossy().into_owned()
 }
 
@@ -471,8 +489,11 @@ fn publish_the_npm_package(deployment: &Deployment, port: u16, token: &str) -> S
         ),
     )
     .expect("package.json");
-    fs::write(package_dir.join("index.js"), "module.exports = 'weather 1';\n")
-        .expect("index.js");
+    fs::write(
+        package_dir.join("index.js"),
+        "module.exports = 'weather 1';\n",
+    )
+    .expect("index.js");
 
     let npmrc = root.join("npmrc");
     fs::write(
@@ -494,7 +515,9 @@ fn publish_the_npm_package(deployment: &Deployment, port: u16, token: &str) -> S
             "--userconfig",
             npmrc.to_str().expect("the npmrc"),
             "--globalconfig",
-            root.join("no-global-config").to_str().expect("the global config"),
+            root.join("no-global-config")
+                .to_str()
+                .expect("the global config"),
             "--cache",
             root.join("npm-cache").to_str().expect("the cache"),
             "--no-audit",
@@ -597,7 +620,11 @@ fn mise_install(
     base: &str,
     name: &str,
 ) -> MiseRun {
-    let root = deployment.directory.path().join(format!("journey-{name}")).join("mise");
+    let root = deployment
+        .directory
+        .path()
+        .join(format!("journey-{name}"))
+        .join("mise");
     for directory in ["data", "cache", "config", "state"] {
         fs::create_dir_all(root.join(directory)).expect("the mise directories");
     }
@@ -668,13 +695,7 @@ fn the_installed_tool(root: &Path) -> String {
 /// The client refuses to send a credential over plain HTTP, so the
 /// deployment is reached through a TLS bridge that this test lifts: the
 /// bridge is a socket in front of the service, not another service.
-fn apm_install(
-    deployment: &Deployment,
-    port: u16,
-    token: &str,
-    base: &str,
-    name: &str,
-) -> MiseRun {
+fn apm_install(deployment: &Deployment, port: u16, token: &str, base: &str, name: &str) -> MiseRun {
     let root = deployment
         .directory
         .path()
@@ -685,8 +706,11 @@ fn apm_install(
     let project = root.join("project");
     fs::create_dir_all(&project).expect("the project of the client");
     fs::write(project.join("apm.yml"), rendered("apm.yml", base)).expect("the apm.yml");
-    fs::write(project.join("apm.lock.yaml"), rendered("apm.lock.yaml", base))
-        .expect("the apm.lock.yaml");
+    fs::write(
+        project.join("apm.lock.yaml"),
+        rendered("apm.lock.yaml", base),
+    )
+    .expect("the apm.lock.yaml");
 
     let (bridge, bundle) = the_tls_bridge(&root, port);
     let registry = format!("https://127.0.0.1:{}/apm/{APM_REPOSITORY}", bridge.port);
@@ -730,7 +754,9 @@ fn apm_install(
         installed.output
     );
     assert!(
-        installed.output.contains("Deployed files verified against apm.lock.yaml"),
+        installed
+            .output
+            .contains("Deployed files verified against apm.lock.yaml"),
         "the client verified the deployed files against the lockfile:\n{}",
         installed.output
     );
@@ -740,7 +766,11 @@ fn apm_install(
 /// The digest of the installed skill.
 fn the_installed_skill(root: &Path) -> String {
     let skill = root.join("project/.agents/skills/hello/SKILL.md");
-    assert!(skill.is_file(), "the skill is deployed: {}", skill.display());
+    assert!(
+        skill.is_file(),
+        "the skill is deployed: {}",
+        skill.display()
+    );
     sha256_of(&fs::read(&skill).expect("the installed skill"))
 }
 
@@ -753,10 +783,15 @@ fn mcp_consumer(
     base: &str,
     name: &str,
 ) -> String {
-    let root = deployment.directory.path().join(format!("journey-{name}")).join("mcp");
+    let root = deployment
+        .directory
+        .path()
+        .join(format!("journey-{name}"))
+        .join("mcp");
     fs::create_dir_all(&root).expect("the workdir of the consumer");
     fs::create_dir_all(root.join("home")).expect("the home of the consumer");
-    let consumer = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/consumer/mcp-registry-consumer.mjs");
+    let consumer =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/consumer/mcp-registry-consumer.mjs");
     let output = Command::new("node")
         // The consumer speaks HTTP with `fetch`, and `fetch` does not
         // read the proxy of the environment unless it is told to: the
@@ -775,7 +810,10 @@ fn mcp_consumer(
         .env("HODEI_TOKEN", token)
         .env("HODEI_SERVER", MCP_SERVER)
         .env("HODEI_WORKDIR", &root)
-        .env("HODEI_NPM", the_npm().expect("the npm of the machine, without the shim"))
+        .env(
+            "HODEI_NPM",
+            the_npm().expect("the npm of the machine, without the shim"),
+        )
         .env("HOME", root.join("home"))
         .output()
         .expect("the consumer runs");
@@ -797,7 +835,10 @@ fn mcp_consumer(
         report["digest_match"], true,
         "the digest the descriptor declares is the digest of the bytes: {text}"
     );
-    assert_eq!(report["server"], MCP_SERVER, "the consumer found the server");
+    assert_eq!(
+        report["server"], MCP_SERVER,
+        "the consumer found the server"
+    );
     report["downloaded_sha256"]
         .as_str()
         .expect("the digest of the artifact")
@@ -878,7 +919,6 @@ impl Mise {
             output: text,
         }
     }
-
 }
 
 /// The `apm` of the machine, through mise, in the home of the client.
@@ -916,19 +956,34 @@ fn apm_run(home: &Path, directory: &Path, bundle: &Path, args: &[&str]) -> MiseR
 /// client: the credential travels only over TLS.
 fn the_client_setup(home: &Path, registry_url: &str, token: &str, bundle: &Path) {
     fs::create_dir_all(home).expect("the home of the client");
-    let enabled = apm_run(home, home, bundle, &["experimental", "enable", "registries"]);
+    let enabled = apm_run(
+        home,
+        home,
+        bundle,
+        &["experimental", "enable", "registries"],
+    );
     assert!(
         enabled.ok || enabled.output.contains("already enabled"),
         "the registries feature is enabled: {}",
         enabled.output
     );
-    let token_set = apm_run(home, home, bundle, &["config", "set", "registry.corp-main.token", token]);
+    let token_set = apm_run(
+        home,
+        home,
+        bundle,
+        &["config", "set", "registry.corp-main.token", token],
+    );
     assert!(
         token_set.ok || token_set.output.contains("already"),
         "the token is configured: {}",
         token_set.output
     );
-    let url_set = apm_run(home, home, bundle, &["config", "set", "registry.corp-main.url", registry_url]);
+    let url_set = apm_run(
+        home,
+        home,
+        bundle,
+        &["config", "set", "registry.corp-main.url", registry_url],
+    );
     assert!(
         url_set.ok || url_set.output.contains("already"),
         "the registry url is configured: {}",
@@ -1070,20 +1125,11 @@ fn publish_raw(file: &Path, port: u16, token: &str, path: &str, digest: Option<&
 }
 
 /// Publishes the skill package in the APM registry.
-fn publish_apm(
-    file: &Path,
-    port: u16,
-    token: &str,
-    owner: &str,
-    name: &str,
-    version: &str,
-) -> u16 {
+fn publish_apm(file: &Path, port: u16, token: &str, owner: &str, name: &str, version: &str) -> u16 {
     Curl::call_with_headers(
         port,
         "PUT",
-        &format!(
-            "/apm/{APM_REPOSITORY}/v1/packages/{owner}/{name}/versions/{version}"
-        ),
+        &format!("/apm/{APM_REPOSITORY}/v1/packages/{owner}/{name}/versions/{version}"),
         token,
         Some(file),
         &[("content-type", "application/zip")],
@@ -1105,7 +1151,10 @@ fn publish_descriptor(file: &Path, port: u16, token: &str) -> (u16, String) {
         Some(&file.with_extension("answer")),
     )
     .run();
-    (answer.status, String::from_utf8_lossy(&answer.body).into_owned())
+    (
+        answer.status,
+        String::from_utf8_lossy(&answer.body).into_owned(),
+    )
 }
 
 /// Promotes a digest to the trusted channel.
@@ -1254,13 +1303,22 @@ fn the_consumers(port: u16, token: &str, digest: &str) -> Vec<String> {
     let servers = document["servers"].as_array().cloned().unwrap_or_default();
     let mut consumers = Vec::new();
     for entry in servers {
-        let name = entry["server"]["name"].as_str().unwrap_or_default().to_string();
-        let version = entry["server"]["version"].as_str().unwrap_or_default().to_string();
+        let name = entry["server"]["name"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        let version = entry["server"]["version"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
         // The relation is observed in the manifest of the descriptor: the
         // server names the artifact and the digest of the artifact. It
         // is not a graph of executions: nothing here says that anything
         // ran.
-        let packages = entry["server"]["packages"].as_array().cloned().unwrap_or_default();
+        let packages = entry["server"]["packages"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
         let names = packages
             .iter()
             .any(|package| package["fileSha256"].as_str() == Some(digest));
@@ -1310,9 +1368,13 @@ fn the_holders(port: u16, token: &str, digest: &str) -> Vec<String> {
     let hits = document["results"].as_array().cloned().unwrap_or_default();
     hits.iter()
         .filter_map(|hit| {
-            hit["asset_path"]
-                .as_str()
-                .map(|path| format!("{}/{}", hit["repository"].as_str().unwrap_or_default(), path))
+            hit["asset_path"].as_str().map(|path| {
+                format!(
+                    "{}/{}",
+                    hit["repository"].as_str().unwrap_or_default(),
+                    path
+                )
+            })
         })
         .collect()
 }
@@ -1335,10 +1397,11 @@ fn read_raw(port: u16, token: &str, path: &str) -> u16 {
 
 /// A file of the example, with the base address of the deployment in it.
 fn rendered(name: &str, base: &str) -> String {
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(EXAMPLE).join(name);
-    let text = fs::read_to_string(&path).unwrap_or_else(|error| {
-        panic!("the example file {} is read: {error}", path.display())
-    });
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(EXAMPLE)
+        .join(name);
+    let text = fs::read_to_string(&path)
+        .unwrap_or_else(|error| panic!("the example file {} is read: {error}", path.display()));
     text.replace(BASE_PLACEHOLDER, base)
 }
 
@@ -1408,7 +1471,10 @@ fn the_evidence(
     text.push_str("HSP-381: el recorrido reproducible del stack aprobado\n");
     text.push_str("=====================================================\n\n");
     text.push_str(&format!("commit: {}\n", the_commit()));
-    text.push_str(&format!("deployment: {}\n", deployment.directory.path().display()));
+    text.push_str(&format!(
+        "deployment: {}\n",
+        deployment.directory.path().display()
+    ));
     text.push_str("\n-- los pins del ejemplo (sha256 del fichero) --\n");
     for file in ["mise.lock", "apm.lock.yaml", "mcp/server.json"] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1428,7 +1494,9 @@ fn the_evidence(
     text.push_str(&format!("installed tool:  {}\n", journey.tool_digest));
     text.push_str(&format!("installed skill: {}\n", journey.skill_digest));
     text.push_str(&format!("artifact (mcp):  {}\n", journey.package_digest));
-    text.push_str("\n-- lo que instaló cada cliente (segunda vuelta: caché limpia, red cerrada) --\n");
+    text.push_str(
+        "\n-- lo que instaló cada cliente (segunda vuelta: caché limpia, red cerrada) --\n",
+    );
     text.push_str(&format!("installed tool:  {}\n", second.tool_digest));
     text.push_str(&format!("installed skill: {}\n", second.skill_digest));
     text.push_str(&format!("artifact (mcp):  {}\n", second.package_digest));
