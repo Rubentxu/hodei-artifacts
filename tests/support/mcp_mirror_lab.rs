@@ -310,6 +310,35 @@ impl CatalogWriter for MemoryCatalog {
         publication: Publication,
     ) -> Result<PublishOutcome, CatalogError> {
         let mut guard = self.state.lock().expect("the catalog");
+        // The version is **immutable**, exactly as the real store decides it
+        // (`decide()` of the graph writer, checked before anything else): one
+        // row of version per coordinates, and coordinates that are already
+        // there with other content are a conflict, whatever the publication
+        // asks for. A laboratory that inserts versions inconditionally would
+        // accept what the graph refuses, and its green would prove nothing
+        // about the real write.
+        let version_key = (
+            principal_account.to_string(),
+            publication.repository.clone(),
+            publication.coordinates.package_name.clone(),
+            publication.coordinates.package_version.clone(),
+        );
+        if let Some(version) = guard.versions.get(&version_key) {
+            let same = version.digest == publication.digest
+                && version.size_bytes == publication.size_bytes;
+            if !same {
+                return Err(CatalogError::conflict(
+                    "version",
+                    format!(
+                        "{}/{}@{}",
+                        publication.repository,
+                        publication.coordinates.package_name,
+                        publication.coordinates.package_version
+                    ),
+                    "a published version does not change: publish another version",
+                ));
+            }
+        }
         let key = (
             principal_account.to_string(),
             publication.repository.clone(),

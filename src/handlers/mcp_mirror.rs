@@ -362,6 +362,11 @@ async fn the_entry(
     }
     if verdict == mirror::Verdict::Create {
         write_the_content(state, account, &canonical, digest.clone()).await?;
+        // The document of the manufacturer goes under **the coordinates of
+        // the descriptor** (`name` at `version`): it is immutable — the
+        // verdict above refuses to rewrite it — and the catalog's row of
+        // version at those coordinates is exactly its immutability, written
+        // down.
         let publication = Publication {
             repository: repository.repo_key.clone(),
             asset_path: document_path,
@@ -1032,6 +1037,17 @@ async fn the_document(state: &AppState, digest: &str) -> Result<Value, Failure> 
 }
 
 /// The record of the mirror, written.
+///
+/// The record is **mutable**: its provenance moves with every run
+/// (`retrieved_at`, the validity), and the revision changes it too. Mutable
+/// content cannot live under immutable coordinates: the catalog keeps one
+/// row of version per coordinates and the row of a published version does
+/// not change. So the record travels under **its own companion
+/// coordinates, addressed by its content** — the same shape the npm
+/// packument uses (`{name}#packument` addressed by the digest): the name
+/// carries the `#record` suffix of a companion row, the version is the
+/// digest of the record itself, and the path of the record is the pointer
+/// that moves.
 async fn write_the_record(
     state: &AppState,
     repository: &RepositoryDescriptor,
@@ -1040,31 +1056,45 @@ async fn write_the_record(
     let parsed = mcp::ServerName::parse(&record.name)
         .map_err(|error| Failure::bad_request(format!("the name is not valid: {error}")))?;
     let path = mirror::record_path(parsed.namespace(), parsed.name(), &record.version);
+    let bytes = serde_json::to_vec(record).unwrap_or_default();
+    let digest = ContentDigest::of_bytes(&bytes);
     write_the_asset(
         state,
         repository,
         &path,
-        &record.name,
-        &record.version,
-        &serde_json::to_vec(record).unwrap_or_default(),
+        PackageCoordinates {
+            package_name: format!("{}#record", record.name),
+            package_version: digest.value.clone(),
+        },
+        &bytes,
         true,
     )
     .await
 }
 
 /// The state of the synchronization, written.
+///
+/// The state is the most mutable thing the mirror keeps: the cursor and the
+/// watermark move with every run, and `last_run_at` moves even when nothing
+/// else did. It lives under its own companion coordinates addressed by its
+/// content (`{upstream}#state` at the digest of the state), so a run that
+/// writes the same state twice writes nothing new and a run that moves the
+/// cursor never collides with the row of the run before it.
 async fn write_the_state(
     state: &AppState,
     repository: &RepositoryDescriptor,
     mirror_state: &MirrorState,
 ) -> Result<(), Failure> {
     let bytes = serde_json::to_vec(mirror_state).unwrap_or_default();
+    let digest = ContentDigest::of_bytes(&bytes);
     write_the_asset(
         state,
         repository,
         &mirror::state_path(),
-        &mirror_state.upstream_id,
-        &mirror_state.upstream_id,
+        PackageCoordinates {
+            package_name: format!("{}#state", mirror_state.upstream_id),
+            package_version: digest.value.clone(),
+        },
         &bytes,
         true,
     )
@@ -1072,12 +1102,16 @@ async fn write_the_state(
 }
 
 /// An asset of the mirror, written.
+///
+/// The coordinates are the caller's: the document of the manufacturer goes
+/// under the coordinates of the descriptor (it is immutable and its digest
+/// does not change), and the two companions go under their own
+/// content-addressed ones.
 async fn write_the_asset(
     state: &AppState,
     repository: &RepositoryDescriptor,
     path: &str,
-    name: &str,
-    version: &str,
+    coordinates: PackageCoordinates,
     bytes: &[u8],
     overwrite: bool,
 ) -> Result<(), Failure> {
@@ -1086,10 +1120,7 @@ async fn write_the_asset(
     let publication = Publication {
         repository: repository.repo_key.clone(),
         asset_path: path.to_string(),
-        coordinates: PackageCoordinates {
-            package_name: name.to_string(),
-            package_version: version.to_string(),
-        },
+        coordinates,
         digest,
         size_bytes: bytes.len() as u64,
         tags: Vec::new(),
