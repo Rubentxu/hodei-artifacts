@@ -3094,6 +3094,7 @@ components:
         - trusted_publishers
         - investigations
         - mcp_registry
+        - mcp_mirror
       properties:
         repository_creation:
           $ref: '#/components/schemas/DeploymentFeatureCapability'
@@ -3116,6 +3117,8 @@ components:
         investigations:
           $ref: '#/components/schemas/DeploymentFeatureCapability'
         mcp_registry:
+          $ref: '#/components/schemas/DeploymentFeatureCapability'
+        mcp_mirror:
           $ref: '#/components/schemas/DeploymentFeatureCapability'
     Capabilities:
       type: object

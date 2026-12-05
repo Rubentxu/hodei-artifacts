@@ -771,6 +771,45 @@ async fn the_client_cannot_write_against_the_mirror() {
     }
 }
 
+/// El cliente tampoco puede escribir en el repositorio del espejo por la
+/// **superficie raw**: lo que hay ahí es lo que compuso la
+/// sincronización, y un byte que el cliente pone ahí sería un documento
+/// que se hace pasar por el del fabricante.
+///
+/// La prueba es con el principal que **sí** puede escribir en cualquier
+/// repositorio: un `403` que dependa de que al principal le falte un
+/// permiso no demuestra nada.
+#[tokio::test]
+async fn the_raw_surface_refuses_to_write_in_the_mirror_of_the_account() {
+    let upstream = the_upstream(the_records()).await;
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let catalog = Arc::new(MemoryCatalog::default());
+    the_catalog(&catalog, &dir).await;
+    let app = the_app(&upstream, catalog.clone(), &dir);
+
+    for (method, path) in [
+        (
+            "PUT",
+            "/repository/mcp-mirror/descriptors/acme/weather/1.0.0.json",
+        ),
+        (
+            "DELETE",
+            "/repository/mcp-mirror/records/acme/weather/1.0.0.json",
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(method, path, Some("alice"), Some("{}")))
+            .await
+            .expect("the response");
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "{method} {path}: the mirror of the account is reserved"
+        );
+    }
+}
+
 /// The **authenticator** that cannot answer is a `503`, and not a `401`:
 /// the credential was fine.
 #[tokio::test]

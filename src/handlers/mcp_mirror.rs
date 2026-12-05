@@ -418,7 +418,7 @@ async fn the_entry(
         Some(stored) => !the_same_substance(stored, &record) || !stored.is_fresh(now),
     };
     if changed {
-        write_the_record(state, &repository, &record).await?;
+        write_the_record(state, repository, &record).await?;
     }
 
     let outcome = Outcome {
@@ -480,7 +480,7 @@ async fn the_packages(
         .map(|(index, package)| {
             let verdict = resolution
                 .as_ref()
-                .and_then(|resolution| resolution.packages.get(index).map(|entry| entry.clone()));
+                .and_then(|resolution| resolution.packages.get(index).cloned());
             let state = match verdict {
                 Some(verdict) => match &verdict.hosting {
                     mcp::Hosting::Hosted { repository, digest } => PackageState::Hosted {
@@ -818,10 +818,11 @@ fn the_limit(text: Option<&str>) -> Result<usize, Failure> {
 // The catalog of the mirror
 // ---------------------------------------------------------------------------
 
+/// The catalog of the deployment: the reader and the writer.
+type TheCatalog = (Arc<dyn CatalogReader>, Arc<dyn CatalogWriter>);
+
 /// The catalog of the deployment.
-fn the_catalog(
-    state: &AppState,
-) -> Result<(Arc<dyn CatalogReader>, Arc<dyn CatalogWriter>), Failure> {
+fn the_catalog(state: &AppState) -> Result<TheCatalog, Failure> {
     match (&state.catalog_reader, &state.catalog_writer) {
         (Some(reader), Some(writer)) => Ok((reader.clone(), writer.clone())),
         _ => Err(Failure::unavailable(

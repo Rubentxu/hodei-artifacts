@@ -165,6 +165,10 @@ pub struct DeploymentCapabilities {
     /// Whether the MCP descriptor registry is wired (`catalog_writer` +
     /// `catalog_reader` + `content_store`).
     pub mcp_registry: DeploymentFeatureCapability,
+    /// Whether the mirror of the upstream MCP registry is wired: the
+    /// deployment declares an upstream to mirror, and it has the catalog
+    /// and the content store to keep what it mirrors.
+    pub mcp_mirror: DeploymentFeatureCapability,
 }
 
 /// Operational status of one `(format, mode)` cell in this deployment.
@@ -438,6 +442,7 @@ pub(crate) struct DeploymentWiring {
     pub publishers: bool,
     pub investigation: bool,
     pub content_store: bool,
+    pub mcp_mirror: bool,
 }
 
 impl DeploymentWiring {
@@ -455,6 +460,7 @@ impl DeploymentWiring {
             publishers: state.publishers.is_some(),
             investigation: state.investigation.is_some(),
             content_store: state.content_store.is_some(),
+            mcp_mirror: state.mirror.is_some(),
         }
     }
 }
@@ -642,6 +648,18 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
             wiring.catalog_writer && wiring.catalog_reader && wiring.content_store,
             "the MCP descriptor registry is not configured in this deployment",
         ),
+        // The mirror of the upstream registry is a deployment that
+        // **declares** an upstream to mirror and has the catalog and the
+        // content store to keep what it mirrors. A deployment without an
+        // upstream declared does not mirror, and it says so instead of
+        // mirroring nothing and saying it did.
+        mcp_mirror: DeploymentFeatureCapability::from_flag(
+            wiring.mcp_mirror
+                && wiring.catalog_writer
+                && wiring.catalog_reader
+                && wiring.content_store,
+            "the MCP registry mirror is not configured in this deployment",
+        ),
     }
 }
 
@@ -760,6 +778,7 @@ mod tests {
             publishers: true,
             investigation: true,
             content_store: true,
+            mcp_mirror: true,
         }
     }
 
@@ -802,6 +821,7 @@ mod tests {
                 publishers: true,
                 investigation: true,
                 content_store: missing != "content_store",
+                mcp_mirror: true,
             };
             let caps = capabilities_for_wiring(wiring, None, None);
             let profile = caps
@@ -820,6 +840,48 @@ mod tests {
             assert!(
                 profile.unavailable_reason.is_some(),
                 "without {missing} the profile says why"
+            );
+        }
+    }
+
+    /// The mirror of the upstream registry is a capability that a
+    /// deployment **declares**: an upstream to mirror, and the catalog
+    /// and the content store to keep what it mirrors.
+    ///
+    /// A deployment without an upstream declared does not mirror, and it
+    /// says so instead of mirroring nothing and saying it did.
+    #[test]
+    fn the_mirror_of_the_upstream_registry_is_a_declared_capability() {
+        let caps = capabilities_for_wiring(full_wiring(), None, None);
+        assert!(
+            caps.deployment.mcp_mirror.available,
+            "a deployment that declares the upstream and has the catalog mirrors"
+        );
+
+        // Without an upstream declared there is nothing to mirror.
+        let without_upstream = DeploymentWiring {
+            mcp_mirror: false,
+            ..full_wiring()
+        };
+        let caps = capabilities_for_wiring(without_upstream, None, None);
+        assert!(!caps.deployment.mcp_mirror.available);
+        assert_eq!(
+            caps.deployment.mcp_mirror.reason,
+            Some("the MCP registry mirror is not configured in this deployment")
+        );
+
+        // And without the catalog there is nowhere to keep what it mirrors.
+        for missing in ["catalog_writer", "catalog_reader", "content_store"] {
+            let wiring = DeploymentWiring {
+                catalog_writer: missing != "catalog_writer",
+                catalog_reader: missing != "catalog_reader",
+                content_store: missing != "content_store",
+                ..full_wiring()
+            };
+            let caps = capabilities_for_wiring(wiring, None, None);
+            assert!(
+                !caps.deployment.mcp_mirror.available,
+                "without {missing} the deployment does not mirror"
             );
         }
     }
