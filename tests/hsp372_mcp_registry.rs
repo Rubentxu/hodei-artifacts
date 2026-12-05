@@ -753,8 +753,9 @@ fn cedar() -> Arc<dyn AuthorizerPort> {
 /// A policy that lets the account publish and denies it the reading of the
 /// registry.
 ///
-/// El permiso de leer el registro (`DownloadAsset` sobre el repositorio
-/// `mcp-registry`) es el que decide el `403` de la superficie de lectura.
+/// The permission to read the registry (`DownloadAsset` on the
+/// `mcp-registry` repository) is the one that decides the `403` of the
+/// read surface.
 fn cedar_without_reading() -> Arc<dyn AuthorizerPort> {
     cedar_of(
         r#"permit(
@@ -805,7 +806,7 @@ fn app_with(
 }
 
 /// The application of the test **without a catalog**: the surface cannot
-/// read it, and it says so with un `503`.
+/// read it, and it says so with a `503`.
 fn the_app_without_a_catalog() -> axum::Router {
     let dir = tempfile::tempdir().expect("the directory of the test");
     let store =
@@ -1899,7 +1900,7 @@ async fn a_descriptor_with_a_long_name_is_published_with_a_description_that_fits
         "the document is published: {text}"
     );
 
-    // And the description que compone el registro cabe en el contrato.
+    // And the description the registry composes fits in the contract.
     let response = app
         .clone()
         .oneshot(request(
@@ -4107,10 +4108,10 @@ fn the_media_type(content_type: &str) -> &str {
 
 /// The answers that the contract declares, by operation.
 ///
-/// The two files of la superficie MCP are the sources: `mcp.yaml` (la
-/// lectura del dialecto) and `mcp-admin.yaml` (la publicación y la
-/// resolución). Lo que se lee es lo que el OpenAPI declara: qué estados
-/// declara cada operación y con qué tipo de contenido.
+/// The two files of the MCP surface are the sources: `mcp.yaml` (the
+/// reading of the dialect) and `mcp-admin.yaml` (the publication and the
+/// resolution). What is read is what the OpenAPI declares: which states
+/// each operation declares and with what content type.
 fn the_declared_answers() -> BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> {
     let mut declared: BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> = BTreeMap::new();
     for file in [
@@ -4219,14 +4220,14 @@ fn a_request_with_a_body_that_is_not_a_document(
 /// The answer that the code really serves for a case of the list of failure
 /// modes.
 ///
-/// Every case is **provoked**: the request that lo provoca de verdad se
-/// manda al servicio, y lo que se mira es el estado y el tipo de
-/// contenido de la respuesta. La lista de los modos de fallo vive al lado
-/// del manejador (`hodei_artifacts_api::handlers::mcp::THE_FAILURE_MODES`),
-/// y esta función es la parte que sabe provocarlos.
+/// Every case is **provoked**: the request that provokes it for real is
+/// sent to the service, and what is looked at is the status and the
+/// content type of the answer. The list of the failure modes lives next
+/// to the handler (`hodei_artifacts_api::handlers::mcp::THE_FAILURE_MODES`),
+/// and this function is the part that knows how to provoke them.
 async fn the_served_answer(key: &str) -> (StatusCode, String) {
     match key {
-        // -- La publicación ---------------------------------------------------
+        // -- The publication --------------------------------------------------
         "publish_no_credential" => {
             let (app, _catalog, _dir) = the_app();
             the_answer(
@@ -4242,7 +4243,7 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
         }
         "publish_permission_denied" => {
             let (app, _catalog, _dir) = the_app();
-            // `bob` no tiene el permiso de la superficie administrativa.
+            // `bob` has no permission of the administrative surface.
             the_answer(
                 app,
                 request(
@@ -4320,7 +4321,8 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
         }
         "publish_foreign_namespace" => {
             let (app, _catalog, _dir) = the_app();
-            // `upper` es de otra cuenta: su namespace no es el del camino.
+            // `upper` is of another account: its namespace is not the one
+            // of the path.
             the_answer(
                 app,
                 request(
@@ -4397,7 +4399,7 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
-        // -- La resolución ----------------------------------------------------
+        // -- The resolution ---------------------------------------------------
         "describe_no_credential" => {
             let (app, _catalog, _dir) = the_app();
             the_answer(
@@ -4540,7 +4542,7 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
-        // -- El listado -------------------------------------------------------
+        // -- The listing ------------------------------------------------------
         "list_no_credential" => {
             let (app, _catalog, _dir) = the_app();
             the_answer(app, request("GET", "/v0.1/servers", None, None)).await
@@ -4570,7 +4572,7 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             let app = the_app_without_a_catalog();
             the_answer(app, request("GET", "/v0.1/servers", Some("alice"), None)).await
         }
-        // -- Las versiones ----------------------------------------------------
+        // -- The versions -----------------------------------------------------
         "versions_no_credential" => {
             let (app, _catalog, _dir) = the_app();
             the_answer(
@@ -4632,7 +4634,7 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
-        // -- Una versión ------------------------------------------------------
+        // -- One version ------------------------------------------------------
         "version_no_credential" => {
             let (app, _catalog, _dir) = the_app();
             the_answer(
@@ -4700,7 +4702,7 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
-        // -- La validación ----------------------------------------------------
+        // -- The validation ---------------------------------------------------
         "validate_no_credential" => {
             let (app, _catalog, _dir) = the_app();
             the_answer(
@@ -4732,20 +4734,21 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
 
 /// The declared contract declares every failure that the code can serve.
 ///
-/// **The limit of this check**: it is about the **superficie MCP**, no
-/// about el servicio entero, and it is about the **fidelidad del contrato
-/// declarado**: qué estados declara cada operación y con qué forma. No es
-/// un gate global, y no dice nada de las demás superficies.
+/// **The limit of this check**: it is about the **MCP surface**, not
+/// about the whole service, and it is about the **fidelity of the
+/// declared contract**: which states each operation declares and with
+/// what shape. It is not a global gate, and it says nothing of the other
+/// surfaces.
 ///
-/// La lista de los modos de fallo es la que vive al lado del manejador
-/// (`THE_FAILURE_MODES`): es exhaustiva para los modos de fallo de las
-/// operaciones que nombra, y un modo de fallo nuevo tiene que añadirse a
-/// esa lista. La comprobación ata las dos mitades: lo que el código
-/// sirve y lo que el contrato declara.
+/// The list of the failure modes is the one that lives next to the
+/// handler (`THE_FAILURE_MODES`): it is exhaustive for the failure modes
+/// of the operations it names, and a new failure mode has to be added to
+/// that list. The check ties the two halves together: what the code
+/// serves and what the contract declares.
 ///
-/// El transporte del servicio (el tiempo máximo de la petición, el
-/// preflight de CORS) no es un modo de fallo de estas operaciones, y por
-/// eso no está en la lista.
+/// The transport of the service (the timeout of the request, the CORS
+/// preflight) is not a failure mode of these operations, and that is why
+/// it is not in the list.
 #[tokio::test]
 async fn the_declared_contract_declares_every_failure_that_the_code_serves() {
     let declared = the_declared_answers();
@@ -4776,10 +4779,10 @@ async fn the_declared_contract_declares_every_failure_that_the_code_serves() {
 /// The code serves the failures that the list declares, and the contract
 /// declares them with that shape.
 ///
-/// Cada caso de la lista se **provoca de verdad**: se manda la petición
-/// que lo provoca y se mira el estado y el tipo de contenido de la
-/// respuesta. Lo que se compara con el contrato es lo mismo: el estado y
-/// el tipo de contenido que el código sirve.
+/// Every case of the list is **provoked for real**: the request that
+/// provokes it is sent and the status and the content type of the answer
+/// are looked at. What is compared with the contract is the same thing:
+/// the status and the content type that the code serves.
 #[tokio::test]
 async fn the_code_serves_the_failures_that_the_list_declares() {
     for mode in hodei_artifacts_api::handlers::mcp::THE_FAILURE_MODES {

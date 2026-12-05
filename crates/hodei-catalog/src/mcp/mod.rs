@@ -292,20 +292,21 @@ impl Ord for VersionRank {
     ///
     /// The two branches of the comparison settle a tie of the same
     /// precedence in **opposite** directions, and that is the rule of the
-    /// upstream, no una rareza de aquí:
+    /// upstream, not a quirk of this port:
     ///
     /// - between two **semantic** versions the upstream compares the
-    ///   precedence and nothing more: `CompareVersions` no mira la fecha
-    ///   cuando las dos son semánticas. Un empate de precedencia (dos
-    ///   versiones que solo difieren en los metadatos de build, o en el
-    ///   prefijo `v`) vale `0`, y el camino de **publicación** del
-    ///   upstream solo desmarca al incumbent cuando la comparación es
-    ///   **estrictamente** mayor (`isNewLatest = CompareVersions(...) >
-    ///   0`): en un empate, el incumbent conserva la marca. El incumbent
-    ///   es la **primera publicada** del grupo, así que el empate se
-    ///   resuelve hacia la más antigua.
-    /// - entre dos versiones que **no** son semánticas la comparación del
-    ///   upstream sí mira la fecha, y la más reciente es la mayor.
+    ///   precedence and nothing more: `CompareVersions` does not look at
+    ///   the date when both are semantic. A tie of precedence (two
+    ///   versions that differ only in the build metadata, or only in the
+    ///   `v` prefix) is `0`, and the **publication** path of the upstream
+    ///   only unmarks the incumbent when the comparison is **strictly**
+    ///   greater (`isNewLatest = CompareVersions(...) > 0`): on a tie the
+    ///   incumbent keeps the mark. The incumbent is the **first
+    ///   published** of the group, so the tie is settled towards the
+    ///   oldest one.
+    /// - between two versions that are **not** semantic the comparison of
+    ///   the upstream does look at the date, and the most recent one is
+    ///   the greater.
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (
@@ -1619,7 +1620,8 @@ mod tests {
     ///
     /// The vectors carry the **expectation of the upstream** (the version
     /// that its publication path leaves marked), not the rule of this
-    /// registry: lo que se comprueba es que las dos cosas dicen lo mismo.
+    /// registry: what is checked is that the two of them say the same
+    /// thing.
     #[test]
     fn the_tie_of_the_precedence_keeps_the_mark_on_the_first_published_one() {
         let vectors = the_vectors();

@@ -215,8 +215,8 @@ impl IntoResponse for Failure {
 /// The type of content of a failure of the handler.
 ///
 /// The registry answers like the dialect of the contract answers: a
-/// **problem** of RFC 9457, with su tipo, su título, su estado y su
-/// detalle.
+/// **problem** of RFC 9457, with its type, its title, its status and its
+/// detail.
 pub const PROBLEM: &str = "application/problem+json";
 
 /// The type of content of a failure of the administrative gate.
