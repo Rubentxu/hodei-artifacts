@@ -296,6 +296,8 @@ Un paquete externo **no se descarga jamás** por el hecho de estar sincronizado,
 - El **TTL** es una caducidad de servicio, no una promesa de frescura: entre dos sincronizaciones, un descriptor aprobado puede caducar y dejar de servirse.
 - El upstream **no se declara en el código**: va en la configuración, con sus `scopes`, y lo juzga la allowlist de egress. Un despliegue con la allowlist cerrada no puede espejar el registro oficial, y su `mcp_mirror` lo dice.
 - La **credencial** del upstream, si el upstream la pide, se referencia por nombre (`credential_ref`) y la resuelve el despliegue; no se escribe en el catálogo ni en el documento que se sincroniza.
+- El espejo **no se ha ejercitado contra el registro oficial en vivo**: el upstream de las pruebas es un fixture en proceso que habla el dialecto que **sí** se midió en vivo (la medida está en [`mcp-registry-upstream.md`](mcp-registry-upstream.md) y su evidencia en [`mcp-registry-upstream-hsp380.txt`](../../evidence/mcp-registry-upstream-hsp380.txt)). La **descarga de un paquete del upstream oficial tampoco está acreditada**: lo que se acredita es que el paquete alojado en Hodei se descarga y que el externo no se descarga nunca.
+- La sincronización se ha medido contra un **catálogo en memoria**, no contra el grafo real. El Dgraph propio de la tarea se usó para los gates que lo necesitan (la matriz de capacidades y el contrato de la consola), y su salida está en [`mcp-mirror-hsp380.txt`](../../evidence/mcp-mirror-hsp380.txt).
 
 ## Límites
 
