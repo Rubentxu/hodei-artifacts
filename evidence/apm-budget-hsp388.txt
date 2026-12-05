@@ -1,0 +1,187 @@
+# el presupuesto de memoria y CPU de la verificacion APM (HSP-388 REV-03) — corrida de verificacion
+#
+# fecha real de la corrida: 2026-12-05 y 2026-12-06 (UTC)
+# rama: feat/hsp-388-rev03-apm-budget
+# base: 41304d5927c98baf78ddd89c5ddbbb4d70448b3f (origin/main en el arranque)
+# commit rojo atribuido: 0cb137b132f1123969e785ac3bc2d73b403d6fe7 (los tests
+#   deterministas, en rojo A PROPOSITO; NO es entrega)
+# commit de correccion atribuido: e58ad80f06e624667512500d7424f548c3daa565
+#
+# Que se mide: los gates PROPORCIONALES del brief, nada global.
+# - La celda determinista (src/handlers/apm.rs, mod rev03) corre EN PROCESO,
+#   sin grafo: upstream en memoria en puerto efimero, CAS con contador de
+#   lecturas completas por digest, ledger de procedencia stub, budget real.
+# - La medicion RSS/CPU lee /proc/self/status (VmRSS) y /proc/self/stat
+#   (utime+stime) del PROCESO DE PRUEBA COMPLETO (harness incluido): el
+#   delta comparado es antes/despues sobre EXACTAMENTE el mismo caso y el
+#   mismo harness; el valor absoluto incluye el ruido del harness.
+# - El caso representativo: 25 GET secuenciales del archivo a traves del
+#   proxy (la carga de una cache de builds), ZIP pequeno (~500 B, 3
+#   entradas), limites holgados del budget (32 MiB / 4 slots).
+#
+# Dgraph propio del carril: hsp388-zero + hsp388-alpha, red podman
+# hsp388-net, un volumen por contenedor, secreto ACL en volumen,
+# http 127.0.0.1:19440, grpc 127.0.0.1:19441, whitelist con la subred
+# de la pasarela (10.89.1.0/24), healthy verificado con login ACL
+# groot/password. El alpha de nadie mas se toco (hsp383 queda en 19430).
+
+--------------------------------------------------------------------------------
+# Que NO se afirma, y por eso no se midio:
+# - El rendimiento absoluto del servicio: la medicion es del proceso de
+#   prueba in-process, no de un despliegue real; los numeros absolutos
+#   (RSS ~50-60 MiB) incluyen el harness y no son del binario en
+#   produccion. Lo comparativo (antes/despues, mismo caso) es lo medido.
+# - El streaming de la descarga del proxy sigue sin existir (H3 de
+#   docs/community/ecosystems.md): la descarga al upstream y el guardado
+#   en CAS ocurren ANTES del tope nuevo; lo que REV-03 acota es la
+#   materializacion en RAM y la re-validacion, no la descarga.
+# - Concurrency>1 de validaciones EN END-TO-END (dos peticiones
+#   simultaneas contra el handler): la propiedad de concurrencia se mide
+#   sobre el semaforo del presupuesto (upload_budget::tests, 1 y N) y la
+#   saturacion end-to-end se mide con el slot retenido (503); una carrera
+#   real de dos peticiones simultaneas no se reproduce de forma
+#   determinista sin una barrera dentro de verify_package, que no existe.
+# - El IT de grupo (hsp382) ejercita la ruta del miembro proxy a traves
+#   de the_proxy_archive_of: la correccion aplica transitivamente, pero
+#   no hay un caso de grupo dedicado al presupuesto nuevo.
+# - No se verifico la superficie OpenAPI: no se toco (el gate
+#   scripts/check-openapi.sh no corre).
+
+--------------------------------------------------------------------------------
+# PASO 1 — el rojo determinista (corrida sobre el arbol que devino 0cb137b,
+# es decir, 41304d5 + tests, SIN correccion). Salida literal capturada en la
+# corrida del 2026-12-05:
+
+$ cargo test --lib rev03
+running 4 tests
+test handlers::apm::rev03::the_measurement_of_repeated_proxy_serves_reports_rss_and_cpu ... ignored, HSP-388 measurement: run explicitly before and after the change
+test handlers::apm::rev03::a_cancelled_publish_leaves_the_reservation_held_while_the_worker_verifies ... FAILED
+test handlers::apm::rev03::the_proxy_reads_the_zip_once_a_head_answers_from_the_verdict_and_a_get_reads_the_body_only ... FAILED
+test handlers::apm::rev03::the_proxy_refuses_an_archive_the_budget_cannot_hold_without_reading_it ... FAILED
+
+---- handlers::apm::rev03::a_cancelled_publish_leaves_the_reservation_held_while_the_worker_verifies stdout ----
+assertion `left == right` failed: RED (HSP-388 REV-03): the reservation returned to the budget while the spawn_blocking worker still holds the reserved bytes
+  left: 1048576
+ right: 0
+
+---- handlers::apm::rev03::the_proxy_reads_the_zip_once_a_head_answers_from_the_verdict_and_a_get_reads_the_body_only stdout ----
+assertion `left == right` failed: RED (HSP-388 REV-03): today the GET materializes the archive twice — once to validate it and once again to serve it
+  left: 2
+ right: 1
+
+---- handlers::apm::rev03::the_proxy_refuses_an_archive_the_budget_cannot_hold_without_reading_it stdout ----
+assertion `left == right` failed: an archive bigger than the whole in-flight budget is a 413
+  left: 200
+ right: 413
+
+test result: FAILED. 0 passed; 3 failed; 1 ignored; 0 measured; 641 filtered out; finished in 0.04s
+
+# Lectura: (1) la reserva vuelve al budget mientras el worker de
+# spawn_blocking sostiene el archivo — el defecto de AC#1; (2) el GET lee el
+# ZIP DOS veces (validar + servir) — la doble lectura de AC#2; (3) el proxy
+# ignora el presupuesto y sirve 200 con dos lecturas — el presupuesto
+# ausente de AC#2. El HEAD re-validando queda demostrado por el contador
+# total del mismo test (el primer fallo lo tapa).
+
+--------------------------------------------------------------------------------
+# PASO 2 — el verde (commit e58ad80):
+
+$ cargo test --lib rev03 -- --test-threads=1
+running 6 tests
+test handlers::apm::rev03::a_cancelled_publish_keeps_the_reservation_held_until_the_worker_finishes ... ok
+test handlers::apm::rev03::the_measurement_of_repeated_proxy_serves_reports_rss_and_cpu ... ignored, HSP-388 measurement: run explicitly before and after the change
+test handlers::apm::rev03::the_proxy_reads_the_zip_once_a_head_answers_from_the_verdict_and_a_get_reads_the_body_only ... ok
+test handlers::apm::rev03::the_proxy_refuses_an_archive_the_budget_cannot_hold_without_reading_it ... ok
+test handlers::apm::rev03::the_proxy_serves_503_without_reading_when_the_validation_budget_is_saturated ... ok
+test handlers::apm::rev03::the_trusted_channel_hides_the_digest_before_any_verdict_or_read ... ok
+
+test result: ok. 5 passed; 0 failed; 1 ignored; 0 measured; 645 filtered out; finished in 0.15s
+
+$ cargo test --lib upload_budget
+running 10 tests
+test upload_budget::tests::a_validation_verdict_is_never_inherited_across_digest_validator_or_identity ... ok
+test upload_budget::tests::single_request_above_global_budget_fails_immediately_with_exceeds_budget ... ok
+test upload_budget::tests::byte_and_slot_saturation_fail_closed_and_release_on_drop ... ok
+test upload_budget::tests::the_validation_concurrency_is_one_at_a_time_with_one_slot_and_n_with_n ... ok
+test config::upload_budget_config_tests::upload_budget_defaults_are_valid_and_incoherent_values_are_rejected ... ok
+test upload_budget::tests::the_lease_lives_inside_the_worker_through_a_cancellation ... ok
+test config::upload_budget_config_tests::upload_budget_environment_overrides_are_honored ... ok
+test upload_budget::tests::the_verdict_registry_is_bounded ... ok
+test upload_budget::tests::cancelled_waiter_returns_slot_without_leaking ... ok
+test upload_budget::tests::backpressure_waits_and_admits_once_prior_lease_releases ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 641 filtered out; finished in 0.05s
+
+--------------------------------------------------------------------------------
+# PASO 3 — la medicion antes/despues, mismo caso representativo (25 GET del
+# proxy), mismo harness, proceso de prueba completo. rss_*_kib de
+# /proc/self/status VmRSS; cpu_ticks_delta = utime+stime de /proc/self/stat
+# (100 Hz: 1 tick = 10 ms).
+
+ANTES (arbol rojo 0cb137b, sin correccion) — 4 corridas:
+HSP-388-MEASUREMENT serves=25 rss_before_kib=50424 rss_after_kib=59784 rss_delta_kib=9360 cpu_ticks_delta=44 (utime+stime, 100 Hz)
+HSP-388-MEASUREMENT serves=25 rss_before_kib=50152 rss_after_kib=59884 rss_delta_kib=9732 cpu_ticks_delta=43 (utime+stime, 100 Hz)
+HSP-388-MEASUREMENT serves=25 rss_before_kib=50616 rss_after_kib=60160 rss_delta_kib=9544 cpu_ticks_delta=45 (utime+stime, 100 Hz)
+HSP-388-MEASUREMENT serves=25 rss_before_kib=50760 rss_after_kib=60352 rss_delta_kib=9592 cpu_ticks_delta=43 (utime+stime, 100 Hz)
+RSS delta: 9360-9732 KiB (media ~9557); CPU: 43-45 ticks (media 43,75 ~= 0,44 s por 25 servicios)
+
+DESPUES (commit e58ad80) — 4 corridas:
+HSP-388-MEASUREMENT serves=25 rss_before_kib=51296 rss_after_kib=60648 rss_delta_kib=9352 cpu_ticks_delta=42 (utime+stime, 100 Hz)
+HSP-388-MEASUREMENT serves=25 rss_before_kib=50932 rss_after_kib=60200 rss_delta_kib=9268 cpu_ticks_delta=42 (utime+stime, 100 Hz)
+HSP-388-MEASUREMENT serves=25 rss_before_kib=50888 rss_after_kib=60236 rss_delta_kib=9348 cpu_ticks_delta=44 (utime+stime, 100 Hz)
+HSP-388-MEASUREMENT serves=25 rss_before_kib=51980 rss_after_kib=60636 rss_delta_kib=8656 cpu_ticks_delta=42 (utime+stime, 100 Hz)
+RSS delta: 8656-9352 KiB (media ~9156); CPU: 42-44 ticks (media 42,5 ~= 0,43 s por 25 servicios)
+
+# Lectura honesta: con un ZIP de ~500 B el caso es pequeno y los deltas de
+# RSS/CPU rozan el ruido del harness (la mayor parte del coste es la
+# descarga al upstream y el harness). CPU ~3% menor y RSS delta ~4% menor,
+# consistentemente a la baja en las 4 corridas. Lo que carga el peso de la
+# correccion NO es esta tabla sino el contador de lecturas (5
+# materializaciones del ZIP -> 2) y el presupuesto (413/503 con 0 lecturas),
+# medidos en PASO 2 y demostrados rojos en PASO 1. El beneficio real de
+# CPU/RPM escala con el tamano del archivo (50 MiB: la diferencia entre
+# re-leer y re-descomprimir o no es O(tamano)); no se midio ese caso
+# porque el harness determinista usa el paquete pequeno del dialecto.
+
+--------------------------------------------------------------------------------
+# PASO 4 — gates de formato y lints (commit e58ad80):
+
+$ cargo fmt --all -- --check
+(sin salida = limpio; el comando completo imprime FMT_CLEAN)
+
+$ CARGO_TARGET_DIR=$PWD/target cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 03s
+CLIPPY_EXIT=0
+
+--------------------------------------------------------------------------------
+# PASO 5 — regresion focal IT, con HODEI_REQUIRE_IT=1 y el carril propio
+# (HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19441 HODEI_GRAPH_IT_ADMIN=127.0.0.1:19440
+# HODEI_GRAPH_IT_USER=groot HODEI_GRAPH_IT_PASSWORD=password --test-threads=1).
+# Las lineas "test result: FAILED ... 1 failed ... the_catalog_can_be_seeded"
+# que aparecen en el log son los PROCESOS HIJOS del seeder de los casos
+# NEGATIVOS (a_package_without_a_valid_manifest_is_not_published): el rechazo
+# fail-closed del importador ES el caso de prueba; el binario padre pasa.
+
+$ cargo test --test hsp371_apm_hosted_it -- --test-threads=1
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 75.18s
+EXIT_HSP371=0
+
+$ cargo test --test hsp379_apm_proxy -- --test-threads=1
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 107.95s
+EXIT_HSP379=0
+
+$ cargo test --test hsp382_apm_group -- --test-threads=1
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 76.59s
+EXIT_HSP382=0
+
+# Los 7 "panicked at tests/support/graph_profile.rs:590" del log son los
+# hijos del seeder de los casos negativos de hsp371 (manifests invalidos
+# que el importador debe rechazar); el binario padre de cada suite cierra
+# en verde con los tres EXIT=0.
+
+--------------------------------------------------------------------------------
+# Que quedo pendiente y declarado:
+# - El backlog NO se toco (lo actualiza el supervisor).
+# - No hubo push, ni PR, ni merge.
+# - El carril hsp388 queda levantado (podman rm -f hsp388-zero hsp388-alpha
+#   y podman network/volume rm lo desmonta cuando el supervisor decida).

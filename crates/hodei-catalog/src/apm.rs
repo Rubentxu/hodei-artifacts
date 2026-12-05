@@ -73,6 +73,13 @@ pub const SKILL_MANIFEST: &str = "SKILL.md";
 /// The archive size limit: the 50 MB default the v1 reference suggests.
 pub const MAX_ARCHIVE_BYTES: usize = 50 * 1024 * 1024;
 
+/// The version of this validator (HSP-388 REV-03), part of every recorded
+/// "validated once" verdict: a verdict recorded under one version is never
+/// inherited by another one. Changing how the dialect judges an archive
+/// (a new guard, a new limit, a new rule) means bumping this constant, and
+/// every recorded mark stops applying the moment it changes.
+pub const VALIDATOR_VERSION: &str = "apm-verify-1";
+
 /// The entry count limit: a package of Agent Skills is a handful of
 /// directories, not a filesystem.
 pub const MAX_ENTRIES: usize = 4_096;

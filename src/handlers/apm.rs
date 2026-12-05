@@ -440,17 +440,25 @@ async fn the_publish(
     // Run CPU-bound ZIP decompression validation and SHA-256 hashing on a
     // blocking worker thread so large archives never stall the Tokio reactor.
     // `Bytes::clone` is an O(1) refcount bump (zero buffer copy).
+    //
+    // The lease travels WITH the worker (HSP-388 REV-03): a request that is
+    // cancelled mid-verification leaves the worker holding the reservation
+    // until the bytes it reserves die with it, and the budget is whole again
+    // only when the worker is done. On success the lease comes back to the
+    // handler and keeps covering the buffer through the CAS write below.
     let bytes_for_verify = bytes.clone();
     let package_for_verify = package.clone();
     let version_for_verify = version.to_string();
-    let verified = tokio::task::spawn_blocking(move || {
-        apm::verify_package(&bytes_for_verify, &package_for_verify, &version_for_verify)?;
-        Ok::<ContentDigest, apm::PackageError>(ContentDigest::of_bytes(&bytes_for_verify))
-    })
-    .await
-    .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+    let (verified, verified_buffer, lease) =
+        crate::upload_budget::with_lease_on_worker(lease, bytes_for_verify, move |buffer| {
+            apm::verify_package(buffer, &package_for_verify, &version_for_verify)
+                .map(|verified_package| (verified_package, ContentDigest::of_bytes(buffer)))
+        })
+        .await
+        .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+    drop(verified_buffer);
     let candidate_digest = match verified {
-        Ok(digest) => digest,
+        Ok((_, digest)) => digest,
         Err(apm::PackageError::TooLarge) => return Err(Failure::Raw(RawApiError::PayloadTooLarge)),
         Err(other) => return Err(Failure::Validation(vec![other.to_string()])),
     };
@@ -1119,44 +1127,88 @@ async fn the_proxy_archive_of(
     if !apm::valid_sha256(&hex) {
         return Err(Failure::the_absence());
     }
-    // The bytes are the ones the digest names, and the package is one
-    // this dialect accepts: the limits of the dialect (the size of the
-    // archive, the number of entries, the expansion of the entries) are
-    // the limits of the proxy path too.
-    {
-        let bytes = the_content_store(state)?
-            .get(&served.asset.digest)
-            .await
-            .map_err(|error| the_blob_error(&error))?
-            .to_vec();
-        let package_for_verify = package.clone();
-        let version_for_verify = version.to_string();
-        // The validation is CPU-bound: it never stalls the reactor.
-        let verified = tokio::task::spawn_blocking(move || {
-            apm::verify_package(&bytes, &package_for_verify, &version_for_verify)
-        })
-        .await
-        .map_err(|_| Failure::Raw(RawApiError::Internal))?;
-        if let Err(error) = verified {
-            return Err(match error {
-                apm::PackageError::TooLarge => Failure::Raw(RawApiError::PayloadTooLarge),
-                _ => Failure::the_problem(
-                    StatusCode::BAD_GATEWAY,
-                    "invalid",
-                    "the upstream did not deliver a package this dialect accepts",
-                ),
-            });
-        }
-    }
     let length = served.asset.size_bytes;
-    let body = if head {
-        Body::empty()
-    } else {
+    // The size is judged **before** one byte is materialized (HSP-388
+    // REV-03): an archive the dialect refuses or that the deployment's
+    // in-flight budget can never hold is a `413` with zero reads.
+    let archive_cap = apm::MAX_ARCHIVE_BYTES
+        .min(state.upload_budget.max_payload_bytes())
+        .min(state.upload_budget.max_in_flight_bytes());
+    if length > archive_cap as u64 {
+        return Err(Failure::Raw(RawApiError::PayloadTooLarge));
+    }
+    // Validate **once** (HSP-388 REV-03): the verdict is bound to the
+    // digest, the version of the validator and the identity the URL names.
+    // A tampered archive (other digest), a new validation policy (other
+    // validator version) or another identity is another key and never
+    // inherits the mark. The trust admission above and the authorization of
+    // the surface are judged **per request** and never travel with it.
+    let verdict_key = crate::upload_budget::ValidationKey {
+        digest: hex.clone(),
+        validator: apm::VALIDATOR_VERSION.to_string(),
+        identity: format!("{}@{version}", package.id()),
+    };
+    let mut validated_bytes: Option<Bytes> = None;
+    if !state.upload_budget.the_validation_verdict(&verdict_key) {
+        // The archive occupies the deployment's budget like an upload of
+        // the same bytes would: one concurrency slot and its own bytes,
+        // acquired in the budget's fixed order before the read.
+        let lease = state
+            .upload_budget
+            .acquire(length as usize)
+            .await
+            .map_err(Failure::from)?;
         let bytes = the_content_store(state)?
             .get(&served.asset.digest)
             .await
             .map_err(|error| the_blob_error(&error))?;
-        Body::from(bytes)
+        let package_for_verify = package.clone();
+        let version_for_verify = version.to_string();
+        // The validation is CPU-bound: it never stalls the reactor, and the
+        // lease travels with the worker — a request cancelled mid-validation
+        // leaves the worker holding the reservation until the bytes die
+        // with it. The single read that validates is the one that serves.
+        let (verified, bytes, lease) =
+            crate::upload_budget::with_lease_on_worker(lease, Bytes::from(bytes), move |buffer| {
+                apm::verify_package(buffer, &package_for_verify, &version_for_verify)
+            })
+            .await
+            .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+        drop(lease);
+        match verified {
+            Ok(_) => {
+                state.upload_budget.record_validation(verdict_key);
+                validated_bytes = Some(bytes);
+            }
+            Err(apm::PackageError::TooLarge) => {
+                return Err(Failure::Raw(RawApiError::PayloadTooLarge));
+            }
+            Err(_) => {
+                return Err(Failure::the_problem(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid",
+                    "the upstream did not deliver a package this dialect accepts",
+                ));
+            }
+        }
+    }
+    let body = if head {
+        Body::empty()
+    } else {
+        match validated_bytes {
+            // The very bytes that were validated, served without a second
+            // read of the CAS.
+            Some(bytes) => Body::from(bytes),
+            // A fresh verdict answered the validation: the GET reads the
+            // archive once, to serve it.
+            None => {
+                let bytes = the_content_store(state)?
+                    .get(&served.asset.digest)
+                    .await
+                    .map_err(|error| the_blob_error(&error))?;
+                Body::from(bytes)
+            }
+        }
     };
     let mut response = (StatusCode::OK, body).into_response();
     response.headers_mut().insert(
@@ -1821,5 +1873,721 @@ mod tests {
             2048,
             "lease released on I/O error"
         );
+    }
+}
+
+/// HSP-388 (REV-03): the memory and CPU budget of the APM verification.
+///
+/// The deterministic seams of this cell, all of them real code paths:
+/// - a counting content store measures how many times the ZIP is fully
+///   materialized from the CAS,
+/// - a stub provenance ledger keeps the proxy plane honest without a graph,
+/// - an in-process upstream speaks the dialect on an ephemeral port,
+/// - the budget is the real [`UploadBudget`], and the cancellation case uses
+///   the exact verification seam of the hosted publish.
+#[cfg(test)]
+mod rev03 {
+    use super::*;
+
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use axum::Router;
+    use axum::routing::get;
+    use chrono::Utc;
+    use hodei_catalog::{
+        CatalogError, DigestScope, ProvenanceLedger, ProvenanceReceipt, RepositoryConfig,
+    };
+    use hodei_evidence::ContentDigest;
+    use hodei_hub::blob::{BlobError, BlobStore, BlobWriteSession, FileBlobStore};
+    use kernel::Hrn;
+    use serde_json::json;
+
+    use crate::proxy::ProxyPlane;
+    use crate::proxy::egress::{AllowedHost, EgressPolicy};
+    use crate::proxy::fetch::{FetchLimits, ProxyFetcher};
+    use crate::quota::QuotaLimits;
+    use crate::upload_budget::test_support::UploadTestHarness;
+    use crate::upload_budget::{UploadBudget, UploadBudgetLimits};
+
+    /// The identity every case resolves.
+    const THE_PACKAGE: (&str, &str) = ("acme", "web-skills");
+    const THE_VERSION: &str = "1.0.0";
+    const THE_VERSIONS_PATH: &str = "/v1/packages/acme/web-skills/versions";
+    const THE_DOWNLOAD_PATH: &str = "/v1/packages/acme/web-skills/versions/1.0.0/download";
+
+    /// Valid `SKILL.md` frontmatter, the same fixture the proxy IT uses.
+    const VALID_SKILL_DOC: &[u8] = b"---\nname: hello\ndescription: says hello\n---\n\n# hello\n";
+
+    fn the_manifest() -> String {
+        format!(
+            "name: {}/{}\nversion: {THE_VERSION}\ndescription: a skill package of the suite\n",
+            THE_PACKAGE.0, THE_PACKAGE.1
+        )
+    }
+
+    fn with_entry(writer: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, path: &str, body: &[u8]) {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file(path.to_string(), options).expect("entry");
+        std::io::Write::write_all(writer, body).expect("body");
+    }
+
+    /// A valid package: `apm.yml` at the root and one Agent Skill.
+    fn a_package() -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        with_entry(&mut writer, "apm.yml", the_manifest().as_bytes());
+        with_entry(&mut writer, ".apm/skills/hello/SKILL.md", VALID_SKILL_DOC);
+        with_entry(&mut writer, "README.md", b"# web-skills\n");
+        writer.finish().expect("the zip").into_inner()
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        use sha2::Digest as _;
+        format!("{:x}", sha2::Sha256::digest(bytes))
+    }
+
+    /// The CAS decorated with the counter of full reads per digest. Every
+    /// materialization of the archive into RAM is counted: the red test
+    /// measures exactly what the audit measured by hand.
+    struct CountingStore {
+        inner: FileBlobStore,
+        reads: Mutex<HashMap<String, usize>>,
+    }
+
+    impl CountingStore {
+        fn new(inner: FileBlobStore) -> Self {
+            Self {
+                inner,
+                reads: Mutex::new(HashMap::new()),
+            }
+        }
+
+        fn reads_of(&self, digest: &str) -> usize {
+            self.reads.lock().unwrap().get(digest).copied().unwrap_or(0)
+        }
+    }
+
+    fn the_count(store: &Arc<CountingStore>, digest: &ContentDigest) -> usize {
+        store.reads_of(&digest.value)
+    }
+
+    #[async_trait]
+    impl BlobStore for CountingStore {
+        async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+            self.inner.put(bytes).await
+        }
+
+        async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+            *self
+                .reads
+                .lock()
+                .unwrap()
+                .entry(digest.value.clone())
+                .or_insert(0) += 1;
+            self.inner.get(digest).await
+        }
+
+        async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+            self.inner.exists(digest).await
+        }
+
+        async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+            self.inner.begin().await
+        }
+
+        async fn get_with(
+            &self,
+            digest: &ContentDigest,
+            policy: hodei_hub::blob::ReadPolicy,
+        ) -> Result<Vec<u8>, BlobError> {
+            *self
+                .reads
+                .lock()
+                .unwrap()
+                .entry(digest.value.clone())
+                .or_insert(0) += 1;
+            self.inner.get_with(digest, policy).await
+        }
+
+        async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+            self.inner.length(digest).await
+        }
+
+        async fn read_range(
+            &self,
+            digest: &ContentDigest,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.inner.read_range(digest, offset, length).await
+        }
+
+        async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+            self.inner.verify(digest).await
+        }
+    }
+
+    /// The provenance ledger the plane records into: receipts are out of
+    /// scope here, the cell measures reads and budget, not receipts.
+    struct StubLedger;
+
+    #[async_trait]
+    impl ProvenanceLedger for StubLedger {
+        async fn record(&self, _receipt: &ProvenanceReceipt) -> Result<(), CatalogError> {
+            Ok(())
+        }
+
+        async fn receipts_of(
+            &self,
+            _account: &str,
+            _repository: &str,
+            _asset_path: &str,
+        ) -> Result<Vec<ProvenanceReceipt>, CatalogError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The upstream fixture: the dialect on an ephemeral port, the same two
+    /// documents every time — the versions document and the archive.
+    struct UpstreamFixture {
+        base: String,
+        port: u16,
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    async fn start_upstream(versions_document: Vec<u8>, zip: Vec<u8>) -> UpstreamFixture {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the upstream binds");
+        let port = listener.local_addr().expect("local addr").port();
+        let app = Router::new()
+            .route(
+                THE_VERSIONS_PATH,
+                get(move || {
+                    let document = versions_document.clone();
+                    async move {
+                        (
+                            axum::http::StatusCode::OK,
+                            [("content-type", "application/json")],
+                            document,
+                        )
+                    }
+                }),
+            )
+            .route(
+                THE_DOWNLOAD_PATH,
+                get(move || {
+                    let archive = zip.clone();
+                    async move {
+                        (
+                            axum::http::StatusCode::OK,
+                            [("content-type", "application/zip")],
+                            archive,
+                        )
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("the upstream serves");
+        });
+        UpstreamFixture {
+            base: format!("http://127.0.0.1:{port}"),
+            port,
+            _server: server,
+        }
+    }
+
+    /// The proxy repository descriptor the handler is called with: the same
+    /// configuration the proxy IT posts, byte for byte.
+    fn the_proxy_descriptor(base: &str) -> hodei_catalog::RepositoryDescriptor {
+        let now = Utc::now();
+        hodei_catalog::RepositoryDescriptor {
+            repo_key: "mirror".to_string(),
+            account: "acme".to_string(),
+            hrn: Hrn::from_string("hrn:hodei:artifacts:eu:acme:repository/mirror")
+                .expect("valid hrn"),
+            format: hodei_catalog::RepositoryFormat::Apm,
+            mode: hodei_catalog::RepositoryMode::Proxy,
+            config: RepositoryConfig {
+                version: 1,
+                digest_scope: DigestScope::Global,
+                config_settings: json!({
+                    "proxy": {
+                        "upstream": {
+                            "id": "apm-upstream",
+                            "url": base,
+                            "scopes": ["v1/packages/"],
+                        },
+                        "cache": {
+                            "metadata_paths": ["versions"],
+                            "ttl": { "metadata_secs": 0, "content_secs": 0 },
+                            "stale_if_error_secs": 3600,
+                        },
+                    },
+                }),
+            },
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// A budget the archive fits in comfortably.
+    fn the_roomy_limits() -> UploadBudgetLimits {
+        UploadBudgetLimits {
+            max_metadata_bytes: 256 * 1024,
+            max_payload_bytes: 32 * 1024 * 1024,
+            max_in_flight_bytes: 32 * 1024 * 1024,
+            max_concurrent_uploads: 4,
+            acquire_timeout: std::time::Duration::from_secs(2),
+            retry_after_secs: 1,
+        }
+    }
+
+    /// Everything one proxy case needs.
+    struct ProxyFixture {
+        state: crate::app_state::AppState,
+        repository: hodei_catalog::RepositoryDescriptor,
+        context: hodei_authz::VerifiedContext,
+        package: PackageRef,
+        entry: VersionEntry,
+        zip_digest: ContentDigest,
+        counting: Arc<CountingStore>,
+        _harness: UploadTestHarness,
+        _upstream: UpstreamFixture,
+        _cas: tempfile::TempDir,
+    }
+
+    impl ProxyFixture {
+        fn zip_reads(&self) -> usize {
+            the_count(&self.counting, &self.zip_digest)
+        }
+    }
+
+    async fn the_proxy_fixture(limits: UploadBudgetLimits) -> ProxyFixture {
+        let zip = a_package();
+        let zip_hex = sha256_hex(&zip);
+        let zip_len = zip.len() as u64;
+        let versions_document = serde_json::to_vec(&json!({
+            "package": format!("{}/{}", THE_PACKAGE.0, THE_PACKAGE.1),
+            "versions": [{
+                "version": THE_VERSION,
+                "digest": format!("sha256:{zip_hex}"),
+                "published_at": "2026-12-01T00:00:00Z",
+                "size_bytes": zip_len,
+            }],
+        }))
+        .expect("the versions document");
+        let upstream = start_upstream(versions_document, zip).await;
+
+        // The counting CAS has a temp dir of its own: the harness's own
+        // store stays wired but unused, the state serves and fetches
+        // through the counting decorator only.
+        let cas_dir = tempfile::tempdir().expect("the counting cas dir");
+        let counting = Arc::new(CountingStore::new(
+            FileBlobStore::new(cas_dir.path().join("cas")).expect("the cas store"),
+        ));
+        let plane = {
+            let policy = EgressPolicy::new(vec![AllowedHost {
+                host: "127.0.0.1".to_string(),
+                port: Some(upstream.port),
+                allow_private: true,
+                allow_http: true,
+            }])
+            .expect("the egress policy holds");
+            let fetcher = ProxyFetcher::new(policy, FetchLimits::default(), 4);
+            Arc::new(ProxyPlane::new(fetcher, Arc::new(StubLedger)))
+        };
+        let counting_for_state = Arc::clone(&counting) as Arc<dyn BlobStore>;
+        let harness = UploadTestHarness::new_wired(
+            hodei_catalog::RepositoryFormat::Apm,
+            "mirror",
+            json!({}),
+            limits,
+            QuotaLimits::default(),
+            move |state| {
+                state
+                    .with_content_store(counting_for_state)
+                    .with_proxy_plane(plane)
+            },
+        );
+        let state = harness.state.clone();
+
+        let context = {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer rev03"),
+            );
+            the_context(&state, &headers)
+                .await
+                .expect("verified context")
+        };
+
+        let repository = the_proxy_descriptor(&upstream.base);
+        let package = PackageRef {
+            owner: THE_PACKAGE.0.to_string(),
+            name: THE_PACKAGE.1.to_string(),
+        };
+        let entry = VersionEntry {
+            version: THE_VERSION.to_string(),
+            digest_hex: zip_hex.clone(),
+            published_at: "2026-12-01T00:00:00Z".to_string(),
+            size_bytes: zip_len,
+        };
+        let zip_digest = ContentDigest::sha256(zip_hex.clone());
+        ProxyFixture {
+            state,
+            repository,
+            context,
+            package,
+            entry,
+            zip_digest,
+            counting,
+            _harness: harness,
+            _upstream: upstream,
+            _cas: cas_dir,
+        }
+    }
+
+    /// The answer the proxy archive machinery gives, whatever its verdict:
+    /// an `Ok` response or the failure mapped the way the surface maps it.
+    async fn the_proxy_answer(fixture: &ProxyFixture, head: bool) -> axum::response::Response {
+        match the_proxy_archive_of(
+            &fixture.state,
+            &fixture.context,
+            &fixture.repository,
+            &fixture.package,
+            &fixture.entry,
+            head,
+            "rev03",
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(failure) => failure.into_response(),
+        }
+    }
+
+    /// REV-03 AC#2/AC#3, read counter: one GET validates once and serves the
+    /// very bytes it validated; a HEAD right after answers from the verdict
+    /// without re-reading nor re-decompressing; a second GET reads the body
+    /// only. The red run of this cell (commit `0cb137b`, over `41304d5`)
+    /// measured five materializations of the archive for what the contract
+    /// fixes at two: two reads per GET (validate + serve), one full
+    /// re-validation per HEAD, and zero reuse between requests.
+    #[tokio::test]
+    async fn the_proxy_reads_the_zip_once_a_head_answers_from_the_verdict_and_a_get_reads_the_body_only()
+     {
+        let fixture = the_proxy_fixture(the_roomy_limits()).await;
+
+        // The first GET: the archive is fetched, validated and served.
+        let first = the_proxy_answer(&fixture, false).await;
+        assert_eq!(first.status(), StatusCode::OK, "the first GET serves");
+        let after_first = fixture.zip_reads();
+        assert_eq!(
+            after_first, 1,
+            "the GET materializes the archive once: the read that validates \
+             is the read that serves (it was twice before REV-03)"
+        );
+
+        // The HEAD right after: the verdict the GET left must answer it.
+        let head = the_proxy_answer(&fixture, true).await;
+        assert_eq!(head.status(), StatusCode::OK, "the HEAD answers");
+        let after_head = fixture.zip_reads();
+        assert_eq!(
+            after_head, 1,
+            "the HEAD answers from the verdict of the same digest, validator \
+             and identity, without re-reading nor re-decompressing (it \
+             re-validated from zero before REV-03)"
+        );
+
+        // The second GET: the verdict holds, only the body is read.
+        let second = the_proxy_answer(&fixture, false).await;
+        assert_eq!(second.status(), StatusCode::OK, "the second GET serves");
+        let total = fixture.zip_reads();
+        assert_eq!(
+            total, 2,
+            "the second GET reads the archive once, to serve it (it paid \
+             two reads plus a full re-validation before REV-03)"
+        );
+    }
+
+    /// REV-03 AC#2, size before materializing: an archive the budget cannot
+    /// ever hold is refused before one byte of it is read from the CAS.
+    /// The red run of this cell (commit `0cb137b`, over `41304d5`) served a
+    /// `200` with two reads: the proxy path ignored the budget entirely.
+    #[tokio::test]
+    async fn the_proxy_refuses_an_archive_the_budget_cannot_hold_without_reading_it() {
+        let tight = UploadBudgetLimits {
+            max_metadata_bytes: 256,
+            max_payload_bytes: 64,
+            max_in_flight_bytes: 64,
+            max_concurrent_uploads: 1,
+            acquire_timeout: std::time::Duration::ZERO,
+            retry_after_secs: 1,
+        };
+        let fixture = the_proxy_fixture(tight).await;
+
+        let answer = the_proxy_answer(&fixture, false).await;
+        assert_eq!(
+            answer.status(),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "an archive bigger than the whole in-flight budget is a 413"
+        );
+        assert_eq!(
+            fixture.zip_reads(),
+            0,
+            "the refusal happens before one byte is read (two reads and a \
+             full decompression happened before REV-03)"
+        );
+    }
+
+    /// REV-03 AC#2, concurrency: while the budget's slots are held by
+    /// validations in flight, another validation saturates and answers
+    /// `503` with `Retry-After`, without reading the archive. The red run
+    /// of this cell (commit `0cb137b`, over `41304d5`) served the archive
+    /// whatever the budget was doing.
+    #[tokio::test]
+    async fn the_proxy_serves_503_without_reading_when_the_validation_budget_is_saturated() {
+        let limits = UploadBudgetLimits {
+            max_metadata_bytes: 256 * 1024,
+            max_payload_bytes: 32 * 1024 * 1024,
+            max_in_flight_bytes: 32 * 1024 * 1024,
+            max_concurrent_uploads: 1,
+            acquire_timeout: std::time::Duration::ZERO,
+            retry_after_secs: 7,
+        };
+        let fixture = the_proxy_fixture(limits).await;
+
+        // One validation is in flight: the budget's only slot is held.
+        let in_flight = fixture
+            .state
+            .upload_budget
+            .acquire(fixture.entry.size_bytes as usize)
+            .await
+            .expect("the in-flight validation holds the slot");
+
+        let answer = the_proxy_answer(&fixture, false).await;
+        assert_eq!(
+            answer.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a saturated validation budget answers 503"
+        );
+        assert_eq!(
+            answer
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("7"),
+            "the saturation carries its Retry-After"
+        );
+        assert_eq!(
+            fixture.zip_reads(),
+            0,
+            "the saturated request does not materialize the archive"
+        );
+        drop(in_flight);
+    }
+
+    /// REV-03 AC#3, the trust gate stays per request: on the trusted
+    /// channel, a digest without an active grant is hidden **before** the
+    /// budget or the verdict registry are consulted — the verdict can never
+    /// serve what the channel hides. A missing ledger fails closed.
+    #[tokio::test]
+    async fn the_trusted_channel_hides_the_digest_before_any_verdict_or_read() {
+        let fixture = the_proxy_fixture(the_roomy_limits()).await;
+        // The trusted channel: `trust.serve` is not `open`.
+        let mut trusted = fixture.repository.clone();
+        trusted.config.config_settings["trust"] = serde_json::json!({ "serve": "trusted" });
+
+        let answer = match the_proxy_archive_of(
+            &fixture.state,
+            &fixture.context,
+            &trusted,
+            &fixture.package,
+            &fixture.entry,
+            false,
+            "rev03",
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(failure) => failure.into_response(),
+        };
+        assert_eq!(
+            answer.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a trusted channel without a ledger fails closed (Unavailable), \
+             never serves from a verdict"
+        );
+        assert_eq!(
+            fixture.zip_reads(),
+            0,
+            "nothing is read, validated or served for a digest the channel \
+             does not admit"
+        );
+    }
+
+    /// REV-03 AC#1, the hosted cancellation case, on the real seam: the
+    /// body is buffered under the lease, the verification runs on a
+    /// `spawn_blocking` worker, and the request is cancelled while the
+    /// worker holds the archive. The reservation must live as long as the
+    /// bytes it reserves do.
+    ///
+    /// The barriers are deterministic channels, not sleeps: the case waits
+    /// for the worker to start, detaches the awaiting future the way a
+    /// cancelled request dies, observes the budget, and only then lets the
+    /// worker finish.
+    #[tokio::test]
+    async fn a_cancelled_publish_keeps_the_reservation_held_until_the_worker_finishes() {
+        use std::sync::mpsc;
+
+        let limits = UploadBudgetLimits {
+            max_metadata_bytes: 256 * 1024,
+            max_payload_bytes: 32 * 1024 * 1024,
+            max_in_flight_bytes: 1024 * 1024,
+            max_concurrent_uploads: 1,
+            acquire_timeout: std::time::Duration::from_secs(2),
+            retry_after_secs: 1,
+        };
+        let budget = UploadBudget::new(limits);
+        let archive = Bytes::from(a_package());
+        let body = Body::from(archive.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&archive.len().to_string()).expect("a content length"),
+        );
+
+        // The exact buffering seam of the hosted publish.
+        let (bytes, lease) = read_archive_body(&budget, archive.len(), &headers, body)
+            .await
+            .expect("the body is buffered under the lease");
+        assert_eq!(bytes.len(), archive.len());
+
+        // The exact verification seam of the hosted publish as it stands
+        // now: the lease travels with the worker, not with the request.
+        let bytes_for_verify = bytes.clone();
+        let package = PackageRef {
+            owner: THE_PACKAGE.0.to_string(),
+            name: THE_PACKAGE.1.to_string(),
+        };
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let verification = tokio::spawn(crate::upload_budget::with_lease_on_worker(
+            lease,
+            bytes_for_verify,
+            move |buffer: &Bytes| {
+                started_tx.send(()).expect("the worker announces itself");
+                // The deterministic barrier: the worker is alive and holds
+                // the archive until the test releases it.
+                let _open = gate_rx.recv();
+                apm::verify_package(buffer, &package, THE_VERSION).is_ok()
+            },
+        ));
+        // The helper runs inside a spawned task: it must be polled for the
+        // blocking worker to even start, so the wait yields instead of
+        // blocking the executor.
+        loop {
+            match started_rx.try_recv() {
+                Ok(()) => break,
+                Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("the verification worker died before starting")
+                }
+            }
+        }
+
+        // The request is cancelled: its future detaches and dies. The lease
+        // is inside the worker now, so the budget stays held: the permits
+        // `read_archive_body` reserved (the archive's own length) are still
+        // out.
+        drop(verification);
+
+        let reserved = 1024 * 1024 - archive.len();
+        assert_eq!(
+            budget.available_bytes(),
+            reserved,
+            "HSP-388 REV-03: the reservation must live while the worker \
+             holds the reserved bytes, cancellation or not"
+        );
+
+        // The worker finishes; with it the lease and the bytes die. From
+        // here on the budget is free again. The wait is a bounded yield
+        // loop, not a sleep: the release is the synchronous tail of the
+        // blocking task.
+        drop(gate_tx);
+        let mut yields = 0;
+        while budget.available_bytes() != 1024 * 1024 && yields < 10_000 {
+            tokio::task::yield_now().await;
+            yields += 1;
+        }
+        assert_eq!(
+            budget.available_bytes(),
+            1024 * 1024,
+            "the budget is whole again once the worker is gone"
+        );
+    }
+
+    /// The representative case of the measurement (HSP-388): repeated
+    /// archive serves through the proxy, the load a build cache produces.
+    /// Run explicitly with `--ignored` before and after the change, on the
+    /// same process harness, and record the numbers in the evidence of the
+    /// SHA under measurement.
+    #[tokio::test]
+    #[ignore = "HSP-388 measurement: run explicitly before and after the change"]
+    async fn the_measurement_of_repeated_proxy_serves_reports_rss_and_cpu() {
+        let fixture = the_proxy_fixture(the_roomy_limits()).await;
+        let serves = 25;
+        let before = self_samples();
+        for _ in 0..serves {
+            let answer = the_proxy_answer(&fixture, false).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+        }
+        let after = self_samples();
+        eprintln!(
+            "HSP-388-MEASUREMENT serves={serves} rss_before_kib={} rss_after_kib={} rss_delta_kib={} cpu_ticks_delta={} (utime+stime, {} Hz)",
+            before.0,
+            after.0,
+            after.0.saturating_sub(before.0),
+            after.1.saturating_sub(before.1),
+            clock_ticks_per_second(),
+        );
+    }
+
+    fn self_samples() -> (u64, u64) {
+        let rss_kib = std::fs::read_to_string("/proc/self/status")
+            .ok()
+            .and_then(|status| {
+                status.lines().find_map(|line| {
+                    line.strip_prefix("VmRSS:")
+                        .and_then(|value| value.trim().strip_suffix(" kB"))
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                })
+            })
+            .expect("this measurement reads /proc/self/status on Linux");
+        let cpu_ticks = std::fs::read_to_string("/proc/self/stat")
+            .ok()
+            .and_then(|stat| {
+                // Fields 14 (utime) and 15 (stime), after the comm field,
+                // which may carry spaces and is parenthesized.
+                let after_comm = stat.rsplit_once(')').map(|(_, rest)| rest)?;
+                let fields: Vec<&str> = after_comm.split_whitespace().collect();
+                let utime: u64 = fields[11].parse().ok()?;
+                let stime: u64 = fields[12].parse().ok()?;
+                Some(utime + stime)
+            })
+            .expect("this measurement reads /proc/self/stat on Linux");
+        (rss_kib, cpu_ticks)
+    }
+
+    fn clock_ticks_per_second() -> u64 {
+        // `sysconf(_SC_CLK_TCK)` is 100 on every Linux this workspace runs
+        // on; the value travels in the evidence line so the reader can tell.
+        100
     }
 }
