@@ -129,8 +129,6 @@ mcpServers:
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
-          text/plain:
-            schema: { type: string }
       '401':
         description: La petición no lleva credencial.
         content:

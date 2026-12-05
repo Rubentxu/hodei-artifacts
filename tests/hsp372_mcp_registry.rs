@@ -4846,7 +4846,12 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             // it, and the refusal is a `400` of the dialect.
             the_answer(
                 app,
-                request("GET", "/v0.1/servers?cursor=a&cursor=b", Some("alice"), None),
+                request(
+                    "GET",
+                    "/v0.1/servers?cursor=a&cursor=b",
+                    Some("alice"),
+                    None,
+                ),
             )
             .await
         }
@@ -5161,9 +5166,9 @@ async fn the_contract_declares_exactly_the_failures_that_the_code_serves() {
     let declared = the_declared_answers();
     let catalogue = the_catalogue_answers();
     for (operation, answers) in &catalogue {
-        let answers_of_the_contract = declared.get(operation).unwrap_or_else(|| {
-            panic!("the operation {operation} is not declared in the contract")
-        });
+        let answers_of_the_contract = declared
+            .get(operation)
+            .unwrap_or_else(|| panic!("the operation {operation} is not declared in the contract"));
         the_same_answers(operation, answers_of_the_contract, answers);
     }
     for (operation, answers) in &declared {
