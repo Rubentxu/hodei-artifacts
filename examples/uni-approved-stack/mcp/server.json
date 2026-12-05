@@ -1,0 +1,16 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "acme/weather",
+  "description": "MCP server acme/weather, published in this registry.",
+  "version": "1.0.0",
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "{{ env.HODEI_BASE_URL }}/npm/npm-hosted",
+      "identifier": "weather-mcp",
+      "version": "1.0.0",
+      "fileSha256": "4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c",
+      "transport": { "type": "stdio" }
+    }
+  ]
+}

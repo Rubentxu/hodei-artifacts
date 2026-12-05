@@ -1,0 +1,10 @@
+# The tool of the example, installed by `mise` from Hodei.
+#
+# The address of the deployment is not in this file: it is the
+# environment variable `HODEI_BASE_URL`, so the same file works in
+# every deployment, and the credential never travels here.
+#
+# The checksum is the pin: the bytes the deployment serves are the
+# bytes this file names, and `mise` refuses the ones that are not.
+[tools]
+"http:hodei-hello" = { version = "1.0.0", url = "{{ env.HODEI_BASE_URL }}/repository/releases/mise/hodei-hello/{{ version }}/hodei-hello-{{ version }}-{{ os() }}-{{ arch() }}.tar.gz", checksum = "sha256:ab76b64428f39953079904cd8b4a8abbd4db55a82ddca8438857a8ae7cb443bf", version_list_url = "{{ env.HODEI_BASE_URL }}/repository/releases/mise/hodei-hello/versions.txt" }

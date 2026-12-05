@@ -1,0 +1,46 @@
+# The lockfile of the example: what the client resolved and what it
+# verified.
+#
+# `resolved_hash` is the digest of the archive the registry served, and
+# the client checks the served bytes against it: an archive that is not
+# the one this lock names is not installed. The address of the archive is
+# the one of the deployment and not a pin; the client resolves it again
+# from the registry it is configured with.
+lockfile_version: '4'
+apm_version: 0.39.2
+manifest_targets: []
+dependencies:
+- repo_url: acme/web-skills
+  name: acme/web-skills
+  host: github.com
+  resolved_ref: 1.0.0
+  version: 1.0.0
+  package_type: apm_package
+  deployed_files:
+  - .agents/skills/hello
+  - .agents/skills/hello/SKILL.md
+  deployed_file_hashes:
+    .agents/skills/hello/SKILL.md: sha256:ef1666f6143f827e28ff4f94c3239c6d4f9f57636be1a1292867c8f6d12935f3
+  source: registry
+  content_hash: sha256:3d8cd7c60b09023d002fa9608c204ccbe5e9dd212b0385249182d8fd3df42a28
+  resolved_url: "{{ env.HODEI_BASE_URL }}/apm/skills/v1/packages/acme/web-skills/versions/1.0.0/download"
+  resolved_hash: sha256:5d021b46eff9c4053fca7b17a6d89626efbb2ced4076ec25641db365df30c481
+deployments:
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/hello
+  runtime: null
+  scope: project
+  owners:
+  - acme/web-skills
+  active_owner: acme/web-skills
+  content_hash: null
+- kind: project-relative
+  target: agent-skills
+  value: .agents/skills/hello/SKILL.md
+  runtime: null
+  scope: project
+  owners:
+  - acme/web-skills
+  active_owner: acme/web-skills
+  content_hash: sha256:ef1666f6143f827e28ff4f94c3239c6d4f9f57636be1a1292867c8f6d12935f3

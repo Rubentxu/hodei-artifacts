@@ -1,0 +1,12 @@
+# The lockfile of the example: the version and the checksum of the tool.
+#
+# The lock is the pin that survives the deployment: the checksum is the
+# digest of the release, and `mise install --locked` refuses any other
+# bytes.
+[[tools."http:hodei-hello"]]
+version = "1.0.0"
+backend = "http:hodei-hello"
+
+[tools."http:hodei-hello"."platforms.linux-x64"]
+checksum = "sha256:ab76b64428f39953079904cd8b4a8abbd4db55a82ddca8438857a8ae7cb443bf"
+url = "{{ env.HODEI_BASE_URL }}/repository/releases/mise/hodei-hello/1.0.0/hodei-hello-1.0.0-linux-x64.tar.gz"
