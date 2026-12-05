@@ -207,6 +207,7 @@ DeploymentCapabilities:
     - signed_urls
     - trusted_publishers
     - investigations
+    - mcp_registry
   properties:
     repository_creation: { $ref: './console.yaml#/DeploymentFeatureCapability' }
     catalog_search: { $ref: './console.yaml#/DeploymentFeatureCapability' }
@@ -218,6 +219,53 @@ DeploymentCapabilities:
     signed_urls: { $ref: './console.yaml#/DeploymentFeatureCapability' }
     trusted_publishers: { $ref: './console.yaml#/DeploymentFeatureCapability' }
     investigations: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+    mcp_registry: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+
+ProfileCapability:
+  type: object
+  description: >
+    Un perfil del despliegue: una capacidad que no es un formato físico,
+    sino algo que el despliegue publica **sobre** los formatos. El
+    subregistro de descriptores MCP es uno de ellos.
+  required: [name, kind, dialect, served, accreditation, accredited_with_native_client, requires, note]
+  properties:
+    name:
+      type: string
+      description: El nombre del perfil.
+      example: 'mcp-descriptor-registry'
+    kind:
+      type: string
+      description: Qué es el perfil.
+      example: 'descriptor_registry'
+    dialect:
+      type: string
+      description: El dialecto que habla el perfil.
+      example: 'mcp-registry-v0.1'
+    served:
+      type: boolean
+      description: Si este despliegue sirve el perfil.
+    accreditation:
+      type: string
+      description: Nivel de acreditación de conformidad del perfil.
+      enum: [native_client, protocol_only, not_supported]
+    accredited_with_native_client:
+      type: boolean
+      description: Si existe al menos una suite de conformidad con cliente nativo real.
+    requires:
+      type: array
+      description: >
+        Capacidades de despliegue de las que depende el perfil. Son las
+        mismas que deciden su `served`: un `requires` que dijera una cosa
+        y un `served` que decidiera con otra sería un contrato que
+        miente sobre sí mismo.
+      items:
+        type: string
+    unavailable_reason:
+      type: string
+      description: Motivo explícito cuando el perfil no está disponible en este despliegue.
+    note:
+      type: string
+      description: Qué hace el perfil y qué no.
 
 Capabilities:
   type: object
@@ -234,6 +282,13 @@ Capabilities:
         servidos (`helm`, `hf`), con su estado explícito declarable, servido y
         de acreditación.
       items: { $ref: './console.yaml#/FormatCapability' }
+    profiles:
+      type: array
+      description: >
+        Los perfiles del despliegue: las capacidades que no son formatos
+        físicos. Van aparte de la matriz de formatos, porque un perfil no
+        es un repositorio que se pueda crear.
+      items: { $ref: './console.yaml#/ProfileCapability' }
     deployment: { $ref: './console.yaml#/DeploymentCapabilities' }
     public_base_url:
       type: string

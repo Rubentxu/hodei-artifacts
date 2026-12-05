@@ -27,6 +27,7 @@ pub mod hf;
 pub mod iam;
 pub mod investigation;
 pub(crate) mod maven;
+pub mod mcp;
 pub mod migration;
 pub mod mirror_metadata;
 pub mod npm;

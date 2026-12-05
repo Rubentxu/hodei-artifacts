@@ -92,6 +92,12 @@ pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
         Router::new()
     };
 
+    // The MCP descriptor registry: the read dialect of the contract v0.1.
+    // It is a surface of its own, like the raw content and the OCI
+    // distribution ones: a client that talks to the registry of the
+    // descriptors does not talk to the API of the administration.
+    let mcp = mcp_routes(app_state.clone());
+
     // The health surface. The three endpoints answer three different
     // questions: `/health` is the legacy check, `/health/live` says that
     // the process lives and `/health/ready` says that the deployment can
@@ -121,6 +127,8 @@ pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
         .merge(raw)
         // The packslip surface, with the lists of the profile.
         .merge(packslip)
+        // The read surface of the MCP descriptor registry.
+        .merge(mcp)
         // The OCI distribution pull surface.
         .merge(oci)
         // Swagger UI - serve at /swagger-ui
@@ -207,13 +215,23 @@ async fn admin_gate(
         .path()
         .trim_start_matches("/api/v1/")
         .trim_start_matches('/');
+    // Route parameters are untrusted data and may contain escapes that are
+    // not valid HRN path material. Keep the existing concrete resource names
+    // for established routes, but authorize MCP publication by its static
+    // route identity so a server name/version cannot influence the HRN.
+    let route = match req
+        .extensions()
+        .get::<axum::extract::MatchedPath>()
+        .map(|matched| matched.as_str())
+    {
+        Some("/api/v1/mcp/servers/{name}/versions/{version}") => {
+            "mcp-servers-name-versions-version".to_string()
+        }
+        _ if path.is_empty() => "surface".to_string(),
+        _ => path.replace('/', "-"),
+    };
     // Include the HTTP method so a policy cannot grant "list" and silently
     // grant "create" on the same path.
-    let route = if path.is_empty() {
-        "surface".to_string()
-    } else {
-        path.replace('/', "-")
-    };
     let resource_path = format!("{}-{route}", req.method().as_str().to_ascii_lowercase());
     let resource = Hrn::with_region(
         "hodei".to_string(),
@@ -230,11 +248,21 @@ async fn admin_gate(
         {
             Ok(outcome) => outcome,
             Err(_) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "authorization unavailable",
-                )
-                    .into_response();
+                // The status and the type of content are the ones the
+                // catalogue of the failure modes of the MCP surface names:
+                // the gate and the catalogue share the constant, so the
+                // answer of the code and the description of it cannot
+                // stop agreeing.
+                let status = StatusCode::from_u16(crate::handlers::mcp::ADMIN_GATE_UNAVAILABLE)
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let mut response = (status, "authorization unavailable").into_response();
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static(
+                        crate::handlers::mcp::ADMIN_GATE_UNAVAILABLE_FORM,
+                    ),
+                );
+                return response;
             }
         };
     let context_for_next = context;
@@ -402,6 +430,16 @@ fn admin_v1_routes(app_state: AppState) -> Router {
             post(crate::handlers::playground::playground_evaluate),
         )
         .merge(policy_studio_routes())
+        // The publication of a descriptor of the MCP registry (HSP-372).
+        // It is administrative: the gate above asks Cedar for the
+        // `access_admin_api` permission, and the publication itself
+        // checks the name, the version, the namespace and the packages of
+        // the document. There is no identity of the public registry here:
+        // the namespace of an account belongs to that account.
+        .route(
+            "/mcp/servers/{name}/versions/{version}",
+            put(crate::handlers::mcp::publish),
+        )
         // TODO: Add more routes as needed
         // .route("/users", post(crate::handlers::users::create_user))
         // .route("/users/:id", get(crate::handlers::users::get_user))
@@ -703,6 +741,31 @@ fn raw_routes(app_state: AppState) -> Router {
         .with_state(app_state)
 }
 
+/// The routes of the MCP descriptor registry.
+///
+/// The paths are the ones of the contract v0.1, so that a client written
+/// for the contract finds here what it expects: the listing, the versions
+/// of a server, one version of a server and the validation of a document.
+///
+/// The name of a server arrives percent-encoded (`io.github.user%2Fweather`)
+/// and it is the handler that reads it as a name and not as a path.
+fn mcp_routes(app_state: AppState) -> Router {
+    Router::new()
+        .route("/v0.1/ping", get(crate::handlers::mcp::ping))
+        .route("/v0.1/version", get(crate::handlers::mcp::version))
+        .route("/v0.1/servers", get(crate::handlers::mcp::list_servers))
+        .route(
+            "/v0.1/servers/{name}/versions",
+            get(crate::handlers::mcp::list_versions),
+        )
+        .route(
+            "/v0.1/servers/{name}/versions/{version}",
+            get(crate::handlers::mcp::get_version),
+        )
+        .route("/v0.1/validate", post(crate::handlers::mcp::validate))
+        .with_state(app_state)
+}
+
 /// Repository routes have their own credential/authorization gate; they are
 /// deliberately not behind `admin_api_enabled`.
 fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Router {
@@ -741,6 +804,14 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         // refuses without saying what it holds is a mystery, not a
         // contract. Only the caller's own ledger is readable.
         .route("/account/usage", get(crate::handlers::quota::get_usage))
+        // The Hodei view of a descriptor of the MCP registry (HSP-372):
+        // the document, its digest and the verdict of the registry about
+        // the packages it points at. The dialect of the contract lives in
+        // its own surface; this one says what this deployment hosts.
+        .route(
+            "/mcp/servers/{name}/versions/{version}",
+            get(crate::handlers::mcp::describe),
+        )
         // The search of the catalog and the detail of a package. They
         // answer with the account of the verified principal and with the
         // repositories that principal can read, and not one byte more.

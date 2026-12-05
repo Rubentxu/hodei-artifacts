@@ -28,6 +28,7 @@ CreateCatalogRepositoryRequest: { $ref: './console.yaml#/CreateCatalogRepository
 ModeCapability: { $ref: './console.yaml#/ModeCapability' }
 FormatCapability: { $ref: './console.yaml#/FormatCapability' }
 DeploymentFeatureCapability: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+ProfileCapability: { $ref: './console.yaml#/ProfileCapability' }
 DeploymentCapabilities: { $ref: './console.yaml#/DeploymentCapabilities' }
 Capabilities: { $ref: './console.yaml#/Capabilities' }
 CatalogDigest: { $ref: './console.yaml#/CatalogDigest' }
@@ -57,3 +58,18 @@ InvestigationError: { $ref: './investigation.yaml#/InvestigationError' }
 FreshnessRequest: { $ref: './investigation.yaml#/FreshnessRequest' }
 FreshnessResponse: { $ref: './investigation.yaml#/FreshnessResponse' }
 InvestigationChangedReference: { $ref: './investigation.yaml#/InvestigationChangedReference' }
+McpServerList: { $ref: './mcp.yaml#/McpServerList' }
+McpServerDetail: { $ref: './mcp.yaml#/McpServerDetail' }
+McpDescriptor: { $ref: './mcp.yaml#/McpDescriptor' }
+McpPackage: { $ref: './mcp.yaml#/McpPackage' }
+McpRemote: { $ref: './mcp.yaml#/McpRemote' }
+McpValidationResult: { $ref: './mcp.yaml#/McpValidationResult' }
+McpValidationIssue: { $ref: './mcp.yaml#/McpValidationIssue' }
+McpPing: { $ref: './mcp.yaml#/McpPing' }
+McpVersion: { $ref: './mcp.yaml#/McpVersion' }
+McpPublicationRequest: { $ref: './mcp.yaml#/McpPublicationRequest' }
+McpPublishedDescriptor: { $ref: './mcp.yaml#/McpPublishedDescriptor' }
+McpResolution: { $ref: './mcp.yaml#/McpResolution' }
+McpPackageResolution: { $ref: './mcp.yaml#/McpPackageResolution' }
+McpRemoteResolution: { $ref: './mcp.yaml#/McpRemoteResolution' }
+McpProblem: { $ref: './mcp.yaml#/McpProblem' }

@@ -201,6 +201,8 @@ pipeline {
                                     // verdad del backend (los formatos declarados, las celdas
                                     // que el release no sirve y la acreditacion).
                                     "--test hsp385_console_fixture",
+                                    // HSP-372: subregistro MCP probado en memoria, sin Dgraph ni servicios externos.
+                                    "--test hsp372_mcp_registry",
                                 ).joinToString(" "),
                             )
                         )
@@ -557,6 +559,9 @@ pipeline {
                         "--test hsp110_maven_cli",
                         "--test hsp110_maven_remote_e2e",
                         "--test hsp111_npm_cli",
+                        // HSP-372: el consumidor real del subregistro MCP (node + npm
+                        // contra el binario real y Dgraph real).
+                        "--test hsp372_mcp_consumer_it",
                         "--test hsp112_pypi_e2e",
                         "--test hsp143_npm_namespaces_cli",
                         "--test hsp123_migration_e2e",

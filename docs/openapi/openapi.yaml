@@ -80,6 +80,11 @@ tags:
       La investigación de un artefacto: una lectura que explica lo que el
       servicio sabe de él, con las citas de cada afirmación y el manifiesto
       de lo que se leyó.
+  - name: mcp
+    description: >
+      El subregistro privado de descriptores MCP: el dialecto de lectura
+      del contrato MCP Registry v0.1. Hodei descubre descriptores; no
+      ejecuta servidores MCP ni guarda credenciales.
 
 paths:
   $ref: ./paths/index.yaml

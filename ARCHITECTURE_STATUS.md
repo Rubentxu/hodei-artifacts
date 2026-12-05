@@ -93,6 +93,8 @@ de git por si una idea se promueve.
 | Consola del catálogo: repositorios, búsqueda, detalle con pestañas de resumen, evidencias, confianza y relaciones, promoción y retirada | `frontend/src/features/console/` | `frontend/src/features/console/__tests__/`, `frontend/tests/e2e/` · `uat/UAT-OPERATIONS.md` |
 | Investigación de un artefacto: informe con citas, cobertura y manifiesto de lecturas | `POST /api/v1/investigations` | `tests/hsp88_investigation_query.rs`, `crates/hodei-investigator/tests/deterministic_contract.rs` |
 | Frescura de un informe entregado: vigente, obsoleto o no se sabe | `POST /api/v1/investigations/freshness` | `tests/hsp89_investigation_freshness.rs`, `crates/hodei-investigator/tests/freshness_contract.rs`, `crates/hodei-investigator-storage/tests/freshness_storage.rs` |
+| Subregistro de descriptores MCP: lectura del contrato v0.1 (listado, versiones, detalle y validación) | `GET /v0.1/servers*`, `POST /v0.1/validate` | `tests/hsp372_mcp_registry.rs` |
+| Subregistro de descriptores MCP: publicación administrativa y resolución de los paquetes que el descriptor apunta | `PUT|GET /api/v1/mcp/servers/{name}/versions/{version}` | `tests/hsp372_mcp_registry.rs`, `tests/hsp372_mcp_consumer_it.rs` · `docs/community/mcp-registry.md` |
 
 ### 3.2 Experimentales
 

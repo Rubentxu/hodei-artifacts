@@ -18,6 +18,9 @@ serde_json = { workspace = true }
 serde_yaml = "0.9"
 thiserror = { workspace = true }
 url = { workspace = true }
+# El `server.json` del MCP Registry se valida contra el schema fijo del
+# contrato, y sus patrones son expresiones regulares.
+regex = { workspace = true }
 # El nuspec viaja comprimido dentro del nupkg: aqui si hacen falta los
 # codecs, a diferencia de los fixtures stored del workspace.
 zip = { version = "3.0.0", default-features = false, features = ["deflate"] }

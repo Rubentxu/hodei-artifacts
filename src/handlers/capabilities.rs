@@ -84,6 +84,60 @@ impl DeploymentFeatureCapability {
     }
 }
 
+/// One **profile** of the deployment.
+///
+/// A profile is a capability that is not a physical format: the
+/// descriptor registry of MCP publishes documents about other formats and
+/// it is served apart from them. It is declared here, in its own list,
+/// so that a client that offers what can be created does not offer a
+/// repository of a format that does not exist.
+#[derive(Debug, serde::Serialize)]
+pub struct ProfileCapability {
+    /// The name of the profile.
+    pub name: &'static str,
+    /// What the profile is.
+    pub kind: &'static str,
+    /// The dialect the profile speaks.
+    pub dialect: &'static str,
+    /// Whether this deployment serves the profile.
+    pub served: bool,
+    /// Conformance accreditation level (`native_client`, `protocol_only`,
+    /// `not_supported`).
+    pub accreditation: &'static str,
+    /// Explicit flag indicating accreditation with a real native CLI
+    /// client.
+    pub accredited_with_native_client: bool,
+    /// Deployment capability keys the profile requires.
+    pub requires: Vec<&'static str>,
+    /// Why the profile is not served, when it is not.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<&'static str>,
+    /// What the profile does and what it does not do.
+    pub note: &'static str,
+}
+
+/// The profiles of the deployment, apart from the physical formats.
+fn deployment_profiles(wiring: DeploymentWiring) -> Vec<ProfileCapability> {
+    let profile = hodei_catalog::mcp::PROFILE;
+    let unavailable_reason =
+        (!wiring.catalog_writer || !wiring.catalog_reader || !wiring.content_store)
+            .then_some("the MCP descriptor registry is not configured in this deployment");
+    vec![ProfileCapability {
+        name: profile.name,
+        kind: profile.kind,
+        dialect: profile.dialect,
+        served: unavailable_reason.is_none(),
+        accreditation: profile.accreditation.wire_str(),
+        accredited_with_native_client: profile.accreditation.is_native_client_accredited(),
+        // The same capabilities that decide `served`: a `requires` that
+        // says one thing and a `served` that decides with another is a
+        // contract that lies about itself.
+        requires: vec!["catalog_writer", "catalog_reader", "content_store"],
+        unavailable_reason,
+        note: profile.note,
+    }]
+}
+
 /// Deployment-level features that affect repository creation or user-facing workflows.
 #[derive(Debug, serde::Serialize)]
 pub struct DeploymentCapabilities {
@@ -108,6 +162,9 @@ pub struct DeploymentCapabilities {
     pub trusted_publishers: DeploymentFeatureCapability,
     /// Whether artifact investigations are configured.
     pub investigations: DeploymentFeatureCapability,
+    /// Whether the MCP descriptor registry is wired (`catalog_writer` +
+    /// `catalog_reader` + `content_store`).
+    pub mcp_registry: DeploymentFeatureCapability,
 }
 
 /// Operational status of one `(format, mode)` cell in this deployment.
@@ -355,6 +412,9 @@ pub struct Capabilities {
     /// declared-only formats such as `helm` and `hf` with `declarable: false`,
     /// `served: false`, and `accreditation: "not_supported"`).
     pub declared_formats: Vec<FormatCapability>,
+    /// The profiles of the deployment: the capabilities that are not
+    /// physical formats.
+    pub profiles: Vec<ProfileCapability>,
     /// Deployment-level capabilities wired in this instance.
     pub deployment: DeploymentCapabilities,
     /// The canonical public base URL declared by the deployment, when configured.
@@ -367,6 +427,7 @@ pub struct Capabilities {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DeploymentWiring {
     pub catalog_writer: bool,
+    pub catalog_reader: bool,
     pub catalog_search: bool,
     pub proxy_plane: bool,
     pub apt_snapshot_store: bool,
@@ -376,12 +437,14 @@ pub(crate) struct DeploymentWiring {
     pub signed_urls: bool,
     pub publishers: bool,
     pub investigation: bool,
+    pub content_store: bool,
 }
 
 impl DeploymentWiring {
     pub(crate) fn from_state(state: &AppState) -> Self {
         Self {
             catalog_writer: state.catalog_writer.is_some(),
+            catalog_reader: state.catalog_reader.is_some(),
             catalog_search: state.catalog_search.is_some(),
             proxy_plane: state.proxy_plane.is_some(),
             apt_snapshot_store: state.apt_snapshot_store.is_some(),
@@ -391,6 +454,7 @@ impl DeploymentWiring {
             signed_urls: state.signed_urls.is_configured(),
             publishers: state.publishers.is_some(),
             investigation: state.investigation.is_some(),
+            content_store: state.content_store.is_some(),
         }
     }
 }
@@ -574,6 +638,10 @@ fn deployment_capabilities(wiring: DeploymentWiring) -> DeploymentCapabilities {
             wiring.investigation,
             "artifact investigations are not configured in this deployment",
         ),
+        mcp_registry: DeploymentFeatureCapability::from_flag(
+            wiring.catalog_writer && wiring.catalog_reader && wiring.content_store,
+            "the MCP descriptor registry is not configured in this deployment",
+        ),
     }
 }
 
@@ -635,6 +703,7 @@ pub(crate) fn capabilities_for_wiring(
     Capabilities {
         formats,
         declared_formats,
+        profiles: deployment_profiles(wiring),
         deployment: deployment_capabilities(wiring),
         public_base_url,
     }
@@ -680,6 +749,7 @@ mod tests {
     fn full_wiring() -> DeploymentWiring {
         DeploymentWiring {
             catalog_writer: true,
+            catalog_reader: true,
             catalog_search: true,
             proxy_plane: true,
             apt_snapshot_store: true,
@@ -689,6 +759,68 @@ mod tests {
             signed_urls: true,
             publishers: true,
             investigation: true,
+            content_store: true,
+        }
+    }
+
+    /// The `requires` of a profile and the `served` of that profile have
+    /// to look at the same capabilities.
+    ///
+    /// A `requires` that says one thing and a `served` that decides with
+    /// another is a contract that lies about itself: a client that reads
+    /// the `requires` to know what a deployment needs would not know
+    /// what it is missing.
+    #[test]
+    fn the_requires_of_a_profile_are_the_capabilities_that_decide_that_it_is_served() {
+        let caps = capabilities_for_wiring(full_wiring(), None, None);
+        let profile = caps
+            .profiles
+            .iter()
+            .find(|profile| profile.name == "mcp-descriptor-registry")
+            .expect("the profile of the descriptor registry");
+        assert!(profile.served);
+        assert_eq!(
+            profile.requires,
+            vec!["catalog_writer", "catalog_reader", "content_store"],
+            "the requires are the capabilities that the served looks at"
+        );
+        assert!(caps.deployment.mcp_registry.available);
+
+        // Without one of them the profile is not served, and the
+        // deployment says the same thing.
+        for missing in ["catalog_writer", "catalog_reader", "content_store"] {
+            let wiring = DeploymentWiring {
+                catalog_writer: missing != "catalog_writer",
+                catalog_reader: missing != "catalog_reader",
+                catalog_search: true,
+                proxy_plane: true,
+                apt_snapshot_store: true,
+                rpm_snapshot_store: true,
+                trust_ledger: true,
+                trust_plane: true,
+                signed_urls: true,
+                publishers: true,
+                investigation: true,
+                content_store: missing != "content_store",
+            };
+            let caps = capabilities_for_wiring(wiring, None, None);
+            let profile = caps
+                .profiles
+                .iter()
+                .find(|profile| profile.name == "mcp-descriptor-registry")
+                .expect("the profile of the descriptor registry");
+            assert!(
+                !profile.served,
+                "without {missing} the profile is not served"
+            );
+            assert!(
+                !caps.deployment.mcp_registry.available,
+                "without {missing} the deployment does not serve the registry"
+            );
+            assert!(
+                profile.unavailable_reason.is_some(),
+                "without {missing} the profile says why"
+            );
         }
     }
 
