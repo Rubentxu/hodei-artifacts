@@ -1,0 +1,916 @@
+//! The mirror of an upstream MCP registry (HSP-380).
+//!
+//! A **mirror** is not a proxy of a session and not a cache of binaries: it
+//! is a **copy of the descriptors** that an upstream registry publishes, with
+//! the provenance of every copy and a revision that decides whether the copy
+//! is served.
+//!
+//! # What it is
+//!
+//! The mirror reads the **reading** dialect of an upstream MCP registry
+//! (the one measured in `docs/community/mcp-registry-upstream.md`), page by
+//! page, and stores what it reads in the catalog of the account:
+//!
+//! - the **document** of the manufacturer, **verbatim**: the mirror does not
+//!   rewrite it, does not re-sign it and does not compose one of its own.
+//!   The digest that identifies the copy is the digest of the
+//!   manufacturer's document;
+//! - the **record**: the provenance (which upstream, which status, when it
+//!   was read), the **revision** (who approved it, and whether the approval
+//!   was revoked) and the state of its packages.
+//!
+//! # What it is not
+//!
+//! - It is **not** a proxy of a session: no MCP session is proxied, and no
+//!   server is ever run.
+//! - It does **not** download remotes: a mirrored descriptor never triggers
+//!   a download.
+//! - It does **not** execute any instruction that comes with a descriptor.
+//! - It does **not** let the addresses of a descriptor decide where the
+//!   service goes: the destination is the **configured** upstream, and that
+//!   destination is judged by the egress policy of the deployment.
+//!
+//! # Synchronization
+//!
+//! The synchronization is **paginated**, **idempotent** and **resumable**:
+//!
+//! - it is paginated because the upstream paginates, and its cursor is
+//!   **opaque**: it is stored and re-sent, never built;
+//! - it is idempotent because reading the same page again produces the same
+//!   state: a document that is already there with the same digest is not
+//!   written again;
+//! - it is resumable because the state keeps the **cursor** and the
+//!   **watermark** (`updated_since`), and a run that stops at its page limit
+//!   leaves both where they were, so that the next run asks the upstream
+//!   exactly the same thing and continues where this one stopped.
+//!
+//! The watermark is the `updated_since` that the upstream filters with, and
+//! it only moves when a run **completes**: a run that is cut short keeps the
+//! old watermark and the cursor, because the upstream's `updated_since`
+//! implies `include_deleted` and that is what makes a retirement visible
+//! instead of lost.
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use super::{ServerName, version_is_sane};
+
+/// The key of the catalog repository that holds the mirror of an account.
+///
+/// The descriptors of the mirror live in a repository of the account, so
+/// that the catalog, the audit trail and the garbage collector know about
+/// them without knowing about MCP. It is a repository of the `raw` format:
+/// a mirrored document is a document at a path.
+pub const MIRROR_REPOSITORY_KEY: &str = "mcp-mirror";
+
+/// The default number of records a page of the upstream brings.
+pub const DEFAULT_PAGE_LIMIT: usize = 30;
+
+/// The maximum number of records a page of the upstream brings.
+///
+/// It is the same ceiling that the private registry puts on its own listing:
+/// a page that brings more than a hundred records is not a page a client
+/// can hold.
+pub const MAX_PAGE_LIMIT: usize = 100;
+
+/// The default number of pages one run of the synchronization reads.
+pub const DEFAULT_MAX_PAGES: usize = 10;
+
+/// The maximum number of pages one run of the synchronization reads.
+pub const MAX_PAGES_CEILING: usize = 1_000;
+
+/// The default validity of a synced descriptor, in seconds.
+pub const DEFAULT_TTL_SECS: u64 = 3_600;
+
+/// The maximum validity of a synced descriptor, in seconds.
+pub const MAX_TTL_SECS: u64 = 86_400;
+
+/// The key of the `_meta` of the upstream that carries the state of a record.
+pub const REGISTRY_META: &str = "io.modelcontextprotocol.registry/official";
+
+// ---------------------------------------------------------------------------
+// The state of a descriptor in the upstream
+// ---------------------------------------------------------------------------
+
+/// The state of a descriptor in the upstream.
+///
+/// The upstream declares three: `active` (visible), `deprecated` (visible,
+/// with a warning) and `deleted` (hidden from the listings by default).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UpstreamStatus {
+    /// The descriptor is published and visible.
+    Active,
+    /// The descriptor is published but deprecated: it is still visible, with
+    /// a warning.
+    Deprecated,
+    /// The descriptor is retired: the upstream hides it from its listings.
+    Deleted,
+}
+
+impl UpstreamStatus {
+    /// The status, if the upstream declares one of the three.
+    ///
+    /// A status that is not one of the three is **not** read as `active`:
+    /// an unreadable state fails on the closed side, because a descriptor
+    /// whose state nobody can read is not a descriptor that may be served.
+    pub fn parse(text: &str) -> Option<Self> {
+        match text {
+            "active" => Some(Self::Active),
+            "deprecated" => Some(Self::Deprecated),
+            "deleted" => Some(Self::Deleted),
+            _ => None,
+        }
+    }
+
+    /// The status, as it goes on the wire.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Deprecated => "deprecated",
+            Self::Deleted => "deleted",
+        }
+    }
+
+    /// Whether the descriptor is in the listings of the upstream by default.
+    pub fn is_listed(&self) -> bool {
+        !matches!(self, Self::Deleted)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The revision of a synced descriptor
+// ---------------------------------------------------------------------------
+
+/// The revision of a synced descriptor: who approved it, and whether the
+/// approval was revoked.
+///
+/// A descriptor that is synchronized is **pending**: the synchronization
+/// publishes nothing that a client can see. The approval is a separate,
+/// deliberate act, and its revocation is a separate act too.
+///
+/// The rules are the ones of the trust grants ([`crate::trust`]): an
+/// approval that is revoked does not come back by repeating itself, and
+/// approving again is a **new decision** of a new actor.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum Approval {
+    /// Nobody has approved it yet.
+    #[default]
+    Pending,
+    /// Somebody approved it.
+    Approved {
+        /// Who approved it.
+        by: String,
+        /// When.
+        at: DateTime<Utc>,
+    },
+    /// The approval was revoked.
+    Revoked {
+        /// Who revoked it.
+        by: String,
+        /// When.
+        at: DateTime<Utc>,
+        /// Why, if they said so.
+        reason: Option<String>,
+    },
+}
+
+impl Approval {
+    /// Whether the descriptor is approved and the approval stands.
+    pub fn is_approved(&self) -> bool {
+        matches!(self, Self::Approved { .. })
+    }
+
+    /// Approves the descriptor.
+    ///
+    /// Approving an approved descriptor does not change it: the approval
+    /// that stands is the first one, and repeating the act is not a new
+    /// decision. Approving a revoked descriptor **is** a new decision, and
+    /// it says who took it and when.
+    pub fn approve(&mut self, by: &str, at: DateTime<Utc>) {
+        if self.is_approved() {
+            return;
+        }
+        *self = Self::Approved {
+            by: by.to_string(),
+            at,
+        };
+    }
+
+    /// Revokes the approval.
+    ///
+    /// Revoking what is not approved is not a contradiction: it says that
+    /// nobody may serve it, which is what the caller wanted.
+    pub fn revoke(&mut self, by: &str, at: DateTime<Utc>, reason: Option<&str>) {
+        *self = Self::Revoked {
+            by: by.to_string(),
+            at,
+            reason: reason.map(str::to_string),
+        };
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The state of the packages of a synced descriptor
+// ---------------------------------------------------------------------------
+
+/// What this deployment can do with a package of a mirrored descriptor.
+///
+/// The distinction that matters is between a **catalog of descriptors** and
+/// a **cache of binaries**: a mirrored descriptor is not a downloaded
+/// package, and the state of the package says so explicitly.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PackageState {
+    /// The package is **hosted** by this deployment.
+    Hosted {
+        /// The repository of the account that holds it.
+        repository: String,
+        /// The digest of the artifact in the catalog.
+        digest: String,
+    },
+    /// The package can be fetched through the **mirror** of this deployment
+    /// for that ecosystem.
+    ///
+    /// The mirror is a repository of the account in `proxy` mode: the
+    /// deployment resolves it against the upstream of that repository, with
+    /// its own egress policy. Nothing is downloaded by the synchronization.
+    Mirrorable {
+        /// The repository of the account that mirrors that ecosystem.
+        repository: String,
+        /// The format of the repository.
+        format: String,
+        /// The path of the package in that surface, when it can be computed
+        /// without asking the upstream.
+        path: Option<String>,
+    },
+    /// The package is a reference to a registry that is **not** this one, and
+    /// this deployment neither hosts it nor mirrors it.
+    ///
+    /// Nothing is downloaded: the mirror does not fetch packages on its own.
+    NotVendored,
+    /// The package would be fetched through the mirror of this deployment,
+    /// but the deployment **cannot reach the upstream now**.
+    ///
+    /// It is the honest state of a deployment that is offline: the
+    /// descriptor is there, and the bytes are not.
+    NotReadyOffline,
+}
+
+/// A package of a mirrored descriptor, and what this deployment can do with
+/// it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackageLink {
+    /// The kind of registry the package comes from.
+    pub registry_type: String,
+    /// The name of the package.
+    pub identifier: String,
+    /// The version the descriptor declares, if it declares one.
+    pub version: Option<String>,
+    /// The digest the descriptor declares, if it declares one.
+    pub file_sha256: Option<String>,
+    /// The address of the registry the package comes from.
+    pub registry_base_url: Option<String>,
+    /// What this deployment can do with it.
+    pub state: PackageState,
+}
+
+impl PackageLink {
+    /// The link of a package of a document, with the state that says it is
+    /// not vendored.
+    ///
+    /// It is the state of a package that this deployment does not host and
+    /// does not mirror: the reference is recorded and nothing is promised.
+    pub fn of(
+        registry_type: &str,
+        identifier: &str,
+        version: Option<&str>,
+        file_sha256: Option<&str>,
+        registry_base_url: Option<&str>,
+    ) -> Self {
+        Self {
+            registry_type: registry_type.to_string(),
+            identifier: identifier.to_string(),
+            version: version.map(str::to_string),
+            file_sha256: file_sha256.map(str::to_string),
+            registry_base_url: registry_base_url.map(str::to_string),
+            state: PackageState::NotVendored,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The provenance and the record
+// ---------------------------------------------------------------------------
+
+/// Where a mirrored descriptor came from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Provenance {
+    /// The identifier of the upstream it was read from.
+    pub upstream_id: String,
+    /// The base of that upstream, as it was configured.
+    pub upstream_base: String,
+    /// The state the upstream declares for it.
+    pub status: UpstreamStatus,
+    /// The warning the upstream declares with it, if it declares one.
+    pub status_message: Option<String>,
+    /// When the upstream published it, if it says so.
+    pub published_at: Option<DateTime<Utc>>,
+    /// Whether the upstream marks it as the latest version of its server.
+    ///
+    /// The mark is the upstream's, and it is **kept**: the order of the
+    /// listing of the upstream is textual, and the mark is calculated by
+    /// precedence. The mirror does not recalculate it, because a recalculation
+    /// would be a second rule of `latest` (see
+    /// `docs/community/mcp-registry-upstream.md`).
+    pub is_latest: bool,
+    /// When the mirror read it.
+    pub retrieved_at: DateTime<Utc>,
+    /// The digest of the manufacturer's document.
+    pub document_digest: String,
+}
+
+/// A mirrored descriptor, as the mirror knows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorRecord {
+    /// The name of the server.
+    pub name: String,
+    /// The version of the server.
+    pub version: String,
+    /// Where it came from.
+    pub provenance: Provenance,
+    /// The revision: who approved it.
+    pub approval: Approval,
+    /// Its packages, and what this deployment can do with them.
+    pub packages: Vec<PackageLink>,
+    /// Until when the copy is fresh.
+    pub valid_until: Option<DateTime<Utc>>,
+}
+
+impl MirrorRecord {
+    /// Whether the record may be served to a client of the private listing.
+    ///
+    /// Three conditions and no charity: it has to be **approved**, the
+    /// upstream must not have **retired** it, and it must not be **stale**.
+    ///
+    /// The staleness is the TTL: a copy that was not refreshed within its
+    /// validity is still known, but it is not promised, and a deployment
+    /// that cannot refresh it says so instead of serving it as if it were
+    /// fresh.
+    pub fn is_servable(&self, now: DateTime<Utc>) -> bool {
+        self.is_visible(now) && self.is_fresh(now)
+    }
+
+    /// Whether the record is in the private listing: approved and not
+    /// retired by the upstream.
+    pub fn is_visible(&self, _now: DateTime<Utc>) -> bool {
+        self.approval.is_approved() && self.provenance.status.is_listed()
+    }
+
+    /// Whether the copy is fresh.
+    pub fn is_fresh(&self, now: DateTime<Utc>) -> bool {
+        self.valid_until.is_none_or(|until| until > now)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The state of the synchronization
+// ---------------------------------------------------------------------------
+
+/// What one run of the synchronization did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncReport {
+    /// The identifier of the upstream that was read.
+    pub upstream_id: String,
+    /// How many pages were read.
+    pub pages: usize,
+    /// How many records the upstream sent.
+    pub records: usize,
+    /// How many copies were written.
+    pub created: usize,
+    /// How many copies were already there, unchanged.
+    pub unchanged: usize,
+    /// How many copies were retired (the upstream says `deleted`).
+    pub retired: usize,
+    /// How many records the upstream sent that the mirror refused.
+    pub refused: usize,
+    /// How many copies the upstream changed and the mirror did not rewrite.
+    pub conflicts: usize,
+    /// Whether the run reached the end of the listing.
+    pub completed: bool,
+    /// The cursor the run started from, if it resumed one.
+    pub resumed_from: Option<String>,
+    /// The cursor of the next page, if there is one.
+    pub next_cursor: Option<String>,
+    /// The watermark the run asked the upstream with.
+    pub updated_since: Option<DateTime<Utc>>,
+    /// The watermark the run leaves behind.
+    pub watermark: Option<DateTime<Utc>>,
+}
+
+/// The state of the synchronization of an upstream.
+///
+/// It is what makes the synchronization **resumable**: the cursor is the
+/// upstream's own, opaque, and the watermark is the moment the next run
+/// filters from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MirrorState {
+    /// The identifier of the upstream.
+    pub upstream_id: String,
+    /// The cursor of the next page, as the upstream wrote it.
+    pub cursor: Option<String>,
+    /// The moment the next run filters from.
+    pub updated_since: Option<DateTime<Utc>>,
+    /// When the last run happened.
+    pub last_run_at: Option<DateTime<Utc>>,
+    /// What the last run did.
+    pub last_report: Option<SyncReport>,
+}
+
+impl MirrorState {
+    /// The state of an upstream that has never been read.
+    pub fn of(upstream_id: &str) -> Self {
+        Self {
+            upstream_id: upstream_id.to_string(),
+            cursor: None,
+            updated_since: None,
+            last_run_at: None,
+            last_report: None,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The paths of the mirror
+// ---------------------------------------------------------------------------
+
+/// The path of the manufacturer's document of a mirrored descriptor.
+pub fn document_path(namespace: &str, name: &str, version: &str) -> String {
+    format!("descriptors/{namespace}/{name}/{version}.json")
+}
+
+/// The path of the mirror's record of a mirrored descriptor.
+pub fn record_path(namespace: &str, name: &str, version: &str) -> String {
+    format!("records/{namespace}/{name}/{version}.json")
+}
+
+/// The path of the state of the synchronization.
+pub fn state_path() -> String {
+    "state.json".to_string()
+}
+
+/// The name and the version that the path of a record carries.
+///
+/// The path is `records/{namespace}/{name}/{version}.json`, and the mark of
+/// a record is the pair: a file that another surface wrote is at a path and
+/// carries the coordinates of that path, and the two do not agree.
+pub fn the_record_at(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("records/")?;
+    let mut segments = rest.split('/');
+    let namespace = segments.next()?;
+    let name = segments.next()?;
+    let file = segments.next()?;
+    if segments.next().is_some() {
+        return None;
+    }
+    let version = file.strip_suffix(".json")?;
+    if !version_is_sane(version) {
+        return None;
+    }
+    Some((format!("{namespace}/{name}"), version.to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// The reading of the upstream
+// ---------------------------------------------------------------------------
+
+/// One record of the listing of the upstream, as the mirror reads it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpstreamEntry {
+    /// The name of the server.
+    pub name: String,
+    /// The version of the server.
+    pub version: String,
+    /// The document of the manufacturer, verbatim.
+    pub document: Value,
+    /// The state the upstream declares.
+    pub status: UpstreamStatus,
+    /// The warning the upstream declares, if it declares one.
+    pub status_message: Option<String>,
+    /// When the upstream published it, if it says so.
+    pub published_at: Option<DateTime<Utc>>,
+    /// Whether the upstream marks it as the latest of its server.
+    pub is_latest: bool,
+}
+
+/// A page of the listing of the upstream.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpstreamPage {
+    /// The records of the page.
+    pub entries: Vec<UpstreamEntry>,
+    /// The cursor of the next page, if there is one.
+    pub next_cursor: Option<String>,
+}
+
+/// Why a page of the upstream is not a page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum PageError {
+    /// The answer is not an object.
+    #[error("the answer of the upstream is not an object")]
+    NotAnObject,
+    /// The answer does not carry the listing.
+    #[error("the answer of the upstream does not carry a listing")]
+    NoListing,
+}
+
+/// Why a record of the upstream is refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EntryError {
+    /// The record does not carry a document.
+    #[error("the record does not carry a document")]
+    NoDocument,
+    /// The name of the document is not a name of a server.
+    #[error("the name of the document is not a name of a server")]
+    BadName,
+    /// The version of the document is not a version.
+    #[error("the version of the document is not a version")]
+    BadVersion,
+    /// The state of the record is not one of the three.
+    #[error("the state of the record is not one of the three of the upstream")]
+    BadStatus,
+}
+
+/// The reading of a page of the upstream.
+///
+/// The page is **read as it is**: the document of the manufacturer is kept
+/// verbatim, and only the state that the upstream declares around it is
+/// interpreted. A record that cannot be read is **refused** and the rest of
+/// the page is kept: one bad record does not lose the page.
+pub fn the_page(answer: &Value) -> Result<(UpstreamPage, usize), PageError> {
+    let object = answer.as_object().ok_or(PageError::NotAnObject)?;
+    let Some(listing) = object.get("servers").and_then(Value::as_array) else {
+        return Err(PageError::NoListing);
+    };
+    let mut entries = Vec::with_capacity(listing.len());
+    let mut refused = 0usize;
+    for item in listing {
+        match the_entry(item) {
+            Ok(entry) => entries.push(entry),
+            Err(_) => refused += 1,
+        }
+    }
+    let next_cursor = object
+        .get("metadata")
+        .and_then(|metadata| metadata.get("nextCursor"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|cursor| !cursor.is_empty())
+        .map(str::to_string);
+    Ok((
+        UpstreamPage {
+            entries,
+            next_cursor,
+        },
+        refused,
+    ))
+}
+
+/// The reading of one record of the upstream.
+pub fn the_entry(item: &Value) -> Result<UpstreamEntry, EntryError> {
+    let object = item.as_object().ok_or(EntryError::NoDocument)?;
+    let document = object.get("server").ok_or(EntryError::NoDocument)?;
+    let name = document
+        .get("name")
+        .and_then(Value::as_str)
+        .ok_or(EntryError::BadName)?;
+    let version = document
+        .get("version")
+        .and_then(Value::as_str)
+        .ok_or(EntryError::BadVersion)?;
+    let _parsed = ServerName::parse(name).map_err(|_| EntryError::BadName)?;
+    if !version_is_sane(version) {
+        return Err(EntryError::BadVersion);
+    }
+    let meta = object
+        .get("_meta")
+        .and_then(|meta| meta.get(REGISTRY_META))
+        .ok_or(EntryError::BadStatus)?;
+    let status = meta
+        .get("status")
+        .and_then(Value::as_str)
+        .and_then(UpstreamStatus::parse)
+        .ok_or(EntryError::BadStatus)?;
+    let status_message = meta
+        .get("statusMessage")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let published_at = meta
+        .get("publishedAt")
+        .and_then(Value::as_str)
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .map(|moment| moment.with_timezone(&Utc));
+    let is_latest = meta
+        .get("isLatest")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    Ok(UpstreamEntry {
+        name: name.to_string(),
+        version: version.to_string(),
+        document: document.clone(),
+        status,
+        status_message,
+        published_at,
+        is_latest,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The verdict of the synchronization
+// ---------------------------------------------------------------------------
+
+/// What the mirror does with a record it read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// The copy is not there: it is written.
+    Create,
+    /// The copy is there and it is the same one: nothing is written.
+    Unchanged,
+    /// The copy is there and it is **another** one: the mirror does not
+    /// rewrite what the manufacturer published.
+    Conflict,
+}
+
+/// The verdict of the synchronization about a record.
+///
+/// The mirror is idempotent by construction: a document that is already
+/// there **with the same digest** is not written again, and a document that
+/// is there **with another digest** is not rewritten (the manufacturer does
+/// not rewrite either).
+pub fn the_verdict(stored: Option<&str>, incoming: &str) -> Verdict {
+    match stored {
+        None => Verdict::Create,
+        Some(digest) if digest == incoming => Verdict::Unchanged,
+        Some(_) => Verdict::Conflict,
+    }
+}
+
+/// The watermark that a run leaves behind.
+///
+/// It is the **greatest** moment the upstream declared among the records
+/// that were read, and it never moves backwards. A run that does not
+/// complete leaves the watermark where it was: the records that were not
+/// read are not lost, because the next run asks the upstream with the same
+/// filter and continues from the cursor.
+pub fn the_watermark(
+    previous: Option<DateTime<Utc>>,
+    seen: impl Iterator<Item = Option<DateTime<Utc>>>,
+) -> Option<DateTime<Utc>> {
+    seen.flatten().chain(previous).max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn a_moment(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .expect("the moment")
+            .with_timezone(&Utc)
+    }
+
+    /// A record of the upstream, as it answers.
+    fn a_record(name: &str, version: &str, status: &str, is_latest: bool) -> Value {
+        json!({
+            "server": {
+                "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+                "name": name,
+                "description": "the description of the manufacturer",
+                "version": version
+            },
+            "_meta": {
+                REGISTRY_META: {
+                    "status": status,
+                    "publishedAt": "2026-01-01T10:30:00Z",
+                    "isLatest": is_latest
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn a_status_is_one_of_the_three_of_the_upstream() {
+        assert_eq!(
+            UpstreamStatus::parse("active"),
+            Some(UpstreamStatus::Active)
+        );
+        assert_eq!(
+            UpstreamStatus::parse("deprecated"),
+            Some(UpstreamStatus::Deprecated)
+        );
+        assert_eq!(
+            UpstreamStatus::parse("deleted"),
+            Some(UpstreamStatus::Deleted)
+        );
+        // A state that is not one of the three is not `active`.
+        assert_eq!(UpstreamStatus::parse("ACTIVE"), None);
+        assert_eq!(UpstreamStatus::parse("retired"), None);
+        assert_eq!(UpstreamStatus::parse(""), None);
+    }
+
+    #[test]
+    fn a_retired_descriptor_is_not_listed_and_a_deprecated_one_is() {
+        assert!(UpstreamStatus::Active.is_listed());
+        assert!(UpstreamStatus::Deprecated.is_listed());
+        assert!(!UpstreamStatus::Deleted.is_listed());
+    }
+
+    #[test]
+    fn a_synchronized_descriptor_is_pending_until_somebody_approves_it() {
+        let record = MirrorRecord {
+            name: "acme/weather".to_string(),
+            version: "1.0.0".to_string(),
+            provenance: Provenance {
+                upstream_id: "official".to_string(),
+                upstream_base: "https://registry.modelcontextprotocol.io/".to_string(),
+                status: UpstreamStatus::Active,
+                status_message: None,
+                published_at: Some(a_moment("2026-01-01T10:30:00Z")),
+                is_latest: true,
+                retrieved_at: a_moment("2026-12-05T10:00:00Z"),
+                document_digest: "sha256:abc".to_string(),
+            },
+            approval: Approval::Pending,
+            packages: Vec::new(),
+            valid_until: Some(a_moment("2026-12-05T11:00:00Z")),
+        };
+        let now = a_moment("2026-12-05T10:30:00Z");
+        assert!(
+            !record.is_servable(now),
+            "a pending descriptor is not served"
+        );
+
+        let mut approved = record.clone();
+        approved.approval.approve("alice", now);
+        assert!(approved.is_servable(now), "an approved one is served");
+
+        // A revocation ends it.
+        approved.approval.revoke("alice", now, Some("not anymore"));
+        assert!(!approved.is_servable(now), "a revoked one is not served");
+
+        // And the TTL: a copy that was not refreshed is stale.
+        let mut fresh = record.clone();
+        fresh.approval.approve("alice", now);
+        assert!(
+            !fresh.is_servable(a_moment("2026-12-05T12:00:00Z")),
+            "a stale copy is not served"
+        );
+    }
+
+    #[test]
+    fn a_retired_descriptor_is_not_served_even_when_it_is_approved() {
+        let mut record = MirrorRecord {
+            name: "acme/weather".to_string(),
+            version: "1.0.0".to_string(),
+            provenance: Provenance {
+                upstream_id: "official".to_string(),
+                upstream_base: "https://registry.modelcontextprotocol.io/".to_string(),
+                status: UpstreamStatus::Deleted,
+                status_message: None,
+                published_at: None,
+                is_latest: true,
+                retrieved_at: a_moment("2026-12-05T10:00:00Z"),
+                document_digest: "sha256:abc".to_string(),
+            },
+            approval: Approval::Pending,
+            packages: Vec::new(),
+            valid_until: None,
+        };
+        let now = a_moment("2026-12-05T10:30:00Z");
+        record.approval.approve("alice", now);
+        assert!(
+            !record.is_servable(now),
+            "a retired descriptor is not served, even approved and even marked as the latest"
+        );
+    }
+
+    #[test]
+    fn an_approval_that_is_revoked_does_not_come_back_by_repeating_it() {
+        let now = a_moment("2026-12-05T10:30:00Z");
+        let mut approval = Approval::Pending;
+        approval.approve("alice", now);
+        approval.revoke("bob", now, Some("it was a mistake"));
+        assert!(!approval.is_approved());
+        // Approving again is a **new decision**, of a new actor.
+        approval.approve("carol", now);
+        assert!(approval.is_approved());
+        match &approval {
+            Approval::Approved { by, .. } => assert_eq!(by, "carol"),
+            other => panic!("{other:?} is not an approval"),
+        }
+    }
+
+    #[test]
+    fn a_page_is_read_as_it_is_and_a_bad_record_does_not_lose_it() {
+        let answer = json!({
+            "servers": [
+                a_record("acme/weather", "1.0.0", "active", true),
+                { "server": { "name": "not a name", "version": "1.0.0" } },
+                a_record("acme/weather", "2.0.0", "deprecated", false),
+            ],
+            "metadata": { "count": 3, "nextCursor": "acme/weather:2.0.0" }
+        });
+        let (page, refused) = the_page(&answer).expect("the page");
+        assert_eq!(page.entries.len(), 2, "the good records are kept");
+        assert_eq!(refused, 1, "the bad record is refused");
+        assert_eq!(
+            page.next_cursor.as_deref(),
+            Some("acme/weather:2.0.0"),
+            "the cursor of the upstream is kept as it is"
+        );
+        assert_eq!(page.entries[0].name, "acme/weather");
+        assert_eq!(page.entries[0].version, "1.0.0");
+        assert!(page.entries[0].is_latest);
+        assert_eq!(page.entries[1].status, UpstreamStatus::Deprecated);
+    }
+
+    #[test]
+    fn an_answer_that_is_not_a_page_is_refused() {
+        assert_eq!(the_page(&json!({})), Err(PageError::NoListing));
+        assert_eq!(the_page(&json!([])), Err(PageError::NotAnObject));
+        assert_eq!(
+            the_page(&json!({ "servers": "nope" })),
+            Err(PageError::NoListing)
+        );
+    }
+
+    #[test]
+    fn a_record_whose_name_is_not_a_name_is_refused() {
+        let mut record = a_record("acme/weather", "1.0.0", "active", true);
+        record["server"]["name"] = json!("not a name");
+        assert_eq!(the_entry(&record), Err(EntryError::BadName));
+    }
+
+    #[test]
+    fn a_record_whose_version_is_a_range_is_refused() {
+        let mut record = a_record("acme/weather", "1.0.0", "active", true);
+        record["server"]["version"] = json!("^1.0.0");
+        assert_eq!(the_entry(&record), Err(EntryError::BadVersion));
+    }
+
+    #[test]
+    fn a_record_with_a_state_nobody_can_read_is_refused() {
+        let mut record = a_record("acme/weather", "1.0.0", "active", true);
+        record["_meta"][REGISTRY_META]["status"] = json!("retired");
+        assert_eq!(the_entry(&record), Err(EntryError::BadStatus));
+    }
+
+    #[test]
+    fn the_synchronization_is_idempotent() {
+        assert_eq!(the_verdict(None, "sha256:abc"), Verdict::Create);
+        assert_eq!(
+            the_verdict(Some("sha256:abc"), "sha256:abc"),
+            Verdict::Unchanged
+        );
+        assert_eq!(
+            the_verdict(Some("sha256:abc"), "sha256:other"),
+            Verdict::Conflict
+        );
+    }
+
+    #[test]
+    fn the_watermark_is_the_greatest_moment_and_never_moves_backwards() {
+        let older = a_moment("2026-01-01T00:00:00Z");
+        let newer = a_moment("2026-06-01T00:00:00Z");
+        assert_eq!(
+            the_watermark(Some(older), [Some(older), Some(newer)].into_iter()),
+            Some(newer)
+        );
+        assert_eq!(
+            the_watermark(Some(newer), [Some(older)].into_iter()),
+            Some(newer),
+            "the watermark never moves backwards"
+        );
+        assert_eq!(the_watermark(None, [None].into_iter()), None);
+    }
+
+    #[test]
+    fn the_paths_of_the_mirror_carry_their_name_and_their_version() {
+        assert_eq!(
+            document_path("acme", "weather", "1.0.0"),
+            "descriptors/acme/weather/1.0.0.json"
+        );
+        assert_eq!(
+            record_path("acme", "weather", "1.0.0"),
+            "records/acme/weather/1.0.0.json"
+        );
+        assert_eq!(
+            the_record_at("records/acme/weather/1.0.0.json"),
+            Some(("acme/weather".to_string(), "1.0.0".to_string()))
+        );
+        assert_eq!(the_record_at("descriptors/acme/weather/1.0.0.json"), None);
+        assert_eq!(the_record_at("records/acme/weather/1.0.0.json/extra"), None);
+    }
+}
