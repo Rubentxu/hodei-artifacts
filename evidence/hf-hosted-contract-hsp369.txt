@@ -1,0 +1,228 @@
+HSP-369 - El contrato medido del cliente hf contra el servidor de eco
+=====================================================================
+
+Que se midio: que pide el cliente real (huggingface_hub 1.2.3) a la superficie
+de Hodei cuando publica un modelo, y que tiene que servir Hodei para que la
+publicacion y la descarga funcionen.
+
+El documento con el contrato y la transcripcion completa:
+  docs/community/hf-hosted-contract.md
+
+Cliente
+-------
+/var/mnt/DiscoAgentic/tools/hf-toolchain/bin/hf   ->  huggingface_hub 1.2.3
+hf_xet 1.8.0 instalado (Xet DISPONIBLE: el caso por defecto del cliente real)
+
+Arnes de medicion
+-----------------
+El arnes esta versionado en uat/hf-contract/ y se ejecuta con
+  ./uat/hf-contract/measure.sh
+  uat/hf-contract/echo_hub.py        el servidor de eco: registra metodo,
+                                     camino, cabeceras y cuerpo de cada
+                                     peticion, y responde lo minimo para que
+                                     el cliente avance. No es Hodei.
+  uat/hf-contract/measure.sh         las seis corridas
+  uat/hf-contract/render_contract.py genera las tablas del documento desde
+                                     la transcripcion, para que el documento
+                                     se derive del artefacto
+  target/fh-contract/transcript.jsonl la transcripcion cruda de la corrida
+                                     (jsonl; se regenera al ejecutar)
+Endpoint: HF_ENDPOINT=http://127.0.0.1:<puerto>/hf/hf-hosted
+Cada corrida: HF_HOME y HOME nuevos, cache de cliente vacia.
+
+Las seis corridas
+-----------------
+c1-create     hf repo create hodei/echo-model
+c2-lfs        hf upload (LFS) + hf download --revision <commit>
+c3-big        hf upload (32 MiB, una sola parte) + hf download --revision <commit>
+c4-regular    hf upload (modo regular) + hf download --revision <commit>
+c5-noxet      hf upload con HF_HUB_DISABLE_XET=1
+c6-xet        hf upload con el servidor eligiendo transfer=xet
+
+=== SECUENCIA DE CADA CORRIDA (metodo, camino, estado, Authorization) ===
+
+--- c1-create ---
+  # 2 POST /hf/hf-hosted/api/repos/create
+       -> 200  Authorization: auth  cuerpo: 59 bytes
+
+--- c2-lfs ---
+  # 2 POST /hf/hf-hosted/api/repos/create
+       -> 200  Authorization: auth  cuerpo: 59 bytes
+  # 3 POST /hf/hf-hosted/api/models/hodei/echo-model/preupload/main
+       -> 200  Authorization: auth  cuerpo: 831 bytes
+  # 4 POST /hf/hf-hosted/hodei/echo-model.git/info/lfs/objects/batch
+       -> 200  Authorization: auth  cuerpo: 291 bytes
+  # 5 PUT  /hf/hf-hosted/lfs/put/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5
+       -> 200  Authorization: NOAUTH  cuerpo: 27 bytes
+  # 6 POST /hf/hf-hosted/lfs/verify/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5
+       -> 200  Authorization: auth  cuerpo: 84 bytes
+  # 7 PUT  /hf/hf-hosted/lfs/put/a88fa538cd8bf45609cfe4eb4b41325c42754d8571a449a0dda79ef8e653a90f
+       -> 200  Authorization: NOAUTH  cuerpo: 300000 bytes
+  # 8 POST /hf/hf-hosted/lfs/verify/a88fa538cd8bf45609cfe4eb4b41325c42754d8571a449a0dda79ef8e653a90f
+       -> 200  Authorization: auth  cuerpo: 88 bytes
+  # 9 POST /hf/hf-hosted/api/models/hodei/echo-model/commit/main
+       -> 200  Authorization: auth  cuerpo: 404 bytes
+  #10 GET  /hf/hf-hosted/api/models/hodei/echo-model/revision/88c1b5f5ccfcd9137cb5cb958a8480700355b718d41a41a0c5693627f99cdf3e
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  #11 HEAD /hf/hf-hosted/hodei/echo-model/resolve/88c1b5f5ccfcd9137cb5cb958a8480700355b718d41a41a0c5693627f99cdf3e/config.json
+       -> 302  Authorization: auth  cuerpo: 0 bytes
+  #12 HEAD /hf/hf-hosted/cdn-lfs/hodei/echo-model/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5/config.json
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  #13 HEAD /hf/hf-hosted/hodei/echo-model/resolve/88c1b5f5ccfcd9137cb5cb958a8480700355b718d41a41a0c5693627f99cdf3e/model.safetensors
+       -> 302  Authorization: auth  cuerpo: 0 bytes
+  #14 HEAD /hf/hf-hosted/cdn-lfs/hodei/echo-model/a88fa538cd8bf45609cfe4eb4b41325c42754d8571a449a0dda79ef8e653a90f/model.safetensors
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  #15 GET  /hf/hf-hosted/cdn-lfs/hodei/echo-model/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5/config.json
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  #16 GET  /hf/hf-hosted/cdn-lfs/hodei/echo-model/a88fa538cd8bf45609cfe4eb4b41325c42754d8571a449a0dda79ef8e653a90f/model.safetensors
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+
+--- c3-big ---
+  # 2 POST /hf/hf-hosted/api/repos/create
+       -> 200  Authorization: auth  cuerpo: 57 bytes
+  # 3 POST /hf/hf-hosted/api/models/hodei/echo-big/preupload/main
+       -> 200  Authorization: auth  cuerpo: 833 bytes
+  # 4 POST /hf/hf-hosted/hodei/echo-big.git/info/lfs/objects/batch
+       -> 200  Authorization: auth  cuerpo: 293 bytes
+  # 5 PUT  /hf/hf-hosted/lfs/put/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5
+       -> 200  Authorization: NOAUTH  cuerpo: 27 bytes
+  # 6 POST /hf/hf-hosted/lfs/verify/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5
+       -> 200  Authorization: auth  cuerpo: 84 bytes
+  # 7 PUT  /hf/hf-hosted/lfs/put/29c7e95a7379a8be3f2b8fee20d0b2e70b497fd40274df9f96a2452ae8951443
+       -> 200  Authorization: NOAUTH  cuerpo: 33554432 bytes
+  # 8 POST /hf/hf-hosted/lfs/verify/29c7e95a7379a8be3f2b8fee20d0b2e70b497fd40274df9f96a2452ae8951443
+       -> 200  Authorization: auth  cuerpo: 90 bytes
+  # 9 POST /hf/hf-hosted/api/models/hodei/echo-big/commit/main
+       -> 200  Authorization: auth  cuerpo: 417 bytes
+  #10 GET  /hf/hf-hosted/api/models/hodei/echo-big/revision/88c1b5f5ccfcd9137cb5cb958a8480700355b718d41a41a0c5693627f99cdf3e
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  #11 HEAD /hf/hf-hosted/hodei/echo-big/resolve/88c1b5f5ccfcd9137cb5cb958a8480700355b718d41a41a0c5693627f99cdf3e/config.json
+       -> 302  Authorization: auth  cuerpo: 0 bytes
+  #12 HEAD /hf/hf-hosted/cdn-lfs/hodei/echo-big/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5/config.json
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  #13 HEAD /hf/hf-hosted/hodei/echo-big/resolve/88c1b5f5ccfcd9137cb5cb958a8480700355b718d41a41a0c5693627f99cdf3e/model.safetensors
+       -> 302  Authorization: auth  cuerpo: 0 bytes
+  #14 HEAD /hf/hf-hosted/cdn-lfs/hodei/echo-big/29c7e95a7379a8be3f2b8fee20d0b2e70b497fd40274df9f96a2452ae8951443/model.safetensors
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  #15 GET  /hf/hf-hosted/cdn-lfs/hodei/echo-big/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5/config.json
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  #16 GET  /hf/hf-hosted/cdn-lfs/hodei/echo-big/29c7e95a7379a8be3f2b8fee20d0b2e70b497fd40274df9f96a2452ae8951443/model.safetensors
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+
+--- c4-regular ---
+  # 2 POST /hf/hf-hosted/api/repos/create
+       -> 200  Authorization: auth  cuerpo: 59 bytes
+  # 3 POST /hf/hf-hosted/api/models/hodei/echo-model/preupload/main
+       -> 200  Authorization: auth  cuerpo: 831 bytes
+  # 4 POST /hf/hf-hosted/api/models/hodei/echo-model/commit/main
+       -> 200  Authorization: auth  cuerpo: 400298 bytes
+  # 5 GET  /hf/hf-hosted/api/models/hodei/echo-model/revision/88c1b5f5ccfcd9137cb5cb958a8480700355b718d41a41a0c5693627f99cdf3e
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  # 6 HEAD /hf/hf-hosted/hodei/echo-model/resolve/88c1b5f5ccfcd9137cb5cb958a8480700355b718d41a41a0c5693627f99cdf3e/config.json
+       -> 302  Authorization: auth  cuerpo: 0 bytes
+  # 7 HEAD /hf/hf-hosted/cdn-lfs/hodei/echo-model/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5/config.json
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  # 8 HEAD /hf/hf-hosted/hodei/echo-model/resolve/88c1b5f5ccfcd9137cb5cb958a8480700355b718d41a41a0c5693627f99cdf3e/model.safetensors
+       -> 302  Authorization: auth  cuerpo: 0 bytes
+  # 9 HEAD /hf/hf-hosted/cdn-lfs/hodei/echo-model/a88fa538cd8bf45609cfe4eb4b41325c42754d8571a449a0dda79ef8e653a90f/model.safetensors
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  #10 GET  /hf/hf-hosted/cdn-lfs/hodei/echo-model/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5/config.json
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+  #11 GET  /hf/hf-hosted/cdn-lfs/hodei/echo-model/a88fa538cd8bf45609cfe4eb4b41325c42754d8571a449a0dda79ef8e653a90f/model.safetensors
+       -> 200  Authorization: auth  cuerpo: 0 bytes
+
+--- c5-noxet ---
+  # 2 POST /hf/hf-hosted/api/repos/create
+       -> 200  Authorization: auth  cuerpo: 59 bytes
+  # 3 POST /hf/hf-hosted/api/models/hodei/echo-model/preupload/main
+       -> 200  Authorization: auth  cuerpo: 831 bytes
+  # 4 POST /hf/hf-hosted/hodei/echo-model.git/info/lfs/objects/batch
+       -> 200  Authorization: auth  cuerpo: 285 bytes
+  # 5 PUT  /hf/hf-hosted/lfs/put/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5
+       -> 200  Authorization: NOAUTH  cuerpo: 27 bytes
+  # 6 POST /hf/hf-hosted/lfs/verify/ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5
+       -> 200  Authorization: auth  cuerpo: 84 bytes
+  # 7 PUT  /hf/hf-hosted/lfs/put/a88fa538cd8bf45609cfe4eb4b41325c42754d8571a449a0dda79ef8e653a90f
+       -> 200  Authorization: NOAUTH  cuerpo: 300000 bytes
+  # 8 POST /hf/hf-hosted/lfs/verify/a88fa538cd8bf45609cfe4eb4b41325c42754d8571a449a0dda79ef8e653a90f
+       -> 200  Authorization: auth  cuerpo: 88 bytes
+  # 9 POST /hf/hf-hosted/api/models/hodei/echo-model/commit/main
+       -> 200  Authorization: auth  cuerpo: 408 bytes
+
+--- c6-xet ---
+  # 2 POST /hf/hf-hosted/api/repos/create
+       -> 200  Authorization: auth  cuerpo: 59 bytes
+  # 3 POST /hf/hf-hosted/api/models/hodei/echo-model/preupload/main
+       -> 200  Authorization: auth  cuerpo: 831 bytes
+  # 4 POST /hf/hf-hosted/hodei/echo-model.git/info/lfs/objects/batch
+       -> 200  Authorization: auth  cuerpo: 291 bytes
+  # 5 GET  /hf/hf-hosted/api/models/hodei/echo-model/xet-write-token/main
+       -> 404  Authorization: auth  cuerpo: 0 bytes
+
+
+La evidencia de la descarga: el sha256 de lo publicado y el de lo instalado
+==========================================================================
+
+Publicado (model-a, 27 + 300000 bytes):
+  ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5  config.json
+  a88fa538cd8bf45609cfe4eb4b41325c42754d8571a449a0dda79ef8e653a90f  model.safetensors
+
+Instalado por el cliente real, descargado POR COMMIT (hf download --revision <commit>):
+  c2-lfs      ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5  config.json
+              a88fa538cd8bf45609cfe4eb4b41325c42754d8571a449a0dda79ef8e653a90f  model.safetensors
+  c4-regular  ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5  config.json
+              a88fa538cd8bf45609cfe4eb4b41325c42754d8571a449a0dda79ef8e653a90f  model.safetensors
+
+Publicado (model-big, 27 + 33554432 bytes):
+  ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5  config.json
+  29c7e95a7379a8be3f2b8fee20d0b2e70b497fd40274df9f96a2452ae8951443  model.safetensors
+
+Instalado por el cliente real (c3-big):
+  ab292800e2a00081a9ccdcf5f75158bc1bc854f3fc5069e59d7cddf73150ffa5  config.json
+  29c7e95a7379a8be3f2b8fee20d0b2e70b497fd40274df9f96a2452ae8951443  model.safetensors
+
+Los cuatro pares coinciden: lo instalado es lo publicado, byte a byte.
+
+Lo que se midio y no se supone
+-----------------------------
+1. El cliente OFRECE transfers [basic, multipart, xet] y el SERVIDOR elige.
+   Con transfer=basic el cliente sube por LFS. Con transfer=xet el cliente
+   pide GET /api/models/{o}/{n}/xet-write-token/{revision} (corrida c6-xet).
+   Hodei elige basic y no sirve Xet: el limite esta declarado.
+
+2. El PUT de los bytes NO lleva Authorization (user-agent: python-httpx/0.29.0).
+   La URL de subida es la credencial: tiene que quedar atada a cuenta,
+   repositorio, modelo, path, digest y size, con caducidad corta y un solo uso.
+
+3. Con basic y sin chunk_size, un fichero de 32 MiB se sube en UN solo PUT
+   (33554432 bytes) y se descarga en UN solo GET. El servidor decide tambien
+   entre una parte y varias.
+
+4. El modo regular lleva el contenido DENTRO del commit (400298 bytes de
+   cuerpo ndjson para 27 + 300000 bytes).
+
+5. El cliente pide GET /api/models/{o}/{n}/tree/{rev}?recursive=true&expand=false
+   cuando los siblings de la revision no son fiables: nulos, vacios, o mas de
+   1000 ficheros (LARGE_REPO_THRESHOLD). Un repo recien creado esta vacio.
+
+6. El cliente valida --parent-commit con REGEX_COMMIT_OID = [A-Fa-f0-9]{5,40}
+   (fullmatch, hexadecimal). Un nombre de revision de 64 hex NO lo acepta.
+
+7. Si la superficie declara X-Linked-Size: 0 para contenido no vacio, el
+   cliente instala un fichero vacio y da la descarga por buena SIN pedir los
+   bytes (http_get: si el tamano declarado coincide con lo descargado, vuelve).
+   Una superficie nunca declara un tamano que no sea el del contenido.
+
+8. El cliente se niega a descargar por la ruta clasica un fichero de mas de
+   50 GB (MAX_HTTP_DOWNLOAD_SIZE) y remite a Xet.
+
+9. La url de la respuesta de create_repo tiene que empezar por el HF_ENDPOINT:
+   el cliente la recorta contra su endpoint para leer namespace/name.
+
+El fallo verde que casi se lleva por delante
+---------------------------------------------
+Una corrida dio exit 0 instalando ficheros de 0 bytes y SIN un solo GET de
+bytes en la transcripcion. Un exit 0 no es evidencia: la evidencia es el
+sha256 de lo instalado frente a lo publicado Y el GET en la transcripcion.
+La causa fue del arnes (el eco declaraba X-Linked-Size: 0), pero el hecho
+del cliente es real (punto 7) y por eso queda escrito.
