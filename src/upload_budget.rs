@@ -1007,6 +1007,29 @@ pub(crate) mod test_support {
             budget_limits: UploadBudgetLimits,
             quota_limits: QuotaLimits,
         ) -> Self {
+            Self::new_wired(
+                format,
+                repo_key,
+                repo_settings,
+                budget_limits,
+                quota_limits,
+                |state| state,
+            )
+        }
+
+        /// The harness with an extra wiring step applied to the state before
+        /// the router is built. It lets a suite mount what the production
+        /// composition roots mount and the plain harness does not carry
+        /// (a proxy plane, a decorated content store), keeping every other
+        /// stub identical.
+        pub(crate) fn new_wired(
+            format: RepositoryFormat,
+            repo_key: &str,
+            repo_settings: serde_json::Value,
+            budget_limits: UploadBudgetLimits,
+            quota_limits: QuotaLimits,
+            wiring: impl FnOnce(AppState) -> AppState,
+        ) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
             let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("cas store"));
             let catalog = Arc::new(InMemoryCatalog::default());
@@ -1025,6 +1048,7 @@ pub(crate) mod test_support {
                 .with_body_limit(max_body)
                 .with_upload_budget(UploadBudget::new(budget_limits))
                 .with_quota(quota_limits);
+            let state = wiring(state);
 
             let mut config = AppConfig::default();
             config.security.raw_api_enabled = true;
