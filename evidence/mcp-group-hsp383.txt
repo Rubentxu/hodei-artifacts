@@ -1,0 +1,153 @@
+# el grupo de los catalogos MCP (HSP-383) — corrida de verificacion
+#
+# fecha real de la corrida: 2026-12-05 (UTC)
+# rama: feat/hsp-383-mcp-group
+# commit atribuido: 6ce56600a86587bc6e6875503d49c29284a5fcbc
+#
+# Que se mide: los gates PROPORCIONALES de esta tarea (los del brief),
+# nada global. Los dos catalogos son el subregistro privado (HSP-372) y
+# el espejo (HSP-380); el upstream de las pruebas es el fixture en
+# proceso del laboratorio (el mismo dialecto que se midio en vivo).
+#
+# Dgraph propio del carril: hsp383-zero + hsp383-alpha, red podman
+# hsp383-net, un volumen por contenedor, secreto ACL en volumen,
+# http 127.0.0.1:19430, grpc 127.0.0.1:19431, whitelist con la subred
+# de la pasarela. El alpha de nadie mas se toco.
+
+--------------------------------------------------------------------------------
+# Que NO se afirma, y por eso no se midio:
+# - el grupo no tiene target *_it propio: se mide en la suite en memoria
+#   sobre los mismos seams que los grupos de los formatos binarios ya
+#   ejercitan sobre el grafo real (raw_group::the_leaves). El limite esta
+#   declarado en docs/community/mcp-registry.md.
+# - compatibilidad con cliente nativo del upstream: la capacidad sigue
+#   siendo protocol_only y nada de esto la cambia.
+
+--------------------------------------------------------------------------------
+$ cargo fmt --all -- --check
+(sin salida = limpio)
+
+$ cargo clippy -p hodei-catalog -p hodei-artifacts-api --all-targets -- -D warnings
+    Checking hodei-catalog-storage v0.1.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp383/crates/hodei-catalog-storage)
+    Checking hodei-artifacts-api v0.2.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp383)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 26s
+
+$ bash scripts/check-openapi.sh
+the OpenAPI contract validates clean and the bundle is in sync
+--------------------------------------------------------------------------------
+$ cargo test -p hodei-catalog --lib mcp::group
+     Running unittests src/lib.rs (target/debug/deps/hodei_catalog-fe3e3ecb0b2cb326)
+
+running 8 tests
+test mcp::group::tests::an_empty_group_composes_to_nothing ... ok
+test mcp::group::tests::a_collision_is_identified_and_not_resolved_in_silence ... ok
+test mcp::group::tests::an_origin_says_which_catalog_it_came_from ... ok
+test mcp::group::tests::every_member_that_holds_other_content_is_named_as_kept_out ... ok
+test mcp::group::tests::the_precedence_follows_the_order_of_the_members_both_ways ... ok
+test mcp::group::tests::the_first_member_that_holds_the_coordinates_serves_them ... ok
+test mcp::group::tests::two_readings_of_the_same_configuration_give_the_same_composition ... ok
+test mcp::group::tests::the_listing_is_in_the_order_of_the_contract ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 445 filtered out; finished in 0.00s
+
+
+$ cargo test --test hsp383_mcp_group
+
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+
+$ cargo test --test hsp372_mcp_registry
+
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.11s
+
+
+$ cargo test --test hsp380_mcp_mirror
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+
+
+$ cargo test --test hsp385_console_fixture
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+
+$ cargo test --test ci_suites
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+--------------------------------------------------------------------------------
+# Los gates de la matriz de capacidades (AC#3), sobre el Dgraph del carril:
+# hsp383-alpha, http 127.0.0.1:19430, grpc 127.0.0.1:19431, con
+# HODEI_REQUIRE_IT=1 y --test-threads=1.
+
+$ HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19431 HODEI_GRAPH_IT_USER=groot \
+  HODEI_GRAPH_IT_PASSWORD=password HODEI_GRAPH_IT_ADMIN=127.0.0.1:19430 \
+  HODEI_REQUIRE_IT=1 cargo test --test hsp114_console_contract -- --test-threads=1
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 107.55s
+
+
+$ HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19431 HODEI_GRAPH_IT_USER=groot \
+  HODEI_GRAPH_IT_PASSWORD=password HODEI_GRAPH_IT_ADMIN=127.0.0.1:19430 \
+  HODEI_REQUIRE_IT=1 cargo test --test hsp142_capability_matrix -- --test-threads=1
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.01s
+
+
+================================================================================
+# RONDA DE ENDURECIMIENTO POST-REVISION (hallazgos P2 de la revision)
+#
+# fecha real de la corrida: 2026-12-05 (UTC)
+# commit atribuido: 7b9fec60a92da21893f94bf04718d34b15576066 (los gates de
+# esta ronda corrieron sobre ese arbol limpio; el commit que añade esta
+# evidencia toca solo este fichero)
+#
+# Lo que cierra esta ronda:
+# - H1 fix: lo servido por el grupo viene del entry elegido (lookup por
+#   miembro + coordenadas, rama por origen del entry, igualdad de digest
+#   afirmada fail-closed con la 503 problem ya declarada; sin modo de
+#   fallo nuevo). El dedup de kept_out pasa a ser por MIEMBRO.
+# - H2 test: la copia pendiente no esta en el grupo hasta que se aprueba;
+#   la revocada desaparece.
+# - H3 test: el lector parcial del lado del espejo no ve los nombres del
+#   privado; un miembro que no existe es 503 fail-closed, no pagina vacia.
+
+$ cargo fmt --all -- --check
+(sin salida = limpio)
+
+$ cargo clippy -p hodei-catalog -p hodei-artifacts-api --all-targets -- -D warnings
+    Checking hodei-artifacts-api v0.2.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp383)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 16s
+
+$ bash scripts/check-openapi.sh
+the OpenAPI contract validates clean and the bundle is in sync
+
+$ cargo test -p hodei-catalog --lib mcp::group
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 445 filtered out; finished in 0.00s
+
+
+$ cargo test --test hsp383_mcp_group
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+
+$ cargo test --test hsp372_mcp_registry
+
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+
+
+$ cargo test --test hsp380_mcp_mirror
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+
+
+$ cargo test --test hsp385_console_fixture
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+
+$ cargo test --test ci_suites
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+================================================================================

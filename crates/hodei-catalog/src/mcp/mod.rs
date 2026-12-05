@@ -42,6 +42,7 @@
 //! is not a heuristic about what a text looks like: it is that there is
 //! no slot where free text could be written at all.
 
+pub mod group;
 pub mod mirror;
 pub mod profile;
 pub mod schema;
@@ -817,7 +818,7 @@ pub const PROFILE: Profile = Profile {
     // registry is administrative and under Cedar, and it does not borrow
     // the identity flow of the public registry.
     accreditation: Accreditation::ProtocolOnly,
-    note: "the descriptors are published administratively under Cedar; the packages they point at are verified by digest, and the servers are never run",
+    note: "the descriptors are published administratively under Cedar; the packages they point at are verified by digest, and the servers are never run; the group of the catalogs is a read-only view of this same dialect over the private registry and the mirror, and is not a repository format",
 };
 
 /// A package of a descriptor.

@@ -934,7 +934,11 @@ fn the_permission(
 }
 
 /// The records of the mirror of the account.
-async fn the_records(
+///
+/// It is read by the mirror listing and by the **group of the catalogs**
+/// (HSP-383), whose members are read in the order of the group and whose
+/// mirror member contributes the records that are servable.
+pub(crate) async fn the_records(
     state: &AppState,
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,

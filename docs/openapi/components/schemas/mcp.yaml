@@ -32,22 +32,34 @@ McpServerList:
           example: 'acme/weather:1.0.0'
 McpServerDetail:
   type: object
-  description: Un descriptor con los metadatos del registro.
+  description: >
+    Un descriptor con los metadatos del registro. Leído a través del
+    **grupo de los catálogos** (el parámetro `catalog`), lleva además su
+    **origen** —el catálogo del que vino— y, cuando sus coordenadas
+    (nombre y versión) están en dos catálogos con contenido distinto, la
+    **colisión identificada**.
   required: [server]
   properties:
     server:
       $ref: './mcp.yaml#/McpDescriptor'
+    origin:
+      $ref: './mcp.yaml#/McpCatalogOrigin'
+    collision:
+      $ref: './mcp.yaml#/McpCatalogCollision'
     _meta:
       type: object
       description: Los metadatos del registro, con la clave del upstream.
       properties:
         'io.modelcontextprotocol.registry/official':
           type: object
-          description: El estado del descriptor en el registro.
+          description: >
+            El estado del descriptor en el registro. Leído del grupo de
+            los catálogos, el estado de un descriptor del espejo es el
+            que el upstream declara (`active` o `deprecated`).
           properties:
             status:
               type: string
-              enum: [active]
+              enum: [active, deprecated]
               description: El estado del descriptor.
             statusChangedAt:
               type: string
@@ -64,6 +76,52 @@ McpServerDetail:
             isLatest:
               type: boolean
               description: Si es la última versión publicada del servidor.
+McpCatalogOrigin:
+  type: object
+  description: >
+    De qué catálogo salió el descriptor que el grupo sirve. La identidad
+    de un descriptor del grupo es su nombre, su versión **y su origen**:
+    dos registros con el mismo nombre y versión en catálogos distintos
+    son dos registros, y por eso su colisión se puede identificar.
+  required: [catalog]
+  properties:
+    catalog:
+      type: string
+      description: El catálogo de origen.
+      enum: [private, mirrored]
+      example: private
+    upstream_id:
+      type: string
+      description: >
+        El upstream del que el espejo leyó la copia, cuando el origen es
+        `mirrored`.
+      example: official
+McpCatalogCollision:
+  type: object
+  description: >
+    Una colisión **identificada**: el mismo nombre y versión en dos
+    catálogos con contenido distinto. El grupo no la resuelve en
+    silencio y no funde los dos documentos: sirve el que la precedencia
+    (el orden de los miembros) elige, dice de dónde es el que sirve y
+    nombra los orígenes que quedaron fuera. Los paquetes de la respuesta
+    son siempre los del descriptor servido, con sus transportes: nunca
+    se mezclan.
+  required: [served, kept_out]
+  properties:
+    name:
+      type: string
+      description: El nombre del servidor de la colisión.
+      example: 'acme/weather'
+    version:
+      type: string
+      description: La versión de la colisión.
+      example: '1.0.0'
+    served:
+      $ref: './mcp.yaml#/McpCatalogOrigin'
+    kept_out:
+      type: array
+      description: Los orígenes que tienen esas coordenadas con otro contenido.
+      items: { $ref: './mcp.yaml#/McpCatalogOrigin' }
 McpDescriptor:
   type: object
   description: >
@@ -289,7 +347,10 @@ McpPublishedDescriptor:
   description: >
     El descriptor publicado: el documento que **compuso** el registro (no
     los bytes del publicador), su digest, el momento de la publicación y
-    el veredicto del registro sobre lo que el descriptor apunta.
+    el veredicto del registro sobre lo que el descriptor apunta. Leído a
+    través del **grupo de los catálogos**, lleva además su origen y, si
+    vino del espejo, su **revisión** (la aprobación de la copia) y el
+    estado de sus paquetes tal y como el espejo lo registró.
   required: [server, digest, size_bytes, published_at, resolution]
   properties:
     server:
@@ -306,6 +367,21 @@ McpPublishedDescriptor:
       type: string
       format: date-time
       description: El momento de la publicación.
+    origin:
+      $ref: './mcp.yaml#/McpCatalogOrigin'
+    collision:
+      $ref: './mcp.yaml#/McpCatalogCollision'
+    revision:
+      $ref: './mcp.yaml#/McpMirrorApproval'
+    packages:
+      type: array
+      description: >
+        El estado de los paquetes que el espejo registró (presente solo
+        en los descriptores que vienen del espejo): cada paquete dice si
+        lo aloja este despliegue, si lo puede servir su espejo de
+        ecosistema, o si no lo tiene (`not_vendored`) o no lo puede
+        servir ahora (`not_ready_offline`).
+      items: { $ref: './mcp.yaml#/McpMirrorPackage' }
     resolution:
       $ref: './mcp.yaml#/McpResolution'
 McpResolution:

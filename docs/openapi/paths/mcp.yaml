@@ -76,6 +76,15 @@ mcpServers:
       El orden es el del contrato: por nombre y luego por versión como
       texto, en ascendente, de modo que el primer resultado de un
       servidor no es necesariamente su última versión.
+
+      Con el parámetro `catalog` la misma superficie lee el **grupo de
+      los catálogos** que el parámetro nombre (HSP-383): la unión del
+      subregistro privado y del espejo, con la precedencia del orden de
+      los miembros del grupo. No es otro servicio de descubrimiento: es
+      la misma superficie leída a través de un catálogo compuesto, y
+      cada descriptor dice de qué catálogo vino (`origin`), con la
+      colisión identificada cuando dos catálogos tienen el mismo nombre
+      y versión con contenido distinto (`collision`).
     parameters:
       - name: cursor
         in: query
@@ -112,6 +121,18 @@ mcpServers:
           Lo declara el contrato, y aquí no hace nada: el registro no
           borra, y la bandera no cambia la respuesta.
         schema: { type: boolean }
+      - name: catalog
+        in: query
+        required: false
+        description: >
+          La clave de un **grupo** de los catálogos de la cuenta (un
+          repositorio raw en modalidad `group` cuyos miembros son los
+          catálogos MCP, en el orden de la precedencia). Sin él, la
+          lectura es la del subregistro privado de siempre. Una clave
+          que no nombra un grupo de catálogos es un catálogo vacío: la
+          respuesta no dice si la clave existe.
+        schema: { type: string }
+        example: mcp-group
     responses:
       '200':
         description: La página de descriptores.
@@ -179,6 +200,16 @@ mcpServerVersions:
         description: "El nombre del servidor: un namespace y un nombre, con la barra codificada."
         schema: { type: string }
         example: 'acme%2Fweather'
+      - name: catalog
+        in: query
+        required: false
+        description: >
+          La clave de un **grupo** de los catálogos de la cuenta: las
+          versiones se leen de la unión de sus miembros, con la
+          precedencia del orden del grupo. Sin él, la lectura es la del
+          subregistro privado.
+        schema: { type: string }
+        example: mcp-group
     responses:
       '200':
         description: Las versiones del servidor.
@@ -247,6 +278,16 @@ mcpServerVersion:
         description: La versión del servidor, o `latest`.
         schema: { type: string }
         example: '1.0.0'
+      - name: catalog
+        in: query
+        required: false
+        description: >
+          La clave de un **grupo** de los catálogos de la cuenta: el
+          descriptor se lee de la unión de sus miembros, con la
+          precedencia del orden del grupo. Sin él, la lectura es la del
+          subregistro privado.
+        schema: { type: string }
+        example: mcp-group
     responses:
       '200':
         description: El descriptor de la versión.

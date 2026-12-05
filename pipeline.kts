@@ -206,6 +206,10 @@ pipeline {
                                     // HSP-380: el espejo del registro oficial de MCP, con su upstream
                                     // en proceso, su catalogo en memoria y la allowlist de egress.
                                     "--test hsp380_mcp_mirror",
+                                    // HSP-383: el grupo de los catalogos MCP, la vista del mismo
+                                    // dialecto sobre el privado y el espejo, con su colision
+                                    // identificada, su aislamiento y su paginacion determinista.
+                                    "--test hsp383_mcp_group",
                                 ).joinToString(" "),
                             )
                         )

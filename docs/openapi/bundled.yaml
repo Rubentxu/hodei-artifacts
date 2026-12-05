@@ -1439,6 +1439,7 @@ paths:
       description: |
         La página de descriptores de la cuenta que pregunta, con los filtros y el cursor del contrato v0.1. El namespace de un descriptor pertenece a la cuenta que lo publica: no se ve lo de otra cuenta.
         El orden es el del contrato: por nombre y luego por versión como texto, en ascendente, de modo que el primer resultado de un servidor no es necesariamente su última versión.
+        Con el parámetro `catalog` la misma superficie lee el **grupo de los catálogos** que el parámetro nombre (HSP-383): la unión del subregistro privado y del espejo, con la precedencia del orden de los miembros del grupo. No es otro servicio de descubrimiento: es la misma superficie leída a través de un catálogo compuesto, y cada descriptor dice de qué catálogo vino (`origin`), con la colisión identificada cuando dos catálogos tienen el mismo nombre y versión con contenido distinto (`collision`).
       parameters:
         - name: cursor
           in: query
@@ -1485,6 +1486,14 @@ paths:
             Lo declara el contrato, y aquí no hace nada: el registro no borra, y la bandera no cambia la respuesta.
           schema:
             type: boolean
+        - name: catalog
+          in: query
+          required: false
+          description: |
+            La clave de un **grupo** de los catálogos de la cuenta (un repositorio raw en modalidad `group` cuyos miembros son los catálogos MCP, en el orden de la precedencia). Sin él, la lectura es la del subregistro privado de siempre. Una clave que no nombra un grupo de catálogos es un catálogo vacío: la respuesta no dice si la clave existe.
+          schema:
+            type: string
+          example: mcp-group
       responses:
         '200':
           description: La página de descriptores.
@@ -1545,6 +1554,14 @@ paths:
           schema:
             type: string
           example: acme%2Fweather
+        - name: catalog
+          in: query
+          required: false
+          description: |
+            La clave de un **grupo** de los catálogos de la cuenta: las versiones se leen de la unión de sus miembros, con la precedencia del orden del grupo. Sin él, la lectura es la del subregistro privado.
+          schema:
+            type: string
+          example: mcp-group
       responses:
         '200':
           description: Las versiones del servidor.
@@ -1612,6 +1629,14 @@ paths:
           schema:
             type: string
           example: 1.0.0
+        - name: catalog
+          in: query
+          required: false
+          description: |
+            La clave de un **grupo** de los catálogos de la cuenta: el descriptor se lee de la unión de sus miembros, con la precedencia del orden del grupo. Sin él, la lectura es la del subregistro privado.
+          schema:
+            type: string
+          example: mcp-group
       responses:
         '200':
           description: El descriptor de la versión.
@@ -1823,6 +1848,14 @@ paths:
           schema:
             type: string
           example: 1.0.0
+        - name: catalog
+          in: query
+          required: false
+          description: |
+            La clave de un **grupo** de los catálogos de la cuenta: el descriptor se lee de la unión de sus miembros, con la precedencia del orden del grupo. Sin él, la lectura es la del subregistro privado. Un descriptor que viene del espejo lleva su origen, su revisión y el estado de sus paquetes.
+          schema:
+            type: string
+          example: mcp-group
       responses:
         '200':
           description: El descriptor, con el veredicto sobre lo que apunta.
@@ -3910,26 +3943,75 @@ components:
           description: Los remotos que sirve el servidor.
           items:
             $ref: '#/components/schemas/McpRemote'
+    McpCatalogOrigin:
+      type: object
+      description: |
+        De qué catálogo salió el descriptor que el grupo sirve. La identidad de un descriptor del grupo es su nombre, su versión **y su origen**: dos registros con el mismo nombre y versión en catálogos distintos son dos registros, y por eso su colisión se puede identificar.
+      required:
+        - catalog
+      properties:
+        catalog:
+          type: string
+          description: El catálogo de origen.
+          enum:
+            - private
+            - mirrored
+          example: private
+        upstream_id:
+          type: string
+          description: |
+            El upstream del que el espejo leyó la copia, cuando el origen es `mirrored`.
+          example: official
+    McpCatalogCollision:
+      type: object
+      description: |
+        Una colisión **identificada**: el mismo nombre y versión en dos catálogos con contenido distinto. El grupo no la resuelve en silencio y no funde los dos documentos: sirve el que la precedencia (el orden de los miembros) elige, dice de dónde es el que sirve y nombra los orígenes que quedaron fuera. Los paquetes de la respuesta son siempre los del descriptor servido, con sus transportes: nunca se mezclan.
+      required:
+        - served
+        - kept_out
+      properties:
+        name:
+          type: string
+          description: El nombre del servidor de la colisión.
+          example: acme/weather
+        version:
+          type: string
+          description: La versión de la colisión.
+          example: 1.0.0
+        served:
+          $ref: '#/components/schemas/McpCatalogOrigin'
+        kept_out:
+          type: array
+          description: Los orígenes que tienen esas coordenadas con otro contenido.
+          items:
+            $ref: '#/components/schemas/McpCatalogOrigin'
     McpServerDetail:
       type: object
-      description: Un descriptor con los metadatos del registro.
+      description: |
+        Un descriptor con los metadatos del registro. Leído a través del **grupo de los catálogos** (el parámetro `catalog`), lleva además su **origen** —el catálogo del que vino— y, cuando sus coordenadas (nombre y versión) están en dos catálogos con contenido distinto, la **colisión identificada**.
       required:
         - server
       properties:
         server:
           $ref: '#/components/schemas/McpDescriptor'
+        origin:
+          $ref: '#/components/schemas/McpCatalogOrigin'
+        collision:
+          $ref: '#/components/schemas/McpCatalogCollision'
         _meta:
           type: object
           description: Los metadatos del registro, con la clave del upstream.
           properties:
             io.modelcontextprotocol.registry/official:
               type: object
-              description: El estado del descriptor en el registro.
+              description: |
+                El estado del descriptor en el registro. Leído del grupo de los catálogos, el estado de un descriptor del espejo es el que el upstream declara (`active` o `deprecated`).
               properties:
                 status:
                   type: string
                   enum:
                     - active
+                    - deprecated
                   description: El estado del descriptor.
                 statusChangedAt:
                   type: string
@@ -4073,6 +4155,98 @@ components:
           description: Los problemas del perfil cerrado de este registro.
           items:
             $ref: '#/components/schemas/McpValidationIssue'
+    McpMirrorApproval:
+      type: object
+      description: |
+        La revisión del descriptor. Un descriptor sincronizado está `pending` y el listado privado no lo muestra hasta que alguien lo aprueba.
+      required:
+        - state
+      properties:
+        state:
+          type: string
+          enum:
+            - pending
+            - approved
+            - revoked
+          description: El estado de la revisión.
+          example: approved
+        by:
+          type: string
+          description: Quién aprobó o revocó, si alguien lo hizo.
+          example: alice
+        at:
+          type: string
+          format: date-time
+          description: Cuándo se decidió.
+        reason:
+          type: string
+          nullable: true
+          description: Por qué se revocó, si se dijo.
+    McpMirrorPackageState:
+      type: object
+      description: |
+        Lo que este despliegue puede hacer con el paquete. Es **explícito**: un catálogo de descriptores no es una caché de binarios.
+      required:
+        - kind
+      properties:
+        kind:
+          type: string
+          enum:
+            - hosted
+            - mirrorable
+            - not_vendored
+            - not_ready_offline
+          description: |
+            `hosted`: el paquete lo aloja este despliegue. `mirrorable`: se puede pedir al espejo de este despliegue para ese ecosistema. `not_vendored`: es una referencia a otro registro y este despliegue no la aloja ni la descarga. `not_ready_offline`: el despliegue no puede alcanzar al upstream ahora, así que los bytes no están prometidos.
+          example: hosted
+        repository:
+          type: string
+          description: El repositorio de la cuenta que lo guarda o lo espeja.
+          example: npm-hosted
+        digest:
+          type: string
+          description: El digest del artefacto en el catálogo (con `hosted`).
+        format:
+          type: string
+          description: El formato del repositorio que lo espeja (con `mirrorable`).
+          example: npm
+        path:
+          type: string
+          nullable: true
+          description: |
+            La ruta del paquete en ese espejo, cuando se puede calcular sin preguntarle a nadie (con `mirrorable`).
+          example: weather-mcp/-/weather-mcp-1.0.0.tgz
+    McpMirrorPackage:
+      type: object
+      description: Un paquete de un descriptor sincronizado.
+      required:
+        - registry_type
+        - identifier
+        - state
+      properties:
+        registry_type:
+          type: string
+          description: El tipo de registro del que viene el paquete.
+          example: npm
+        identifier:
+          type: string
+          description: El nombre del paquete.
+          example: weather-mcp
+        version:
+          type: string
+          nullable: true
+          description: La versión que declara el descriptor.
+          example: 1.0.0
+        file_sha256:
+          type: string
+          nullable: true
+          description: El digest que declara el descriptor.
+        registry_base_url:
+          type: string
+          nullable: true
+          description: La dirección del registro del que viene el paquete.
+        state:
+          $ref: '#/components/schemas/McpMirrorPackageState'
     McpPackageResolution:
       type: object
       description: |
@@ -4169,7 +4343,7 @@ components:
     McpPublishedDescriptor:
       type: object
       description: |
-        El descriptor publicado: el documento que **compuso** el registro (no los bytes del publicador), su digest, el momento de la publicación y el veredicto del registro sobre lo que el descriptor apunta.
+        El descriptor publicado: el documento que **compuso** el registro (no los bytes del publicador), su digest, el momento de la publicación y el veredicto del registro sobre lo que el descriptor apunta. Leído a través del **grupo de los catálogos**, lleva además su origen y, si vino del espejo, su **revisión** (la aprobación de la copia) y el estado de sus paquetes tal y como el espejo lo registró.
       required:
         - server
         - digest
@@ -4191,6 +4365,18 @@ components:
           type: string
           format: date-time
           description: El momento de la publicación.
+        origin:
+          $ref: '#/components/schemas/McpCatalogOrigin'
+        collision:
+          $ref: '#/components/schemas/McpCatalogCollision'
+        revision:
+          $ref: '#/components/schemas/McpMirrorApproval'
+        packages:
+          type: array
+          description: |
+            El estado de los paquetes que el espejo registró (presente solo en los descriptores que vienen del espejo): cada paquete dice si lo aloja este despliegue, si lo puede servir su espejo de ecosistema, o si no lo tiene (`not_vendored`) o no lo puede servir ahora (`not_ready_offline`).
+          items:
+            $ref: '#/components/schemas/McpMirrorPackage'
         resolution:
           $ref: '#/components/schemas/McpResolution'
     McpPublicationRequest:
@@ -4381,98 +4567,6 @@ components:
           description: |
             El digest del **documento del fabricante**. Es el digest de lo que él publicó, no el de una reescritura.
           example: 4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c
-    McpMirrorApproval:
-      type: object
-      description: |
-        La revisión del descriptor. Un descriptor sincronizado está `pending` y el listado privado no lo muestra hasta que alguien lo aprueba.
-      required:
-        - state
-      properties:
-        state:
-          type: string
-          enum:
-            - pending
-            - approved
-            - revoked
-          description: El estado de la revisión.
-          example: approved
-        by:
-          type: string
-          description: Quién aprobó o revocó, si alguien lo hizo.
-          example: alice
-        at:
-          type: string
-          format: date-time
-          description: Cuándo se decidió.
-        reason:
-          type: string
-          nullable: true
-          description: Por qué se revocó, si se dijo.
-    McpMirrorPackageState:
-      type: object
-      description: |
-        Lo que este despliegue puede hacer con el paquete. Es **explícito**: un catálogo de descriptores no es una caché de binarios.
-      required:
-        - kind
-      properties:
-        kind:
-          type: string
-          enum:
-            - hosted
-            - mirrorable
-            - not_vendored
-            - not_ready_offline
-          description: |
-            `hosted`: el paquete lo aloja este despliegue. `mirrorable`: se puede pedir al espejo de este despliegue para ese ecosistema. `not_vendored`: es una referencia a otro registro y este despliegue no la aloja ni la descarga. `not_ready_offline`: el despliegue no puede alcanzar al upstream ahora, así que los bytes no están prometidos.
-          example: hosted
-        repository:
-          type: string
-          description: El repositorio de la cuenta que lo guarda o lo espeja.
-          example: npm-hosted
-        digest:
-          type: string
-          description: El digest del artefacto en el catálogo (con `hosted`).
-        format:
-          type: string
-          description: El formato del repositorio que lo espeja (con `mirrorable`).
-          example: npm
-        path:
-          type: string
-          nullable: true
-          description: |
-            La ruta del paquete en ese espejo, cuando se puede calcular sin preguntarle a nadie (con `mirrorable`).
-          example: weather-mcp/-/weather-mcp-1.0.0.tgz
-    McpMirrorPackage:
-      type: object
-      description: Un paquete de un descriptor sincronizado.
-      required:
-        - registry_type
-        - identifier
-        - state
-      properties:
-        registry_type:
-          type: string
-          description: El tipo de registro del que viene el paquete.
-          example: npm
-        identifier:
-          type: string
-          description: El nombre del paquete.
-          example: weather-mcp
-        version:
-          type: string
-          nullable: true
-          description: La versión que declara el descriptor.
-          example: 1.0.0
-        file_sha256:
-          type: string
-          nullable: true
-          description: El digest que declara el descriptor.
-        registry_base_url:
-          type: string
-          nullable: true
-          description: La dirección del registro del que viene el paquete.
-        state:
-          $ref: '#/components/schemas/McpMirrorPackageState'
     McpMirrorRecord:
       type: object
       description: |
