@@ -986,15 +986,17 @@ La selección se sustenta en uso real contrastado en el spike:
 
 ## HF — repositorios Hugging Face hosted (lectura)
 
-> **Limitación vigente (HSP-218, revisión de integración).** El release **no
-> tiene ingesta por API** para HF: el handler solo admite `GET`/`HEAD` y el
-> contenido entra únicamente por la siembra del operador
-> (`HODEI_SEED_HF`, usada por la suite). Por eso `hf` **no es una modalidad
-> servida**: `serves_modes` es vacío, no se ofrece en `/api/v1/capabilities`,
-> no se puede crear un repositorio `hf` por API y la matriz de conformidad
-> lo marca `NOT_SUPPORTED` en hosted, proxy y group. Lo que sí está probado
-> con cliente real (`hsp218_hf_client`, `hf` 1.2.3) es la **lectura** del
-> contenido sembrado. Declarar `hosted` exige antes una ingesta por API.
+> **Limitación superada (HSP-369).** El release **ya tiene ingesta por API**
+> para HF: la modalidad `hosted` de `hf` es **servida** y está acreditada con
+> el cliente real (`tests/hsp369_hf_hosted_client.rs`, `hf` 1.2.3), que
+> publica un modelo con `hf upload` y lo baja por su commit con
+> `hf download --revision <commit>`. La lectura del contenido **sembrado**
+> (`hsp218_hf_client`) sigue funcionando y la sirve el mismo dialecto
+> (`hf-hub-hosted`). El dialecto de escritura y sus límites están en
+> [`docs/community/hf-hosted.md`](../docs/community/hf-hosted.md) y el
+> contrato medido en
+> [`docs/community/hf-hosted-contract.md`](../docs/community/hf-hosted-contract.md).
+> Lo que este contrato describe es la **lectura**, que no ha cambiado.
 
 ### 1. Qué afirma este contrato
 
@@ -1034,9 +1036,12 @@ cae a la ruta HTTP clásica (decisión del fixture del spike, documentada).
 El scoping es el del hub: el cliente lleva el token como
 `Authorization: Bearer`, se verifica como credencial bearer del principal
 y otro principal no ve el repositorio de la cuenta primera. Un modelo del
-catálogo es el conjunto de assets `artifacts/{owner}/{name}/{rfilename}`;
-la escritura no se declara (el upload clásico y el xet quedan fuera) y el
-contenido entra por la siembra del hub.
+catálogo sembrado es el conjunto de assets
+`artifacts/{owner}/{name}/{rfilename}`; el contenido entra por la siembra
+del hub. Lo que el cliente **publica** (HSP-369) vive en sus propios assets
+—`{owner}/{name}/file/{digest}/{rfilename}` y
+`{owner}/{name}/revision/{commit}`— y lo publica el dialecto de escritura
+(`hf-hub-hosted`), no este.
 
 ### 2. Cómo se comprueba
 
@@ -1059,15 +1064,102 @@ contenido entra por la siembra del hub.
 
 ### 3. Lo que este contrato NO promete
 
-- **No hay escritura.** Ni el upload clásico ni el protocolo xet se
-  declaran: la superficie es de lectura y el contenido entra por la
-  siembra del hub. El dialecto de escritura queda para decisión
-  posterior.
-- **No hay proxy ni group para hf.** El upstream real anuncia xet y
-  entrega por redirects firmados a un CDN: otro dialecto que no se ha
-  probado con cliente.
-- **Una sola revisión servida.** `main` y el commit del snapshot; no hay
-  ramas ni historial de commits en la hosted.
+- **El protocolo xet no se declara.** El cliente `hf` 1.2.3 lo **ofrece** en
+  el batch LFS, pero el **servidor elige** la transferencia y Hodei elige
+  siempre `basic` (un `PUT` por fichero). Tampoco se sirve `multipart`. La
+  variante de escritura es LFS básico, y su límite es el del cliente: por la
+  vía clásica no se baja un fichero de más de 50 GB.
+- **No hay group para hf.** El `proxy` sí existe (HSP-368, `hf-hub-proxy`:
+  resuelve la revisión contra el upstream declarado, fija el commit al que
+  resuelve y conserva lo que descarga), pero componer una resolución entre
+  miembros no está probado con el cliente real, así que `group` no se
+  declara.
+- **El contenido sembrado sirve una sola revisión.** `main` y el commit del
+  snapshot; el historial de commits y las ramas son de lo que el cliente
+  **publica** (HSP-369), no de lo que el operador siembra.
 - **El rigor del cliente es del cliente.** El CLI no verifica el sha256
   de la descarga (solo el tamaño): es el límite documentado arriba, y el
   hub lo cubre desde el CAS, no desde el wire.
+
+---
+
+## HF HOSTED — repositorios Hugging Face hosted (ingesta con el cliente real) — HSP-369
+
+### 1. Qué afirma este contrato
+
+Un repositorio `hf` en modalidad `hosted` **publica** modelos contra la API
+de Hodei con el cliente **`hf` real** (`huggingface_hub` 1.2.3), y lo
+publicado se **resuelve** con el mismo cliente por su commit. El dialecto no
+es una hipótesis: está **medido** contra un servidor de eco que registra
+toda la transacción, y la transcripción está en
+[`docs/community/hf-hosted-contract.md`](../docs/community/hf-hosted-contract.md)
+con su arnés reproducible en `uat/hf-contract/`.
+
+La transacción de publicación, en el orden en que el cliente la recorre:
+
+1. `POST /hf/{repo}/api/repos/create` — la creación del repositorio del
+   modelo. La respuesta lleva una `url` **absoluta** que empieza por el
+   endpoint del cliente: es como el cliente aprende el `namespace/name`.
+2. `POST /hf/{repo}/api/models/{owner}/{name}/preupload/{rev}` — el modo de
+   cada fichero (`lfs` o `regular`). **El umbral lo decide el servidor**, no
+   el cliente.
+3. `POST /hf/{repo}/{owner}/{name}.git/info/lfs/objects/batch` — por objeto,
+   dónde subir y dónde verificar. La respuesta elige la transferencia:
+   `basic`, un `PUT` por fichero.
+4. `PUT /hf/{repo}/lfs/put/{owner}/{name}/{oid}/{size}` — los bytes. **Sin
+   credencial**: la URL **es** la credencial, y está firmada y atada a la
+   cuenta, el repositorio, el modelo, el digest y el tamaño. El digest se
+   comprueba **mientras** los bytes entran en el almacén.
+5. `POST /hf/{repo}/lfs/verify/{owner}/{name}/{oid}` — la verificación.
+6. `POST /hf/{repo}/api/models/{owner}/{name}/commit/{rev}` — el commit, en
+   ndjson. Responde `{"commitUrl": ..., "commitOid": "<40 hex>"}`.
+
+La lectura es la que ya se servía (`GET` del documento de revisión, `HEAD`
+del `resolve` con `302`, `GET` del blob en streaming), más la **API de
+árbol** (`GET /hf/{repo}/api/models/{owner}/{name}/tree/{rev}`), que el
+cliente pide cuando los `siblings` del documento no son de fiar.
+
+El commit es un **sha1 de 40 hexadecimales**, porque el cliente solo trata
+como commit lo que casa con `REGEX_COMMIT_HASH = ^[0-9a-f]{40}$`. Se calcula
+sobre el árbol (la lista ordenada de `digest filename`), el padre, el
+resumen y el momento: nombra la **publicación**, no solo el contenido. Lo
+que nombra el contenido es el **sha256** de cada fichero.
+
+La **visibilidad** es la del seam de publicación: los bytes, después el
+documento del commit, después la cabeza de la rama (con precondición
+optimista). Un commit que nombra un objeto que no se subió se rechaza con
+`409` y **no deja revisión visible**.
+
+### 2. Cómo se comprueba
+
+- `tests/hsp369_hf_hosted_client.rs`: el cliente **`hf` real** (fijado por
+  `HF_BIN`, con assert de versión `1.x`; **falla si el cliente no está**)
+  publica un modelo con `hf upload` y lo baja con `hf download --revision
+  <commit>` desde una caché **vacía** y otro `HF_HOME`. La evidencia no es
+  el `exit 0`: es el **sha256 de lo instalado igual al de lo publicado**, con
+  el `GET` de los bytes en la transcripción. La misma suite cubre el
+  artefacto grande (12 MiB, en streaming y con la cuota de la cuenta
+  contando) y las negativas de AC-2: sin credencial (`401`), con otra
+  cuenta (`404`), un commit a medias (`409` y sin revisión visible), la
+  cuota excedida (`413`) y Cedar negando la subida (`403`).
+- La gramática vive en `hodei_catalog::hf` (pura, con sus unitarios) y los
+  efectos en `src/handlers/hf.rs`.
+
+### 3. Lo que este contrato NO promete
+
+- **El protocolo xet no se declara.** El cliente lo **ofrece**, pero el
+  servidor elige la transferencia y Hodei elige `basic`; `xet-write-token`
+  no se implementa. Tampoco se sirve `multipart`.
+- **El límite de 50 GB del cliente.** Por la vía clásica, el CLI rechaza
+  bajar un fichero de más de 50 GB y pide Xet: ese modelo no se puede
+  descargar con este release.
+- **La ingesta necesita una clave de firma** (`[signing]`), porque la URL de
+  subida **es** la credencial y el `PUT` de los bytes no lleva ninguna. Sin
+  clave, la modalidad no se anuncia como servida y la creación del
+  repositorio se rechaza.
+- **Los assets de una publicación fallida no se borran.** Los bytes ya
+  subidos quedan en el CAS (que no borra por caducar); lo que no queda es la
+  revisión.
+- **Lo sembrado y lo publicado no se mezclan.** Son dos espacios con sus
+  propios assets, y la cabeza de `main` es la del contenido publicado
+  cuando lo hay.
