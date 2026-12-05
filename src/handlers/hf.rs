@@ -188,19 +188,8 @@ pub async fn handle(
     // the upload is the credential. It is verified before anything else,
     // and it is bound to the method, to the path, to the repository, to
     // the account and to the principal that asked for it.
-    if !reading && let Some(WriteRoute::LfsPut(model, oid, size)) = hf::parse_write(&rest) {
-        return the_upload(
-            &state,
-            &origin,
-            &uri,
-            request,
-            &repository_key,
-            model,
-            &oid,
-            size,
-            &correlation,
-        )
-        .await;
+    if !reading && let Some(route @ WriteRoute::LfsPut(..)) = hf::parse_write(&rest) {
+        return the_upload(&state, &uri, request, &repository_key, route, &correlation).await;
     }
 
     if reading {
@@ -578,16 +567,15 @@ async fn the_hosted_revision(
             document,
         });
     }
-    if rev == "main" {
-        if let Some((document, revision)) =
+    if rev == "main"
+        && let Some((document, revision)) =
             the_ingested_document_of(state, context, repository, model, "main").await?
-        {
-            return Ok(Hosted::Ingested {
-                commit: revision.commit.clone(),
-                revision,
-                document,
-            });
-        }
+    {
+        return Ok(Hosted::Ingested {
+            commit: revision.commit.clone(),
+            revision,
+            document,
+        });
     }
     // The listing the operator seeded.
     let snapshot = the_snapshot(state, context, repository, model).await?;
@@ -998,15 +986,15 @@ fn the_capability_url(
 /// carries.
 async fn the_upload(
     state: &AppState,
-    _origin: &TheOrigin,
     uri: &OriginalUri,
     request: Request<Body>,
     repository_key: &str,
-    model: ModelRef,
-    oid: &str,
-    size: u64,
+    object: WriteRoute,
     correlation: &str,
 ) -> Result<Response, Failure> {
+    let WriteRoute::LfsPut(model, oid, size) = object else {
+        return Err(Failure::the_absence());
+    };
     let claims = the_claims(uri)?;
     state
         .signed_urls
@@ -1071,6 +1059,7 @@ async fn the_upload(
 /// then the mode of the repository decides whether it accepts writes. A
 /// caller without permission always gets a 403, and an authorized caller
 /// against a repository that does not accept writes gets a 405.
+#[allow(clippy::too_many_arguments)]
 async fn write(
     state: &AppState,
     origin: &TheOrigin,
