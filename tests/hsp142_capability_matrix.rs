@@ -64,7 +64,7 @@ use hodei_authz::{
 use hodei_catalog::conformance::{
     Accreditation, AuditFailure, CaseObservation, ConformanceCase, ConformanceCell, Outcome,
     PROFILE_VERSION, Verification, accredits, audit, parse_observation_report, refuses,
-    served_pairs, verify_case, verify_observation,
+    served_pairs, verify_case, verify_cell, verify_observation,
 };
 use hodei_catalog::{RepositoryFormat, RepositoryMode};
 use serde_json::{Value, json};
@@ -1156,4 +1156,93 @@ fn the_declaration_and_the_observation_are_two_voices() {
     // verdict: the absence of a report is not a verification. The
     // endpoint side of this rule is measured in
     // `the_capabilities_offer_exactly_what_the_release_serves`.
+}
+
+/// A native PASS without the identity of the client that ran it does not
+/// accredit the client (HSP-389, REV-04).
+///
+/// The guarantee a native case examines is "this declared client binary
+/// works against this repository". A result that proves that guarantee
+/// has to say **which** client ran and **where**: a `PASS` with no
+/// recorded client version, with the version of another client, or with
+/// no route exercised is the declaration wearing a green coat — it stays
+/// what the registry already declares (support), and the observed
+/// verdict says so instead of calling it verification. A `NOT_RUN`, a
+/// `FAIL` and the result of another build never verify, and a pass that
+/// does carry the identity of the declared client and the route it
+/// exercised still verifies: the rule refuses the anonymous, not the
+/// run.
+///
+/// RED by design at the time of the commit: on `d29bd4f` the bare pass
+/// verifies, and the strict assertions of this test fail. This commit is
+/// **not** the deliverable; the verifier catches up in the next one.
+#[test]
+fn a_native_pass_without_client_identity_does_not_accredit_the_client() {
+    let npm_group = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Group);
+    let case = npm_group.cases.first().expect("npm group declares a case");
+    let the_observation = |client_version: Option<&str>, route: Option<&str>| CaseObservation {
+        suite: case.suite.to_string(),
+        case: case.case.to_string(),
+        outcome: Outcome::Pass,
+        commit: "b1".to_string(),
+        client_version: client_version.map(str::to_string),
+        route: route.map(str::to_string),
+    };
+
+    // A pass with no client version and no route is anonymous: the report
+    // says it ran, and says nothing about the client that would have to
+    // have run. It does not accredit the client.
+    let bare = the_observation(None, None);
+    let verdict = verify_observation(case, std::slice::from_ref(&bare), "b1");
+    assert!(
+        !verdict.is_verified(),
+        "a native pass without the identity of the client does not accredit the client: {verdict:?}"
+    );
+    assert!(
+        verdict
+            .reason()
+            .is_some_and(|reason| reason.contains("no client version") && reason.contains("no route")),
+        "the verdict names what the run never recorded: {verdict:?}"
+    );
+
+    // The version of ANOTHER client is not the version of the declared
+    // client: `pnpm` is not `npm`, whatever it passes for.
+    let impersonated = the_observation(Some("pnpm 9.1.0"), Some("/npm/npm-all/left-pad"));
+    let verdict = verify_observation(case, std::slice::from_ref(&impersonated), "b1");
+    assert!(
+        !verdict.is_verified(),
+        "the version of another client does not accredit the declared client: {verdict:?}"
+    );
+    assert!(
+        verdict
+            .reason()
+            .is_some_and(|reason| reason.contains("pnpm 9.1.0")),
+        "the verdict names the version that does not name the client: {verdict:?}"
+    );
+
+    // A pass with the version but with no route exercised says nothing
+    // about where the client actually went: it does not accredit either.
+    let unplaced = the_observation(Some("npm 10.8.1"), None);
+    let verdict = verify_observation(case, std::slice::from_ref(&unplaced), "b1");
+    assert!(
+        !verdict.is_verified(),
+        "a native pass with no route exercised does not accredit the client: {verdict:?}"
+    );
+
+    // And the cell does not stand on an anonymous pass: the cell is
+    // verified when every declared case verifies, and this one does not.
+    let verdict = verify_cell(&npm_group, std::slice::from_ref(&bare), "b1");
+    assert!(
+        !verdict.is_verified(),
+        "the cell does not verify on an anonymous pass: {verdict:?}"
+    );
+
+    // The positive control: the pass that says what ran and where keeps
+    // verifying, today and after the rule.
+    let identified = the_observation(Some("npm 10.8.1"), Some("/npm/npm-all/left-pad"));
+    let verdict = verify_observation(case, std::slice::from_ref(&identified), "b1");
+    assert!(
+        verdict.is_verified(),
+        "a native pass with the declared client's version and the route still verifies: {verdict:?}"
+    );
 }
