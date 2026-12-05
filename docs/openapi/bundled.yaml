@@ -1494,7 +1494,7 @@ paths:
                 $ref: '#/components/schemas/McpServerList'
         '400':
           description: |
-            Un filtro no vale: el `limit` no es un número entre 1 y 100, el `cursor` no es un cursor de este registro, el `updated_since` no es un momento RFC 3339, o el `include_deleted` no es un booleano.
+            Un filtro no vale: el `limit` no es un número entre 1 y 100, el `cursor` no es un cursor de este registro, el `updated_since` no es un momento RFC 3339, o el `include_deleted` no es un booleano. También lo es una consulta que el enrutador no puede leer (un parámetro repetido): la superficie contesta **siempre** en `application/problem+json`.
           content:
             application/problem+json:
               schema:
@@ -1521,7 +1521,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/McpProblem'
         '503':
-          description: El catálogo o el almacén de contenido no están disponibles.
+          description: |
+            El catálogo, el almacén de contenido o el autenticador no están disponibles.
           content:
             application/problem+json:
               schema:
@@ -1552,7 +1553,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/McpServerList'
         '400':
-          description: El nombre del camino no es un nombre de servidor.
+          description: |
+            El nombre del camino no es un nombre de servidor, o el camino no se puede leer (un nombre que no es UTF-8): la superficie contesta **siempre** en `application/problem+json`.
           content:
             application/problem+json:
               schema:
@@ -1579,7 +1581,8 @@ paths:
         '408':
           description: La petición tardó más que el tiempo máximo de la petición.
         '503':
-          description: El catálogo o el almacén de contenido no están disponibles.
+          description: |
+            El catálogo, el almacén de contenido o el autenticador no están disponibles.
           content:
             application/problem+json:
               schema:
@@ -1617,7 +1620,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/McpServerDetail'
         '400':
-          description: El nombre del camino no es un nombre de servidor.
+          description: |
+            El nombre del camino no es un nombre de servidor, o el camino no se puede leer (un nombre que no es UTF-8): la superficie contesta **siempre** en `application/problem+json`.
           content:
             application/problem+json:
               schema:
@@ -1644,7 +1648,8 @@ paths:
         '408':
           description: La petición tardó más que el tiempo máximo de la petición.
         '503':
-          description: El catálogo o el almacén de contenido no están disponibles.
+          description: |
+            El catálogo, el almacén de contenido o el autenticador no están disponibles.
           content:
             application/problem+json:
               schema:
@@ -1736,7 +1741,7 @@ paths:
                 $ref: '#/components/schemas/McpPublishedDescriptor'
         '400':
           description: |
-            El camino o el documento no valen: el nombre no es un nombre de servidor, la versión no es una versión, el cuerpo no es un documento JSON, o el nombre o la versión del documento no son los del camino.
+            El camino o el documento no valen: el nombre no es un nombre de servidor, la versión no es una versión, el cuerpo no es un documento JSON, o el nombre o la versión del documento no son los del camino. También lo es un camino que el enrutador no puede leer (un nombre que no es UTF-8): la superficie contesta **siempre** en `application/problem+json`, y el `400` del extractor entra en el mismo dialecto que el resto.
           content:
             application/problem+json:
               schema:
@@ -1750,11 +1755,18 @@ paths:
                 type: string
         '403':
           description: |
-            Dos formas, porque dos capas las dan. La **verja administrativa** (en texto plano) cuando Cedar no concede el permiso de la superficie administrativa, y el **registro** (en `application/problem+json`) cuando el namespace del descriptor no es el de la cuenta que publica.
+            Tres formas, porque tres capas las dan. La **verja administrativa** (en texto plano) cuando Cedar no concede el permiso de la superficie administrativa, y el **registro** (en `application/problem+json`) cuando el namespace del descriptor no es el de la cuenta que publica o cuando el descriptor apunta a un paquete de este despliegue que la cuenta no puede leer.
           content:
             text/plain:
               schema:
                 type: string
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '404':
+          description: |
+            La fila del repositorio del registro desaparece entre que se crea y que se publica: el catálogo contesta que no está. Es una **carrera**, y el contrato la cubre igualmente: el código puede servirla y lo que el código puede servir está declarado.
+          content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/McpProblem'
@@ -1819,7 +1831,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/McpPublishedDescriptor'
         '400':
-          description: El nombre del camino no es un nombre de servidor.
+          description: |
+            El nombre del camino no es un nombre de servidor, o el camino no se puede leer (un nombre que no es UTF-8): la superficie contesta **siempre** en `application/problem+json`.
           content:
             application/problem+json:
               schema:
@@ -1831,7 +1844,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/McpProblem'
         '403':
-          description: El permiso de leer el registro de la cuenta no está concedido.
+          description: |
+            El permiso de leer el registro de la cuenta no está concedido, o el descriptor apunta a un paquete de este despliegue que la cuenta no puede leer.
           content:
             application/problem+json:
               schema:
@@ -1852,7 +1866,8 @@ paths:
               schema:
                 $ref: '#/components/schemas/McpProblem'
         '503':
-          description: El catálogo o el almacén de contenido no están disponibles.
+          description: |
+            El catálogo, el almacén de contenido o el autenticador no están disponibles.
           content:
             application/problem+json:
               schema:

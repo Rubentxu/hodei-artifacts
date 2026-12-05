@@ -23,6 +23,12 @@ Un servidor que no existe es un `404` con el detalle `Server not found`, como en
 
 El listado puede responder además un `400` (un `limit`, un `cursor`, un `updated_since` o un `include_deleted` que no valen) y un `422` (una búsqueda de menos de tres caracteres, que el upstream también rechaza con un `422`).
 
+La superficie de lectura contesta **siempre** en el dialecto del contrato: `application/problem+json` (RFC 9457), también cuando la petición está mal formada. Un camino que el enrutador no puede leer (un nombre que no es UTF-8) o una consulta con un parámetro repetido son un `400` **problem**, no un `400` en texto plano: la puerta del extractor está cerrada y la respuesta del registro es una sola forma. Lo mismo vale para la superficie de publicación: su `400` es siempre un `problem`, y el `400` del enrutador entra en el mismo dialecto.
+
+### Lo que responde el enrutador, y no una operación
+
+Un método que no es el de la ruta (un `POST` en `/v0.1/servers`, un `DELETE` en la versión de un servidor) responde `405 Method Not Allowed` **con el cuerpo vacío**. Ese `405` es una propiedad de la **ruta**, no de la operación: en el contrato el `operationId` es método más camino, y una ruta que no admite el método no es una operación que pueda fallar. Por eso no está en el catálogo de modos de fallo (que es un catálogo de lo que **estas operaciones** contestan) y no se declara como respuesta de ninguna de ellas en el OpenAPI. Es la respuesta del **enrutador**, y se declara aquí, que es donde se declaran las cosas que no son de una operación.
+
 ### La forma del veredicto
 
 Los problemas se devuelven con la forma del upstream: `type`, `path`, `message`, `severity` y `reference`.
@@ -161,9 +167,10 @@ La descripción se puede omitir porque la compone el registro: `MCP server acme/
 
 | Estado | Cuándo | Qué dice |
 | --- | --- | --- |
-| `400` | El nombre del camino no es un nombre, la versión no es una versión, el cuerpo no es JSON, o el nombre o la versión del documento no son los del camino. | `detail` con el motivo. |
+| `400` | El nombre del camino no es un nombre, la versión no es una versión, el cuerpo no es JSON, el nombre o la versión del documento no son los del camino, o el camino no se puede leer. | `detail` con el motivo. |
 | `401` | La petición no lleva credencial. | **Texto plano** (`unauthorized`) y la cabecera `WWW-Authenticate: Bearer`: lo responde la **verja administrativa**, antes de que corra ningún manejador. |
-| `403` | El permiso administrativo no está concedido (lo responde la **verja administrativa**) o el namespace del descriptor no es el de la cuenta que publica (lo responde el **registro**). | **Texto plano** en el primer caso; `detail` con el motivo en el segundo. |
+| `403` | El permiso administrativo no está concedido (lo responde la **verja administrativa**), el namespace del descriptor no es el de la cuenta que publica, o el descriptor apunta a un paquete de este despliegue que la cuenta no puede leer (los dos últimos los responde el **registro**). | **Texto plano** en el primer caso; `detail` con el motivo en los otros dos. |
+| `404` | La fila del repositorio del registro desaparece entre que se crea y que se publica: el catálogo contesta que no está. Es una **carrera**, y el contrato la cubre igualmente porque el código puede servirla. | `detail`. |
 | `409` | Esa versión ya está publicada con **otro** documento. | `detail`: una versión publicada no se reescribe. |
 | `422` | El documento no cabe en el perfil cerrado, no es un `server.json` del contrato, o un paquete que apunta no existe o su digest no es el que declara. | `detail` y `errors[]` con el problema de cada regla que lo rechazó. |
 | `500` | La autorización no se pudo pedir. | **Texto plano** (`authorization unavailable`): lo responde la **verja administrativa**. |
@@ -181,7 +188,7 @@ Es la vista de Hodei de un descriptor: el documento que compone el registro, su 
 
 La versión `latest` de esta lectura es la que elige la regla del upstream, la misma que la superficie de lectura.
 
-La resolución se **vuelve a calcular en cada lectura**, así que lo que era verdad al publicar puede dejar de serlo: si un paquete que aloja este despliegue ya no está, o su digest ya no es el que el descriptor declara, la lectura responde `422 Unprocessable Entity` (con `detail`), como la publicación. El `404` es para el descriptor que no existe, y el `503` para el catálogo o el almacén de contenido que no están disponibles.
+La resolución se **vuelve a calcular en cada lectura**, así que lo que era verdad al publicar puede dejar de serlo: si un paquete que aloja este despliegue ya no está, o su digest ya no es el que el descriptor declara, la lectura responde `422 Unprocessable Entity` (con `detail`), como la publicación. El `403` es para el descriptor que apunta a un paquete de este despliegue que la cuenta no puede leer, el `404` para el descriptor que no existe, y el `503` para el catálogo, el almacén de contenido o el autenticador que no están disponibles.
 
 ## Namespace
 

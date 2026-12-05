@@ -248,11 +248,21 @@ async fn admin_gate(
         {
             Ok(outcome) => outcome,
             Err(_) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "authorization unavailable",
-                )
-                    .into_response();
+                // The status and the type of content are the ones the
+                // catalogue of the failure modes of the MCP surface names:
+                // the gate and the catalogue share the constant, so the
+                // answer of the code and the description of it cannot
+                // stop agreeing.
+                let status = StatusCode::from_u16(crate::handlers::mcp::ADMIN_GATE_UNAVAILABLE)
+                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                let mut response = (status, "authorization unavailable").into_response();
+                response.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    header::HeaderValue::from_static(
+                        crate::handlers::mcp::ADMIN_GATE_UNAVAILABLE_FORM,
+                    ),
+                );
+                return response;
             }
         };
     let context_for_next = context;

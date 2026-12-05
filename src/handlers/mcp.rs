@@ -55,7 +55,10 @@ use std::sync::Arc;
 use axum::{
     Extension, Json,
     body::Body,
-    extract::{Path, Query, State},
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
@@ -227,6 +230,21 @@ pub const PROBLEM: &str = "application/problem+json";
 /// lie in the contract.
 pub const PLAIN: &str = "text/plain; charset=utf-8";
 
+/// The status of the answer of the administrative gate when the
+/// authorization cannot be asked.
+///
+/// The gate answers with it and the catalogue of the failure modes names
+/// it: the two are the same constant, so the code that serves the answer
+/// and the catalogue that describes it cannot stop agreeing.
+pub const ADMIN_GATE_UNAVAILABLE: u16 = 500;
+
+/// The type of content of the answer of the administrative gate when the
+/// authorization cannot be asked.
+///
+/// The gate answers with it, for the same reason that
+/// [`ADMIN_GATE_UNAVAILABLE`] is the same constant on both sides.
+pub const ADMIN_GATE_UNAVAILABLE_FORM: &str = PLAIN;
+
 /// A failure that the surface can serve.
 ///
 /// The list is the **catalogue of the failure modes of the surface**, and
@@ -261,6 +279,13 @@ pub struct FailureMode {
     /// every account the authenticator admits is one that it accepts.
     /// The case is still in the list, and the contract still has to
     /// declare it: what cannot be provoked can still be served.
+    ///
+    /// A case that cannot be provoked publishes its answer as a constant
+    /// of the code that serves it ([`ADMIN_GATE_UNAVAILABLE`] and
+    /// [`ADMIN_GATE_UNAVAILABLE_FORM`]), and this list names that
+    /// constant instead of a literal: the description of the answer and
+    /// the answer itself are the same thing, and the check of the task
+    /// ties them to the contract.
     pub exercisable: bool,
 }
 
@@ -271,6 +296,12 @@ pub struct FailureMode {
 /// administrative gate that wraps the publication can answer. A new
 /// failure mode is added here, and the check of the task fails until it
 /// is exercised and until the contract declares it.
+///
+/// The list is read in **both** directions by the check of the task: what
+/// the list names has to be declared by the contract, and what the
+/// contract declares has to be in the list. A contract that declares a
+/// state that the code does not serve is a drift, and a code that serves
+/// a form that the contract does not declare is a drift too.
 ///
 /// The transport of the service is not part of it: the timeout of the
 /// request and the preflight of CORS are layers of the service, not
@@ -297,13 +328,21 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
         key: "publish_authorization_unavailable",
         case: "the publication arrives and the administrative gate cannot ask for the permission",
         operation: "mcpPublishServerVersion",
-        status: 500,
-        content_type: PLAIN,
+        status: ADMIN_GATE_UNAVAILABLE,
+        content_type: ADMIN_GATE_UNAVAILABLE_FORM,
         exercisable: false,
     },
     FailureMode {
         key: "publish_bad_name",
         case: "the name of the path is not a name of a server",
+        operation: "mcpPublishServerVersion",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_bad_path",
+        case: "the path of the publication cannot be read",
         operation: "mcpPublishServerVersion",
         status: 400,
         content_type: PROBLEM,
@@ -350,6 +389,14 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
         exercisable: true,
     },
     FailureMode {
+        key: "publish_package_permission_denied",
+        case: "the publication points at a package of this deployment that the account cannot read",
+        operation: "mcpPublishServerVersion",
+        status: 403,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
         key: "publish_outside_the_profile",
         case: "the document does not fit the closed profile of the registry",
         operation: "mcpPublishServerVersion",
@@ -381,6 +428,14 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
         content_type: PROBLEM,
         exercisable: true,
     },
+    FailureMode {
+        key: "publish_catalog_missing",
+        case: "the catalog answers that the repository of the account is not there",
+        operation: "mcpPublishServerVersion",
+        status: 404,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
     // -- mcpPublishServerVersion ---
     // -- mcpDescribeServerVersion ---
     FailureMode {
@@ -400,8 +455,24 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
         exercisable: true,
     },
     FailureMode {
+        key: "describe_package_permission_denied",
+        case: "the descriptor points at a package of this deployment that the account cannot read",
+        operation: "mcpDescribeServerVersion",
+        status: 403,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
         key: "describe_bad_name",
         case: "the name of the path is not a name of a server",
+        operation: "mcpDescribeServerVersion",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "describe_bad_path",
+        case: "the path of the resolution cannot be read",
         operation: "mcpDescribeServerVersion",
         status: 400,
         content_type: PROBLEM,
@@ -426,6 +497,14 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
     FailureMode {
         key: "describe_catalog_unavailable",
         case: "the catalog cannot be read",
+        operation: "mcpDescribeServerVersion",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "describe_authenticator_unavailable",
+        case: "the resolution arrives and the authenticator cannot answer",
         operation: "mcpDescribeServerVersion",
         status: 503,
         content_type: PROBLEM,
@@ -458,6 +537,14 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
         exercisable: true,
     },
     FailureMode {
+        key: "list_bad_query",
+        case: "the query of the listing cannot be read",
+        operation: "mcpListServers",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
         key: "list_short_search",
         case: "the search is too short",
         operation: "mcpListServers",
@@ -468,6 +555,14 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
     FailureMode {
         key: "list_catalog_unavailable",
         case: "the catalog cannot be read",
+        operation: "mcpListServers",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "list_authenticator_unavailable",
+        case: "the listing arrives and the authenticator cannot answer",
         operation: "mcpListServers",
         status: 503,
         content_type: PROBLEM,
@@ -500,6 +595,14 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
         exercisable: true,
     },
     FailureMode {
+        key: "versions_bad_path",
+        case: "the path of the versions cannot be read",
+        operation: "mcpListServerVersions",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
         key: "versions_not_found",
         case: "there is no server with that name",
         operation: "mcpListServerVersions",
@@ -510,6 +613,14 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
     FailureMode {
         key: "versions_catalog_unavailable",
         case: "the catalog cannot be read",
+        operation: "mcpListServerVersions",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "versions_authenticator_unavailable",
+        case: "the versions arrive and the authenticator cannot answer",
         operation: "mcpListServerVersions",
         status: 503,
         content_type: PROBLEM,
@@ -542,6 +653,14 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
         exercisable: true,
     },
     FailureMode {
+        key: "version_bad_path",
+        case: "the path of the version cannot be read",
+        operation: "mcpGetServerVersion",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
         key: "version_not_found",
         case: "there is no server or no version with that name",
         operation: "mcpGetServerVersion",
@@ -552,6 +671,14 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
     FailureMode {
         key: "version_catalog_unavailable",
         case: "the catalog cannot be read",
+        operation: "mcpGetServerVersion",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "version_authenticator_unavailable",
+        case: "the version arrives and the authenticator cannot answer",
         operation: "mcpGetServerVersion",
         status: 503,
         content_type: PROBLEM,
@@ -572,6 +699,14 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
         case: "the body of the validation is not a document",
         operation: "mcpValidateServer",
         status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "validate_authenticator_unavailable",
+        case: "the validation arrives and the authenticator cannot answer",
+        operation: "mcpValidateServer",
+        status: 503,
         content_type: PROBLEM,
         exercisable: true,
     },
@@ -929,8 +1064,9 @@ pub async fn version() -> Json<Value> {
 pub async fn list_servers(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Query(parameters): Query<ListingParameters>,
+    query: Result<Query<ListingParameters>, QueryRejection>,
 ) -> Result<Json<Value>, Failure> {
+    let Query(parameters) = query.map_err(|rejection| the_malformed("query", rejection))?;
     let context = authenticate(&state, &headers).await?;
     let query = parameters.the_query()?;
     let listing = the_listing(&state, &context, &query).await?;
@@ -953,8 +1089,9 @@ pub async fn list_servers(
 pub async fn list_versions(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path(name): Path<String>,
+    path: Result<Path<String>, PathRejection>,
 ) -> Result<Json<Value>, Failure> {
+    let Path(name) = path.map_err(|rejection| the_malformed("path", rejection))?;
     let context = authenticate(&state, &headers).await?;
     let name = the_server_name(&name)?;
     let Some(repository) = the_registry(&state, &context).await? else {
@@ -1000,8 +1137,9 @@ pub async fn list_versions(
 pub async fn get_version(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((name, version)): Path<(String, String)>,
+    path: Result<Path<(String, String)>, PathRejection>,
 ) -> Result<Json<Value>, Failure> {
+    let Path((name, version)) = path.map_err(|rejection| the_malformed("path", rejection))?;
     let context = authenticate(&state, &headers).await?;
     let name = the_server_name(&name)?;
     let Some(repository) = the_registry(&state, &context).await? else {
@@ -1038,8 +1176,9 @@ pub async fn get_version(
 pub async fn describe(
     State(state): State<AppState>,
     headers: HeaderMap,
-    Path((name, version)): Path<(String, String)>,
+    path: Result<Path<(String, String)>, PathRejection>,
 ) -> Result<Json<Value>, Failure> {
+    let Path((name, version)) = path.map_err(|rejection| the_malformed("path", rejection))?;
     let context = authenticate(&state, &headers).await?;
     let name = the_server_name(&name)?;
     let Some(repository) = the_registry(&state, &context).await? else {
@@ -1112,6 +1251,20 @@ fn the_server_name(name: &str) -> Result<mcp::ServerName, Failure> {
     })
 }
 
+/// The `400` of a request that the extractor could not read.
+///
+/// The extractors of axum answer a `400` in **plain text** when they
+/// refuse a request, and plain text is not the dialect of this surface:
+/// the surface answers `application/problem+json` (RFC 9457) always. The
+/// rejection is taken as a `Result` and translated here, so that the door
+/// of the extractor is closed and the contract can say **one** thing about
+/// the `400`.
+fn the_malformed(what: &str, rejection: impl std::fmt::Display) -> Failure {
+    Failure::bad_request(format!(
+        "the {what} of the request is not valid: {rejection}"
+    ))
+}
+
 /// The credential of the request.
 async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<VerifiedContext, Failure> {
     the_context(state, headers)
@@ -1152,10 +1305,11 @@ async fn the_body(request: axum::extract::Request<Body>) -> Result<Value, Failur
 pub async fn publish(
     State(state): State<AppState>,
     Extension(context): Extension<VerifiedContext>,
-    Path((name, version)): Path<(String, String)>,
+    path: Result<Path<(String, String)>, PathRejection>,
     headers: HeaderMap,
     request: axum::extract::Request<Body>,
 ) -> Result<(StatusCode, Json<Value>), Failure> {
+    let Path((name, version)) = path.map_err(|rejection| the_malformed("path", rejection))?;
     let correlation = correlation_id(&headers, &state.identity);
     let name = the_server_name(&name)?;
     if !mcp::version_is_sane(&version) {

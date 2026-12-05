@@ -73,6 +73,13 @@ struct CatalogState {
     versions: BTreeMap<(String, String, String, String), PackageVersion>,
     references: BTreeMap<(String, String, String), BlobReference>,
     tags: BTreeMap<(String, String, String), MutableTag>,
+    /// Whether the publication answers that the repository is not there.
+    ///
+    /// It is the **race** of the publication: the row of the repository of
+    /// the account disappears between that it is created and that the
+    /// descriptor is published. The catalog answers `Missing` and the
+    /// registry answers a `404`, and the contract declares it.
+    publish_missing: bool,
 }
 
 /// A catalog in memory.
@@ -103,6 +110,15 @@ impl MemoryCatalog {
             .expect("the catalog")
             .repositories
             .insert((account.to_string(), repo_key.to_string()), descriptor);
+    }
+
+    /// The repository of the account disappears between that it is created
+    /// and that the descriptor is published.
+    ///
+    /// It is the **race** of the publication: the catalog answers
+    /// `Missing` and the registry answers a `404`.
+    fn the_repository_disappears(&self) {
+        self.state.lock().expect("the catalog").publish_missing = true;
     }
 }
 
@@ -298,6 +314,11 @@ impl CatalogWriter for MemoryCatalog {
         publication: Publication,
     ) -> Result<PublishOutcome, CatalogError> {
         let mut guard = self.state.lock().expect("the catalog");
+        // The race of the publication: the row of the repository of the
+        // account is not there any more.
+        if guard.publish_missing {
+            return Err(CatalogError::missing("repository", &publication.repository));
+        }
         let key = (
             principal_account.to_string(),
             publication.repository.clone(),
@@ -705,6 +726,26 @@ impl PrincipalAuthenticator for TestAuthenticator {
     }
 }
 
+/// An authenticator that cannot answer.
+///
+/// The verifier of the deployment is down: the credential is not refused,
+/// the verifier cannot say who carries it. The surface answers a `503`,
+/// because a `401` would tell the caller to change a credential that was
+/// fine.
+struct UnavailableAuthenticator;
+
+#[async_trait]
+impl PrincipalAuthenticator for UnavailableAuthenticator {
+    async fn authenticate(
+        &self,
+        _credentials: &Credentials,
+    ) -> Result<PrincipalClaims, AuthenticationError> {
+        Err(AuthenticationError::ProviderUnavailable(
+            "the verifier of the deployment is down".to_string(),
+        ))
+    }
+}
+
 /// The policy of the test.
 ///
 /// Alice may reach the administrative surface, may create the repository
@@ -832,6 +873,34 @@ fn the_app() -> (axum::Router, Arc<MemoryCatalog>, tempfile::TempDir) {
     the_app_with(cedar())
 }
 
+/// The application of the test with an authenticator that cannot answer.
+///
+/// The surface cannot say who asks, and it says so with a `503`: the
+/// credential is not refused, the verifier cannot answer.
+fn the_app_with_an_unavailable_authenticator() -> axum::Router {
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let store =
+        Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store of the test"));
+    let catalog = Arc::new(MemoryCatalog::default());
+    let root =
+        CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+    let state = AppState::from_composition_root("test".to_string(), root)
+        .with_authorization(cedar())
+        .with_authenticator(Arc::new(UnavailableAuthenticator))
+        .with_catalog(catalog.clone(), catalog.clone())
+        .with_catalog_search(catalog)
+        .with_content_store(store)
+        .with_public_url(
+            hodei_artifacts_api::public_url::PublicUrl::of(Some(PUBLIC_BASE_URL), &[])
+                .expect("the public address of the test"),
+        );
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    config.security.raw_api_enabled = true;
+    config.public_url.public_base_url = Some(PUBLIC_BASE_URL.to_string());
+    build_router(state, &config)
+}
+
 /// The application of the test with the authorizer it is given, with its
 /// catalog and its store.
 fn the_app_with(
@@ -891,6 +960,60 @@ fn the_publication_path(name: &str, version: &str) -> String {
         "/api/v1/mcp/servers/{}/versions/{version}",
         name.replace('/', "%2F")
     )
+}
+
+/// A descriptor that points at a package of this deployment.
+///
+/// The package is an npm one and its address is the address of this
+/// deployment: the registry resolves it instead of taking it for a
+/// reference to somewhere else.
+fn a_descriptor_with_a_package() -> Value {
+    let mut descriptor = the_descriptor("acme/weather", "1.0.0");
+    descriptor["packages"] = json!([{
+        "registryType": "npm",
+        "registryBaseUrl": format!("{PUBLIC_BASE_URL}/npm/npm-packages"),
+        "identifier": "weather-mcp",
+        "version": "1.0.0",
+        "fileSha256": the_tarball_digest(),
+        "transport": { "type": "stdio" }
+    }]);
+    descriptor
+}
+
+/// The package of the descriptor is really there.
+///
+/// The three things that make a package of this deployment resolvable: the
+/// repository, the blob and the row of the catalog.
+async fn the_package_is_there(catalog: &MemoryCatalog, dir: &tempfile::TempDir) {
+    catalog.add_repository(ACCOUNT, "npm-packages", RepositoryFormat::Npm);
+    let digest = ContentDigest::sha256(the_tarball_digest());
+    let store = FileBlobStore::new(dir.path().join("cas")).expect("the store");
+    store
+        .put(&the_tarball())
+        .await
+        .expect("the tarball is stored");
+    catalog
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: "npm-packages".to_string(),
+                asset_path: "weather-mcp/-/weather-mcp-1.0.0.tgz".to_string(),
+                coordinates: PackageCoordinates {
+                    package_name: "weather-mcp".to_string(),
+                    package_version: "1.0.0".to_string(),
+                },
+                digest: digest.clone(),
+                size_bytes: the_tarball().len() as u64,
+                tags: Vec::new(),
+                actor: "alice".to_string(),
+                correlation_id: "test".to_string(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("the package is published");
 }
 
 /// The moments of a published version, as the registry serves them.
@@ -4106,12 +4229,28 @@ fn the_media_type(content_type: &str) -> &str {
         .trim()
 }
 
+/// The states that the contract declares and that the catalogue of the
+/// failure modes does not name, and why.
+///
+/// - the success of the operation (`200` or `201`): it is not a failure
+///   mode;
+/// - the `408` of the timeout of the request: it is a property of the
+///   transport of the service and not of the operation, the same way the
+///   preflight of CORS is.
+fn the_states_that_are_not_failure_modes() -> BTreeSet<u16> {
+    BTreeSet::from([200, 201, 408])
+}
+
 /// The answers that the contract declares, by operation.
 ///
 /// The two files of the MCP surface are the sources: `mcp.yaml` (the
 /// reading of the dialect) and `mcp-admin.yaml` (the publication and the
 /// resolution). What is read is what the OpenAPI declares: which states
 /// each operation declares and with what content type.
+///
+/// The states that are not failure modes are left out (see
+/// [`the_states_that_are_not_failure_modes`]): what is compared here are
+/// the failures, and they are compared in both directions.
 fn the_declared_answers() -> BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> {
     let mut declared: BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> = BTreeMap::new();
     for file in [
@@ -4173,19 +4312,60 @@ fn the_declared_answers() -> BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> {
                                         }
                                     }
                                 }
-                                answers.insert(status, media);
+                                if !the_states_that_are_not_failure_modes().contains(&status) {
+                                    answers.insert(status, media);
+                                }
                             }
                         }
                         _ => {}
                     }
                 }
-                if !operation_id.is_empty() {
+                // An operation that declares no failure is not an
+                // operation with failures: the ping and the version
+                // only answer what they answer.
+                if !operation_id.is_empty() && !answers.is_empty() {
                     declared.insert(operation_id, answers);
                 }
             }
         }
     }
     declared
+}
+
+/// A method that is not the one of the route is a `405` of the **route**.
+///
+/// It is not a failure mode of an operation: in the contract the
+/// `operationId` is method plus path, and a route that does not admit
+/// the method is not an operation that can fail. That is why the `405` is
+/// not in the catalogue of the failure modes and is not declared as a
+/// response of any operation in the OpenAPI: it is declared in the
+/// document of the product, and this test is what holds it there.
+#[tokio::test]
+async fn a_method_that_is_not_the_one_of_the_route_is_not_allowed() {
+    let (app, _catalog, _dir) = the_app();
+    for (method, path) in [
+        ("POST", "/v0.1/servers"),
+        ("DELETE", "/v0.1/servers/acme%2Fweather/versions/1.0.0"),
+        ("POST", "/api/v1/mcp/servers/acme%2Fweather/versions/1.0.0"),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(method, path, Some("alice"), None))
+            .await
+            .expect("the response");
+        assert_eq!(
+            response.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "{method} {path}: the route answers another status"
+        );
+        let bytes = axum::body::to_bytes(response.into_body(), 1024 * 1024)
+            .await
+            .expect("the body");
+        assert!(
+            bytes.is_empty(),
+            "{method} {path}: the 405 of the route has a body"
+        );
+    }
 }
 
 /// The status and the type of content of an answer.
@@ -4268,6 +4448,21 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
+        "publish_bad_path" => {
+            let (app, _catalog, _dir) = the_app();
+            // The name of the path is not UTF-8: the extractor refuses it,
+            // and the refusal is a `400` of the dialect of the surface.
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    "/api/v1/mcp/servers/%FF/versions/1.0.0",
+                    Some("alice"),
+                    Some(the_descriptor("acme/weather", "1.0.0")),
+                ),
+            )
+            .await
+        }
         "publish_bad_version" => {
             let (app, _catalog, _dir) = the_app();
             the_answer(
@@ -4330,6 +4525,22 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
                     &the_publication_path("acme/weather", "1.0.0"),
                     Some("upper"),
                     Some(the_descriptor("acme/weather", "1.0.0")),
+                ),
+            )
+            .await
+        }
+        "publish_package_permission_denied" => {
+            let (app, catalog, _dir) = the_app();
+            catalog.add_repository(ACCOUNT, "npm-packages", RepositoryFormat::Npm);
+            // `dave` may publish and may read the registry, but the
+            // package of the descriptor is not his.
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("dave"),
+                    Some(a_descriptor_with_a_package()),
                 ),
             )
             .await
@@ -4399,6 +4610,22 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
+        "publish_catalog_missing" => {
+            let (app, catalog, _dir) = the_app();
+            // The row of the repository of the account disappears between
+            // that it is created and that the descriptor is published.
+            catalog.the_repository_disappears();
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("alice"),
+                    Some(the_descriptor("acme/weather", "1.0.0")),
+                ),
+            )
+            .await
+        }
         // -- The resolution ---------------------------------------------------
         "describe_no_credential" => {
             let (app, _catalog, _dir) = the_app();
@@ -4434,6 +4661,19 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
                 request(
                     "GET",
                     "/api/v1/mcp/servers/not-a-server/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "describe_bad_path" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/servers/%FF/versions/1.0.0",
                     Some("alice"),
                     None,
                 ),
@@ -4529,8 +4769,48 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
+        "describe_package_permission_denied" => {
+            let (app, catalog, dir) = the_app();
+            the_package_is_there(&catalog, &dir).await;
+            let published = app
+                .clone()
+                .oneshot(request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("alice"),
+                    Some(a_descriptor_with_a_package()),
+                ))
+                .await
+                .expect("the response");
+            assert_eq!(published.status(), StatusCode::CREATED);
+            // `dave` may read the registry, but the package of the
+            // descriptor is not his.
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/servers/acme%2Fweather/versions/1.0.0",
+                    Some("dave"),
+                    None,
+                ),
+            )
+            .await
+        }
         "describe_catalog_unavailable" => {
             let app = the_app_without_a_catalog();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/servers/acme%2Fweather/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "describe_authenticator_unavailable" => {
+            let app = the_app_with_an_unavailable_authenticator();
             the_answer(
                 app,
                 request(
@@ -4560,6 +4840,16 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
+        "list_bad_query" => {
+            let (app, _catalog, _dir) = the_app();
+            // The query carries the cursor twice: the extractor refuses
+            // it, and the refusal is a `400` of the dialect.
+            the_answer(
+                app,
+                request("GET", "/v0.1/servers?cursor=a&cursor=b", Some("alice"), None),
+            )
+            .await
+        }
         "list_short_search" => {
             let (app, _catalog, _dir) = the_app();
             the_answer(
@@ -4570,6 +4860,10 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
         }
         "list_catalog_unavailable" => {
             let app = the_app_without_a_catalog();
+            the_answer(app, request("GET", "/v0.1/servers", Some("alice"), None)).await
+        }
+        "list_authenticator_unavailable" => {
+            let app = the_app_with_an_unavailable_authenticator();
             the_answer(app, request("GET", "/v0.1/servers", Some("alice"), None)).await
         }
         // -- The versions -----------------------------------------------------
@@ -4608,6 +4902,14 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
+        "versions_bad_path" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request("GET", "/v0.1/servers/%FF/versions", Some("alice"), None),
+            )
+            .await
+        }
         "versions_not_found" => {
             let (app, _catalog, _dir) = the_app();
             the_answer(
@@ -4623,6 +4925,19 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
         }
         "versions_catalog_unavailable" => {
             let app = the_app_without_a_catalog();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/acme%2Fweather/versions",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "versions_authenticator_unavailable" => {
+            let app = the_app_with_an_unavailable_authenticator();
             the_answer(
                 app,
                 request(
@@ -4675,6 +4990,19 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
+        "version_bad_path" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/%FF/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
         "version_not_found" => {
             let (app, _catalog, _dir) = the_app();
             publish(app.clone(), "acme/weather", "1.0.0").await;
@@ -4691,6 +5019,19 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
         }
         "version_catalog_unavailable" => {
             let app = the_app_without_a_catalog();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/acme%2Fweather/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "version_authenticator_unavailable" => {
+            let app = the_app_with_an_unavailable_authenticator();
             the_answer(
                 app,
                 request(
@@ -4728,11 +5069,75 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
+        "validate_authenticator_unavailable" => {
+            let app = the_app_with_an_unavailable_authenticator();
+            the_answer(
+                app,
+                request(
+                    "POST",
+                    "/v0.1/validate",
+                    Some("alice"),
+                    Some(the_descriptor("acme/weather", "1.0.0")),
+                ),
+            )
+            .await
+        }
         other => panic!("the failure mode {other} is not provoked by this check"),
     }
 }
 
-/// The declared contract declares every failure that the code can serve.
+/// The answers that the catalogue of the failure modes names, by
+/// operation.
+///
+/// The catalogue is the one that lives next to the handler
+/// (`THE_FAILURE_MODES`), and it is read here the same way the contract
+/// is read: by operation, by status and by type of content.
+fn the_catalogue_answers() -> BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> {
+    let mut answers: BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> = BTreeMap::new();
+    for mode in hodei_artifacts_api::handlers::mcp::THE_FAILURE_MODES {
+        answers
+            .entry(mode.operation.to_string())
+            .or_default()
+            .entry(mode.status)
+            .or_default()
+            .insert(the_media_type(mode.content_type).to_string());
+    }
+    answers
+}
+
+/// Compares what the contract declares with what the catalogue names.
+///
+/// The comparison is in **both** directions, and that is the point: a
+/// state that the contract declares and the catalogue does not name is a
+/// contract that promises an answer the code does not serve, and a state
+/// that the catalogue names and the contract does not declare is a
+/// failure the contract does not cover. The two sets have to be the same
+/// set, and with the same forms.
+fn the_same_answers(
+    operation: &str,
+    declared: &BTreeMap<u16, BTreeSet<String>>,
+    catalogue: &BTreeMap<u16, BTreeSet<String>>,
+) {
+    for (status, media) in declared {
+        let named = catalogue.get(status).unwrap_or_else(|| {
+            panic!(
+                "the operation {operation} declares the {status} ({media:?}) and the catalogue of the failure modes does not name it"
+            )
+        });
+        assert_eq!(
+            named, media,
+            "the operation {operation} declares the {status} with {media:?} and the catalogue of the failure modes names it with {named:?}"
+        );
+    }
+    for (status, media) in catalogue {
+        assert!(
+            declared.contains_key(status),
+            "the operation {operation} names the {status} ({media:?}) in the catalogue of the failure modes and the contract does not declare it"
+        );
+    }
+}
+
+/// The contract declares exactly the failures that the code can serve.
 ///
 /// **The limit of this check**: it is about the **MCP surface**, not
 /// about the whole service, and it is about the **fidelity of the
@@ -4743,35 +5148,28 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
 /// The list of the failure modes is the one that lives next to the
 /// handler (`THE_FAILURE_MODES`): it is exhaustive for the failure modes
 /// of the operations it names, and a new failure mode has to be added to
-/// that list. The check ties the two halves together: what the code
-/// serves and what the contract declares.
+/// that list. The check ties the two halves together in **both**
+/// directions: what the code serves has to be declared, and what is
+/// declared has to be served.
 ///
 /// The transport of the service (the timeout of the request, the CORS
 /// preflight) is not a failure mode of these operations, and that is why
-/// it is not in the list.
+/// it is not in the list; the success of an operation is not a failure
+/// mode either, and that is why neither of the two is compared here.
 #[tokio::test]
-async fn the_declared_contract_declares_every_failure_that_the_code_serves() {
+async fn the_contract_declares_exactly_the_failures_that_the_code_serves() {
     let declared = the_declared_answers();
-    for mode in hodei_artifacts_api::handlers::mcp::THE_FAILURE_MODES {
-        let responses = declared.get(mode.operation).unwrap_or_else(|| {
-            panic!(
-                "the operation {} is not declared in the contract",
-                mode.operation
-            )
+    let catalogue = the_catalogue_answers();
+    for (operation, answers) in &catalogue {
+        let answers_of_the_contract = declared.get(operation).unwrap_or_else(|| {
+            panic!("the operation {operation} is not declared in the contract")
         });
-        let media = responses.get(&mode.status).unwrap_or_else(|| {
-            panic!(
-                "the operation {} does not declare the {}: the code serves it ({})",
-                mode.operation, mode.status, mode.case
-            )
-        });
+        the_same_answers(operation, answers_of_the_contract, answers);
+    }
+    for (operation, answers) in &declared {
         assert!(
-            media.contains(the_media_type(mode.content_type)),
-            "the operation {} declares the {} with {media:?}, and the code serves it as {} ({})",
-            mode.operation,
-            mode.status,
-            mode.content_type,
-            mode.case
+            catalogue.contains_key(operation),
+            "the operation {operation} declares {answers:?} and the catalogue of the failure modes does not name it"
         );
     }
 }
@@ -4783,10 +5181,31 @@ async fn the_declared_contract_declares_every_failure_that_the_code_serves() {
 /// provokes it is sent and the status and the content type of the answer
 /// are looked at. What is compared with the contract is the same thing:
 /// the status and the content type that the code serves.
+///
+/// The one case that cannot be provoked is the `500` of the
+/// administrative gate: it needs a resource that the legacy HRN refuses,
+/// and every account the authenticator admits is one that it accepts.
+/// Its answer is **published by the code that serves it** (the constants
+/// `ADMIN_GATE_UNAVAILABLE` and `ADMIN_GATE_UNAVAILABLE_FORM`), and the
+/// catalogue names those constants instead of a literal: the description
+/// of the answer and the answer itself are the same thing, and this
+/// check ties them to the contract.
 #[tokio::test]
 async fn the_code_serves_the_failures_that_the_list_declares() {
     for mode in hodei_artifacts_api::handlers::mcp::THE_FAILURE_MODES {
         if !mode.exercisable {
+            assert_eq!(
+                mode.status,
+                hodei_artifacts_api::handlers::mcp::ADMIN_GATE_UNAVAILABLE,
+                "{}: the case that cannot be provoked has to name the answer of the code that serves it",
+                mode.case
+            );
+            assert_eq!(
+                the_media_type(mode.content_type),
+                the_media_type(hodei_artifacts_api::handlers::mcp::ADMIN_GATE_UNAVAILABLE_FORM),
+                "{}: the case that cannot be provoked has to name the form of the answer of the code that serves it",
+                mode.case
+            );
             continue;
         }
         let (status, content_type) = the_served_answer(mode.key).await;

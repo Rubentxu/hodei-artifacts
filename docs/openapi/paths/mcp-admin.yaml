@@ -69,7 +69,10 @@ mcpServerVersion:
           El camino o el documento no valen: el nombre no es un nombre de
           servidor, la versión no es una versión, el cuerpo no es un
           documento JSON, o el nombre o la versión del documento no son
-          los del camino.
+          los del camino. También lo es un camino que el enrutador no
+          puede leer (un nombre que no es UTF-8): la superficie contesta
+          **siempre** en `application/problem+json`, y el `400` del
+          extractor entra en el mismo dialecto que el resto.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
@@ -84,14 +87,24 @@ mcpServerVersion:
             schema: { type: string }
       '403':
         description: >
-          Dos formas, porque dos capas las dan. La **verja administrativa**
+          Tres formas, porque tres capas las dan. La **verja administrativa**
           (en texto plano) cuando Cedar no concede el permiso de la
           superficie administrativa, y el **registro** (en
           `application/problem+json`) cuando el namespace del descriptor no
-          es el de la cuenta que publica.
+          es el de la cuenta que publica o cuando el descriptor apunta a
+          un paquete de este despliegue que la cuenta no puede leer.
         content:
           text/plain:
             schema: { type: string }
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '404':
+        description: >
+          La fila del repositorio del registro desaparece entre que se
+          crea y que se publica: el catálogo contesta que no está. Es una
+          **carrera**, y el contrato la cubre igualmente: el código puede
+          servirla y lo que el código puede servir está declarado.
+        content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '409':
@@ -162,7 +175,10 @@ mcpServerVersion:
           application/json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpPublishedDescriptor' }
       '400':
-        description: El nombre del camino no es un nombre de servidor.
+        description: >
+          El nombre del camino no es un nombre de servidor, o el camino
+          no se puede leer (un nombre que no es UTF-8): la superficie
+          contesta **siempre** en `application/problem+json`.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
@@ -172,7 +188,10 @@ mcpServerVersion:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '403':
-        description: El permiso de leer el registro de la cuenta no está concedido.
+        description: >
+          El permiso de leer el registro de la cuenta no está concedido,
+          o el descriptor apunta a un paquete de este despliegue que la
+          cuenta no puede leer.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
@@ -192,7 +211,9 @@ mcpServerVersion:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '503':
-        description: El catálogo o el almacén de contenido no están disponibles.
+        description: >
+          El catálogo, el almacén de contenido o el autenticador no están
+          disponibles.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }

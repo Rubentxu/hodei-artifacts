@@ -123,9 +123,14 @@ mcpServers:
           Un filtro no vale: el `limit` no es un número entre 1 y 100, el
           `cursor` no es un cursor de este registro, el `updated_since` no
           es un momento RFC 3339, o el `include_deleted` no es un booleano.
+          También lo es una consulta que el enrutador no puede leer (un
+          parámetro repetido): la superficie contesta **siempre** en
+          `application/problem+json`.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+          text/plain:
+            schema: { type: string }
       '401':
         description: La petición no lleva credencial.
         content:
@@ -145,7 +150,9 @@ mcpServers:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '503':
-        description: El catálogo o el almacén de contenido no están disponibles.
+        description: >
+          El catálogo, el almacén de contenido o el autenticador no están
+          disponibles.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
@@ -181,7 +188,10 @@ mcpServerVersions:
           application/json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpServerList' }
       '400':
-        description: El nombre del camino no es un nombre de servidor.
+        description: >
+          El nombre del camino no es un nombre de servidor, o el camino no
+          se puede leer (un nombre que no es UTF-8): la superficie
+          contesta **siempre** en `application/problem+json`.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
@@ -204,7 +214,9 @@ mcpServerVersions:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '503':
-        description: El catálogo o el almacén de contenido no están disponibles.
+        description: >
+          El catálogo, el almacén de contenido o el autenticador no están
+          disponibles.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
@@ -244,7 +256,10 @@ mcpServerVersion:
           application/json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpServerDetail' }
       '400':
-        description: El nombre del camino no es un nombre de servidor.
+        description: >
+          El nombre del camino no es un nombre de servidor, o el camino no
+          se puede leer (un nombre que no es UTF-8): la superficie
+          contesta **siempre** en `application/problem+json`.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
@@ -266,7 +281,9 @@ mcpServerVersion:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '503':
-        description: El catálogo o el almacén de contenido no están disponibles.
+        description: >
+          El catálogo, el almacén de contenido o el autenticador no están
+          disponibles.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
