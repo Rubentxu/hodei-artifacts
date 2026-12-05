@@ -70,6 +70,116 @@ fn require_npm_for_lab(case_id: &str, title: &str) {
     }
 }
 
+/// The build every receipt of this suite is stamped with: the commit the
+/// deployment declares (`HODEI_DEPLOYMENT_COMMIT`) when the runner
+/// declares one, the tree's `HEAD` when git is there, and a word that
+/// says so when neither exists. A receipt that invents a SHA would
+/// attribute the run to a build that never happened, and a receipt of no
+/// build verifies nothing anyway: the suite records what it knows, and
+/// the verifier decides whether the receipt belongs to a deployment.
+fn the_build() -> String {
+    if let Ok(commit) = std::env::var("HODEI_DEPLOYMENT_COMMIT")
+        && !commit.trim().is_empty()
+    {
+        return commit;
+    }
+    let answer = Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output();
+    match answer {
+        Ok(output) if output.status.success() => {
+            String::from_utf8_lossy(&output.stdout).trim().to_string()
+        }
+        _ => "unknown (no git in the tree that ran this suite)".to_string(),
+    }
+}
+
+/// Where the receipt of one declared case lives: one report per case,
+/// one run, overwritten by the next run of the same case. A receipt of
+/// an older build left on disk carries its own commit, and the verifier
+/// refuses it for a deployment of another build — a stale receipt
+/// verifies nothing, by construction.
+fn receipt_path(case: &str) -> PathBuf {
+    std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"))
+        .join("uat")
+        .join("hsp111-npm-receipts")
+        .join(format!("{case}.json"))
+}
+
+/// Writes the receipt of a case that just ran and held: the outcome, the
+/// build it ran on, the version of the client that ran it and the route
+/// it exercised. This is the receipt a native case has to carry for a
+/// pass to be observed client evidence — a pass that does not say who
+/// ran and where stays declared support, so the suite records exactly
+/// what it did and lets the verifier judge it.
+fn write_receipt(case: &str, route: &str) {
+    let build = the_build();
+    let version = npm_version().unwrap_or_else(|_| String::from("unknown"));
+    let receipt = hodei_catalog::ObservationReport {
+        commit: build.clone(),
+        observations: vec![hodei_catalog::CaseObservation {
+            suite: "hsp111_npm_cli".to_string(),
+            case: case.to_string(),
+            outcome: hodei_catalog::Outcome::Pass,
+            commit: build,
+            client_version: Some(format!("npm {version}")),
+            route: Some(route.to_string()),
+        }],
+    };
+    let path = receipt_path(case);
+    std::fs::create_dir_all(path.parent().expect("the receipt has a directory"))
+        .expect("the receipts directory");
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&receipt).expect("the receipt serializes"),
+    )
+    .expect("the receipt is written");
+}
+
+/// Accredits the case with its own receipt, the way a deployment of this
+/// build would: the receipt is read, parsed, and verified against the
+/// declared case of the cell — and only a receipt that names this
+/// client, with its version and the route it exercised, verifies a
+/// native case. This is the positive accreditation the conformance
+/// profile promises: a real client run producing the evidence that
+/// verifies.
+fn accredit_its_own_receipt(
+    case: &hodei_catalog::ConformanceCase,
+    format: hodei_catalog::RepositoryFormat,
+    route: &str,
+) {
+    let text =
+        std::fs::read_to_string(receipt_path(case.case)).expect("the receipt the suite wrote");
+    let report = hodei_catalog::parse_observation_report(&text).expect("the receipt parses");
+    let build = the_build();
+    let verdict = hodei_catalog::verify_observation(case, &report.observations, &build, format);
+    let hodei_catalog::Verification::Verified {
+        client_version,
+        route: recorded,
+        ..
+    } = verdict
+    else {
+        panic!(
+            "the receipt of a real client run accredits the declared case: {:?}",
+            verdict.reason()
+        );
+    };
+    assert_eq!(
+        recorded.as_deref(),
+        Some(route),
+        "the verifying receipt is the receipt of this very route"
+    );
+    assert!(
+        client_version
+            .as_deref()
+            .is_some_and(|version| hodei_catalog::client_version_is_compatible("npm", version)),
+        "the verifying receipt names the client that ran: {client_version:?}"
+    );
+}
+
 /// The result of a run of `npm`.
 struct Run {
     ok: bool,
@@ -396,6 +506,19 @@ fn npm_publishes_installs_tags_deprecates_and_cannot_unpublish() {
 
     // And a service that restarts keeps serving the same thing.
     support::stop(&mut service);
+
+    // The run just held end to end with the real client: the receipt it
+    // writes names the client, its version and the route it exercised,
+    // and that receipt verifies the declared case of the cell — the
+    // positive accreditation of HSP-389, produced here and not asserted.
+    let cell = hodei_catalog::conformance_cell(
+        hodei_catalog::RepositoryFormat::Npm,
+        hodei_catalog::RepositoryMode::Hosted,
+    );
+    let case = cell.cases.first().expect("npm hosted declares its case");
+    let route = "/npm/npm-hosted/@acme/widget";
+    write_receipt(case.case, route);
+    accredit_its_own_receipt(case, cell.format, route);
 }
 
 /// A laboratory registry: serves what it is given, counts requests and can be blocked.
@@ -608,6 +731,19 @@ fn npm_installs_through_a_group_and_again_offline_from_the_cache() {
     );
     assert_eq!(registry.total(), before, "offline touched the network");
     support::stop(&mut offline);
+
+    // The group just held with the real client, online and offline: the
+    // receipt names the client, its version and the route through the
+    // group, and that receipt verifies the declared case — the evidence
+    // a deployment of this build would carry, produced by this run.
+    let cell = hodei_catalog::conformance_cell(
+        hodei_catalog::RepositoryFormat::Npm,
+        hodei_catalog::RepositoryMode::Group,
+    );
+    let case = cell.cases.first().expect("npm group declares its case");
+    let route = "/npm/npm-all/left-pad";
+    write_receipt(case.case, route);
+    accredit_its_own_receipt(case, cell.format, route);
 }
 
 /// Starts the laboratory registry on an already chosen port.
