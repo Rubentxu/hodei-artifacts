@@ -637,8 +637,9 @@ async fn the_capabilities_say_what_can_be_created() {
     assert_eq!(
         of("hf")["modes"],
         json!(["proxy"]),
-        "the hf surface serves the proxy of models; the seeded read-only hub is not a \
-         modality that can be created (HSP-368)"
+        "without signing keys the hosted modality of models is not announced as served: \
+         the upload URL it must hand out cannot be issued; the proxy of models is \
+         served (HSP-368, HSP-369)"
     );
 
     // Every served format carries structured operations matching the common

@@ -518,6 +518,12 @@ pipeline {
                         // HSP-368: el proxy de modelos de Hugging Face (el
                         // cliente `hf` real descarga y el proxy cachea).
                         "--test hsp368_hf_proxy",
+                        // HSP-369: el hosted de modelos de Hugging Face (el
+                        // cliente `hf` real publica con `hf upload` y baja
+                        // por commit; y las negativas de la credencial, la
+                        // autorizacion, la cuota y la publicacion que se
+                        // queda a medias).
+                        "--test hsp369_hf_hosted_client",
                         "--test hsp297_format_prefixes",
                         "--test hsp297_trusted_listings",
                         "--test hsp304_format_access",

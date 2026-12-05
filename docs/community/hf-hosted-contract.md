@@ -30,7 +30,7 @@ la evidencia de la corrida está en
 - **Aislamiento**: cada corrida usa su propio `HF_HOME` y su propio `HOME`,
   recién creados, y una caché de cliente vacía. Nada se lee ni se escribe
   fuera del directorio de trabajo.
-- **El arnés está versionado**: [`uat/hf-contract/`](../uat/hf-contract/) con
+- **El arnés está versionado**: [`uat/hf-contract/`](../../uat/hf-contract/) con
   el servidor de eco, el guion de las seis corridas y el generador de las
   tablas de este documento, de modo que la medición es reproducible
   (`./uat/hf-contract/measure.sh`).

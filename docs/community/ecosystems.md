@@ -39,7 +39,7 @@ expone en tiempo de ejecución en `GET /api/v1/capabilities`:
 | `galaxy` | Sí | Sí | Sí | `/galaxy/{repo}/...` | Colecciones de Ansible Galaxy por API v3 (dialecto `ansible-galaxy-v3`); el proxy sigue la redirección firmada del upstream bajo su propia política de egress; el grupo compone los miembros y cada versión de collection la sirve el miembro que la declara (ver [`galaxy-group.md`](galaxy-group.md)) |
 | `helm` | Sí | Sí | Sí | `/helm/{repo}/...` | Índice clásico `index.yaml` derivado (hosted por `PUT /helm/{repo}/...`) y proxy espejo con allowlist/SSRF, verificación de digest/`.prov` y caché offline; el grupo compone el índice de sus miembros y cada versión de chart pertenece a un solo miembro (sin `helm push` clásico); Helm OCI sigue sobre `oci` (`/v2/`) |
 | `apm` | Sí | Sí | Sí | `/apm/{repo}/...` | APM Registry HTTP API v1 (experimental): proxy que resuelve el documento de versiones y el archivo contra el upstream declarado y conserva el digest y el origen de lo que descarga; paquetes ZIP inmutables con manifiesto `apm.yml`, validados sin ejecutar su contenido |
-| `hf` | No | Sí | No | `/hf/{repo}/...` | Proxy de modelos: resuelve la revisión contra el hub upstream, fija el commit al que resuelve y comprueba el sha256; el hub sembrado de solo lectura no es una modalidad declarable |
+| `hf` | Sí | Sí | No | `/hf/{repo}/...` | Hosted de modelos: el cliente `hf` real publica con `hf upload` (creación, preupload, batch LFS, bytes en una URL firmada y commit) y resuelve con `hf download --revision <commit>`; el commit es un nombre de 40 hexadecimales que no se mueve, y la revisión solo es visible cuando sus objetos están completos; el proxy de modelos resuelve la revisión contra el hub upstream, fija el commit al que resuelve y comprueba el sha256 (ver [`hf-hosted.md`](hf-hosted.md) y [`hf-proxy.md`](hf-proxy.md)) |
 
 ### Límites de tamaño y política de upstream
 
@@ -506,6 +506,46 @@ helm template hodei/demo --version 0.1.0
 ```
 
 Los charts Helm sobre OCI (`helm push`/`helm pull` con `oci://`) siguen por la superficie `oci` en `/v2/{repo}/...` y son un dialecto distinto, anunciado aparte.
+
+---
+
+### Hugging Face (`hf`)
+
+- **Estado:** `VERIFIED` con cliente `hf` real (`huggingface_hub` 1.2.3) en `hosted` por `hsp369_hf_hosted_client` y en `proxy` por `hsp368_hf_proxy`, con Dgraph real y el cliente real en las dos direcciones
+- **Versión de cliente:** `hf` 1.2.3 (`upload`, `download`, `download --revision <commit>`)
+- **Política de upstream:** `hosted` no sale a la red: publica contra la propia API; `proxy` usa `proxy.allowed_hosts` + `settings.upstream` (ver [`hf-proxy.md`](hf-proxy.md))
+- **Rutas reales:**
+  - `hosted`: `/hf/{repo}/api/repos/create`, `/hf/{repo}/api/models/{owner}/{name}/preupload/{rev}`, `/hf/{repo}/{owner}/{name}.git/info/lfs/objects/batch`, `/hf/{repo}/lfs/put/{owner}/{name}/{oid}/{size}`, `/hf/{repo}/lfs/verify/{owner}/{name}/{oid}`, `/hf/{repo}/api/models/{owner}/{name}/commit/{rev}` y `/hf/{repo}/api/models/{owner}/{name}/branch/{branch}`; en lectura, `/hf/{repo}/api/models/{owner}/{name}/revision/{rev}`, `/hf/{repo}/api/models/{owner}/{name}/tree/{rev}`, `/hf/{repo}/{owner}/{name}/resolve/{rev}/{fichero}` y `/hf/{repo}/cdn-lfs/{owner}/{name}/{commit}/{sha256}/{fichero}`
+  - `proxy`: las mismas de lectura, resueltas contra el upstream declarado
+- **Credenciales seguras:** `HF_TOKEN` con el token del catálogo (`Bearer`), y una clave de firma en `[signing]` porque la URL de subida **es** la credencial (ver [`configuration.md`](configuration.md) §5.9)
+
+**Ejemplo offline (laboratorio local `127.0.0.1`):**
+
+```bash
+# Crear el repositorio hf hosted
+curl -sS -X POST "http://127.0.0.1:${PORT}/api/v1/catalog/repositories" \
+  -H "Authorization: Bearer ${HODEI_TOKEN}" \
+  -H "Content-Type: application/json" \
+  -d '{"name":"doc-hf","format":"hf","mode":"hosted"}'
+
+# El documento de la revisión publicada (su "sha" es el commit de 40 hex)
+curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
+  "http://127.0.0.1:${PORT}/hf/doc-hf/api/models/hodei/demo-model/revision/main"
+```
+
+**Ejemplo con cliente nativo:**
+
+```bash
+# Publicar y resolver con el cliente hf real
+export HF_ENDPOINT="http://127.0.0.1:${PORT}/hf/doc-hf"
+export HF_TOKEN="${HODEI_TOKEN}"
+hf upload hodei/demo-model ./demo-model --commit-message "primera version"
+hf download hodei/demo-model --revision <commitOid>
+```
+
+El detalle de la ingesta —el contrato medido, la visibilidad de la revisión,
+los límites declarados y la evidencia— está en
+[`hf-hosted.md`](hf-hosted.md).
 
 ---
 

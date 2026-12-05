@@ -786,8 +786,9 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
         "the galaxy group cell is proven by a real client binary"
     );
     // The proxy of models is accredited by the suite that exercises it
-    // with the real client, and the seeded hub is not a modality that
-    // can be declared (HSP-368).
+    // with the real client (HSP-368), and the hosted modality is
+    // accredited by the suite that publishes a model with the real
+    // client and downloads it by its commit (HSP-369).
     let hf_proxy = hodei_catalog::conformance_cell(RepositoryFormat::Hf, RepositoryMode::Proxy);
     assert_eq!(hf_proxy.dialect, "hf-hub-proxy");
     assert_eq!(hf_proxy.evidence, &["hsp368_hf_proxy"]);
