@@ -254,6 +254,16 @@ pub async fn handle(
         }
     } else {
         let Some(route) = hf::parse_write(&rest) else {
+            // A path the write dialect does not carry may still be a path
+            // the read dialect carries: the resolve of a file is one, and
+            // a write on it is a method the route does not accept, not a
+            // path that does not exist.
+            if hf::parse(&rest).is_some() {
+                return Err(Failure::the_failure(
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    "this route of the surface is read-only",
+                ));
+            }
             return Err(Failure::the_absence());
         };
         let context = the_context(&state, &headers).await?;
