@@ -1,0 +1,61 @@
+# la micro-ronda post-revision (matices H2 y H3), en verde sobre su arbol (HSP-389)
+#
+# arbol ejecutado: 0c65be85827e040bc96e5b185fc8e6c8aea42df5
+# fecha real de la corrida: 2026-12-06T00:45+01:00
+# rama: feat/hsp-389-rev04-conformance-receipts
+#
+# Lo que esta evidencia certifica y lo que no. La revision de HSP-389 dio
+# KEEP_AS_IS con cuatro matices; este arbol aplica el H2 (el sobre del
+# informe se cruza con sus observaciones antes de que nada verifique:
+# envelope_mismatch, fail-closed en el consumo, sin modo de fallo nuevo en
+# la superficie) y el H3 (un informe declarado pero ilegible se dice en el
+# motivo, la forma del wire intacta). El H1 (la route se exige presente, no
+# compatible) y el H4 (npm unknown si la sonda de version falla) son solo
+# documentacion en docs/community/ecosystems.md, sin codigo. Certifica, SOBRE
+# este arbol: catalogo 457, lib del api 641 con los dos tests unitarios
+# nuevos (el cruce del sobre con reporte mixto y el control positivo
+# coherente, y el motivo del reporte ilegible), hsp142 9/9 con alpha real
+# de Dgraph (incluido el test wire nuevo del sobre contradictorio),
+# hsp111_npm_cli 5/5 con cliente npm real (los recibos re-estampados con el
+# SHA de este arbol), guarda del fixture 17/17, fmt sin salida y clippy del
+# workspace con -D warnings (cache calido de la corrida completa de 1m15s
+# sobre el mismo codigo unos minutos antes, salida Finished sin avisos).
+# No certifica clientes contra upstream publico ni la cadena completa
+# informe-imagen OCI: siguen sin acreditar, como declara la evidencia
+# anterior y el informe de la tarea.
+#
+# comando (los IT con el alpha heredado 19430/19431 y --test-threads=1):
+#   git rev-parse HEAD; cargo test -p hodei-catalog; cargo test -p hodei-artifacts-api --lib;
+#   cargo test --test hsp142_capability_matrix -- --test-threads=1;
+#   cargo test --test hsp111_npm_cli -- --test-threads=1;
+#   cargo test --test hsp385_console_fixture;
+#   cargo fmt --all -- --check;
+#   cargo clippy --workspace --all-targets -- -D warnings
+#
+# salida literal:
+
+$ git rev-parse HEAD
+0c65be85827e040bc96e5b185fc8e6c8aea42df5
+$ cargo test -p hodei-catalog
+test result: ok. 457 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.21s
+$ cargo test -p hodei-artifacts-api --lib
+test result: ok. 641 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.19s
+$ cargo test --test hsp142_capability_matrix -- --test-threads=1
+test a_fraudulent_declaration_fails_the_client ... ok
+test a_native_pass_without_client_identity_does_not_accredit_the_client ... ok
+test a_report_whose_envelope_contradicts_its_observations_verifies_nothing ... ok
+test every_unsupported_config_is_refused_with_a_dialect_error ... ok
+test the_capabilities_of_a_deployment_with_evidence_say_what_it_observed ... ok
+test the_capabilities_offer_exactly_what_the_release_serves ... ok
+test the_declaration_and_the_observation_are_two_voices ... ok
+test the_matrix_selects_the_suites_that_accredit_each_cell ... ok
+test the_wire_says_a_bare_pass_is_support_not_observed_evidence ... ok
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.71s
+$ cargo test --test hsp111_npm_cli -- --test-threads=1
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 35.13s
+$ cargo test --test hsp385_console_fixture
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+$ cargo fmt --all -- --check
+(formateado)
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.63s

@@ -81,7 +81,24 @@ cliente cuando el recibo nombra al cliente declarado con una
 motivo lo dice en el wire; no se muestra como verificación. Un `NOT_RUN`, un
 `FAIL` y el resultado del build de **otro** despliegue nunca verifican. Que
 no haya informe es un estado explícito («no verificado»), nunca un bloqueo
-universal: el arranque y el listado no dependen del informe.
+universal: el arranque y el listado no dependen del informe. Y el sobre del
+informe se cruza con sus propias observaciones antes de que nada verifique:
+un informe cuyo sobre nombra un build y cuyas observaciones pertenecen a
+otro se contradice a sí mismo, y un informe contradictorio no verifica
+nada.
+
+**Límite de lo que el verificador valida (declarado, no prometido):** la
+`route` se exige **presente**, no «compatible» — el registro no lleva un
+vocabulario de rutas esperadas por caso, y validarlo exigiría una segunda
+tabla de verdades que derivaría. Las rutas no las inventa nadie: las
+escribe la suite real que corrió el caso, con la ruta que de verdad
+ejerció contra el despliegue de su build. Un recibo forjado con una ruta
+mentirosa exigiría acceso de build y el commit exacto del despliegue; con
+ese acceso, lo firmado del bundle es la última línea de defensa, no el
+verificador. En la misma frase, la versión del cliente la graba la suite
+desde una sonda del binario que corrió (`npm --version`); si la sonda
+falla, el recibo dice `npm unknown` en vez de callarse — el cliente es
+honesto, la versión no siempre.
 
 Los recibos de ejecución reales no se inventan: los produce la suite de
 cliente real (`tests/hsp111_npm_cli.rs` escribe un `ObservationReport` por
