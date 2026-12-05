@@ -2266,6 +2266,34 @@ pub fn parse_observation_report(json: &str) -> Result<ObservationReport, ReportE
     Ok(report)
 }
 
+/// The reason a report's envelope contradicts its own observations, when
+/// it does.
+///
+/// The envelope names the build whose run produced **every** observation
+/// it carries ([`ObservationReport::commit`]); an observation stamped
+/// with another build is a fact the envelope never vouches for, and a
+/// report that names two builds in the same breath is a report that
+/// contradicts itself — like one that observes the same case twice, a
+/// contradiction verifies nothing. The consumer that verifies a carried
+/// report applies this **before** any verdict: a mismatch leaves every
+/// observation of the report unverified, with the reason naming the two
+/// builds that disagree. A coherent report answers `None`, and verifies
+/// exactly as before. A report whose envelope was never compared to its
+/// observations would let an envelope of one build carry the results of
+/// another; this is the cross-check that closes it, without a new way
+/// to fail on the surface — the verdict stays `verified`/`unverified`.
+pub fn envelope_mismatch(report: &ObservationReport) -> Option<String> {
+    let stranger = report
+        .observations
+        .iter()
+        .find(|observation| observation.commit != report.commit)?;
+    Some(format!(
+        "the envelope of the report names build {}, but its observation of `{}::{}` belongs to \
+         build {}: a report that contradicts itself verifies nothing",
+        report.commit, stranger.suite, stranger.case, stranger.commit
+    ))
+}
+
 /// The verdict on one declared case for one deployment build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verification {

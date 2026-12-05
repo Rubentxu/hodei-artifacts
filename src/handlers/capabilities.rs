@@ -27,7 +27,7 @@ use axum::{
 };
 use hodei_catalog::{
     ObservationReport, RepositoryFormat, RepositoryMode, Verification, conformance_cell,
-    parse_observation_report, verify_cell, verify_observation,
+    envelope_mismatch, parse_observation_report, verify_cell, verify_observation,
 };
 
 use crate::app_state::AppState;
@@ -282,6 +282,13 @@ pub struct ConformanceEvidence {
     /// [`hodei_catalog::ObservationReport`]). A report of another build is
     /// carried as it is and verifies nothing here.
     pub report: Option<ObservationReport>,
+    /// Whether the deployment **declared** a report that could not be
+    /// read (a missing file, a non-JSON one, a self-contradictory one).
+    /// It changes no verdict — a report that cannot be read verifies
+    /// nothing, exactly like an absent one — and it is said in the
+    /// reason, so a configured-but-broken report does not masquerade as
+    /// a deployment that never spoke of reports.
+    pub report_unreadable: bool,
 }
 
 impl ConformanceEvidence {
@@ -292,19 +299,26 @@ impl ConformanceEvidence {
 
     /// What the environment of this process declares, best effort: an
     /// unset variable or an unreadable report is a deployment that says
-    /// nothing, and a deployment that says nothing verifies nothing.
+    /// nothing, and a deployment that says nothing verifies nothing. A
+    /// report that is **declared** but cannot be read is remembered as
+    /// such: it verifies nothing all the same, and the reason says what
+    /// happened to it instead of pretending no report was ever named.
     pub(crate) fn from_environment() -> Self {
         let deployment_commit = std::env::var("HODEI_DEPLOYMENT_COMMIT")
             .ok()
             .filter(|commit| !commit.is_empty());
-        let report = std::env::var("HODEI_CONFORMANCE_REPORT")
+        let declared = std::env::var("HODEI_CONFORMANCE_REPORT")
             .ok()
-            .filter(|path| !path.is_empty())
+            .filter(|path| !path.is_empty());
+        let report = declared
+            .as_ref()
             .and_then(|path| std::fs::read_to_string(path).ok())
             .and_then(|text| parse_observation_report(&text).ok());
+        let report_unreadable = report.is_none() && declared.is_some();
         Self {
             deployment_commit,
             report,
+            report_unreadable,
         }
     }
 }
@@ -326,6 +340,13 @@ fn cell_conformance(
         .as_ref()
         .map(|report| report.observations.as_slice())
         .unwrap_or(&[]);
+    // The envelope of the carried report is crossed with its own
+    // observations before anything verifies: an envelope that names one
+    // build while its observations belong to another is a report that
+    // contradicts itself, and a contradictory report verifies nothing —
+    // fail-closed, with the same two words on the wire as any other
+    // unverified verdict.
+    let the_envelope = evidence.report.as_ref().and_then(envelope_mismatch);
     let the_reason_of = |evidence: &ConformanceEvidence| match (
         evidence.deployment_commit.as_deref(),
         evidence.report.is_some(),
@@ -335,6 +356,9 @@ fn cell_conformance(
         }
         (None, true) => {
             "this deployment declares no build commit: the recorded results cannot be attributed to it"
+        }
+        (Some(_), false) if evidence.report_unreadable => {
+            "a conformance report is declared in this deployment, but it cannot be read: a report that cannot be read verifies nothing, and the cases stay declared, not observed"
         }
         (Some(_), false) => {
             "no conformance execution report is recorded in this deployment: the cases are declared, not observed here"
@@ -346,24 +370,36 @@ fn cell_conformance(
             "the observed results could not be attributed to this deployment: nothing is verified here"
         }
     };
-    let verdict = match (deployment_commit.as_deref(), evidence.report.is_some()) {
-        (Some(commit), true) => verify_cell(cell, observations, commit),
-        _ => Verification::Unverified {
-            reason: the_reason_of(evidence).to_string(),
-        },
+    let verdict = if let Some(reason) = &the_envelope {
+        Verification::Unverified {
+            reason: reason.clone(),
+        }
+    } else {
+        match (deployment_commit.as_deref(), evidence.report.is_some()) {
+            (Some(commit), true) => verify_cell(cell, observations, commit),
+            _ => Verification::Unverified {
+                reason: the_reason_of(evidence).to_string(),
+            },
+        }
     };
     let mut cases = Vec::with_capacity(cell.cases.len());
     for case in cell.cases {
-        let case_verdict = match deployment_commit.as_deref() {
-            None => Verification::Unverified {
-                reason: the_reason_of(evidence).to_string(),
-            },
-            // The slice goes in whole: `verify_observation` fails closed
-            // on an empty build, an absent result, a reference the
-            // report observes more than once, and a native pass whose
-            // run never named the client that ran it or the route it
-            // exercised.
-            Some(commit) => verify_observation(case, observations, commit, cell.format),
+        let case_verdict = if let Some(reason) = &the_envelope {
+            Verification::Unverified {
+                reason: reason.clone(),
+            }
+        } else {
+            match deployment_commit.as_deref() {
+                None => Verification::Unverified {
+                    reason: the_reason_of(evidence).to_string(),
+                },
+                // The slice goes in whole: `verify_observation` fails
+                // closed on an empty build, an absent result, a
+                // reference the report observes more than once, and a
+                // native pass whose run never named the client that ran
+                // it or the route it exercised.
+                Some(commit) => verify_observation(case, observations, commit, cell.format),
+            }
         };
         cases.push(CaseConformance {
             suite: case.suite,
@@ -1282,6 +1318,7 @@ mod tests {
         ConformanceEvidence {
             deployment_commit: Some(commit.to_string()),
             report: Some(parsed),
+            report_unreadable: false,
         }
     }
 
@@ -1343,6 +1380,7 @@ mod tests {
         let evidence = ConformanceEvidence {
             deployment_commit: Some("b1".to_string()),
             report: None,
+            report_unreadable: false,
         };
         let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
         let npm_proxy = the_mode_of(&caps, "npm", "proxy");
@@ -1402,6 +1440,85 @@ mod tests {
                 .is_some_and(|reason| reason.contains("another-build")),
             "the case says its own reason"
         );
+    }
+
+    /// Control of the envelope (revision REV-04, matiz H2): the envelope
+    /// of the carried report is crossed with its own observations before
+    /// anything verifies. An envelope of one build carrying the results
+    /// of another is a report that contradicts itself, and a
+    /// contradictory report verifies nothing — with the reason naming the
+    /// two builds. A coherent report verifies exactly as before.
+    #[test]
+    fn an_envelope_that_disagrees_with_its_observations_verifies_nothing() {
+        let npm = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Group);
+        let case = npm.cases.first().expect("npm group declares a case");
+
+        // The mixed report: the envelope says b1, the observation says b2.
+        let evidence = the_report("b1", &[the_entry(case.suite, case.case, "pass", "b2")]);
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+        let block = the_mode_of(&caps, "npm", "group")
+            .conformance
+            .as_ref()
+            .expect("the block exists");
+        assert!(!block.verified);
+        assert_eq!(block.status, "unverified");
+        assert!(
+            block
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("envelope")
+                    && reason.contains("b1")
+                    && reason.contains("b2")),
+            "the reason names the contradiction between the envelope and its observation: {block:?}"
+        );
+        let case_block = block
+            .cases
+            .iter()
+            .find(|entry| entry.case == case.case)
+            .expect("the case is listed");
+        assert_eq!(case_block.status, "unverified");
+        assert!(
+            case_block.client_version.is_none() && case_block.route.is_none(),
+            "a result the envelope never vouches for publishes no identity"
+        );
+
+        // And the coherent report of the same shape verifies as before:
+        // the cross-check refuses the contradiction, not the report.
+        let coherent = the_report("b1", &[the_entry(case.suite, case.case, "pass", "b1")]);
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&coherent));
+        let block = the_mode_of(&caps, "npm", "group")
+            .conformance
+            .as_ref()
+            .expect("the block exists");
+        assert!(block.verified, "a coherent report verifies as before");
+    }
+
+    /// Control of the declared-but-unreadable report (matiz H3): a
+    /// deployment that names a report it cannot read verifies nothing,
+    /// exactly like one that records no report at all — and the reason
+    /// says the report was declared and could not be read, so a broken
+    /// configuration does not masquerade as a deployment that never
+    /// spoke of reports. The `served` flag does not move.
+    #[test]
+    fn a_declared_but_unreadable_report_says_so() {
+        let evidence = ConformanceEvidence {
+            deployment_commit: Some("b1".to_string()),
+            report: None,
+            report_unreadable: true,
+        };
+        let caps = capabilities_for_wiring(full_wiring(), None, Some(&evidence));
+        let npm_proxy = the_mode_of(&caps, "npm", "proxy");
+        let block = npm_proxy.conformance.as_ref().expect("the block exists");
+        assert!(!block.verified);
+        assert_eq!(block.status, "unverified");
+        assert!(
+            block
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("cannot be read")),
+            "the reason says the declared report could not be read: {block:?}"
+        );
+        assert!(npm_proxy.served, "the unverified cell is still served");
     }
 
     /// Control of the not-run: a report entry that says the case never

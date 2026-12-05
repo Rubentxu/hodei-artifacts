@@ -75,7 +75,7 @@ pub mod yum;
 pub use conformance::{
     Accreditation, AuditFailure, CaseObservation, ConformanceCase, ConformanceCell,
     EvidenceMismatch, ObservationReport, Outcome, PROFILE_VERSION, ReportError, Verification,
-    accredits, audit, cell as conformance_cell, client_version_is_compatible,
+    accredits, audit, cell as conformance_cell, client_version_is_compatible, envelope_mismatch,
     matrix as conformance_matrix, parse_observation_report, refuses, served_pairs, verify_case,
     verify_cell, verify_observation,
 };

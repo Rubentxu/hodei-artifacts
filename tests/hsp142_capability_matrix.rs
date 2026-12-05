@@ -63,8 +63,8 @@ use hodei_authz::{
 };
 use hodei_catalog::conformance::{
     Accreditation, AuditFailure, CaseObservation, ConformanceCase, ConformanceCell, Outcome,
-    PROFILE_VERSION, Verification, accredits, audit, parse_observation_report, refuses,
-    served_pairs, verify_case, verify_cell, verify_observation,
+    PROFILE_VERSION, Verification, accredits, audit, envelope_mismatch, parse_observation_report,
+    refuses, served_pairs, verify_case, verify_cell, verify_observation,
 };
 use hodei_catalog::{RepositoryFormat, RepositoryMode};
 use serde_json::{Value, json};
@@ -979,6 +979,7 @@ async fn the_capabilities_of_a_deployment_with_evidence_say_what_it_observed() {
         }]
     });
     let evidence = ConformanceEvidence {
+        report_unreadable: false,
         deployment_commit: Some("the-build-this-deployment-runs".to_string()),
         report: Some(parse_observation_report(&report.to_string()).expect("the report parses")),
     };
@@ -1329,6 +1330,7 @@ async fn the_wire_says_a_bare_pass_is_support_not_observed_evidence() {
         }]
     });
     let evidence = ConformanceEvidence {
+        report_unreadable: false,
         deployment_commit: Some("the-build-this-deployment-runs".to_string()),
         report: Some(parse_observation_report(&report.to_string()).expect("the report parses")),
     };
@@ -1378,5 +1380,100 @@ async fn the_wire_says_a_bare_pass_is_support_not_observed_evidence() {
     assert!(
         case_block["client_version"].is_null(),
         "an anonymous pass publishes no client version it never carried"
+    );
+}
+
+/// The envelope of a report is crossed with its own observations before
+/// anything verifies (revision REV-04, matiz H2): the envelope names the
+/// build whose run produced **every** observation, so an envelope of one
+/// build carrying the results of another is a report that contradicts
+/// itself, and a contradictory report verifies nothing — fail-closed,
+/// with the same two words on the wire as any other unverified verdict
+/// and a reason that names the two builds. A coherent report answers no
+/// mismatch and verifies exactly as before.
+#[tokio::test]
+async fn a_report_whose_envelope_contradicts_its_observations_verifies_nothing() {
+    let npm_group = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Group);
+    let case = npm_group.cases.first().expect("npm group declares a case");
+    let the_report = |envelope: &str, observation: &str| {
+        serde_json::json!({
+            "commit": envelope,
+            "observations": [{
+                "suite": case.suite,
+                "case": case.case,
+                "outcome": "pass",
+                "commit": observation,
+                "client_version": "npm 10.8.1",
+                "route": "/npm/npm-all/left-pad",
+            }]
+        })
+    };
+
+    // The pure contract: a coherent report names no disagreement, and a
+    // mixed one names both builds it contradicts itself with.
+    let coherent = parse_observation_report(&the_report("b1", "b1").to_string())
+        .expect("the coherent report parses");
+    assert!(
+        envelope_mismatch(&coherent).is_none(),
+        "a report whose envelope agrees with its observations says so: {coherent:?}"
+    );
+    let mixed = parse_observation_report(&the_report("b1", "another-build").to_string())
+        .expect("the mixed report parses");
+    let disagreement = envelope_mismatch(&mixed).expect("the mixed report contradicts itself");
+    assert!(
+        disagreement.contains("b1") && disagreement.contains("another-build"),
+        "the disagreement names the two builds: {disagreement}"
+    );
+
+    // And the deployment that carries the mixed report verifies nothing
+    // with it, on the wire: the pass was a pass and had the identity, but
+    // the envelope that would vouch for it belongs to nobody the report
+    // can agree with. Support and availability stay untouched.
+    let evidence = ConformanceEvidence {
+        report_unreadable: false,
+        deployment_commit: Some("b1".to_string()),
+        report: Some(mixed),
+    };
+    let (app, _tmp) = app_with_evidence(cedar(), Some(evidence)).await;
+    let body = the_body(
+        app.clone()
+            .oneshot(request("GET", "/api/v1/capabilities", "alice", None))
+            .await
+            .expect("the response"),
+    )
+    .await;
+    let npm = body["declared_formats"]
+        .as_array()
+        .expect("declared")
+        .iter()
+        .find(|format| format["name"] == "npm")
+        .expect("npm is declared");
+    let group = npm["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .find(|operation| operation["mode"] == "group")
+        .expect("npm group is declared");
+    assert_eq!(group["accreditation"], "native_client");
+    assert_eq!(group["served"], true);
+    let block = &group["conformance"];
+    assert_eq!(block["verified"], false);
+    assert_eq!(block["status"], "unverified");
+    assert!(
+        block["reason"]
+            .as_str()
+            .is_some_and(|reason| reason.contains("envelope") && reason.contains("another-build")),
+        "the reason names the contradiction between envelope and observation: {block}"
+    );
+    let case_block = block["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .find(|entry| entry["case"] == case.case)
+        .expect("the group case is on the wire");
+    assert_eq!(case_block["status"], "unverified");
+    assert!(
+        case_block["client_version"].is_null(),
+        "a result the envelope never vouches for publishes no client version"
     );
 }
