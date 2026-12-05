@@ -322,6 +322,10 @@ aws-credential-types = { version = "1", features = ["hardcoded-credentials"] }
 # codecs: el fixture se escribe *stored*, que no necesita ninguno.
 zip = { version = "3.0.0", default-features = false }
 flate2 = "1.1.11"
+# HSP-381: la release del recorrido se construye aqui, con un contenido y
+# una marca de tiempo fijos, para que el digest del ejemplo sea el digest
+# de cada ejecucion.
+tar = { version = "0.4", default-features = false }
 # El IT del catálogo Dgraph (HSP-187) abre el motor de verdad: el cliente
 # autenticado y la guarda versionada viven aquí.
 hodei-graph-client = { path = "crates/hodei-graph-client" }

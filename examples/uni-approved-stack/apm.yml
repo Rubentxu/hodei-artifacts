@@ -1,0 +1,14 @@
+# The consumer of the skill: the manifest of the example.
+#
+# The registry `corp-main` is the one the operator configures in the
+# client (`apm config set registry.corp-main.url`); the manifest names
+# it and the lockfile pins what comes from it.
+name: example/approved-stack
+version: 0.1.0
+description: the consumer of the approved stack of Hodei
+
+dependencies:
+  apm:
+    - registry: corp-main
+      id: acme/web-skills
+      version: 1.0.0
