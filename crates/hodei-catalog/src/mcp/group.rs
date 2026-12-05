@@ -40,6 +40,8 @@
 //! hold, once they are in hand. It is pure: the same members in the same
 //! order give the same composition, always.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -166,6 +168,13 @@ impl Composition {
 pub fn the_composition(members: &[Vec<CatalogEntry>]) -> Composition {
     let mut entries: Vec<CatalogEntry> = Vec::new();
     let mut collisions: Vec<Collision> = Vec::new();
+    // The members each collision already named as kept out. The dedup is
+    // **by member**, never by origin: two members that hold the same
+    // coordinates with different content are two records, even when
+    // their origin says the same upstream. A dedup by origin would
+    // silence the second one, and a collision that nobody can see is a
+    // choice made in silence.
+    let mut named: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
     for member in members {
         for entry in member {
             let served = entries
@@ -176,10 +185,7 @@ pub fn the_composition(members: &[Vec<CatalogEntry>]) -> Composition {
                 // comes first.
                 Some(served) => {
                     if served.digest != entry.digest {
-                        // Different content: a collision, identified. The
-                        // same origin twice adds nothing: a member holds
-                        // one record per coordinates, and the origin of
-                        // the same upstream twice is not a second truth.
+                        // Different content: a collision, identified.
                         let position = collisions.iter().position(|collision| {
                             collision.name == entry.name && collision.version == entry.version
                         });
@@ -197,7 +203,11 @@ pub fn the_composition(members: &[Vec<CatalogEntry>]) -> Composition {
                                     .expect("the collision that was just pushed")
                             }
                         };
-                        if !collision.kept_out.contains(&entry.origin) {
+                        let recorded = named
+                            .entry((entry.name.clone(), entry.version.clone()))
+                            .or_default();
+                        if !recorded.contains(&entry.member) {
+                            recorded.push(entry.member.clone());
                             collision.kept_out.push(entry.origin.clone());
                         }
                     }
@@ -346,6 +356,51 @@ mod tests {
             ],
             "both kept-out origins are named, in the order of the members"
         );
+    }
+
+    /// Two members with the **same origin** that hold the same
+    /// coordinates with different content: the collision is not
+    /// silenced. The dedup is by member, never by origin: a dedup by
+    /// origin would name the second member's record as the first one
+    /// and hide it, and a collision that nobody can see is a choice
+    /// made in silence. One member contributes the origin once (it is
+    /// one origin, and the wire says origins), but both members are
+    /// recorded.
+    #[test]
+    fn two_members_with_the_same_origin_do_not_silence_the_collision() {
+        let second = CatalogEntry {
+            member: "mcp-mirror-2".to_string(),
+            ..a_mirror_entry("acme/weather", "1.0.0", "digest-second")
+        };
+        let composition = the_composition(&[
+            vec![a_private_entry("acme/weather", "1.0.0", "digest-private")],
+            vec![a_mirror_entry("acme/weather", "1.0.0", "digest-mirror")],
+            vec![second],
+        ]);
+        let collision = composition
+            .the_collision("acme/weather", "1.0.0")
+            .expect("the collision is identified");
+        assert_eq!(
+            collision.kept_out,
+            vec![
+                CatalogOrigin::the_mirror("official"),
+                CatalogOrigin::the_mirror("official"),
+            ],
+            "both members are named: the same origin twice is two records, not one"
+        );
+
+        // And the same member twice records once: a member holds one
+        // record per coordinates, so seeing the same member again adds
+        // nothing.
+        let composition = the_composition(&[
+            vec![a_private_entry("acme/weather", "1.0.0", "digest-private")],
+            vec![a_mirror_entry("acme/weather", "1.0.0", "digest-mirror")],
+            vec![a_mirror_entry("acme/weather", "1.0.0", "digest-mirror")],
+        ]);
+        let collision = composition
+            .the_collision("acme/weather", "1.0.0")
+            .expect("the collision");
+        assert_eq!(collision.kept_out.len(), 1, "the same member records once");
     }
 
     /// The listing is in the order of the contract: by name, and then by

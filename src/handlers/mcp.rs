@@ -1136,11 +1136,16 @@ async fn the_group_records(
     the_catalog(state)?;
     let now = state.identity.now();
     let mut members: Vec<Vec<mcp::group::CatalogEntry>> = Vec::with_capacity(group.members.len());
-    // The records each member holds, by coordinates: the composition
-    // decides which of them the group serves, and this is where the
-    // served one is found again, with everything its catalog knew.
-    let mut private: BTreeMap<(String, String), Record> = BTreeMap::new();
-    let mut mirrored: BTreeMap<(String, String), mcp::mirror::MirrorRecord> = BTreeMap::new();
+    // The records each member holds, by member and by coordinates: the
+    // composition decides which of them the group serves, and the served
+    // one is found **by the member the entry names**, never by the
+    // coordinates alone. A lookup by coordinates alone would let a map
+    // of another member answer for the entry that won, and the answer
+    // would name one origin while serving another's document: exactly
+    // the confused identity the group exists not to have.
+    let mut private: BTreeMap<(String, String, String), Record> = BTreeMap::new();
+    let mut mirrored: BTreeMap<(String, String, String), mcp::mirror::MirrorRecord> =
+        BTreeMap::new();
 
     for leaf in &group.members {
         let mut entries = Vec::new();
@@ -1169,7 +1174,10 @@ async fn the_group_records(
                         .published_at
                         .unwrap_or(record.provenance.retrieved_at),
                 });
-                mirrored.insert(coordinates, record);
+                mirrored.insert(
+                    (leaf.repo_key.clone(), coordinates.0, coordinates.1),
+                    record,
+                );
             }
         } else {
             // The other members contribute the descriptors their
@@ -1187,7 +1195,10 @@ async fn the_group_records(
                     digest: record.digest.value.clone(),
                     published_at: record.published_at,
                 });
-                private.insert(coordinates, record);
+                private.insert(
+                    (leaf.repo_key.clone(), coordinates.0, coordinates.1),
+                    record,
+                );
             }
         }
         members.push(entries);
@@ -1197,22 +1208,41 @@ async fn the_group_records(
     let records = composition
         .entries
         .into_iter()
-        .map(|entry| {
-            let coordinates = (entry.name.clone(), entry.version.clone());
-            let (digest, published_at, size_bytes, mirror) = match private.remove(&coordinates) {
-                Some(record) => {
-                    let record_ref = &record;
+        .map(|entry| -> Result<GroupRecord, Failure> {
+            // The record that is served is the one the entry names: the
+            // member it came from, at the coordinates it was composed
+            // from. And the identity is **affirmed**, never assumed: the
+            // digest the entry carried is the digest of the record that
+            // is served, and a map that says another thing does not get
+            // served half-argued — the reading answers with the same
+            // refusal a catalog that cannot be read answers with.
+            let coordinates = (
+                entry.member.clone(),
+                entry.name.clone(),
+                entry.version.clone(),
+            );
+            let (digest, published_at, size_bytes, mirror) = match entry.origin {
+                mcp::group::CatalogOrigin::Private => {
+                    let record = private
+                        .remove(&coordinates)
+                        .ok_or_else(the_divergent_composition)?;
+                    if record.digest.value != entry.digest {
+                        return Err(the_divergent_composition());
+                    }
                     (
-                        record_ref.digest.clone(),
-                        record_ref.published_at,
-                        Some(record_ref.size_bytes),
+                        record.digest.clone(),
+                        record.published_at,
+                        Some(record.size_bytes),
                         None,
                     )
                 }
-                None => {
+                mcp::group::CatalogOrigin::Mirrored { .. } => {
                     let record = mirrored
                         .remove(&coordinates)
-                        .expect("the record the entry was composed from");
+                        .ok_or_else(the_divergent_composition)?;
+                    if record.provenance.document_digest != entry.digest {
+                        return Err(the_divergent_composition());
+                    }
                     (
                         ContentDigest::sha256(record.provenance.document_digest.clone()),
                         record
@@ -1224,7 +1254,7 @@ async fn the_group_records(
                     )
                 }
             };
-            GroupRecord {
+            Ok(GroupRecord {
                 name: entry.name,
                 version: entry.version,
                 digest,
@@ -1232,10 +1262,19 @@ async fn the_group_records(
                 origin: entry.origin,
                 mirror,
                 size_bytes,
-            }
+            })
         })
-        .collect();
+        .collect::<Result<Vec<GroupRecord>, Failure>>()?;
     Ok((records, composition.collisions))
+}
+
+/// The refusal of a composition whose records do not agree with the
+/// entries it served: the answer would name one origin and serve
+/// another's document, and the group does not confuse identities. It is
+/// the same refusal a catalog that cannot be read answers with, which
+/// the contract of every read of this surface already declares.
+fn the_divergent_composition() -> Failure {
+    Failure::unavailable("the composition of the group does not agree with its records")
 }
 
 /// One item of the group listing: the document, the `_meta` of the
