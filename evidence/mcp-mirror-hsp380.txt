@@ -178,3 +178,45 @@ test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 $ cargo test --test hsp385_console_fixture   # la guarda del fixture de la consola
 running 17 tests
 test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+--------------------------------------------------------------------------------
+# CORRIDA FINAL, sobre el commit 1419cfa03fbee5d824f6714f49d6c272856d68b4
+# (la de arriba se hizo sobre 4cf6d9e; el unico cambio es el caso
+#  the_deployment_says_that_it_mirrors y la evidencia al dia)
+
+$ cargo fmt --all -- --check
+(sin salida = limpio)
+
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.72s
+
+$ bash scripts/check-openapi.sh
+the OpenAPI contract validates clean and the bundle is in sync
+
+$ cargo test --test ci_suites
+running 11 tests
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+$ cargo test -p hodei-catalog --lib mcp::mirror
+running 13 tests
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 421 filtered out; finished in 0.00s
+
+$ cargo test --test hsp380_mcp_mirror
+running 17 tests
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+
+$ cargo test --test hsp372_mcp_registry
+running 47 tests
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+
+$ cargo test --test hsp385_console_fixture
+running 17 tests
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+$ cargo test --test hsp142_capability_matrix -- --test-threads=1
+running 6 tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.21s
+
+$ cargo test --test hsp114_console_contract -- --test-threads=1
+running 18 tests
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 106.79s
