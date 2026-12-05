@@ -501,8 +501,7 @@ pub(crate) fn unavailable_reason_for(
         // deployment-gated cell.
         return Some(SIGNED_URLS_UNAVAILABLE_REASON);
     }
-    if format == RepositoryFormat::Hf && mode == RepositoryMode::Hosted && !wiring.signed_urls
-    {
+    if format == RepositoryFormat::Hf && mode == RepositoryMode::Hosted && !wiring.signed_urls {
         // The bytes of an object of the model travel with no credential: the
         // URL of the upload IS the credential, and it is signed. Without the
         // signing ring the publication cannot be served, and it is not

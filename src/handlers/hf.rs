@@ -78,8 +78,8 @@ use hodei_catalog::{
     AssetRecord, PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
     UpstreamConfig,
     hf::{
-        self, BatchObject, BlobMeta, CommittedFile, IngestedFile, IngestedRevision, ModelRef, Route,
-        UpstreamFile, UpstreamRevision, WriteRoute,
+        self, BatchObject, BlobMeta, CommittedFile, IngestedFile, IngestedRevision, ModelRef,
+        Route, UpstreamFile, UpstreamRevision, WriteRoute,
     },
 };
 use hodei_evidence::domain::content::ContentDigest;
@@ -188,9 +188,7 @@ pub async fn handle(
     // the upload is the credential. It is verified before anything else,
     // and it is bound to the method, to the path, to the repository, to
     // the account and to the principal that asked for it.
-    if !reading
-        && let Some(WriteRoute::LfsPut(model, oid, size)) = hf::parse_write(&rest)
-    {
+    if !reading && let Some(WriteRoute::LfsPut(model, oid, size)) = hf::parse_write(&rest) {
         return the_upload(
             &state,
             &origin,
@@ -1091,12 +1089,15 @@ async fn write(
                     "the creation does not name the model",
                 )
             })?;
-            let owner = value.get("organization").and_then(Value::as_str).ok_or_else(|| {
-                Failure::the_failure(
-                    StatusCode::BAD_REQUEST,
-                    "the creation does not name the owner of the model",
-                )
-            })?;
+            let owner = value
+                .get("organization")
+                .and_then(Value::as_str)
+                .ok_or_else(|| {
+                    Failure::the_failure(
+                        StatusCode::BAD_REQUEST,
+                        "the creation does not name the owner of the model",
+                    )
+                })?;
             if !hf::valid_repo_part(owner) || !hf::valid_repo_part(name) {
                 return Err(Failure::the_failure(
                     StatusCode::BAD_REQUEST,
@@ -1110,7 +1111,12 @@ async fn write(
             // The url of the answer has to start with the endpoint of the
             // client: it is the way the client learns the namespace and the
             // name of the model it is publishing.
-            let path = format!("{}/{}/{}", the_base(repository_key), model.owner, model.name);
+            let path = format!(
+                "{}/{}/{}",
+                the_base(repository_key),
+                model.owner,
+                model.name
+            );
             let url = origin.url(&path).ok_or_else(|| {
                 Failure::the_failure(
                     StatusCode::SERVICE_UNAVAILABLE,
@@ -1223,10 +1229,8 @@ async fn write(
                     });
                     continue;
                 }
-                let upload_path =
-                    hf::the_upload_path(&the_base(repository_key), &model, oid, size);
-                let verify_path =
-                    hf::the_verify_path(&the_base(repository_key), &model, oid);
+                let upload_path = hf::the_upload_path(&the_base(repository_key), &model, oid, size);
+                let verify_path = hf::the_verify_path(&the_base(repository_key), &model, oid);
                 let upload = the_capability_url(
                     state,
                     origin,
@@ -1358,8 +1362,7 @@ async fn the_ingested_document_of(
     revision: &str,
 ) -> Result<Option<(Value, IngestedRevision)>, Failure> {
     let asset_path = hf::the_ingested_revision_asset_path(model, revision);
-    let Some(asset) =
-        the_current_asset(state, context, &repository.repo_key, &asset_path).await?
+    let Some(asset) = the_current_asset(state, context, &repository.repo_key, &asset_path).await?
     else {
         return Ok(None);
     };
@@ -1511,7 +1514,9 @@ async fn the_commit(
         .collect();
     let commit = hf::the_commit_of(
         &entries,
-        parent.as_ref().map(|(_, revision)| revision.commit.as_str()),
+        parent
+            .as_ref()
+            .map(|(_, revision)| revision.commit.as_str()),
         &operations.summary,
         Utc::now(),
     );
@@ -1591,13 +1596,10 @@ async fn the_published_document(
 ) -> Result<(), Failure> {
     let ports = crate::publication::PublicationPorts::from_state(state)
         .map_err(|error| Failure::from(RawApiError::from(error)))?;
-    let (digest, length) = crate::publication::store_snapshot_bytes(
-        &ports,
-        authorized.account(),
-        bytes,
-    )
-    .await
-    .map_err(|error| Failure::from(RawApiError::from(error)))?;
+    let (digest, length) =
+        crate::publication::store_snapshot_bytes(&ports, authorized.account(), bytes)
+            .await
+            .map_err(|error| Failure::from(RawApiError::from(error)))?;
     let publication = ImmutableAssetPublication {
         asset_path: hf::the_ingested_revision_asset_path(model, commit),
         coordinates: PackageCoordinates {

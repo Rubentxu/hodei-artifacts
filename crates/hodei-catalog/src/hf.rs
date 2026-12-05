@@ -610,18 +610,15 @@ pub fn parse_write(rest: &str) -> Option<WriteRoute> {
     let segments: Vec<&str> = rest.split('/').collect();
     match segments.as_slice() {
         ["api", "repos", "create"] => Some(WriteRoute::CreateRepo),
-        ["api", "models", owner, name, "preupload", rev] if valid_revision(rev) => {
-            Some(WriteRoute::Preupload(the_model(owner, name)?, rev.to_string()))
-        }
+        ["api", "models", owner, name, "preupload", rev] if valid_revision(rev) => Some(
+            WriteRoute::Preupload(the_model(owner, name)?, rev.to_string()),
+        ),
         ["api", "models", owner, name, "commit", rev] if valid_revision(rev) => {
             Some(WriteRoute::Commit(the_model(owner, name)?, rev.to_string()))
         }
-        ["api", "models", owner, name, "branch", branch] if valid_branch(branch) => {
-            Some(WriteRoute::CreateBranch(
-                the_model(owner, name)?,
-                branch.to_string(),
-            ))
-        }
+        ["api", "models", owner, name, "branch", branch] if valid_branch(branch) => Some(
+            WriteRoute::CreateBranch(the_model(owner, name)?, branch.to_string()),
+        ),
         // The batch is addressed by the **git** name of the repository: the
         // client appends `.git` to the name of the model.
         [owner, name, "info", "lfs", "objects", "batch"] if name.ends_with(".git") => {
@@ -636,12 +633,10 @@ pub fn parse_write(rest: &str) -> Option<WriteRoute> {
                 size,
             ))
         }
-        ["lfs", "verify", owner, name, oid] if valid_sha256(oid) => {
-            Some(WriteRoute::LfsVerify(
-                the_model(owner, name)?,
-                oid.to_ascii_lowercase(),
-            ))
-        }
+        ["lfs", "verify", owner, name, oid] if valid_sha256(oid) => Some(WriteRoute::LfsVerify(
+            the_model(owner, name)?,
+            oid.to_ascii_lowercase(),
+        )),
         _ => None,
     }
 }
@@ -662,10 +657,7 @@ pub fn valid_branch(text: &str) -> bool {
 /// upload is the credential, and a credential that does not say what it
 /// uploads is not a credential.
 pub fn the_upload_path(base: &str, model: &ModelRef, oid: &str, size: u64) -> String {
-    format!(
-        "{base}/lfs/put/{}/{}/{oid}/{size}",
-        model.owner, model.name
-    )
+    format!("{base}/lfs/put/{}/{}/{oid}/{size}", model.owner, model.name)
 }
 
 /// The path of the verification of one object.
@@ -835,15 +827,17 @@ pub fn read_the_ingested_document(value: &Value) -> Option<IngestedRevision> {
 /// The tree of a revision: the listing the client asks for when the
 /// siblings of the document are not trustworthy.
 pub fn the_tree_response(files: &[IngestedFile]) -> Value {
-    json!(files
-        .iter()
-        .map(|file| json!({
-            "type": "file",
-            "path": file.filename,
-            "size": file.size,
-            "oid": file.sha256,
-        }))
-        .collect::<Vec<Value>>())
+    json!(
+        files
+            .iter()
+            .map(|file| json!({
+                "type": "file",
+                "path": file.filename,
+                "size": file.size,
+                "oid": file.sha256,
+            }))
+            .collect::<Vec<Value>>()
+    )
 }
 
 /// A file of a commit, as the client declares it.
@@ -952,7 +946,10 @@ pub fn read_the_commit(body: &[u8]) -> Option<CommitOperations> {
                 if !valid_filename(&filename) {
                     return None;
                 }
-                let algo = payload.get("algo").and_then(Value::as_str).unwrap_or("sha256");
+                let algo = payload
+                    .get("algo")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sha256");
                 if algo != "sha256" {
                     return None;
                 }
@@ -1479,7 +1476,10 @@ mod tests {
     #[test]
     fn every_write_route_of_the_client_parses() {
         let model = the_model();
-        assert_eq!(parse_write("api/repos/create"), Some(WriteRoute::CreateRepo));
+        assert_eq!(
+            parse_write("api/repos/create"),
+            Some(WriteRoute::CreateRepo)
+        );
         assert_eq!(
             parse_write("api/models/hodei/demo-model/preupload/main"),
             Some(WriteRoute::Preupload(model.clone(), "main".into()))
@@ -1498,11 +1498,7 @@ mod tests {
         );
         assert_eq!(
             parse_write(&format!("lfs/put/hodei/demo-model/{THE_SHA256}/27")),
-            Some(WriteRoute::LfsPut(
-                model.clone(),
-                THE_SHA256.into(),
-                27
-            ))
+            Some(WriteRoute::LfsPut(model.clone(), THE_SHA256.into(), 27))
         );
         assert_eq!(
             parse_write(&format!("lfs/verify/hodei/demo-model/{THE_SHA256}")),
@@ -1514,7 +1510,10 @@ mod tests {
     fn a_write_path_that_is_not_one_is_not_a_route() {
         assert_eq!(parse_write(""), None);
         assert_eq!(parse_write("api/repos"), None);
-        assert_eq!(parse_write("api/models/hodei/demo-model/preupload/dev"), None);
+        assert_eq!(
+            parse_write("api/models/hodei/demo-model/preupload/dev"),
+            None
+        );
         assert_eq!(
             parse_write("hodei/demo-model/info/lfs/objects/batch"),
             None,
@@ -1522,7 +1521,10 @@ mod tests {
         );
         assert_eq!(parse_write("lfs/put/hodei/demo-model/short/27"), None);
         assert_eq!(parse_write("lfs/put/hodei/demo-model/aaaa/27"), None);
-        assert_eq!(parse_write("api/models/hodei/demo-model/branch/with space"), None);
+        assert_eq!(
+            parse_write("api/models/hodei/demo-model/branch/with space"),
+            None
+        );
     }
 
     #[test]
@@ -1680,13 +1682,13 @@ mod tests {
         assert!(valid_commit(&commit));
         // The same tree, the same parent and the same moment are the same
         // commit.
-        assert_eq!(
-            commit,
-            the_commit_of(&files, None, "publicacion", at)
-        );
+        assert_eq!(commit, the_commit_of(&files, None, "publicacion", at));
         // Another parent, another summary or another moment are another
         // commit.
-        assert_ne!(commit, the_commit_of(&files, Some(THE_COMMIT), "publicacion", at));
+        assert_ne!(
+            commit,
+            the_commit_of(&files, Some(THE_COMMIT), "publicacion", at)
+        );
         assert_ne!(commit, the_commit_of(&files, None, "otra", at));
         assert_ne!(
             commit,

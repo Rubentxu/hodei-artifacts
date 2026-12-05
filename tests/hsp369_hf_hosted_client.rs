@@ -308,14 +308,22 @@ fn the_hf_client_publishes_a_model_and_downloads_it_by_commit() {
     // con otra cache, para que nada se resuelva desde la cache.
     let reader = Client::new(&root, "reader");
     reader
-        .download("hodei/demo-model", &endpoint, &token, &["--revision", &commit])
+        .download(
+            "hodei/demo-model",
+            &endpoint,
+            &token,
+            &["--revision", &commit],
+        )
         .expect("the download by commit");
 
     // La evidencia: lo instalado es lo publicado, byte a byte.
     let snapshot = reader.the_snapshot_of("hodei/demo-model");
     let installed_config = snapshot.join("config.json");
     let installed_model = snapshot.join("model.safetensors");
-    assert!(installed_model.is_file(), "the install left the model in place");
+    assert!(
+        installed_model.is_file(),
+        "the install left the model in place"
+    );
     assert_eq!(
         sha256_of(&installed_model),
         sha256_of(&model),
@@ -429,7 +437,12 @@ fn a_publication_that_fails_leaves_no_visible_revision() {
         "0000000000000000000000000000000000000000000000000000000000000000",
         "\",\"size\":10}}\n"
     );
-    let response = the_post(port, "/hf/hf-hosted/api/models/hodei/demo-model/commit/main", &token, body);
+    let response = the_post(
+        port,
+        "/hf/hf-hosted/api/models/hodei/demo-model/commit/main",
+        &token,
+        body,
+    );
     assert_eq!(
         response.0, 409,
         "the commit that names an object that was not uploaded is refused"
@@ -552,7 +565,9 @@ fn the_hf_client_publishes_and_downloads_a_large_artifact_in_streaming() {
     let weights = directory.join("model.safetensors");
     // Doce megasimios: mas que el limite del cuerpo que el despliegue
     // trae de serie.
-    let bytes: Vec<u8> = (0..12 * 1024 * 1024u32).map(|index| (index % 251) as u8).collect();
+    let bytes: Vec<u8> = (0..12 * 1024 * 1024u32)
+        .map(|index| (index % 251) as u8)
+        .collect();
     std::fs::write(&weights, &bytes).expect("the weights");
     let digest = format!("{:x}", sha2::Sha256::digest(&bytes));
     deployment.seed_hf(&[("hf-hosted", vec![])]);
@@ -583,7 +598,12 @@ fn the_hf_client_publishes_and_downloads_a_large_artifact_in_streaming() {
     let document: serde_json::Value = serde_json::from_slice(&body).expect("the revision document");
     let commit = document["sha"].as_str().expect("the commit").to_string();
     reader
-        .download("hodei/big-model", &endpoint, &token, &["--revision", &commit])
+        .download(
+            "hodei/big-model",
+            &endpoint,
+            &token,
+            &["--revision", &commit],
+        )
         .expect("the download of the large artifact");
 
     let snapshot = reader.the_snapshot_of("hodei/big-model");
