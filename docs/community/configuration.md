@@ -43,9 +43,10 @@ con `GRAPH_PROFILE_REQUIRED` (sección 4).
   entre tablas anidadas.
 - Los valores se interpretan como número o booleano cuando lo son.
 - Las claves de tipo lista se escriben **separadas por comas**. Solo estas
-  cuatro se interpretan como lista:
+  cinco se interpretan como lista:
   `security.cors_allowed_origins`, `proxy.allowed_hosts`,
-  `proxy.allowed_credentials` y `public_url.trusted_proxies`.
+  `proxy.allowed_credentials`, `public_url.trusted_proxies` y
+  `mcp.mirror.upstream.scopes`.
 
 ```bash
 HODEI_SERVER__PORT=8080

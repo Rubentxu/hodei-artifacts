@@ -2038,6 +2038,10 @@ fn environment_source() -> Environment {
         .with_list_parse_key("proxy.allowed_hosts")
         .with_list_parse_key("proxy.allowed_credentials")
         .with_list_parse_key("public_url.trusted_proxies")
+        // The scopes of the mirror's upstream are a list too: a deployment
+        // that declares the mirror through the environment writes them
+        // comma-separated, exactly like the hosts of the egress policy.
+        .with_list_parse_key("mcp.mirror.upstream.scopes")
 }
 
 /// Builds the configuration from the file sources and the environment source.
@@ -2328,6 +2332,7 @@ mod tests {
             .with_list_parse_key("proxy.allowed_hosts")
             .with_list_parse_key("proxy.allowed_credentials")
             .with_list_parse_key("public_url.trusted_proxies")
+            .with_list_parse_key("mcp.mirror.upstream.scopes")
             .source(Some(map));
         let built = Config::builder()
             .add_source(File::with_name("config/default").required(false))
