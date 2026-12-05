@@ -242,7 +242,8 @@ cliente llama a la creación con `exist_ok=True` siempre.
 | La cuota de la cuenta se excede | `413` |
 | El objeto no tiene la longitud que declara | `400` |
 | El despliegue no tiene clave de firma | `501` |
-| Un `PUT` sobre un repositorio que no es `hosted` | `405` |
+| Un `PUT` de bytes sobre un repositorio que no es `hosted` | `405` |
+| Una escritura sobre una ruta que solo se lee (el `resolve` de un fichero) | `405` |
 
 Una respuesta de error **no** nombra la credencial del cliente, ni la
 dirección de ningún upstream.
