@@ -337,6 +337,42 @@ comparison:
     two_published: now
     want: 0
 
+ties:
+  # The cases of a tie of precedence, and the version that the upstream
+  # leaves marked after the two publications.
+  #
+  # provenance: modelcontextprotocol/registry,
+  #   internal/service/registry_service.go, `createServerInTransaction`
+  #   (the decision at the lines 307-318 and the unmark at the line 322)
+  #   and `internal/service/versioning.go`, `CompareVersions`.
+  #   The publication path decides with the incremental
+  #   `isNewLatest = CompareVersions(...) > 0` and only takes the mark
+  #   away from the incumbent when that is true: in a tie of precedence
+  #   (two versions that differ only in the build metadata, or only in
+  #   the `v` prefix) the incumbent keeps it, and the incumbent is the
+  #   first published of the group.
+  # url: https://github.com/modelcontextprotocol/registry/blob/main/internal/service/registry_service.go
+  # consulted: 2026-12-05
+  #
+  # `one` is published before `two`, and `winner` is the version that the
+  # upstream leaves marked once both are published.
+  - name: the build metadata does not decide
+    one: "1.0.0+build.7"
+    two: "1.0.0"
+    winner: "1.0.0+build.7"
+  - name: the build metadata does not decide the other way round
+    one: "1.0.0"
+    two: "1.0.0+build.7"
+    winner: "1.0.0"
+  - name: the v prefix does not decide
+    one: "1.0.0"
+    two: "v1.0.0"
+    winner: "1.0.0"
+  - name: a greater precedence still wins over the incumbent
+    one: "1.0.0"
+    two: "2.0.0"
+    winner: "2.0.0"
+
 derived:
   # The vectors that the upstream's test file does not have. Their
   # provenance is the source of the upstream and its own OpenAPI.

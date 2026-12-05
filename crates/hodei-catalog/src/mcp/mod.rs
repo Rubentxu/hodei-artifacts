@@ -255,11 +255,13 @@ pub enum VersionRank {
         /// The version, parsed.
         version: semver::Version,
         /// When it was published: it settles a tie between two versions
-        /// with the same semantic version.
+        /// with the same semantic version, and it settles it **towards
+        /// the older one**.
         published_at: DateTime<Utc>,
     },
     /// A version that is not a semantic version: the moment of the
-    /// publication decides between two of them.
+    /// publication decides between two of them, and it decides it
+    /// **towards the newer one**.
     Other {
         /// When it was published.
         published_at: DateTime<Utc>,
@@ -286,6 +288,24 @@ impl VersionRank {
 }
 
 impl Ord for VersionRank {
+    /// The comparison of two ranks, with the rule of the upstream.
+    ///
+    /// The two branches of the comparison settle a tie of the same
+    /// precedence in **opposite** directions, and that is the rule of the
+    /// upstream, no una rareza de aquí:
+    ///
+    /// - between two **semantic** versions the upstream compares the
+    ///   precedence and nothing more: `CompareVersions` no mira la fecha
+    ///   cuando las dos son semánticas. Un empate de precedencia (dos
+    ///   versiones que solo difieren en los metadatos de build, o en el
+    ///   prefijo `v`) vale `0`, y el camino de **publicación** del
+    ///   upstream solo desmarca al incumbent cuando la comparación es
+    ///   **estrictamente** mayor (`isNewLatest = CompareVersions(...) >
+    ///   0`): en un empate, el incumbent conserva la marca. El incumbent
+    ///   es la **primera publicada** del grupo, así que el empate se
+    ///   resuelve hacia la más antigua.
+    /// - entre dos versiones que **no** son semánticas la comparación del
+    ///   upstream sí mira la fecha, y la más reciente es la mayor.
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
             (
@@ -297,7 +317,7 @@ impl Ord for VersionRank {
                     version: two,
                     published_at: two_at,
                 },
-            ) => precedence(one, two).then_with(|| one_at.cmp(two_at)),
+            ) => precedence(one, two).then_with(|| two_at.cmp(one_at)),
             (Self::Semantic { .. }, Self::Other { .. }) => Ordering::Greater,
             (Self::Other { .. }, Self::Semantic { .. }) => Ordering::Less,
             (
@@ -375,7 +395,8 @@ fn parse_a_semantic_version(version: &str) -> Option<semver::Version> {
 
 /// The latest version of every server, with the rule of the upstream.
 ///
-/// The rule is the one of the upstream registry:
+/// The rule is the one of the upstream registry **as it is observed after
+/// publishing**, which is the stable state:
 ///
 /// 1. two semantic versions are compared as semantic versions, and **the
 ///    build metadata does not count**: the upstream compares with
@@ -385,13 +406,14 @@ fn parse_a_semantic_version(version: &str) -> Option<semver::Version> {
 ///    precedence;
 /// 2. a semantic version always beats one that is not;
 /// 3. two versions that are not semantic are ordered by the moment of
-///    their publication;
-/// 4. **a tie goes to the most recent publication**. The upstream picks
-///    the latest with `pickLatestVersion`, which folds over the versions
-///    in the order of the listing (`published_at DESC`) and only
-///    substitutes with a strict `>`: on a tie it keeps the one it
-///    already had, and the one it already had is the most recent
-///    publication.
+///    their publication, and **the most recent one wins**;
+/// 4. **a tie of precedence goes to the oldest publication of the
+///    group**. Between two semantic versions the upstream's comparison
+///    does not look at the date at all, so a tie is a tie, and the
+///    **publication** path of the upstream only takes the mark away from
+///    the incumbent when the new version beats it *strictly*
+///    (`isNewLatest = CompareVersions(...) > 0`): in a tie the incumbent
+///    keeps it, and the incumbent is the first published of the group.
 ///
 /// The **order of the listing** is a different thing and does not follow
 /// this rule: the listing of the versions of a server is ordered by the
@@ -1332,13 +1354,19 @@ mod tests {
     }
 
     /// Two versions that differ only in the build metadata have the same
-    /// precedence, and the tie goes to the most recent publication.
+    /// precedence, and the tie goes to the oldest publication.
     ///
     /// The upstream compares with `golang.org/x/mod/semver`, whose
     /// `Compare` does not look at the build metadata. The `Ord` that the
     /// `semver` crate derives does look at it, and that difference is
     /// observable: the schema of the upstream puts no pattern on the
     /// version, so a version with a build reaches the registry.
+    ///
+    /// The tie goes to the **oldest** publication because that is the
+    /// state the upstream leaves after publishing: its publication path
+    /// only takes the mark away from the incumbent when the new version
+    /// beats it strictly, and in a tie the incumbent (the first published
+    /// of the group) keeps it.
     #[test]
     fn two_versions_that_differ_only_in_the_build_have_the_same_precedence() {
         let older = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
@@ -1352,12 +1380,12 @@ mod tests {
         let without_build = VersionRank::of("1.0.0", newer);
         assert_eq!(
             with_build.cmp(&without_build),
-            Ordering::Less,
-            "the version published last wins the tie"
+            Ordering::Greater,
+            "the version published first wins the tie"
         );
         assert_eq!(
             without_build.cmp(&with_build),
-            Ordering::Greater,
+            Ordering::Less,
             "the comparison is the mirror of itself"
         );
 
@@ -1367,8 +1395,8 @@ mod tests {
         ]);
         assert_eq!(
             latest.get("acme/weather").map(String::as_str),
-            Some("1.0.0"),
-            "the tie goes to the most recent publication"
+            Some("1.0.0+build.7"),
+            "the tie goes to the oldest publication of the group"
         );
 
         let latest = the_latest_versions([
@@ -1377,8 +1405,8 @@ mod tests {
         ]);
         assert_eq!(
             latest.get("acme/weather").map(String::as_str),
-            Some("1.0.0+build.7"),
-            "the tie goes to the most recent publication, the other way round"
+            Some("1.0.0"),
+            "the tie goes to the oldest publication of the group, the other way round"
         );
     }
 
@@ -1440,6 +1468,22 @@ mod tests {
         comparison: Vec<PublishedComparisonVector>,
         /// The vectors that the upstream's test file does not have.
         derived: Vec<ComparisonVector>,
+        /// The cases of a tie of precedence, and the version that the
+        /// upstream leaves marked after the two publications.
+        ties: Vec<TieVector>,
+    }
+
+    /// A case of a tie of precedence.
+    #[derive(Debug, Deserialize)]
+    struct TieVector {
+        /// The name of the case.
+        name: String,
+        /// The version published first.
+        one: String,
+        /// The version published later.
+        two: String,
+        /// The version that the upstream leaves marked.
+        winner: String,
     }
 
     /// A vector of the classification of a version.
@@ -1570,6 +1614,47 @@ mod tests {
         );
     }
 
+    /// The tie of the precedence keeps the mark on the first published
+    /// one, as the upstream does.
+    ///
+    /// The vectors carry the **expectation of the upstream** (the version
+    /// that its publication path leaves marked), not the rule of this
+    /// registry: lo que se comprueba es que las dos cosas dicen lo mismo.
+    #[test]
+    fn the_tie_of_the_precedence_keeps_the_mark_on_the_first_published_one() {
+        let vectors = the_vectors();
+        assert!(
+            !vectors.ties.is_empty(),
+            "the fixture carries the cases of a tie"
+        );
+        let older = the_moment_of("earlier");
+        let newer = the_moment_of("later");
+        for vector in &vectors.ties {
+            let latest = the_latest_versions([
+                ("acme/weather", vector.one.as_str(), older),
+                ("acme/weather", vector.two.as_str(), newer),
+            ]);
+            assert_eq!(
+                latest.get("acme/weather").map(String::as_str),
+                Some(vector.winner.as_str()),
+                "{}: the upstream leaves the mark on {:?}",
+                vector.name,
+                vector.winner
+            );
+            // The order of the listing does not decide.
+            let latest = the_latest_versions([
+                ("acme/weather", vector.two.as_str(), newer),
+                ("acme/weather", vector.one.as_str(), older),
+            ]);
+            assert_eq!(
+                latest.get("acme/weather").map(String::as_str),
+                Some(vector.winner.as_str()),
+                "{}: the order of the listing does not decide",
+                vector.name
+            );
+        }
+    }
+
     /// The latest of two versions is the one the upstream picks, vector by
     /// vector.
     #[test]
@@ -1602,9 +1687,19 @@ mod tests {
                             vector.name
                         );
                     } else {
+                        // The upstream's tie: the incumbent keeps the mark,
+                        // and the incumbent is the first published of the
+                        // group.
+                        let oldest = if one_at < two_at {
+                            vector.one.as_str()
+                        } else if two_at < one_at {
+                            vector.two.as_str()
+                        } else {
+                            vector.one.as_str()
+                        };
                         assert_eq!(
-                            ours, vector.one,
-                            "{}: the tie goes to the first version",
+                            ours, oldest,
+                            "{}: the tie goes to the oldest publication of the group",
                             vector.name
                         );
                     }

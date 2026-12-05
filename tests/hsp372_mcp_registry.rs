@@ -1752,41 +1752,47 @@ async fn a_semantic_version_is_the_latest_even_when_a_plain_one_is_more_recent()
 }
 
 /// Two versions that differ only in the build metadata are the same
-/// version, and the tie goes to the most recent publication.
+/// version, and the tie keeps the mark on the first published one.
 ///
 /// The upstream compares with `golang.org/x/mod/semver`, whose `Compare`
 /// does not look at the build metadata: `1.0.0+build.7` and `1.0.0` have
 /// the same precedence. The schema of the upstream puts no pattern on the
 /// version, so a version with a build is admissible and reaches the
 /// registry.
+///
+/// The tie goes to the **oldest** publication because that is the state
+/// the upstream leaves after publishing: its publication path only takes
+/// the mark away from the incumbent when the new version beats it
+/// strictly (`isNewLatest = CompareVersions(...) > 0`), and in a tie the
+/// incumbent keeps it.
 #[tokio::test]
-async fn two_versions_that_differ_only_in_the_build_are_the_same_version() {
+async fn the_tie_of_the_build_keeps_the_mark_on_the_first_published_one() {
     let (app, _catalog, _dir) = the_app();
     // The version with the build is published FIRST: the precedence is a
-    // tie, and the tie goes to the most recent publication.
+    // tie, and the tie keeps the mark where it was.
     publish(app.clone(), "acme/weather", "1.0.0+build.7").await;
     publish(app.clone(), "acme/weather", "1.0.0").await;
-
-    let (latest, _, one_mark) = the_latest_of_three_points(app.clone()).await;
-    assert_eq!(
-        latest, "1.0.0",
-        "the build metadata does not count, and the most recent publication wins the tie"
-    );
-    assert!(one_mark, "there is one and only one marked version");
-}
-
-/// The same tie, with the other order of publication: the most recent
-/// publication wins the tie, and it is the one with the build.
-#[tokio::test]
-async fn two_versions_that_differ_only_in_the_build_are_the_same_version_the_other_way_round() {
-    let (app, _catalog, _dir) = the_app();
-    publish(app.clone(), "acme/weather", "1.0.0").await;
-    publish(app.clone(), "acme/weather", "1.0.0+build.7").await;
 
     let (latest, _, one_mark) = the_latest_of_three_points(app.clone()).await;
     assert_eq!(
         latest, "1.0.0+build.7",
-        "the build metadata does not count, and the most recent publication wins the tie"
+        "the build metadata does not count, and the tie keeps the mark on the first published one"
+    );
+    assert!(one_mark, "there is one and only one marked version");
+}
+
+/// The same tie, with the other order of publication: the mark stays on
+/// the first published one, which is now the one without the build.
+#[tokio::test]
+async fn the_tie_of_the_build_keeps_the_mark_on_the_first_published_one_the_other_way_round() {
+    let (app, _catalog, _dir) = the_app();
+    publish(app.clone(), "acme/weather", "1.0.0").await;
+    publish(app.clone(), "acme/weather", "1.0.0+build.7").await;
+
+    let (latest, _, one_mark) = the_latest_of_three_points(app.clone()).await;
+    assert_eq!(
+        latest, "1.0.0",
+        "the build metadata does not count, and the tie keeps the mark on the first published one"
     );
     assert!(one_mark, "there is one and only one marked version");
 }
@@ -1794,17 +1800,17 @@ async fn two_versions_that_differ_only_in_the_build_are_the_same_version_the_oth
 /// Two versions that differ only in the `v` prefix are the same version.
 ///
 /// The upstream accepts the prefix and compares the version without it,
-/// so the tie goes to the most recent publication.
+/// so the tie keeps the mark on the first published one.
 #[tokio::test]
-async fn two_versions_that_differ_only_in_the_prefix_are_the_same_version() {
+async fn the_tie_of_the_prefix_keeps_the_mark_on_the_first_published_one() {
     let (app, _catalog, _dir) = the_app();
     publish(app.clone(), "acme/weather", "1.0.0").await;
     publish(app.clone(), "acme/weather", "v1.0.0").await;
 
     let (latest, _, one_mark) = the_latest_of_three_points(app.clone()).await;
     assert_eq!(
-        latest, "v1.0.0",
-        "the prefix does not change the precedence, and the most recent publication wins the tie"
+        latest, "1.0.0",
+        "the prefix does not change the precedence, and the tie keeps the mark on the first published one"
     );
     assert!(one_mark, "there is one and only one marked version");
 }

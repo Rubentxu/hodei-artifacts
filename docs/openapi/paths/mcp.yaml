@@ -164,8 +164,9 @@ mcpServerVersions:
       elige la regla del upstream (dos versiones semánticas se comparan
       como semánticas y **los metadatos de build no cuentan**, una versión
       semántica gana siempre a una que no lo es, dos que no lo son se
-      ordenan por la fecha de publicación, y **en un empate gana la
-      publicación más reciente**), y puede no ser la primera de la lista.
+      ordenan por la fecha de publicación, y **en un empate de precedencia
+      gana la publicación más antigua del grupo**), y puede no ser la
+      primera de la lista.
     parameters:
       - name: serverName
         in: path
@@ -221,8 +222,8 @@ mcpServerVersion:
       que elige la regla del upstream: dos versiones semánticas se
       comparan como semánticas y **los metadatos de build no cuentan**,
       una versión semántica gana siempre a una que no lo es, dos que no lo
-      son se ordenan por la fecha de publicación, y **en un empate gana la
-      publicación más reciente**.
+      son se ordenan por la fecha de publicación, y **en un empate de
+      precedencia gana la publicación más antigua del grupo**.
     parameters:
       - name: serverName
         in: path
