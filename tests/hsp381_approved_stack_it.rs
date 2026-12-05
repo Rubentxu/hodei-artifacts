@@ -318,8 +318,11 @@ fn the_approved_stack_is_installed_verified_and_revoked() {
         &npm_digest,
         &skill_body_digest,
     );
-    let evidence_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("evidence");
-    fs::create_dir_all(&evidence_path).expect("the evidence directory");
+    // The generated evidence goes to the target directory, not to the
+    // repository: the evidence that ships is the curated one, and this
+    // is the raw material to write it.
+    let evidence_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+    fs::create_dir_all(&evidence_path).expect("the target directory");
     fs::write(
         evidence_path.join("hsp381-approved-stack.txt"),
         evidence,
