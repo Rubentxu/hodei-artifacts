@@ -32,6 +32,7 @@ use axum::Router;
 use axum::extract::{Query, State};
 use axum::routing::get;
 use hodei_artifacts_api::app_state::AppState;
+use hodei_artifacts_api::audit::InMemoryAuditSink;
 use hodei_artifacts_api::authorization::AuthorizerPort;
 use hodei_artifacts_api::composition_root::CompositionRoot;
 use hodei_artifacts_api::proxy::egress::{AllowedHost, EgressPolicy};
@@ -105,6 +106,10 @@ pub struct MemoryCatalog {
     /// The hold of one path, when the laboratory armed it. It is
     /// **one shot**: it disarms when it fires.
     hold: Mutex<Option<WriteHold>>,
+    /// The resistance of one path, when the laboratory armed it: every
+    /// write of that path meets the typed refusal of the real store
+    /// while it lasts.
+    resistance: Mutex<Option<String>>,
 }
 
 impl MemoryCatalog {
@@ -123,6 +128,22 @@ impl MemoryCatalog {
             release: release.clone(),
         });
         (arrived, release)
+    }
+
+    /// Arms the resistance of one path: while it lasts, **every** write
+    /// of that path meets `PreconditionFailed` — the very error the real
+    /// store decides when the pointer is no longer where the writer read
+    /// it. It is how the laboratory exhausts the attempts of a writer
+    /// that keeps losing its race, attempt after attempt, without
+    /// pretending the refusal is anything else. It lasts until
+    /// [`Self::allow_the_write_of`] disarms it.
+    pub fn resist_the_write_of(&self, asset_path: &str) {
+        *self.resistance.lock().expect("the resistance") = Some(asset_path.to_string());
+    }
+
+    /// Disarms the resistance of the laboratory.
+    pub fn allow_the_write_of(&self) {
+        *self.resistance.lock().expect("the resistance") = None;
     }
 
     /// A repository of the account.
@@ -357,6 +378,17 @@ impl CatalogWriter for MemoryCatalog {
             self.hold.lock().expect("the hold").take();
             hold.arrived.notify_one();
             hold.release.notified().await;
+        }
+        // The resistance of the laboratory: the typed refusal of the real
+        // store for a write whose pointer is no longer where the writer
+        // read it, decided **before** anything is touched.
+        let resistance = self.resistance.lock().expect("the resistance").clone();
+        if resistance.as_deref() == Some(publication.asset_path.as_str()) {
+            return Err(CatalogError::PreconditionFailed {
+                kind: "asset",
+                key: publication.asset_path.clone(),
+                detail: "the pointer moved under the writer".to_string(),
+            });
         }
         let mut guard = self.state.lock().expect("the catalog");
         // The version is **immutable**, exactly as the real store decides it
@@ -1150,6 +1182,36 @@ pub fn the_app_with_option(
     dir: &tempfile::TempDir,
     authorizer: Arc<dyn AuthorizerPort>,
 ) -> axum::Router {
+    the_app_with_option_and_sink(plane, catalog, dir, authorizer, None)
+}
+
+/// The application of the laboratory **with the audit trail of the
+/// laboratory**: the sink is the one the test hands over, so that what
+/// the surface recorded can be read back — an administrative act that
+/// did not land is exactly the kind of trace the trail is for.
+pub fn the_app_with_audit_sink(
+    plane: hodei_artifacts_api::mirror::MirrorPlane,
+    catalog: Arc<MemoryCatalog>,
+    dir: &tempfile::TempDir,
+    sink: Arc<InMemoryAuditSink>,
+) -> axum::Router {
+    the_app_with_option_and_sink(
+        Some(plane),
+        catalog,
+        dir,
+        cedar(),
+        Some(sink as Arc<dyn hodei_artifacts_api::audit::AuditSink>),
+    )
+}
+
+/// The application of the laboratory, with every piece that is given.
+pub fn the_app_with_option_and_sink(
+    plane: Option<hodei_artifacts_api::mirror::MirrorPlane>,
+    catalog: Arc<MemoryCatalog>,
+    dir: &tempfile::TempDir,
+    authorizer: Arc<dyn AuthorizerPort>,
+    audit_sink: Option<Arc<dyn hodei_artifacts_api::audit::AuditSink>>,
+) -> axum::Router {
     let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
     let root =
         CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
@@ -1165,6 +1227,9 @@ pub fn the_app_with_option(
         );
     if let Some(plane) = plane {
         state = state.with_mirror(Arc::new(plane));
+    }
+    if let Some(audit_sink) = audit_sink {
+        state = state.with_audit_sink(audit_sink);
     }
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = true;

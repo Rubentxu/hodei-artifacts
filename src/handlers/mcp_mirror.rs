@@ -349,6 +349,13 @@ async fn synchronize(
         }
     }
 
+    // The answer says what the run **left behind**: when its commit lost
+    // the race, what is left is the state of the run that won, and the
+    // cursor and the watermark of the answer are the ones of that state —
+    // not the ones this run carried and did not land.
+    report.watermark = merged.updated_since;
+    report.next_cursor = merged.cursor;
+
     Ok((report, pending))
 }
 
@@ -514,11 +521,25 @@ async fn the_entry(
             Err(CatalogError::PreconditionFailed { .. }) if attempt < MAX_WRITE_ATTEMPTS => {
                 stored =
                     the_record_with_digest(state, reader.as_ref(), account, &record_path).await?;
-                // The decision that landed last is the one that stands.
-                record.approval = stored
-                    .as_ref()
-                    .map(|(record, _)| record.approval.clone())
-                    .unwrap_or_default();
+                // What landed in between decides what the retry says:
+                //
+                // - the revision always wins: the approval on the fresh
+                //   record is the one the retry carries;
+                // - the manufacturer wins with its **newest** reading: if
+                //   the writer that beat this one read the upstream after
+                //   this run did, its provenance is the newer one and the
+                //   retry adopts it whole — a retirement the winner saw
+                //   must not be masked by the listing this run read
+                //   before it. When this run is the one that read later,
+                //   its own provenance stands, and the retry writes it.
+                let Some((fresh, _)) = &stored else {
+                    continue;
+                };
+                record.approval = fresh.approval.clone();
+                if fresh.provenance.retrieved_at > record.provenance.retrieved_at {
+                    record.provenance = fresh.provenance.clone();
+                    record.packages = fresh.packages.clone();
+                }
             }
             Err(error) => return Err(the_write_error(&error)),
         }
@@ -751,6 +772,7 @@ pub async fn review(
     else {
         return Err(Failure::not_found("there is no such mirrored descriptor"));
     };
+    let reviewed = record.name.clone();
     let now = state.identity.now();
 
     // The revision is a **conditional** write too: it carries the digest
@@ -759,24 +781,46 @@ pub async fn review(
     // read — the revision reads it again and decides **again**: its
     // decision is the newest one, and it lands on the record as it is
     // now, not on the one it met first.
-    for attempt in 1..=MAX_WRITE_ATTEMPTS {
+    //
+    // A decision that loses its race past every attempt stands down with
+    // a `409`, and it leaves the same kind of trace a failed run of the
+    // synchronization leaves: an administrative act that did not land is
+    // exactly what the trail is for.
+    let mut attempts = 0usize;
+    let revision: Result<(), Failure> = loop {
+        attempts += 1;
         match decision {
             Decision::Approve => record.approval.approve(&actor, now),
             Decision::Revoke => record.approval.revoke(&actor, now, reason.as_deref()),
         }
         let precondition = Precondition::Present(vec![digest.clone()]);
         match write_the_record(&state, &repository, &record, Some(precondition)).await {
-            Ok(()) => break,
-            Err(CatalogError::PreconditionFailed { .. }) if attempt < MAX_WRITE_ATTEMPTS => {
+            Ok(()) => break Ok(()),
+            Err(CatalogError::PreconditionFailed { .. }) if attempts < MAX_WRITE_ATTEMPTS => {
                 let Some((fresh, fresh_digest)) =
                     the_record_with_digest(&state, reader.as_ref(), &account, &record_path).await?
                 else {
-                    return Err(Failure::not_found("there is no such mirrored descriptor"));
+                    break Err(Failure::not_found("there is no such mirrored descriptor"));
                 };
                 record = fresh;
                 digest = fresh_digest;
             }
-            Err(error) => return Err(the_write_error(&error)),
+            Err(error) => break Err(the_write_error(&error)),
+        }
+    };
+    match revision {
+        Ok(()) => {}
+        Err(failure) => {
+            record_audit(
+                &state,
+                &actor,
+                &account,
+                "mcp.mirror.review",
+                reviewed.as_str(),
+                AuditResult::Denied,
+                &correlation,
+            );
+            return Err(failure);
         }
     }
     record_audit(
