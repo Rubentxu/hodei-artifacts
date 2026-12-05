@@ -442,6 +442,48 @@ impl MirrorState {
     }
 }
 
+/// The state that survives when a **completed** run loses the race of its
+/// own commit: it read the state at a moment, and another run committed
+/// since, so its write arrives with a precondition that no longer holds.
+///
+/// The surviving state is not the stale one and not the fresh one, it is
+/// the one that keeps every promise:
+///
+/// - the watermark is the **greatest** of the two moments, and it never
+///   moves backwards: a run that asks the upstream with an older moment
+///   asks for less than what another run already saw;
+/// - the cursor is **cleared**: a run that completed read the listing to
+///   its end, and its pass invalidates any cursor a partial run left
+///   behind — the next run starts from the beginning, with the greatest
+///   moment, and a pass with `updated_since` sees the retirements;
+/// - the run that went last tells the story: its moment and its report
+///   stand.
+pub fn the_surviving_state(stored: &MirrorState, mine: &MirrorState) -> MirrorState {
+    MirrorState {
+        upstream_id: stored.upstream_id.clone(),
+        cursor: None,
+        updated_since: the_later_moment(stored.updated_since, mine.updated_since),
+        last_run_at: the_later_moment(stored.last_run_at, mine.last_run_at),
+        last_report: if mine.last_run_at >= stored.last_run_at {
+            mine.last_report.clone()
+        } else {
+            stored.last_report.clone()
+        },
+    }
+}
+
+/// The greatest of two moments, where an absent moment is the beginning
+/// of time: the greater always stands.
+fn the_later_moment(
+    one: Option<DateTime<Utc>>,
+    other: Option<DateTime<Utc>>,
+) -> Option<DateTime<Utc>> {
+    match (one, other) {
+        (Some(one), Some(other)) => Some(one.max(other)),
+        (one, other) => one.or(other),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The paths of the mirror
 // ---------------------------------------------------------------------------
@@ -924,5 +966,68 @@ mod tests {
         );
         assert_eq!(the_record_at("descriptors/acme/weather/1.0.0.json"), None);
         assert_eq!(the_record_at("records/acme/weather/1.0.0.json/extra"), None);
+    }
+}
+// ---------------------------------------------------------------------------
+// The races of the state (HSP-386)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod state_race_tests {
+    use super::*;
+
+    fn a_moment(text: &str) -> DateTime<Utc> {
+        DateTime::parse_from_rfc3339(text)
+            .expect("the moment")
+            .with_timezone(&Utc)
+    }
+
+    fn a_state(cursor: Option<&str>, watermark: Option<&str>) -> MirrorState {
+        MirrorState {
+            upstream_id: "official".to_string(),
+            cursor: cursor.map(str::to_string),
+            updated_since: watermark.map(a_moment),
+            last_run_at: None,
+            last_report: None,
+        }
+    }
+
+    #[test]
+    fn the_watermark_of_the_surviving_state_is_the_greatest_moment() {
+        let stored = a_state(None, Some("2026-11-02T00:00:00Z"));
+        let mine = a_state(None, Some("2026-11-01T00:00:00Z"));
+        assert_eq!(
+            the_surviving_state(&stored, &mine).updated_since,
+            Some(a_moment("2026-11-02T00:00:00Z")),
+            "a stale writer does not move the watermark backwards"
+        );
+        let the_other_way = the_surviving_state(&mine, &stored);
+        assert_eq!(
+            the_other_way.updated_since,
+            Some(a_moment("2026-11-02T00:00:00Z")),
+            "the greatest moment stands whichever way the race went"
+        );
+    }
+
+    #[test]
+    fn a_completed_run_that_loses_the_race_clears_the_cursor() {
+        let stored = a_state(Some("acme/weather:1.0.0"), Some("2026-11-02T00:00:00Z"));
+        let mine = a_state(None, Some("2026-11-01T00:00:00Z"));
+        assert_eq!(
+            the_surviving_state(&stored, &mine).cursor,
+            None,
+            "a complete pass invalidates the cursor of a partial run"
+        );
+    }
+
+    #[test]
+    fn an_absent_watermark_is_the_beginning_of_time() {
+        let stored = a_state(None, Some("2026-11-02T00:00:00Z"));
+        let mine = a_state(None, None);
+        assert_eq!(
+            the_surviving_state(&stored, &mine).updated_since,
+            Some(a_moment("2026-11-02T00:00:00Z")),
+            "a writer that saw no watermark does not erase the one that is there"
+        );
     }
 }

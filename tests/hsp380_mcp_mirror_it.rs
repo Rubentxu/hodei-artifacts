@@ -396,10 +396,12 @@ fn two_runs_that_overlap_leave_the_watermark_of_the_newest_one() {
         .expect("the runtime of the fixture");
     // The script: the first request is held, and the listing it will see
     // is **older** than the one the run in between sees.
-    let older = vec![UpstreamRecord::of("acme/older", "1.0.0", false)
-        .with_updated_at("2026-11-01T00:00:00Z")];
-    let newer = vec![UpstreamRecord::of("acme/newer", "1.0.0", false)
-        .with_updated_at("2026-11-02T00:00:00Z")];
+    let older = vec![
+        UpstreamRecord::of("acme/older", "1.0.0", false).with_updated_at("2026-11-01T00:00:00Z"),
+    ];
+    let newer = vec![
+        UpstreamRecord::of("acme/newer", "1.0.0", false).with_updated_at("2026-11-02T00:00:00Z"),
+    ];
     let upstream = runtime.block_on(the_scripted_upstream(vec![older, newer], Some(1)));
     let (deployment, service) = the_deployment(upstream.port, None);
     let port = service.port;
@@ -411,21 +413,37 @@ fn two_runs_that_overlap_leave_the_watermark_of_the_newest_one() {
         let alice = alice.clone();
         let body = body.clone();
         std::thread::spawn(move || {
-            the_call(port, "POST", "/api/v1/mcp/mirror/sync", &alice, Some(&body), None)
+            the_call(
+                port,
+                "POST",
+                "/api/v1/mcp/mirror/sync",
+                &alice,
+                Some(&body),
+                None,
+            )
         })
     };
     runtime.block_on(upstream.hold_arrived.notified());
 
     // The whole run in between: a listing that moved, committed whole
     // over the real graph.
-    let (status, full) = the_call(port, "POST", "/api/v1/mcp/mirror/sync", &alice, Some(&body), None);
+    let (status, full) = the_call(
+        port,
+        "POST",
+        "/api/v1/mcp/mirror/sync",
+        &alice,
+        Some(&body),
+        None,
+    );
     assert_eq!(
-        status, 200,
+        status,
+        200,
         "the run in between answers what it did: {}",
         deployment.the_log()
     );
     assert_eq!(
-        the_report(&full)["completed"], true,
+        the_report(&full)["completed"],
+        true,
         "the run in between reaches the end"
     );
     assert!(
@@ -438,20 +456,30 @@ fn two_runs_that_overlap_leave_the_watermark_of_the_newest_one() {
     upstream.hold_release.notify_one();
     let (status, stale) = held.join().expect("the held run ends");
     assert_eq!(
-        status, 200,
+        status,
+        200,
         "the stale run answers what it did: {}",
         deployment.the_log()
     );
     assert_eq!(
-        the_report(&stale)["completed"], true,
+        the_report(&stale)["completed"],
+        true,
         "the stale run reaches the end of the listing it saw"
     );
 
     // The run that follows says what it asked the upstream with: the
     // watermark the run in between left, not the one the stale writer saw.
-    let (status, third) = the_call(port, "POST", "/api/v1/mcp/mirror/sync", &alice, Some(&body), None);
+    let (status, third) = the_call(
+        port,
+        "POST",
+        "/api/v1/mcp/mirror/sync",
+        &alice,
+        Some(&body),
+        None,
+    );
     assert_eq!(
-        status, 200,
+        status,
+        200,
         "the run that follows answers what it did: {}",
         deployment.the_log()
     );

@@ -1034,7 +1034,8 @@ async fn a_synchronization_that_reads_before_a_revocation_does_not_resurrect_it(
     let bytes = store.get(&asset.digest).await.expect("the record bytes");
     let record: Value = serde_json::from_slice(&bytes).expect("the record is a record");
     assert_eq!(
-        record["approval"]["state"], "revoked",
+        record["approval"]["state"],
+        "revoked",
         "the record keeps the newest decision: {}",
         serde_json::to_string(&record).expect("the record")
     );
@@ -1059,7 +1060,11 @@ async fn a_run_that_commits_after_another_does_not_move_the_watermark_backwards(
     let dir = tempfile::tempdir().expect("the directory of the test");
     let catalog = Arc::new(MemoryCatalog::default());
     the_catalog(&catalog, &dir).await;
-    let app = the_app_with_plane(the_plane_with_page_limit(&upstream, 1), catalog.clone(), &dir);
+    let app = the_app_with_plane(
+        the_plane_with_page_limit(&upstream, 1),
+        catalog.clone(),
+        &dir,
+    );
 
     // The hold: the commit of the state waits at the door.
     let (arrived, release) = catalog.hold_the_write_of("state.json");
@@ -1096,8 +1101,7 @@ async fn a_run_that_commits_after_another_does_not_move_the_watermark_backwards(
     // saw. And the cursor of the run in between stands.
     let third = the_sync(app.clone(), "{}").await;
     assert_eq!(
-        third["report"]["updated_since"],
-        second["report"]["watermark"],
+        third["report"]["updated_since"], second["report"]["watermark"],
         "the watermark never moves backwards, not even under a stale writer"
     );
     assert_eq!(

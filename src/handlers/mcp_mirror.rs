@@ -36,8 +36,8 @@ use axum::{
 };
 use hodei_authz::VerifiedContext;
 use hodei_catalog::{
-    CatalogError, CatalogReader, CatalogWriter, PackageCoordinates, Publication, RepositoryConfig,
-    RepositoryDescriptor, RepositoryFormat, RepositoryMode, mcp,
+    CatalogError, CatalogReader, CatalogWriter, PackageCoordinates, Precondition, Publication,
+    RepositoryConfig, RepositoryDescriptor, RepositoryFormat, RepositoryMode, mcp,
     mcp::mirror::{
         self, Approval, MirrorRecord, MirrorState, PackageLink, PackageState, Provenance,
         SyncReport, UpstreamStatus,
@@ -58,6 +58,14 @@ const MAX_REQUEST_BYTES: usize = 8 * 1024;
 
 /// The region of the repositories of the deployment.
 const DEFAULT_REGION: &str = "eu";
+
+/// The attempts of a **conditional** write of the mirror: the write
+/// carries the digest it read, and if the pointer moved under the writer,
+/// it re-reads what the other writer left and tries again. The bound is
+/// not a performance knob: past it the mirror stands down and says so,
+/// because a writer that cannot win the race has no business overwriting
+/// the decision that keeps beating it.
+const MAX_WRITE_ATTEMPTS: usize = 4;
 
 // ---------------------------------------------------------------------------
 // The catalogue of the failure modes
@@ -203,7 +211,8 @@ async fn synchronize(
     let (reader, _) = the_catalog(state)?;
     let account = context.account().as_str();
     let repository = the_mirror_repository(state, context).await?;
-    let mut mirror_state = the_state(state, reader.as_ref(), account, &plane.upstream.id).await?;
+    let (mut mirror_state, mut state_digest) =
+        the_state(state, reader.as_ref(), account, &plane.upstream.id).await?;
 
     let resumed_from = mirror_state.cursor.clone();
     let asked_since = mirror_state.updated_since;
@@ -294,11 +303,51 @@ async fn synchronize(
     report.next_cursor = cursor.clone();
     report.watermark = committed;
 
-    mirror_state.cursor = cursor;
-    mirror_state.updated_since = committed;
-    mirror_state.last_run_at = Some(state.identity.now());
-    mirror_state.last_report = Some(report.clone());
-    write_the_state(state, &repository, &mirror_state).await?;
+    // The commit of the state is **conditional**: the run read the state
+    // at a digest, and its write only lands while the pointer still
+    // points there. When another run committed in between — two runs
+    // overlapping on the same upstream — the one that went last decides
+    // what survives: a run that completed keeps the **greatest**
+    // watermark and clears the cursor a partial run left behind, and a
+    // run cut at its limit leaves the cursor and the watermark of the run
+    // that beat it where they are. Either way the watermark never moves
+    // backwards, because a run that asks the upstream with an older
+    // moment asks for less than what another run already saw.
+    let proposal = MirrorState {
+        upstream_id: plane.upstream.id.clone(),
+        cursor: cursor.clone(),
+        updated_since: committed,
+        last_run_at: Some(state.identity.now()),
+        last_report: Some(report.clone()),
+    };
+    let mut merged = proposal.clone();
+    for attempt in 1..=MAX_WRITE_ATTEMPTS {
+        if merged == mirror_state && state_digest.is_some() {
+            // The state of the run that beat this one already says what
+            // this one would say: writing it again is the same thing,
+            // said twice.
+            break;
+        }
+        let precondition = the_precondition_of(state_digest.as_ref());
+        match write_the_state(state, &repository, &merged, Some(precondition)).await {
+            Ok(()) => break,
+            Err(CatalogError::PreconditionFailed { .. }) if attempt < MAX_WRITE_ATTEMPTS => {
+                let (fresh, digest) =
+                    the_state(state, reader.as_ref(), account, &plane.upstream.id).await?;
+                mirror_state = fresh;
+                state_digest = digest;
+                merged = if report.completed {
+                    mirror::the_surviving_state(&mirror_state, &proposal)
+                } else {
+                    // This run stopped at its limit: the run that beat it
+                    // went further, and there is nothing of its own left
+                    // to add.
+                    mirror_state.clone()
+                };
+            }
+            Err(error) => return Err(the_write_error(&error)),
+        }
+    }
 
     Ok((report, pending))
 }
@@ -361,7 +410,9 @@ async fn the_entry(
         ));
     }
     if verdict == mirror::Verdict::Create {
-        write_the_content(state, account, &canonical, digest.clone()).await?;
+        write_the_content(state, account, &canonical, digest.clone())
+            .await
+            .map_err(|error| the_catalog_error(&error))?;
         // The document of the manufacturer goes under **the coordinates of
         // the descriptor** (`name` at `version`): it is immutable — the
         // verdict above refuses to rewrite it — and the catalog's row of
@@ -369,7 +420,7 @@ async fn the_entry(
         // down.
         let publication = Publication {
             repository: repository.repo_key.clone(),
-            asset_path: document_path,
+            asset_path: document_path.clone(),
             coordinates: PackageCoordinates {
                 package_name: entry.name.clone(),
                 package_version: entry.version.clone(),
@@ -383,24 +434,35 @@ async fn the_entry(
             precondition: None,
             subject: None,
         };
-        writer
-            .publish(account, publication)
-            .await
-            .map_err(|error| the_catalog_error(&error))?;
+        if let Err(error) = writer.publish(account, publication).await {
+            // Two runs that overlap can both see the document missing and
+            // both try to write it. The loser loses to **the same
+            // content**: the document of the manufacturer does not
+            // change, so a stored document with this very digest is a
+            // race won by an equal, and not a conflict. Any other failure
+            // stands.
+            let won_by_an_equal = matches!(
+                error,
+                CatalogError::Conflict { .. } | CatalogError::PreconditionFailed { .. }
+            ) && reader
+                .asset(account, &repository.repo_key, &document_path)
+                .await
+                .map(|asset| asset.digest == digest)
+                .unwrap_or(false);
+            if !won_by_an_equal {
+                return Err(the_catalog_error(&error));
+            }
+        }
     }
 
     // The record: the provenance, the revision and the state of the
     // packages. The revision of the record that is already there is kept:
     // the synchronization does not approve anything.
     let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &entry.version);
-    let stored_record = the_record(state, reader.as_ref(), account, &record_path).await?;
-    let approval = stored_record
-        .as_ref()
-        .map(|record| record.approval.clone())
-        .unwrap_or_default();
+    let mut stored = the_record_with_digest(state, reader.as_ref(), account, &record_path).await?;
     let packages = the_packages(state, context, &entry.document).await;
     let now = state.identity.now();
-    let record = MirrorRecord {
+    let mut record = MirrorRecord {
         name: entry.name.clone(),
         version: entry.version.clone(),
         provenance: Provenance {
@@ -413,22 +475,58 @@ async fn the_entry(
             retrieved_at: now,
             document_digest: digest.value.clone(),
         },
-        approval,
+        approval: stored
+            .as_ref()
+            .map(|(record, _)| record.approval.clone())
+            .unwrap_or_default(),
         packages,
         valid_until: Some(now + chrono::Duration::from_std(plane.ttl).unwrap_or_default()),
     };
 
-    let changed = match &stored_record {
-        None => true,
-        Some(stored) => !the_same_substance(stored, &record) || !stored.is_fresh(now),
-    };
-    if changed {
-        write_the_record(state, repository, &record).await?;
+    // The write of the record is **conditional**: it carries the digest
+    // the writer read, and the catalog only moves the pointer while it
+    // still points there. When a decision of the review — or the refresh
+    // of another overlapping run — lands in between, the newest one
+    // wins: the writer re-reads the record, keeps **its** approval, and
+    // writes only what is still worth writing. This is the rule that
+    // keeps a revocation from coming back to life under a
+    // synchronization that read the approval before the revocation
+    // landed.
+    let mut written = false;
+    let mut unchanged = false;
+    for attempt in 1..=MAX_WRITE_ATTEMPTS {
+        let worth_writing = match &stored {
+            None => true,
+            Some((stored_record, _)) => {
+                !the_same_substance(stored_record, &record) || !stored_record.is_fresh(now)
+            }
+        };
+        if !worth_writing {
+            unchanged = true;
+            break;
+        }
+        let precondition = the_precondition_of(stored.as_ref().map(|(_, digest)| digest));
+        match write_the_record(state, repository, &record, Some(precondition)).await {
+            Ok(()) => {
+                written = true;
+                break;
+            }
+            Err(CatalogError::PreconditionFailed { .. }) if attempt < MAX_WRITE_ATTEMPTS => {
+                stored =
+                    the_record_with_digest(state, reader.as_ref(), account, &record_path).await?;
+                // The decision that landed last is the one that stands.
+                record.approval = stored
+                    .as_ref()
+                    .map(|(record, _)| record.approval.clone())
+                    .unwrap_or_default();
+            }
+            Err(error) => return Err(the_write_error(&error)),
+        }
     }
 
     let outcome = Outcome {
-        created: verdict == mirror::Verdict::Create || changed,
-        unchanged: verdict != mirror::Verdict::Create && !changed,
+        created: written,
+        unchanged,
         retired: entry.status == UpstreamStatus::Deleted,
         conflict: false,
     };
@@ -648,16 +746,39 @@ pub async fn review(
         return Err(Failure::not_found("there is no such mirrored descriptor"));
     };
     let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &version);
-    let Some(mut record) = the_record(&state, reader.as_ref(), &account, &record_path).await?
+    let Some((mut record, mut digest)) =
+        the_record_with_digest(&state, reader.as_ref(), &account, &record_path).await?
     else {
         return Err(Failure::not_found("there is no such mirrored descriptor"));
     };
     let now = state.identity.now();
-    match decision {
-        Decision::Approve => record.approval.approve(&actor, now),
-        Decision::Revoke => record.approval.revoke(&actor, now, reason.as_deref()),
+
+    // The revision is a **conditional** write too: it carries the digest
+    // of the record it read, and if a synchronization moved the record in
+    // between — renewing its validity, with the approval it had already
+    // read — the revision reads it again and decides **again**: its
+    // decision is the newest one, and it lands on the record as it is
+    // now, not on the one it met first.
+    for attempt in 1..=MAX_WRITE_ATTEMPTS {
+        match decision {
+            Decision::Approve => record.approval.approve(&actor, now),
+            Decision::Revoke => record.approval.revoke(&actor, now, reason.as_deref()),
+        }
+        let precondition = Precondition::Present(vec![digest.clone()]);
+        match write_the_record(&state, &repository, &record, Some(precondition)).await {
+            Ok(()) => break,
+            Err(CatalogError::PreconditionFailed { .. }) if attempt < MAX_WRITE_ATTEMPTS => {
+                let Some((fresh, fresh_digest)) =
+                    the_record_with_digest(&state, reader.as_ref(), &account, &record_path).await?
+                else {
+                    return Err(Failure::not_found("there is no such mirrored descriptor"));
+                };
+                record = fresh;
+                digest = fresh_digest;
+            }
+            Err(error) => return Err(the_write_error(&error)),
+        }
     }
-    write_the_record(&state, &repository, &record).await?;
     record_audit(
         &state,
         &actor,
@@ -846,6 +967,29 @@ fn the_catalog_error(error: &CatalogError) -> Failure {
     }
 }
 
+/// The precondition a conditional write of the mirror demands: the
+/// pointer has to be exactly where the writer read it, or — when the
+/// writer read nothing — the path has to be exactly empty.
+fn the_precondition_of(digest: Option<&ContentDigest>) -> Precondition {
+    match digest {
+        Some(digest) => Precondition::Present(vec![digest.clone()]),
+        None => Precondition::Absent,
+    }
+}
+
+/// The failure of a conditional write that could not win its race within
+/// its attempts: the mirror moved under the writer too many times, and
+/// the writer stands down instead of overwriting whatever keeps beating
+/// it.
+fn the_write_error(error: &CatalogError) -> Failure {
+    match error {
+        CatalogError::PreconditionFailed { .. } => {
+            Failure::conflict("the mirror moved under this writer too many times; run it again")
+        }
+        other => the_catalog_error(other),
+    }
+}
+
 /// The repository of the mirror of the account, if it has one.
 async fn the_mirror_repository_of(
     state: &AppState,
@@ -979,6 +1123,21 @@ async fn the_record(
     account: &str,
     path: &str,
 ) -> Result<Option<MirrorRecord>, Failure> {
+    Ok(the_record_with_digest(state, reader, account, path)
+        .await?
+        .map(|(record, _)| record))
+}
+
+/// The record at a path, with the digest its pointer carries: the digest
+/// is what a conditional write of the record demands, and its absence
+/// says there is no record yet, so the write demands the path to be
+/// empty instead.
+async fn the_record_with_digest(
+    state: &AppState,
+    reader: &dyn CatalogReader,
+    account: &str,
+    path: &str,
+) -> Result<Option<(MirrorRecord, ContentDigest)>, Failure> {
     let asset = match reader
         .asset(account, mirror::MIRROR_REPOSITORY_KEY, path)
         .await
@@ -987,20 +1146,27 @@ async fn the_record(
         Err(CatalogError::Missing { .. }) => return Ok(None),
         Err(error) => return Err(the_catalog_error(&error)),
     };
+    let digest = asset.digest.clone();
     let bytes = the_content(state, &asset.digest).await?;
     let Ok(text) = String::from_utf8(bytes) else {
         return Ok(None);
     };
-    Ok(serde_json::from_str(&text).ok())
+    let Ok(record) = serde_json::from_str::<MirrorRecord>(&text) else {
+        return Ok(None);
+    };
+    Ok(Some((record, digest)))
 }
 
-/// The state of the synchronization, as it is stored.
+/// The state of the synchronization, as it is stored, with the digest its
+/// pointer carries: the digest is what a conditional commit of the state
+/// demands, and `None` says the state is not there yet, so the commit
+/// demands it to be absent instead.
 async fn the_state(
     state: &AppState,
     reader: &dyn CatalogReader,
     account: &str,
     upstream_id: &str,
-) -> Result<MirrorState, Failure> {
+) -> Result<(MirrorState, Option<ContentDigest>), Failure> {
     let asset = match reader
         .asset(
             account,
@@ -1010,14 +1176,18 @@ async fn the_state(
         .await
     {
         Ok(asset) => asset,
-        Err(CatalogError::Missing { .. }) => return Ok(MirrorState::of(upstream_id)),
+        Err(CatalogError::Missing { .. }) => return Ok((MirrorState::of(upstream_id), None)),
         Err(error) => return Err(the_catalog_error(&error)),
     };
+    let digest = asset.digest.clone();
     let bytes = the_content(state, &asset.digest).await?;
     let Ok(text) = String::from_utf8(bytes) else {
-        return Ok(MirrorState::of(upstream_id));
+        return Ok((MirrorState::of(upstream_id), Some(digest)));
     };
-    Ok(serde_json::from_str(&text).unwrap_or_else(|_| MirrorState::of(upstream_id)))
+    Ok((
+        serde_json::from_str(&text).unwrap_or_else(|_| MirrorState::of(upstream_id)),
+        Some(digest),
+    ))
 }
 
 /// The content of a digest.
@@ -1056,9 +1226,12 @@ async fn write_the_record(
     state: &AppState,
     repository: &RepositoryDescriptor,
     record: &MirrorRecord,
-) -> Result<(), Failure> {
-    let parsed = mcp::ServerName::parse(&record.name)
-        .map_err(|error| Failure::bad_request(format!("the name is not valid: {error}")))?;
+    precondition: Option<Precondition>,
+) -> Result<(), CatalogError> {
+    let parsed =
+        mcp::ServerName::parse(&record.name).map_err(|error| CatalogError::InvalidRequest {
+            detail: format!("the name is not valid: {error}"),
+        })?;
     let path = mirror::record_path(parsed.namespace(), parsed.name(), &record.version);
     let bytes = serde_json::to_vec(record).unwrap_or_default();
     let digest = ContentDigest::of_bytes(&bytes);
@@ -1072,6 +1245,7 @@ async fn write_the_record(
         },
         &bytes,
         true,
+        precondition,
     )
     .await
 }
@@ -1088,7 +1262,8 @@ async fn write_the_state(
     state: &AppState,
     repository: &RepositoryDescriptor,
     mirror_state: &MirrorState,
-) -> Result<(), Failure> {
+    precondition: Option<Precondition>,
+) -> Result<(), CatalogError> {
     let bytes = serde_json::to_vec(mirror_state).unwrap_or_default();
     let digest = ContentDigest::of_bytes(&bytes);
     write_the_asset(
@@ -1101,6 +1276,7 @@ async fn write_the_state(
         },
         &bytes,
         true,
+        precondition,
     )
     .await
 }
@@ -1118,7 +1294,8 @@ async fn write_the_asset(
     coordinates: PackageCoordinates,
     bytes: &[u8],
     overwrite: bool,
-) -> Result<(), Failure> {
+    precondition: Option<Precondition>,
+) -> Result<(), CatalogError> {
     let digest = ContentDigest::of_bytes(bytes);
     write_the_content(state, &repository.account, bytes, digest.clone()).await?;
     let publication = Publication {
@@ -1131,15 +1308,16 @@ async fn write_the_asset(
         actor: "mcp.mirror".to_string(),
         correlation_id: String::new(),
         overwrite,
-        precondition: None,
+        precondition,
         subject: None,
     };
-    let (_, writer) = the_catalog(state)?;
+    let (_, writer) = the_catalog(state).map_err(|_| CatalogError::Unavailable {
+        detail: "the catalog cannot be read".to_string(),
+    })?;
     writer
         .publish(&repository.account, publication)
         .await
         .map(|_| ())
-        .map_err(|error| the_catalog_error(&error))
 }
 
 /// The content of the mirror, written in the content store.
@@ -1148,12 +1326,14 @@ async fn write_the_content(
     account: &str,
     bytes: &[u8],
     digest: ContentDigest,
-) -> Result<(), Failure> {
+) -> Result<(), CatalogError> {
     let body = Body::from(bytes.to_vec());
     crate::resolution::write_the_content(state, account, body, Some(digest), None)
         .await
         .map(|_| ())
-        .map_err(|error| Failure::unavailable(format!("the content cannot be written: {error:?}")))
+        .map_err(|error| CatalogError::Unavailable {
+            detail: format!("the content cannot be written: {error:?}"),
+        })
 }
 
 // ---------------------------------------------------------------------------

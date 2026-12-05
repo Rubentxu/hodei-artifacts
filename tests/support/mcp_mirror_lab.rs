@@ -752,10 +752,7 @@ pub async fn the_scripted_upstream(
 }
 
 /// Starts the upstream with the script and the hold that are given.
-async fn the_upstream_of_script(
-    script: FixtureScript,
-    hold: Option<usize>,
-) -> TheUpstream {
+async fn the_upstream_of_script(script: FixtureScript, hold: Option<usize>) -> TheUpstream {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("the port of the upstream");
@@ -854,15 +851,8 @@ async fn the_listing(
                 });
             }
             let more = selected.len() > limit;
-            let page: Vec<UpstreamRecord> = selected
-                .into_iter()
-                .take(limit)
-                .cloned()
-                .collect();
-            let servers: Vec<Value> = page
-                .iter()
-                .map(|record| the_answer_of(record))
-                .collect();
+            let page: Vec<UpstreamRecord> = selected.into_iter().take(limit).cloned().collect();
+            let servers: Vec<Value> = page.iter().map(the_answer_of).collect();
             let mut metadata = json!({ "count": servers.len() });
             if more && let Some(last) = page.last() {
                 metadata["nextCursor"] = json!(format!("{}:{}", last.name, last.version));
@@ -871,10 +861,7 @@ async fn the_listing(
         }
     };
 
-    let servers: Vec<Value> = records
-        .iter()
-        .map(|record| the_answer_of(record))
-        .collect();
+    let servers: Vec<Value> = records.iter().map(the_answer_of).collect();
     axum::Json(json!({ "servers": servers, "metadata": { "count": servers.len() } }))
 }
 
@@ -1294,13 +1281,8 @@ fn the_plane_with_limits(
         "scopes": ["v0.1/"],
     }))
     .expect("the upstream of the laboratory");
-    let mut plane = hodei_artifacts_api::mirror::MirrorPlane::new(
-        configured,
-        ttl,
-        10,
-        page_limit,
-        fetcher,
-    );
+    let mut plane =
+        hodei_artifacts_api::mirror::MirrorPlane::new(configured, ttl, 10, page_limit, fetcher);
     plane.ttl = ttl;
     plane
 }
