@@ -1,20 +1,21 @@
-//! HSP-380: el espejo del registro oficial de MCP.
+//! HSP-380: the mirror of the official MCP registry.
 //!
-//! Lo que se mide aquí es el **espejo**: que sincroniza los descriptores
-//! del upstream **configurado** de forma paginada, idempotente y
-//! reanudable, que guarda la **provenance** y exige una **revisión**, y que
-//! no es ni un proxy de sesión MCP ni una descarga automática de remotos.
+//! What is measured here is the **mirror**: that it synchronizes the
+//! descriptors of the **configured** upstream in a paginated, idempotent
+//! and resumable way, that it keeps the **provenance** and demands a
+//! **revision**, and that it is neither a proxy of an MCP session nor an
+//! automatic download of remotes.
 //!
-//! El upstream del laboratorio es **un upstream de verdad**: escucha en un
-//! puerto de loopback y habla HTTP con el dialecto de lectura del
-//! contrato. Por eso lo que se mide aquí es el camino entero: la
-//! allowlist de egress, el ámbito de los caminos, el cursor opaco, la
-//! marca de agua y el estado del paquete.
+//! The upstream of the laboratory is **a real upstream**: it listens on a
+//! loopback port and speaks HTTP with the reading dialect of the
+//! contract. That is why what is measured here is the whole path: the
+//! egress allow-list, the scope of the paths, the opaque cursor, the
+//! watermark and the state of the package.
 //!
-//! El oráculo es el del enunciado: un registro compatible con **dos
-//! versiones**, con paginación y con retirada; el consumidor de la API y
-//! la descarga del paquete; y la prueba negativa de una URL fuera de la
-//! allowlist.
+//! The oracle is the one of the statement: a compatible registry with
+//! **two versions**, with pagination and with a retirement; the consumer
+//! of the API and the download of the package; and the negative test of
+//! a URL outside the allow-list.
 
 use std::sync::Arc;
 
@@ -63,14 +64,15 @@ fn the_tarball_digest() -> String {
 
 /// The records of the upstream of the laboratory.
 ///
-/// **Dos versiones** de un servidor, una **retirada** y un paquete
-/// **externo**.
+/// **Two versions** of a server, one **retirement** and an **external**
+/// package.
 ///
-/// Las dos versiones son `1.99.0` y `2.0.0`: el listado del upstream las
-/// ordena **como texto** (`1.99.0` antes que `2.0.0`) y su marca de
-/// última versión está en `2.0.0`, que es la mayor por precedencia. Es
-/// la trampa del upstream, reproducida: el primer resultado de un servidor
-/// **no** es su última versión, y el espejo no la recalcula.
+/// The two versions are `1.99.0` and `2.0.0`: the listing of the upstream
+/// orders them **as text** (`1.99.0` before `2.0.0`) and its mark of the
+/// latest version is on `2.0.0`, which is the greatest by precedence.
+/// That is the trap of the upstream, reproduced: the first result of a
+/// server is **not** its latest version, and the mirror does not recompute
+/// it.
 fn the_records() -> Vec<UpstreamRecord> {
     vec![
         UpstreamRecord::of(SERVER, "1.99.0", false),
@@ -295,7 +297,7 @@ async fn the_sync_is_idempotent() {
 }
 
 /// The synchronization is **resumable**: a run that stops at its limit
-/// keeps the cursor and the mark of agua, and the next run continues.
+/// keeps the cursor and the watermark, and the next run continues.
 #[tokio::test]
 async fn the_sync_is_resumable() {
     let upstream = the_upstream(the_records()).await;
@@ -340,7 +342,7 @@ async fn the_sync_is_resumable() {
 }
 
 /// The upstream that is not in the allow-list of the deployment is **not
-/// visited**, and la sincronización lo dice con un `502`.
+/// visited**, and the synchronization says so with a `502`.
 #[tokio::test]
 async fn the_sync_of_an_upstream_outside_the_allowlist_is_refused() {
     let dir = tempfile::tempdir().expect("the directory of the test");
@@ -406,7 +408,7 @@ async fn the_listing_applies_the_approval_and_the_retirement() {
     assert_eq!(servers[0]["version"], "2.0.0");
 
     // The retirement of the upstream hides its descriptor, even when it is
-    // approved: the upstream says `deleted` and el espejo lo retira.
+    // approved: the upstream says `deleted` and the mirror retires it.
     the_review(app.clone(), RETIRED, "0.1.0", "approve").await;
     let listing = the_listing(app.clone(), "alice").await;
     let servers = listing["servers"].as_array().expect("the listing");
@@ -465,8 +467,8 @@ async fn the_mirror_of_an_account_is_isolated() {
     );
 }
 
-/// The mark of última versión is the **upstream's**, and the order of the
-/// listing is **textual**: the two are two things.
+/// The mark of the latest version is the **upstream's**, and the order of
+/// the listing is **textual**: the two are two things.
 #[tokio::test]
 async fn the_mark_of_the_upstream_is_kept_and_the_textual_order_is_not_the_rule() {
     let upstream = the_upstream(the_records()).await;
@@ -502,7 +504,7 @@ async fn the_mark_of_the_upstream_is_kept_and_the_textual_order_is_not_the_rule(
     );
 }
 
-/// A copy that has caducado no se sirve: el TTL manda.
+/// A copy that has expired is not served: the TTL rules.
 #[tokio::test]
 async fn a_stale_copy_is_not_served() {
     let upstream = the_upstream(the_records()).await;
@@ -529,7 +531,7 @@ async fn a_stale_copy_is_not_served() {
     assert_eq!(
         listing["servers"].as_array().expect("the listing").len(),
         0,
-        "a copy that has caducado no se sirve"
+        "a copy that has expired is not served"
     );
 }
 
@@ -619,8 +621,8 @@ async fn a_consumer_discovers_the_descriptor_and_downloads_the_package() {
     );
 }
 
-/// A package that lives **outside** of this deployment no está vendorizado,
-/// y la dirección del descriptor **no** decide a dónde se va.
+/// A package that lives **outside** of this deployment is not vendored, and
+/// the address of the descriptor **does not** decide where the request goes.
 #[tokio::test]
 async fn an_external_package_is_not_vendored_and_is_never_fetched() {
     let upstream = the_upstream(the_records()).await;
@@ -641,30 +643,30 @@ async fn an_external_package_is_not_vendored_and_is_never_fetched() {
     let package = &descriptor["packages"][0];
     assert_eq!(
         package["state"]["kind"], "not_vendored",
-        "una referencia externa no está vendorizada: el espejo no descarga paquetes"
+        "an external reference is not vendored: the mirror does not download packages"
     );
     assert_eq!(
         package["registry_base_url"], "https://registry.npmjs.org",
         "the reference is recorded as it is"
     );
 
-    // The address of the descriptor is **not** a destination: the client of
-    // egress of the deployment la rechaza.
+    // The address of the descriptor is **not** a destination: the egress
+    // client of the deployment refuses it.
     let plane = the_plane(&upstream);
     let outside = url::Url::parse("https://registry.npmjs.org/weather-mcp").expect("the url");
     assert!(
         plane.fetcher.check_destination(&outside).is_err(),
-        "la dirección del descriptor no decide a dónde se va"
+        "the address of the descriptor does not decide where the request goes"
     );
     let inside = url::Url::parse(&format!("{}/v0.1/servers", upstream.base)).expect("the url");
     assert!(
         plane.fetcher.check_destination(&inside).is_ok(),
-        "el upstream configurado sí está en la allowlist"
+        "the configured upstream is in the allow-list"
     );
 }
 
-/// El espejo **no** es un proxy de sesión MCP: no proxea nada, no ejecuta
-/// nada y no descarga nada por su cuenta.
+/// The mirror is **not** a proxy of an MCP session: it proxies nothing, it
+/// executes nothing and it downloads nothing on its own.
 #[tokio::test]
 async fn the_mirror_does_not_proxy_a_session_and_does_not_download() {
     let upstream = the_upstream(the_records()).await;
@@ -687,7 +689,7 @@ async fn the_mirror_does_not_proxy_a_session_and_does_not_download() {
     );
 
     // The document of the descriptor carries no instruction that this
-    // deployment could have executed: it is the document del fabricante.
+    // deployment could have executed: it is the manufacturer's document.
     let servers = listing["servers"].as_array().expect("the listing");
     assert!(
         !servers[0].to_string().contains("command"),
@@ -695,13 +697,13 @@ async fn the_mirror_does_not_proxy_a_session_and_does_not_download() {
     );
 }
 
-/// The deployment **says** that it mirrors: the capability `mcp_mirror` de
-/// `GET /api/v1/capabilities` lo dice, y un despliegue sin upstream
-/// declarado dice que no espeja.
+/// The deployment **says** that it mirrors: the capability `mcp_mirror` of
+/// `GET /api/v1/capabilities` says it, and a deployment without a declared
+/// upstream says that it does not mirror.
 ///
-/// La capacidad se declara en la matriz del despliegue, y es lo que un
-/// cliente lee para saber si la superficie del espejo existe antes de
-/// preguntarle.
+/// The capability is declared in the matrix of the deployment, and it is what
+/// a client reads to know whether the surface of the mirror exists before
+/// asking for it.
 #[tokio::test]
 async fn the_deployment_says_that_it_mirrors() {
     let upstream = the_upstream(the_records()).await;
@@ -719,10 +721,11 @@ async fn the_deployment_says_that_it_mirrors() {
     let body = the_body(response).await;
     assert_eq!(
         body["deployment"]["mcp_mirror"]["available"], true,
-        "un despliegue con upstream declarado y con catalogo y almacen espeja"
+        "a deployment with a declared upstream and with catalog and store mirrors"
     );
 
-    // Y uno sin upstream declarado no espeja, y lo dice con el motivo.
+    // And one without a declared upstream does not mirror, and it says so
+    // with the reason.
     let app = the_app_with(&upstream, catalog, &dir, cedar(), false);
     let response = app
         .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
@@ -737,8 +740,8 @@ async fn the_deployment_says_that_it_mirrors() {
     );
 }
 
-/// The surface of the mirror is **not** the dialect del contrato: it is a
-/// surface of Hodei, y it says where every descriptor came from.
+/// The surface of the mirror is **not** the dialect of the contract: it is a
+/// surface of Hodei, and it says where every descriptor came from.
 #[tokio::test]
 async fn the_listing_says_where_every_descriptor_came_from() {
     let upstream = the_upstream(the_records()).await;
@@ -776,13 +779,13 @@ async fn the_listing_says_where_every_descriptor_came_from() {
             }))
         )
         .value,
-        "el digest es el del documento del fabricante"
+        "the digest is the one of the manufacturer's document"
     );
 }
 
-/// El cliente no puede **escribir** contra el espejo: la superficie de
-/// lectura no acepta una escritura, y la de sincronización no acepta una
-/// escritura del cliente contra el upstream.
+/// The client cannot **write** against the mirror: the reading surface does
+/// not accept a write, and the synchronization surface does not accept a
+/// write of the client against the upstream.
 #[tokio::test]
 async fn the_client_cannot_write_against_the_mirror() {
     let upstream = the_upstream(the_records()).await;
@@ -813,14 +816,13 @@ async fn the_client_cannot_write_against_the_mirror() {
     }
 }
 
-/// El cliente tampoco puede escribir en el repositorio del espejo por la
-/// **superficie raw**: lo que hay ahí es lo que compuso la
-/// sincronización, y un byte que el cliente pone ahí sería un documento
-/// que se hace pasar por el del fabricante.
+/// The client cannot write in the repository of the mirror through the
+/// **raw surface** either: what lives there is what the synchronization
+/// composed, and a byte that the client puts there would be a document
+/// that passes itself off as the manufacturer's.
 ///
-/// La prueba es con el principal que **sí** puede escribir en cualquier
-/// repositorio: un `403` que dependa de que al principal le falte un
-/// permiso no demuestra nada.
+/// The proof is with the principal that **can** write in any repository: a
+/// `403` that depends on the principal missing a permission proves nothing.
 #[tokio::test]
 async fn the_raw_surface_refuses_to_write_in_the_mirror_of_the_account() {
     let upstream = the_upstream(the_records()).await;

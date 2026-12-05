@@ -4,19 +4,20 @@
 //! because two suites use them:
 //!
 //! - a **catalog in memory**: the rows of the account, without a graph;
-//! - an **upstream in process** that speaks the dialect of la lectura del
-//!   contrato (`GET /v0.1/servers`), con paginación por cursor, con
-//!   `updated_since` y con los tres estados (`active`, `deprecated` y
+//! - an **upstream in process** that speaks the dialect of the reading of
+//!   the contract (`GET /v0.1/servers`), with cursor pagination, with
+//!   `updated_since` and with the three states (`active`, `deprecated` and
 //!   `deleted`);
-//! - las **aplicaciones** que conectan el espejo con uno o con el otro:
-//!   con el espejo, sin el espejo, sin el catálogo, sin el autenticador;
-//! - la **provocación** de los casos del catálogo de fallos del espejo,
-//!   que es la parte que la comprobación de HSP-372 lee.
+//! - the **applications** that connect the mirror with one or the other:
+//!   with the mirror, without the mirror, without the catalog, without the
+//!   authenticator;
+//! - the **provocation** of the cases of the failure catalogue of the
+//!   mirror, which is the part that the HSP-372 check reads.
 //!
-//! El upstream del laboratorio es **un upstream de verdad**: escucha en un
-//! puerto de loopback y habla HTTP, de modo que la ruta del espejo se
-//! ejercita de punta a punta (la allowlist de egress, el ámbito de los
-//! caminos, el cursor opaco y la marca de agua).
+//! The upstream of the laboratory is **a real upstream**: it listens on a
+//! loopback port and speaks HTTP, so that the path of the mirror is
+//! exercised end to end (the egress allow-list, the scope of the paths, the
+//! opaque cursor and the watermark).
 
 #![allow(dead_code)]
 
@@ -592,15 +593,15 @@ struct FixtureState {
 
 /// The upstream of the laboratory: a server that speaks the dialect.
 ///
-/// It listens on a puerto de loopback and cuenta las peticiones que
-/// recibe, para que el laboratorio pueda afirmar que el espejo no le pide
-/// al upstream lo que no tiene que pedirle.
+/// It listens on a loopback port and counts the requests it receives, so
+/// that the laboratory can affirm that the mirror does not ask the upstream
+/// for what it does not have to ask it for.
 pub struct TheUpstream {
-    /// La base del upstream.
+    /// The base of the upstream.
     pub base: String,
-    /// El puerto en el que escucha.
+    /// The port it listens on.
     pub port: u16,
-    /// Las peticiones que ha recibido.
+    /// The requests it has received.
     pub asked: Arc<Mutex<Vec<String>>>,
     handle: tokio::task::JoinHandle<()>,
 }
@@ -646,9 +647,9 @@ pub async fn the_upstream(records: Vec<UpstreamRecord>) -> TheUpstream {
 
 /// The listing of the upstream of the laboratory.
 ///
-/// It speaks the dialect del contrato: el cursor es opaco (`nombre:version`),
-/// la página trae `metadata.nextCursor`, y el `updated_since` filtra por el
-/// momento del último movimiento.
+/// It speaks the dialect of the contract: the cursor is opaque
+/// (`name:version`), the page carries `metadata.nextCursor`, and the
+/// `updated_since` filters by the moment of the last movement.
 async fn the_listing(
     State(state): State<FixtureState>,
     Query(query): Query<ListingQuery>,
@@ -910,9 +911,9 @@ impl PrincipalAuthenticator for UnavailableAuthenticator {
 
 /// The policy of the laboratory.
 ///
-/// Alice reaches the administrative surface and reads what su cuenta
-/// publica; Bob is an ordinary user of the account and no puede leer el
-/// espejo.
+/// Alice reaches the administrative surface and reads what her account
+/// publishes; Bob is an ordinary user of the account and cannot read the
+/// mirror.
 pub fn cedar() -> Arc<dyn AuthorizerPort> {
     cedar_of(
         r#"permit(
@@ -942,7 +943,7 @@ pub fn cedar_of(policy: &str) -> Arc<dyn AuthorizerPort> {
     ))
 }
 
-/// The application of the laboratory, con su catálogo y su almacén.
+/// The application of the laboratory, with its catalog and its store.
 ///
 /// The mirror is **wired** to the upstream that is given, and the egress
 /// policy allows that upstream and only that one.
@@ -970,10 +971,10 @@ pub fn the_app_with(
     )
 }
 
-/// The application of the laboratory con el plano que se le da.
+/// The application of the laboratory with the plane it is given.
 ///
-/// El plano lleva el upstream **configurado** y el cliente de egress, y
-/// el allowance es el del despliegue.
+/// The plane carries the **configured** upstream and the egress client, and
+/// the allowance is the one of the deployment.
 pub fn the_app_with_plane(
     plane: hodei_artifacts_api::mirror::MirrorPlane,
     catalog: Arc<MemoryCatalog>,
@@ -982,8 +983,8 @@ pub fn the_app_with_plane(
     the_app_with_option(Some(plane), catalog, dir, cedar())
 }
 
-/// The application of the laboratory con el plano que se le da (o sin
-/// espejo), y con el autorizador que se le da.
+/// The application of the laboratory with the plane it is given (or without
+/// the mirror), and with the authorizer it is given.
 pub fn the_app_with_option(
     plane: Option<hodei_artifacts_api::mirror::MirrorPlane>,
     catalog: Arc<MemoryCatalog>,
@@ -1013,8 +1014,8 @@ pub fn the_app_with_option(
     build_router(state, &config)
 }
 
-/// The application of the laboratory **without catálogo**: la superficie no
-/// puede leerlo, y lo dice con un `503`.
+/// The application of the laboratory **without a catalog**: the surface
+/// cannot read it, and it says so with a `503`.
 pub fn the_app_without_a_catalog(upstream: &TheUpstream, dir: &tempfile::TempDir) -> axum::Router {
     let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
     let root =
@@ -1035,8 +1036,8 @@ pub fn the_app_without_a_catalog(upstream: &TheUpstream, dir: &tempfile::TempDir
     build_router(state, &config)
 }
 
-/// The application of the laboratory con un autenticador que no puede
-/// contestar.
+/// The application of the laboratory with an authenticator that cannot
+/// answer.
 pub fn the_app_with_an_unavailable_authenticator(
     upstream: &TheUpstream,
     catalog: Arc<MemoryCatalog>,
@@ -1063,10 +1064,10 @@ pub fn the_app_with_an_unavailable_authenticator(
     build_router(state, &config)
 }
 
-/// The plane of the espejo of the laboratorio.
+/// The plane of the mirror of the laboratory.
 ///
-/// The upstream is **configured**: a base, un ámbito (`v0.1/`) y nada
-/// más. The egress policy allows the host of the upstream and only that
+/// The upstream is **configured**: a base, a scope (`v0.1/`) and nothing
+/// else. The egress policy allows the host of the upstream and only that
 /// one.
 pub fn the_plane(upstream: &TheUpstream) -> hodei_artifacts_api::mirror::MirrorPlane {
     let policy = EgressPolicy::new(vec![AllowedHost {
@@ -1100,11 +1101,11 @@ pub fn the_plane(upstream: &TheUpstream) -> hodei_artifacts_api::mirror::MirrorP
     )
 }
 
-/// A plane whose upstream **no contesta**: the puerto está cerrado.
+/// A plane whose upstream **does not answer**: the port is closed.
 /// The plane of the mirror with the validity that is given.
 ///
-/// La validez es el TTL de la copia: pasado ese tiempo la copia esta
-/// caducada y el despliegue no la promete.
+/// The validity is the TTL of the copy: once that time has passed the copy
+/// is expired and the deployment does not promise it.
 pub fn the_plane_with(
     upstream: &TheUpstream,
     ttl: std::time::Duration,
@@ -1116,9 +1117,9 @@ pub fn the_plane_with(
 
 /// A plane whose upstream **is not in the allow-list** of the deployment.
 ///
-/// El destino del espejo es el upstream configurado, y ese destino lo
-/// juzga la allowlist del despliegue: un upstream que no esta en la lista
-/// no se visita, diga lo que diga el descriptor.
+/// The destination of the mirror is the configured upstream, and that
+/// destination is judged by the allow-list of the deployment: an upstream
+/// that is not in the list is not visited, whatever the descriptor says.
 pub fn the_plane_of_a_forbidden_upstream() -> hodei_artifacts_api::mirror::MirrorPlane {
     let policy = EgressPolicy::new(vec![AllowedHost {
         host: "127.0.0.1".to_string(),
@@ -1184,7 +1185,7 @@ pub fn the_plane_of_a_dead_upstream(port: u16) -> hodei_artifacts_api::mirror::M
 }
 
 // ---------------------------------------------------------------------------
-// The provocación de los casos de fallo
+// The provocation of the failure cases
 // ---------------------------------------------------------------------------
 
 /// The status and the type of content of an answer.
@@ -1228,8 +1229,9 @@ pub fn request(
 /// The answer that the code really serves for a case of the catalogue of
 /// the failure modes of the mirror.
 ///
-/// Cada caso se **provoca**: la petición que lo provoca va al servicio de
-/// verdad, y lo que se mira es el estado y el tipo de contenido.
+/// Every case is **provoked**: the request that provokes it goes to the
+/// real service, and what is looked at is the status and the type of
+/// content.
 pub async fn the_mirror_answer(key: &str) -> (axum::http::StatusCode, String) {
     use axum::http::StatusCode;
     let upstream = the_upstream(Vec::new()).await;
