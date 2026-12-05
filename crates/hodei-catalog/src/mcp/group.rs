@@ -180,11 +180,9 @@ pub fn the_composition(members: &[Vec<CatalogEntry>]) -> Composition {
                         // same origin twice adds nothing: a member holds
                         // one record per coordinates, and the origin of
                         // the same upstream twice is not a second truth.
-                        let position = collisions
-                            .iter()
-                            .position(|collision| {
-                                collision.name == entry.name && collision.version == entry.version
-                            });
+                        let position = collisions.iter().position(|collision| {
+                            collision.name == entry.name && collision.version == entry.version
+                        });
                         let collision = match position {
                             Some(position) => &mut collisions[position],
                             None => {
@@ -437,8 +435,7 @@ mod tests {
     fn an_origin_says_which_catalog_it_came_from() {
         let private = CatalogOrigin::the_private();
         let mirror = CatalogOrigin::the_mirror("official");
-        let written =
-            serde_json::to_value(&mirror).expect("the origin of the mirror is written");
+        let written = serde_json::to_value(&mirror).expect("the origin of the mirror is written");
         assert_eq!(
             written,
             serde_json::json!({ "catalog": "mirrored", "upstream_id": "official" })

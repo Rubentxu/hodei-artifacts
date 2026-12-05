@@ -182,7 +182,12 @@ fn the_publication(name: &str, version: &str) -> String {
 async fn the_sync(app: axum::Router, body: &str) -> Value {
     let response = app
         .clone()
-        .oneshot(request("POST", "/api/v1/mcp/mirror/sync", Some("alice"), Some(body)))
+        .oneshot(request(
+            "POST",
+            "/api/v1/mcp/mirror/sync",
+            Some("alice"),
+            Some(body),
+        ))
         .await
         .expect("the response");
     assert_eq!(response.status(), StatusCode::OK, "the sync answers");
@@ -246,13 +251,15 @@ async fn the_group(app: axum::Router) {
             "POST",
             "/api/v1/catalog/repositories",
             Some("alice"),
-            Some(&json!({
-                "name": GROUP,
-                "format": "raw",
-                "mode": "group",
-                "settings": { "group": { "members": ["mcp-registry", "mcp-mirror"] } }
-            })
-            .to_string()),
+            Some(
+                &json!({
+                    "name": GROUP,
+                    "format": "raw",
+                    "mode": "group",
+                    "settings": { "group": { "members": ["mcp-registry", "mcp-mirror"] } }
+                })
+                .to_string(),
+            ),
         ))
         .await
         .expect("the response");
@@ -277,9 +284,7 @@ async fn the_lab(policy: &str) -> (axum::Router, tempfile::TempDir) {
     the_catalog(&catalog, &dir).await;
     let app = the_app_with(&upstream, catalog.clone(), &dir, cedar_of(policy), true);
     the_sync(app.clone(), "{}").await;
-    for (name, version) in
-        [(MIRRORED, "2.0.0"), (COLLISION, "1.0.0"), (EXTRA, "0.3.0")]
-    {
+    for (name, version) in [(MIRRORED, "2.0.0"), (COLLISION, "1.0.0"), (EXTRA, "0.3.0")] {
         the_review(app.clone(), name, version).await;
     }
     the_publish(app.clone(), PRIVATE, "1.0.0").await;
@@ -338,7 +343,11 @@ fn the_names(listing: &Value) -> Vec<String> {
 async fn the_group_lists_the_union_of_the_two_catalogs_with_the_origin_of_each_one() {
     let (app, _dir) = the_lab(&the_policy_of_an_administrator()).await;
     let (status, listing) = the_group_listing(app, "catalog=mcp-group", "alice").await;
-    assert_eq!(status, StatusCode::OK, "the group listing answers: {listing}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the group listing answers: {listing}"
+    );
     assert_eq!(
         the_names(&listing),
         vec![
@@ -414,7 +423,10 @@ async fn a_key_that_is_not_a_group_of_catalogs_is_an_empty_listing() {
             "{key} holds nothing as a group of catalogs"
         );
         assert!(
-            listing["servers"].as_array().expect("the servers").is_empty(),
+            listing["servers"]
+                .as_array()
+                .expect("the servers")
+                .is_empty(),
             "{key} names nothing"
         );
     }
@@ -600,7 +612,8 @@ async fn the_read_of_the_group_without_the_permission_is_denied() {
 #[tokio::test]
 async fn the_pagination_of_the_group_is_deterministic_and_without_repeats() {
     let (app, _dir) = the_lab(&the_policy_of_an_administrator()).await;
-    let (status, first) = the_group_listing(app.clone(), "catalog=mcp-group&limit=2", "alice").await;
+    let (status, first) =
+        the_group_listing(app.clone(), "catalog=mcp-group&limit=2", "alice").await;
     assert_eq!(status, StatusCode::OK);
     let first_names = the_names(&first);
     assert_eq!(first_names.len(), 2, "the page holds what it was asked");
@@ -744,19 +757,23 @@ async fn the_view_of_a_mirrored_descriptor_keeps_the_revision_and_resolves_the_p
         "the descriptor says it came from the mirror"
     );
     assert_eq!(
-        view["revision"]["state"], json!("approved"),
+        view["revision"]["state"],
+        json!("approved"),
         "the revision of the copy is kept"
     );
     assert_eq!(
-        view["packages"][0]["state"]["kind"], json!("hosted"),
+        view["packages"][0]["state"]["kind"],
+        json!("hosted"),
         "the state of the package is the one the mirror recorded"
     );
     assert_eq!(
-        view["resolution"]["packages"][0]["hosting"]["kind"], json!("hosted"),
+        view["resolution"]["packages"][0]["hosting"]["kind"],
+        json!("hosted"),
         "the package this deployment hosts is resolved from Hodei"
     );
     assert_eq!(
-        view["resolution"]["packages"][0]["digest_verified"], json!(true),
+        view["resolution"]["packages"][0]["digest_verified"],
+        json!(true),
         "the digest of what is stored is the one the descriptor declares"
     );
 }

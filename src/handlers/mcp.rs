@@ -1059,9 +1059,9 @@ async fn the_catalog_view(
     catalog: Option<&str>,
 ) -> Result<Option<TheCatalogView>, Failure> {
     let Some(key) = catalog else {
-        return the_registry(state, context)
-            .await
-            .map(|registry| registry.map(|descriptor| TheCatalogView::Registry(Box::new(descriptor))));
+        return the_registry(state, context).await.map(|registry| {
+            registry.map(|descriptor| TheCatalogView::Registry(Box::new(descriptor)))
+        });
     };
     let (reader, _) = the_catalog(state)?;
     let descriptor = match reader.repository(context.account().as_str(), key).await {
@@ -1281,8 +1281,8 @@ fn the_group_item(
         .iter()
         .find(|collision| collision.name == record.name && collision.version == record.version)
     {
-        item["collision"] = serde_json::to_value(collision)
-            .expect("the collision is written as it is declared");
+        item["collision"] =
+            serde_json::to_value(collision).expect("the collision is written as it is declared");
     }
     item
 }
@@ -1315,11 +1315,8 @@ async fn the_group_describe(
             let (reader, _) = the_catalog(state)?;
             let parsed = mcp::ServerName::parse(&record.name)
                 .expect("the name of a record of the listing is a name");
-            let path = mcp::mirror::document_path(
-                parsed.namespace(),
-                parsed.name(),
-                &record.version,
-            );
+            let path =
+                mcp::mirror::document_path(parsed.namespace(), parsed.name(), &record.version);
             reader
                 .asset(
                     context.account().as_str(),
@@ -1352,8 +1349,8 @@ async fn the_group_describe(
         .iter()
         .find(|collision| collision.name == record.name && collision.version == record.version)
     {
-        answer["collision"] = serde_json::to_value(collision)
-            .expect("the collision is written as it is declared");
+        answer["collision"] =
+            serde_json::to_value(collision).expect("the collision is written as it is declared");
     }
     Ok(answer)
 }
@@ -1468,16 +1465,16 @@ fn the_latest<T: Pageable>(records: &[T]) -> BTreeMap<String, String> {
 }
 
 /// The page of records the query asks for.
-fn the_page<T: Pageable>(
-    records: Vec<T>,
-    query: &mcp::ListQuery,
-) -> (Vec<T>, Option<mcp::Cursor>) {
+fn the_page<T: Pageable>(records: Vec<T>, query: &mcp::ListQuery) -> (Vec<T>, Option<mcp::Cursor>) {
     let latest = the_latest(&records);
     let mut filtered: Vec<T> = records
         .into_iter()
         .filter(|record| {
             if let Some(search) = &query.search
-                && !record.the_name().to_lowercase().contains(&search.to_lowercase())
+                && !record
+                    .the_name()
+                    .to_lowercase()
+                    .contains(&search.to_lowercase())
             {
                 return false;
             }
@@ -1520,9 +1517,8 @@ fn the_page<T: Pageable>(
     let more = filtered.len() > query.limit;
     let mut page: Vec<T> = filtered.into_iter().take(query.limit).collect();
     let next = if more {
-        page.last().map(|record| {
-            mcp::Cursor::of(record.the_name(), record.the_version())
-        })
+        page.last()
+            .map(|record| mcp::Cursor::of(record.the_name(), record.the_version()))
     } else {
         None
     };
@@ -1824,7 +1820,12 @@ pub async fn get_version(
                 .find(|record| record.name == name.as_str() && record.version == wanted)
                 .ok_or_else(|| Failure::not_found(SERVER_NOT_FOUND))?;
             let document = the_document(&state, &record.digest).await?;
-            Ok(Json(the_group_item(record, &document, &latest, &collisions)))
+            Ok(Json(the_group_item(
+                record,
+                &document,
+                &latest,
+                &collisions,
+            )))
         }
     }
 }
