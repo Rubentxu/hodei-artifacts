@@ -150,12 +150,13 @@ hexadecimales en minúsculas**, y `--parent-commit` se valida con
 `REGEX_COMMIT_OID = [A-Fa-f0-9]{5,40}`.
 
 El commit se calcula sobre el **árbol** de la revisión (la lista ordenada de
-`digest filename`), el padre, el resumen y el momento. Dos publicaciones del
-**mismo contenido** producen el mismo commit: el commit nombra el contenido,
-no el instante.
+`digest filename`), el padre, el resumen y el **momento** de la publicación.
+Por eso **dos publicaciones del mismo contenido en instantes distintos
+producen commits distintos**: el commit nombra la publicación, no solo el
+contenido. Lo que nombra el contenido, y solo el contenido, es el **sha256**
+de cada fichero.
 
 Las **dos** cosas que nombran son distintas y cada una queda atada a lo que
-nombra:
 
 - el **commit** (40 hex) nombra la **revisión**;
 - el **sha256** nombra el **contenido** de cada fichero.
