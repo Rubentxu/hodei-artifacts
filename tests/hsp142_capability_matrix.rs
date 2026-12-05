@@ -794,9 +794,11 @@ fn the_matrix_selects_the_suites_that_accredit_each_cell() {
     assert_eq!(hf_proxy.native_client_evidence(), vec!["hsp368_hf_proxy"]);
     assert_eq!(hf_proxy.status, Accreditation::NativeClient);
     let hf_hosted = hodei_catalog::conformance_cell(RepositoryFormat::Hf, RepositoryMode::Hosted);
-    assert_eq!(hf_hosted.dialect, "hf-hub-seeded-readonly");
-    assert_eq!(hf_hosted.status, Accreditation::NotSupported);
-    assert!(!hf_hosted.declarable && !hf_hosted.served);
+    assert_eq!(hf_hosted.dialect, "hf-hub-hosted");
+    assert_eq!(hf_hosted.evidence, &["hsp369_hf_hosted_client"]);
+    assert_eq!(hf_hosted.native_client_evidence(), vec!["hsp369_hf_hosted_client"]);
+    assert_eq!(hf_hosted.status, Accreditation::NativeClient);
+    assert!(hf_hosted.declarable && hf_hosted.served);
     let hf_group = hodei_catalog::conformance_cell(RepositoryFormat::Hf, RepositoryMode::Group);
     assert_eq!(hf_group.status, Accreditation::NotSupported);
     assert!(!hf_group.declarable && !hf_group.served);

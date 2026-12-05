@@ -460,11 +460,12 @@ impl DeploymentWiring {
 }
 
 /// Why `signed_urls` is unavailable, shared by the deployment feature and the
-/// `(terraform, proxy)` cell so the two never drift apart.
+/// cells that need it —the `(terraform, proxy)` one and the `(hf, hosted)`
+/// one— so that the two never drift apart.
 ///
 /// It is public so that the guard of the console fixture can tie the text the
 /// fixture shows to this one, and not to a copy of it.
-pub const SIGNED_URLS_UNAVAILABLE_REASON: &str = "no signing key is configured in [signing]; terraform provider mirror archive URLs require signing keys";
+pub const SIGNED_URLS_UNAVAILABLE_REASON: &str = "no signing key is configured in [signing]; the URLs that carry no credential require signing keys";
 
 /// Pure check for whether a release-supported `(format, mode)` is blocked by a
 /// missing deployment dependency.
@@ -498,6 +499,14 @@ pub(crate) fn unavailable_reason_for(
         // the version document would answer 503 on every read. It is not
         // offered as served and its creation is refused, like every other
         // deployment-gated cell.
+        return Some(SIGNED_URLS_UNAVAILABLE_REASON);
+    }
+    if format == RepositoryFormat::Hf && mode == RepositoryMode::Hosted && !wiring.signed_urls
+    {
+        // The bytes of an object of the model travel with no credential: the
+        // URL of the upload IS the credential, and it is signed. Without the
+        // signing ring the publication cannot be served, and it is not
+        // offered as served.
         return Some(SIGNED_URLS_UNAVAILABLE_REASON);
     }
     None
@@ -558,6 +567,11 @@ pub fn required_deployment_features(
         requires.push("rpm_snapshots");
     }
     if format == RepositoryFormat::Terraform && mode == RepositoryMode::Proxy {
+        requires.push("signed_urls");
+    }
+    if format == RepositoryFormat::Hf && mode == RepositoryMode::Hosted {
+        // The upload of the bytes travels with no credential: the URL is
+        // signed, and without a key there is no publication.
         requires.push("signed_urls");
     }
     requires
@@ -842,12 +856,13 @@ mod tests {
         );
 
         // Classic helm is offered as creatable in `formats` in its hosted,
-        // proxy and group modalities, and hf is offered in its proxy
-        // modality; the seeded hub of hf is not a creatable modality.
+        // proxy and group modalities, and hf is offered in its hosted and
+        // proxy modalities: the client publishes the model in the hosted
+        // one.
         assert!(
             caps.formats
                 .iter()
-                .all(|f| f.name != "hf" || f.modes == ["proxy"])
+                .all(|f| f.name != "hf" || f.modes == ["hosted", "proxy"])
         );
         assert!(
             caps.formats
@@ -901,14 +916,28 @@ mod tests {
             }
         }));
 
-        // The hf proxy is offered: it is a modality that can be created
-        // and that this deployment serves.
+        // The hf hosted is offered: the client publishes the model with
+        // `hf upload` and resolves it with `hf download`, and the
+        // deployment needs a signing key for it.
         let hf = caps
             .formats
             .iter()
             .find(|f| f.name == "hf")
             .expect("hf served");
-        assert_eq!(hf.modes, vec!["proxy"]);
+        assert_eq!(hf.modes, vec!["hosted", "proxy"]);
+        let hf_hosted = hf
+            .operations
+            .iter()
+            .find(|op| op.mode == "hosted")
+            .expect("hf hosted operation");
+        assert_eq!(hf_hosted.dialect, "hf-hub-hosted");
+        assert!(hf_hosted.declarable && hf_hosted.served);
+        assert_eq!(hf_hosted.requires, vec!["signed_urls"]);
+        assert_eq!(hf_hosted.accreditation, "native_client");
+        assert!(hf_hosted.accredited_with_native_client);
+
+        // The hf proxy is offered: it is a modality that can be created
+        // and that this deployment serves.
         let hf_proxy = hf
             .operations
             .iter()
@@ -920,23 +949,13 @@ mod tests {
         assert_eq!(hf_proxy.accreditation, "native_client");
         assert!(hf_proxy.accredited_with_native_client);
 
-        // The seeded hub is not a modality: it is served by the surface
-        // but it cannot be declared, and the registry says so.
+        // The group is not a modality of hf: the registry says so.
         let hf = caps
             .declared_formats
             .iter()
             .find(|f| f.name == "hf")
             .expect("hf declared");
-        assert_eq!(hf.modes, vec!["proxy"]);
-        let hf_hosted = hf
-            .operations
-            .iter()
-            .find(|op| op.mode == "hosted")
-            .expect("hf hosted operation");
-        assert!(!hf_hosted.declarable && !hf_hosted.served);
-        assert_eq!(hf_hosted.dialect, "hf-hub-seeded-readonly");
-        assert_eq!(hf_hosted.accreditation, "not_supported");
-        assert!(!hf_hosted.accredited_with_native_client);
+        assert_eq!(hf.modes, vec!["hosted", "proxy"]);
         let hf_group = hf
             .operations
             .iter()
