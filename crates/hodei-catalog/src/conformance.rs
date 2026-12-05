@@ -150,8 +150,12 @@ impl ConformanceCase {
     }
 
     /// Whether the case drives a real native client for `format`, as
-    /// opposed to exercising the wire at protocol level.
-    fn is_native_for(&self, format: RepositoryFormat) -> bool {
+    /// opposed to exercising the wire at protocol level. A native case
+    /// is the one whose pass has to carry the identity of the client
+    /// that ran it ([`verify_observation`]): the guarantee it examines
+    /// is that client, and a pass that does not say who ran stays
+    /// declared support.
+    pub fn is_native_for(&self, format: RepositoryFormat) -> bool {
         native_client_tools_of(format).contains(&self.client)
     }
 }
