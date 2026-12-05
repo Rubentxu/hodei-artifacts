@@ -1101,7 +1101,6 @@ pub fn the_plane(upstream: &TheUpstream) -> hodei_artifacts_api::mirror::MirrorP
     )
 }
 
-/// A plane whose upstream **does not answer**: the port is closed.
 /// The plane of the mirror with the validity that is given.
 ///
 /// The validity is the TTL of the copy: once that time has passed the copy
@@ -1152,6 +1151,7 @@ pub fn the_plane_of_a_forbidden_upstream() -> hodei_artifacts_api::mirror::Mirro
     )
 }
 
+/// A plane whose upstream **does not answer**: the port is closed.
 pub fn the_plane_of_a_dead_upstream(port: u16) -> hodei_artifacts_api::mirror::MirrorPlane {
     let policy = EgressPolicy::new(vec![AllowedHost {
         host: "127.0.0.1".to_string(),
