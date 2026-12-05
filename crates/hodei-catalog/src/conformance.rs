@@ -150,8 +150,12 @@ impl ConformanceCase {
     }
 
     /// Whether the case drives a real native client for `format`, as
-    /// opposed to exercising the wire at protocol level.
-    fn is_native_for(&self, format: RepositoryFormat) -> bool {
+    /// opposed to exercising the wire at protocol level. A native case
+    /// is the one whose pass has to carry the identity of the client
+    /// that ran it ([`verify_observation`]): the guarantee it examines
+    /// is that client, and a pass that does not say who ran stays
+    /// declared support.
+    pub fn is_native_for(&self, format: RepositoryFormat) -> bool {
         native_client_tools_of(format).contains(&self.client)
     }
 }
@@ -2262,6 +2266,34 @@ pub fn parse_observation_report(json: &str) -> Result<ObservationReport, ReportE
     Ok(report)
 }
 
+/// The reason a report's envelope contradicts its own observations, when
+/// it does.
+///
+/// The envelope names the build whose run produced **every** observation
+/// it carries ([`ObservationReport::commit`]); an observation stamped
+/// with another build is a fact the envelope never vouches for, and a
+/// report that names two builds in the same breath is a report that
+/// contradicts itself — like one that observes the same case twice, a
+/// contradiction verifies nothing. The consumer that verifies a carried
+/// report applies this **before** any verdict: a mismatch leaves every
+/// observation of the report unverified, with the reason naming the two
+/// builds that disagree. A coherent report answers `None`, and verifies
+/// exactly as before. A report whose envelope was never compared to its
+/// observations would let an envelope of one build carry the results of
+/// another; this is the cross-check that closes it, without a new way
+/// to fail on the surface — the verdict stays `verified`/`unverified`.
+pub fn envelope_mismatch(report: &ObservationReport) -> Option<String> {
+    let stranger = report
+        .observations
+        .iter()
+        .find(|observation| observation.commit != report.commit)?;
+    Some(format!(
+        "the envelope of the report names build {}, but its observation of `{}::{}` belongs to \
+         build {}: a report that contradicts itself verifies nothing",
+        report.commit, stranger.suite, stranger.case, stranger.commit
+    ))
+}
+
 /// The verdict on one declared case for one deployment build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verification {
@@ -2317,18 +2349,47 @@ impl Verification {
     }
 }
 
+/// Whether a recorded client version names the client the case declares.
+///
+/// The words of the version are matched whole and without case, the way
+/// [`accredits`] matches the words of a suite: `npm 10.8.1` names `npm`,
+/// `Apache Maven 3.9.9` names `mvn`, and `pnpm 9.1.0` names neither. A
+/// client that answers to two spellings is named by either; a tool that
+/// only resembles the declared one is named by neither. A version that
+/// names nothing, or names another tool, is not the receipt of the
+/// declared client.
+pub fn client_version_is_compatible(client: &str, client_version: &str) -> bool {
+    let words = words_of(client_version);
+    let spellings: &[&str] = match client {
+        "mvn" => &["mvn", "maven"],
+        "hf" => &["hf", "huggingface"],
+        "dnf" => &["dnf", "yum"],
+        other => return words.contains(other),
+    };
+    spellings.iter().any(|spelling| words.contains(*spelling))
+}
+
 /// Whether the declared case is verified by the observations for the
-/// build `deployment_commit`.
+/// build `deployment_commit`, in the cell of `format`.
 ///
 /// The rule is strict on purpose: an empty build, a missing result, a
 /// result recorded for another build, a `NOT_RUN`, a `FAIL`, and **more
 /// than one result for the same reference** all verify nothing, and each
-/// says which rule it failed. Only a `PASS` stamped with the very SHA the
-/// deployment runs, and carried exactly once, is a verification.
+/// says which rule it failed. A `PASS` stamped with the very SHA the
+/// deployment runs, and carried exactly once, is a verification — and
+/// for a **native** case (one that drives a real client binary of
+/// `format`) the pass must also say **who** ran and **where**: a
+/// compatible `client_version` (one that names the declared client) and
+/// a `route` actually exercised. A pass without that identity is the
+/// declaration wearing a green coat: it stays what the registry declares
+/// (support), and the reason says so. A protocol case examines the wire,
+/// not a client, and its pass verifies without an identity no client
+/// binary exists to give it.
 pub fn verify_observation(
     case: &ConformanceCase,
     observations: &[CaseObservation],
     deployment_commit: &str,
+    format: RepositoryFormat,
 ) -> Verification {
     let reference = case.reference();
     if deployment_commit.trim().is_empty() {
@@ -2371,12 +2432,69 @@ pub fn verify_observation(
         };
     }
     match observation.outcome {
-        Outcome::Pass => Verification::Verified {
+        Outcome::Pass if !case.is_native_for(format) => Verification::Verified {
             commit: observation.commit.clone(),
             case: reference,
             client_version: observation.client_version.clone(),
             route: observation.route.clone(),
         },
+        Outcome::Pass => {
+            // The guarantee the case examines is the declared client: the
+            // receipt has to name that client, carry the version it ran
+            // with, and say the route it actually exercised.
+            let version = observation
+                .client_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|version| !version.is_empty());
+            let route = observation
+                .route
+                .as_deref()
+                .map(str::trim)
+                .filter(|route| !route.is_empty());
+            let version_ok =
+                version.is_some_and(|version| client_version_is_compatible(case.client, version));
+            if version_ok && route.is_some() {
+                Verification::Verified {
+                    commit: observation.commit.clone(),
+                    case: reference,
+                    client_version: observation.client_version.clone(),
+                    route: observation.route.clone(),
+                }
+            } else if !version_ok {
+                let what = match version {
+                    None if route.is_none() => "no client version and no route",
+                    None => "no client version",
+                    Some(version) => {
+                        return Verification::Unverified {
+                            reason: format!(
+                                "`{reference}` passed on build {}, but the run recorded \
+                                 `{version}` for the client `{}`: a pass of another client is \
+                                 declared support, not observed client evidence",
+                                observation.commit, case.client
+                            ),
+                        };
+                    }
+                };
+                Verification::Unverified {
+                    reason: format!(
+                        "`{reference}` passed on build {}, but the run recorded {what}: a native \
+                         pass without the identity of the client that ran it is declared \
+                         support, not observed client evidence",
+                        observation.commit
+                    ),
+                }
+            } else {
+                Verification::Unverified {
+                    reason: format!(
+                        "`{reference}` passed on build {}, but the run recorded no route: a \
+                         native pass without the identity of the client that ran it is declared \
+                         support, not observed client evidence",
+                        observation.commit
+                    ),
+                }
+            }
+        }
         Outcome::Fail => Verification::Unverified {
             reason: format!(
                 "`{reference}` failed when it ran on build {}",
@@ -2396,9 +2514,12 @@ pub fn verify_observation(
 /// `deployment_commit`.
 ///
 /// Every concrete case the cell declares must have a `PASS` recorded on
-/// that exact build: one missing result is enough for the cell to be
-/// unverified, and the reason names the first case that failed to line
-/// up. This is the cell-level view the capabilities endpoint serves.
+/// that exact build — and, for a native case, the identity of the client
+/// that ran it ([`verify_observation`] demands a compatible client
+/// version and the route exercised): one missing result, one anonymous
+/// native pass is enough for the cell to be unverified, and the reason
+/// names the first case that failed to line up. This is the cell-level
+/// view the capabilities endpoint serves.
 pub fn verify_cell(
     cell: &ConformanceCell,
     observations: &[CaseObservation],
@@ -2423,7 +2544,7 @@ pub fn verify_cell(
         };
     }
     for case in cell.cases {
-        let verdict = verify_observation(case, observations, deployment_commit);
+        let verdict = verify_observation(case, observations, deployment_commit, cell.format);
         if !verdict.is_verified() {
             return verdict;
         }
@@ -2834,7 +2955,7 @@ mod tests {
             .expect("cargo proxy declares a concrete case");
 
         // No result at all.
-        let verdict = verify_observation(case, &[], "b1");
+        let verdict = verify_observation(case, &[], "b1", RepositoryFormat::Cargo);
         assert!(!verdict.is_verified());
         assert!(
             verdict
@@ -2852,7 +2973,12 @@ mod tests {
             client_version: Some("cargo 1.0".to_string()),
             route: Some("/cargo/proxy/...".to_string()),
         };
-        let verdict = verify_observation(case, std::slice::from_ref(&foreign), "b1");
+        let verdict = verify_observation(
+            case,
+            std::slice::from_ref(&foreign),
+            "b1",
+            RepositoryFormat::Cargo,
+        );
         assert!(!verdict.is_verified());
         assert!(
             verdict
@@ -2867,7 +2993,12 @@ mod tests {
             commit: "b1".to_string(),
             ..foreign.clone()
         };
-        let verdict = verify_observation(case, std::slice::from_ref(&not_run), "b1");
+        let verdict = verify_observation(
+            case,
+            std::slice::from_ref(&not_run),
+            "b1",
+            RepositoryFormat::Cargo,
+        );
         assert!(!verdict.is_verified());
         assert!(
             verdict
@@ -2881,7 +3012,15 @@ mod tests {
             outcome: Outcome::Fail,
             ..not_run.clone()
         };
-        assert!(!verify_observation(case, std::slice::from_ref(&failed), "b1").is_verified());
+        assert!(
+            !verify_observation(
+                case,
+                std::slice::from_ref(&failed),
+                "b1",
+                RepositoryFormat::Cargo
+            )
+            .is_verified()
+        );
 
         // An empty build declares nothing: no result can be attributed to
         // it, whatever the report carries.
@@ -2893,7 +3032,12 @@ mod tests {
             client_version: None,
             route: None,
         };
-        let verdict = verify_observation(case, std::slice::from_ref(&passed), "   ");
+        let verdict = verify_observation(
+            case,
+            std::slice::from_ref(&passed),
+            "   ",
+            RepositoryFormat::Cargo,
+        );
         assert!(!verdict.is_verified());
         assert!(
             verdict
@@ -2923,7 +3067,12 @@ mod tests {
             client_version: Some("cargo 1.75.0".to_string()),
             route: Some("/cargo/proxy/remote/crates.io".to_string()),
         };
-        let verdict = verify_observation(case, std::slice::from_ref(&run), "b1");
+        let verdict = verify_observation(
+            case,
+            std::slice::from_ref(&run),
+            "b1",
+            RepositoryFormat::Cargo,
+        );
         assert!(verdict.is_verified());
         assert_eq!(verdict.commit(), Some("b1"));
         let Verification::Verified {
@@ -3053,6 +3202,7 @@ mod tests {
                 the_observation(Outcome::Fail),
             ],
             "b1",
+            RepositoryFormat::Cargo,
         );
         assert!(!verdict.is_verified());
         assert!(
@@ -3063,7 +3213,15 @@ mod tests {
         );
 
         // One honest result on this build still verifies, duplicated-free.
-        let verdict = verify_observation(case, &[the_observation(Outcome::Pass)], "b1");
+        // The cargo proxy case is a native one, so its honest result
+        // carries the identity of the client that ran it.
+        let honest = CaseObservation {
+            outcome: Outcome::Pass,
+            client_version: Some("cargo 1.78.0".to_string()),
+            route: Some("/cargo/cargo-proxy/reg".to_string()),
+            ..the_observation(Outcome::Pass)
+        };
+        let verdict = verify_observation(case, &[honest], "b1", RepositoryFormat::Cargo);
         assert!(verdict.is_verified());
     }
 }

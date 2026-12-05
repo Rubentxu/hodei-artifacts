@@ -167,7 +167,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use hodei_artifacts_api::handlers::capabilities::{
     SIGNED_URLS_UNAVAILABLE_REASON, required_deployment_features,
 };
-use hodei_catalog::conformance::{Accreditation, cell, verify_case};
+use hodei_catalog::conformance::{Accreditation, cell, client_version_is_compatible, verify_case};
 use hodei_catalog::{RepositoryFormat, RepositoryMode};
 
 /// The fixture of the console that mirrors the matrix of capabilities.
@@ -1562,8 +1562,12 @@ enum ReadError {
 }
 
 /// One case the conformance mock of the fixture declares: the four
-/// things the release declares for a case, and nothing the deployment
-/// observes.
+/// things the release declares for a case, and —since HSP-389 made the
+/// identity of a verified native case a rule of the release— what the
+/// mock says the run observed. The declared four are tied to the
+/// registry; the observed three are tied to the rule a verified pass
+/// has to satisfy: a client version that names the declared client and
+/// a route the run exercised.
 #[derive(PartialEq, Eq)]
 struct ConformanceCase {
     /// The suite the case lives in.
@@ -1574,6 +1578,12 @@ struct ConformanceCase {
     client: String,
     /// The modality the case exercises.
     modality: String,
+    /// What the mock says the case's verdict is, when it says one.
+    status: Option<String>,
+    /// The client version the mock says the run carried, when it does.
+    client_version: Option<String>,
+    /// The route the mock says the run exercised, when it does.
+    route: Option<String>,
 }
 
 /// One cell the conformance mock of the fixture declares.
@@ -1635,10 +1645,13 @@ fn the_conformance_is_not_read(what: &str) -> ! {
 /// twice is a truth the guard cannot read, exactly as in the other maps
 /// of the fixture, and here it is refused at every level of the mock.
 ///
-/// Of a case the reader keeps what the release declares and nothing
-/// else: what the mock says about a case —its status, its reason, the
-/// version of the client— is an observation, and an observation is not a
-/// truth of the release the guard could tie it to.
+/// Of a case the reader keeps what the release declares —suite, function,
+/// client, modality— and the observed verdict the mock shows: its status,
+/// the version of the client and the route. Since HSP-389, what a
+/// **verified** native case has to carry is a rule of the release, not a
+/// free observation: a client version that names the declared client and
+/// a route the run exercised. The rule the guard ties is the catalog's
+/// own, read from it and never restated here.
 fn the_conformance_entries(fixture: &str) -> Vec<Conformance> {
     let (text, first_line) = the_conformance_block(fixture);
     let mut reader = FixtureReader::new(&text, first_line);
@@ -1693,6 +1706,9 @@ fn the_conformance_entries(fixture: &str) -> Vec<Conformance> {
                 case: required("case"),
                 client: required("client"),
                 modality: required("modality"),
+                status: text_of("status").map(str::to_string),
+                client_version: text_of("client_version").map(str::to_string),
+                route: text_of("route").map(str::to_string),
             });
         }
         // A case listed twice in the same cell is a case the console
@@ -2301,6 +2317,42 @@ fn every_case_the_fixture_names_is_a_case_the_release_declares() {
                     declared.suite, declared.case, conformance.key
                 )
             });
+
+            // What the mock says a **verified** case observed is held to
+            // the rule the release verifies with (HSP-389): a native case
+            // verifies only on a pass that names the declared client —
+            // through the catalog's own compatibility rule, not a copy of
+            // it — and says the route the run exercised. A mock that
+            // shows `verified` over an anonymous pass shows the
+            // declaration wearing a green coat, and the guard refuses it
+            // exactly where the verifier would. A case shown unverified
+            // carries no such obligation: saying that nothing verified is
+            // always allowed.
+            if case.status.as_deref() == Some("verified") && declared.is_native_for(format) {
+                let version = case.client_version.as_deref().unwrap_or_default();
+                assert!(
+                    client_version_is_compatible(&case.client, version),
+                    "the fixture shows the case {}::{} of the cell {} as verified, and the \
+                     client version it records ({version:?}) does not name the declared \
+                     client `{}`: a native pass without the identity of the client that \
+                     ran it is declared support, not observed client evidence",
+                    case.suite,
+                    case.case,
+                    conformance.key,
+                    case.client
+                );
+                assert!(
+                    case.route
+                        .as_deref()
+                        .is_some_and(|route| !route.trim().is_empty()),
+                    "the fixture shows the case {}::{} of the cell {} as verified without \
+                     naming the route the run exercised: a native pass with no route is \
+                     declared support, not observed client evidence",
+                    case.suite,
+                    case.case,
+                    conformance.key
+                );
+            }
         }
     }
 }
@@ -2369,11 +2421,12 @@ fn the_conformance_mock_names_only_the_cells_the_release_serves() {
 /// otherwise, and a cell that is not verified says why.
 ///
 /// This is a rule about what the fixture may show, and it is stricter
-/// than the answer of the API: `hodei_catalog::conformance::verify_cell`
-/// verifies any served cell whose every case has a `PASS` on the build,
-/// whatever client the cases drive, so a deployment that carries such a
-/// report does answer `verified` for a cell accredited by the protocol
-/// alone. The fixture is held to the narrower rule.
+/// than the answer of the API: since HSP-389 the verifier demands, for a
+/// native case, the identity of the client that ran it, but a
+/// **protocol** case still verifies on a bare pass, so a deployment that
+/// carries such a report does answer `verified` for a cell accredited by
+/// the protocol alone. The fixture is held to the narrower rule: what it
+/// shows as verified is client evidence, and the console says so.
 #[test]
 fn the_conformance_mock_accredits_every_cell_the_way_the_release_accredits_it() {
     let fixture = the_fixture();

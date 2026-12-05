@@ -21,6 +21,14 @@ LABEL org.opencontainers.image.title="hodei-artifacts-api" \
       org.opencontainers.image.created="${BUILD_DATE}" \
       org.opencontainers.image.licenses="MIT"
 
+# The revision the image publishes as its OCI label is the same commit the
+# process inside declares as its own build: one origin, two surfaces. The
+# conformance receipts name builds by this very SHA, so the identity a
+# deployment answers with and the identity the image carries can only be
+# compared exactly. An explicit override of the variable from the outside
+# wins, as it should: what is configured is said by whoever configures it.
+ENV HODEI_DEPLOYMENT_COMMIT=${VCS_REF}
+
 RUN apt-get update -qq \
     && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \

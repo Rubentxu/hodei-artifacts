@@ -1,0 +1,32 @@
+# los gates focalizados y el fixture del frontend, en verde sobre HEAD (HSP-389)
+#
+# arbol ejecutado: b48ecc5d94b37720d3aa979e9625906ba2279615
+# fecha real de la corrida: 2026-12-06T00:20-00:21+01:00
+# rama: feat/hsp-389-rev04-conformance-receipts
+#
+# Lo que esta evidencia certifica y lo que no. Certifica que el arbol de
+# arriba esta formateado (fmt sin salida), pasa clippy del workspace entero
+# con -D warnings y all-targets, que la segmentacion de suites sigue siendo
+# exacta en las dos direcciones (ci_suites 11/11; NO se anadio ningun target
+# de test nuevo en este cambio: los tests nuevos viven en targets que ya
+# existian), que el contrato OpenAPI valida y el bundle esta en sincronia
+# (la API no cambio de forma: los tres estados ya estaban en el wire y este
+# cambio endurece el significado del verificado), y que el fixture del
+# frontend pasa entero en vitest (23 ficheros, 222 tests, incluido el mock
+# de conformance actualizado con la ruta del caso verificado). No certifica
+# la suite playwright del navegador ni ninguna corrida de pipeline completa:
+# verificacion proporcional, no gates globales.
+#
+# salida literal:
+
+$ cargo fmt --all -- --check
+(sin salida: el arbol esta formateado)
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 01s
+$ cargo test --test ci_suites
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+$ bash scripts/check-openapi.sh
+the OpenAPI contract validates clean and the bundle is in sync
+$ npm test  (en frontend/, vitest run)
+ Test Files  23 passed (23)
+      Tests  222 passed (222)

@@ -194,6 +194,7 @@ const CONFORMANCE: Record<string, ModeCapability['conformance']> = {
         modality: 'hosted',
         status: 'verified',
         client_version: 'maven 3.9.9',
+        route: '/repository/mvn-release/com/hodei/uat/lib',
       },
     ],
   },

@@ -1,0 +1,35 @@
+# el hueco del AC#1 de REV-04, reproducido en rojo sobre su propio arbol (HSP-389)
+#
+# arbol ejecutado: 924d7c96f7d656d105c92d316501627ccfe85d12
+# fecha real de la corrida: 2026-12-06T00:16+01:00 (re-ejecutada a proposito sobre ese arbol)
+# rama: feat/hsp-389-rev04-conformance-receipts (estado detached exacto del arbol de arriba)
+#
+# Lo que esta evidencia certifica y lo que no. Certifica que en el arbol
+# 924d7c9 el verificador devuelve Verified para un PASS de un caso nativo
+# (npm group, cliente npm) con client_version None y route None: ese era el
+# hueco que la revision REV-04 nombra, y el commit 924d7c9 trae SOLO el test
+# que lo reproduce (su mensaje declara que NO es la entrega). No certifica
+# el comportamiento corregido: ese vive en b4e121f y se mide en
+# hsp389-verifier-b48ecc5.txt. La corrida se re-ejecuto de verdad con
+# `git checkout --detach 924d7c9` antes de capturar, y la rama se restauro
+# despues; el arbol que se ejecuto es el que el header nombra.
+#
+# comando:
+#   git checkout --detach 924d7c9
+#   CARGO_TARGET_DIR=$PWD/target cargo test --test hsp142_capability_matrix \
+#     a_native_pass_without_client_identity_does_not_accredit_the_client
+#   git checkout feat/hsp-389-rev04-conformance-receipts
+#
+# salida literal:
+
+thread 'a_native_pass_without_client_identity_does_not_accredit_the_client' (2700414) panicked at tests/hsp142_capability_matrix.rs:1197:5:
+a native pass without the identity of the client does not accredit the client: Verified { commit: "b1", case: "hsp111_npm_cli::npm_installs_through_a_group_and_again_offline_from_the_cache", client_version: None, route: None }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_native_pass_without_client_identity_does_not_accredit_the_client
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `--test hsp142_capability_matrix`

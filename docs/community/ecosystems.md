@@ -57,6 +57,60 @@ expone en tiempo de ejecución en `GET /api/v1/capabilities`:
 - **Grupos**: campo `settings.group.members` con la lista ordenada de claves de
   repositorios miembro.
 
+### Soporte, disponibilidad configurada y evidencia observada (HSP-389)
+
+La respuesta de capacidades y la consola distinguen tres estados que nunca se
+tragan entre sí:
+
+1. **Soporte (lo que el código sirve):** la `accreditation` de la celda
+   (`native_client`, `protocol_only`, `not_supported`). Es la declaración del
+   registro y no cambia por lo que una corrida haya observado.
+2. **Disponibilidad configurada (lo que este despliegue declara):** la celda
+   `served` y su `unavailable_reason`. Depende del cableado del despliegue.
+3. **Evidencia observada (lo que un recibo acredita):** el bloque
+   `conformance` de cada celda servida, con el veredicto por caso, la versión
+   del cliente y la ruta ejercida. Solo existe cuando el despliegue declara su
+   build (`HODEI_DEPLOYMENT_COMMIT`) y lleva un informe de ejecución
+   (`HODEI_CONFORMANCE_REPORT`).
+
+La regla del verificador (REV-04) es estricta con el recibo de un caso
+**nativo** (uno que mueve un binario cliente real): un `PASS` solo acredita
+cliente cuando el recibo nombra al cliente declarado con una
+`client_version` compatible (`npm 10.8.1` nombra a `npm`; `pnpm` no) **y** la
+`route` que ejerció. Un `PASS` anónimo queda como soporte declarado y el
+motivo lo dice en el wire; no se muestra como verificación. Un `NOT_RUN`, un
+`FAIL` y el resultado del build de **otro** despliegue nunca verifican. Que
+no haya informe es un estado explícito («no verificado»), nunca un bloqueo
+universal: el arranque y el listado no dependen del informe. Y el sobre del
+informe se cruza con sus propias observaciones antes de que nada verifique:
+un informe cuyo sobre nombra un build y cuyas observaciones pertenecen a
+otro se contradice a sí mismo, y un informe contradictorio no verifica
+nada.
+
+**Límite de lo que el verificador valida (declarado, no prometido):** la
+`route` se exige **presente**, no «compatible» — el registro no lleva un
+vocabulario de rutas esperadas por caso, y validarlo exigiría una segunda
+tabla de verdades que derivaría. Las rutas no las inventa nadie: las
+escribe la suite real que corrió el caso, con la ruta que de verdad
+ejerció contra el despliegue de su build. Un recibo forjado con una ruta
+mentirosa exigiría acceso de build y el commit exacto del despliegue; con
+ese acceso, lo firmado del bundle es la última línea de defensa, no el
+verificador. En la misma frase, la versión del cliente la graba la suite
+desde una sonda del binario que corrió (`npm --version`); si la sonda
+falla, el recibo dice `npm unknown` en vez de callarse — el cliente es
+honesto, la versión no siempre.
+
+Los recibos de ejecución reales no se inventan: los produce la suite de
+cliente real (`tests/hsp111_npm_cli.rs` escribe un `ObservationReport` por
+caso en `target/uat/hsp111-npm-receipts/`, con la versión del `npm` que de
+verdad corrió y la ruta que ejerció) y el empaquetado de la imagen los
+distribuye como sidecars (`conformance-receipts/*.json`) hasheados y firmados
+con el resto del bundle. La imagen publica además su revisión completa como
+label OCI `org.opencontainers.image.revision` y como valor por defecto de
+`HODEI_DEPLOYMENT_COMMIT` (misma origen, un solo `ARG`). Un recibo de otro
+build viaja con su propio commit y no verifica nada para un despliegue de
+otro build, por construcción.
+
 ---
 
 ## 2. Recetas por ecosistema

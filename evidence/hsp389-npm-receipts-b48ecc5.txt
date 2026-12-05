@@ -1,0 +1,64 @@
+# el recibo del cliente real que acredita su caso, producido y no afirmado (HSP-389)
+#
+# arbol ejecutado: b48ecc5d94b37720d3aa979e9625906ba2279615
+# fecha real de la corrida: 2026-12-06T00:19+01:00
+# rama: feat/hsp-389-rev04-conformance-receipts
+#
+# Lo que esta evidencia certifica y lo que no. Certifica que la suite de
+# cliente real npm (hsp111_npm_cli) pasa entera (5/5) contra el binario real
+# y el alpha real de Dgraph, que los DOS casos que la matriz declara para npm
+# (hosted y group) escribieron su recibo en target/uat/hsp111-npm-receipts/
+# con el outcome, el build EXACTO del arbol que corrio (b48ecc5d...), la
+# version del cliente que de verdad ejecuto (npm 11.12.1 de esta maquina) y
+# la route que ejercio, y que cada caso acredito su propio recibo con el
+# verificador estricto (assert dentro del caso: el recibo verifica la celda
+# declarada). Es el caso positivo de acreditacion de cliente: producido por
+# una corrida real. No certifica el upstream publico real (el laboratorio
+# npm usa un upstream local de laboratorio; el limite lo nombra
+# docs/community/ecosystems.md) ni vincula este recibo con la imagen OCI
+# publicada de extremo a extremo: esa cadena completa queda sin acreditar en
+# este cambio (ver el informe de la tarea).
+#
+# entorno IT: HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19431
+# HODEI_GRAPH_IT_ADMIN=127.0.0.1:19430 HODEI_GRAPH_IT_USER=groot
+# HODEI_GRAPH_IT_PASSWORD=password HODEI_REQUIRE_IT=1, --test-threads=1
+#
+# salida literal:
+
+$ cargo test --test hsp111_npm_cli -- --test-threads=1
+running 5 tests
+test npm_fails_closed_when_direct_proxy_tarball_is_tampered ...
+test npm_installs_through_a_group_and_again_offline_from_the_cache ...
+test npm_installs_through_direct_proxy_and_its_cache_serves_when_upstream_is_blocked ...
+test npm_publishes_installs_tags_deprecates_and_cannot_unpublish ...
+test the_catalog_can_be_seeded ... ok
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 35.06s
+
+$ cat target/uat/hsp111-npm-receipts/*.json
+{
+  "commit": "b48ecc5d94b37720d3aa979e9625906ba2279615",
+  "observations": [
+    {
+      "suite": "hsp111_npm_cli",
+      "case": "npm_installs_through_a_group_and_again_offline_from_the_cache",
+      "outcome": "pass",
+      "commit": "b48ecc5d94b37720d3aa979e9625906ba2279615",
+      "client_version": "npm 11.12.1",
+      "route": "/npm/npm-all/left-pad"
+    }
+  ]
+}{
+  "commit": "b48ecc5d94b37720d3aa979e9625906ba2279615",
+  "observations": [
+    {
+      "suite": "hsp111_npm_cli",
+      "case": "npm_publishes_installs_tags_deprecates_and_cannot_unpublish",
+      "outcome": "pass",
+      "commit": "b48ecc5d94b37720d3aa979e9625906ba2279615",
+      "client_version": "npm 11.12.1",
+      "route": "/npm/npm-hosted/@acme/widget"
+    }
+  ]
+}
+$ git rev-parse HEAD
+b48ecc5d94b37720d3aa979e9625906ba2279615
