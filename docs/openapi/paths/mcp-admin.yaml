@@ -74,15 +74,24 @@ mcpServerVersion:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '401':
-        description: La petición no lleva credencial.
+        description: >
+          La petición no lleva credencial. La respuesta la da la **verja
+          administrativa**, antes de que corra ningún manejador, y por eso
+          es en **texto plano** y no en `application/problem+json`: la
+          verja no habla el dialecto del contrato.
         content:
-          application/problem+json:
-            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+          text/plain:
+            schema: { type: string }
       '403':
         description: >
-          El permiso no está concedido, o el namespace del descriptor no
+          Dos formas, porque dos capas las dan. La **verja administrativa**
+          (en texto plano) cuando Cedar no concede el permiso de la
+          superficie administrativa, y el **registro** (en
+          `application/problem+json`) cuando el namespace del descriptor no
           es el de la cuenta que publica.
         content:
+          text/plain:
+            schema: { type: string }
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '409':
@@ -98,11 +107,21 @@ mcpServerVersion:
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '500':
+        description: >
+          La autorización no se pudo pedir. La respuesta la da la **verja
+          administrativa**, en texto plano, y es la forma en que la
+          superficie dice que no puede decidir.
+        content:
+          text/plain:
+            schema: { type: string }
       '503':
         description: El catálogo o el almacén de contenido no están disponibles.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
     security:
       - BearerAuth: []
   get:
@@ -118,9 +137,10 @@ mcpServerVersion:
       que aloja este despliegue se nombran con el repositorio que los
       guarda y con su digest, y los que viven en otro sitio se dicen que
       viven en otro sitio. La versión `latest` es la que elige la regla del
-      upstream (dos versiones semánticas se comparan como semánticas, una
-      versión semántica gana siempre a una que no lo es, y dos que no lo
-      son se ordenan por la fecha de publicación).
+      upstream (dos versiones semánticas se comparan como semánticas y **los
+      metadatos de build no cuentan**, una versión semántica gana siempre a
+      una que no lo es, dos que no lo son se ordenan por la fecha de
+      publicación, y **en un empate gana la publicación más reciente**).
     parameters:
       - name: name
         in: path
@@ -160,10 +180,22 @@ mcpServerVersion:
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '422':
+        description: >
+          El veredicto sobre lo que el descriptor apunta no se puede dar:
+          un paquete que aloja este despliegue ya no está, o su digest no
+          es el que el descriptor declara. La resolución se **vuelve a
+          calcular** en cada lectura, así que lo que era verdad al
+          publicar puede dejar de serlo.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '503':
         description: El catálogo o el almacén de contenido no están disponibles.
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
     security:
       - BearerAuth: []

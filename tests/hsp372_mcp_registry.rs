@@ -21,7 +21,7 @@
 //! directory: the suite does not need the graph and does not take a
 //! cluster that another suite is using.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
@@ -425,18 +425,30 @@ impl CatalogWriter for MemoryCatalog {
         Err(CatalogError::missing("asset", asset_path))
     }
 
+    /// The deletion of an asset: its row and its reference to the blob.
+    ///
+    /// It is the operation that the raw surface uses to delete a file of a
+    /// repository, and the one that leaves the artifact without a row.
     async fn delete_asset(
         &self,
-        _principal_account: &str,
-        _repository: &str,
-        _asset_path: &str,
+        principal_account: &str,
+        repository: &str,
+        asset_path: &str,
         _actor: &str,
         _correlation_id: &str,
     ) -> Result<AssetDeletion, CatalogError> {
+        let mut guard = self.state.lock().expect("the catalog");
+        let key = (
+            principal_account.to_string(),
+            repository.to_string(),
+            asset_path.to_string(),
+        );
+        let removed = guard.assets.remove(&key).is_some();
+        guard.references.remove(&key);
         Ok(AssetDeletion {
-            removed: false,
+            removed,
             released: vec![],
-            versions_removed: 0,
+            versions_removed: usize::from(removed),
             settled: true,
             partial: false,
         })
@@ -738,6 +750,21 @@ fn cedar() -> Arc<dyn AuthorizerPort> {
     cedar_of(policy)
 }
 
+/// A policy that lets the account publish and denies it the reading of the
+/// registry.
+///
+/// El permiso de leer el registro (`DownloadAsset` sobre el repositorio
+/// `mcp-registry`) es el que decide el `403` de la superficie de lectura.
+fn cedar_without_reading() -> Arc<dyn AuthorizerPort> {
+    cedar_of(
+        r#"permit(
+        principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+        action in [Admin::Action::"AccessAdminApi", Artifacts::Action::"CreateRepository"],
+        resource
+    );"#,
+    )
+}
+
 /// The authorizer of a policy.
 fn cedar_of(policy: &str) -> Arc<dyn AuthorizerPort> {
     Arc::new(hodei_artifacts_api::authorization::SharedAuthorizer::new(
@@ -773,6 +800,28 @@ fn app_with(
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = true;
     config.security.raw_api_enabled = true;
+    config.public_url.public_base_url = Some(PUBLIC_BASE_URL.to_string());
+    build_router(state, &config)
+}
+
+/// The application of the test **without a catalog**: the surface cannot
+/// read it, and it says so with un `503`.
+fn the_app_without_a_catalog() -> axum::Router {
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let store =
+        Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store of the test"));
+    let root =
+        CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+    let state = AppState::from_composition_root("test".to_string(), root)
+        .with_authorization(cedar())
+        .with_authenticator(Arc::new(TestAuthenticator))
+        .with_content_store(store)
+        .with_public_url(
+            hodei_artifacts_api::public_url::PublicUrl::of(Some(PUBLIC_BASE_URL), &[])
+                .expect("the public address of the test"),
+        );
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
     config.public_url.public_base_url = Some(PUBLIC_BASE_URL.to_string());
     build_router(state, &config)
 }
@@ -1700,6 +1749,64 @@ async fn a_semantic_version_is_the_latest_even_when_a_plain_one_is_more_recent()
         latest, "1.0.0",
         "the semantic version is the latest, even when the other one is more recent"
     );
+}
+
+/// Two versions that differ only in the build metadata are the same
+/// version, and the tie goes to the most recent publication.
+///
+/// The upstream compares with `golang.org/x/mod/semver`, whose `Compare`
+/// does not look at the build metadata: `1.0.0+build.7` and `1.0.0` have
+/// the same precedence. The schema of the upstream puts no pattern on the
+/// version, so a version with a build is admissible and reaches the
+/// registry.
+#[tokio::test]
+async fn two_versions_that_differ_only_in_the_build_are_the_same_version() {
+    let (app, _catalog, _dir) = the_app();
+    // The version with the build is published FIRST: the precedence is a
+    // tie, and the tie goes to the most recent publication.
+    publish(app.clone(), "acme/weather", "1.0.0+build.7").await;
+    publish(app.clone(), "acme/weather", "1.0.0").await;
+
+    let (latest, _, one_mark) = the_latest_of_three_points(app.clone()).await;
+    assert_eq!(
+        latest, "1.0.0",
+        "the build metadata does not count, and the most recent publication wins the tie"
+    );
+    assert!(one_mark, "there is one and only one marked version");
+}
+
+/// The same tie, with the other order of publication: the most recent
+/// publication wins the tie, and it is the one with the build.
+#[tokio::test]
+async fn two_versions_that_differ_only_in_the_build_are_the_same_version_the_other_way_round() {
+    let (app, _catalog, _dir) = the_app();
+    publish(app.clone(), "acme/weather", "1.0.0").await;
+    publish(app.clone(), "acme/weather", "1.0.0+build.7").await;
+
+    let (latest, _, one_mark) = the_latest_of_three_points(app.clone()).await;
+    assert_eq!(
+        latest, "1.0.0+build.7",
+        "the build metadata does not count, and the most recent publication wins the tie"
+    );
+    assert!(one_mark, "there is one and only one marked version");
+}
+
+/// Two versions that differ only in the `v` prefix are the same version.
+///
+/// The upstream accepts the prefix and compares the version without it,
+/// so the tie goes to the most recent publication.
+#[tokio::test]
+async fn two_versions_that_differ_only_in_the_prefix_are_the_same_version() {
+    let (app, _catalog, _dir) = the_app();
+    publish(app.clone(), "acme/weather", "1.0.0").await;
+    publish(app.clone(), "acme/weather", "v1.0.0").await;
+
+    let (latest, _, one_mark) = the_latest_of_three_points(app.clone()).await;
+    assert_eq!(
+        latest, "v1.0.0",
+        "the prefix does not change the precedence, and the most recent publication wins the tie"
+    );
+    assert!(one_mark, "there is one and only one marked version");
 }
 
 /// A server that does not exist is a 404, as in the upstream.
@@ -2976,6 +3083,116 @@ async fn a_consumer_discovers_a_server_and_obtains_its_package() {
     assert_eq!(found, package["fileSha256"].as_str().expect("the digest"));
 }
 
+/// A resolution that cannot be computed is a `422`.
+///
+/// The resolution is **recalculated on every read**, so what was true at
+/// publication time may stop being true: the artifact that hosts the
+/// package of the descriptor goes away, and the read answers `422`.
+///
+/// The piece that goes away is removed with the same operation of the
+/// catalog that the raw surface uses (`delete_asset`): the raw surface
+/// only deletes from *raw* and *maven2* repositories, and the *npm*
+/// package that this deployment hosts cannot be deleted with it (the
+/// *npm* surface refuses the *unpublish*). The operation is the same one,
+/// and what is checked here is the answer of the read.
+#[tokio::test]
+async fn a_resolution_that_cannot_be_computed_is_unprocessable() {
+    let (app, catalog, dir) = the_app();
+    catalog.add_repository(ACCOUNT, "npm-packages", RepositoryFormat::Npm);
+    let digest = ContentDigest::sha256(the_tarball_digest());
+    let store = FileBlobStore::new(dir.path().join("cas")).expect("the store");
+    store
+        .put(&the_tarball())
+        .await
+        .expect("the tarball is stored");
+    catalog
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: "npm-packages".to_string(),
+                asset_path: "weather-mcp/-/weather-mcp-1.0.0.tgz".to_string(),
+                coordinates: PackageCoordinates {
+                    package_name: "weather-mcp".to_string(),
+                    package_version: "1.0.0".to_string(),
+                },
+                digest: digest.clone(),
+                size_bytes: the_tarball().len() as u64,
+                tags: Vec::new(),
+                actor: "alice".to_string(),
+                correlation_id: "test".to_string(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("the package is published");
+
+    let mut descriptor = the_descriptor("acme/weather", "1.0.0");
+    descriptor["packages"] = json!([{
+        "registryType": "npm",
+        "registryBaseUrl": format!("{PUBLIC_BASE_URL}/npm/npm-packages"),
+        "identifier": "weather-mcp",
+        "version": "1.0.0",
+        "fileSha256": the_tarball_digest(),
+        "transport": { "type": "stdio" }
+    }]);
+    let published = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &the_publication_path("acme/weather", "1.0.0"),
+            Some("alice"),
+            Some(descriptor),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(published.status(), StatusCode::CREATED);
+
+    // The artifact goes away.
+    let deletion = catalog
+        .delete_asset(
+            ACCOUNT,
+            "npm-packages",
+            "weather-mcp/-/weather-mcp-1.0.0.tgz",
+            "alice",
+            "test",
+        )
+        .await
+        .expect("the artifact is deleted");
+    assert!(deletion.removed, "the artifact is really gone");
+
+    // And the read of the resolution says that it cannot be computed.
+    let read = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/mcp/servers/acme%2Fweather/versions/1.0.0",
+            Some("alice"),
+            None,
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(read.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        read.headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/problem+json"),
+        "the refusal is a problem, as the rest of the surface"
+    );
+    let body = the_body(read).await;
+    assert_eq!(body["status"], 422, "{body}");
+    assert_eq!(body["title"], "Unprocessable Entity", "{body}");
+    assert!(
+        body["detail"]
+            .as_str()
+            .expect("the detail of the refusal")
+            .contains("does not exist in this deployment"),
+        "the refusal says what is not there: {body}"
+    );
+}
+
 #[tokio::test]
 async fn pypi_resolution_uses_index_version_digest_repository_and_permissions() {
     let (app, catalog, dir) = the_app();
@@ -3863,4 +4080,718 @@ fn the_namespace_of_the_account_is_the_one_of_the_account() {
         mcp::namespace_of_account(OTHER),
         "two accounts do not share a namespace"
     );
+}
+
+// ---------------------------------------------------------------------------
+// The declared contract and the answers that the code serves
+// ---------------------------------------------------------------------------
+
+/// The media type of a content type, without its parameters.
+///
+/// The contract names the media type (`text/plain`) and the code sends the
+/// content type with its parameters (`text/plain; charset=utf-8`): the two
+/// are compared without the parameters.
+fn the_media_type(content_type: &str) -> &str {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or(content_type)
+        .trim()
+}
+
+/// The answers that the contract declares, by operation.
+///
+/// The two files of la superficie MCP are the sources: `mcp.yaml` (la
+/// lectura del dialecto) and `mcp-admin.yaml` (la publicación y la
+/// resolución). Lo que se lee es lo que el OpenAPI declara: qué estados
+/// declara cada operación y con qué tipo de contenido.
+fn the_declared_answers() -> BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> {
+    let mut declared: BTreeMap<String, BTreeMap<u16, BTreeSet<String>>> = BTreeMap::new();
+    for file in [
+        "docs/openapi/paths/mcp.yaml",
+        "docs/openapi/paths/mcp-admin.yaml",
+    ] {
+        let text = std::fs::read_to_string(file).unwrap_or_else(|error| {
+            panic!("the contract {file} is readable: {error}");
+        });
+        let document: serde_yaml::Value = serde_yaml::from_str(&text).unwrap_or_else(|error| {
+            panic!("the contract {file} is yaml: {error}");
+        });
+        let serde_yaml::Value::Mapping(paths) = document else {
+            panic!("the contract {file} is a mapping of paths");
+        };
+        for (_, item) in paths {
+            let serde_yaml::Value::Mapping(item) = item else {
+                continue;
+            };
+            for (method, operation) in item {
+                let method = method.as_str().unwrap_or_default();
+                if !matches!(method, "get" | "put" | "post" | "delete" | "patch") {
+                    continue;
+                }
+                let serde_yaml::Value::Mapping(operation) = operation else {
+                    continue;
+                };
+                let mut operation_id = String::new();
+                let mut answers: BTreeMap<u16, BTreeSet<String>> = BTreeMap::new();
+                for (key, value) in operation {
+                    match key.as_str() {
+                        Some("operationId") => {
+                            operation_id = value.as_str().unwrap_or_default().to_string();
+                        }
+                        Some("responses") => {
+                            let serde_yaml::Value::Mapping(responses) = value else {
+                                continue;
+                            };
+                            for (status, response) in responses {
+                                let Some(status) = status
+                                    .as_str()
+                                    .and_then(|status| status.parse::<u16>().ok())
+                                else {
+                                    continue;
+                                };
+                                let mut media = BTreeSet::new();
+                                if let serde_yaml::Value::Mapping(response) = response {
+                                    for (key, value) in response {
+                                        if key.as_str() != Some("content") {
+                                            continue;
+                                        }
+                                        let serde_yaml::Value::Mapping(content) = value else {
+                                            continue;
+                                        };
+                                        for (media_type, _) in content {
+                                            if let Some(media_type) = media_type.as_str() {
+                                                media.insert(media_type.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                                answers.insert(status, media);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !operation_id.is_empty() {
+                    declared.insert(operation_id, answers);
+                }
+            }
+        }
+    }
+    declared
+}
+
+/// The status and the type of content of an answer.
+async fn the_answer(app: axum::Router, request: Request<Body>) -> (StatusCode, String) {
+    let response = app.oneshot(request).await.expect("the response");
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    (status, content_type)
+}
+
+/// A request whose body is not a document.
+fn a_request_with_a_body_that_is_not_a_document(
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+) -> Request<Body> {
+    let mut builder = Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    builder
+        .header("content-type", "application/json")
+        .body(Body::from("this is not a document"))
+        .expect("a request")
+}
+
+/// The answer that the code really serves for a case of the list of failure
+/// modes.
+///
+/// Every case is **provoked**: the request that lo provoca de verdad se
+/// manda al servicio, y lo que se mira es el estado y el tipo de
+/// contenido de la respuesta. La lista de los modos de fallo vive al lado
+/// del manejador (`hodei_artifacts_api::handlers::mcp::THE_FAILURE_MODES`),
+/// y esta función es la parte que sabe provocarlos.
+async fn the_served_answer(key: &str) -> (StatusCode, String) {
+    match key {
+        // -- La publicación ---------------------------------------------------
+        "publish_no_credential" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    None,
+                    Some(the_descriptor("acme/weather", "1.0.0")),
+                ),
+            )
+            .await
+        }
+        "publish_permission_denied" => {
+            let (app, _catalog, _dir) = the_app();
+            // `bob` no tiene el permiso de la superficie administrativa.
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("bob"),
+                    Some(the_descriptor("acme/weather", "1.0.0")),
+                ),
+            )
+            .await
+        }
+        "publish_bad_name" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("not-a-server", "1.0.0"),
+                    Some("alice"),
+                    Some(the_descriptor("acme/weather", "1.0.0")),
+                ),
+            )
+            .await
+        }
+        "publish_bad_version" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "^1.0.0"),
+                    Some("alice"),
+                    Some(the_descriptor("acme/weather", "1.0.0")),
+                ),
+            )
+            .await
+        }
+        "publish_body_is_not_a_document" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                a_request_with_a_body_that_is_not_a_document(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("alice"),
+                ),
+            )
+            .await
+        }
+        "publish_name_mismatch" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("alice"),
+                    Some(the_descriptor("acme/other", "1.0.0")),
+                ),
+            )
+            .await
+        }
+        "publish_version_mismatch" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("alice"),
+                    Some(the_descriptor("acme/weather", "2.0.0")),
+                ),
+            )
+            .await
+        }
+        "publish_foreign_namespace" => {
+            let (app, _catalog, _dir) = the_app();
+            // `upper` es de otra cuenta: su namespace no es el del camino.
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("upper"),
+                    Some(the_descriptor("acme/weather", "1.0.0")),
+                ),
+            )
+            .await
+        }
+        "publish_outside_the_profile" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("alice"),
+                    Some(a_document_with_a_property_outside_the_profile()),
+                ),
+            )
+            .await
+        }
+        "publish_conflict" => {
+            let (app, _catalog, _dir) = the_app();
+            publish(app.clone(), "acme/weather", "1.0.0").await;
+            let mut changed = the_descriptor("acme/weather", "1.0.0");
+            changed["websiteUrl"] = json!("https://weather.example.com");
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("alice"),
+                    Some(changed),
+                ),
+            )
+            .await
+        }
+        "publish_package_not_here" => {
+            let (app, catalog, _dir) = the_app();
+            catalog.add_repository(ACCOUNT, "npm-packages", RepositoryFormat::Npm);
+            let mut descriptor = the_descriptor("acme/weather", "1.0.0");
+            descriptor["packages"] = json!([{
+                "registryType": "npm",
+                "registryBaseUrl": format!("{PUBLIC_BASE_URL}/npm/npm-packages"),
+                "identifier": "weather-mcp",
+                "version": "1.0.0",
+                "fileSha256": the_tarball_digest(),
+                "transport": { "type": "stdio" }
+            }]);
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("alice"),
+                    Some(descriptor),
+                ),
+            )
+            .await
+        }
+        "publish_catalog_unavailable" => {
+            let app = the_app_without_a_catalog();
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("alice"),
+                    Some(the_descriptor("acme/weather", "1.0.0")),
+                ),
+            )
+            .await
+        }
+        // -- La resolución ----------------------------------------------------
+        "describe_no_credential" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/servers/acme%2Fweather/versions/1.0.0",
+                    None,
+                    None,
+                ),
+            )
+            .await
+        }
+        "describe_permission_denied" => {
+            let (app, _catalog, _dir) = the_app_with(cedar_without_reading());
+            publish(app.clone(), "acme/weather", "1.0.0").await;
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/servers/acme%2Fweather/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "describe_bad_name" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/servers/not-a-server/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "describe_not_found" => {
+            let (app, _catalog, _dir) = the_app();
+            publish(app.clone(), "acme/weather", "1.0.0").await;
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/servers/acme%2Fweather/versions/9.9.9",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "describe_package_not_here" => {
+            let (app, catalog, dir) = the_app();
+            catalog.add_repository(ACCOUNT, "npm-packages", RepositoryFormat::Npm);
+            let digest = ContentDigest::sha256(the_tarball_digest());
+            let store = FileBlobStore::new(dir.path().join("cas")).expect("the store");
+            store
+                .put(&the_tarball())
+                .await
+                .expect("the tarball is stored");
+            catalog
+                .publish(
+                    ACCOUNT,
+                    Publication {
+                        repository: "npm-packages".to_string(),
+                        asset_path: "weather-mcp/-/weather-mcp-1.0.0.tgz".to_string(),
+                        coordinates: PackageCoordinates {
+                            package_name: "weather-mcp".to_string(),
+                            package_version: "1.0.0".to_string(),
+                        },
+                        digest: digest.clone(),
+                        size_bytes: the_tarball().len() as u64,
+                        tags: Vec::new(),
+                        actor: "alice".to_string(),
+                        correlation_id: "test".to_string(),
+                        overwrite: false,
+                        precondition: None,
+                        subject: None,
+                    },
+                )
+                .await
+                .expect("the package is published");
+            let mut descriptor = the_descriptor("acme/weather", "1.0.0");
+            descriptor["packages"] = json!([{
+                "registryType": "npm",
+                "registryBaseUrl": format!("{PUBLIC_BASE_URL}/npm/npm-packages"),
+                "identifier": "weather-mcp",
+                "version": "1.0.0",
+                "fileSha256": the_tarball_digest(),
+                "transport": { "type": "stdio" }
+            }]);
+            let published = app
+                .clone()
+                .oneshot(request(
+                    "PUT",
+                    &the_publication_path("acme/weather", "1.0.0"),
+                    Some("alice"),
+                    Some(descriptor),
+                ))
+                .await
+                .expect("the response");
+            assert_eq!(published.status(), StatusCode::CREATED);
+            // The artifact goes away: the resolution is recalculated on
+            // every read, and what was true at publication time may stop
+            // being true.
+            catalog
+                .delete_asset(
+                    ACCOUNT,
+                    "npm-packages",
+                    "weather-mcp/-/weather-mcp-1.0.0.tgz",
+                    "alice",
+                    "test",
+                )
+                .await
+                .expect("the artifact is deleted");
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/servers/acme%2Fweather/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "describe_catalog_unavailable" => {
+            let app = the_app_without_a_catalog();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/servers/acme%2Fweather/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        // -- El listado -------------------------------------------------------
+        "list_no_credential" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(app, request("GET", "/v0.1/servers", None, None)).await
+        }
+        "list_permission_denied" => {
+            let (app, _catalog, _dir) = the_app_with(cedar_without_reading());
+            publish(app.clone(), "acme/weather", "1.0.0").await;
+            the_answer(app, request("GET", "/v0.1/servers", Some("alice"), None)).await
+        }
+        "list_bad_filter" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request("GET", "/v0.1/servers?limit=0", Some("alice"), None),
+            )
+            .await
+        }
+        "list_short_search" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request("GET", "/v0.1/servers?search=ab", Some("alice"), None),
+            )
+            .await
+        }
+        "list_catalog_unavailable" => {
+            let app = the_app_without_a_catalog();
+            the_answer(app, request("GET", "/v0.1/servers", Some("alice"), None)).await
+        }
+        // -- Las versiones ----------------------------------------------------
+        "versions_no_credential" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request("GET", "/v0.1/servers/acme%2Fweather/versions", None, None),
+            )
+            .await
+        }
+        "versions_permission_denied" => {
+            let (app, _catalog, _dir) = the_app_with(cedar_without_reading());
+            publish(app.clone(), "acme/weather", "1.0.0").await;
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/acme%2Fweather/versions",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "versions_bad_name" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/not-a-server/versions",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "versions_not_found" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/acme%2Fnothing/versions",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "versions_catalog_unavailable" => {
+            let app = the_app_without_a_catalog();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/acme%2Fweather/versions",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        // -- Una versión ------------------------------------------------------
+        "version_no_credential" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/acme%2Fweather/versions/1.0.0",
+                    None,
+                    None,
+                ),
+            )
+            .await
+        }
+        "version_permission_denied" => {
+            let (app, _catalog, _dir) = the_app_with(cedar_without_reading());
+            publish(app.clone(), "acme/weather", "1.0.0").await;
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/acme%2Fweather/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "version_bad_name" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/not-a-server/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "version_not_found" => {
+            let (app, _catalog, _dir) = the_app();
+            publish(app.clone(), "acme/weather", "1.0.0").await;
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/acme%2Fweather/versions/9.9.9",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "version_catalog_unavailable" => {
+            let app = the_app_without_a_catalog();
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/v0.1/servers/acme%2Fweather/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        // -- La validación ----------------------------------------------------
+        "validate_no_credential" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                request(
+                    "POST",
+                    "/v0.1/validate",
+                    None,
+                    Some(the_descriptor("acme/weather", "1.0.0")),
+                ),
+            )
+            .await
+        }
+        "validate_body_is_not_a_document" => {
+            let (app, _catalog, _dir) = the_app();
+            the_answer(
+                app,
+                a_request_with_a_body_that_is_not_a_document(
+                    "POST",
+                    "/v0.1/validate",
+                    Some("alice"),
+                ),
+            )
+            .await
+        }
+        other => panic!("the failure mode {other} is not provoked by this check"),
+    }
+}
+
+/// The declared contract declares every failure that the code can serve.
+///
+/// **The limit of this check**: it is about the **superficie MCP**, no
+/// about el servicio entero, and it is about the **fidelidad del contrato
+/// declarado**: qué estados declara cada operación y con qué forma. No es
+/// un gate global, y no dice nada de las demás superficies.
+///
+/// La lista de los modos de fallo es la que vive al lado del manejador
+/// (`THE_FAILURE_MODES`): es exhaustiva para los modos de fallo de las
+/// operaciones que nombra, y un modo de fallo nuevo tiene que añadirse a
+/// esa lista. La comprobación ata las dos mitades: lo que el código
+/// sirve y lo que el contrato declara.
+///
+/// El transporte del servicio (el tiempo máximo de la petición, el
+/// preflight de CORS) no es un modo de fallo de estas operaciones, y por
+/// eso no está en la lista.
+#[tokio::test]
+async fn the_declared_contract_declares_every_failure_that_the_code_serves() {
+    let declared = the_declared_answers();
+    for mode in hodei_artifacts_api::handlers::mcp::THE_FAILURE_MODES {
+        let responses = declared.get(mode.operation).unwrap_or_else(|| {
+            panic!(
+                "the operation {} is not declared in the contract",
+                mode.operation
+            )
+        });
+        let media = responses.get(&mode.status).unwrap_or_else(|| {
+            panic!(
+                "the operation {} does not declare the {}: the code serves it ({})",
+                mode.operation, mode.status, mode.case
+            )
+        });
+        assert!(
+            media.contains(the_media_type(mode.content_type)),
+            "the operation {} declares the {} with {media:?}, and the code serves it as {} ({})",
+            mode.operation,
+            mode.status,
+            mode.content_type,
+            mode.case
+        );
+    }
+}
+
+/// The code serves the failures that the list declares, and the contract
+/// declares them with that shape.
+///
+/// Cada caso de la lista se **provoca de verdad**: se manda la petición
+/// que lo provoca y se mira el estado y el tipo de contenido de la
+/// respuesta. Lo que se compara con el contrato es lo mismo: el estado y
+/// el tipo de contenido que el código sirve.
+#[tokio::test]
+async fn the_code_serves_the_failures_that_the_list_declares() {
+    for mode in hodei_artifacts_api::handlers::mcp::THE_FAILURE_MODES {
+        if !mode.exercisable {
+            continue;
+        }
+        let (status, content_type) = the_served_answer(mode.key).await;
+        assert_eq!(
+            status.as_u16(),
+            mode.status,
+            "{}: the code serves another status",
+            mode.case
+        );
+        assert_eq!(
+            the_media_type(&content_type),
+            the_media_type(mode.content_type),
+            "{}: the code serves another type of content",
+            mode.case
+        );
+    }
 }

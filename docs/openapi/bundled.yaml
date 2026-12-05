@@ -1500,12 +1500,28 @@ paths:
               schema:
                 $ref: '#/components/schemas/McpProblem'
         '401':
-          $ref: '#/components/responses/Unauthorized'
+          description: La petición no lleva credencial.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
         '403':
-          $ref: '#/components/responses/Forbidden'
+          description: El permiso de leer el registro de la cuenta no está concedido.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
         '422':
           description: |
             La búsqueda es demasiado corta: el upstream también rechaza con un `422` una búsqueda de menos de tres caracteres, antes de mirar nada.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '503':
+          description: El catálogo o el almacén de contenido no están disponibles.
           content:
             application/problem+json:
               schema:
@@ -1519,7 +1535,7 @@ paths:
       operationId: mcpListServerVersions
       summary: Las versiones de un servidor
       description: |
-        Las versiones publicadas del servidor, de la más reciente a la más antigua. La versión `latest` de una respuesta de detalle es la que elige la regla del upstream (dos versiones semánticas se comparan como semánticas, una versión semántica gana siempre a una que no lo es, y dos que no lo son se ordenan por la fecha de publicación), y puede no ser la primera de la lista.
+        Las versiones publicadas del servidor, de la más reciente a la más antigua. La versión `latest` de una respuesta de detalle es la que elige la regla del upstream (dos versiones semánticas se comparan como semánticas y **los metadatos de build no cuentan**, una versión semántica gana siempre a una que no lo es, dos que no lo son se ordenan por la fecha de publicación, y **en un empate gana la publicación más reciente**), y puede no ser la primera de la lista.
       parameters:
         - name: serverName
           in: path
@@ -1536,14 +1552,34 @@ paths:
               schema:
                 $ref: '#/components/schemas/McpServerList'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: El nombre del camino no es un nombre de servidor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
         '401':
-          $ref: '#/components/responses/Unauthorized'
+          description: La petición no lleva credencial.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
         '403':
-          $ref: '#/components/responses/Forbidden'
+          description: El permiso de leer el registro de la cuenta no está concedido.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
         '404':
           description: |
             El servidor no existe. El upstream responde lo mismo con `404 "Server not found"`, para que un cliente del contrato distinga "no existe" de "no tiene versiones".
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
+        '503':
+          description: El catálogo o el almacén de contenido no están disponibles.
           content:
             application/problem+json:
               schema:
@@ -1557,7 +1593,7 @@ paths:
       operationId: mcpGetServerVersion
       summary: Una versión de un servidor
       description: |
-        El descriptor de una versión del servidor. La versión `latest` es la que elige la regla del upstream: dos versiones semánticas se comparan como semánticas, una versión semántica gana siempre a una que no lo es, y dos que no lo son se ordenan por la fecha de publicación.
+        El descriptor de una versión del servidor. La versión `latest` es la que elige la regla del upstream: dos versiones semánticas se comparan como semánticas y **los metadatos de build no cuentan**, una versión semántica gana siempre a una que no lo es, dos que no lo son se ordenan por la fecha de publicación, y **en un empate gana la publicación más reciente**.
       parameters:
         - name: serverName
           in: path
@@ -1581,14 +1617,34 @@ paths:
               schema:
                 $ref: '#/components/schemas/McpServerDetail'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: El nombre del camino no es un nombre de servidor.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
         '401':
-          $ref: '#/components/responses/Unauthorized'
+          description: La petición no lleva credencial.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
         '403':
-          $ref: '#/components/responses/Forbidden'
+          description: El permiso de leer el registro de la cuenta no está concedido.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
         '404':
           description: |
             El servidor o la versión no existen. El upstream responde las dos cosas con `404 "Server not found"`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
+        '503':
+          description: El catálogo o el almacén de contenido no están disponibles.
           content:
             application/problem+json:
               schema:
@@ -1618,9 +1674,25 @@ paths:
               schema:
                 $ref: '#/components/schemas/McpValidationResult'
         '400':
-          $ref: '#/components/responses/BadRequest'
+          description: El cuerpo de la validación no es un documento JSON.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
         '401':
-          $ref: '#/components/responses/Unauthorized'
+          description: La petición no lleva credencial.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
+        '503':
+          description: El autenticador no está disponible.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
       security:
         - BearerAuth: []
   /api/v1/mcp/servers/{name}/versions/{version}:
@@ -1670,18 +1742,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/McpProblem'
         '401':
-          description: La petición no lleva credencial.
+          description: |
+            La petición no lleva credencial. La respuesta la da la **verja administrativa**, antes de que corra ningún manejador, y por eso es en **texto plano** y no en `application/problem+json`: la verja no habla el dialecto del contrato.
           content:
-            application/problem+json:
+            text/plain:
               schema:
-                $ref: '#/components/schemas/McpProblem'
+                type: string
         '403':
           description: |
-            El permiso no está concedido, o el namespace del descriptor no es el de la cuenta que publica.
+            Dos formas, porque dos capas las dan. La **verja administrativa** (en texto plano) cuando Cedar no concede el permiso de la superficie administrativa, y el **registro** (en `application/problem+json`) cuando el namespace del descriptor no es el de la cuenta que publica.
           content:
+            text/plain:
+              schema:
+                type: string
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/McpProblem'
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
         '409':
           description: Esa versión ya está publicada con otro documento.
           content:
@@ -1695,6 +1773,13 @@ paths:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/McpProblem'
+        '500':
+          description: |
+            La autorización no se pudo pedir. La respuesta la da la **verja administrativa**, en texto plano, y es la forma en que la superficie dice que no puede decidir.
+          content:
+            text/plain:
+              schema:
+                type: string
         '503':
           description: El catálogo o el almacén de contenido no están disponibles.
           content:
@@ -1710,7 +1795,7 @@ paths:
       summary: La resolución de un descriptor MCP
       description: |
         La vista de Hodei de un descriptor: el documento que compone el registro, el digest que tiene y **el veredicto del registro sobre lo que el descriptor apunta**.
-        Es la respuesta que dice **dónde** están de verdad los paquetes: los que aloja este despliegue se nombran con el repositorio que los guarda y con su digest, y los que viven en otro sitio se dicen que viven en otro sitio. La versión `latest` es la que elige la regla del upstream (dos versiones semánticas se comparan como semánticas, una versión semántica gana siempre a una que no lo es, y dos que no lo son se ordenan por la fecha de publicación).
+        Es la respuesta que dice **dónde** están de verdad los paquetes: los que aloja este despliegue se nombran con el repositorio que los guarda y con su digest, y los que viven en otro sitio se dicen que viven en otro sitio. La versión `latest` es la que elige la regla del upstream (dos versiones semánticas se comparan como semánticas y **los metadatos de build no cuentan**, una versión semántica gana siempre a una que no lo es, dos que no lo son se ordenan por la fecha de publicación, y **en un empate gana la publicación más reciente**).
       parameters:
         - name: name
           in: path
@@ -1753,6 +1838,15 @@ paths:
                 $ref: '#/components/schemas/McpProblem'
         '404':
           description: No hay ningún descriptor con ese nombre y esa versión.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
+        '422':
+          description: |
+            El veredicto sobre lo que el descriptor apunta no se puede dar: un paquete que aloja este despliegue ya no está, o su digest no es el que el descriptor declara. La resolución se **vuelve a calcular** en cada lectura, así que lo que era verdad al publicar puede dejar de serlo.
           content:
             application/problem+json:
               schema:

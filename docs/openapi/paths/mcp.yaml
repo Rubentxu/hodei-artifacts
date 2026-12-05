@@ -17,6 +17,14 @@
 # - el perfil de publicación es **cerrado**: lo que se publica es lo que
 #   compone el registro, y no se aceptan las propiedades del contrato
 #   que son texto libre del publicador.
+#
+# Los fallos de esta superficie se declaran **aquí**, con su forma, y no
+# con la referencia compartida de `components/responses.yaml`: el registro
+# habla el dialecto del contrato y contesta con un **problem** de RFC 9457
+# (`application/problem+json`), mientras que la respuesta compartida
+# describe la forma `{"error": ..., "message": ...}` de las demás
+# superficies del servicio. La comprobación de la tarea
+# (`tests/hsp372_mcp_registry.rs`) ata lo declarado con lo servido.
 mcpPing:
   get:
     tags: [mcp]
@@ -118,8 +126,16 @@ mcpServers:
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
-      '401': { $ref: '../components/responses.yaml#/Unauthorized' }
-      '403': { $ref: '../components/responses.yaml#/Forbidden' }
+      '401':
+        description: La petición no lleva credencial.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '403':
+        description: El permiso de leer el registro de la cuenta no está concedido.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '422':
         description: >
           La búsqueda es demasiado corta: el upstream también rechaza con
@@ -128,6 +144,13 @@ mcpServers:
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '503':
+        description: El catálogo o el almacén de contenido no están disponibles.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
     security:
       - BearerAuth: []
 mcpServerVersions:
@@ -139,9 +162,10 @@ mcpServerVersions:
       Las versiones publicadas del servidor, de la más reciente a la más
       antigua. La versión `latest` de una respuesta de detalle es la que
       elige la regla del upstream (dos versiones semánticas se comparan
-      como semánticas, una versión semántica gana siempre a una que no lo
-      es, y dos que no lo son se ordenan por la fecha de publicación), y
-      puede no ser la primera de la lista.
+      como semánticas y **los metadatos de build no cuentan**, una versión
+      semántica gana siempre a una que no lo es, dos que no lo son se
+      ordenan por la fecha de publicación, y **en un empate gana la
+      publicación más reciente**), y puede no ser la primera de la lista.
     parameters:
       - name: serverName
         in: path
@@ -155,9 +179,21 @@ mcpServerVersions:
         content:
           application/json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpServerList' }
-      '400': { $ref: '../components/responses.yaml#/BadRequest' }
-      '401': { $ref: '../components/responses.yaml#/Unauthorized' }
-      '403': { $ref: '../components/responses.yaml#/Forbidden' }
+      '400':
+        description: El nombre del camino no es un nombre de servidor.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '401':
+        description: La petición no lleva credencial.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '403':
+        description: El permiso de leer el registro de la cuenta no está concedido.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '404':
         description: >
           El servidor no existe. El upstream responde lo mismo con
@@ -166,6 +202,13 @@ mcpServerVersions:
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '503':
+        description: El catálogo o el almacén de contenido no están disponibles.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
     security:
       - BearerAuth: []
 mcpServerVersion:
@@ -176,9 +219,10 @@ mcpServerVersion:
     description: >
       El descriptor de una versión del servidor. La versión `latest` es la
       que elige la regla del upstream: dos versiones semánticas se
-      comparan como semánticas, una versión semántica gana siempre a una
-      que no lo es, y dos que no lo son se ordenan por la fecha de
-      publicación.
+      comparan como semánticas y **los metadatos de build no cuentan**,
+      una versión semántica gana siempre a una que no lo es, dos que no lo
+      son se ordenan por la fecha de publicación, y **en un empate gana la
+      publicación más reciente**.
     parameters:
       - name: serverName
         in: path
@@ -198,9 +242,21 @@ mcpServerVersion:
         content:
           application/json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpServerDetail' }
-      '400': { $ref: '../components/responses.yaml#/BadRequest' }
-      '401': { $ref: '../components/responses.yaml#/Unauthorized' }
-      '403': { $ref: '../components/responses.yaml#/Forbidden' }
+      '400':
+        description: El nombre del camino no es un nombre de servidor.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '401':
+        description: La petición no lleva credencial.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '403':
+        description: El permiso de leer el registro de la cuenta no está concedido.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
       '404':
         description: >
           El servidor o la versión no existen. El upstream responde las dos
@@ -208,6 +264,13 @@ mcpServerVersion:
         content:
           application/problem+json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '503':
+        description: El catálogo o el almacén de contenido no están disponibles.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
     security:
       - BearerAuth: []
 mcpValidate:
@@ -236,7 +299,22 @@ mcpValidate:
         content:
           application/json:
             schema: { $ref: '../components/schemas/mcp.yaml#/McpValidationResult' }
-      '400': { $ref: '../components/responses.yaml#/BadRequest' }
-      '401': { $ref: '../components/responses.yaml#/Unauthorized' }
+      '400':
+        description: El cuerpo de la validación no es un documento JSON.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '401':
+        description: La petición no lleva credencial.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '503':
+        description: El autenticador no está disponible.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
     security:
       - BearerAuth: []

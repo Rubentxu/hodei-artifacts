@@ -248,7 +248,7 @@ pub fn version_is_sane(version: &str) -> bool {
 /// comparison is the one that panicked in a `sort_by` with twenty-one
 /// elements in this repository (HSP-378): the panic does not belong to a
 /// rule, it belongs to a shape.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum VersionRank {
     /// A semantic version: it always beats a version that is not one.
     Semantic {
@@ -297,7 +297,7 @@ impl Ord for VersionRank {
                     version: two,
                     published_at: two_at,
                 },
-            ) => one.cmp(two).then_with(|| one_at.cmp(two_at)),
+            ) => precedence(one, two).then_with(|| one_at.cmp(two_at)),
             (Self::Semantic { .. }, Self::Other { .. }) => Ordering::Greater,
             (Self::Other { .. }, Self::Semantic { .. }) => Ordering::Less,
             (
@@ -318,6 +318,40 @@ impl PartialOrd for VersionRank {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+/// The equality of a rank is the equality of its comparison.
+///
+/// `Ord` says that two ranks are the same when their comparison says
+/// `Equal`, and `PartialEq` has to say the same thing: a `PartialEq`
+/// that compares the build metadata of a version while the comparison
+/// ignores it would break the contract of `Ord`, and with it every map
+/// whose key is a rank.
+impl PartialEq for VersionRank {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for VersionRank {}
+
+/// The precedence of two semantic versions, the way the upstream compares.
+///
+/// The upstream compares with `golang.org/x/mod/semver`, and that
+/// comparison **does not look at the build metadata**: `Compare` walks
+/// the major, the minor, the patch and the prerelease, and the build is
+/// not one of them. Two versions that differ only in the build have the
+/// same precedence.
+///
+/// The `Ord` that the `semver` crate derives is a different thing: it
+/// walks the build metadata too, so `1.0.0+build.7` would beat
+/// `1.0.0`. That is not the rule of the upstream, and it is observable:
+/// the upstream's own OpenAPI documents a version with build metadata
+/// (`1.0.0+20130313144700`) and the schema of the upstream does not
+/// put a pattern on `version`, so a version with a build reaches the
+/// registry.
+fn precedence(one: &semver::Version, two: &semver::Version) -> Ordering {
+    one.cmp_precedence(two)
 }
 
 /// Whether a version is a semantic version, with the rule of the upstream.
@@ -343,10 +377,21 @@ fn parse_a_semantic_version(version: &str) -> Option<semver::Version> {
 ///
 /// The rule is the one of the upstream registry:
 ///
-/// 1. two semantic versions are compared as semantic versions;
+/// 1. two semantic versions are compared as semantic versions, and **the
+///    build metadata does not count**: the upstream compares with
+///    `golang.org/x/mod/semver`, whose `Compare` walks the major, the
+///    minor, the patch and the prerelease, and whose `Canonical`
+///    discards the build. `1.0.0+build.7` and `1.0.0` have the same
+///    precedence;
 /// 2. a semantic version always beats one that is not;
 /// 3. two versions that are not semantic are ordered by the moment of
-///    their publication.
+///    their publication;
+/// 4. **a tie goes to the most recent publication**. The upstream picks
+///    the latest with `pickLatestVersion`, which folds over the versions
+///    in the order of the listing (`published_at DESC`) and only
+///    substitutes with a strict `>`: on a tie it keeps the one it
+///    already had, and the one it already had is the most recent
+///    publication.
 ///
 /// The **order of the listing** is a different thing and does not follow
 /// this rule: the listing of the versions of a server is ordered by the
@@ -1284,5 +1329,287 @@ mod tests {
             Some("2.0.0"),
             "the greatest semantic version is the latest"
         );
+    }
+
+    /// Two versions that differ only in the build metadata have the same
+    /// precedence, and the tie goes to the most recent publication.
+    ///
+    /// The upstream compares with `golang.org/x/mod/semver`, whose
+    /// `Compare` does not look at the build metadata. The `Ord` that the
+    /// `semver` crate derives does look at it, and that difference is
+    /// observable: the schema of the upstream puts no pattern on the
+    /// version, so a version with a build reaches the registry.
+    #[test]
+    fn two_versions_that_differ_only_in_the_build_have_the_same_precedence() {
+        let older = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        let newer = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+
+        let with_build = VersionRank::of("1.0.0+build.7", older);
+        let without_build = VersionRank::of("1.0.0", newer);
+        assert_eq!(
+            with_build.cmp(&without_build),
+            Ordering::Less,
+            "the version published last wins the tie"
+        );
+        assert_eq!(
+            without_build.cmp(&with_build),
+            Ordering::Greater,
+            "the comparison is the mirror of itself"
+        );
+
+        let latest = the_latest_versions([
+            ("acme/weather", "1.0.0+build.7", older),
+            ("acme/weather", "1.0.0", newer),
+        ]);
+        assert_eq!(
+            latest.get("acme/weather").map(String::as_str),
+            Some("1.0.0"),
+            "the tie goes to the most recent publication"
+        );
+
+        let latest = the_latest_versions([
+            ("acme/weather", "1.0.0", older),
+            ("acme/weather", "1.0.0+build.7", newer),
+        ]);
+        assert_eq!(
+            latest.get("acme/weather").map(String::as_str),
+            Some("1.0.0+build.7"),
+            "the tie goes to the most recent publication, the other way round"
+        );
+    }
+
+    /// The equality of a rank is the equality of its comparison.
+    ///
+    /// `Ord` says that two versions that differ only in the build are the
+    /// same version; a `PartialEq` that says otherwise would break the
+    /// contract of `Ord`, and with it every map whose key is a rank.
+    #[test]
+    fn the_equality_of_a_rank_is_the_equality_of_its_comparison() {
+        let moment = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        let with_build = VersionRank::of("1.0.0+build.7", moment);
+        let without_build = VersionRank::of("1.0.0", moment);
+        assert_eq!(
+            with_build.cmp(&without_build),
+            Ordering::Equal,
+            "the build metadata does not count"
+        );
+        assert!(
+            with_build == without_build,
+            "the equality agrees with the comparison"
+        );
+        assert!(
+            with_build <= without_build,
+            "the equality agrees with the comparison, the other way round"
+        );
+        assert!(
+            without_build <= with_build,
+            "the comparison is the mirror of itself"
+        );
+
+        let later = DateTime::parse_from_rfc3339("2026-06-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        let published_later = VersionRank::of("1.0.0", later);
+        assert_ne!(
+            with_build, published_later,
+            "the moment of the publication still decides"
+        );
+    }
+
+    /// The vectors of the upstream, with their provenance.
+    ///
+    /// The fixture is the test file of the upstream, copied: the names are
+    /// the names of its table and the expectations are its expectations.
+    /// The rule of this registry is the rule of the upstream, and a rule
+    /// that only lives in prose drifts: these vectors are the bound that
+    /// catches it.
+    #[derive(Debug, Deserialize)]
+    struct TheVectors {
+        /// The vectors of `IsSemanticVersion`.
+        semantic: Vec<SemanticVector>,
+        /// The vectors of `CompareVersions` with two semantic versions.
+        semantic_comparison: Vec<ComparisonVector>,
+        /// The vectors of `CompareVersions` with the moment of the
+        /// publication.
+        comparison: Vec<PublishedComparisonVector>,
+        /// The vectors that the upstream's test file does not have.
+        derived: Vec<ComparisonVector>,
+    }
+
+    /// A vector of the classification of a version.
+    #[derive(Debug, Deserialize)]
+    struct SemanticVector {
+        /// The name of the vector in the upstream.
+        name: String,
+        /// The version.
+        version: String,
+        /// Whether the upstream calls it a semantic version.
+        semantic: bool,
+    }
+
+    /// A vector of the comparison of two versions.
+    #[derive(Debug, Deserialize)]
+    struct ComparisonVector {
+        /// The name of the vector in the upstream.
+        name: String,
+        /// The first version.
+        one: String,
+        /// The second version.
+        two: String,
+        /// The sign of the comparison of the upstream.
+        want: i8,
+    }
+
+    /// A vector of the comparison of two versions with the moment of their
+    /// publication.
+    #[derive(Debug, Deserialize)]
+    struct PublishedComparisonVector {
+        /// The name of the vector in the upstream.
+        name: String,
+        /// The first version.
+        one: String,
+        /// The second version.
+        two: String,
+        /// When the first version was published.
+        one_published: String,
+        /// When the second version was published.
+        two_published: String,
+        /// The sign of the comparison of the upstream.
+        want: i8,
+        /// Whether the upstream leaves the answer to the order of the
+        /// listing, which it does not fix.
+        #[serde(default)]
+        ambiguous: bool,
+    }
+
+    /// The fixture of the vectors of the upstream.
+    const THE_VECTORS: &str = include_str!("upstream_versioning_vectors.yaml");
+
+    /// The moment of the publication of a vector.
+    fn the_moment_of(vector: &str) -> DateTime<Utc> {
+        let moment = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .expect("the moment")
+            .with_timezone(&Utc);
+        match vector {
+            "now" => moment,
+            "earlier" => moment - chrono::Duration::hours(1),
+            "later" => moment + chrono::Duration::hours(1),
+            other => panic!("the fixture does not know the moment {other}"),
+        }
+    }
+
+    /// The sign of a comparison, the way the upstream writes it.
+    fn the_sign(ordering: Ordering) -> i8 {
+        match ordering {
+            Ordering::Less => -1,
+            Ordering::Equal => 0,
+            Ordering::Greater => 1,
+        }
+    }
+
+    /// The vectors of the upstream, read from the fixture.
+    fn the_vectors() -> TheVectors {
+        serde_yaml::from_str(THE_VECTORS).expect("the vectors of the upstream")
+    }
+
+    /// The classification of a version is the one of the upstream, vector
+    /// by vector.
+    #[test]
+    fn the_classification_of_a_version_is_the_one_of_the_upstream() {
+        let vectors = the_vectors();
+        assert!(
+            !vectors.semantic.is_empty(),
+            "the fixture carries the vectors of the upstream"
+        );
+        for vector in &vectors.semantic {
+            assert_eq!(
+                is_a_semantic_version(&vector.version),
+                vector.semantic,
+                "{}: the upstream calls {:?} {}semantic",
+                vector.name,
+                vector.version,
+                if vector.semantic { "" } else { "not " }
+            );
+        }
+    }
+
+    /// The comparison of two semantic versions is the one of the upstream,
+    /// vector by vector, and the build metadata does not count.
+    #[test]
+    fn the_comparison_of_two_semantic_versions_is_the_one_of_the_upstream() {
+        let vectors = the_vectors();
+        let moment = the_moment_of("now");
+        let comparisons = vectors
+            .semantic_comparison
+            .iter()
+            .chain(vectors.derived.iter());
+        let mut checked = 0;
+        for vector in comparisons {
+            let one = VersionRank::of(&vector.one, moment);
+            let two = VersionRank::of(&vector.two, moment);
+            assert_eq!(
+                the_sign(one.cmp(&two)),
+                vector.want,
+                "{}: the upstream compares {:?} and {:?} as {}",
+                vector.name,
+                vector.one,
+                vector.two,
+                vector.want
+            );
+            checked += 1;
+        }
+        assert!(
+            checked > 0,
+            "the fixture carries the vectors of the upstream"
+        );
+    }
+
+    /// The latest of two versions is the one the upstream picks, vector by
+    /// vector.
+    #[test]
+    fn the_latest_of_two_versions_is_the_one_the_upstream_picks() {
+        let vectors = the_vectors();
+        assert!(
+            !vectors.comparison.is_empty(),
+            "the fixture carries the vectors of the upstream"
+        );
+        for vector in &vectors.comparison {
+            let one_at = the_moment_of(&vector.one_published);
+            let two_at = the_moment_of(&vector.two_published);
+            let latest = the_latest_versions([
+                ("acme/weather", vector.one.as_str(), one_at),
+                ("acme/weather", vector.two.as_str(), two_at),
+            ]);
+            let ours = latest
+                .get("acme/weather")
+                .expect("the latest of the server")
+                .as_str();
+            match vector.want {
+                1 => assert_eq!(ours, vector.one, "{}: the first version wins", vector.name),
+                -1 => assert_eq!(ours, vector.two, "{}: the second version wins", vector.name),
+                _ => {
+                    if vector.ambiguous {
+                        assert!(
+                            ours == vector.one || ours == vector.two,
+                            "{}: the upstream leaves the tie to the order of \
+                             the listing, and either one is right",
+                            vector.name
+                        );
+                    } else {
+                        assert_eq!(
+                            ours, vector.one,
+                            "{}: the tie goes to the first version",
+                            vector.name
+                        );
+                    }
+                }
+            }
+        }
     }
 }

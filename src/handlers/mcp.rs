@@ -209,6 +209,375 @@ impl IntoResponse for Failure {
 }
 
 // ---------------------------------------------------------------------------
+// The failure modes of the surface
+// ---------------------------------------------------------------------------
+
+/// The type of content of a failure of the handler.
+///
+/// The registry answers like the dialect of the contract answers: a
+/// **problem** of RFC 9457, with su tipo, su título, su estado y su
+/// detalle.
+pub const PROBLEM: &str = "application/problem+json";
+
+/// The type of content of a failure of the administrative gate.
+///
+/// The gate answers before any handler runs, and it answers in **plain
+/// text**: a line that says what happened, and nothing else. It is not
+/// the dialect of the contract, and pretending that it is would be a
+/// lie in the contract.
+pub const PLAIN: &str = "text/plain; charset=utf-8";
+
+/// A failure that the surface can serve.
+///
+/// The list is the **catalogue of the failure modes of the surface**, and
+/// it lives here, next to the handlers that serve them, because a
+/// catalogue of failures that lives in another file drifts from the code
+/// it describes.
+///
+/// The check of the task (`tests/hsp372_mcp_registry.rs`) reads this list,
+/// **provokes** every case it can and compares two things: the status and
+/// the type of content that the code really serves, and what the OpenAPI
+/// declares for that operation. A failure mode that the code can serve and
+/// that the contract does not declare is the defect that this list exists
+/// to catch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FailureMode {
+    /// The key of the case: the identifier that the check of the task
+    /// uses to provoke it.
+    pub key: &'static str,
+    /// The case: what happens, in the words of the code.
+    pub case: &'static str,
+    /// The operation of the contract that serves it: the `operationId` of
+    /// the OpenAPI.
+    pub operation: &'static str,
+    /// The status the code serves.
+    pub status: u16,
+    /// The type of content the code serves.
+    pub content_type: &'static str,
+    /// Whether the check of the task can provoke this case.
+    ///
+    /// The `500` of the administrative gate is the case that cannot be
+    /// provoked: it needs a resource that the legacy HRN refuses, and
+    /// every account the authenticator admits is one that it accepts.
+    /// The case is still in the list, and the contract still has to
+    /// declare it: what cannot be provoked can still be served.
+    pub exercisable: bool,
+}
+
+/// The failure modes of the surface.
+///
+/// **The limit of this list**: it is exhaustive for the failure modes of
+/// the operations it names, that is, for what these handlers and the
+/// administrative gate that wraps the publication can answer. A new
+/// failure mode is added here, and the check of the task fails until it
+/// is exercised and until the contract declares it.
+///
+/// The transport of the service is not part of it: the timeout of the
+/// request and the preflight of CORS are layers of the service, not
+/// answers of these operations.
+pub const THE_FAILURE_MODES: &[FailureMode] = &[
+    // -- mcpPublishServerVersion ---
+    FailureMode {
+        key: "publish_no_credential",
+        case: "the publication arrives without a credential",
+        operation: "mcpPublishServerVersion",
+        status: 401,
+        content_type: PLAIN,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_permission_denied",
+        case: "the publication arrives and the administrative gate denies it",
+        operation: "mcpPublishServerVersion",
+        status: 403,
+        content_type: PLAIN,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_authorization_unavailable",
+        case: "the publication arrives and the administrative gate cannot ask for the permission",
+        operation: "mcpPublishServerVersion",
+        status: 500,
+        content_type: PLAIN,
+        exercisable: false,
+    },
+    FailureMode {
+        key: "publish_bad_name",
+        case: "the name of the path is not a name of a server",
+        operation: "mcpPublishServerVersion",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_bad_version",
+        case: "the version of the path is a range and not a version",
+        operation: "mcpPublishServerVersion",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_body_is_not_a_document",
+        case: "the body of the publication is not a document",
+        operation: "mcpPublishServerVersion",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_name_mismatch",
+        case: "the name of the document is not the name of the path",
+        operation: "mcpPublishServerVersion",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_version_mismatch",
+        case: "the version of the document is not the version of the path",
+        operation: "mcpPublishServerVersion",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_foreign_namespace",
+        case: "the namespace of the descriptor is not the namespace of the account",
+        operation: "mcpPublishServerVersion",
+        status: 403,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_outside_the_profile",
+        case: "the document does not fit the closed profile of the registry",
+        operation: "mcpPublishServerVersion",
+        status: 422,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_conflict",
+        case: "the version is already published with another document",
+        operation: "mcpPublishServerVersion",
+        status: 409,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_package_not_here",
+        case: "a package of the document is not really there",
+        operation: "mcpPublishServerVersion",
+        status: 422,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "publish_catalog_unavailable",
+        case: "the catalog cannot be read",
+        operation: "mcpPublishServerVersion",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    // -- mcpPublishServerVersion ---
+    // -- mcpDescribeServerVersion ---
+    FailureMode {
+        key: "describe_no_credential",
+        case: "the resolution arrives without a credential",
+        operation: "mcpDescribeServerVersion",
+        status: 401,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "describe_permission_denied",
+        case: "the resolution arrives and the permission to read the registry is denied",
+        operation: "mcpDescribeServerVersion",
+        status: 403,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "describe_bad_name",
+        case: "the name of the path is not a name of a server",
+        operation: "mcpDescribeServerVersion",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "describe_not_found",
+        case: "there is no descriptor with that name and that version",
+        operation: "mcpDescribeServerVersion",
+        status: 404,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "describe_package_not_here",
+        case: "a package of the descriptor is not really there any more",
+        operation: "mcpDescribeServerVersion",
+        status: 422,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "describe_catalog_unavailable",
+        case: "the catalog cannot be read",
+        operation: "mcpDescribeServerVersion",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    // -- mcpDescribeServerVersion ---
+    // -- mcpListServers ---
+    FailureMode {
+        key: "list_no_credential",
+        case: "the listing arrives without a credential",
+        operation: "mcpListServers",
+        status: 401,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "list_permission_denied",
+        case: "the listing arrives and the permission to read the registry is denied",
+        operation: "mcpListServers",
+        status: 403,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "list_bad_filter",
+        case: "a filter of the listing does not hold",
+        operation: "mcpListServers",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "list_short_search",
+        case: "the search is too short",
+        operation: "mcpListServers",
+        status: 422,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "list_catalog_unavailable",
+        case: "the catalog cannot be read",
+        operation: "mcpListServers",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    // -- mcpListServers ---
+    // -- mcpListServerVersions ---
+    FailureMode {
+        key: "versions_no_credential",
+        case: "the versions arrive without a credential",
+        operation: "mcpListServerVersions",
+        status: 401,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "versions_permission_denied",
+        case: "the versions arrive and the permission to read the registry is denied",
+        operation: "mcpListServerVersions",
+        status: 403,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "versions_bad_name",
+        case: "the name of the path is not a name of a server",
+        operation: "mcpListServerVersions",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "versions_not_found",
+        case: "there is no server with that name",
+        operation: "mcpListServerVersions",
+        status: 404,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "versions_catalog_unavailable",
+        case: "the catalog cannot be read",
+        operation: "mcpListServerVersions",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    // -- mcpListServerVersions ---
+    // -- mcpGetServerVersion ---
+    FailureMode {
+        key: "version_no_credential",
+        case: "the version arrives without a credential",
+        operation: "mcpGetServerVersion",
+        status: 401,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "version_permission_denied",
+        case: "the version arrives and the permission to read the registry is denied",
+        operation: "mcpGetServerVersion",
+        status: 403,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "version_bad_name",
+        case: "the name of the path is not a name of a server",
+        operation: "mcpGetServerVersion",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "version_not_found",
+        case: "there is no server or no version with that name",
+        operation: "mcpGetServerVersion",
+        status: 404,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "version_catalog_unavailable",
+        case: "the catalog cannot be read",
+        operation: "mcpGetServerVersion",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    // -- mcpGetServerVersion ---
+    // -- mcpValidateServer ---
+    FailureMode {
+        key: "validate_no_credential",
+        case: "the validation arrives without a credential",
+        operation: "mcpValidateServer",
+        status: 401,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "validate_body_is_not_a_document",
+        case: "the body of the validation is not a document",
+        operation: "mcpValidateServer",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+];
+
+// ---------------------------------------------------------------------------
 // The records
 // ---------------------------------------------------------------------------
 
