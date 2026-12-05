@@ -29,7 +29,7 @@ mod support;
 use std::path::{Path, PathBuf};
 
 use serde_json::Value;
-use support::mcp_mirror_lab::{UpstreamRecord, the_upstream};
+use support::mcp_mirror_lab::{UpstreamRecord, the_scripted_upstream, the_upstream};
 use support::{Curl, Deployment, FIRST_ACCOUNT};
 
 /// The repository of the mirror, as the raw surface names it.
@@ -370,5 +370,99 @@ fn the_mirror_resumes_a_run_that_stops_at_its_page_limit() {
         the_report(&report)["resumed_from"],
         cursor,
         "the run resumed where the other stopped"
+    );
+}
+
+/// Two runs that overlap over the **state** of the synchronization, on the
+/// real graph: the first one stands at the upstream — the fixture holds
+/// its page — having already read the state, and a whole second run
+/// commits in between with a listing that moved. The commit of the first
+/// one is then **stale**: with an unconditional write it would move the
+/// watermark backwards, and the run that follows would ask the upstream
+/// for less than what the run in between already saw.
+///
+/// The barrier is the fixture itself: the held request is a request that
+/// arrived and waits, so the run it belongs to is parked at a point where
+/// its state has been read and its commit has not happened. There is no
+/// sleep and there is no probability: either the interleaving is exactly
+/// this one, or the test does not end.
+#[test]
+fn two_runs_that_overlap_leave_the_watermark_of_the_newest_one() {
+    support::graph_profile::skip_unless_configured();
+
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .expect("the runtime of the fixture");
+    // The script: the first request is held, and the listing it will see
+    // is **older** than the one the run in between sees.
+    let older = vec![UpstreamRecord::of("acme/older", "1.0.0", false)
+        .with_updated_at("2026-11-01T00:00:00Z")];
+    let newer = vec![UpstreamRecord::of("acme/newer", "1.0.0", false)
+        .with_updated_at("2026-11-02T00:00:00Z")];
+    let upstream = runtime.block_on(the_scripted_upstream(vec![older, newer], Some(1)));
+    let (deployment, service) = the_deployment(upstream.port, None);
+    let port = service.port;
+    let alice = support::token(FIRST_ACCOUNT, "alice");
+    let body = the_body_of(&deployment, "{}");
+
+    // The stale run: its request goes out and stops at the upstream.
+    let held = {
+        let alice = alice.clone();
+        let body = body.clone();
+        std::thread::spawn(move || {
+            the_call(port, "POST", "/api/v1/mcp/mirror/sync", &alice, Some(&body), None)
+        })
+    };
+    runtime.block_on(upstream.hold_arrived.notified());
+
+    // The whole run in between: a listing that moved, committed whole
+    // over the real graph.
+    let (status, full) = the_call(port, "POST", "/api/v1/mcp/mirror/sync", &alice, Some(&body), None);
+    assert_eq!(
+        status, 200,
+        "the run in between answers what it did: {}",
+        deployment.the_log()
+    );
+    assert_eq!(
+        the_report(&full)["completed"], true,
+        "the run in between reaches the end"
+    );
+    assert!(
+        !the_report(&full)["watermark"].is_null(),
+        "the run in between leaves its watermark behind"
+    );
+
+    // The door opens: the stale run continues, reads its **older**
+    // listing, and commits.
+    upstream.hold_release.notify_one();
+    let (status, stale) = held.join().expect("the held run ends");
+    assert_eq!(
+        status, 200,
+        "the stale run answers what it did: {}",
+        deployment.the_log()
+    );
+    assert_eq!(
+        the_report(&stale)["completed"], true,
+        "the stale run reaches the end of the listing it saw"
+    );
+
+    // The run that follows says what it asked the upstream with: the
+    // watermark the run in between left, not the one the stale writer saw.
+    let (status, third) = the_call(port, "POST", "/api/v1/mcp/mirror/sync", &alice, Some(&body), None);
+    assert_eq!(
+        status, 200,
+        "the run that follows answers what it did: {}",
+        deployment.the_log()
+    );
+    assert_eq!(
+        the_report(&third)["updated_since"],
+        the_report(&full)["watermark"],
+        "the watermark never moves backwards, not even under a stale writer over the graph"
+    );
+    assert_eq!(
+        the_report(&third)["resumed_from"],
+        Value::Null,
+        "the cursor of the run that completed stands"
     );
 }
