@@ -197,8 +197,8 @@ async fn the_sync(app: axum::Router, body: &str) -> Value {
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
-/// Approves a mirrored descriptor.
-async fn the_review(app: axum::Router, name: &str, version: &str) {
+/// Records a revision of a mirrored descriptor: `approve` or `revoke`.
+async fn the_revision(app: axum::Router, name: &str, version: &str, decision: &str) {
     let response = app
         .clone()
         .oneshot(request(
@@ -208,7 +208,7 @@ async fn the_review(app: axum::Router, name: &str, version: &str) {
                 name.replace('/', "%2F")
             ),
             Some("alice"),
-            Some(r#"{"decision":"approve"}"#),
+            Some(&format!(r#"{{"decision":"{decision}"}}"#)),
         ))
         .await
         .expect("the response");
@@ -217,6 +217,11 @@ async fn the_review(app: axum::Router, name: &str, version: &str) {
         StatusCode::OK,
         "the revision of {name} answers"
     );
+}
+
+/// Approves a mirrored descriptor.
+async fn the_review(app: axum::Router, name: &str, version: &str) {
+    the_revision(app, name, version, "approve").await;
 }
 
 /// Publishes one version of one server to the private registry.
@@ -245,6 +250,12 @@ async fn the_publish(app: axum::Router, name: &str, version: &str) {
 /// Declares the group of the laboratory: the private registry first, the
 /// mirror second.
 async fn the_group(app: axum::Router) {
+    the_group_named(app, GROUP, &["mcp-registry", "mcp-mirror"]).await;
+}
+
+/// Declares a group with the key and the members it is given, in the
+/// order of the precedence.
+async fn the_group_named(app: axum::Router, key: &str, members: &[&str]) {
     let response = app
         .clone()
         .oneshot(request(
@@ -253,10 +264,10 @@ async fn the_group(app: axum::Router) {
             Some("alice"),
             Some(
                 &json!({
-                    "name": GROUP,
+                    "name": key,
                     "format": "raw",
                     "mode": "group",
-                    "settings": { "group": { "members": ["mcp-registry", "mcp-mirror"] } }
+                    "settings": { "group": { "members": members } }
                 })
                 .to_string(),
             ),
@@ -291,6 +302,45 @@ async fn the_lab(policy: &str) -> (axum::Router, tempfile::TempDir) {
     the_publish(app.clone(), COLLISION, "1.0.0").await;
     the_group(app.clone()).await;
     (app, dir)
+}
+
+/// The laboratory with the copies **pending**: the synchronization ran,
+/// and nobody revised what it brought. The directory comes back with the
+/// application, for the same reason the other laboratory gives it back.
+async fn the_lab_without_the_revision(policy: &str) -> (axum::Router, tempfile::TempDir) {
+    let upstream = the_upstream(the_upstream_records()).await;
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let catalog = Arc::new(MemoryCatalog::default());
+    the_catalog(&catalog, &dir).await;
+    let app = the_app_with(&upstream, catalog.clone(), &dir, cedar_of(policy), true);
+    the_sync(app.clone(), "{}").await;
+    the_publish(app.clone(), PRIVATE, "1.0.0").await;
+    the_publish(app.clone(), COLLISION, "1.0.0").await;
+    the_group(app.clone()).await;
+    (app, dir)
+}
+
+/// The policy of a principal that reads the group and the **mirror**,
+/// and not the private registry: the partial reader the other way
+/// round.
+fn the_policy_of_a_mirror_reader() -> String {
+    format!(
+        r#"permit(
+        principal == Iam::User::"hrn:hodei:iam::{ACCOUNT}:User/alice",
+        action in [Admin::Action::"AccessAdminApi", Artifacts::Action::"CreateRepository", Artifacts::Action::"DownloadAsset", Artifacts::Action::"UploadAsset"],
+        resource
+    );
+    permit(
+        principal == Iam::User::"hrn:hodei:iam::{ACCOUNT}:User/bob",
+        action == Artifacts::Action::"DownloadAsset",
+        resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:{ACCOUNT}:repository/{GROUP}"
+    );
+    permit(
+        principal == Iam::User::"hrn:hodei:iam::{ACCOUNT}:User/bob",
+        action == Artifacts::Action::"DownloadAsset",
+        resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:{ACCOUNT}:repository/mcp-mirror"
+    );"#
+    )
 }
 
 /// The body of an answer.
@@ -842,4 +892,148 @@ async fn the_capabilities_count_the_catalog_type_and_not_a_new_format_for_the_gr
             "the group of the catalogs is not a repository format: {name} is"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// The servability filter, exercised: what waits for its revision is not
+// in the group, until it is
+// ---------------------------------------------------------------------------
+
+/// A copy that nobody approved is not in the group: the servability of
+/// the mirror's records applies in the group as it applies in the
+/// mirror's own listing. Approving makes it appear; revoking makes it
+/// disappear again. The group does not serve what its catalog of origin
+/// does not serve.
+#[tokio::test]
+async fn the_pending_copies_are_not_in_the_group_until_somebody_approves_them() {
+    let (app, _dir) = the_lab_without_the_revision(&the_policy_of_an_administrator()).await;
+
+    // Everything the mirror brought waits for a revision: the group
+    // serves only the private registry.
+    let (status, listing) = the_group_listing(app.clone(), "catalog=mcp-group", "alice").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        the_names(&listing),
+        vec!["acme/own".to_string(), "acme/weather".to_string()],
+        "the pending copies are not in the group"
+    );
+
+    // The approval of one copy makes it appear, with its origin.
+    the_revision(app.clone(), MIRRORED, "2.0.0", "approve").await;
+    let (status, listing) = the_group_listing(app.clone(), "catalog=mcp-group", "alice").await;
+    assert_eq!(status, StatusCode::OK);
+    let names = the_names(&listing);
+    assert!(
+        names.contains(&MIRRORED.to_string()),
+        "the approved copy is in the group: {names:?}"
+    );
+    let servers = listing["servers"].as_array().expect("the servers");
+    let mirrored = servers
+        .iter()
+        .find(|item| item["server"]["name"] == MIRRORED)
+        .expect("the approved copy");
+    assert_eq!(
+        mirrored["origin"],
+        json!({ "catalog": "mirrored", "upstream_id": "official" }),
+        "the copy that appears says where it came from"
+    );
+
+    // The revocation makes it disappear again: a revision that does not
+    // stand is not a record the group serves.
+    the_revision(app.clone(), MIRRORED, "2.0.0", "revoke").await;
+    let (status, listing) = the_group_listing(app, "catalog=mcp-group", "alice").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !the_names(&listing).contains(&MIRRORED.to_string()),
+        "the revoked copy is not in the group"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The partial reader the other way round
+// ---------------------------------------------------------------------------
+
+/// A principal that reads the group and the **mirror**, and not the
+/// private registry, sees only the mirror's descriptors: the private
+/// member is omitted from the walk without saying whether it exists, and
+/// its names never reach the listing — not even as the kept-out origin
+/// of a collision, which would say the member is there. The descriptor
+/// of the collision comes from the mirror, and says so.
+#[tokio::test]
+async fn the_names_of_the_private_registry_are_not_revealed_to_a_reader_of_the_mirror_only() {
+    let (app, _dir) = the_lab(&the_policy_of_a_mirror_reader()).await;
+    let (status, listing) = the_group_listing(app, "catalog=mcp-group", "bob").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "bob may read the group and the mirror"
+    );
+    let names = the_names(&listing);
+    assert!(
+        !names.contains(&PRIVATE.to_string()),
+        "the private descriptor that only the private registry holds is not in the answer"
+    );
+    assert!(
+        names.contains(&COLLISION.to_string()),
+        "the collision's descriptor is served from the member bob can read"
+    );
+    let servers = listing["servers"].as_array().expect("the servers");
+    assert!(
+        servers
+            .iter()
+            .all(|item| item["origin"] != json!({ "catalog": "private" })),
+        "nothing in the answer says it came from the member bob cannot read"
+    );
+    assert!(
+        servers.iter().all(|item| item.get("collision").is_none()),
+        "no collision names the member bob cannot read: naming it would say it is there"
+    );
+    let weather = servers
+        .iter()
+        .find(|item| item["server"]["name"] == COLLISION)
+        .expect("the descriptor of the collision");
+    assert_eq!(
+        weather["origin"],
+        json!({ "catalog": "mirrored", "upstream_id": "official" }),
+        "the descriptor of the collision is the mirror's copy, and says so"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// A member that is not there: the group is not resolved halfway
+// ---------------------------------------------------------------------------
+
+/// A group whose configuration names a member that does not exist is not
+/// resolved halfway: the walk refuses it, and the reading answers with
+/// the same refusal a catalog that cannot be read answers with. It is
+/// the fail-closed of the group walk, and the listing does not soften it
+/// into an empty page.
+#[tokio::test]
+async fn a_group_whose_member_does_not_exist_is_not_resolved_halfway() {
+    let (app, _dir) = the_lab(&the_policy_of_an_administrator()).await;
+    // The declaration succeeds: the members are checked when the group
+    // is read, not when it is saved.
+    the_group_named(app.clone(), "mcp-group-ghost", &["mcp-registry", "ghost"]).await;
+    let response = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/v0.1/servers?catalog=mcp-group-ghost",
+            Some("alice"),
+            None,
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(
+        response.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a group that does not resolve is not an empty listing"
+    );
+    let answer = the_body(response).await;
+    assert_eq!(answer["title"], json!("Service Unavailable"));
+    assert_eq!(
+        answer["status"],
+        json!(503),
+        "the refusal is the problem form the contract declares"
+    );
 }
