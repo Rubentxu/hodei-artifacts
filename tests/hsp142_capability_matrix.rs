@@ -1107,7 +1107,7 @@ fn the_declaration_and_the_observation_are_two_voices() {
 
     // A pass on this very build verifies, with the route and the client
     // version the run recorded.
-    let verdict = verify_observation(case, &parsed.observations, "b1");
+    let verdict = verify_observation(case, &parsed.observations, "b1", RepositoryFormat::Npm);
     assert!(verdict.is_verified());
     let Verification::Verified {
         client_version,
@@ -1130,7 +1130,12 @@ fn the_declaration_and_the_observation_are_two_voices() {
         client_version: None,
         route: None,
     };
-    let verdict = verify_observation(case, std::slice::from_ref(&foreign), "b1");
+    let verdict = verify_observation(
+        case,
+        std::slice::from_ref(&foreign),
+        "b1",
+        RepositoryFormat::Npm,
+    );
     assert!(
         !verdict.is_verified()
             && verdict
@@ -1143,7 +1148,12 @@ fn the_declaration_and_the_observation_are_two_voices() {
         commit: "b1".to_string(),
         ..foreign
     };
-    let verdict = verify_observation(case, std::slice::from_ref(&not_run), "b1");
+    let verdict = verify_observation(
+        case,
+        std::slice::from_ref(&not_run),
+        "b1",
+        RepositoryFormat::Npm,
+    );
     assert!(
         !verdict.is_verified()
             && verdict
@@ -1193,22 +1203,32 @@ fn a_native_pass_without_client_identity_does_not_accredit_the_client() {
     // says it ran, and says nothing about the client that would have to
     // have run. It does not accredit the client.
     let bare = the_observation(None, None);
-    let verdict = verify_observation(case, std::slice::from_ref(&bare), "b1");
+    let verdict = verify_observation(
+        case,
+        std::slice::from_ref(&bare),
+        "b1",
+        RepositoryFormat::Npm,
+    );
     assert!(
         !verdict.is_verified(),
         "a native pass without the identity of the client does not accredit the client: {verdict:?}"
     );
     assert!(
-        verdict
-            .reason()
-            .is_some_and(|reason| reason.contains("no client version") && reason.contains("no route")),
+        verdict.reason().is_some_and(
+            |reason| reason.contains("no client version") && reason.contains("no route")
+        ),
         "the verdict names what the run never recorded: {verdict:?}"
     );
 
     // The version of ANOTHER client is not the version of the declared
     // client: `pnpm` is not `npm`, whatever it passes for.
     let impersonated = the_observation(Some("pnpm 9.1.0"), Some("/npm/npm-all/left-pad"));
-    let verdict = verify_observation(case, std::slice::from_ref(&impersonated), "b1");
+    let verdict = verify_observation(
+        case,
+        std::slice::from_ref(&impersonated),
+        "b1",
+        RepositoryFormat::Npm,
+    );
     assert!(
         !verdict.is_verified(),
         "the version of another client does not accredit the declared client: {verdict:?}"
@@ -1223,7 +1243,12 @@ fn a_native_pass_without_client_identity_does_not_accredit_the_client() {
     // A pass with the version but with no route exercised says nothing
     // about where the client actually went: it does not accredit either.
     let unplaced = the_observation(Some("npm 10.8.1"), None);
-    let verdict = verify_observation(case, std::slice::from_ref(&unplaced), "b1");
+    let verdict = verify_observation(
+        case,
+        std::slice::from_ref(&unplaced),
+        "b1",
+        RepositoryFormat::Npm,
+    );
     assert!(
         !verdict.is_verified(),
         "a native pass with no route exercised does not accredit the client: {verdict:?}"
@@ -1240,9 +1265,118 @@ fn a_native_pass_without_client_identity_does_not_accredit_the_client() {
     // The positive control: the pass that says what ran and where keeps
     // verifying, today and after the rule.
     let identified = the_observation(Some("npm 10.8.1"), Some("/npm/npm-all/left-pad"));
-    let verdict = verify_observation(case, std::slice::from_ref(&identified), "b1");
+    let verdict = verify_observation(
+        case,
+        std::slice::from_ref(&identified),
+        "b1",
+        RepositoryFormat::Npm,
+    );
     assert!(
         verdict.is_verified(),
         "a native pass with the declared client's version and the route still verifies: {verdict:?}"
+    );
+
+    // And the rule refuses the anonymous, not the run: the same pass of
+    // the same shape on a cell whose declared case drives no client
+    // binary (`http` for the npm proxy) still verifies — the guarantee
+    // that case examines is the wire, and there is no client binary to
+    // name. The strictness of the client identity is scoped to the
+    // native case, exactly where a client is what is promised.
+    let npm_proxy = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Proxy);
+    let protocol_case = npm_proxy
+        .cases
+        .iter()
+        .find(|case| case.client == "http")
+        .expect("the npm proxy declares its protocol case");
+    let bare = CaseObservation {
+        suite: protocol_case.suite.to_string(),
+        case: protocol_case.case.to_string(),
+        outcome: Outcome::Pass,
+        commit: "b1".to_string(),
+        client_version: None,
+        route: None,
+    };
+    let verdict = verify_observation(
+        protocol_case,
+        std::slice::from_ref(&bare),
+        "b1",
+        RepositoryFormat::Npm,
+    );
+    assert!(
+        verdict.is_verified(),
+        "a protocol pass is the observation of the wire, and verifies without a client identity: {verdict:?}"
+    );
+}
+
+/// The wire keeps the three voices apart on a bare pass (HSP-389): the
+/// deployment still **serves** the cell (configured availability), the
+/// registry still **accredits** it with the native client (declared
+/// support), and the observed verdict says **unverified** with the
+/// reason that names what the run never recorded. No state swallows
+/// another: support does not jump to observed evidence because a report
+/// exists, and the missing report of every other cell blocks nothing.
+#[tokio::test]
+async fn the_wire_says_a_bare_pass_is_support_not_observed_evidence() {
+    let npm_group = hodei_catalog::conformance_cell(RepositoryFormat::Npm, RepositoryMode::Group);
+    let case = npm_group.cases.first().expect("npm group declares a case");
+    let report = serde_json::json!({
+        "commit": "the-build-this-deployment-runs",
+        "observations": [{
+            "suite": case.suite,
+            "case": case.case,
+            "outcome": "pass",
+            "commit": "the-build-this-deployment-runs",
+        }]
+    });
+    let evidence = ConformanceEvidence {
+        deployment_commit: Some("the-build-this-deployment-runs".to_string()),
+        report: Some(parse_observation_report(&report.to_string()).expect("the report parses")),
+    };
+    let (app, _tmp) = app_with_evidence(cedar(), Some(evidence)).await;
+    let body = the_body(
+        app.clone()
+            .oneshot(request("GET", "/api/v1/capabilities", "alice", None))
+            .await
+            .expect("the response"),
+    )
+    .await;
+
+    let npm = body["declared_formats"]
+        .as_array()
+        .expect("declared")
+        .iter()
+        .find(|format| format["name"] == "npm")
+        .expect("npm is declared");
+    let group = npm["operations"]
+        .as_array()
+        .expect("operations")
+        .iter()
+        .find(|operation| operation["mode"] == "group")
+        .expect("npm group is declared");
+
+    // Support and availability are untouched by what a report carries.
+    assert_eq!(group["accreditation"], "native_client");
+    assert_eq!(group["served"], true);
+
+    // The observed verdict refuses the anonymous pass, and says why.
+    let block = &group["conformance"];
+    assert_eq!(block["verified"], false);
+    assert_eq!(block["status"], "unverified");
+    assert!(
+        block["reason"].as_str().is_some_and(
+            |reason| reason.contains("no client version") && reason.contains("no route")
+        ),
+        "the reason names what the run never recorded: {block}"
+    );
+    let case_block = block["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .find(|entry| entry["case"] == case.case)
+        .expect("the group case is on the wire");
+    assert_eq!(case_block["status"], "unverified");
+    assert!(
+        case_block["client_version"].is_null(),
+        "an anonymous pass publishes no client version it never carried"
     );
 }

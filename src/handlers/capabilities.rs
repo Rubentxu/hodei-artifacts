@@ -359,9 +359,11 @@ fn cell_conformance(
                 reason: the_reason_of(evidence).to_string(),
             },
             // The slice goes in whole: `verify_observation` fails closed
-            // on an empty build, an absent result, and a reference the
-            // report observes more than once.
-            Some(commit) => verify_observation(case, observations, commit),
+            // on an empty build, an absent result, a reference the
+            // report observes more than once, and a native pass whose
+            // run never named the client that ran it or the route it
+            // exercised.
+            Some(commit) => verify_observation(case, observations, commit, cell.format),
         };
         cases.push(CaseConformance {
             suite: case.suite,
