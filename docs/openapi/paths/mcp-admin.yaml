@@ -168,6 +168,17 @@ mcpServerVersion:
         description: La versión del servidor, o `latest`.
         schema: { type: string }
         example: '1.0.0'
+      - name: catalog
+        in: query
+        required: false
+        description: >
+          La clave de un **grupo** de los catálogos de la cuenta: el
+          descriptor se lee de la unión de sus miembros, con la
+          precedencia del orden del grupo. Sin él, la lectura es la del
+          subregistro privado. Un descriptor que viene del espejo lleva
+          su origen, su revisión y el estado de sus paquetes.
+        schema: { type: string }
+        example: mcp-group
     responses:
       '200':
         description: El descriptor, con el veredicto sobre lo que apunta.
