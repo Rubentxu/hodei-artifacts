@@ -1,0 +1,136 @@
+# las carreras del espejo MCP (HSP-386) — corrida de verificacion
+#
+# fecha real de la corrida: 2026-12-05 (UTC)
+# rama: feat/hsp-386-rev01-mirror-approvals
+# cadena de commits atribuidos (base origin/main 41304d5):
+#   27aa273  test(mcp): reproduce de forma determinista las carreras del espejo
+#   de8dd90  fix(mcp): el espejo escribe con precondicion y la revision manda
+#   352d931  docs(mcp): declara la idempotencia bajo concurrencia del espejo
+#
+# Que se mide: los gates PROPORCIONALES de la tarea (los del brief),
+# nada global. La premisa de la tarea (escrituras del espejo con
+# precondition: None en mcp_mirror.rs) fue verificada por el supervisor
+# sobre 41304d5 y confirmada aqui antes de tocar nada.
+#
+# Dgraph propio del carril: alpha heredado del carril 383, http
+# 127.0.0.1:19430, grpc 127.0.0.1:19431 (sano en /health durante toda
+# la corrida). El alpha de nadie mas se toco.
+#
+# Como se reprodujo la carrera (barreras, no suelos ni probabilidad):
+# - En proceso (tests/hsp380_mcp_mirror.rs): el catalogo en memoria del
+#   laboratorio retiene la PRIMERA publicacion de una ruta y avisa por
+#   un canal; el test, al recibir el aviso, hace el otro escritor y
+#   despues suelta la retencion. El entrelazado es exactamente ese o el
+#   test no termina:
+#   * carrera 1: sync lee el registro aprobado y queda retenido en la
+#     puerta de su escritura; la revision revoca; la escritura sigue.
+#   * carrera 2: la corrida cortada queda retenida en la puerta de la
+#     escritura del estado (con el estado ya leido); una corrida entera
+#     confirma en medio; la escritura sigue.
+# - Sobre Dgraph real (tests/hsp380_mcp_mirror_it.rs): el upstream
+#   fixture retiene la PRIMERA peticion de listing (la corrida que
+#   espera ya leyo el estado) y el test confirma una corrida entera con
+#   un listado MAS NUEVO en medio; despues suelta la retenida. Dos
+#   escritores reales sobre el grafo.
+#
+# El ROJO se acredito dos veces: al abrir la serie (commit 27aa273) y
+# al grabar esta evidencia, corriendo los ficheros de la correccion
+# revertidos a su estado en 27aa273 (git checkout de8dd90^ -- ...),
+# con el mismo arbol de pruebas. Literales en la primera seccion.
+
+--------------------------------------------------------------------------------
+# SECCION 1: EL ROJO (arbol de 27aa273, correccion revertida)
+# Que NO se afirma de esta seccion: que el ROJO se haya corrido en un
+# checkout literal de 27aa273; se corrio con los DOS ficheros de la
+# correccion revertidos a su contenido exacto en 27aa273 (los de las
+# pruebas son los mismos, con formato).
+
+$ cargo test --test hsp380_mcp_mirror -- --test-threads=1     does_not_resurrect_it a_run_that_commits_after
+
+
+thread 'a_synchronization_that_reads_before_a_revocation_does_not_resurrect_it' (2234529) panicked at tests/hsp380_mcp_mirror.rs:1036:5:
+assertion `left == right` failed: the record keeps the newest decision: {"name":"io.modelcontextprotocol/filesystem","version":"2.0.0","provenance":{"upstream_id":"official","upstream_base":"http://127.0.0.1:34133/","status":"active","status_message":null,"published_at":"2026-11-01T00:00:00Z","is_latest":true,"retrieved_at":"2026-12-05T22:07:10.613849145Z","document_digest":"59cc0ba9ec9d271443487ed8fa145090ea630db0ee3f86689f808c8077865a5d"},"approval":{"state":"approved","by":"hrn:hodei:iam::acme:User/alice","at":"2026-12-05T22:07:10.591154673Z"},"packages":[],"valid_until":"2026-12-05T22:07:10.614849145Z"}
+  left: String("approved")
+ right: "revoked"
+
+
+failures:
+    a_run_that_commits_after_another_does_not_move_the_watermark_backwards
+    a_synchronization_that_reads_before_a_revocation_does_not_resurrect_it
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.16s
+
+error: test failed, to rerun pass `--test hsp380_mcp_mirror`
+
+$ HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19431 HODEI_GRAPH_IT_ADMIN=127.0.0.1:19430 \
+  HODEI_GRAPH_IT_USER=groot HODEI_GRAPH_IT_PASSWORD=password HODEI_REQUIRE_IT=1 \
+  cargo test --test hsp380_mcp_mirror_it -- --test-threads=1 two_runs_that_overlap
+
+assertion `left == right` failed: the watermark never moves backwards, not even under a stale writer over the graph
+  left: String("2026-11-01T00:00:00Z")
+ right: String("2026-11-02T00:00:00Z")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    two_runs_that_overlap_leave_the_watermark_of_the_newest_one
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 2 filtered out; finished in 5.23s
+
+error: test failed, to rerun pass `--test hsp380_mcp_mirror_it`
+
+--------------------------------------------------------------------------------
+# SECCION 2: EL VERDE (de8dd90/352d931) y la regresion focal
+
+$ cargo test --test hsp380_mcp_mirror
+test a_stale_copy_is_not_served ... ok
+
+test result: ok. 19 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.27s
+
+
+$ cargo test --test hsp383_mcp_group --test hsp372_mcp_registry
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.04s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+$ HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19431 HODEI_GRAPH_IT_ADMIN=127.0.0.1:19430 HODEI_GRAPH_IT_USER=groot HODEI_GRAPH_IT_PASSWORD=password HODEI_REQUIRE_IT=1 cargo test --test hsp380_mcp_mirror_it -- --test-threads=1
+test two_runs_that_overlap_leave_the_watermark_of_the_newest_one ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.50s
+
+
+$ cargo test -p hodei-catalog mcp::mirror   (las unidades de the_surviving_state y del modulo del espejo)
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 441 filtered out; finished in 0.00s
+
+$ cargo fmt --all -- --check
+(limpio: sin salida)
+
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Checking hodei-artifacts-api v0.2.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp386)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 01s
+
+--------------------------------------------------------------------------------
+# QUE NO SE AFIRMA (los limites declarados de esta tarea)
+#
+# - La carrera del REGISTRO (sync contra revision) NO esta reproducida
+#   dinamicamente sobre Dgraph real: el tramo entre la lectura del
+#   registro y su escritura vive dentro del binario, y no hay puerta
+#   externa (HTTP ni fixture) que detenga al binario EXACTAMENTE ahi.
+#   Lo que SI esta demostrado sobre el grafo real es el mecanismo que
+#   la corrige: el CAS del puntero, ejecutado por la escritura del
+#   ESTADO contra el escritor Dgraph de verdad (el escritor obsoleto
+#   recibe PreconditionFailed del grafo y su reintento condicional
+#   converge en la seccion 2). El registro y el estado usan el mismo
+#   seam y el mismo escritor.
+# - La auditoria identifico la carrera por analisis estatico y no la
+#   reprodujo dinamicamente; esta tarea SI la reproduce, con las
+#   barreras descritas en la cabecera, y su correccion la pasa a verde.
+# - No se midio nada del resto de superficies (npm, pypi, oci, ...): la
+#   correccion vive en el modulo del espejo y en su handler; las
+#   suites de regresion focal (hsp383, hsp372) cubren los catalogos que
+#   comparten el laboratorio.
+# - El informe de sincronizacion no cambia de forma (no hay campos
+#   nuevos): el contrato OpenAPI no se toco y check-openapi no
+#   corresponde (no hay superficie nueva ni cambiada).
+# - Empates mas alla de MAX_WRITE_ATTEMPTS (4) terminan en 409: no hay
+#   medida de ese camino por fuerza bruta; es el cierre por el lado
+#   cerrado del escritor que no gana su carrera.
