@@ -312,6 +312,7 @@ fn the_approved_stack_is_installed_verified_and_revoked() {
     let evidence = the_evidence(
         &deployment,
         &first,
+        &second,
         &release_digest,
         &skill_digest,
         &npm_digest,
@@ -875,17 +876,6 @@ impl Mise {
         }
     }
 
-    /// Runs `mise` and asserts it succeeded.
-    fn run_ok(&self, args: &[&str]) -> MiseRun {
-        let run = self.run(args);
-        assert!(
-            run.ok,
-            "`mise {}` did not succeed:\n{}",
-            args.join(" "),
-            run.output
-        );
-        run
-    }
 }
 
 /// The `apm` of the machine, through mise, in the home of the client.
@@ -1398,9 +1388,14 @@ fn the_pins_of(lock: &str) -> Vec<(String, String)> {
 // ---------------------------------------------------------------------------
 
 /// The evidence of the journey: what was installed, with the digests.
+///
+/// The evidence is **attributable**: it carries the commit of the tree
+/// that ran, the digest of every file of the example that pins
+/// something, and the digest of what each client actually installed.
 fn the_evidence(
     deployment: &Deployment,
     journey: &Journey,
+    second: &Journey,
     release_digest: &str,
     skill_digest: &str,
     npm_digest: &str,
@@ -1409,15 +1404,48 @@ fn the_evidence(
     let mut text = String::new();
     text.push_str("HSP-381: el recorrido reproducible del stack aprobado\n");
     text.push_str("=====================================================\n\n");
+    text.push_str(&format!("commit: {}\n", the_commit()));
     text.push_str(&format!("deployment: {}\n", deployment.directory.path().display()));
+    text.push_str("\n-- los pins del ejemplo (sha256 del fichero) --\n");
+    for file in ["mise.lock", "apm.lock.yaml", "mcp/server.json"] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join(EXAMPLE)
+            .join(file);
+        let digest = fs::read(&path)
+            .map(|bytes| sha256_of(&bytes))
+            .unwrap_or_else(|error| format!("unreadable: {error}"));
+        text.push_str(&format!("{file}: {digest}\n"));
+    }
+    text.push_str("\n-- lo que el despliegue sirvió --\n");
     text.push_str(&format!("tool (mise):     {release_digest}\n"));
     text.push_str(&format!("skill (apm):     {skill_digest}\n"));
     text.push_str(&format!("skill body:      {skill_body_digest}\n"));
     text.push_str(&format!("package (npm):   {npm_digest}\n"));
+    text.push_str("\n-- lo que instaló cada cliente (primera vuelta) --\n");
     text.push_str(&format!("installed tool:  {}\n", journey.tool_digest));
     text.push_str(&format!("installed skill: {}\n", journey.skill_digest));
     text.push_str(&format!("artifact (mcp):  {}\n", journey.package_digest));
+    text.push_str("\n-- lo que instaló cada cliente (segunda vuelta: caché limpia, red cerrada) --\n");
+    text.push_str(&format!("installed tool:  {}\n", second.tool_digest));
+    text.push_str(&format!("installed skill: {}\n", second.skill_digest));
+    text.push_str(&format!("artifact (mcp):  {}\n", second.package_digest));
     text
+}
+
+/// The commit del árbol que se está ejecutando, o `desconocido`.
+///
+/// La evidencia es atribuible: sin el commit, un digest no dice qué
+/// código lo produjo.
+fn the_commit() -> String {
+    Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+        .filter(|commit| !commit.is_empty())
+        .unwrap_or_else(|| "desconocido".to_string())
 }
 
 /// The SHA-256 of some bytes, in hexadecimal.
