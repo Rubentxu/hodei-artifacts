@@ -1,0 +1,47 @@
+# el verificador estricto y los tres estados en el wire, en verde sobre HEAD (HSP-389)
+#
+# arbol ejecutado: b48ecc5d94b37720d3aa979e9625906ba2279615
+# fecha real de la corrida: 2026-12-06T00:18+01:00
+# rama: feat/hsp-389-rev04-conformance-receipts
+#
+# Lo que esta evidencia certifica y lo que no. Certifica, sobre el arbol de
+# arriba: (a) el catalogo entero sigue coherente (457 tests, incluido el que
+# exige que un PASS honesto de caso nativo lleva identidad desde la Revision
+# REV-04); (b) la suite hsp142 pasa 8/8 con el alpha real de Dgraph,
+# incluidos el caso estricto nuevo (un PASS anonimo no acredita cliente, la
+# version de otro cliente no acredita, sin route no acredita, la celda no se
+# apoya en un pass anonimo, y el pass con identidad y ruta SI verifica), el
+# control de alcance (un PASS de protocolo, cliente http, verifica sin
+# identidad porque la garantia examinada es el cable) y el test wire nuevo
+# (la respuesta de capacidades distingue soporte native_client, served true,
+# y conformance unverified con el motivo que nombra lo que la corrida nunca
+# grabo); (c) la guarda del fixture pasa 17/17. No certifica clientes
+# reales: eso es hsp389-npm-receipts-b48ecc5.txt.
+#
+# entorno IT: HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19431
+# HODEI_GRAPH_IT_ADMIN=127.0.0.1:19430 HODEI_GRAPH_IT_USER=groot
+# HODEI_GRAPH_IT_PASSWORD=password HODEI_REQUIRE_IT=1, --test-threads=1
+#
+# salida literal:
+
+$ cargo test -p hodei-catalog
+test result: ok. 457 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.22s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+$ cargo test --test hsp142_capability_matrix -- --test-threads=1
+     Running tests/hsp142_capability_matrix.rs (target/debug/deps/hsp142_capability_matrix-cb5aa7fc47edae63)
+
+running 8 tests
+test a_fraudulent_declaration_fails_the_client ... ok
+test a_native_pass_without_client_identity_does_not_accredit_the_client ... ok
+test every_unsupported_config_is_refused_with_a_dialect_error ... ok
+test the_capabilities_of_a_deployment_with_evidence_say_what_it_observed ... ok
+test the_capabilities_offer_exactly_what_the_release_serves ... ok
+test the_declaration_and_the_observation_are_two_voices ... ok
+test the_matrix_selects_the_suites_that_accredit_each_cell ... ok
+test the_wire_says_a_bare_pass_is_support_not_observed_evidence ... ok
+
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 25.31s
+
+$ cargo test --test hsp385_console_fixture
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
