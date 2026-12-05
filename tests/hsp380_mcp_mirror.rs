@@ -27,8 +27,8 @@ use tower::ServiceExt;
 mod support;
 
 use support::mcp_mirror_lab::{
-    ACCOUNT, MemoryCatalog, PUBLIC_BASE_URL, UpstreamRecord, request, the_app, the_app_with_plane,
-    the_plane, the_plane_of_a_forbidden_upstream, the_plane_with, the_upstream,
+    ACCOUNT, MemoryCatalog, PUBLIC_BASE_URL, UpstreamRecord, cedar, request, the_app, the_app_with,
+    the_app_with_plane, the_plane, the_plane_of_a_forbidden_upstream, the_plane_with, the_upstream,
 };
 
 // ---------------------------------------------------------------------------
@@ -692,6 +692,48 @@ async fn the_mirror_does_not_proxy_a_session_and_does_not_download() {
     assert!(
         !servers[0].to_string().contains("command"),
         "the mirror does not carry instructions to run"
+    );
+}
+
+/// The deployment **says** that it mirrors: the capability `mcp_mirror` de
+/// `GET /api/v1/capabilities` lo dice, y un despliegue sin upstream
+/// declarado dice que no espeja.
+///
+/// La capacidad se declara en la matriz del despliegue, y es lo que un
+/// cliente lee para saber si la superficie del espejo existe antes de
+/// preguntarle.
+#[tokio::test]
+async fn the_deployment_says_that_it_mirrors() {
+    let upstream = the_upstream(the_records()).await;
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let catalog = Arc::new(MemoryCatalog::default());
+    the_catalog(&catalog, &dir).await;
+
+    let app = the_app(&upstream, catalog.clone(), &dir);
+    let response = app
+        .clone()
+        .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
+        .await
+        .expect("the response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = the_body(response).await;
+    assert_eq!(
+        body["deployment"]["mcp_mirror"]["available"], true,
+        "un despliegue con upstream declarado y con catalogo y almacen espeja"
+    );
+
+    // Y uno sin upstream declarado no espeja, y lo dice con el motivo.
+    let app = the_app_with(&upstream, catalog, &dir, cedar(), false);
+    let response = app
+        .oneshot(request("GET", "/api/v1/capabilities", Some("alice"), None))
+        .await
+        .expect("the response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = the_body(response).await;
+    assert_eq!(body["deployment"]["mcp_mirror"]["available"], false);
+    assert_eq!(
+        body["deployment"]["mcp_mirror"]["reason"],
+        "the MCP registry mirror is not configured in this deployment"
     );
 }
 

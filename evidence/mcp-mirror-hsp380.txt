@@ -67,24 +67,25 @@ test the_inventory_of_the_discovered_tests_is_reported ... ok
 test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
 $ cargo test --test hsp380_mcp_mirror
-running 16 tests
+running 17 tests
 test an_authenticator_that_cannot_answer_is_a_service_unavailable ... ok
 test the_client_cannot_write_against_the_mirror ... ok
-test an_external_package_is_not_vendored_and_is_never_fetched ... ok
+test the_deployment_says_that_it_mirrors ... ok
 test the_listing_says_where_every_descriptor_came_from ... ok
-test the_mark_of_the_upstream_is_kept_and_the_textual_order_is_not_the_rule ... ok
-test the_mirror_does_not_proxy_a_session_and_does_not_download ... ok
-test the_mirror_of_an_account_is_isolated ... ok
-test the_raw_surface_refuses_to_write_in_the_mirror_of_the_account ... ok
+test an_external_package_is_not_vendored_and_is_never_fetched ... ok
 test a_consumer_discovers_the_descriptor_and_downloads_the_package ... ok
+test the_mirror_does_not_proxy_a_session_and_does_not_download ... ok
+test the_mark_of_the_upstream_is_kept_and_the_textual_order_is_not_the_rule ... ok
 test the_listing_applies_the_approval_and_the_retirement ... ok
+test the_raw_surface_refuses_to_write_in_the_mirror_of_the_account ... ok
 test the_sync_of_an_upstream_outside_the_allowlist_is_refused ... ok
+test the_mirror_of_an_account_is_isolated ... ok
 test the_sync_brings_the_descriptors_of_the_upstream_verbatim ... ok
 test the_reading_of_the_mirror_is_authorized ... ok
 test the_sync_is_resumable ... ok
 test the_sync_is_idempotent ... ok
 test a_stale_copy_is_not_served ... ok
-test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
 
 $ cargo test --test hsp372_mcp_registry   # la comprobacion bidireccional
 running 47 tests
