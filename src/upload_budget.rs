@@ -122,12 +122,34 @@ impl std::fmt::Display for UploadBudgetRefusal {
 
 impl std::error::Error for UploadBudgetRefusal {}
 
+/// The key of a validation verdict (HSP-388 REV-03): the digest of the bytes,
+/// the version of the validator that judged them, and the identity the
+/// validator expected. The three travel together on purpose: an archive with
+/// another digest, a validation policy of another version, or another
+/// expected identity is **another key**, and never inherits a recorded mark.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ValidationKey {
+    /// The lowercase hex digest of the validated bytes.
+    pub digest: String,
+    /// The version of the validator that produced the verdict.
+    pub validator: String,
+    /// The identity the validation expected (`package@version` and the like).
+    pub identity: String,
+}
+
+/// The ceiling of recorded verdicts. The registry is a mark of "these exact
+/// bytes were already validated for this validator and identity", not a
+/// cache of content: when it fills, it is emptied wholesale and the next
+/// validations re-record. A cap keeps the budget bounded by construction.
+pub const MAX_VALIDATION_VERDICTS: usize = 4_096;
+
 /// Shared process-wide upload memory and concurrency gate.
 #[derive(Debug, Clone)]
 pub struct UploadBudget {
     limits: UploadBudgetLimits,
     slots: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
+    validations: Arc<std::sync::Mutex<std::collections::HashSet<ValidationKey>>>,
 }
 
 impl UploadBudget {
@@ -151,6 +173,7 @@ impl UploadBudget {
         Self {
             slots: Arc::new(Semaphore::new(limits.max_concurrent_uploads)),
             bytes: Arc::new(Semaphore::new(limits.max_in_flight_bytes)),
+            validations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
             limits,
         }
     }
@@ -249,6 +272,43 @@ impl UploadBudget {
         wire_bytes.saturating_add(decoded_upper)
     }
 
+    /// Whether these bytes were already validated by this validator version
+    /// for this expected identity (HSP-388 REV-03).
+    ///
+    /// Only **successes** are recorded, and only against the exact
+    /// [`ValidationKey`]: the digest, the validator version and the expected
+    /// identity. A tampered archive carries another digest, a validation
+    /// policy change bumps the validator version, an archive served for
+    /// another identity is another key — none of them can inherit a mark.
+    /// The trust admission and the authorization are **not** part of this
+    /// registry: they are judged per request, never cached here.
+    pub fn the_validation_verdict(&self, key: &ValidationKey) -> bool {
+        self.validations
+            .lock()
+            .expect("the verdict registry is never poisoned past a panic-free lock")
+            .contains(key)
+    }
+
+    /// Records a successful validation verdict under `key`.
+    pub fn record_validation(&self, key: ValidationKey) {
+        let mut verdicts = self
+            .validations
+            .lock()
+            .expect("the verdict registry is never poisoned past a panic-free lock");
+        if verdicts.len() >= MAX_VALIDATION_VERDICTS {
+            verdicts.clear();
+        }
+        verdicts.insert(key);
+    }
+
+    /// How many verdicts are recorded (tests and diagnostics).
+    pub fn recorded_verdicts(&self) -> usize {
+        self.validations
+            .lock()
+            .expect("the verdict registry is never poisoned past a panic-free lock")
+            .len()
+    }
+
     /// Acquires one concurrency slot and `bytes_needed` memory permits in strict
     /// deadlock-free order (`slots` then `bytes`).
     pub async fn acquire(&self, bytes_needed: usize) -> Result<UploadLease, UploadBudgetRefusal> {
@@ -305,6 +365,36 @@ async fn acquire_with_deadline(
         Ok(Ok(permit)) => Ok(permit),
         Ok(Err(_)) | Err(_) => Err(UploadBudgetRefusal::Saturated { retry_after_secs }),
     }
+}
+
+/// Runs CPU-bound work on a blocking worker with the byte reservation living
+/// **inside** the worker (HSP-388 REV-03).
+///
+/// The lease and the buffer travel into the worker's thread and come back out
+/// with the result: while the CPU-bound work runs, the reservation it needs
+/// is held even if the request that spawned it is cancelled — the cancelled
+/// future dies, the worker (and with it the lease and the bytes it reserves)
+/// runs until it finishes, and only then the permits return. On success the
+/// caller gets the work's outcome, the buffer back (to serve, without a
+/// second read) and the lease (to hold or release as it goes on).
+///
+/// On a worker panic the lease and the buffer die inside the panicking
+/// worker, the budget is whole again, and the panic surfaces as the
+/// [`tokio::task::JoinError`] of the await.
+pub async fn with_lease_on_worker<T, B>(
+    lease: UploadLease,
+    buffer: B,
+    work: impl FnOnce(&B) -> T + Send + 'static,
+) -> Result<(T, B, UploadLease), tokio::task::JoinError>
+where
+    B: Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let produced = work(&buffer);
+        (produced, buffer, lease)
+    })
+    .await
 }
 
 /// RAII reservation of one upload concurrency slot and a slice of global RAM.
@@ -477,6 +567,177 @@ mod tests {
         drop(held);
         assert_eq!(budget.available_slots(), 2);
         assert_eq!(budget.available_bytes(), 1000);
+    }
+
+    /// HSP-388 REV-03 AC#1: the reservation lives inside the worker for the
+    /// worker's whole life. The awaiting future is detached (the way a
+    /// cancelled request dies) while the worker is mid-flight on a
+    /// deterministic barrier: the budget must still show the reservation
+    /// held, and it must return only when the worker — and with it the
+    /// lease and the bytes — is gone.
+    #[tokio::test]
+    async fn the_lease_lives_inside_the_worker_through_a_cancellation() {
+        use std::sync::mpsc;
+
+        let budget = Arc::new(UploadBudget::new(UploadBudgetLimits {
+            max_metadata_bytes: 1024,
+            max_payload_bytes: 4096,
+            max_in_flight_bytes: 4096,
+            max_concurrent_uploads: 1,
+            acquire_timeout: Duration::from_secs(2),
+            retry_after_secs: 1,
+        }));
+        let lease = budget.acquire(4096).await.expect("the whole budget");
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        let task = tokio::spawn(super::with_lease_on_worker(
+            lease,
+            vec![7u8; 4096],
+            move |buffer: &Vec<u8>| {
+                started_tx.send(()).expect("the worker announces itself");
+                // The deterministic barrier: the worker holds the buffer
+                // (the bytes the reservation names) until the test opens.
+                let _open = gate_rx.recv();
+                buffer.len()
+            },
+        ));
+        // The helper runs inside a spawned task: it must be polled for the
+        // blocking worker to even start, so the wait yields instead of
+        // blocking the executor.
+        loop {
+            match started_rx.try_recv() {
+                Ok(()) => break,
+                Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("the worker died before starting")
+                }
+            }
+        }
+
+        // The request is cancelled: its future detaches and dies. The lease
+        // is not in it anymore, so the budget must stay held.
+        drop(task);
+        assert_eq!(
+            budget.available_bytes(),
+            0,
+            "the reservation returned while the worker still holds the bytes"
+        );
+
+        // The worker finishes; the result — the lease with it — is dropped,
+        // and only then the budget is whole again. The wait is a bounded
+        // yield loop, not a sleep: the release is the synchronous tail of
+        // the blocking task.
+        drop(gate_tx);
+        let mut yields = 0;
+        while budget.available_bytes() != 4096 && yields < 10_000 {
+            tokio::task::yield_now().await;
+            yields += 1;
+        }
+        assert_eq!(budget.available_bytes(), 4096, "the budget is whole again");
+    }
+
+    /// HSP-388 REV-03 AC#2: the validation concurrency is the budget's own
+    /// semaphore. One slot: a second validation saturates. N slots: N fit.
+    #[tokio::test]
+    async fn the_validation_concurrency_is_one_at_a_time_with_one_slot_and_n_with_n() {
+        let one_at_a_time = UploadBudget::new(UploadBudgetLimits {
+            max_metadata_bytes: 1024,
+            max_payload_bytes: 4096,
+            max_in_flight_bytes: 4096,
+            max_concurrent_uploads: 1,
+            acquire_timeout: Duration::ZERO,
+            retry_after_secs: 3,
+        });
+        let first = one_at_a_time.acquire(4096).await.expect("the first fits");
+        let second = one_at_a_time.acquire(4096).await;
+        assert!(
+            matches!(
+                second,
+                Err(UploadBudgetRefusal::Saturated {
+                    retry_after_secs: 3
+                })
+            ),
+            "with one slot, a second validation saturates"
+        );
+        drop(first);
+        assert_eq!(one_at_a_time.available_slots(), 1);
+
+        let four_at_once = UploadBudget::new(UploadBudgetLimits {
+            max_metadata_bytes: 1024,
+            max_payload_bytes: 4096,
+            max_in_flight_bytes: 16 * 1024,
+            max_concurrent_uploads: 4,
+            acquire_timeout: Duration::ZERO,
+            retry_after_secs: 3,
+        });
+        let leases: Vec<_> = futures_util::future::join_all((0..4).map(|_| {
+            let budget = &four_at_once;
+            async move { budget.acquire(4096).await }
+        }))
+        .await;
+        assert!(
+            leases.iter().all(|lease| lease.is_ok()),
+            "with four slots, four validations fit"
+        );
+        assert_eq!(four_at_once.available_slots(), 0);
+    }
+
+    /// HSP-388 REV-03 AC#3: a mark is bound to the digest, the validator
+    /// version and the expected identity. A tampered archive (other
+    /// digest), a new validation policy (other validator version) or
+    /// another identity is another key and never inherits it.
+    #[test]
+    fn a_validation_verdict_is_never_inherited_across_digest_validator_or_identity() {
+        let budget = tight_budget(4096, 1);
+        let key = crate::upload_budget::ValidationKey {
+            digest: "aa".repeat(32),
+            validator: "apm-verify-1".to_string(),
+            identity: "acme/web-skills@1.0.0".to_string(),
+        };
+        assert!(!budget.the_validation_verdict(&key), "nothing recorded yet");
+        budget.record_validation(key.clone());
+        assert!(budget.the_validation_verdict(&key), "the mark answers");
+        assert_eq!(budget.recorded_verdicts(), 1);
+
+        let tampered = crate::upload_budget::ValidationKey {
+            digest: "bb".repeat(32),
+            validator: key.validator.clone(),
+            identity: key.identity.clone(),
+        };
+        let policy_changed = crate::upload_budget::ValidationKey {
+            digest: key.digest.clone(),
+            validator: "apm-verify-2".to_string(),
+            identity: key.identity.clone(),
+        };
+        let other_identity = crate::upload_budget::ValidationKey {
+            digest: key.digest.clone(),
+            validator: key.validator.clone(),
+            identity: "acme/other-skills@1.0.0".to_string(),
+        };
+        for other in [&tampered, &policy_changed, &other_identity] {
+            assert!(
+                !budget.the_validation_verdict(other),
+                "a mark is never inherited across {other:?}"
+            );
+        }
+    }
+
+    /// The verdict registry is bounded by construction: past the cap it is
+    /// emptied wholesale, so the budget never grows with the served set.
+    #[test]
+    fn the_verdict_registry_is_bounded() {
+        let budget = tight_budget(4096, 1);
+        for index in 0..(crate::upload_budget::MAX_VALIDATION_VERDICTS + 8) {
+            budget.record_validation(crate::upload_budget::ValidationKey {
+                digest: format!("{index:064x}"),
+                validator: "apm-verify-1".to_string(),
+                identity: "acme/web-skills@1.0.0".to_string(),
+            });
+        }
+        assert!(
+            budget.recorded_verdicts() <= crate::upload_budget::MAX_VALIDATION_VERDICTS,
+            "the registry stays within its cap"
+        );
     }
 }
 

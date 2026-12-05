@@ -440,17 +440,25 @@ async fn the_publish(
     // Run CPU-bound ZIP decompression validation and SHA-256 hashing on a
     // blocking worker thread so large archives never stall the Tokio reactor.
     // `Bytes::clone` is an O(1) refcount bump (zero buffer copy).
+    //
+    // The lease travels WITH the worker (HSP-388 REV-03): a request that is
+    // cancelled mid-verification leaves the worker holding the reservation
+    // until the bytes it reserves die with it, and the budget is whole again
+    // only when the worker is done. On success the lease comes back to the
+    // handler and keeps covering the buffer through the CAS write below.
     let bytes_for_verify = bytes.clone();
     let package_for_verify = package.clone();
     let version_for_verify = version.to_string();
-    let verified = tokio::task::spawn_blocking(move || {
-        apm::verify_package(&bytes_for_verify, &package_for_verify, &version_for_verify)?;
-        Ok::<ContentDigest, apm::PackageError>(ContentDigest::of_bytes(&bytes_for_verify))
-    })
-    .await
-    .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+    let (verified, verified_buffer, lease) =
+        crate::upload_budget::with_lease_on_worker(lease, bytes_for_verify, move |buffer| {
+            apm::verify_package(buffer, &package_for_verify, &version_for_verify)
+                .map(|verified_package| (verified_package, ContentDigest::of_bytes(buffer)))
+        })
+        .await
+        .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+    drop(verified_buffer);
     let candidate_digest = match verified {
-        Ok(digest) => digest,
+        Ok((_, digest)) => digest,
         Err(apm::PackageError::TooLarge) => return Err(Failure::Raw(RawApiError::PayloadTooLarge)),
         Err(other) => return Err(Failure::Validation(vec![other.to_string()])),
     };
@@ -1119,44 +1127,88 @@ async fn the_proxy_archive_of(
     if !apm::valid_sha256(&hex) {
         return Err(Failure::the_absence());
     }
-    // The bytes are the ones the digest names, and the package is one
-    // this dialect accepts: the limits of the dialect (the size of the
-    // archive, the number of entries, the expansion of the entries) are
-    // the limits of the proxy path too.
-    {
-        let bytes = the_content_store(state)?
-            .get(&served.asset.digest)
-            .await
-            .map_err(|error| the_blob_error(&error))?
-            .to_vec();
-        let package_for_verify = package.clone();
-        let version_for_verify = version.to_string();
-        // The validation is CPU-bound: it never stalls the reactor.
-        let verified = tokio::task::spawn_blocking(move || {
-            apm::verify_package(&bytes, &package_for_verify, &version_for_verify)
-        })
-        .await
-        .map_err(|_| Failure::Raw(RawApiError::Internal))?;
-        if let Err(error) = verified {
-            return Err(match error {
-                apm::PackageError::TooLarge => Failure::Raw(RawApiError::PayloadTooLarge),
-                _ => Failure::the_problem(
-                    StatusCode::BAD_GATEWAY,
-                    "invalid",
-                    "the upstream did not deliver a package this dialect accepts",
-                ),
-            });
-        }
-    }
     let length = served.asset.size_bytes;
-    let body = if head {
-        Body::empty()
-    } else {
+    // The size is judged **before** one byte is materialized (HSP-388
+    // REV-03): an archive the dialect refuses or that the deployment's
+    // in-flight budget can never hold is a `413` with zero reads.
+    let archive_cap = apm::MAX_ARCHIVE_BYTES
+        .min(state.upload_budget.max_payload_bytes())
+        .min(state.upload_budget.max_in_flight_bytes());
+    if length > archive_cap as u64 {
+        return Err(Failure::Raw(RawApiError::PayloadTooLarge));
+    }
+    // Validate **once** (HSP-388 REV-03): the verdict is bound to the
+    // digest, the version of the validator and the identity the URL names.
+    // A tampered archive (other digest), a new validation policy (other
+    // validator version) or another identity is another key and never
+    // inherits the mark. The trust admission above and the authorization of
+    // the surface are judged **per request** and never travel with it.
+    let verdict_key = crate::upload_budget::ValidationKey {
+        digest: hex.clone(),
+        validator: apm::VALIDATOR_VERSION.to_string(),
+        identity: format!("{}@{version}", package.id()),
+    };
+    let mut validated_bytes: Option<Bytes> = None;
+    if !state.upload_budget.the_validation_verdict(&verdict_key) {
+        // The archive occupies the deployment's budget like an upload of
+        // the same bytes would: one concurrency slot and its own bytes,
+        // acquired in the budget's fixed order before the read.
+        let lease = state
+            .upload_budget
+            .acquire(length as usize)
+            .await
+            .map_err(Failure::from)?;
         let bytes = the_content_store(state)?
             .get(&served.asset.digest)
             .await
             .map_err(|error| the_blob_error(&error))?;
-        Body::from(bytes)
+        let package_for_verify = package.clone();
+        let version_for_verify = version.to_string();
+        // The validation is CPU-bound: it never stalls the reactor, and the
+        // lease travels with the worker — a request cancelled mid-validation
+        // leaves the worker holding the reservation until the bytes die
+        // with it. The single read that validates is the one that serves.
+        let (verified, bytes, lease) =
+            crate::upload_budget::with_lease_on_worker(lease, Bytes::from(bytes), move |buffer| {
+                apm::verify_package(buffer, &package_for_verify, &version_for_verify)
+            })
+            .await
+            .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+        drop(lease);
+        match verified {
+            Ok(_) => {
+                state.upload_budget.record_validation(verdict_key);
+                validated_bytes = Some(bytes);
+            }
+            Err(apm::PackageError::TooLarge) => {
+                return Err(Failure::Raw(RawApiError::PayloadTooLarge));
+            }
+            Err(_) => {
+                return Err(Failure::the_problem(
+                    StatusCode::BAD_GATEWAY,
+                    "invalid",
+                    "the upstream did not deliver a package this dialect accepts",
+                ));
+            }
+        }
+    }
+    let body = if head {
+        Body::empty()
+    } else {
+        match validated_bytes {
+            // The very bytes that were validated, served without a second
+            // read of the CAS.
+            Some(bytes) => Body::from(bytes),
+            // A fresh verdict answered the validation: the GET reads the
+            // archive once, to serve it.
+            None => {
+                let bytes = the_content_store(state)?
+                    .get(&served.asset.digest)
+                    .await
+                    .map_err(|error| the_blob_error(&error))?;
+                Body::from(bytes)
+            }
+        }
     };
     let mut response = (StatusCode::OK, body).into_response();
     response.headers_mut().insert(
@@ -2223,10 +2275,10 @@ mod rev03 {
     /// REV-03 AC#2/AC#3, read counter: one GET validates once and serves the
     /// very bytes it validated; a HEAD right after answers from the verdict
     /// without re-reading nor re-decompressing; a second GET reads the body
-    /// only. Today the archive is read twice per GET (validate + serve), the
-    /// HEAD pays a full read and a full decompression, and every request
-    /// revalidates from zero — five materializations of the archive for what
-    /// the contract fixes at two.
+    /// only. The red run of this cell (commit `0cb137b`, over `41304d5`)
+    /// measured five materializations of the archive for what the contract
+    /// fixes at two: two reads per GET (validate + serve), one full
+    /// re-validation per HEAD, and zero reuse between requests.
     #[tokio::test]
     async fn the_proxy_reads_the_zip_once_a_head_answers_from_the_verdict_and_a_get_reads_the_body_only()
      {
@@ -2238,8 +2290,8 @@ mod rev03 {
         let after_first = fixture.zip_reads();
         assert_eq!(
             after_first, 1,
-            "RED (HSP-388 REV-03): today the GET materializes the archive \
-             twice — once to validate it and once again to serve it"
+            "the GET materializes the archive once: the read that validates \
+             is the read that serves (it was twice before REV-03)"
         );
 
         // The HEAD right after: the verdict the GET left must answer it.
@@ -2248,9 +2300,9 @@ mod rev03 {
         let after_head = fixture.zip_reads();
         assert_eq!(
             after_head, 1,
-            "RED (HSP-388 REV-03): today the HEAD re-reads and \
-             re-decompresses an archive that was just validated for the \
-             same digest, validator and identity"
+            "the HEAD answers from the verdict of the same digest, validator \
+             and identity, without re-reading nor re-decompressing (it \
+             re-validated from zero before REV-03)"
         );
 
         // The second GET: the verdict holds, only the body is read.
@@ -2259,16 +2311,15 @@ mod rev03 {
         let total = fixture.zip_reads();
         assert_eq!(
             total, 2,
-            "RED (HSP-388 REV-03): today every request revalidates from \
-             zero and pays two reads again"
+            "the second GET reads the archive once, to serve it (it paid \
+             two reads plus a full re-validation before REV-03)"
         );
     }
 
     /// REV-03 AC#2, size before materializing: an archive the budget cannot
     /// ever hold is refused before one byte of it is read from the CAS.
-    /// Today the proxy path ignores the budget entirely: it materializes the
-    /// archive (twice) and decompresses it, whatever the deployment's
-    /// memory budget says.
+    /// The red run of this cell (commit `0cb137b`, over `41304d5`) served a
+    /// `200` with two reads: the proxy path ignored the budget entirely.
     #[tokio::test]
     async fn the_proxy_refuses_an_archive_the_budget_cannot_hold_without_reading_it() {
         let tight = UploadBudgetLimits {
@@ -2290,9 +2341,94 @@ mod rev03 {
         assert_eq!(
             fixture.zip_reads(),
             0,
-            "RED (HSP-388 REV-03): today the refusal does not happen — \
-             the archive is materialized and decompressed before any size \
-             judgement that could refuse it"
+            "the refusal happens before one byte is read (two reads and a \
+             full decompression happened before REV-03)"
+        );
+    }
+
+    /// REV-03 AC#2, concurrency: while the budget's slots are held by
+    /// validations in flight, another validation saturates and answers
+    /// `503` with `Retry-After`, without reading the archive. The red run
+    /// of this cell (commit `0cb137b`, over `41304d5`) served the archive
+    /// whatever the budget was doing.
+    #[tokio::test]
+    async fn the_proxy_serves_503_without_reading_when_the_validation_budget_is_saturated() {
+        let limits = UploadBudgetLimits {
+            max_metadata_bytes: 256 * 1024,
+            max_payload_bytes: 32 * 1024 * 1024,
+            max_in_flight_bytes: 32 * 1024 * 1024,
+            max_concurrent_uploads: 1,
+            acquire_timeout: std::time::Duration::ZERO,
+            retry_after_secs: 7,
+        };
+        let fixture = the_proxy_fixture(limits).await;
+
+        // One validation is in flight: the budget's only slot is held.
+        let in_flight = fixture
+            .state
+            .upload_budget
+            .acquire(fixture.entry.size_bytes as usize)
+            .await
+            .expect("the in-flight validation holds the slot");
+
+        let answer = the_proxy_answer(&fixture, false).await;
+        assert_eq!(
+            answer.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a saturated validation budget answers 503"
+        );
+        assert_eq!(
+            answer
+                .headers()
+                .get(header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok()),
+            Some("7"),
+            "the saturation carries its Retry-After"
+        );
+        assert_eq!(
+            fixture.zip_reads(),
+            0,
+            "the saturated request does not materialize the archive"
+        );
+        drop(in_flight);
+    }
+
+    /// REV-03 AC#3, the trust gate stays per request: on the trusted
+    /// channel, a digest without an active grant is hidden **before** the
+    /// budget or the verdict registry are consulted — the verdict can never
+    /// serve what the channel hides. A missing ledger fails closed.
+    #[tokio::test]
+    async fn the_trusted_channel_hides_the_digest_before_any_verdict_or_read() {
+        let fixture = the_proxy_fixture(the_roomy_limits()).await;
+        // The trusted channel: `trust.serve` is not `open`.
+        let mut trusted = fixture.repository.clone();
+        trusted.config.config_settings["trust"] = serde_json::json!({ "serve": "trusted" });
+
+        let answer = match the_proxy_archive_of(
+            &fixture.state,
+            &fixture.context,
+            &trusted,
+            &fixture.package,
+            &fixture.entry,
+            false,
+            "rev03",
+        )
+        .await
+        {
+            Ok(response) => response,
+            Err(failure) => failure.into_response(),
+        };
+        assert_eq!(
+            answer.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "a trusted channel without a ledger fails closed (Unavailable), \
+             never serves from a verdict"
+        );
+        assert_eq!(
+            fixture.zip_reads(),
+            0,
+            "nothing is read, validated or served for a digest the channel \
+             does not admit"
         );
     }
 
@@ -2300,16 +2436,14 @@ mod rev03 {
     /// body is buffered under the lease, the verification runs on a
     /// `spawn_blocking` worker, and the request is cancelled while the
     /// worker holds the archive. The reservation must live as long as the
-    /// bytes it reserves do. Today the lease lives in the request future
-    /// (`the_publish` keeps it out of the closure), so the cancellation
-    /// hands the permits back while the worker still holds the archive in
-    /// RAM, and the budget over-admits.
+    /// bytes it reserves do.
     ///
     /// The barriers are deterministic channels, not sleeps: the case waits
-    /// for the worker to start, cancels the future, observes the budget,
-    /// and only then lets the worker finish.
+    /// for the worker to start, detaches the awaiting future the way a
+    /// cancelled request dies, observes the budget, and only then lets the
+    /// worker finish.
     #[tokio::test]
-    async fn a_cancelled_publish_leaves_the_reservation_held_while_the_worker_verifies() {
+    async fn a_cancelled_publish_keeps_the_reservation_held_until_the_worker_finishes() {
         use std::sync::mpsc;
 
         let limits = UploadBudgetLimits {
@@ -2335,9 +2469,8 @@ mod rev03 {
             .expect("the body is buffered under the lease");
         assert_eq!(bytes.len(), archive.len());
 
-        // The exact verification seam of the hosted publish: the worker
-        // owns a `Bytes` clone of the reservation, the lease does not travel
-        // with it (that is today's shape, and today's defect).
+        // The exact verification seam of the hosted publish as it stands
+        // now: the lease travels with the worker, not with the request.
         let bytes_for_verify = bytes.clone();
         let package = PackageRef {
             owner: THE_PACKAGE.0.to_string(),
@@ -2345,34 +2478,59 @@ mod rev03 {
         };
         let (started_tx, started_rx) = mpsc::channel::<()>();
         let (gate_tx, gate_rx) = mpsc::channel::<()>();
-        let worker = tokio::task::spawn_blocking(move || {
-            started_tx.send(()).expect("the worker announces itself");
-            // The deterministic barrier: the worker is alive and holds the
-            // archive until the test releases it.
-            let _open = gate_rx.recv();
-            apm::verify_package(&bytes_for_verify, &package, THE_VERSION).is_ok()
-        });
-        started_rx
-            .recv()
-            .expect("the verification worker is in flight");
+        let verification = tokio::spawn(crate::upload_budget::with_lease_on_worker(
+            lease,
+            bytes_for_verify,
+            move |buffer: &Bytes| {
+                started_tx.send(()).expect("the worker announces itself");
+                // The deterministic barrier: the worker is alive and holds
+                // the archive until the test releases it.
+                let _open = gate_rx.recv();
+                apm::verify_package(buffer, &package, THE_VERSION).is_ok()
+            },
+        ));
+        // The helper runs inside a spawned task: it must be polled for the
+        // blocking worker to even start, so the wait yields instead of
+        // blocking the executor.
+        loop {
+            match started_rx.try_recv() {
+                Ok(()) => break,
+                Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("the verification worker died before starting")
+                }
+            }
+        }
 
-        // The request is cancelled: its future — the lease's only owner in
-        // today's shape — drops while the worker runs.
-        drop(lease);
+        // The request is cancelled: its future detaches and dies. The lease
+        // is inside the worker now, so the budget stays held: the permits
+        // `read_archive_body` reserved (the archive's own length) are still
+        // out.
+        drop(verification);
 
+        let reserved = 1024 * 1024 - archive.len();
         assert_eq!(
             budget.available_bytes(),
-            0,
-            "RED (HSP-388 REV-03): the reservation returned to the budget \
-             while the spawn_blocking worker still holds the reserved bytes"
+            reserved,
+            "HSP-388 REV-03: the reservation must live while the worker \
+             holds the reserved bytes, cancellation or not"
         );
 
-        // The worker finishes; with it the bytes die. From here on the
-        // budget is free again.
+        // The worker finishes; with it the lease and the bytes die. From
+        // here on the budget is free again. The wait is a bounded yield
+        // loop, not a sleep: the release is the synchronous tail of the
+        // blocking task.
         drop(gate_tx);
-        let verified = worker.await.expect("the worker joins");
-        assert!(verified, "the fixture is a valid package");
-        assert_eq!(budget.available_bytes(), 1024 * 1024);
+        let mut yields = 0;
+        while budget.available_bytes() != 1024 * 1024 && yields < 10_000 {
+            tokio::task::yield_now().await;
+            yields += 1;
+        }
+        assert_eq!(
+            budget.available_bytes(),
+            1024 * 1024,
+            "the budget is whole again once the worker is gone"
+        );
     }
 
     /// The representative case of the measurement (HSP-388): repeated
