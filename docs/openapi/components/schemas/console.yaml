@@ -208,6 +208,7 @@ DeploymentCapabilities:
     - trusted_publishers
     - investigations
     - mcp_registry
+    - mcp_mirror
   properties:
     repository_creation: { $ref: './console.yaml#/DeploymentFeatureCapability' }
     catalog_search: { $ref: './console.yaml#/DeploymentFeatureCapability' }
@@ -220,6 +221,7 @@ DeploymentCapabilities:
     trusted_publishers: { $ref: './console.yaml#/DeploymentFeatureCapability' }
     investigations: { $ref: './console.yaml#/DeploymentFeatureCapability' }
     mcp_registry: { $ref: './console.yaml#/DeploymentFeatureCapability' }
+    mcp_mirror: { $ref: './console.yaml#/DeploymentFeatureCapability' }
 
 ProfileCapability:
   type: object

@@ -1874,6 +1874,307 @@ paths:
                 $ref: '#/components/schemas/McpProblem'
       security:
         - BearerAuth: []
+  /api/v1/mcp/mirror/sync:
+    post:
+      tags:
+        - mcp
+      operationId: mcpMirrorSync
+      summary: Sincronizar el registro configurado
+      description: |
+        Una corrida de la sincronización: lee el upstream **página a página**, se detiene en su límite, y deja detrás el cursor y la marca de agua con los que la siguiente corrida continúa.
+        La corrida es **idempotente**: una página que se lee dos veces no escribe nada la segunda vez. Es **reanudable**: una corrida que se detiene en el límite conserva el cursor del upstream y la marca de agua, y la siguiente le pregunta exactamente lo mismo al upstream.
+        Lo que se guarda es el **documento del fabricante, literal**: el espejo no lo reescribe ni lo re-firma, y el digest que lo identifica es el del fabricante. Lo que se sincroniza **no** es visible para los clientes hasta que alguien lo **aprueba**: la sincronización no aprueba nada.
+        El cuerpo es opcional; sin él la corrida toma los límites de la configuración.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                max_pages:
+                  type: integer
+                  minimum: 1
+                  description: Cuántas páginas lee la corrida como máximo.
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 100
+                  description: Cuántos registros trae una página.
+      responses:
+        '200':
+          description: |
+            Lo que hizo la corrida: las páginas, los registros, los que se escribieron, los que ya estaban, los que el upstream retiró, los que se rechazaron, los conflictos, el cursor y la marca de agua. Y la lista de los descriptores que esperan una revisión.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpMirrorSyncResult'
+        '400':
+          description: |
+            El cuerpo no es un documento JSON, o un límite no vale (las páginas o los registros están fuera de su rango). La superficie contesta **siempre** en `application/problem+json`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '401':
+          description: |
+            La petición no lleva credencial. La respuesta la da la **verga administrativa**, antes de que corra ningún manejador, y por eso es en **texto plano**.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '403':
+          description: |
+            La **verja administrativa** (en texto plano) deniega el permiso de la superficie administrativa.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
+        '500':
+          description: |
+            La autorización no se pudo pedir. La respuesta la da la **verga administrativa**, en texto plano.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '502':
+          description: |
+            El upstream no se pudo leer: no está en la allowlist de egress del despliegue, no contesta, o su respuesta no es el listado del contrato. La respuesta la da el **espejo**, en `application/problem+json`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '503':
+          description: |
+            El espejo no está configurado en este despliegue, o el catálogo o el almacén de contenido no están disponibles.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+      security:
+        - BearerAuth: []
+  /api/v1/mcp/mirror/descriptors/{name}/versions/{version}:
+    put:
+      tags:
+        - mcp
+      operationId: mcpMirrorReview
+      summary: Aprobar o revocar un descriptor sincronizado
+      description: |
+        La revisión de un descriptor sincronizado: alguien lo **aprueba**, o revoca la aprobación.
+        La aprobación y la sincronización son dos actos distintos: un descriptor recién sincronizado está **pendiente** y el listado privado no lo muestra hasta que alguien lo aprueba. Y una aprobación revocada no vuelve por repetir el acto: aprobarla otra vez es una decisión **nueva**, de alguien nuevo.
+        El documento del fabricante no se toca: la revisión decide si se sirve, no qué dice.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: 'El nombre del servidor: un namespace y un nombre, con la barra codificada.'
+          schema:
+            type: string
+          example: acme%2Fweather
+        - name: version
+          in: path
+          required: true
+          description: La versión del servidor; una versión, no un rango.
+          schema:
+            type: string
+          example: 1.0.0
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - decision
+              properties:
+                decision:
+                  type: string
+                  enum:
+                    - approve
+                    - revoke
+                  description: La decisión de la revisión.
+                reason:
+                  type: string
+                  description: Por qué, si quien revisa lo dice.
+      responses:
+        '200':
+          description: El descriptor con su revisión nueva.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpMirrorDescriptor'
+        '400':
+          description: |
+            El nombre del camino no es un nombre de servidor, la versión no es una versión, o el cuerpo no es una revisión. La superficie contesta **siempre** en `application/problem+json`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '401':
+          description: |
+            La petición no lleva credencial. La respuesta la da la **verga administrativa**, en **texto plano**.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '403':
+          description: |
+            La **verja administrativa** (en texto plano) deniega el permiso de la superficie administrativa.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '404':
+          description: No hay ningún descriptor sincronizado con ese nombre y esa versión.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
+        '500':
+          description: |
+            La autorización no se pudo pedir. La respuesta la da la **verga administrativa**, en texto plano.
+          content:
+            text/plain:
+              schema:
+                type: string
+        '503':
+          description: El catálogo o el almacén de contenido no están disponibles.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+      security:
+        - BearerAuth: []
+  /api/v1/mcp/mirror/servers:
+    get:
+      tags:
+        - mcp
+      operationId: mcpMirrorListServers
+      summary: Los descriptores sincronizados de la cuenta
+      description: |
+        La página de los descriptores que el espejo sincronizó y que están **aprobados**, con la procedencia de cada uno (el upstream del que vinieron, el estado que el upstream declara y el digest del documento del fabricante) y el estado explícito de sus paquetes.
+        El listado aplica tres reglas: la **aprobación** (un descriptor pendiente de revisión no está), la **retirada** (un descriptor que el upstream declara `deleted` no está, aunque el upstream lo marque como su última versión) y el **aislamiento** (el espejo de una cuenta no se ve en la de otra).
+        Un descriptor sincronizado **no** es un paquete descargado: el estado de cada paquete lo dice (`hosted`, `mirrorable`, `not_vendored` o `not_ready_offline`).
+      parameters:
+        - name: limit
+          in: query
+          required: false
+          description: Cuántos descriptores trae la página (1 a 100).
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 30
+      responses:
+        '200':
+          description: La página de los descriptores aprobados.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpMirrorList'
+        '400':
+          description: |
+            Un filtro no vale: el `limit` no es un número entre 1 y 100. La superficie contesta **siempre** en `application/problem+json`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '401':
+          description: La petición no lleva credencial.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '403':
+          description: El permiso de leer el espejo de la cuenta no está concedido.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
+        '503':
+          description: |
+            El catálogo, el almacén de contenido o el autenticador no están disponibles.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+      security:
+        - BearerAuth: []
+  /api/v1/mcp/mirror/servers/{name}/versions/{version}:
+    get:
+      tags:
+        - mcp
+      operationId: mcpMirrorGetServerVersion
+      summary: Un descriptor sincronizado
+      description: |
+        El descriptor sincronizado: el **documento del fabricante**, tal y como él lo publicó (el espejo no lo reescribe ni lo re-firma), su procedencia, su revisión y el estado de sus paquetes.
+        La procedencia dice de dónde vino (el upstream configurado y el estado que declara) y el digest es **del fabricante**: es el digest del documento que él publicó.
+        Un descriptor que no está aprobado, o que el upstream ha retirado, o que ha caducado, es un `404`: el listado y el detalle aplican las mismas reglas.
+      parameters:
+        - name: name
+          in: path
+          required: true
+          description: 'El nombre del servidor: un namespace y un nombre, con la barra codificada.'
+          schema:
+            type: string
+          example: acme%2Fweather
+        - name: version
+          in: path
+          required: true
+          description: La versión del servidor.
+          schema:
+            type: string
+          example: 1.0.0
+      responses:
+        '200':
+          description: El descriptor, con su procedencia y su revisión.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/McpMirrorDescriptor'
+        '400':
+          description: |
+            El nombre del camino no es un nombre de servidor, o el camino no se puede leer: la superficie contesta **siempre** en `application/problem+json`.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '401':
+          description: La petición no lleva credencial.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '403':
+          description: El permiso de leer el espejo de la cuenta no está concedido.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '404':
+          description: |
+            No hay ningún descriptor sincronizado con ese nombre y esa versión que pueda servirse: no existe, no está aprobado, el upstream lo ha retirado, o ha caducado.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+        '408':
+          description: La petición tardó más que el tiempo máximo de la petición.
+        '503':
+          description: |
+            El catálogo, el almacén de contenido o el autenticador no están disponibles.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/McpProblem'
+      security:
+        - BearerAuth: []
 components:
   securitySchemes:
     ApiKeyAuth:
@@ -2793,6 +3094,7 @@ components:
         - trusted_publishers
         - investigations
         - mcp_registry
+        - mcp_mirror
       properties:
         repository_creation:
           $ref: '#/components/schemas/DeploymentFeatureCapability'
@@ -2815,6 +3117,8 @@ components:
         investigations:
           $ref: '#/components/schemas/DeploymentFeatureCapability'
         mcp_registry:
+          $ref: '#/components/schemas/DeploymentFeatureCapability'
+        mcp_mirror:
           $ref: '#/components/schemas/DeploymentFeatureCapability'
     Capabilities:
       type: object
@@ -3928,3 +4232,321 @@ components:
           description: Los remotos que sirve el servidor.
           items:
             $ref: '#/components/schemas/McpRemote'
+    McpMirrorSyncReport:
+      type: object
+      description: |
+        La cuenta de una corrida: lo que se leyó, lo que se escribió y lo que quedó pendiente.
+      required:
+        - upstream_id
+        - pages
+        - records
+        - created
+        - unchanged
+        - retired
+        - refused
+        - conflicts
+        - completed
+      properties:
+        upstream_id:
+          type: string
+          description: El identificador del upstream configurado.
+          example: official
+        pages:
+          type: integer
+          description: Cuántas páginas se leyeron.
+          example: 1
+        records:
+          type: integer
+          description: Cuántos registros envió el upstream.
+          example: 2
+        created:
+          type: integer
+          description: Cuántas copias se escribieron.
+          example: 2
+        unchanged:
+          type: integer
+          description: Cuántas copias ya estaban y no cambiaron.
+          example: 0
+        retired:
+          type: integer
+          description: |
+            Cuántos descriptores declaró el upstream como retirados (`deleted`).
+          example: 1
+        refused:
+          type: integer
+          description: Cuántos registros del upstream no se pudieron leer.
+          example: 0
+        conflicts:
+          type: integer
+          description: |
+            Cuántos descriptores cambiaron de documento y no se reescribieron: el fabricante tampoco reescribe lo que publicó.
+          example: 0
+        completed:
+          type: boolean
+          description: |
+            Si la corrida llegó al final del listado. Si no, el cursor y la marca de agua quedan donde estaban y la siguiente corrida continúa.
+          example: true
+        resumed_from:
+          type: string
+          nullable: true
+          description: |
+            El cursor del upstream con el que empezó la corrida, si retomó una anterior. Es **opaco**: se reenvía tal cual.
+        next_cursor:
+          type: string
+          nullable: true
+          description: El cursor que queda para la siguiente corrida.
+        updated_since:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            La marca de agua con la que se le pidió al upstream. Es el filtro `updated_since`, que en el upstream implica `include_deleted`: por eso una retirada no se pierde.
+        watermark:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            La marca de agua que queda detrás. Solo se mueve cuando la corrida **completó**.
+    McpMirrorSyncResult:
+      type: object
+      description: Lo que hizo una corrida de la sincronización.
+      required:
+        - upstream
+        - report
+        - pending
+      properties:
+        upstream:
+          type: string
+          description: El identificador del upstream configurado.
+          example: official
+        report:
+          $ref: '#/components/schemas/McpMirrorSyncReport'
+        pending:
+          type: array
+          description: |
+            Los descriptores que esperan una revisión: `nombre:versión`. Un descriptor sincronizado no está aprobado, y sin aprobación no aparece en el listado privado.
+          items:
+            type: string
+          example:
+            - acme/weather:1.0.0
+    McpMirrorProvenance:
+      type: object
+      description: De dónde vino el descriptor.
+      required:
+        - upstream_id
+        - upstream_base
+        - status
+        - is_latest
+        - retrieved_at
+        - document_digest
+      properties:
+        upstream_id:
+          type: string
+          description: El identificador del upstream configurado.
+          example: official
+        upstream_base:
+          type: string
+          description: |
+            La base del upstream configurado. Es el **único** destino al que va el espejo: las direcciones de un descriptor no deciden a dónde se va.
+          example: https://registry.modelcontextprotocol.io/
+        status:
+          type: string
+          enum:
+            - active
+            - deprecated
+            - deleted
+          description: |
+            El estado que declara el upstream. Un descriptor `deleted` está retirado, aunque el upstream lo marque como su última versión.
+          example: active
+        status_message:
+          type: string
+          nullable: true
+          description: La advertencia del upstream, si la declara.
+        published_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Cuándo lo publicó el upstream.
+        is_latest:
+          type: boolean
+          description: |
+            La marca del upstream. El espejo **no la recalcula**: el listado del upstream va por texto y la marca la calcula por precedencia.
+          example: true
+        retrieved_at:
+          type: string
+          format: date-time
+          description: Cuándo lo leyó el espejo.
+        document_digest:
+          type: string
+          description: |
+            El digest del **documento del fabricante**. Es el digest de lo que él publicó, no el de una reescritura.
+          example: 4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c
+    McpMirrorApproval:
+      type: object
+      description: |
+        La revisión del descriptor. Un descriptor sincronizado está `pending` y el listado privado no lo muestra hasta que alguien lo aprueba.
+      required:
+        - state
+      properties:
+        state:
+          type: string
+          enum:
+            - pending
+            - approved
+            - revoked
+          description: El estado de la revisión.
+          example: approved
+        by:
+          type: string
+          description: Quién aprobó o revocó, si alguien lo hizo.
+          example: alice
+        at:
+          type: string
+          format: date-time
+          description: Cuándo se decidió.
+        reason:
+          type: string
+          nullable: true
+          description: Por qué se revocó, si se dijo.
+    McpMirrorPackageState:
+      type: object
+      description: |
+        Lo que este despliegue puede hacer con el paquete. Es **explícito**: un catálogo de descriptores no es una caché de binarios.
+      required:
+        - kind
+      properties:
+        kind:
+          type: string
+          enum:
+            - hosted
+            - mirrorable
+            - not_vendored
+            - not_ready_offline
+          description: |
+            `hosted`: el paquete lo aloja este despliegue. `mirrorable`: se puede pedir al espejo de este despliegue para ese ecosistema. `not_vendored`: es una referencia a otro registro y este despliegue no la aloja ni la descarga. `not_ready_offline`: el despliegue no puede alcanzar al upstream ahora, así que los bytes no están prometidos.
+          example: hosted
+        repository:
+          type: string
+          description: El repositorio de la cuenta que lo guarda o lo espeja.
+          example: npm-hosted
+        digest:
+          type: string
+          description: El digest del artefacto en el catálogo (con `hosted`).
+        format:
+          type: string
+          description: El formato del repositorio que lo espeja (con `mirrorable`).
+          example: npm
+        path:
+          type: string
+          nullable: true
+          description: |
+            La ruta del paquete en ese espejo, cuando se puede calcular sin preguntarle a nadie (con `mirrorable`).
+          example: weather-mcp/-/weather-mcp-1.0.0.tgz
+    McpMirrorPackage:
+      type: object
+      description: Un paquete de un descriptor sincronizado.
+      required:
+        - registry_type
+        - identifier
+        - state
+      properties:
+        registry_type:
+          type: string
+          description: El tipo de registro del que viene el paquete.
+          example: npm
+        identifier:
+          type: string
+          description: El nombre del paquete.
+          example: weather-mcp
+        version:
+          type: string
+          nullable: true
+          description: La versión que declara el descriptor.
+          example: 1.0.0
+        file_sha256:
+          type: string
+          nullable: true
+          description: El digest que declara el descriptor.
+        registry_base_url:
+          type: string
+          nullable: true
+          description: La dirección del registro del que viene el paquete.
+        state:
+          $ref: '#/components/schemas/McpMirrorPackageState'
+    McpMirrorRecord:
+      type: object
+      description: |
+        Un descriptor sincronizado: su procedencia, su revisión y el estado de sus paquetes. El **documento** del fabricante no es parte de esta vista: es el mismo que el upstream publicó, y lo tiene el detalle.
+      required:
+        - name
+        - version
+        - provenance
+        - approval
+        - packages
+        - fresh
+      properties:
+        name:
+          type: string
+          description: El nombre del servidor.
+          example: acme/weather
+        version:
+          type: string
+          description: La versión del servidor.
+          example: 1.0.0
+        provenance:
+          $ref: '#/components/schemas/McpMirrorProvenance'
+        approval:
+          $ref: '#/components/schemas/McpMirrorApproval'
+        packages:
+          type: array
+          description: |
+            Los paquetes del descriptor y lo que este despliegue puede hacer con ellos. Un paquete **externo** no está vendorizado: el espejo no descarga paquetes.
+          items:
+            $ref: '#/components/schemas/McpMirrorPackage'
+        valid_until:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Hasta cuándo la copia es fresca. Pasada esta fecha la copia está **caducada** y el despliegue no la promete: en modo offline el paquete pasa a `not_ready_offline`.
+        fresh:
+          type: boolean
+          description: Si la copia está dentro de su validez.
+          example: true
+    McpMirrorDescriptor:
+      type: object
+      description: |
+        El descriptor sincronizado: el **documento del fabricante** y la ficha de Hodei sobre él.
+      required:
+        - server
+        - record
+      properties:
+        server:
+          type: object
+          description: |
+            El documento `server.json` del fabricante, **literal**: el espejo no lo reescribe ni lo re-firma.
+          additionalProperties: true
+        record:
+          $ref: '#/components/schemas/McpMirrorRecord'
+    McpMirrorList:
+      type: object
+      description: La página de los descriptores sincronizados y aprobados.
+      required:
+        - servers
+        - metadata
+      properties:
+        servers:
+          type: array
+          description: Los descriptores de la página.
+          items:
+            $ref: '#/components/schemas/McpMirrorRecord'
+        metadata:
+          type: object
+          description: Lo que la página dice de sí misma.
+          required:
+            - count
+          properties:
+            count:
+              type: integer
+              description: Cuántos descriptores trae la página.
+              example: 1

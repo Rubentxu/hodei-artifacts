@@ -1,0 +1,275 @@
+# el espejo del registro oficial de MCP (HSP-380) — corrida de verificacion
+#
+# fecha real de la corrida: 2026-12-05 (UTC)
+# rama: feat/hsp-380-mcp-mirror
+# commit atribuido: dc7367cbebb3c561de3de20d9f7db2f99a81d992
+#
+# Que se mide: los gates PROPORCIONALES de esta tarea (los del brief),
+# nada global. El upstream de las pruebas es un FIXTURE EN PROCESO que
+# habla el dialecto medido en vivo (evidence/mcp-registry-upstream-hsp380.txt).
+#
+# Dgraph propio: hsp380-alpha, http 127.0.0.1:19410, grpc 127.0.0.1:19411.
+# El alpha de nadie mas se toco.
+
+--------------------------------------------------------------------------------
+# VERIFICACION PROPORCIONAL (los gates del brief, nada global)
+#
+# Que NO se afirma, y por eso no se midio:
+# - que el espejo funcione contra el registro oficial EN VIVO: el upstream de
+#   las pruebas es un fixture en proceso con el dialecto medido. El
+#   CONTRATO se midio en vivo (evidence/mcp-registry-upstream-hsp380.txt).
+# - la descarga de un paquete del upstream oficial: no esta acreditada.
+# - un target *_it del ESPEJO: ya no es un limite. Desde dc7367c el espejo
+#   tiene tests/hsp380_mcp_mirror_it.rs (binario real, Dgraph real,
+#   upstream en proceso), y su corrida esta en la seccion final.
+
+--------------------------------------------------------------------------------
+$ cargo fmt --all -- --check
+(sin salida = limpio)
+
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.65s
+
+$ bash scripts/check-openapi.sh
+the OpenAPI contract validates clean and the bundle is in sync
+
+--------------------------------------------------------------------------------
+$ cargo test -p hodei-catalog --lib mcp::mirror
+running 13 tests
+test mcp::mirror::tests::a_record_whose_name_is_not_a_name_is_refused ... ok
+test mcp::mirror::tests::a_record_whose_version_is_a_range_is_refused ... ok
+test mcp::mirror::tests::a_retired_descriptor_is_not_listed_and_a_deprecated_one_is ... ok
+test mcp::mirror::tests::a_page_is_read_as_it_is_and_a_bad_record_does_not_lose_it ... ok
+test mcp::mirror::tests::a_retired_descriptor_is_not_served_even_when_it_is_approved ... ok
+test mcp::mirror::tests::a_record_with_a_state_nobody_can_read_is_refused ... ok
+test mcp::mirror::tests::a_status_is_one_of_the_three_of_the_upstream ... ok
+test mcp::mirror::tests::a_synchronized_descriptor_is_pending_until_somebody_approves_it ... ok
+test mcp::mirror::tests::an_answer_that_is_not_a_page_is_refused ... ok
+test mcp::mirror::tests::an_approval_that_is_revoked_does_not_come_back_by_repeating_it ... ok
+test mcp::mirror::tests::the_synchronization_is_idempotent ... ok
+test mcp::mirror::tests::the_paths_of_the_mirror_carry_their_name_and_their_version ... ok
+test mcp::mirror::tests::the_watermark_is_the_greatest_moment_and_never_moves_backwards ... ok
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 421 filtered out; finished in 0.00s
+
+$ cargo test --test ci_suites
+running 11 tests
+test no_stage_runs_the_whole_workspace ... ok
+test the_pipeline_does_not_run_the_whole_workspace_twice ... ok
+test the_pipeline_removes_the_previous_conformity_report ... ok
+test the_pipeline_runs_the_doctests ... ok
+test the_pipeline_archives_the_conformity_report ... ok
+test the_suites_are_listed_in_the_pipeline ... ok
+test the_three_suites_are_the_ones_the_pipeline_declares ... ok
+test every_test_target_belongs_to_exactly_one_suite ... ok
+test no_test_target_is_left_out_of_the_suites ... ok
+test every_suite_names_a_target_that_exists ... ok
+test the_inventory_of_the_discovered_tests_is_reported ... ok
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+$ cargo test --test hsp380_mcp_mirror
+running 17 tests
+test an_authenticator_that_cannot_answer_is_a_service_unavailable ... ok
+test the_client_cannot_write_against_the_mirror ... ok
+test the_deployment_says_that_it_mirrors ... ok
+test the_listing_says_where_every_descriptor_came_from ... ok
+test an_external_package_is_not_vendored_and_is_never_fetched ... ok
+test a_consumer_discovers_the_descriptor_and_downloads_the_package ... ok
+test the_mirror_does_not_proxy_a_session_and_does_not_download ... ok
+test the_mark_of_the_upstream_is_kept_and_the_textual_order_is_not_the_rule ... ok
+test the_listing_applies_the_approval_and_the_retirement ... ok
+test the_raw_surface_refuses_to_write_in_the_mirror_of_the_account ... ok
+test the_sync_of_an_upstream_outside_the_allowlist_is_refused ... ok
+test the_mirror_of_an_account_is_isolated ... ok
+test the_sync_brings_the_descriptors_of_the_upstream_verbatim ... ok
+test the_reading_of_the_mirror_is_authorized ... ok
+test the_sync_is_resumable ... ok
+test the_sync_is_idempotent ... ok
+test a_stale_copy_is_not_served ... ok
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+
+$ cargo test --test hsp372_mcp_registry   # la comprobacion bidireccional
+running 47 tests
+test a_descriptor_with_a_long_name_is_published_with_a_description_that_fits ... ok
+test a_consumer_discovers_a_server_and_obtains_its_package ... ok
+test a_descriptor_is_published_listed_and_served ... ok
+test a_document_can_be_validated_without_publishing_it ... ok
+test a_descriptor_that_points_at_nothing_is_refused ... ok
+test a_descriptor_that_is_read_back_can_be_published_again ... ok
+test a_method_that_is_not_the_one_of_the_route_is_not_allowed ... ok
+test a_file_that_another_surface_wrote_is_not_served_as_a_descriptor ... ok
+test a_document_outside_the_closed_profile_leaves_no_trace ... ok
+test a_document_that_is_not_of_the_contract_is_refused ... ok
+test a_package_of_another_registry_is_a_reference_and_not_a_promise ... ok
+test a_principal_that_may_publish_anywhere_is_refused_in_the_namespace_of_another_account ... ok
+test a_resolution_that_cannot_be_computed_is_unprocessable ... ok
+test a_published_version_is_not_rewritten ... ok
+test a_republication_does_not_add_a_file_to_a_content_store_that_holds_content ... ok
+test a_server_that_does_not_exist_is_not_found ... ok
+test a_semantic_version_is_the_latest_even_when_a_plain_one_is_more_recent ... ok
+test a_published_version_keeps_its_moment_and_its_order ... ok
+test a_credential_in_a_free_slot_of_a_package_leaves_no_trace ... ok
+test case_distinct_accounts_publish_only_their_own_namespace ... ok
+test mcpb_raw_digest_does_not_verify_declared_package_version ... ok
+test pypi_registry_url_must_not_credit_a_file_from_another_repository ... ok
+test mcpb_local_raw_targets_are_not_accepted_as_verified ... ok
+test the_contract_declares_exactly_the_failures_that_the_code_serves ... ok
+test npm_registry_url_must_name_the_repository_holding_the_package ... ok
+test oci_resolution_rejects_local_registry_with_unserved_path ... ok
+test oci_resolution_requires_repository_download_permission ... ok
+test the_namespace_of_the_account_is_the_one_of_the_account ... ok
+test the_namespace_of_another_account_is_refused ... ok
+test the_profile_of_the_registry_is_declared_apart_from_the_formats ... ok
+test the_publication_is_administrative_and_the_read_is_authenticated ... ok
+test the_latest_of_two_versions_that_are_not_semantic_is_the_most_recent_one ... ok
+test the_raw_surface_cannot_write_in_the_registry_of_the_descriptors ... ok
+test pypi_resolution_uses_index_version_digest_repository_and_permissions ... ok
+test the_refusal_of_the_closed_profile_says_what_is_refused ... ok
+test the_listing_pages_with_the_cursor_of_the_contract ... ok
+test the_latest_version_is_the_greatest_semantic_one ... ok
+test the_validation_without_a_credential_is_unauthorized ... ok
+test the_stored_descriptor_is_the_one_the_registry_composes ... ok
+test the_tie_of_the_build_keeps_the_mark_on_the_first_published_one_the_other_way_round ... ok
+test the_tie_of_the_build_keeps_the_mark_on_the_first_published_one ... ok
+test the_validation_says_what_the_contract_says_and_what_the_profile_says ... ok
+test the_tie_of_the_prefix_keeps_the_mark_on_the_first_published_one ... ok
+test cargo_nuget_resolution_is_bound_to_the_served_repository ... ok
+test the_verdict_of_the_contract_is_the_verdict_of_the_upstream_one ... ok
+test the_versions_of_a_server_are_ordered_by_the_moment_of_the_publication ... ok
+test the_code_serves_the_failures_that_the_list_declares ... ok
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.05s
+
+--------------------------------------------------------------------------------
+# Los dos de abajo necesitan un grafo REAL. El Dgraph propio de esta
+# tarea: hsp380-alpha, http 127.0.0.1:19410, grpc 127.0.0.1:19411.
+# HODEI_REQUIRE_IT=1: un salto seria un rojo, no un verde.
+
+$ cargo test --test hsp142_capability_matrix -- --test-threads=1
+running 6 tests
+test a_fraudulent_declaration_fails_the_client ... ok
+test every_unsupported_config_is_refused_with_a_dialect_error ... ok
+test the_capabilities_of_a_deployment_with_evidence_say_what_it_observed ... ok
+test the_capabilities_offer_exactly_what_the_release_serves ... ok
+test the_declaration_and_the_observation_are_two_voices ... ok
+test the_matrix_selects_the_suites_that_accredit_each_cell ... ok
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.27s
+
+$ cargo test --test hsp114_console_contract -- --test-threads=1
+running 18 tests
+test a_catalog_that_cannot_be_read_is_not_an_empty_list ... ok
+test a_creation_without_the_permission_is_refused ... ok
+test a_format_that_does_not_serve_the_modality_is_refused ... ok
+test a_group_without_members_is_refused ... ok
+test a_list_that_cannot_be_decided_is_not_an_empty_list ... ok
+test a_proxy_without_an_upstream_is_refused ... ok
+test a_repository_is_created_in_the_modality_that_the_format_serves ... ok
+test capabilities_publish_the_configured_public_url_not_an_untrusted_forwarded_host ... ok
+test missing_deployment_dependencies_are_refused_coherently_between_capabilities_and_creation ... ok
+test missing_rpm_snapshot_store_is_refused_coherently_between_capabilities_and_creation ... ok
+test missing_signing_keys_are_refused_coherently_between_capabilities_and_creation ... ok
+test the_capabilities_ask_for_the_credential_of_the_surface ... ok
+test the_capabilities_say_what_can_be_created ... ok
+test the_channel_of_a_repository_that_needs_a_concession_is_the_trusted_one ... ok
+test the_list_names_the_repositories_of_the_account_that_can_be_read ... ok
+test the_list_of_the_other_account_names_only_what_it_may_read ... ok
+test the_list_says_the_format_the_modality_and_the_channel ... ok
+test with_signing_keys_the_terraform_mirror_is_offered_and_creatable ... ok
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 106.91s
+
+$ cargo test --test hsp385_console_fixture   # la guarda del fixture de la consola
+running 17 tests
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+
+--------------------------------------------------------------------------------
+# CORRIDA FINAL, sobre el commit dc7367cbebb3c561de3de20d9f7db2f99a81d992
+# (arbol exacto que se corrio)
+#
+# Que cambio desde la corrida anterior (6718f0f), y por que:
+#
+# - DOS HALLAZGOS CONFIRMADOS POR EL SUPERVISOR, corregidos:
+#   (1) el catalogo en memoria del laboratorio insertaba versiones
+#       incondicionalmente; el grafo real guarda UNA fila de version por
+#       coordenadas y declara Conflict ANTES de leer el overwrite. Con el
+#       laboratorio fiel, 12 de las 17 pruebas se pusieron ROJAS: el espejo
+#       escribia el registro bajo las coordenadas del documento y el estado
+#       bajo (upstream, upstream), contenido mutable bajo coordenadas
+#       inmutables, y la segunda corrida chocaba con la fila de la primera.
+#       Corregido: documento = coordenadas del descriptor (inmutable); el
+#       registro y el estado = coordenadas companeras dirigidas por su
+#       contenido (nombre#record y upstream#state, la forma del packument
+#       de npm).
+#   (2) la superficie raw servia por GET y HEAD el contenido del repositorio
+#       del espejo: lo pendiente, lo revocado y lo caducado se descargaban
+#       por la puerta lateral sin pasar por la revision. Corregido: el
+#       repositorio del espejo esta reservado tambien de lectura, y la
+#       prueba lo ejercita con contenido detras de la puerta.
+# - EL TARGET *_it QUE FALTABA: tests/hsp380_mcp_mirror_it.rs, binario real
+#   sobre el Dgraph real, con el upstream en proceso. La idempotencia sobre
+#   el grafo (segunda corrida created == 0) es la prueba de que el cambio
+#   de coordenadas es correcto contra la regla que el laboratorio ahora
+#   aplica.
+
+$ cargo fmt --all -- --check
+(sin salida = limpio)
+
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.71s
+
+$ bash scripts/check-openapi.sh
+the OpenAPI contract validates clean and the bundle is in sync
+
+$ cargo test --test ci_suites
+running 11 tests
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+$ cargo test -p hodei-catalog --lib mcp::mirror
+running 13 tests
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 421 filtered out; finished in 0.00s
+
+$ cargo test --test hsp380_mcp_mirror
+running 17 tests
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.27s
+
+$ cargo test --test hsp372_mcp_registry
+running 47 tests
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.18s
+
+$ cargo test --test hsp385_console_fixture
+running 17 tests
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+
+# Los dos de abajo, contra el Dgraph propio de la tarea, con la exigencia
+# de que no se salten: HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19411,
+# HODEI_GRAPH_IT_ADMIN=127.0.0.1:19410, HODEI_GRAPH_IT_USER=groot,
+# HODEI_GRAPH_IT_PASSWORD=<el de la tarea>, HODEI_REQUIRE_IT=1.
+
+$ cargo test --test hsp142_capability_matrix -- --test-threads=1
+running 6 tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.33s
+
+$ cargo test --test hsp114_console_contract -- --test-threads=1
+running 18 tests
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 109.67s
+
+# EL RECORRIDO REAL DEL ESPEJO: binario real (target/debug/hodei-artifacts-api)
+# sobre el mismo Dgraph, con un upstream en proceso que habla el dialecto
+# medido. HODEI_REQUIRE_IT=1: un salto seria un rojo, no un verde.
+
+$ cargo test --test hsp380_mcp_mirror_it -- --test-threads=1
+running 2 tests
+test the_mirror_synchronizes_the_graph_and_serves_only_the_approved ... ok
+test the_mirror_resumes_a_run_that_stops_at_its_page_limit ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.83s
+
+# Lo que ese recorrido acredita, contra el grafo real:
+# - sync -> 200 con created == 3 y completed == true;
+# - la lectura por la raw del registro y del documento PENDIENTES -> 403
+#   (la reserva de lectura, con alice teniendo el permiso de descarga);
+# - SEGUNDO sync -> 200 con created == 0, unchanged == 3 y conflicts == 0
+#   (la idempotencia sobre el grafo real; sin el cambio de coordenadas esta
+#   peticion chocaba con la fila de version de la primera corrida);
+# - aprobar -> 200; el listado muestra SOLO lo aprobado, con la marca
+#   is_latest del upstream;
+# - una corrida con max_pages == 1 se corta (completed == false, cursor
+#   conservado) y la siguiente CONTINUA donde paro (completed == true,
+#   resumed_from == el cursor de la corrida anterior), y el estado escrito
+#   dos veces con dos contenidos distintos nunca colisiona.

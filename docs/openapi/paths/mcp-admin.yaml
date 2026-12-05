@@ -221,3 +221,208 @@ mcpServerVersion:
         description: La petición tardó más que el tiempo máximo de la petición.
     security:
       - BearerAuth: []
+
+# El espejo del registro oficial de MCP (HSP-380): la sincronización y la
+# revisión de lo que sincronizó.
+#
+# Las dos son **administrativas**: la sincronización decide qué entra en el
+# catálogo de la cuenta y la revisión decide qué se sirve. La lectura del
+# espejo es la de `mcp.yaml`, y cuelga de `/api/v1` como ella.
+#
+# Lo que la sincronización **no** es: no es un proxy de sesión MCP, no
+# descarga remotos porque un descriptor los nombre, y no ejecuta ninguna
+# instrucción que venga en un descriptor. El destino es el upstream
+# **configurado** del despliegue, y lo juzga su allowlist de egress.
+mcpMirrorSync:
+  post:
+    tags: [mcp]
+    operationId: mcpMirrorSync
+    summary: Sincronizar el registro configurado
+    description: >
+      Una corrida de la sincronización: lee el upstream **página a
+      página**, se detiene en su límite, y deja detrás el cursor y la
+      marca de agua con los que la siguiente corrida continúa.
+
+      La corrida es **idempotente**: una página que se lee dos veces no
+      escribe nada la segunda vez. Es **reanudable**: una corrida que se
+      detiene en el límite conserva el cursor del upstream y la marca de
+      agua, y la siguiente le pregunta exactamente lo mismo al upstream.
+
+      Lo que se guarda es el **documento del fabricante, literal**: el
+      espejo no lo reescribe ni lo re-firma, y el digest que lo
+      identifica es el del fabricante. Lo que se sincroniza **no** es
+      visible para los clientes hasta que alguien lo **aprueba**: la
+      sincronización no aprueba nada.
+
+      El cuerpo es opcional; sin él la corrida toma los límites de la
+      configuración.
+    requestBody:
+      required: false
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              max_pages:
+                type: integer
+                minimum: 1
+                description: Cuántas páginas lee la corrida como máximo.
+              limit:
+                type: integer
+                minimum: 1
+                maximum: 100
+                description: Cuántos registros trae una página.
+    responses:
+      '200':
+        description: >
+          Lo que hizo la corrida: las páginas, los registros, los que se
+          escribieron, los que ya estaban, los que el upstream retiró,
+          los que se rechazaron, los conflictos, el cursor y la marca de
+          agua. Y la lista de los descriptores que esperan una revisión.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpMirrorSyncResult' }
+      '400':
+        description: >
+          El cuerpo no es un documento JSON, o un límite no vale (las
+          páginas o los registros están fuera de su rango). La superficie
+          contesta **siempre** en `application/problem+json`.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '401':
+        description: >
+          La petición no lleva credencial. La respuesta la da la **verga
+          administrativa**, antes de que corra ningún manejador, y por eso
+          es en **texto plano**.
+        content:
+          text/plain:
+            schema: { type: string }
+      '403':
+        description: >
+          La **verja administrativa** (en texto plano) deniega el permiso
+          de la superficie administrativa.
+        content:
+          text/plain:
+            schema: { type: string }
+      '500':
+        description: >
+          La autorización no se pudo pedir. La respuesta la da la **verga
+          administrativa**, en texto plano.
+        content:
+          text/plain:
+            schema: { type: string }
+      '502':
+        description: >
+          El upstream no se pudo leer: no está en la allowlist de egress
+          del despliegue, no contesta, o su respuesta no es el listado
+          del contrato. La respuesta la da el **espejo**, en
+          `application/problem+json`.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '503':
+        description: >
+          El espejo no está configurado en este despliegue, o el catálogo
+          o el almacén de contenido no están disponibles.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
+    security:
+      - BearerAuth: []
+mcpMirrorDescriptor:
+  put:
+    tags: [mcp]
+    operationId: mcpMirrorReview
+    summary: Aprobar o revocar un descriptor sincronizado
+    description: >
+      La revisión de un descriptor sincronizado: alguien lo **aprueba**, o
+      revoca la aprobación.
+
+      La aprobación y la sincronización son dos actos distintos: un
+      descriptor recién sincronizado está **pendiente** y el listado
+      privado no lo muestra hasta que alguien lo aprueba. Y una
+      aprobación revocada no vuelve por repetir el acto: aprobarla otra
+      vez es una decisión **nueva**, de alguien nuevo.
+
+      El documento del fabricante no se toca: la revisión decide si se
+      sirve, no qué dice.
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: "El nombre del servidor: un namespace y un nombre, con la barra codificada."
+        schema: { type: string }
+        example: 'acme%2Fweather'
+      - name: version
+        in: path
+        required: true
+        description: La versión del servidor; una versión, no un rango.
+        schema: { type: string }
+        example: '1.0.0'
+    requestBody:
+      required: true
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [decision]
+            properties:
+              decision:
+                type: string
+                enum: [approve, revoke]
+                description: La decisión de la revisión.
+              reason:
+                type: string
+                description: Por qué, si quien revisa lo dice.
+    responses:
+      '200':
+        description: El descriptor con su revisión nueva.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpMirrorDescriptor' }
+      '400':
+        description: >
+          El nombre del camino no es un nombre de servidor, la versión no
+          es una versión, o el cuerpo no es una revisión. La superficie
+          contesta **siempre** en `application/problem+json`.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '401':
+        description: >
+          La petición no lleva credencial. La respuesta la da la **verga
+          administrativa**, en **texto plano**.
+        content:
+          text/plain:
+            schema: { type: string }
+      '403':
+        description: >
+          La **verja administrativa** (en texto plano) deniega el permiso
+          de la superficie administrativa.
+        content:
+          text/plain:
+            schema: { type: string }
+      '404':
+        description: No hay ningún descriptor sincronizado con ese nombre y esa versión.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '500':
+        description: >
+          La autorización no se pudo pedir. La respuesta la da la **verga
+          administrativa**, en texto plano.
+        content:
+          text/plain:
+            schema: { type: string }
+      '503':
+        description: El catálogo o el almacén de contenido no están disponibles.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
+    security:
+      - BearerAuth: []

@@ -51,6 +51,11 @@ pub mod graph_lab;
 /// real Dgraph per deployment, and the seeders over the real catalog store.
 pub mod graph_profile;
 
+/// The laboratory of the mirror of the upstream MCP registry (HSP-380): the
+/// upstream in process, the catalog in memory and the applications that
+/// wire the mirror with one or the other.
+pub mod mcp_mirror_lab;
+
 /// The risk facts of a deployment on the graph profile (HSP-314 F4 S2c): the
 /// ledger of deltas and the materialized impact view, seeded through the real
 /// stores.

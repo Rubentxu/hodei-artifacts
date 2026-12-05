@@ -230,6 +230,18 @@ pub async fn publish(
                 .to_string(),
         ));
     }
+    // The mirror of the upstream MCP registry is **reserved** too, and for
+    // the same reason: what lives there is what the synchronization
+    // composed, and a client that writes bytes at a path of its own
+    // choosing would be writing a document that claims to be the
+    // manufacturer's. The mirror does not take the client's writes.
+    if target.repository == mcp::mirror::MIRROR_REPOSITORY_KEY {
+        return Err(RawApiError::ReservedNamespace(
+            "the mirror of the upstream registry is reserved: it is written by the \
+             synchronization of the mirror and not by the raw surface"
+                .to_string(),
+        ));
+    }
     let repository = the_repository(&state, &context, &target.repository).await?;
     // The credential of a publisher IS its grant (the registry record an
     // administrator authorized with `ManageTrustedPublishers`), already
@@ -651,6 +663,17 @@ pub async fn delete(
                 .to_string(),
         ));
     }
+    // The mirror of the upstream MCP registry is reserved for deleting too:
+    // a mirrored descriptor is what the synchronization composed, and the
+    // client does not delete it. The refusal is the same one the
+    // synchronization gets.
+    if target.repository == mcp::mirror::MIRROR_REPOSITORY_KEY {
+        return Err(RawApiError::ReservedNamespace(
+            "the mirror of the upstream registry is reserved: it is written by the \
+             synchronization of the mirror and not by the raw surface"
+                .to_string(),
+        ));
+    }
     let repository = the_repository(&state, &context, &target.repository).await?;
     let action = crate::actions::delete_asset();
     let resource = format!("{}/{}", target.repository, target.asset_path);
@@ -919,6 +942,22 @@ async fn the_content_of(
     correlation: &str,
 ) -> Result<(Response, String), RawApiError> {
     let target = the_target(uri)?;
+    // The mirror of the upstream MCP registry is **reserved for reading
+    // too**, and for a stronger reason than the write: what lives there is
+    // what the synchronization composed, and the mirror serves it only
+    // through its own surface, which applies the approval, hides what the
+    // upstream retired and expires the stale copies. The raw surface knows
+    // none of that: a byte read here would be a descriptor that nobody
+    // approved, served through a side door that bypasses the revision. The
+    // only reading of the mirror is the mirror's.
+    if target.repository == mcp::mirror::MIRROR_REPOSITORY_KEY {
+        return Err(RawApiError::ReservedNamespace(
+            "the mirror of the upstream registry is reserved: it is read through \
+             the surface of the mirror, which applies the approval, and not \
+             through the raw surface"
+                .to_string(),
+        ));
+    }
     let repository = the_repository(state, context, &target.repository).await?;
     the_decision(
         state,

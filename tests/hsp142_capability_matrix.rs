@@ -447,6 +447,15 @@ async fn the_capabilities_offer_exactly_what_the_release_serves() {
     assert_eq!(declared.len(), RepositoryFormat::declared().len());
     assert_eq!(body["deployment"]["rpm_snapshots"]["available"], true);
     assert_eq!(body["deployment"]["signed_urls"]["available"], true);
+    // The mirror of the upstream MCP registry is a capability that a
+    // deployment **declares**: this deployment declares no upstream to
+    // mirror, so it does not mirror, and it says why instead of saying
+    // nothing.
+    assert_eq!(body["deployment"]["mcp_mirror"]["available"], false);
+    assert_eq!(
+        body["deployment"]["mcp_mirror"]["reason"],
+        "the MCP registry mirror is not configured in this deployment"
+    );
     let rpm_declared = declared
         .iter()
         .find(|entry| entry["name"] == "rpm")

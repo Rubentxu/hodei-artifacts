@@ -95,6 +95,8 @@ de git por si una idea se promueve.
 | Frescura de un informe entregado: vigente, obsoleto o no se sabe | `POST /api/v1/investigations/freshness` | `tests/hsp89_investigation_freshness.rs`, `crates/hodei-investigator/tests/freshness_contract.rs`, `crates/hodei-investigator-storage/tests/freshness_storage.rs` |
 | Subregistro de descriptores MCP: lectura del contrato v0.1 (listado, versiones, detalle y validación) | `GET /v0.1/servers*`, `POST /v0.1/validate` | `tests/hsp372_mcp_registry.rs` |
 | Subregistro de descriptores MCP: publicación administrativa y resolución de los paquetes que el descriptor apunta | `PUT|GET /api/v1/mcp/servers/{name}/versions/{version}` | `tests/hsp372_mcp_registry.rs`, `tests/hsp372_mcp_consumer_it.rs` · `docs/community/mcp-registry.md` |
+| Espejo del registro oficial de MCP: sincronización paginada, idempotente y reanudable, con procedencia, y revisión administrativa | `POST /api/v1/mcp/mirror/sync`, `PUT /api/v1/mcp/mirror/descriptors/{name}/versions/{version}` | `tests/hsp380_mcp_mirror.rs` · `docs/community/mcp-registry.md`, `docs/community/mcp-registry-upstream.md` |
+| Espejo del registro oficial de MCP: lectura del catálogo sincronizado, con aprobación, retirada y aislamiento por cuenta | `GET /api/v1/mcp/mirror/servers`, `GET /api/v1/mcp/mirror/servers/{name}/versions/{version}` | `tests/hsp380_mcp_mirror.rs` · `docs/community/mcp-registry.md` |
 
 ### 3.2 Experimentales
 

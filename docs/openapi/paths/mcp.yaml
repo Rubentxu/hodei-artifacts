@@ -334,3 +334,152 @@ mcpValidate:
         description: La petición tardó más que el tiempo máximo de la petición.
     security:
       - BearerAuth: []
+
+# El espejo del registro oficial de MCP (HSP-380): la lectura de lo que el
+# espejo sincronizó.
+#
+# Es una superficie **privada** y **de Hodei**, no el dialecto del
+# contrato: el espejo no es un registro, es una copia de los descriptores
+# de otro registro con su procedencia y su revisión. Por eso cuelga de
+# `/api/v1` y no de `/v0.1`, y por eso el listado **aplica la
+# aprobación**: un descriptor que nadie ha aprobado no está en él, y un
+# descriptor que el upstream ha retirado tampoco.
+#
+# Lo que el espejo **no** hace, y que el contrato declara: no proxea una
+# sesión de un servidor MCP, no descarga un remoto porque un descriptor lo
+# nombre, y no ejecuta ninguna instrucción que venga en un descriptor. El
+# destino de la sincronización es el upstream **configurado**, y lo juzga
+# la allowlist de egress del despliegue.
+mcpMirrorServers:
+  get:
+    tags: [mcp]
+    operationId: mcpMirrorListServers
+    summary: Los descriptores sincronizados de la cuenta
+    description: >
+      La página de los descriptores que el espejo sincronizó y que están
+      **aprobados**, con la procedencia de cada uno (el upstream del que
+      vinieron, el estado que el upstream declara y el digest del
+      documento del fabricante) y el estado explícito de sus paquetes.
+
+      El listado aplica tres reglas: la **aprobación** (un descriptor
+      pendiente de revisión no está), la **retirada** (un descriptor que
+      el upstream declara `deleted` no está, aunque el upstream lo marque
+      como su última versión) y el **aislamiento** (el espejo de una
+      cuenta no se ve en la de otra).
+
+      Un descriptor sincronizado **no** es un paquete descargado: el estado
+      de cada paquete lo dice (`hosted`, `mirrorable`, `not_vendored` o
+      `not_ready_offline`).
+    parameters:
+      - name: limit
+        in: query
+        required: false
+        description: Cuántos descriptores trae la página (1 a 100).
+        schema: { type: integer, minimum: 1, maximum: 100, default: 30 }
+    responses:
+      '200':
+        description: La página de los descriptores aprobados.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpMirrorList' }
+      '400':
+        description: >
+          Un filtro no vale: el `limit` no es un número entre 1 y 100. La
+          superficie contesta **siempre** en `application/problem+json`.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '401':
+        description: La petición no lleva credencial.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '403':
+        description: El permiso de leer el espejo de la cuenta no está concedido.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '503':
+        description: >
+          El catálogo, el almacén de contenido o el autenticador no están
+          disponibles.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
+    security:
+      - BearerAuth: []
+mcpMirrorServerVersion:
+  get:
+    tags: [mcp]
+    operationId: mcpMirrorGetServerVersion
+    summary: Un descriptor sincronizado
+    description: >
+      El descriptor sincronizado: el **documento del fabricante**, tal y
+      como él lo publicó (el espejo no lo reescribe ni lo re-firma), su
+      procedencia, su revisión y el estado de sus paquetes.
+
+      La procedencia dice de dónde vino (el upstream configurado y el
+      estado que declara) y el digest es **del fabricante**: es el digest
+      del documento que él publicó.
+
+      Un descriptor que no está aprobado, o que el upstream ha retirado, o
+      que ha caducado, es un `404`: el listado y el detalle aplican las
+      mismas reglas.
+    parameters:
+      - name: name
+        in: path
+        required: true
+        description: "El nombre del servidor: un namespace y un nombre, con la barra codificada."
+        schema: { type: string }
+        example: 'acme%2Fweather'
+      - name: version
+        in: path
+        required: true
+        description: La versión del servidor.
+        schema: { type: string }
+        example: '1.0.0'
+    responses:
+      '200':
+        description: El descriptor, con su procedencia y su revisión.
+        content:
+          application/json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpMirrorDescriptor' }
+      '400':
+        description: >
+          El nombre del camino no es un nombre de servidor, o el camino no
+          se puede leer: la superficie contesta **siempre** en
+          `application/problem+json`.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '401':
+        description: La petición no lleva credencial.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '403':
+        description: El permiso de leer el espejo de la cuenta no está concedido.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '404':
+        description: >
+          No hay ningún descriptor sincronizado con ese nombre y esa
+          versión que pueda servirse: no existe, no está aprobado, el
+          upstream lo ha retirado, o ha caducado.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '503':
+        description: >
+          El catálogo, el almacén de contenido o el autenticador no están
+          disponibles.
+        content:
+          application/problem+json:
+            schema: { $ref: '../components/schemas/mcp.yaml#/McpProblem' }
+      '408':
+        description: La petición tardó más que el tiempo máximo de la petición.
+    security:
+      - BearerAuth: []

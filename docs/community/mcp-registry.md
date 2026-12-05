@@ -202,6 +202,108 @@ Esta regla cambió antes de que el registro publicara nada: no hay descriptores 
 
 Los descriptores se validan y pueden referenciar paquetes alojados en Hodei. Un paquete es **alojado** cuando su dirección base es la de este despliegue (la comparación es por origen, y no por ruta); entonces tiene que declarar la versión y el digest del fichero, se resuelve contra el artefacto existente y su digest se compara con el declarado: si no coincide, la publicación se rechaza con `422`. Una URL HTTP remota o una referencia a un paquete externo se mantiene explícitamente como externa, no se presenta como contenido alojado ni se copia al CAS.
 
+## El espejo del registro oficial
+
+El subregistro de arriba es un registro **privado**: lo que hay en él lo publica una persona de la cuenta. El **espejo** es otra cosa: replica los descriptores del **registro oficial** de MCP (`registry.modelcontextprotocol.io`) en el catálogo de la cuenta, de forma **paginada, idempotente y reanudable**, con **provenance** (de dónde vino cada descriptor) y **revisión** (quién lo aprobó).
+
+El espejo **no es un proxy de sesión MCP**: no habla con un servidor MCP, no ejecuta sus herramientas y no lanza nada. **No descarga remotos**: sincroniza **documentos**, no binarios. Y **no acepta escrituras del cliente**: el cliente no publica en el espejo; publica en el subregistro privado, que es otra superficie.
+
+### El upstream es una decisión del despliegue
+
+El espejo lee **un upstream configurado**, declarado en la configuración del despliegue, y no una dirección que venga en un descriptor:
+
+```toml
+[mcp.mirror]
+ttl_secs = 3600
+max_pages = 10
+page_limit = 30
+
+[mcp.mirror.upstream]
+id = "official-registry"
+url = "https://registry.modelcontextprotocol.io"
+scopes = ["v0.1/servers"]
+```
+
+El upstream se declara con la **misma forma** que declara un upstream de proxy (base, `scopes`, y opcionalmente una referencia de credencial), y eso es deliberado: el destino del espejo lo juzga la **misma política de egress** del despliegue que juzga el destino de un repositorio proxy, y las `scopes` dicen qué puede pedirse. Una dirección que venga dentro de un descriptor **nunca** decide adónde va el servicio: el espejo no la sigue, no la descarga y no la sirve. Un upstream fuera de la allowlist de egress se rechaza con `502` y el motivo dice que la política no lo permite.
+
+Un despliegue que **no declara** upstream no espeja, y la superficie lo dice: el endpoint de sincronización contesta `503` y la capacidad de despliegue `mcp_mirror` vale `false` con el motivo `the MCP registry mirror is not configured in this deployment`.
+
+### Las cuatro superficies
+
+| Superficie | Camino | Qué hace |
+| --- | --- | --- |
+| Sincronización | `POST /api/v1/mcp/mirror/sync` | Lee el upstream página a página y guarda lo que encuentra. |
+| Revisión | `PUT /api/v1/mcp/mirror/descriptors/{name}/versions/{version}` | Aprueba o revoca un descriptor ya sincronizado. |
+| Listado | `GET /api/v1/mcp/mirror/servers` | Los descriptores **servibles** de la cuenta. |
+| Detalle | `GET /api/v1/mcp/mirror/servers/{name}/versions/{version}` | Un descriptor y su procedencia. |
+
+La sincronización y la revisión son **administrativas**: cuelgan de `/api/v1`, las protege la autenticación y las autoriza Cedar. El listado y el detalle son de lectura, y también los autoriza Cedar (sobre el repositorio del espejo de la cuenta): una cuenta no ve el espejo de otra.
+
+### Sincronizar ≠ aprobar
+
+Son dos decisiones distintas y el despliegue las toma en momentos distintos:
+
+1. **Sincronizar** es una operación administrativa que copia el documento del fabricante **tal cual** y lo deja **pendiente de aprobación**. Lo sincronizado no se sirve: no aparece en el listado y no se descarga — tampoco por la superficie raw, que tiene el repositorio del espejo **reservado también de lectura**: un registro pendiente, una retirada que el upstream escondió o una copia caducada no se sirven por una puerta que no aplica la revisión.
+2. **Aprobar** es la decisión de una persona, con su nombre y su instante, sobre un descriptor ya sincronizado. Lo aprobado se sirve; lo revocado deja de servirse.
+
+El estado de un descriptor sincronizado tiene tres dimensiones, y ninguna sustituye a otra:
+
+- **La del upstream** (`active`, `deprecated`, `deleted`), leída del `_meta` del propio upstream. Un descriptor `deleted` deja de servirse aunque esté aprobado: el fabricante lo retiró.
+- **La de la revisión**: `pending`, `approved` o `revoked`, con quién y cuándo.
+- **La de la frescura**: un descriptor aprobado tiene una **caducidad** (`ttl_secs`, una hora por defecto). Pasada la caducidad, deja de servirse **aunque** esté aprobado y el upstream lo siga publicando: la siguiente sincronización lo refresca.
+
+La marca `isLatest` del upstream se copia como **provenance**, no como una regla: el espejo no recalcula la `latest`, la copia. El listado del upstream ordena por versión **como texto** (`1.10.0` antes que `1.2.0`) y su `isLatest` la decide por **precedencia semántica**: son dos reglas distintas, y el espejo las copia tal cual las ve. El contrato medido del upstream está en [`mcp-registry-upstream.md`](mcp-registry-upstream.md).
+
+### Idempotencia y reanudación
+
+- **Idempotente**: sincronizar dos veces lo mismo **no escribe nada** la segunda vez. El registro de cada descriptor se reescribe solo cuando cambia **su sustancia** o cuando **caduca**. Un documento cuyo digest cambia es un **conflicto**: el espejo no lo sobrescribe en silencio, porque un fabricante no debería cambiar lo que ya publicó bajo el mismo nombre y versión.
+- **Reanudable**: la sincronización guarda el **cursor** del upstream y la **marca de agua** (el `updated_since` más reciente que ha visto). Si una corrida se corta a mitad, la siguiente **continúa** desde el cursor. La marca de agua **solo avanza cuando la corrida termina**: una corrida interrumpida no deja la marca por delante de lo que realmente se leyó.
+
+### Lo que se guarda, y dónde
+
+El espejo guarda, en el **repositorio raw de la cuenta** (`mcp-mirror`, una clave reservada como la del registro: la superficie raw la rechaza al leer, al escribir y al borrar, con un `403`):
+
+- `descriptors/{namespace}/{nombre}/{version}.json` — el **documento del fabricante, verbatim**. Su digest es el del fabricante.
+- `records/{namespace}/{nombre}/{version}.json` — el **registro**: la procedencia, el estado del upstream, la revisión, los enlaces de los paquetes y su estado.
+- `state.json` — el cursor, la marca de agua y el informe de la última corrida.
+
+En el catálogo, cada pieza vive bajo **sus propias coordenadas de versión**, y la regla del almacén real manda: una fila de versión por coordenadas, y coordenadas que ya están con otro contenido son un `409`. Por eso:
+
+- el **documento del fabricante** va bajo las **coordenadas del descriptor** (`nombre` en `version`): es inmutable — el espejo se niega a reescribirlo si el fabricante cambia lo publicado — y esa fila es precisamente su inmutabilidad, escrita;
+- el **registro** y el **estado** son **mutables** (la procedencia se mueve con cada corrida, la revisión cambia el registro, el cursor mueve el estado), y contenido mutable bajo coordenadas inmutables no vale: van bajo **coordenadas compañeras dirigidas por su contenido** (`nombre#record` y `upstream#state`, con la versión siendo el digest de la propia pieza), la misma forma que usa el packument de npm. La ruta es el puntero que se mueve; la fila de versión de cada contenido no se reescribe jamás.
+
+El aislamiento de cuenta sale de aquí: cada cuenta tiene su propio repositorio, y el `mcp-mirror` de una cuenta no es el de otra.
+
+### Los paquetes: cuatro estados, y ninguno es una promesa
+
+El espejo sincroniza **documentos**. Cada paquete que un descriptor apunta queda en uno de cuatro estados, y el estado dice **qué puede hacer este despliegue con ese paquete**, no qué hizo el fabricante:
+
+| Estado | Qué significa |
+| --- | --- |
+| `hosted` | El paquete está **alojado** en este despliegue: se da su repositorio y su digest. |
+| `mirrorable` | Se puede pedir por el **espejo de proxy** de la cuenta para ese ecosistema: se da el repositorio proxy, su formato y la ruta del paquete. El espejo no lo descarga: lo descarga quien lo pida, con la política de egress del despliegue. |
+| `not_vendored` | El paquete apunta a un registro que **no es este**: la referencia se anota y no se promete nada. |
+| `not_ready_offline` | El paquete se pediría por el espejo de proxy, pero el despliegue **no alcanza** el upstream ahora: el descriptor está, los bytes no. |
+
+Un paquete externo **no se descarga jamás** por el hecho de estar sincronizado, y el despliegue no lo sustituye: el fabricante es el fabricante.
+
+### Lo que el espejo **no** hace
+
+- **No es un proxy de sesión MCP.** No habla el dialecto de una sesión, no invoca herramientas y no arranca servidores.
+- **No descarga remotos.** La sincronización lee **documentos**; los bytes de los paquetes se piden al mirror de proxy cuando alguien los pide, y por la ruta normal de ese mirror.
+- **No ejecuta ninguna instrucción.** El documento del fabricante se guarda **verbatim**; nada de lo que dice se interpreta, se evalúa ni se ejecuta. Un `server.json` es un documento de descubrimiento, no un programa.
+- **No acepta escrituras del cliente.** El cliente no publica en el espejo (publica en el subregistro privado); el espejo solo se escribe por la sincronización y por la revisión. Y **no se lee por una puerta lateral**: la superficie raw tiene el repositorio del espejo reservado para leer, escribir y borrar — la única lectura del espejo es la suya, que aplica la aprobación, esconde lo retirado y caduca las copias vencidas.
+
+### Los límites del espejo, declarados
+
+- El espejo guarda el **documento del fabricante verbatim**, y eso tiene una consecuencia que hay que decir: la garantía del subregistro privado de que «aquí no hay texto libre donde esconder una credencial» es **estructural** (su perfil es cerrado y no tiene ranuras libres) y **no se extiende al espejo**. El documento del fabricante se guarda como es, con sus campos, porque un espejo que reescribe el documento del fabricante deja de ser un espejo. Quien use el espejo tiene que tratar el documento del fabricante como lo que es: **texto del fabricante**, no contenido validado por este despliegue.
+- La **procedencia** dice de dónde vino el descriptor (upstream, base, estado, `publishedAt`, `updatedAt`, `isLatest`) y **no** dice que el contenido sea benigno. Hodei no audita el contenido del fabricante.
+- El **TTL** es una caducidad de servicio, no una promesa de frescura: entre dos sincronizaciones, un descriptor aprobado puede caducar y dejar de servirse.
+- El upstream **no se declara en el código**: va en la configuración, con sus `scopes`, y lo juzga la allowlist de egress. Un despliegue con la allowlist cerrada no puede espejar el registro oficial, y su `mcp_mirror` lo dice.
+- La **credencial** del upstream, si el upstream la pide, se referencia por nombre (`credential_ref`) y la resuelve el despliegue; no se escribe en el catálogo ni en el documento que se sincroniza.
+- El espejo **no se ha ejercitado contra el registro oficial en vivo**: el upstream de las pruebas es un fixture en proceso que habla el dialecto que **sí** se midió en vivo (la medida está en [`mcp-registry-upstream.md`](mcp-registry-upstream.md) y su evidencia en [`mcp-registry-upstream-hsp380.txt`](../../evidence/mcp-registry-upstream-hsp380.txt)). La **descarga de un paquete del upstream oficial tampoco está acreditada**: lo que se acredita es que el paquete alojado en Hodei se descarga y que el externo no se descarga nunca.
+- La suite proporcional (`tests/hsp380_mcp_mirror.rs`) mide el espejo contra un **catálogo en memoria**: es la que dice lo que el espejo **hace**. La que dice que lo que hace **sobrevive al grafo real** es [`tests/hsp380_mcp_mirror_it.rs`](../../tests/hsp380_mcp_mirror_it.rs), el target `*_it` del espejo: el **binario real** sobre un **Dgraph real**, con el upstream en proceso, y el recorrido mínimo completo — sincronizar (`created == N`), **volver a sincronizar sin escribir nada** (la idempotencia sobre el grafo, que es lo que el catálogo en memoria no puede ver: una fila de versión por coordenadas y un `409` cuando el contenido cambia bajo coordenadas que ya están), aprobar, listar lo aprobado, y una corrida cortada por `max_pages` que **continúa donde paró**. Sin alpha se salta a sí mismo y el gate declara `NOT_RUN`, como los demás `*_it`. Su salida está en [`mcp-mirror-hsp380.txt`](../../evidence/mcp-mirror-hsp380.txt).
+
 ## Límites
 
 - La compatibilidad comprobada es de protocolo con MCP Registry v0.1. No se afirma integración nativa con el SDK/cliente oficial ni autenticación de publishers oficiales: la capacidad se declara `protocol_only` y `accredited_with_native_client` es `false`.
@@ -212,6 +314,7 @@ Los descriptores se validan y pueden referenciar paquetes alojados en Hodei. Un 
 - Cargo y NuGet alojados se verifican contra el repositorio y la ruta de descarga indicados; las referencias locales a repositorios proxy o de grupo se rechazan explícitamente porque su resolución gobernada todavía no está verificada por este registro. El schema fijado permite `cargo` como cadena de `registryType`, aunque no lo enumere entre sus ejemplos.
 - Las referencias MCPB locales a Raw se rechazan con `422`: Raw registra el digest como versión de catálogo y no aporta una asociación confiable entre la versión MCPB declarada y el artefacto. Comprobar la ruta y el digest no demuestra esa asociación, que tampoco puede inferirse de la ruta sin un contrato adicional. Esta restricción es un bloqueo de la funcionalidad MCPB alojada, no su implementación; las referencias MCPB externas siguen siendo externas y no verificadas.
 - Un paquete OCI de este registro nombra el **repositorio de la cuenta que guarda la imagen**, con la gramática de las claves de repositorio, y se resuelve contra el manifiesto que ese repositorio sirve: la dirección base tiene que ser la raíz de la superficie OCI de este despliegue (`/` o `/v2`) y el digest es el del manifiesto del catálogo. En esta tarea el cliente de OCI no se ha ejercitado como cliente nativo: la evidencia de AC3 es de npm.
+- El **espejo** (sección anterior) tiene sus propios límites, y son distintos de los del subregistro: guarda el documento del fabricante **verbatim**, así que la garantía de que «aquí no hay texto libre donde esconder una credencial» **no se extiende al espejo**; sincroniza **documentos**, no binarios; y no acepta escrituras ni lecturas del cliente por la superficie raw, que tiene el repositorio del espejo reservado por completo. El espejo tampoco se ha ejercitado contra el **registro oficial en vivo**: el upstream de las pruebas es un fixture en proceso que habla el dialecto medido (el contrato medido está en [`mcp-registry-upstream.md`](mcp-registry-upstream.md)), y la descarga real de un paquete del upstream oficial **no** está acreditada.
 
 ## Evidencia
 
@@ -236,6 +339,8 @@ node tests/consumer/mcp-registry-consumer.mjs
 El informe JSON sale por la salida estándar y la traza por la estándar de error; el código de salida es 0 con el veredicto `PASS`.
 
 ### La prueba de extremo a extremo
+
+El **espejo** tiene su propio recorrido real: [`tests/hsp380_mcp_mirror_it.rs`](../../tests/hsp380_mcp_mirror_it.rs) levanta el **binario real** sobre un **Dgraph real** con el upstream en proceso, sincroniza dos veces (la segunda no escribe nada), aprueba, lista lo aprobado, comprueba que la superficie raw se niega a servir lo pendiente, y reanuda una corrida cortada por `max_pages`. Es un target `*_it`: sin `HODEI_GRAPH_IT_ENDPOINT` se salta a sí mismo y el gate del pipeline declara `NOT_RUN`.
 
 `tests/hsp372_mcp_consumer_it.rs` es la prueba que monta el recorrido entero: levanta el **binario real** sobre un **Dgraph real**, publica el paquete con el **cliente npm real**, publica el descriptor por HTTP (con Cedar real) y ejecuta el consumidor de arriba. Es un target `*_it`: sin `HODEI_GRAPH_IT_ENDPOINT` se salta a sí mismo (el gate del pipeline declara `NOT_RUN`), y sin `node` o `npm` **falla**, porque un cliente que no está nunca es un verde.
 

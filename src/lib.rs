@@ -34,6 +34,7 @@ pub mod handlers;
 pub mod investigation;
 pub mod investigation_dgraph;
 pub mod migration;
+pub mod mirror;
 pub mod oci;
 pub mod openapi;
 pub mod openpgp;

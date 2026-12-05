@@ -196,6 +196,12 @@ pub struct AppState {
     /// Optional, and fail-closed: a proxy repository with no plane answers
     /// `501` and the service makes no outbound request.
     pub(crate) proxy_plane: Option<Arc<crate::proxy::ProxyPlane>>,
+    /// The mirror of the upstream MCP registry (HSP-380): the configured
+    /// upstream it reads and the egress client it reads it with.
+    ///
+    /// Optional, and fail-closed: a deployment that does not declare a
+    /// mirror does not mirror, and the surface says so.
+    pub(crate) mirror: Option<Arc<crate::mirror::MirrorPlane>>,
     /// The trusted publishers service (HSP-152): the OIDC exchange and the
     /// verifier of the short publisher credentials. Optional and
     /// fail-closed: without it the exchange and the management routes
@@ -414,6 +420,7 @@ impl AppState {
             mirror_metadata: None,
             trust_ledger: None,
             proxy_plane: None,
+            mirror: None,
             publishers: None,
             trust_plane: None,
             policy_lifecycle: None,
@@ -511,6 +518,7 @@ impl AppState {
             mirror_metadata: None,
             trust_ledger: None,
             proxy_plane: None,
+            mirror: None,
             publishers: None,
             trust_plane: None,
             policy_lifecycle: None,
@@ -791,6 +799,22 @@ impl AppState {
     /// Close the proxy plane so proxy operations fail closed.
     pub fn without_proxy_plane(mut self) -> Self {
         self.proxy_plane = None;
+        self
+    }
+
+    /// Inject the plane of the mirror of the upstream MCP registry (HSP-380).
+    ///
+    /// Optional and fail-closed: without it the mirror does not exist, and
+    /// the surface that would mirror answers that it is not available
+    /// instead of mirroring nothing and saying it did.
+    pub fn with_mirror(mut self, plane: Arc<crate::mirror::MirrorPlane>) -> Self {
+        self.mirror = Some(plane);
+        self
+    }
+
+    /// Close the mirror so its operations fail closed.
+    pub fn without_mirror(mut self) -> Self {
+        self.mirror = None;
         self
     }
 

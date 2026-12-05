@@ -123,7 +123,7 @@ pub struct Failure {
 }
 
 impl Failure {
-    fn bad_request(detail: impl Into<String>) -> Self {
+    pub(crate) fn bad_request(detail: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
             title: "Bad Request",
@@ -132,7 +132,7 @@ impl Failure {
         }
     }
 
-    fn unauthorized() -> Self {
+    pub(crate) fn unauthorized() -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
             title: "Unauthorized",
@@ -141,7 +141,7 @@ impl Failure {
         }
     }
 
-    fn forbidden(detail: impl Into<String>) -> Self {
+    pub(crate) fn forbidden(detail: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
             title: "Forbidden",
@@ -150,7 +150,7 @@ impl Failure {
         }
     }
 
-    fn not_found(detail: impl Into<String>) -> Self {
+    pub(crate) fn not_found(detail: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
             title: "Not Found",
@@ -159,7 +159,10 @@ impl Failure {
         }
     }
 
-    fn unprocessable(detail: impl Into<String>, errors: Vec<mcp::schema::Issue>) -> Self {
+    pub(crate) fn unprocessable(
+        detail: impl Into<String>,
+        errors: Vec<mcp::schema::Issue>,
+    ) -> Self {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
             title: "Unprocessable Entity",
@@ -168,7 +171,7 @@ impl Failure {
         }
     }
 
-    fn conflict(detail: impl Into<String>) -> Self {
+    pub(crate) fn conflict(detail: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
             title: "Conflict",
@@ -177,10 +180,23 @@ impl Failure {
         }
     }
 
-    fn unavailable(detail: impl Into<String>) -> Self {
+    pub(crate) fn unavailable(detail: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             title: "Service Unavailable",
+            detail: detail.into(),
+            errors: Vec::new(),
+        }
+    }
+
+    /// The `502` of an upstream that could not be read.
+    ///
+    /// It is a different answer from the `503` of the service that is not
+    /// available: here the service is fine and the **upstream** is not.
+    pub(crate) fn bad_gateway(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_GATEWAY,
+            title: "Bad Gateway",
             detail: detail.into(),
             errors: Vec::new(),
         }
@@ -710,6 +726,186 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
         content_type: PROBLEM,
         exercisable: true,
     },
+    // -- mcpValidateServer ---
+    // The mirror of the upstream MCP registry (HSP-380). It is the same
+    // surface: the catalogue of the failure modes of the MCP surface
+    // grows with the operations it serves, and the check of the task
+    // reads it in both directions.
+    FailureMode {
+        key: "mirror_sync_no_credential",
+        case: "the synchronization arrives without a credential",
+        operation: "mcpMirrorSync",
+        status: 401,
+        content_type: PLAIN,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_sync_permission_denied",
+        case: "the synchronization arrives and the administrative gate denies it",
+        operation: "mcpMirrorSync",
+        status: 403,
+        content_type: PLAIN,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_sync_authorization_unavailable",
+        case: "the synchronization arrives and the administrative gate cannot ask for the permission",
+        operation: "mcpMirrorSync",
+        status: ADMIN_GATE_UNAVAILABLE,
+        content_type: ADMIN_GATE_UNAVAILABLE_FORM,
+        exercisable: false,
+    },
+    FailureMode {
+        key: "mirror_sync_bad_request",
+        case: "the body of the synchronization is not a document, or a limit does not hold",
+        operation: "mcpMirrorSync",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_sync_unavailable",
+        case: "the mirror is not configured, or the catalog is not available",
+        operation: "mcpMirrorSync",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_sync_upstream_failed",
+        case: "the upstream could not be read, or the egress policy does not allow it",
+        operation: "mcpMirrorSync",
+        status: 502,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    // -- mcpMirrorSync ---
+    // -- mcpMirrorReview ---
+    FailureMode {
+        key: "mirror_review_no_credential",
+        case: "the revision arrives without a credential",
+        operation: "mcpMirrorReview",
+        status: 401,
+        content_type: PLAIN,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_review_permission_denied",
+        case: "the revision arrives and the administrative gate denies it",
+        operation: "mcpMirrorReview",
+        status: 403,
+        content_type: PLAIN,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_review_authorization_unavailable",
+        case: "the revision arrives and the administrative gate cannot ask for the permission",
+        operation: "mcpMirrorReview",
+        status: ADMIN_GATE_UNAVAILABLE,
+        content_type: ADMIN_GATE_UNAVAILABLE_FORM,
+        exercisable: false,
+    },
+    FailureMode {
+        key: "mirror_review_bad_request",
+        case: "the name, the version or the decision of the revision do not hold",
+        operation: "mcpMirrorReview",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_review_not_found",
+        case: "there is no mirrored descriptor with that name and that version",
+        operation: "mcpMirrorReview",
+        status: 404,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_review_unavailable",
+        case: "the catalog is not available",
+        operation: "mcpMirrorReview",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    // -- mcpMirrorReview ---
+    // -- mcpMirrorListServers ---
+    FailureMode {
+        key: "mirror_list_no_credential",
+        case: "the listing arrives without a credential",
+        operation: "mcpMirrorListServers",
+        status: 401,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_list_permission_denied",
+        case: "the listing arrives and the permission to read the mirror is denied",
+        operation: "mcpMirrorListServers",
+        status: 403,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_list_bad_query",
+        case: "a filter of the listing does not hold, or the query cannot be read",
+        operation: "mcpMirrorListServers",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_list_unavailable",
+        case: "the catalog or the authenticator is not available",
+        operation: "mcpMirrorListServers",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    // -- mcpMirrorListServers ---
+    // -- mcpMirrorGetServerVersion ---
+    FailureMode {
+        key: "mirror_version_no_credential",
+        case: "the descriptor arrives without a credential",
+        operation: "mcpMirrorGetServerVersion",
+        status: 401,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_version_permission_denied",
+        case: "the descriptor arrives and the permission to read the mirror is denied",
+        operation: "mcpMirrorGetServerVersion",
+        status: 403,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_version_bad_name",
+        case: "the name of the path is not a name of a server",
+        operation: "mcpMirrorGetServerVersion",
+        status: 400,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_version_not_found",
+        case: "there is no mirrored descriptor with that name and that version that may be served",
+        operation: "mcpMirrorGetServerVersion",
+        status: 404,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    FailureMode {
+        key: "mirror_version_unavailable",
+        case: "the catalog or the authenticator is not available",
+        operation: "mcpMirrorGetServerVersion",
+        status: 503,
+        content_type: PROBLEM,
+        exercisable: true,
+    },
+    // -- mcpMirrorGetServerVersion ---
 ];
 
 // ---------------------------------------------------------------------------
@@ -1589,7 +1785,11 @@ async fn write_the_content(
 // ---------------------------------------------------------------------------
 
 /// The verdict of the registry about the packages of a descriptor.
-async fn the_resolution(
+///
+/// The mirror of the upstream reuses it: a package that this deployment
+/// hosts is **hosted**, with its repository and its digest, and a package
+/// that lives elsewhere is a **reference**.
+pub(crate) async fn the_resolution(
     state: &AppState,
     context: &VerifiedContext,
     descriptor: &mcp::Descriptor,

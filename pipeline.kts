@@ -203,6 +203,9 @@ pipeline {
                                     "--test hsp385_console_fixture",
                                     // HSP-372: subregistro MCP probado en memoria, sin Dgraph ni servicios externos.
                                     "--test hsp372_mcp_registry",
+                                    // HSP-380: el espejo del registro oficial de MCP, con su upstream
+                                    // en proceso, su catalogo en memoria y la allowlist de egress.
+                                    "--test hsp380_mcp_mirror",
                                 ).joinToString(" "),
                             )
                         )
@@ -562,6 +565,10 @@ pipeline {
                         // HSP-372: el consumidor real del subregistro MCP (node + npm
                         // contra el binario real y Dgraph real).
                         "--test hsp372_mcp_consumer_it",
+                        // HSP-380: el espejo del registro oficial de MCP contra el
+                        // binario real y Dgraph real (la idempotencia sobre el grafo
+                        // es lo que el catalogo en memoria no puede ver).
+                        "--test hsp380_mcp_mirror_it",
                         "--test hsp112_pypi_e2e",
                         "--test hsp143_npm_namespaces_cli",
                         "--test hsp123_migration_e2e",

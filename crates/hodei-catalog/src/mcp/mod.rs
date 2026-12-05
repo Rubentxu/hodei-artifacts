@@ -42,6 +42,7 @@
 //! is not a heuristic about what a text looks like: it is that there is
 //! no slot where free text could be written at all.
 
+pub mod mirror;
 pub mod profile;
 pub mod schema;
 

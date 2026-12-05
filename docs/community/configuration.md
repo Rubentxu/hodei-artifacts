@@ -43,9 +43,10 @@ con `GRAPH_PROFILE_REQUIRED` (sección 4).
   entre tablas anidadas.
 - Los valores se interpretan como número o booleano cuando lo son.
 - Las claves de tipo lista se escriben **separadas por comas**. Solo estas
-  cuatro se interpretan como lista:
+  cinco se interpretan como lista:
   `security.cors_allowed_origins`, `proxy.allowed_hosts`,
-  `proxy.allowed_credentials` y `public_url.trusted_proxies`.
+  `proxy.allowed_credentials`, `public_url.trusted_proxies` y
+  `mcp.mirror.upstream.scopes`.
 
 ```bash
 HODEI_SERVER__PORT=8080
@@ -257,7 +258,7 @@ el patrón `HODEI_SECURITY__<CLAVE>` en mayúsculas (sección 2.1):
 | `public_base_url` | ninguna | URL pública del despliegue, la que el registro comunica a sus clientes. |
 | `trusted_proxies` | `[]` | Direcciones (`10.0.0.1`) o redes (`10.0.0.0/8`) de los proxys inversos cuyas cabeceras `Forwarded` se aceptan. Vacía = se ignoran. |
 
-### 5.8 `[graph]`
+### 5.9 `[graph]`
 
 La sección `[graph]` declara la **autoridad del grafo**: el Alpha de Dgraph
 que el servicio lee y escribe por gRPC. Es opcional (`AppConfig.graph` es un
@@ -507,6 +508,47 @@ La superficie del perfil (`/.well-known/packslip.json` y
 `raw`** (`security.raw_api_enabled`, sección 5.1): un despliegue que publica
 el perfil responde en esas rutas aunque la superficie `raw` esté cerrada, y
 responde `404` en ellas cuando el perfil está desactivado.
+
+### 5.13 `[mcp.mirror]`
+
+El **espejo** del registro oficial de MCP. Es **opcional**: sin esta sección el despliegue no espeja, y la capacidad `mcp_mirror` de `GET /api/v1/capabilities` vale `false` con el motivo `the MCP registry mirror is not configured in this deployment`.
+
+| Clave | Por defecto | Qué hace |
+| --- | --- | --- |
+| `ttl_secs` | `3600` | Cuánto vive fresco un descriptor sincronizado. Entre 1 y 86400. Pasada la caducidad, el descriptor deja de servirse aunque esté aprobado. |
+| `max_pages` | `10` | Cuántas páginas lee una corrida. Entre 1 y 1000. |
+| `page_limit` | `30` | Cuántos registros trae una página. Entre 1 y 100. |
+
+`[mcp.mirror.upstream]` declara el upstream que se lee, con la **misma forma** que un upstream de proxy:
+
+| Clave | Por defecto | Qué hace |
+| --- | --- | --- |
+| `id` | — | Identificador del upstream. Aparece en la procedencia de cada descriptor. |
+| `url` | — | La base del upstream. |
+| `scopes` | — | Los prefijos de camino que se pueden pedir. |
+| `credential_ref` | ninguna | Referencia a la credencial del upstream (`env:NOMBRE`). La resuelve el despliegue; no se escribe en el catálogo ni en el documento sincronizado. |
+| `redirects.max` | — | Cuántas redirecciones se siguen. |
+| `redirects.cross_origin` | `false` | Si se permite una redirección a otro origen. |
+| `max_bytes` | — | El tope de bytes de una respuesta, si el espejo lo estrecha. |
+| `require_checksum` | `false` | Si el upstream tiene que declarar el checksum de lo que envía. |
+
+El upstream del espejo lo juzga la **misma** política de egress que el de un repositorio proxy: el anfitrión tiene que estar en `[proxy].allowed_hosts` y lo pedido tiene que caer en las `scopes`. Una dirección que venga **dentro de un descriptor** no decide a dónde va el servicio.
+
+Ejemplo:
+
+```toml
+[mcp.mirror]
+ttl_secs = 3600
+max_pages = 10
+page_limit = 30
+
+[mcp.mirror.upstream]
+id = "official-registry"
+url = "https://registry.modelcontextprotocol.io"
+scopes = ["v0.1/servers"]
+```
+
+El espejo se documenta en [`mcp-registry.md`](mcp-registry.md) y el contrato del upstream, medido, en [`mcp-registry-upstream.md`](mcp-registry-upstream.md).
 
 ## 6. Perfiles: laboratorio frente a producción
 
