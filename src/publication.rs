@@ -931,7 +931,7 @@ where
 
 /// Persists serialized snapshot bytes into the CAS blob store while enforcing
 /// `max_body_size` and per-account quota, completely decoupled from HTTP bodies.
-async fn store_snapshot_bytes(
+pub(crate) async fn store_snapshot_bytes(
     ports: &PublicationPorts<'_>,
     account: &str,
     bytes: &[u8],

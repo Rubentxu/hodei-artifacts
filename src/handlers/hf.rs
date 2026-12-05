@@ -69,18 +69,23 @@
 use axum::{
     body::{Body, Bytes},
     extract::{OriginalUri, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderMap, HeaderValue, Method, Request, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use chrono::{DateTime, Utc};
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
-    AssetRecord, RepositoryDescriptor, RepositoryFormat, RepositoryMode, UpstreamConfig,
-    hf::{self, BlobMeta, ModelRef, Route, UpstreamFile, UpstreamRevision},
+    AssetRecord, PackageCoordinates, RepositoryDescriptor, RepositoryFormat, RepositoryMode,
+    UpstreamConfig,
+    hf::{
+        self, BatchObject, BlobMeta, CommittedFile, IngestedFile, IngestedRevision, ModelRef, Route,
+        UpstreamFile, UpstreamRevision, WriteRoute,
+    },
 };
 use hodei_evidence::domain::content::ContentDigest;
 use hodei_hub::BlobStore;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use url::Url;
 
@@ -91,6 +96,12 @@ use super::raw::{
 };
 use crate::app_state::AppState;
 use crate::handlers::{bearer_token, correlation_id};
+use crate::public_url::TheOrigin;
+use crate::publication::{
+    AuthorizedWrite, ImmutableAssetPublication, SnapshotSpec, SnapshotTransition, authorize_write,
+    publish_immutable_in_state, update_snapshot_in_state,
+};
+use crate::signed_url::{Claims, Scope};
 
 /// The chunk the CAS delivers per read: the same size with which
 /// the spike fixture served its 256 MiB, and the one that keeps the server's
@@ -163,66 +174,105 @@ fn the_split(uri: &OriginalUri) -> Result<(String, String), Failure> {
 /// Any request to `/hf/{repository}/...`.
 pub async fn handle(
     State(state): State<AppState>,
+    origin: TheOrigin,
     method: Method,
     uri: OriginalUri,
     headers: HeaderMap,
+    request: Request<Body>,
 ) -> Result<Response, Failure> {
     let correlation = correlation_id(&headers, &state.identity);
     let (repository_key, rest) = the_split(&uri)?;
-    let Some(route) = hf::parse(&rest) else {
-        return Err(Failure::the_absence());
-    };
-
-    let context = the_context(&state, &headers).await?;
-    let repository =
-        the_repository_in(&state, &context, &repository_key, &[RepositoryFormat::Hf]).await?;
     let reading = method == Method::GET || method == Method::HEAD;
-    if !reading {
-        return Err(Failure::the_failure(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "this hf operation is not supported",
-        ));
+
+    // The bytes of an object travel **without a credential**: the URL of
+    // the upload is the credential. It is verified before anything else,
+    // and it is bound to the method, to the path, to the repository, to
+    // the account and to the principal that asked for it.
+    if !reading
+        && let Some(WriteRoute::LfsPut(model, oid, size)) = hf::parse_write(&rest)
+    {
+        return the_upload(
+            &state,
+            &origin,
+            &uri,
+            request,
+            &repository_key,
+            model,
+            &oid,
+            size,
+            &correlation,
+        )
+        .await;
     }
-    the_decision(
-        &state,
-        &context,
-        crate::actions::download_asset(),
-        &repository,
-    )?;
-    // Two modalities, one dialect: the seeded hub reads what the
-    // operator seeded, and the proxy reads what the upstream hub
-    // declares. The group is not served: composing a resolution across
-    // members is not proven.
-    match repository.mode {
-        RepositoryMode::Hosted => {
-            read(
-                &state,
-                &context,
-                &repository,
-                &repository_key,
-                route,
-                method == Method::HEAD,
-                headers
-                    .get(header::RANGE)
-                    .and_then(|value| value.to_str().ok()),
-                &correlation,
-            )
-            .await
+
+    if reading {
+        let Some(route) = hf::parse(&rest) else {
+            return Err(Failure::the_absence());
+        };
+
+        let context = the_context(&state, &headers).await?;
+        let repository =
+            the_repository_in(&state, &context, &repository_key, &[RepositoryFormat::Hf]).await?;
+        the_decision(
+            &state,
+            &context,
+            crate::actions::download_asset(),
+            &repository,
+        )?;
+        // Two modalities, one dialect: the seeded hub reads what the
+        // operator seeded, and the proxy reads what the upstream hub
+        // declares. The group is not served: composing a resolution across
+        // members is not proven.
+        match repository.mode {
+            RepositoryMode::Hosted => {
+                read(
+                    &state,
+                    &context,
+                    &repository,
+                    &repository_key,
+                    route,
+                    method == Method::HEAD,
+                    headers
+                        .get(header::RANGE)
+                        .and_then(|value| value.to_str().ok()),
+                    &correlation,
+                )
+                .await
+            }
+            RepositoryMode::Proxy => {
+                read_proxy(
+                    &state,
+                    &context,
+                    &repository,
+                    &repository_key,
+                    route,
+                    method == Method::HEAD,
+                    &headers,
+                    &correlation,
+                )
+                .await
+            }
+            RepositoryMode::Group => Err(Failure::the_absence()),
         }
-        RepositoryMode::Proxy => {
-            read_proxy(
-                &state,
-                &context,
-                &repository,
-                &repository_key,
-                route,
-                method == Method::HEAD,
-                &headers,
-                &correlation,
-            )
-            .await
-        }
-        RepositoryMode::Group => Err(Failure::the_absence()),
+    } else {
+        let Some(route) = hf::parse_write(&rest) else {
+            return Err(Failure::the_absence());
+        };
+        let context = the_context(&state, &headers).await?;
+        let repository =
+            the_repository_in(&state, &context, &repository_key, &[RepositoryFormat::Hf]).await?;
+        write(
+            &state,
+            &origin,
+            &context,
+            &repository,
+            &repository_key,
+            route,
+            &uri,
+            request,
+            &correlation,
+        )
+        .await
     }
 }
 
@@ -274,58 +324,95 @@ async fn read(
 ) -> Result<Response, Failure> {
     match route {
         Route::ApiRevision(model, rev) => {
-            let snapshot = the_snapshot(state, context, repository, &model).await?;
-            // A revision that is neither the `main` branch nor the snapshot's
-            // commit is a revision the hub never got to serve: the
-            // catalog keeps the current state, not a branch history.
-            if rev != "main" && rev != snapshot.commit {
-                return Err(Failure::the_absence());
-            }
-            let document = hf::revision_document(
-                &model,
-                &snapshot.commit,
-                snapshot.last_modified,
-                &snapshot.the_filenames(),
-            );
+            let revision = the_hosted_revision(state, context, repository, &model, &rev).await?;
+            let document = revision.the_document(&model);
             Ok(json_response(StatusCode::OK, &document, correlation))
         }
+        // The client that is not told which revision it wants asks for the
+        // model: the head of the branch is what it gets.
+        Route::ApiModel(model) => {
+            let revision = the_hosted_revision(state, context, repository, &model, "main").await?;
+            let document = revision.the_document(&model);
+            Ok(json_response(StatusCode::OK, &document, correlation))
+        }
+        // The tree is the listing the client asks for when the siblings of
+        // the document are not trustworthy.
+        Route::Tree(model, rev) => {
+            let revision = the_hosted_revision(state, context, repository, &model, &rev).await?;
+            Ok(json_response(
+                StatusCode::OK,
+                &hf::the_tree_response(revision.the_files()),
+                correlation,
+            ))
+        }
         Route::Resolve(model, rev, filename) => {
-            let snapshot = the_snapshot(state, context, repository, &model).await?;
-            if rev != "main" && rev != snapshot.commit {
-                return Err(Failure::the_absence());
-            }
-            let Some(record) = snapshot.the_record_of(&filename) else {
+            let revision = the_hosted_revision(state, context, repository, &model, &rev).await?;
+            let Some(file) = revision.the_file(&filename) else {
                 return Err(Failure::the_absence());
             };
             let meta = BlobMeta {
-                commit: snapshot.commit.clone(),
-                sha256: record.digest.value.clone(),
-                size: record.size_bytes,
+                commit: revision.the_commit().to_string(),
+                sha256: file.sha256.clone(),
+                size: file.size,
             };
-            if head {
-                Ok(the_redirect(
-                    repository_key,
-                    &model,
-                    &meta,
-                    &filename,
-                    correlation,
-                ))
-            } else {
-                // A resolve `GET` delivers the same bytes as the
-                // `Location`: the redirect is a way of naming the
-                // blob, not a way of changing what is served.
-                let asset_path = model.asset_path(&filename);
-                the_blob(
-                    state,
-                    context,
-                    repository,
-                    &asset_path,
-                    &meta,
-                    false,
-                    range,
-                    correlation,
-                )
-                .await
+            match &revision {
+                // The bytes the client published are named by their
+                // content, and the revision they belong to travels in the
+                // URL: the same file of two revisions has two contents and
+                // one name.
+                Hosted::Ingested { .. } => {
+                    if head {
+                        Ok(the_pinned_redirect(
+                            repository_key,
+                            &model,
+                            revision.the_commit(),
+                            &meta,
+                            &filename,
+                            correlation,
+                        ))
+                    } else {
+                        let asset_path =
+                            hf::the_ingested_file_asset_path(&model, &file.sha256, &filename);
+                        the_blob(
+                            state,
+                            context,
+                            repository,
+                            &asset_path,
+                            &meta,
+                            false,
+                            range,
+                            correlation,
+                        )
+                        .await
+                    }
+                }
+                Hosted::Seeded { .. } => {
+                    if head {
+                        Ok(the_redirect(
+                            repository_key,
+                            &model,
+                            &meta,
+                            &filename,
+                            correlation,
+                        ))
+                    } else {
+                        // A resolve `GET` delivers the same bytes as the
+                        // `Location`: the redirect is a way of naming the
+                        // blob, not a way of changing what is served.
+                        let asset_path = model.asset_path(&filename);
+                        the_blob(
+                            state,
+                            context,
+                            repository,
+                            &asset_path,
+                            &meta,
+                            false,
+                            range,
+                            correlation,
+                        )
+                        .await
+                    }
+                }
             }
         }
         Route::Blob(model, digest, filename) => {
@@ -357,11 +444,153 @@ async fn read(
             )
             .await
         }
-        // The pinned blob is the shape of a proxy: the seeded hub has
-        // no revision that a commit names, and the URL of one is not
-        // served here.
-        Route::PinnedBlob(..) => Err(Failure::the_absence()),
+        // The blob of a revision the client published: the revision has to
+        // declare that digest for that file, and the bytes are the ones the
+        // digest names.
+        Route::PinnedBlob(model, commit, digest, filename) => {
+            let revision = the_hosted_revision(state, context, repository, &model, &commit).await?;
+            let Some(file) = revision.the_file(&filename) else {
+                return Err(Failure::the_absence());
+            };
+            if file.sha256 != digest {
+                return Err(Failure::the_absence());
+            }
+            let meta = BlobMeta {
+                commit: commit.clone(),
+                sha256: digest.clone(),
+                size: file.size,
+            };
+            let asset_path = hf::the_ingested_file_asset_path(&model, &digest, &filename);
+            the_blob(
+                state,
+                context,
+                repository,
+                &asset_path,
+                &meta,
+                head,
+                range,
+                correlation,
+            )
+            .await
+        }
     }
+}
+
+/// A revision of a hosted repository: the one the client published, or the
+/// listing the operator seeded.
+enum Hosted {
+    /// The revision the client published: its document is the one that was
+    /// committed, and its files are the ones the commit names.
+    Ingested {
+        /// The commit that names the revision.
+        commit: String,
+        /// The revision, as the document declares it.
+        revision: IngestedRevision,
+        /// The document, as it was committed.
+        document: Value,
+    },
+    /// The listing the operator seeded: its commit is the digest of the
+    /// listing, and it moves when the listing moves.
+    Seeded {
+        /// The commit that names the listing.
+        commit: String,
+        /// The files of the listing.
+        files: Vec<IngestedFile>,
+        /// The moment the listing last moved.
+        last_modified: DateTime<Utc>,
+    },
+}
+
+impl Hosted {
+    /// The commit that names the revision.
+    fn the_commit(&self) -> &str {
+        match self {
+            Self::Ingested { commit, .. } => commit,
+            Self::Seeded { commit, .. } => commit,
+        }
+    }
+
+    /// The files of the revision.
+    fn the_files(&self) -> &[IngestedFile] {
+        match self {
+            Self::Ingested { revision, .. } => &revision.files,
+            Self::Seeded { files, .. } => files,
+        }
+    }
+
+    /// The file of the revision, if it has one.
+    fn the_file(&self, filename: &str) -> Option<&IngestedFile> {
+        self.the_files()
+            .iter()
+            .find(|file| file.filename == filename)
+    }
+
+    /// The document of the revision, as the client reads it.
+    fn the_document(&self, model: &ModelRef) -> Value {
+        match self {
+            Self::Ingested { document, .. } => document.clone(),
+            Self::Seeded {
+                commit,
+                files,
+                last_modified,
+            } => {
+                let names: Vec<String> = files.iter().map(|file| file.filename.clone()).collect();
+                hf::revision_document(model, commit, *last_modified, &names)
+            }
+        }
+    }
+}
+
+/// The revision a hosted repository serves for a name.
+///
+/// The history the client published is authoritative when it exists: a
+/// model that was published is served from its commits, and the listing
+/// the operator seeded is what a model that was never published serves.
+///
+/// A name that is neither the head nor a commit of the published history
+/// is a revision this hub never served, and it is answered with the same
+/// absence as a repository that does not exist.
+async fn the_hosted_revision(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    model: &ModelRef,
+    rev: &str,
+) -> Result<Hosted, Failure> {
+    // The commit of a published revision is a 40-hex name.
+    if hf::valid_commit(rev) {
+        let Some((document, revision)) =
+            the_ingested_document_of(state, context, repository, model, rev).await?
+        else {
+            return Err(Failure::the_absence());
+        };
+        return Ok(Hosted::Ingested {
+            commit: revision.commit.clone(),
+            revision,
+            document,
+        });
+    }
+    if rev == "main" {
+        if let Some((document, revision)) =
+            the_ingested_document_of(state, context, repository, model, "main").await?
+        {
+            return Ok(Hosted::Ingested {
+                commit: revision.commit.clone(),
+                revision,
+                document,
+            });
+        }
+    }
+    // The listing the operator seeded.
+    let snapshot = the_snapshot(state, context, repository, model).await?;
+    if rev != "main" && rev != snapshot.commit {
+        return Err(Failure::the_absence());
+    }
+    Ok(Hosted::Seeded {
+        commit: snapshot.commit.clone(),
+        files: snapshot.the_files(),
+        last_modified: snapshot.last_modified,
+    })
 }
 
 /// The snapshot of a model: the files the catalog holds today.
@@ -389,17 +618,24 @@ impl Snapshot {
             .find(|record| record.asset_path.strip_prefix(&prefix) == Some(filename))
     }
 
-    /// The `rfilename`s of the snapshot, in the deterministic order of the
-    /// listing.
-    fn the_filenames(&self) -> Vec<String> {
+    /// The files of the snapshot, with the digest and the length of each
+    /// one.
+    fn the_files(&self) -> Vec<IngestedFile> {
         let prefix = format!("{}/", self.model.asset_prefix());
-        let mut names: Vec<String> = self
+        let mut files: Vec<IngestedFile> = self
             .records
             .iter()
-            .filter_map(|record| record.asset_path.strip_prefix(&prefix).map(str::to_string))
+            .filter_map(|record| {
+                let filename = record.asset_path.strip_prefix(&prefix)?;
+                Some(IngestedFile {
+                    filename: filename.to_string(),
+                    sha256: record.digest.value.clone(),
+                    size: record.size_bytes,
+                })
+            })
             .collect();
-        names.sort();
-        names
+        files.sort_by(|one, other| one.filename.cmp(&other.filename));
+        files
     }
 }
 
@@ -658,6 +894,815 @@ fn the_streamed_body(
         },
     );
     Body::from_stream(stream)
+}
+
+// ---------------------------------------------------------------------------
+// The publication of a model
+// ---------------------------------------------------------------------------
+
+/// The base of the paths of the surface, as the client addresses them.
+fn the_base(repository_key: &str) -> String {
+    format!("/hf/{repository_key}")
+}
+
+/// The body of a request, read whole and bounded.
+///
+/// The bodies of the write dialect are small: a list of files, a list of
+/// objects or a commit. The bytes of the objects do not come here: they
+/// travel in the upload, streamed.
+async fn the_body(request: Request<Body>, limit: usize) -> Result<Bytes, Failure> {
+    axum::body::to_bytes(request.into_body(), limit)
+        .await
+        .map_err(|_| {
+            Failure::the_failure(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "the body is larger than this service accepts",
+            )
+        })
+}
+
+/// The claims of a capability, or the refusal of a request that carries
+/// none.
+///
+/// A request that carries no signature is not a request that a probe can
+/// learn anything from: it is refused, and it is refused the same way as
+/// one that carries a signature that is not this hub's.
+fn the_claims(uri: &OriginalUri) -> Result<Claims, Failure> {
+    Claims::parse(uri.query().unwrap_or_default()).map_err(|_| {
+        Failure::the_failure(
+            StatusCode::FORBIDDEN,
+            "this request carries no capability this hub issued",
+        )
+    })
+}
+
+/// The absolute URL of a capability, signed for the method and the path it
+/// names.
+///
+/// The signature covers the method, the path, the repository, the account
+/// and the principal, and the path carries the model, the digest and the
+/// length. So the URL is a credential for exactly one upload of exactly
+/// one object, and it dies by itself.
+///
+/// A deployment without a signing key issues nothing: the hub fails closed
+/// and says so.
+fn the_capability_url(
+    state: &AppState,
+    origin: &TheOrigin,
+    method: &str,
+    path: &str,
+    repository_key: &str,
+    context: &VerifiedContext,
+) -> Result<String, Failure> {
+    let scope = Scope {
+        method,
+        path,
+        repository: repository_key,
+        account: context.account().as_str(),
+        subject: context.principal().subject().as_str(),
+    };
+    let claims = state
+        .signed_urls
+        .issue(&scope, Utc::now().timestamp())
+        .map_err(|_| {
+            Failure::the_failure(
+                StatusCode::NOT_IMPLEMENTED,
+                "this deployment has no signing key: the upload URL cannot be issued",
+            )
+        })?;
+    let base = origin.url(path).ok_or_else(|| {
+        Failure::the_failure(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this deployment does not say where it lives",
+        )
+    })?;
+    Ok(format!("{base}?{}", claims.to_query()))
+}
+
+/// The bytes of one object of a commit.
+///
+/// The request carries **no credential**: the URL of the upload is the
+/// credential, and it was signed for the account, the repository, the
+/// model, the digest and the length it uploads. The bytes that arrive are
+/// written against the account the signature covers, and they have to be
+/// the ones the URL names: the digest is checked while the bytes stream
+/// into the store, and the length is checked against the one the URL
+/// carries.
+async fn the_upload(
+    state: &AppState,
+    _origin: &TheOrigin,
+    uri: &OriginalUri,
+    request: Request<Body>,
+    repository_key: &str,
+    model: ModelRef,
+    oid: &str,
+    size: u64,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let claims = the_claims(uri)?;
+    state
+        .signed_urls
+        .verify(
+            "PUT",
+            uri.path(),
+            repository_key,
+            &claims,
+            Utc::now().timestamp(),
+        )
+        .map_err(|_| {
+            Failure::the_failure(
+                StatusCode::FORBIDDEN,
+                "the upload URL is not one this hub issued",
+            )
+        })?;
+    // The account is the one the signature covers: it is not read from the
+    // request, because the request carries no credential at all.
+    let account = claims.account.clone();
+    let repository = crate::resolution::the_repository_of(
+        state,
+        &account,
+        repository_key,
+        &[RepositoryFormat::Hf],
+    )
+    .await
+    .map_err(Failure::from)?;
+    if repository.mode != RepositoryMode::Hosted {
+        return Err(Failure::the_failure(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "this repository does not accept uploads",
+        ));
+    }
+    // The bytes have to be the ones the URL names.
+    let expected = ContentDigest::sha256(oid);
+    let (written, length) = crate::resolution::write_the_content(
+        state,
+        &account,
+        request.into_body(),
+        Some(expected),
+        None,
+    )
+    .await
+    .map_err(Failure::from)?;
+    if length != size {
+        return Err(Failure::the_failure(
+            StatusCode::BAD_REQUEST,
+            "the object does not have the length its URL declares",
+        ));
+    }
+    let _ = model;
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({ "oid": written.value, "size": length }),
+        correlation,
+    ))
+}
+
+/// A publication of a model: the write side of the dialect.
+///
+/// The gate is the shared one: Cedar decides `upload_asset` first, and
+/// then the mode of the repository decides whether it accepts writes. A
+/// caller without permission always gets a 403, and an authorized caller
+/// against a repository that does not accept writes gets a 405.
+async fn write(
+    state: &AppState,
+    origin: &TheOrigin,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    repository_key: &str,
+    route: WriteRoute,
+    uri: &OriginalUri,
+    request: Request<Body>,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let authorized = authorize_write(state, context, repository)
+        .map_err(|error| Failure::from(RawApiError::from(error)))?;
+    match route {
+        WriteRoute::CreateRepo => {
+            let body = the_body(request, state.max_body_size).await?;
+            let value: Value = serde_json::from_slice(&body).map_err(|_| {
+                Failure::the_failure(
+                    StatusCode::BAD_REQUEST,
+                    "the creation is not one this hub reads",
+                )
+            })?;
+            let name = value.get("name").and_then(Value::as_str).ok_or_else(|| {
+                Failure::the_failure(
+                    StatusCode::BAD_REQUEST,
+                    "the creation does not name the model",
+                )
+            })?;
+            let owner = value.get("organization").and_then(Value::as_str).ok_or_else(|| {
+                Failure::the_failure(
+                    StatusCode::BAD_REQUEST,
+                    "the creation does not name the owner of the model",
+                )
+            })?;
+            if !hf::valid_repo_part(owner) || !hf::valid_repo_part(name) {
+                return Err(Failure::the_failure(
+                    StatusCode::BAD_REQUEST,
+                    "the name of the model is not one the hub carries",
+                ));
+            }
+            let model = ModelRef {
+                owner: owner.to_string(),
+                name: name.to_string(),
+            };
+            // The url of the answer has to start with the endpoint of the
+            // client: it is the way the client learns the namespace and the
+            // name of the model it is publishing.
+            let path = format!("{}/{}/{}", the_base(repository_key), model.owner, model.name);
+            let url = origin.url(&path).ok_or_else(|| {
+                Failure::the_failure(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "this deployment does not say where it lives",
+                )
+            })?;
+            Ok(json_response(
+                StatusCode::OK,
+                &json!({ "url": url }),
+                correlation,
+            ))
+        }
+        WriteRoute::Preupload(model, _revision) => {
+            let body = the_body(request, state.max_body_size).await?;
+            let value: Value = serde_json::from_slice(&body).map_err(|_| {
+                Failure::the_failure(
+                    StatusCode::BAD_REQUEST,
+                    "the preupload is not one this hub reads",
+                )
+            })?;
+            let files = value
+                .get("files")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Failure::the_failure(
+                        StatusCode::BAD_REQUEST,
+                        "the preupload does not declare the files",
+                    )
+                })?;
+            let mut declared = Vec::with_capacity(files.len());
+            for file in files {
+                let path = file.get("path").and_then(Value::as_str).ok_or_else(|| {
+                    Failure::the_failure(
+                        StatusCode::BAD_REQUEST,
+                        "a file of the preupload has no name",
+                    )
+                })?;
+                if !hf::valid_filename(path) {
+                    return Err(Failure::the_failure(
+                        StatusCode::BAD_REQUEST,
+                        "a file of the preupload has a name the hub does not carry",
+                    ));
+                }
+                let size = file.get("size").and_then(Value::as_u64).ok_or_else(|| {
+                    Failure::the_failure(
+                        StatusCode::BAD_REQUEST,
+                        "a file of the preupload has no length",
+                    )
+                })?;
+                declared.push((path.to_string(), size));
+            }
+            let _ = model;
+            Ok(json_response(
+                StatusCode::OK,
+                &hf::the_preupload_response(&declared),
+                correlation,
+            ))
+        }
+        WriteRoute::LfsBatch(model) => {
+            let body = the_body(request, state.max_body_size).await?;
+            let value: Value = serde_json::from_slice(&body).map_err(|_| {
+                Failure::the_failure(
+                    StatusCode::BAD_REQUEST,
+                    "the batch is not one this hub reads",
+                )
+            })?;
+            let objects = value
+                .get("objects")
+                .and_then(Value::as_array)
+                .ok_or_else(|| {
+                    Failure::the_failure(
+                        StatusCode::BAD_REQUEST,
+                        "the batch does not declare the objects",
+                    )
+                })?;
+            let store = the_content_store(state)?;
+            let mut answers = Vec::with_capacity(objects.len());
+            for object in objects {
+                let oid = object.get("oid").and_then(Value::as_str).ok_or_else(|| {
+                    Failure::the_failure(
+                        StatusCode::BAD_REQUEST,
+                        "an object of the batch has no digest",
+                    )
+                })?;
+                if !hf::valid_sha256(oid) {
+                    return Err(Failure::the_failure(
+                        StatusCode::BAD_REQUEST,
+                        "an object of the batch has a digest that is not one",
+                    ));
+                }
+                let size = object.get("size").and_then(Value::as_u64).ok_or_else(|| {
+                    Failure::the_failure(
+                        StatusCode::BAD_REQUEST,
+                        "an object of the batch has no length",
+                    )
+                })?;
+                let digest = ContentDigest::sha256(oid);
+                // The content the store already holds is not uploaded
+                // again: the commit will name it, and it is the same bytes.
+                let there = store
+                    .exists(&digest)
+                    .await
+                    .map_err(|error| Failure::from(the_blob_error(&error)))?;
+                if there {
+                    answers.push(BatchObject {
+                        oid: oid.to_string(),
+                        size,
+                        upload: None,
+                        verify: None,
+                    });
+                    continue;
+                }
+                let upload_path =
+                    hf::the_upload_path(&the_base(repository_key), &model, oid, size);
+                let verify_path =
+                    hf::the_verify_path(&the_base(repository_key), &model, oid);
+                let upload = the_capability_url(
+                    state,
+                    origin,
+                    "PUT",
+                    &upload_path,
+                    repository_key,
+                    context,
+                )?;
+                let verify = the_capability_url(
+                    state,
+                    origin,
+                    "POST",
+                    &verify_path,
+                    repository_key,
+                    context,
+                )?;
+                answers.push(BatchObject {
+                    oid: oid.to_string(),
+                    size,
+                    upload: Some(upload),
+                    verify: Some(verify),
+                });
+            }
+            Ok(json_response(
+                StatusCode::OK,
+                &hf::the_batch_response(&answers),
+                correlation,
+            ))
+        }
+        WriteRoute::LfsVerify(_model, oid) => {
+            // The verification travels on a capability too: it is the
+            // answer of the batch, and the batch is what says which object
+            // is being verified.
+            let claims = the_claims(uri)?;
+            state
+                .signed_urls
+                .verify(
+                    "POST",
+                    uri.path(),
+                    repository_key,
+                    &claims,
+                    Utc::now().timestamp(),
+                )
+                .map_err(|_| {
+                    Failure::the_failure(
+                        StatusCode::FORBIDDEN,
+                        "the verification URL is not one this hub issued",
+                    )
+                })?;
+            let body = the_body(request, state.max_body_size).await?;
+            let value: Value = serde_json::from_slice(&body).map_err(|_| {
+                Failure::the_failure(
+                    StatusCode::BAD_REQUEST,
+                    "the verification is not one this hub reads",
+                )
+            })?;
+            let declared = value.get("oid").and_then(Value::as_str).unwrap_or_default();
+            if declared != oid {
+                return Err(Failure::the_failure(
+                    StatusCode::BAD_REQUEST,
+                    "the verification names another object",
+                ));
+            }
+            let size = value.get("size").and_then(Value::as_u64).unwrap_or(0);
+            let store = the_content_store(state)?;
+            let digest = ContentDigest::sha256(oid);
+            let length = store
+                .length(&digest)
+                .await
+                .map_err(|error| Failure::from(the_blob_error(&error)))?;
+            if length != size {
+                return Err(Failure::the_failure(
+                    StatusCode::BAD_REQUEST,
+                    "the object does not have the length it declares",
+                ));
+            }
+            Ok(json_response(StatusCode::OK, &json!({}), correlation))
+        }
+        WriteRoute::Commit(model, revision) => {
+            let body = the_body(request, state.max_body_size).await?;
+            let operations = hf::read_the_commit(&body).ok_or_else(|| {
+                Failure::the_failure(
+                    StatusCode::BAD_REQUEST,
+                    "the commit is not one this hub reads",
+                )
+            })?;
+            the_commit(
+                state,
+                origin,
+                &authorized,
+                repository_key,
+                &model,
+                &revision,
+                operations,
+                correlation,
+            )
+            .await
+        }
+        WriteRoute::CreateBranch(model, branch) => {
+            the_branch(
+                state,
+                origin,
+                &authorized,
+                context,
+                repository,
+                repository_key,
+                &model,
+                &branch,
+                correlation,
+            )
+            .await
+        }
+        // The upload of the bytes does not come here: it is answered
+        // before the gate, because it carries no credential at all.
+        WriteRoute::LfsPut(..) => Err(Failure::the_absence()),
+    }
+}
+
+/// The document of an ingested revision, as it was committed.
+///
+/// `None` when there is no such revision: a model that was never
+/// published has no document, and the listing the operator seeded is the
+/// fallback.
+async fn the_ingested_document_of(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    model: &ModelRef,
+    revision: &str,
+) -> Result<Option<(Value, IngestedRevision)>, Failure> {
+    let asset_path = hf::the_ingested_revision_asset_path(model, revision);
+    let Some(asset) =
+        the_current_asset(state, context, &repository.repo_key, &asset_path).await?
+    else {
+        return Ok(None);
+    };
+    let bytes = the_content_store(state)?
+        .get(&asset.digest)
+        .await
+        .map_err(|error| Failure::from(the_blob_error(&error)))?;
+    let document: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        Failure::the_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the document of the revision is not one this hub reads",
+        )
+    })?;
+    let revision = hf::read_the_ingested_document(&document).ok_or_else(|| {
+        Failure::the_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the document of the revision is not one this hub reads",
+        )
+    })?;
+    Ok(Some((document, revision)))
+}
+
+/// The commit of a model.
+///
+/// The tree of the commit is the tree of the parent with the operations
+/// of the commit applied to it: that is what a commit is. The bytes of
+/// the files are published **before** the document of the commit, and the
+/// document of the commit is what makes the revision visible. A commit
+/// that fails half way leaves no visible revision: the objects that were
+/// published are there, but nothing names them.
+///
+/// The head of the branch moves to the commit that was made, and it moves
+/// with the optimistic precondition of the shared seam: two writers that
+/// race do not overwrite each other, one of them retries.
+#[allow(clippy::too_many_arguments)]
+async fn the_commit(
+    state: &AppState,
+    origin: &TheOrigin,
+    authorized: &AuthorizedWrite,
+    repository_key: &str,
+    model: &ModelRef,
+    revision: &str,
+    operations: hf::CommitOperations,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    let context = authorized.context();
+    let repository = authorized.repository();
+    let parent = the_ingested_document_of(state, context, repository, model, revision).await?;
+    // The parent the client declares has to be the head of the branch: a
+    // commit that builds upon another one is refused, and it is refused
+    // with the conflict that says the branch moved.
+    if let Some(declared) = operations.parent.as_deref()
+        && parent
+            .as_ref()
+            .map(|(_, revision)| revision.commit.as_str())
+            != Some(declared)
+    {
+        return Err(Failure::the_failure(
+            StatusCode::CONFLICT,
+            "the commit does not build upon the head of the branch",
+        ));
+    }
+
+    // The tree of the parent, with the operations of the commit.
+    let mut tree: BTreeMap<String, IngestedFile> = parent
+        .as_ref()
+        .map(|(_, revision)| {
+            revision
+                .files
+                .iter()
+                .map(|file| (file.filename.clone(), file.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let mut published: Vec<IngestedFile> = Vec::new();
+    for file in operations.files {
+        match file {
+            CommittedFile::Inline { filename, content } => {
+                // The content travels inside the commit: it is stored now,
+                // with the quota of the account that commits.
+                let (digest, length) = crate::resolution::write_the_content(
+                    state,
+                    context.account().as_str(),
+                    Body::from(content),
+                    None,
+                    None,
+                )
+                .await
+                .map_err(Failure::from)?;
+                let file = IngestedFile {
+                    filename: filename.clone(),
+                    sha256: digest.value.clone(),
+                    size: length,
+                };
+                published.push(file.clone());
+                tree.insert(filename, file);
+            }
+            CommittedFile::Object {
+                filename,
+                sha256,
+                size,
+            } => {
+                // The bytes of an object travel before the commit: they
+                // have to be there, and they have to be the ones the
+                // commit names.
+                let digest = ContentDigest::sha256(&sha256);
+                let store = the_content_store(state)?;
+                if !store
+                    .exists(&digest)
+                    .await
+                    .map_err(|error| Failure::from(the_blob_error(&error)))?
+                {
+                    return Err(Failure::the_failure(
+                        StatusCode::CONFLICT,
+                        "the commit names an object that was not uploaded",
+                    ));
+                }
+                let length = store
+                    .length(&digest)
+                    .await
+                    .map_err(|error| Failure::from(the_blob_error(&error)))?;
+                if length != size {
+                    return Err(Failure::the_failure(
+                        StatusCode::BAD_REQUEST,
+                        "an object of the commit does not have the length it declares",
+                    ));
+                }
+                let file = IngestedFile {
+                    filename: filename.clone(),
+                    sha256: sha256.clone(),
+                    size,
+                };
+                published.push(file.clone());
+                tree.insert(filename, file);
+            }
+        }
+    }
+    for deleted in &operations.deleted_files {
+        tree.remove(deleted);
+    }
+    for folder in &operations.deleted_folders {
+        let prefix = format!("{folder}/");
+        tree.retain(|name, _| !name.starts_with(&prefix));
+    }
+
+    let entries: Vec<(String, String)> = tree
+        .iter()
+        .map(|(name, file)| (name.clone(), file.sha256.clone()))
+        .collect();
+    let commit = hf::the_commit_of(
+        &entries,
+        parent.as_ref().map(|(_, revision)| revision.commit.as_str()),
+        &operations.summary,
+        Utc::now(),
+    );
+
+    // The bytes of the files, before the document that names them.
+    for file in &published {
+        the_published_file(state, authorized, model, file, correlation).await?;
+    }
+
+    // The document of the commit: what makes the revision visible.
+    let files: Vec<IngestedFile> = tree.values().cloned().collect();
+    let document = hf::the_ingested_document(model, &commit, Utc::now(), &files);
+    let bytes = serde_json::to_vec(&document).map_err(|_| {
+        Failure::the_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the document of the revision could not be written",
+        )
+    })?;
+    the_published_document(state, authorized, model, &commit, &bytes, correlation).await?;
+
+    // And the head of the branch moves to the commit that was made.
+    the_head_moved(state, authorized, model, revision, &bytes, correlation).await?;
+
+    let path = format!(
+        "{}/{}/commit/{}",
+        the_base(repository_key),
+        model.repo_id(),
+        commit
+    );
+    let url = origin.url(&path).unwrap_or(path);
+    Ok(json_response(
+        StatusCode::OK,
+        &hf::the_commit_response(&url, &commit),
+        correlation,
+    ))
+}
+
+/// Publishes the bytes of a file of a revision.
+///
+/// The path carries the digest: the bytes of a file are named by their
+/// content, and the same content published in two commits is one asset.
+async fn the_published_file(
+    state: &AppState,
+    authorized: &AuthorizedWrite,
+    model: &ModelRef,
+    file: &IngestedFile,
+    correlation: &str,
+) -> Result<(), Failure> {
+    let publication = ImmutableAssetPublication {
+        asset_path: hf::the_ingested_file_asset_path(model, &file.sha256, &file.filename),
+        coordinates: PackageCoordinates {
+            package_name: format!("{}/file/{}", model.repo_id(), file.sha256),
+            package_version: file.filename.clone(),
+        },
+        digest: ContentDigest::sha256(&file.sha256),
+        size_bytes: file.size,
+        correlation_id: correlation.to_string(),
+    };
+    publish_immutable_in_state(state, authorized, publication)
+        .await
+        .map_err(|error| Failure::from(RawApiError::from(error)))?;
+    Ok(())
+}
+
+/// Publishes the document of a commit.
+///
+/// The document of a commit does not move: a commit that is published twice
+/// with a different content is a conflict, and the conflict fails the
+/// commit instead of changing what a commit says.
+async fn the_published_document(
+    state: &AppState,
+    authorized: &AuthorizedWrite,
+    model: &ModelRef,
+    commit: &str,
+    bytes: &[u8],
+    correlation: &str,
+) -> Result<(), Failure> {
+    let ports = crate::publication::PublicationPorts::from_state(state)
+        .map_err(|error| Failure::from(RawApiError::from(error)))?;
+    let (digest, length) = crate::publication::store_snapshot_bytes(
+        &ports,
+        authorized.account(),
+        bytes,
+    )
+    .await
+    .map_err(|error| Failure::from(RawApiError::from(error)))?;
+    let publication = ImmutableAssetPublication {
+        asset_path: hf::the_ingested_revision_asset_path(model, commit),
+        coordinates: PackageCoordinates {
+            package_name: format!("{}/revision", model.repo_id()),
+            package_version: commit.to_string(),
+        },
+        digest,
+        size_bytes: length,
+        correlation_id: correlation.to_string(),
+    };
+    publish_immutable_in_state(state, authorized, publication)
+        .await
+        .map_err(|error| Failure::from(RawApiError::from(error)))?;
+    Ok(())
+}
+
+/// Moves the head of a branch to the document of a commit.
+///
+/// The head is a pointer that moves: it is published with the optimistic
+/// precondition of the shared seam, so two writers that race do not
+/// overwrite each other.
+async fn the_head_moved(
+    state: &AppState,
+    authorized: &AuthorizedWrite,
+    model: &ModelRef,
+    branch: &str,
+    bytes: &[u8],
+    correlation: &str,
+) -> Result<(), Failure> {
+    let spec = SnapshotSpec::new(
+        hf::the_ingested_revision_asset_path(model, branch),
+        format!("{}/revision/{branch}", model.repo_id()),
+        true,
+        correlation.to_string(),
+    );
+    let published = bytes.to_vec();
+    update_snapshot_in_state(state, authorized, &spec, move |_| {
+        Ok::<SnapshotTransition, ()>(SnapshotTransition::Publish(published.clone()))
+    })
+    .await
+    .map_err(|error| match error {
+        crate::publication::SnapshotError::NotFound => Failure::the_absence(),
+        crate::publication::SnapshotError::Contended { .. } => Failure::the_failure(
+            StatusCode::CONFLICT,
+            "the branch is being written by another writer",
+        ),
+        crate::publication::SnapshotError::Transform(_) => Failure::the_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the head of the branch could not be written",
+        ),
+        crate::publication::SnapshotError::Publication(error) => {
+            Failure::from(RawApiError::from(error))
+        }
+    })?;
+    let _ = published;
+    Ok(())
+}
+
+/// Creates a branch.
+///
+/// A branch that does not exist starts empty: its head is the commit of an
+/// empty tree, and the first commit that is made upon it moves it.
+#[allow(clippy::too_many_arguments)]
+async fn the_branch(
+    state: &AppState,
+    origin: &TheOrigin,
+    authorized: &AuthorizedWrite,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    repository_key: &str,
+    model: &ModelRef,
+    branch: &str,
+    correlation: &str,
+) -> Result<Response, Failure> {
+    if the_ingested_document_of(state, context, repository, model, branch)
+        .await?
+        .is_some()
+    {
+        return Err(Failure::the_failure(
+            StatusCode::CONFLICT,
+            "the branch already exists",
+        ));
+    }
+    let commit = hf::the_commit_of(&[], None, "", Utc::now());
+    let document = hf::the_ingested_document(model, &commit, Utc::now(), &[]);
+    let bytes = serde_json::to_vec(&document).map_err(|_| {
+        Failure::the_failure(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the document of the branch could not be written",
+        )
+    })?;
+    the_published_document(state, authorized, model, &commit, &bytes, correlation).await?;
+    the_head_moved(state, authorized, model, branch, &bytes, correlation).await?;
+    let path = format!(
+        "{}/{}/branch/{}",
+        the_base(repository_key),
+        model.repo_id(),
+        branch
+    );
+    let url = origin.url(&path).unwrap_or(path);
+    Ok(json_response(
+        StatusCode::OK,
+        &json!({ "url": url, "commitOid": commit }),
+        correlation,
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -950,6 +1995,31 @@ async fn read_proxy(
             );
             Ok(json_response(StatusCode::OK, &document, correlation))
         }
+        // The client that is not told which revision it wants asks for the
+        // model: the head of the branch is what it gets, and it is the
+        // upstream that says where the head is.
+        Route::ApiModel(model) => {
+            let revision = the_upstream_revision(
+                state,
+                context,
+                repository,
+                &upstream,
+                &model,
+                "main",
+                correlation,
+            )
+            .await?;
+            let document = hf::revision_document(
+                &model,
+                &revision.commit,
+                the_moment(&revision),
+                &revision.the_filenames(),
+            );
+            Ok(json_response(StatusCode::OK, &document, correlation))
+        }
+        // The tree of the upstream is not served: the proxy serves the
+        // revision document and its files, and nothing else of the hub.
+        Route::Tree(..) => Err(Failure::the_absence()),
         Route::Resolve(model, rev, filename) => {
             let revision = the_upstream_revision(
                 state,

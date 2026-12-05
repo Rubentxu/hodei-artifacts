@@ -668,17 +668,20 @@ fn raw_routes(app_state: AppState) -> Router {
                         .saturating_add(MULTIPART_ENVELOPE_SLACK),
                 )),
         )
-        // The Hugging Face surface: the read dialect of the hub (`GET
+        // The Hugging Face surface: the dialect of the hub (`GET
         // /api/models/.../revision/...`, the `HEAD` resolve with its
-        // relative `Location` and the streamed blob). Read-only: the
-        // upload of the dialect is not declared in this release, and any
-        // other method gets the same JSON error as the rest. The path is
-        // the protocol grammar's own, so it arrives raw and the handler
-        // is the one that decodes it.
+        // relative `Location` and the streamed blob) and the publication of
+        // a model with the real client (`hf upload`: the creation of the
+        // repository, the preupload, the batch of LFS, the upload of the
+        // bytes on a signed URL and the commit). The path is the protocol
+        // grammar's own, so it arrives raw and the handler is the one that
+        // decodes it.
         .route(
             "/hf/{*target}",
             axum::routing::get(crate::handlers::hf::handle)
                 .head(crate::handlers::hf::handle)
+                .post(crate::handlers::hf::handle)
+                .put(crate::handlers::hf::handle)
                 .fallback(crate::handlers::hf::handle),
         )
         // The APM surface (experimental): the APM Registry HTTP API v1
