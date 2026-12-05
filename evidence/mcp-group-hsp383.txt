@@ -91,3 +91,63 @@ $ HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19431 HODEI_GRAPH_IT_USER=groot \
   HODEI_REQUIRE_IT=1 cargo test --test hsp142_capability_matrix -- --test-threads=1
 test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.01s
 
+
+================================================================================
+# RONDA DE ENDURECIMIENTO POST-REVISION (hallazgos P2 de la revision)
+#
+# fecha real de la corrida: 2026-12-05 (UTC)
+# commit atribuido: 7b9fec60a92da21893f94bf04718d34b15576066 (los gates de
+# esta ronda corrieron sobre ese arbol limpio; el commit que añade esta
+# evidencia toca solo este fichero)
+#
+# Lo que cierra esta ronda:
+# - H1 fix: lo servido por el grupo viene del entry elegido (lookup por
+#   miembro + coordenadas, rama por origen del entry, igualdad de digest
+#   afirmada fail-closed con la 503 problem ya declarada; sin modo de
+#   fallo nuevo). El dedup de kept_out pasa a ser por MIEMBRO.
+# - H2 test: la copia pendiente no esta en el grupo hasta que se aprueba;
+#   la revocada desaparece.
+# - H3 test: el lector parcial del lado del espejo no ve los nombres del
+#   privado; un miembro que no existe es 503 fail-closed, no pagina vacia.
+
+$ cargo fmt --all -- --check
+(sin salida = limpio)
+
+$ cargo clippy -p hodei-catalog -p hodei-artifacts-api --all-targets -- -D warnings
+    Checking hodei-artifacts-api v0.2.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp383)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 16s
+
+$ bash scripts/check-openapi.sh
+the OpenAPI contract validates clean and the bundle is in sync
+
+$ cargo test -p hodei-catalog --lib mcp::group
+
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 445 filtered out; finished in 0.00s
+
+
+$ cargo test --test hsp383_mcp_group
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+
+$ cargo test --test hsp372_mcp_registry
+
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+
+
+$ cargo test --test hsp380_mcp_mirror
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+
+
+$ cargo test --test hsp385_console_fixture
+
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+
+$ cargo test --test ci_suites
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+================================================================================
