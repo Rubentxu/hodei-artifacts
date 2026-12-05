@@ -1,13 +1,15 @@
 # el recorrido del stack aprobado, caminado por los tres clientes (HSP-381)
 #
-# corrida ejecutada en: e68134a91ae60e5f3878004ec4ba605c9fd181ce
-# fecha real de la corrida: 2026-12-05T19:08:53Z (UTC)
+# corrida ejecutada en: 1728fce18e792152e459b2f3c77a145e61b5a6cc
+# fecha real de la corrida: 2026-12-05T19:19:56Z (UTC)
 # rama: feat/hsp-381-approved-stack
 #
 # El commit de arriba es el arbol que se ejecuto: el codigo, el ejemplo,
-# el contrato y las pruebas. Este fichero lo introduce el commit que
-# sigue a ese arbol, y no cambia ni un byte del codigo que la corrida
-# midio.
+# el contrato y las pruebas, ya con el formato del editor aplicado. Este
+# fichero lo introduce el commit que sigue a ese arbol, y no cambia ni
+# un byte del codigo que la corrida midio. Los digests son los mismos de
+# la corrida anterior: el formato toco el fichero de la prueba, no el
+# ejemplo ni los bytes que el despliegue sirve.
 #
 # mise: 2026.8.6 linux-x64 (2026-08-14)
 # node: v25.9.0; npm: 11.12.1
@@ -58,8 +60,8 @@
 HSP-381: el recorrido reproducible del stack aprobado
 =====================================================
 
-commit: e68134a91ae60e5f3878004ec4ba605c9fd181ce
-deployment: /tmp/.tmpNOV4yC
+commit: 1728fce18e792152e459b2f3c77a145e61b5a6cc
+deployment: /tmp/.tmpg78gfz
 
 -- los pins del ejemplo (sha256 del fichero) --
 mise.lock: f586082ee00c938579829b5df9ec17ddbb09e6ff6fb432dd6d7cd16e1adb4ab7
@@ -85,9 +87,9 @@ artifact (mcp):  4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1
 la corrida entera, tal como salio:
 
 bld: la slice dev-rust.slice no esta configurada en esta maquina; se ejecuta sin reparto de recursos
+   Compiling hodei-artifacts-api v0.2.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp381)
 bld: la slice dev-rust.slice no esta configurada en esta maquina; se ejecuta sin reparto de recursos
-bld: la slice dev-rust.slice no esta configurada en esta maquina; se ejecuta sin reparto de recursos
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.42s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.05s
      Running tests/hsp381_approved_stack_it.rs (/var/mnt/DiscoChino2-fast/cargo-targets/debug/deps/hsp381_approved_stack_it-4e5dc4d7268bd857)
 
 running 2 tests
@@ -101,7 +103,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; fini
 running 1 test
 test the_catalog_can_be_seeded ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.30s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.31s
 
 
 running 1 test
@@ -112,5 +114,5 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; fini
 ok
 test the_catalog_can_be_seeded ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.38s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.73s
 
