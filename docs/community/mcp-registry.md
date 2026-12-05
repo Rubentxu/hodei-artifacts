@@ -304,6 +304,52 @@ Un paquete externo **no se descarga jamás** por el hecho de estar sincronizado,
 - El espejo **no se ha ejercitado contra el registro oficial en vivo**: el upstream de las pruebas es un fixture en proceso que habla el dialecto que **sí** se midió en vivo (la medida está en [`mcp-registry-upstream.md`](mcp-registry-upstream.md) y su evidencia en [`mcp-registry-upstream-hsp380.txt`](../../evidence/mcp-registry-upstream-hsp380.txt)). La **descarga de un paquete del upstream oficial tampoco está acreditada**: lo que se acredita es que el paquete alojado en Hodei se descarga y que el externo no se descarga nunca.
 - La suite proporcional (`tests/hsp380_mcp_mirror.rs`) mide el espejo contra un **catálogo en memoria**: es la que dice lo que el espejo **hace**. La que dice que lo que hace **sobrevive al grafo real** es [`tests/hsp380_mcp_mirror_it.rs`](../../tests/hsp380_mcp_mirror_it.rs), el target `*_it` del espejo: el **binario real** sobre un **Dgraph real**, con el upstream en proceso, y el recorrido mínimo completo — sincronizar (`created == N`), **volver a sincronizar sin escribir nada** (la idempotencia sobre el grafo, que es lo que el catálogo en memoria no puede ver: una fila de versión por coordenadas y un `409` cuando el contenido cambia bajo coordenadas que ya están), aprobar, listar lo aprobado, y una corrida cortada por `max_pages` que **continúa donde paró**. Sin alpha se salta a sí mismo y el gate declara `NOT_RUN`, como los demás `*_it`. Su salida está en [`mcp-mirror-hsp380.txt`](../../evidence/mcp-mirror-hsp380.txt).
 
+## El grupo de los catálogos
+
+El subregistro privado y el espejo son **dos catálogos** de la misma cuenta. El **grupo de los catálogos** es la vista que los lee como uno: un cliente consulta el grupo y ve la unión de los dos, con **precedencia determinista**, **autorización** aplicada e **identidad estable** — el descriptor que vuelve dice de qué catálogo vino.
+
+El grupo **no es otro servicio de descubrimiento** y **no es un formato de repositorio nuevo**: es la **misma superficie MCP** del contrato v0.1, leída a través de un catálogo compuesto. No hay ninguna operación nueva: el parámetro de consulta `catalog` nombra el grupo en las cuatro lecturas que ya existían (el listado del contrato, las versiones de un servidor, una versión y la vista de Hodei). Sin el parámetro, la lectura es exactamente la de siempre.
+
+### Cómo se declara
+
+El grupo es un **repositorio de la cuenta**: uno en formato `raw` y modalidad `group`, cuyos miembros son los catálogos, **en el orden de la precedencia**. Se declara como cualquier repositorio de grupo:
+
+```bash
+curl -X POST /api/v1/catalog/repositories \
+  -H "Authorization: Bearer $TOKEN" \
+  -d '{
+    "name": "mcp-group",
+    "format": "raw",
+    "mode": "group",
+    "settings": { "group": { "members": ["mcp-registry", "mcp-mirror"] } }
+  }'
+```
+
+El **orden de los miembros es la precedencia**: para unas coordenadas (nombre y versión), el primer miembro que las tiene es el que el grupo sirve. No hay votación ni «el más reciente»: dos lecturas con la misma configuración dan el mismo origen.
+
+### Las reglas de la lectura
+
+- **Identidad estable.** Cada descriptor de la respuesta lleva su `origin` (`private`, o `mirrored` con el `upstream_id` del que el espejo leyó la copia). La identidad de un descriptor del grupo es su nombre, su versión **y su origen**: dos registros con el mismo nombre y versión en catálogos distintos son dos registros.
+- **Aislamiento.** Un miembro que quien pregunta no puede leer se **omite del recorrido sin decir si existe**: sus nombres no aparecen en el listado, ni siquiera como colisión identificada (nombrarla diría que el miembro está). El grupo además **no concede nada** que el camino directo no conceda: Cedar decide sobre el grupo y sobre cada miembro, igual que en los grupos de los formatos binarios.
+- **La colisión se identifica, no se disuelve.** Si el privado y el espejo tienen el mismo nombre y versión con **contenido distinto**, el grupo sirve el que la precedencia elige y **lo dice**: la respuesta lleva `collision`, con el origen servido y los orígenes que quedaron fuera. El mismo documento en los dos catálogos (el mismo digest) **no** es una colisión: es un descriptor visto dos veces.
+- **No se mezclan transportes.** El documento servido es el del ganador, **verbatim**, y los paquetes que lleva son los del ganador, con sus transportes. Un descriptor cuyo paquete es npm nunca se combina con otro cuyo paquete es OCI.
+- **El paquete se resuelve desde Hodei cuando está alojado.** La vista de Hodei de un descriptor del grupo (el mismo `GET /api/v1/mcp/servers/{name}/versions/{version}`, con `catalog`) lleva la resolución de siempre: el paquete alojado aquí se nombra con su repositorio y su digest verificado; y un descriptor que viene del espejo conserva además su **revisión** (la aprobación de la copia) y sus **referencias** (el estado de cada paquete: `hosted`, `mirrorable`, `not_vendored`, `not_ready_offline`).
+- **El grupo no publica nada.** Ni `PUT`, ni sincronización, ni escritura de ningún tipo: el grupo es una lectura, y los únicos escritores de los catálogos siguen siendo la publicación (en el privado) y la sincronización (en el espejo). La superficie raw ya rechaza las escrituras en cualquier repositorio de grupo, y este no es una excepción.
+- **Paginación determinista.** El listado del grupo se ordena como el contrato ordena el suyo (por nombre, y luego por versión como texto) y se pagina con el mismo cursor: la misma consulta devuelve la misma página, y el cursor recorre la unión sin repeticiones.
+
+### Lo que el grupo no es
+
+- **No es un formato nuevo.** En la matriz de capacidades no hay ninguna celda nueva: los catálogos MCP son un **perfil** (el tipo catálogo), y el grupo es una propiedad de lectura de ese perfil, no un formato de repositorio que se pueda crear. La UI que lee la matriz no cuenta el grupo como repositorio binario nuevo.
+- **No es un servicio de descubrimiento duplicado.** Es la misma superficie del contrato, con el mismo dialecto y los mismos modos de fallo declarados; el grupo no añade ningún modo de fallo nuevo.
+- **No es un mirror de segundo orden ni un agregador materializado.** El grupo no guarda nada y no sincroniza nada: es una lista ordenada de catálogos y una regla de lectura, y cada lectura la recalcula.
+
+### Los límites del grupo, declarados
+
+- La composición es de los **descriptores servibles**: un registro del espejo que no está aprobado, que el upstream retiró o que caducó, no está en el grupo, igual que no está en el listado del espejo.
+- Los miembros que no son los catálogos MCP (cualquier otro repositorio raw del grupo) **no aportan nada**: solo contribuyen los ficheros que una superficie que compone descriptores escribió, porque la lectura exige la marca de las coordenadas del descriptor, y la superficie raw no la pone nunca.
+- La **colisión se sirve por precedencia**, no por contenido: el grupo no compara la «calidad» de los dos documentos ni pregunta al upstream. Quien declara el grupo decide el orden, y el orden decide.
+- El grupo no tiene target `*_it` propio: se mide en la suite en memoria (`tests/hsp383_mcp_group.rs`) sobre los mismos seams que los grupos de los formatos binarios ya ejercitan sobre el grafo real. Su salida está en [`evidence/mcp-group-hsp383.txt`](../../evidence/mcp-group-hsp383.txt).
+
 ## Límites
 
 - La compatibilidad comprobada es de protocolo con MCP Registry v0.1. No se afirma integración nativa con el SDK/cliente oficial ni autenticación de publishers oficiales: la capacidad se declara `protocol_only` y `accredited_with_native_client` es `false`.
@@ -315,6 +361,7 @@ Un paquete externo **no se descarga jamás** por el hecho de estar sincronizado,
 - Las referencias MCPB locales a Raw se rechazan con `422`: Raw registra el digest como versión de catálogo y no aporta una asociación confiable entre la versión MCPB declarada y el artefacto. Comprobar la ruta y el digest no demuestra esa asociación, que tampoco puede inferirse de la ruta sin un contrato adicional. Esta restricción es un bloqueo de la funcionalidad MCPB alojada, no su implementación; las referencias MCPB externas siguen siendo externas y no verificadas.
 - Un paquete OCI de este registro nombra el **repositorio de la cuenta que guarda la imagen**, con la gramática de las claves de repositorio, y se resuelve contra el manifiesto que ese repositorio sirve: la dirección base tiene que ser la raíz de la superficie OCI de este despliegue (`/` o `/v2`) y el digest es el del manifiesto del catálogo. En esta tarea el cliente de OCI no se ha ejercitado como cliente nativo: la evidencia de AC3 es de npm.
 - El **espejo** (sección anterior) tiene sus propios límites, y son distintos de los del subregistro: guarda el documento del fabricante **verbatim**, así que la garantía de que «aquí no hay texto libre donde esconder una credencial» **no se extiende al espejo**; sincroniza **documentos**, no binarios; y no acepta escrituras ni lecturas del cliente por la superficie raw, que tiene el repositorio del espejo reservado por completo. El espejo tampoco se ha ejercitado contra el **registro oficial en vivo**: el upstream de las pruebas es un fixture en proceso que habla el dialecto medido (el contrato medido está en [`mcp-registry-upstream.md`](mcp-registry-upstream.md)), y la descarga real de un paquete del upstream oficial **no** está acreditada.
+- El **grupo de los catálogos** (sección anterior) es una vista de lectura y hereda los límites de sus miembros: sirve el documento del fabricante tal cual cuando gana el espejo, sirve el documento compuesto cuando gana el privado, y **no valida nada de lo que sirve** más allá de lo que sus catálogos ya validaron al escribirlo. La colisión que identifica es información de servicio (qué origen ganó y cuál quedó fuera), no un veredicto sobre qué contenido es el bueno.
 
 ## Evidencia
 
