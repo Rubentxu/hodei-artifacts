@@ -203,6 +203,9 @@ pipeline {
                                     "--test hsp385_console_fixture",
                                     // HSP-372: subregistro MCP probado en memoria, sin Dgraph ni servicios externos.
                                     "--test hsp372_mcp_registry",
+                                    // HSP-380: el espejo del registro oficial de MCP, con su upstream
+                                    // en proceso, su catalogo en memoria y la allowlist de egress.
+                                    "--test hsp380_mcp_mirror",
                                 ).joinToString(" "),
                             )
                         )

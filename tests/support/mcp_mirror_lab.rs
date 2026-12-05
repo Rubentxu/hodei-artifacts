@@ -962,6 +962,34 @@ pub fn the_app_with(
     authorizer: Arc<dyn AuthorizerPort>,
     with_mirror: bool,
 ) -> axum::Router {
+    the_app_with_option(
+        with_mirror.then(|| the_plane(upstream)),
+        catalog,
+        dir,
+        authorizer,
+    )
+}
+
+/// The application of the laboratory con el plano que se le da.
+///
+/// El plano lleva el upstream **configurado** y el cliente de egress, y
+/// el allowance es el del despliegue.
+pub fn the_app_with_plane(
+    plane: hodei_artifacts_api::mirror::MirrorPlane,
+    catalog: Arc<MemoryCatalog>,
+    dir: &tempfile::TempDir,
+) -> axum::Router {
+    the_app_with_option(Some(plane), catalog, dir, cedar())
+}
+
+/// The application of the laboratory con el plano que se le da (o sin
+/// espejo), y con el autorizador que se le da.
+pub fn the_app_with_option(
+    plane: Option<hodei_artifacts_api::mirror::MirrorPlane>,
+    catalog: Arc<MemoryCatalog>,
+    dir: &tempfile::TempDir,
+    authorizer: Arc<dyn AuthorizerPort>,
+) -> axum::Router {
     let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
     let root =
         CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
@@ -975,8 +1003,8 @@ pub fn the_app_with(
             hodei_artifacts_api::public_url::PublicUrl::of(Some(PUBLIC_BASE_URL), &[])
                 .expect("the public address of the laboratory"),
         );
-    if with_mirror {
-        state = state.with_mirror(Arc::new(the_plane(upstream)));
+    if let Some(plane) = plane {
+        state = state.with_mirror(Arc::new(plane));
     }
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = true;
@@ -1073,6 +1101,56 @@ pub fn the_plane(upstream: &TheUpstream) -> hodei_artifacts_api::mirror::MirrorP
 }
 
 /// A plane whose upstream **no contesta**: the puerto está cerrado.
+/// The plane of the mirror with the validity that is given.
+///
+/// La validez es el TTL de la copia: pasado ese tiempo la copia esta
+/// caducada y el despliegue no la promete.
+pub fn the_plane_with(
+    upstream: &TheUpstream,
+    ttl: std::time::Duration,
+) -> hodei_artifacts_api::mirror::MirrorPlane {
+    let mut plane = the_plane(upstream);
+    plane.ttl = ttl;
+    plane
+}
+
+/// A plane whose upstream **is not in the allow-list** of the deployment.
+///
+/// El destino del espejo es el upstream configurado, y ese destino lo
+/// juzga la allowlist del despliegue: un upstream que no esta en la lista
+/// no se visita, diga lo que diga el descriptor.
+pub fn the_plane_of_a_forbidden_upstream() -> hodei_artifacts_api::mirror::MirrorPlane {
+    let policy = EgressPolicy::new(vec![AllowedHost {
+        host: "127.0.0.1".to_string(),
+        port: Some(1),
+        allow_private: true,
+        allow_http: true,
+    }])
+    .expect("the egress policy of the laboratory");
+    let fetcher = ProxyFetcher::new(
+        policy,
+        FetchLimits {
+            connect_timeout: std::time::Duration::from_secs(1),
+            total_timeout: std::time::Duration::from_secs(5),
+            max_bytes: 1 << 20,
+        },
+        4,
+    );
+    let configured = hodei_catalog::UpstreamConfig::parse(&json!({
+        "id": "official",
+        "url": "https://registry.modelcontextprotocol.io/",
+        "scopes": ["v0.1/"],
+    }))
+    .expect("the upstream of the laboratory");
+    hodei_artifacts_api::mirror::MirrorPlane::new(
+        configured,
+        std::time::Duration::from_secs(3600),
+        10,
+        30,
+        fetcher,
+    )
+}
+
 pub fn the_plane_of_a_dead_upstream(port: u16) -> hodei_artifacts_api::mirror::MirrorPlane {
     let policy = EgressPolicy::new(vec![AllowedHost {
         host: "127.0.0.1".to_string(),

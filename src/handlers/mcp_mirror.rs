@@ -244,11 +244,17 @@ async fn synchronize(
 
         for entry in &page.entries {
             let (outcome, waiting) = the_entry(state, context, &repository, entry, plane).await?;
-            match outcome {
-                Outcome::Created => report.created += 1,
-                Outcome::Unchanged => report.unchanged += 1,
-                Outcome::Retired => report.retired += 1,
-                Outcome::Conflict => report.conflicts += 1,
+            if outcome.created {
+                report.created += 1;
+            }
+            if outcome.unchanged {
+                report.unchanged += 1;
+            }
+            if outcome.retired {
+                report.retired += 1;
+            }
+            if outcome.conflict {
+                report.conflicts += 1;
             }
             if let Some(waiting) = waiting {
                 pending.push(waiting);
@@ -297,17 +303,21 @@ async fn synchronize(
     Ok((report, pending))
 }
 
-/// The outcome of one record of the synchronization.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
+/// What the synchronization did with one record of the upstream.
+///
+/// The counters are **independent**: a descriptor that the upstream
+/// declares retired is also a descriptor whose copy was written, and the
+/// report says the two things.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct Outcome {
     /// The copy was written.
-    Created,
+    created: bool,
     /// The copy was there and nothing changed.
-    Unchanged,
+    unchanged: bool,
     /// The upstream declared the descriptor retired.
-    Retired,
+    retired: bool,
     /// The manufacturer changed a document that is already there.
-    Conflict,
+    conflict: bool,
 }
 
 /// The synchronization of one record of the upstream.
@@ -342,7 +352,13 @@ async fn the_entry(
     if verdict == mirror::Verdict::Conflict {
         // The manufacturer does not rewrite what it published, and neither
         // does the mirror.
-        return Ok((Outcome::Conflict, None));
+        return Ok((
+            Outcome {
+                conflict: true,
+                ..Outcome::default()
+            },
+            None,
+        ));
     }
     if verdict == mirror::Verdict::Create {
         write_the_content(state, account, &canonical, digest.clone()).await?;
@@ -405,11 +421,11 @@ async fn the_entry(
         write_the_record(state, &repository, &record).await?;
     }
 
-    let outcome = match entry.status {
-        UpstreamStatus::Deleted => Outcome::Retired,
-        _ if verdict == mirror::Verdict::Create => Outcome::Created,
-        _ if changed => Outcome::Created,
-        _ => Outcome::Unchanged,
+    let outcome = Outcome {
+        created: verdict == mirror::Verdict::Create || changed,
+        unchanged: verdict != mirror::Verdict::Create && !changed,
+        retired: entry.status == UpstreamStatus::Deleted,
+        conflict: false,
     };
     // The worklist of the reviewer: a descriptor that nobody approved yet
     // is not in the private listing, and the reviewer needs to know that
