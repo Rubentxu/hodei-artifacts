@@ -942,6 +942,22 @@ async fn the_content_of(
     correlation: &str,
 ) -> Result<(Response, String), RawApiError> {
     let target = the_target(uri)?;
+    // The mirror of the upstream MCP registry is **reserved for reading
+    // too**, and for a stronger reason than the write: what lives there is
+    // what the synchronization composed, and the mirror serves it only
+    // through its own surface, which applies the approval, hides what the
+    // upstream retired and expires the stale copies. The raw surface knows
+    // none of that: a byte read here would be a descriptor that nobody
+    // approved, served through a side door that bypasses the revision. The
+    // only reading of the mirror is the mirror's.
+    if target.repository == mcp::mirror::MIRROR_REPOSITORY_KEY {
+        return Err(RawApiError::ReservedNamespace(
+            "the mirror of the upstream registry is reserved: it is read through \
+             the surface of the mirror, which applies the approval, and not \
+             through the raw surface"
+                .to_string(),
+        ));
+    }
     let repository = the_repository(state, context, &target.repository).await?;
     the_decision(
         state,

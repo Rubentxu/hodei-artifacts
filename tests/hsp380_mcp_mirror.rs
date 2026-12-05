@@ -816,22 +816,49 @@ async fn the_client_cannot_write_against_the_mirror() {
     }
 }
 
-/// The client cannot write in the repository of the mirror through the
-/// **raw surface** either: what lives there is what the synchronization
-/// composed, and a byte that the client puts there would be a document
-/// that passes itself off as the manufacturer's.
+/// The client cannot **touch** the repository of the mirror through the
+/// **raw surface**, reading included: what lives there is what the
+/// synchronization composed, and a byte the client writes there would be a
+/// document that passes itself off as the manufacturer's — while a byte the
+/// client **reads** there would be a record nobody approved, a retirement
+/// the mirror hides, or a copy that has expired. The mirror serves only
+/// through its own surface, which applies `is_servable`; the raw surface
+/// knows nothing of that, so the whole repository is reserved, for reading
+/// too.
 ///
-/// The proof is with the principal that **can** write in any repository: a
-/// `403` that depends on the principal missing a permission proves nothing.
+/// The proof is with the principal that **can** write and read in any
+/// repository, and with the repository **holding content**: a `403` that
+/// depends on the principal missing a permission proves nothing, and a
+/// reservation that only fires on an empty repository would leak the moment
+/// the synchronization filled it. The records and the documents asked for
+/// here are **pending**: nothing was approved in this deployment.
 #[tokio::test]
-async fn the_raw_surface_refuses_to_write_in_the_mirror_of_the_account() {
+async fn the_raw_surface_refuses_to_touch_the_mirror_of_the_account() {
     let upstream = the_upstream(the_records()).await;
     let dir = tempfile::tempdir().expect("the directory of the test");
     let catalog = Arc::new(MemoryCatalog::default());
     the_catalog(&catalog, &dir).await;
     let app = the_app(&upstream, catalog.clone(), &dir);
 
+    // The synchronization fills the repository: the reservation has to hold
+    // with content behind the door, not only on an empty one.
+    the_sync(app.clone(), "{}").await;
+
     for (method, path) in [
+        // The **reading** is reserved: a pending record and the verbatim
+        // document behind it are not served through the side door.
+        (
+            "GET",
+            "/repository/mcp-mirror/records/acme/weather/2.0.0.json",
+        ),
+        (
+            "GET",
+            "/repository/mcp-mirror/descriptors/acme/weather/2.0.0.json",
+        ),
+        (
+            "HEAD",
+            "/repository/mcp-mirror/records/acme/weather/2.0.0.json",
+        ),
         (
             "PUT",
             "/repository/mcp-mirror/descriptors/acme/weather/1.0.0.json",
@@ -849,9 +876,20 @@ async fn the_raw_surface_refuses_to_write_in_the_mirror_of_the_account() {
         assert_eq!(
             response.status(),
             StatusCode::FORBIDDEN,
-            "{method} {path}: the mirror of the account is reserved"
+            "{method} {path}: the mirror of the account is reserved, reading included"
         );
     }
+
+    // And the surface that **does** serve the mirror still serves what is
+    // servable: the same record the raw surface refused is there, behind
+    // the revision. It is pending, so the listing does not show it — the
+    // mirror's own door decides, not the raw one.
+    let listing = the_listing(app.clone(), "alice").await;
+    assert_eq!(
+        listing["servers"].as_array().expect("the listing").len(),
+        0,
+        "nothing is approved, so nothing is served, and the raw surface cannot bypass it"
+    );
 }
 
 /// The **authenticator** that cannot answer is a `503`, and not a `401`:
