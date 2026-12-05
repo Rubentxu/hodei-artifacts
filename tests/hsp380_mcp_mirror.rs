@@ -29,7 +29,8 @@ mod support;
 
 use support::mcp_mirror_lab::{
     ACCOUNT, MemoryCatalog, PUBLIC_BASE_URL, UpstreamRecord, cedar, request, the_app, the_app_with,
-    the_app_with_plane, the_plane, the_plane_of_a_forbidden_upstream, the_plane_with, the_upstream,
+    the_app_with_audit_sink, the_app_with_plane, the_plane, the_plane_of_a_forbidden_upstream,
+    the_plane_with, the_plane_with_page_limit, the_scripted_upstream, the_upstream,
 };
 
 // ---------------------------------------------------------------------------
@@ -945,5 +946,368 @@ async fn the_reading_of_the_mirror_is_authorized() {
         response.status(),
         StatusCode::FORBIDDEN,
         "the permission to read the mirror is denied"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The races of the mirror (HSP-386), arranged as facts
+// ---------------------------------------------------------------------------
+
+/// The race the auditor pointed at, arranged as a **fact** and not as a
+/// race of luck: the synchronization reads the record of a descriptor,
+/// and **while it stands at the door of its write** the revision revokes
+/// the approval. The record the synchronization writes carries the
+/// approval it read, so with an unconditional write the revocation comes
+/// back to life: the descriptor is served again although the decision
+/// that landed last said no.
+///
+/// The barrier is the hold of the catalog: the publication of the record
+/// waits at the door **before** the catalog is touched, the revocation
+/// lands in between, and the write continues after it. There is no sleep
+/// and there is no probability: either the interleaving is exactly this
+/// one, or the test does not end.
+#[tokio::test]
+async fn a_synchronization_that_reads_before_a_revocation_does_not_resurrect_it() {
+    let upstream = the_upstream(vec![UpstreamRecord::of(SERVER, "2.0.0", true)]).await;
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let catalog = Arc::new(MemoryCatalog::default());
+    the_catalog(&catalog, &dir).await;
+    // A copy that is born stale: every run rewrites the record, and the
+    // rewrite is the write the race needs on the table.
+    let plane = the_plane_with(&upstream, std::time::Duration::from_millis(1));
+    let app = the_app_with_plane(plane, catalog.clone(), &dir);
+
+    // The first synchronization writes the record, and the revision
+    // approves it.
+    the_sync(app.clone(), "{}").await;
+    the_review(app.clone(), SERVER, "2.0.0", "approve").await;
+
+    // The hold: the publication of the record waits at the door.
+    let record_path = "records/io.modelcontextprotocol/filesystem/2.0.0.json";
+    let (arrived, release) = catalog.hold_the_write_of(record_path);
+
+    // The racing run: it reads the approved record, and it stops at the
+    // door of its write.
+    let runner = {
+        let app = app.clone();
+        tokio::spawn(async move { the_sync(app, "{}").await })
+    };
+    arrived.notified().await;
+
+    // While the write stands at the door, the revision revokes the
+    // approval, and its write goes through.
+    the_review(app.clone(), SERVER, "2.0.0", "revoke").await;
+    release.notify_one();
+    runner.await.expect("the racing run answers");
+
+    // The decision that landed last is the one that stands: the listing
+    // does not serve the descriptor, and the reading denies it.
+    let listing = the_listing(app.clone(), "alice").await;
+    let servers = listing["servers"].as_array().expect("the listing");
+    assert!(
+        servers.is_empty(),
+        "a revocation that landed under the synchronization stands: {servers:?}"
+    );
+    let detail = app
+        .oneshot(request(
+            "GET",
+            "/api/v1/mcp/mirror/servers/io.modelcontextprotocol%2Ffilesystem/versions/2.0.0",
+            Some("alice"),
+            None,
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(
+        detail.status(),
+        StatusCode::NOT_FOUND,
+        "the reading denies the descriptor whose approval was revoked"
+    );
+
+    // And the record itself says the revocation, not the approval the
+    // synchronization had already read.
+    let store = FileBlobStore::new(dir.path().join("cas")).expect("the store");
+    let assets = catalog.the_assets(ACCOUNT, "mcp-mirror");
+    let asset = assets
+        .iter()
+        .find(|asset| asset.asset_path == record_path)
+        .expect("the record is there");
+    let bytes = store.get(&asset.digest).await.expect("the record bytes");
+    let record: Value = serde_json::from_slice(&bytes).expect("the record is a record");
+    assert_eq!(
+        record["approval"]["state"],
+        "revoked",
+        "the record keeps the newest decision: {}",
+        serde_json::to_string(&record).expect("the record")
+    );
+}
+
+/// Two runs that overlap over the **state** of the synchronization: the
+/// first one stops at its page limit and stands at the door of its
+/// commit, and a whole second run commits in between. The commit of the
+/// first one is then **stale**: with an unconditional write it would drag
+/// the cursor back and move the watermark backwards, and the run that
+/// follows would ask the upstream for less than what the run in between
+/// already saw.
+#[tokio::test]
+async fn a_run_that_commits_after_another_does_not_move_the_watermark_backwards() {
+    // Two records, one per page: the cut run of the race stops at its
+    // limit, with a cursor on the table.
+    let records = vec![
+        UpstreamRecord::of(SERVER, "1.99.0", false),
+        UpstreamRecord::of(SERVER, "2.0.0", true),
+    ];
+    let upstream = the_upstream(records).await;
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let catalog = Arc::new(MemoryCatalog::default());
+    the_catalog(&catalog, &dir).await;
+    let app = the_app_with_plane(
+        the_plane_with_page_limit(&upstream, 1),
+        catalog.clone(),
+        &dir,
+    );
+
+    // The hold: the commit of the state waits at the door.
+    let (arrived, release) = catalog.hold_the_write_of("state.json");
+
+    // The cut run: one page, a cursor on the table, and its commit
+    // standing at the door — with the state it read at its beginning,
+    // which is still nothing.
+    let runner = {
+        let app = app.clone();
+        tokio::spawn(async move { the_sync(app, r#"{"max_pages":1}"#).await })
+    };
+    arrived.notified().await;
+
+    // A whole second run commits in between: it reads the listing to the
+    // end and leaves the cursor cleared and the watermark where the
+    // upstream declared it.
+    let second = the_sync(app.clone(), "{}").await;
+    assert_eq!(
+        second["report"]["completed"], true,
+        "the run in between reaches the end"
+    );
+    assert!(
+        !second["report"]["watermark"].is_null(),
+        "the run in between leaves its watermark behind"
+    );
+
+    // The door opens: the stale commit continues. It must not drag the
+    // cursor back, and it must not move the watermark backwards. And the
+    // answer of the run that lost the race says what it **left behind**:
+    // the cursor and the watermark of the state that stands, not the ones
+    // it carried and did not land.
+    release.notify_one();
+    let loser = runner.await.expect("the cut run answers");
+    assert_eq!(
+        loser["report"]["watermark"], second["report"]["watermark"],
+        "the answer of the loser reports the watermark that stands"
+    );
+    assert_eq!(
+        loser["report"]["next_cursor"],
+        Value::Null,
+        "the answer of the loser reports the cursor that stands"
+    );
+
+    // The run that follows says what it asked the upstream with: the
+    // watermark the run in between left, not the one the stale writer
+    // saw. And the cursor of the run in between stands.
+    let third = the_sync(app.clone(), "{}").await;
+    assert_eq!(
+        third["report"]["updated_since"], second["report"]["watermark"],
+        "the watermark never moves backwards, not even under a stale writer"
+    );
+    assert_eq!(
+        third["report"]["resumed_from"],
+        Value::Null,
+        "the cursor of the run that completed stands"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The residuals of the review (HSP-386, second round)
+// ---------------------------------------------------------------------------
+
+/// Two runs that overlap on the **same record** and see **different
+/// listings**: the run that loses the race read the upstream **before**
+/// the winner did. The record the loser writes carries the listing it
+/// read, so with only the approval adopted on the retry the loser would
+/// rewrite the record with its older listing — and a retirement the
+/// winner saw and wrote would be **masked** behind an `active` again
+/// (approved and active, the descriptor is served until the copy
+/// expires). The retry adopts the record the winner left **whole**:
+/// the manufacturer wins with its newest reading, the revision with its
+/// decision.
+///
+/// The barrier is the hold of the catalog, as in the races above: the
+/// first run stands at the door of its record write, the whole second
+/// run lands in between with the newer listing, and the retry continues
+/// after it. No sleep, no luck.
+#[tokio::test]
+async fn the_run_that_loses_the_race_does_not_mask_the_retirement_the_winner_saw() {
+    // The upstream **mutates between the readings**: the page the racing
+    // run sees is `active`, the page the run in between sees declares the
+    // retirement. Three pages: the first one belongs to the run that
+    // creates the record.
+    let active =
+        || vec![UpstreamRecord::of(SERVER, "2.0.0", true).with_updated_at("2026-11-01T00:00:00Z")];
+    let retired = || {
+        vec![
+            UpstreamRecord::of(SERVER, "2.0.0", true)
+                .with_status("deleted")
+                .with_updated_at("2026-11-02T00:00:00Z"),
+        ]
+    };
+    let upstream = the_scripted_upstream(vec![active(), active(), retired()], None).await;
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let catalog = Arc::new(MemoryCatalog::default());
+    the_catalog(&catalog, &dir).await;
+    // A copy that is born stale: the runs rewrite the record, and the
+    // rewrite is the write the race needs on the table.
+    let plane = the_plane_with(&upstream, std::time::Duration::from_millis(1));
+    let app = the_app_with_plane(plane, catalog.clone(), &dir);
+
+    // The first run writes the record (active, pending) and the revision
+    // approves it.
+    the_sync(app.clone(), "{}").await;
+    the_review(app.clone(), SERVER, "2.0.0", "approve").await;
+
+    // The racing run: it reads the **older** listing and the approved
+    // record, and it stands at the door of its write.
+    let record_path = "records/io.modelcontextprotocol/filesystem/2.0.0.json";
+    let (arrived, release) = catalog.hold_the_write_of(record_path);
+    let runner = {
+        let app = app.clone();
+        tokio::spawn(async move { the_sync(app, "{}").await })
+    };
+    arrived.notified().await;
+
+    // The run in between: it reads the listing that **retired** the
+    // descriptor, it writes the record with the retirement (and the
+    // approval it met, which is the approval of the revision), and it
+    // completes.
+    the_sync(app.clone(), "{}").await;
+
+    // The door opens: the loser re-reads the record the winner left and
+    // adopts it whole. There is nothing of its own left to add.
+    release.notify_one();
+    runner.await.expect("the racing run answers");
+
+    // The retirement stands: the record says `deleted`, the approval of
+    // the revision stands beside it, and the reading denies the
+    // descriptor — retired beats approved, whatever the order was.
+    let store = FileBlobStore::new(dir.path().join("cas")).expect("the store");
+    let assets = catalog.the_assets(ACCOUNT, "mcp-mirror");
+    let asset = assets
+        .iter()
+        .find(|asset| asset.asset_path == record_path)
+        .expect("the record is there");
+    let bytes = store.get(&asset.digest).await.expect("the record bytes");
+    let record: Value = serde_json::from_slice(&bytes).expect("the record is a record");
+    assert_eq!(
+        record["provenance"]["status"],
+        "deleted",
+        "the retirement the winner saw is not masked by the older listing: {}",
+        serde_json::to_string(&record).expect("the record")
+    );
+    assert_eq!(
+        record["approval"]["state"], "approved",
+        "the decision of the revision stands beside the retirement"
+    );
+
+    let detail = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/mcp/mirror/servers/io.modelcontextprotocol%2Ffilesystem/versions/2.0.0",
+            Some("alice"),
+            None,
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(
+        detail.status(),
+        StatusCode::NOT_FOUND,
+        "the reading denies a retired descriptor even when it is approved"
+    );
+    let listing = the_listing(app.clone(), "alice").await;
+    assert!(
+        listing["servers"]
+            .as_array()
+            .expect("the listing")
+            .is_empty(),
+        "nothing is served: the retirement stands"
+    );
+}
+
+/// A decision of the revision that loses its race past **every** attempt
+/// stands down with a `409` — and it leaves its trace in the trail,
+/// exactly like a failed run of the synchronization leaves its own: an
+/// administrative act that did not land is what the trail is for. The
+/// laboratory exhausts the attempts with the resistance of the catalog:
+/// every write of the record meets the typed refusal of the real store
+/// (the pointer is not where the writer read it), attempt after attempt.
+#[tokio::test]
+async fn a_review_that_loses_its_race_past_every_attempt_leaves_its_trace() {
+    let upstream = the_upstream(vec![UpstreamRecord::of(SERVER, "2.0.0", true)]).await;
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let catalog = Arc::new(MemoryCatalog::default());
+    the_catalog(&catalog, &dir).await;
+    let sink = Arc::new(hodei_artifacts_api::audit::InMemoryAuditSink::new());
+    let app = the_app_with_audit_sink(the_plane(&upstream), catalog.clone(), &dir, sink.clone());
+
+    // The record is there; the revision has something to decide on.
+    the_sync(app.clone(), "{}").await;
+
+    // The resistance: every write of the record fails, and the revision
+    // runs out of attempts. The answer is the `409` of a writer that
+    // stands down instead of overwriting whatever keeps beating it.
+    let record_path = "records/io.modelcontextprotocol/filesystem/2.0.0.json";
+    catalog.resist_the_write_of(record_path);
+    let response = app
+        .clone()
+        .oneshot(request(
+            "PUT",
+            &format!(
+                "/api/v1/mcp/mirror/descriptors/{}/versions/2.0.0",
+                SERVER.replace('/', "%2F")
+            ),
+            Some("alice"),
+            Some(r#"{"decision":"approve"}"#),
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(
+        response.status(),
+        StatusCode::CONFLICT,
+        "a decision that lost its race past every attempt stands down"
+    );
+    catalog.allow_the_write_of();
+
+    // And the trail says so: one act of the revision, denied, on the
+    // descriptor it was deciding on.
+    let events = sink.events();
+    let review_events: Vec<_> = events
+        .iter()
+        .filter(|event| event.action == "mcp.mirror.review")
+        .collect();
+    assert_eq!(
+        review_events.len(),
+        1,
+        "the revision that did not land is recorded once: {:?}",
+        review_events
+            .iter()
+            .map(|event| event.result)
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(
+            review_events[0].result,
+            hodei_artifacts_api::audit::AuditResult::Denied
+        ),
+        "the act that did not land is denied in the trail"
+    );
+    assert_eq!(
+        review_events[0].resource, SERVER,
+        "the trail names the descriptor"
     );
 }

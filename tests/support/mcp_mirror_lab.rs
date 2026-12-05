@@ -22,13 +22,17 @@
 #![allow(dead_code)]
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+
+use tokio::sync::Notify;
 
 use async_trait::async_trait;
 use axum::Router;
 use axum::extract::{Query, State};
 use axum::routing::get;
 use hodei_artifacts_api::app_state::AppState;
+use hodei_artifacts_api::audit::InMemoryAuditSink;
 use hodei_artifacts_api::authorization::AuthorizerPort;
 use hodei_artifacts_api::composition_root::CompositionRoot;
 use hodei_artifacts_api::proxy::egress::{AllowedHost, EgressPolicy};
@@ -78,14 +82,70 @@ pub struct CatalogState {
     pub tags: BTreeMap<(String, String, String), MutableTag>,
 }
 
+/// A write that the laboratory holds until the test releases it: the
+/// barrier that turns an interleaving into a fact instead of a race of
+/// luck. The hold fires **before** the state is touched, so the writer
+/// stands at the door of the publication having already read what it
+/// read — exactly where a concurrent writer has to land for the
+/// interleaving to say something.
+#[derive(Clone)]
+struct WriteHold {
+    /// The path whose first publication is held.
+    path: String,
+    /// Signalled when the held write arrives.
+    arrived: Arc<Notify>,
+    /// The test notifies it to let the write continue.
+    release: Arc<Notify>,
+}
+
 /// A catalog in memory.
 #[derive(Default)]
 pub struct MemoryCatalog {
     /// What it keeps.
     pub state: Mutex<CatalogState>,
+    /// The hold of one path, when the laboratory armed it. It is
+    /// **one shot**: it disarms when it fires.
+    hold: Mutex<Option<WriteHold>>,
+    /// The resistance of one path, when the laboratory armed it: every
+    /// write of that path meets the typed refusal of the real store
+    /// while it lasts.
+    resistance: Mutex<Option<String>>,
 }
 
 impl MemoryCatalog {
+    /// Arms the hold of the publication of one path: the first write that
+    /// arrives at that path says so on the `arrived` handle and waits
+    /// until the `release` handle is notified. The hold is **one shot**:
+    /// it disarms when it fires, so the write that lands in between (the
+    /// concurrent one the test performs while the first one stands at the
+    /// door) goes through.
+    pub fn hold_the_write_of(&self, asset_path: &str) -> (Arc<Notify>, Arc<Notify>) {
+        let arrived = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        *self.hold.lock().expect("the hold") = Some(WriteHold {
+            path: asset_path.to_string(),
+            arrived: arrived.clone(),
+            release: release.clone(),
+        });
+        (arrived, release)
+    }
+
+    /// Arms the resistance of one path: while it lasts, **every** write
+    /// of that path meets `PreconditionFailed` — the very error the real
+    /// store decides when the pointer is no longer where the writer read
+    /// it. It is how the laboratory exhausts the attempts of a writer
+    /// that keeps losing its race, attempt after attempt, without
+    /// pretending the refusal is anything else. It lasts until
+    /// [`Self::allow_the_write_of`] disarms it.
+    pub fn resist_the_write_of(&self, asset_path: &str) {
+        *self.resistance.lock().expect("the resistance") = Some(asset_path.to_string());
+    }
+
+    /// Disarms the resistance of the laboratory.
+    pub fn allow_the_write_of(&self) {
+        *self.resistance.lock().expect("the resistance") = None;
+    }
+
     /// A repository of the account.
     pub fn add_repository(&self, account: &str, repo_key: &str, format: RepositoryFormat) {
         let now = chrono::Utc::now();
@@ -309,6 +369,27 @@ impl CatalogWriter for MemoryCatalog {
         principal_account: &str,
         publication: Publication,
     ) -> Result<PublishOutcome, CatalogError> {
+        // The hold of the laboratory fires **before** the state is touched,
+        // and while it waits it holds no lock: the write that lands in
+        // between (the concurrent one the test performs on purpose) goes
+        // through, which is what makes the interleaving a fact.
+        let hold = self.hold.lock().expect("the hold").clone();
+        if let Some(hold) = hold.filter(|hold| hold.path == publication.asset_path) {
+            self.hold.lock().expect("the hold").take();
+            hold.arrived.notify_one();
+            hold.release.notified().await;
+        }
+        // The resistance of the laboratory: the typed refusal of the real
+        // store for a write whose pointer is no longer where the writer
+        // read it, decided **before** anything is touched.
+        let resistance = self.resistance.lock().expect("the resistance").clone();
+        if resistance.as_deref() == Some(publication.asset_path.as_str()) {
+            return Err(CatalogError::PreconditionFailed {
+                kind: "asset",
+                key: publication.asset_path.clone(),
+                detail: "the pointer moved under the writer".to_string(),
+            });
+        }
         let mut guard = self.state.lock().expect("the catalog");
         // The version is **immutable**, exactly as the real store decides it
         // (`decide()` of the graph writer, checked before anything else): one
@@ -606,6 +687,16 @@ impl UpstreamRecord {
         self
     }
 
+    /// The record with the moment of its last movement: the moment the
+    /// watermark of the synchronization follows. Two runs that see
+    /// listings with different moments are the ingredient of the race of
+    /// the watermark: the run that commits last with the **older**
+    /// listing must not drag it backwards.
+    pub fn with_updated_at(mut self, updated_at: &str) -> Self {
+        self.updated_at = updated_at.to_string();
+        self
+    }
+
     /// The record with packages.
     pub fn with_packages(mut self, packages: Value) -> Self {
         self.packages = packages;
@@ -613,11 +704,29 @@ impl UpstreamRecord {
     }
 }
 
+/// The script the upstream of the laboratory answers with.
+#[derive(Clone)]
+enum FixtureScript {
+    /// One listing of records, paginated and filtered as the contract
+    /// says: the upstream that the mirror reads page by page.
+    Paged(Vec<UpstreamRecord>),
+    /// One **whole page per request**: the script of a test that has to
+    /// show a different listing to every run that asks. When the script
+    /// runs out, the last page is the one that keeps being served.
+    Scripted(Vec<Vec<UpstreamRecord>>),
+}
+
 /// The state of the upstream of the laboratory.
 #[derive(Clone)]
 struct FixtureState {
-    records: Vec<UpstreamRecord>,
+    script: FixtureScript,
     asked: Arc<Mutex<Vec<String>>>,
+    /// How many listing requests it has answered.
+    requests: Arc<AtomicUsize>,
+    /// The number of the request that is held until the test releases it.
+    hold: Option<usize>,
+    hold_arrived: Arc<Notify>,
+    hold_release: Arc<Notify>,
 }
 
 /// The upstream of the laboratory: a server that speaks the dialect.
@@ -632,6 +741,10 @@ pub struct TheUpstream {
     pub port: u16,
     /// The requests it has received.
     pub asked: Arc<Mutex<Vec<String>>>,
+    /// Signalled when the held request arrives at the upstream.
+    pub hold_arrived: Arc<Notify>,
+    /// The test notifies it to let the held request be answered.
+    pub hold_release: Arc<Notify>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -651,15 +764,42 @@ struct ListingQuery {
 
 /// Starts the upstream of the laboratory.
 pub async fn the_upstream(records: Vec<UpstreamRecord>) -> TheUpstream {
+    the_upstream_of_script(FixtureScript::Paged(records), None).await
+}
+
+/// Starts the **scripted** upstream of the laboratory: one whole page per
+/// request, and an optional hold — the request of the number that is
+/// given waits at the upstream until the release handle is notified, and
+/// says so on the arrived handle when it lands there. It is the barrier
+/// that makes the interleaving of two runs of the mirror a fact the test
+/// arranged, and not a race of luck: the run held at the upstream has
+/// already read the state of the synchronization when it stops there,
+/// and the run that the test performs in between commits **before** the
+/// held one continues.
+pub async fn the_scripted_upstream(
+    pages: Vec<Vec<UpstreamRecord>>,
+    hold_the_request: Option<usize>,
+) -> TheUpstream {
+    the_upstream_of_script(FixtureScript::Scripted(pages), hold_the_request).await
+}
+
+/// Starts the upstream with the script and the hold that are given.
+async fn the_upstream_of_script(script: FixtureScript, hold: Option<usize>) -> TheUpstream {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("the port of the upstream");
     let port = listener.local_addr().expect("the address").port();
     let asked = Arc::new(Mutex::new(Vec::new()));
     let state = FixtureState {
-        records,
+        script,
         asked: asked.clone(),
+        requests: Arc::new(AtomicUsize::new(0)),
+        hold,
+        hold_arrived: Arc::new(Notify::new()),
+        hold_release: Arc::new(Notify::new()),
     };
+    let hold_arrived = state.hold_arrived.clone();
+    let hold_release = state.hold_release.clone();
     let app = Router::new()
         .route("/v0.1/servers", get(the_listing))
         .with_state(state);
@@ -670,6 +810,8 @@ pub async fn the_upstream(records: Vec<UpstreamRecord>) -> TheUpstream {
         base: format!("http://127.0.0.1:{port}"),
         port,
         asked,
+        hold_arrived,
+        hold_release,
         handle,
     }
 }
@@ -678,7 +820,10 @@ pub async fn the_upstream(records: Vec<UpstreamRecord>) -> TheUpstream {
 ///
 /// It speaks the dialect of the contract: the cursor is opaque
 /// (`name:version`), the page carries `metadata.nextCursor`, and the
-/// `updated_since` filters by the moment of the last movement.
+/// `updated_since` filters by the moment of the last movement. The held
+/// request stops **before** its answer is composed: a run held there is a
+/// run that asked and waits, with everything it read before asking
+/// already read.
 async fn the_listing(
     State(state): State<FixtureState>,
     Query(query): Query<ListingQuery>,
@@ -688,78 +833,95 @@ async fn the_listing(
         .lock()
         .expect("the asked")
         .push(query.cursor.clone().unwrap_or_default());
+    let number = state.requests.fetch_add(1, Ordering::SeqCst) + 1;
+    if state.hold == Some(number) {
+        state.hold_arrived.notify_one();
+        state.hold_release.notified().await;
+    }
     let limit = query
         .limit
         .as_deref()
         .and_then(|text| text.trim().parse::<usize>().ok())
         .unwrap_or(30)
         .clamp(1, 100);
-    let since = query
-        .updated_since
-        .as_deref()
-        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text.trim()).ok())
-        .map(|moment| moment.with_timezone(&chrono::Utc));
 
-    let mut records: Vec<&UpstreamRecord> = state.records.iter().collect();
-    // The order of the upstream: by name and then by version **as text**.
-    records.sort_by(|one, other| {
-        one.name
-            .cmp(&other.name)
-            .then_with(|| one.version.cmp(&other.version))
-    });
-    if let Some(cursor) = query.cursor.as_deref() {
-        let after = cursor.split_once(':');
-        records.retain(|record| {
-            let key = (record.name.as_str(), record.version.as_str());
-            match after {
-                Some((name, version)) => key > (name, version),
-                None => true,
-            }
-        });
-    }
-    if let Some(since) = since {
-        records.retain(|record| {
-            chrono::DateTime::parse_from_rfc3339(&record.updated_at)
-                .map(|moment| moment.with_timezone(&chrono::Utc) >= since)
-                .unwrap_or(false)
-        });
-    }
+    let records: Vec<UpstreamRecord> = match &state.script {
+        FixtureScript::Scripted(pages) => {
+            let index = (number - 1).min(pages.len().saturating_sub(1));
+            pages[index].clone()
+        }
+        FixtureScript::Paged(records) => {
+            let since = query
+                .updated_since
+                .as_deref()
+                .and_then(|text| chrono::DateTime::parse_from_rfc3339(text.trim()).ok())
+                .map(|moment| moment.with_timezone(&chrono::Utc));
 
-    let more = records.len() > limit;
-    let page: Vec<&UpstreamRecord> = records.into_iter().take(limit).collect();
-    let servers: Vec<Value> = page
-        .iter()
-        .map(|record| {
-            let mut server = json!({
-                "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
-                "name": record.name,
-                "description": format!("the server {} of the manufacturer", record.name),
-                "version": record.version,
+            let mut selected: Vec<&UpstreamRecord> = records.iter().collect();
+            // The order of the upstream: by name and then by version **as
+            // text**.
+            selected.sort_by(|one, other| {
+                one.name
+                    .cmp(&other.name)
+                    .then_with(|| one.version.cmp(&other.version))
             });
-            if let Some(packages) = record.packages.as_array()
-                && !packages.is_empty()
-            {
-                server["packages"] = Value::Array(packages.clone());
-            }
-            json!({
-                "server": server,
-                "_meta": {
-                    "io.modelcontextprotocol.registry/official": {
-                        "status": record.status,
-                        "statusChangedAt": record.updated_at,
-                        "publishedAt": record.updated_at,
-                        "updatedAt": record.updated_at,
-                        "isLatest": record.is_latest,
+            if let Some(cursor) = query.cursor.as_deref() {
+                let after = cursor.split_once(':');
+                selected.retain(|record| {
+                    let key = (record.name.as_str(), record.version.as_str());
+                    match after {
+                        Some((name, version)) => key > (name, version),
+                        None => true,
                     }
-                }
-            })
-        })
-        .collect();
-    let mut metadata = json!({ "count": servers.len() });
-    if more && let Some(last) = page.last() {
-        metadata["nextCursor"] = json!(format!("{}:{}", last.name, last.version));
+                });
+            }
+            if let Some(since) = since {
+                selected.retain(|record| {
+                    chrono::DateTime::parse_from_rfc3339(&record.updated_at)
+                        .map(|moment| moment.with_timezone(&chrono::Utc) >= since)
+                        .unwrap_or(false)
+                });
+            }
+            let more = selected.len() > limit;
+            let page: Vec<UpstreamRecord> = selected.into_iter().take(limit).cloned().collect();
+            let servers: Vec<Value> = page.iter().map(the_answer_of).collect();
+            let mut metadata = json!({ "count": servers.len() });
+            if more && let Some(last) = page.last() {
+                metadata["nextCursor"] = json!(format!("{}:{}", last.name, last.version));
+            }
+            return axum::Json(json!({ "servers": servers, "metadata": metadata }));
+        }
+    };
+
+    let servers: Vec<Value> = records.iter().map(the_answer_of).collect();
+    axum::Json(json!({ "servers": servers, "metadata": { "count": servers.len() } }))
+}
+
+/// The entry of the listing, as the upstream answers a record.
+fn the_answer_of(record: &UpstreamRecord) -> Value {
+    let mut server = json!({
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+        "name": record.name,
+        "description": format!("the server {} of the manufacturer", record.name),
+        "version": record.version,
+    });
+    if let Some(packages) = record.packages.as_array()
+        && !packages.is_empty()
+    {
+        server["packages"] = Value::Array(packages.clone());
     }
-    axum::Json(json!({ "servers": servers, "metadata": metadata }))
+    json!({
+        "server": server,
+        "_meta": {
+            "io.modelcontextprotocol.registry/official": {
+                "status": record.status,
+                "statusChangedAt": record.updated_at,
+                "publishedAt": record.updated_at,
+                "updatedAt": record.updated_at,
+                "isLatest": record.is_latest,
+            }
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1020,6 +1182,36 @@ pub fn the_app_with_option(
     dir: &tempfile::TempDir,
     authorizer: Arc<dyn AuthorizerPort>,
 ) -> axum::Router {
+    the_app_with_option_and_sink(plane, catalog, dir, authorizer, None)
+}
+
+/// The application of the laboratory **with the audit trail of the
+/// laboratory**: the sink is the one the test hands over, so that what
+/// the surface recorded can be read back — an administrative act that
+/// did not land is exactly the kind of trace the trail is for.
+pub fn the_app_with_audit_sink(
+    plane: hodei_artifacts_api::mirror::MirrorPlane,
+    catalog: Arc<MemoryCatalog>,
+    dir: &tempfile::TempDir,
+    sink: Arc<InMemoryAuditSink>,
+) -> axum::Router {
+    the_app_with_option_and_sink(
+        Some(plane),
+        catalog,
+        dir,
+        cedar(),
+        Some(sink as Arc<dyn hodei_artifacts_api::audit::AuditSink>),
+    )
+}
+
+/// The application of the laboratory, with every piece that is given.
+pub fn the_app_with_option_and_sink(
+    plane: Option<hodei_artifacts_api::mirror::MirrorPlane>,
+    catalog: Arc<MemoryCatalog>,
+    dir: &tempfile::TempDir,
+    authorizer: Arc<dyn AuthorizerPort>,
+    audit_sink: Option<Arc<dyn hodei_artifacts_api::audit::AuditSink>>,
+) -> axum::Router {
     let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
     let root =
         CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
@@ -1035,6 +1227,9 @@ pub fn the_app_with_option(
         );
     if let Some(plane) = plane {
         state = state.with_mirror(Arc::new(plane));
+    }
+    if let Some(audit_sink) = audit_sink {
+        state = state.with_audit_sink(audit_sink);
     }
     let mut config = AppConfig::default();
     config.security.admin_api_enabled = true;
@@ -1099,6 +1294,36 @@ pub fn the_app_with_an_unavailable_authenticator(
 /// else. The egress policy allows the host of the upstream and only that
 /// one.
 pub fn the_plane(upstream: &TheUpstream) -> hodei_artifacts_api::mirror::MirrorPlane {
+    the_plane_with_limits(upstream, std::time::Duration::from_secs(3600), 30)
+}
+
+/// The plane of the mirror with the validity that is given.
+///
+/// The validity is the TTL of the copy: once that time has passed the copy
+/// is expired and the deployment does not promise it.
+pub fn the_plane_with(
+    upstream: &TheUpstream,
+    ttl: std::time::Duration,
+) -> hodei_artifacts_api::mirror::MirrorPlane {
+    the_plane_with_limits(upstream, ttl, 30)
+}
+
+/// The plane of the mirror with the number of records a page brings: the
+/// pagination of the upstream, as the run of the mirror sees it. A page
+/// of one record is the one that puts a cursor on the table.
+pub fn the_plane_with_page_limit(
+    upstream: &TheUpstream,
+    limit: usize,
+) -> hodei_artifacts_api::mirror::MirrorPlane {
+    the_plane_with_limits(upstream, std::time::Duration::from_secs(3600), limit)
+}
+
+/// The plane of the laboratory, with the limits that are given.
+fn the_plane_with_limits(
+    upstream: &TheUpstream,
+    ttl: std::time::Duration,
+    page_limit: usize,
+) -> hodei_artifacts_api::mirror::MirrorPlane {
     let policy = EgressPolicy::new(vec![AllowedHost {
         host: "127.0.0.1".to_string(),
         port: Some(upstream.port),
@@ -1121,24 +1346,8 @@ pub fn the_plane(upstream: &TheUpstream) -> hodei_artifacts_api::mirror::MirrorP
         "scopes": ["v0.1/"],
     }))
     .expect("the upstream of the laboratory");
-    hodei_artifacts_api::mirror::MirrorPlane::new(
-        configured,
-        std::time::Duration::from_secs(3600),
-        10,
-        30,
-        fetcher,
-    )
-}
-
-/// The plane of the mirror with the validity that is given.
-///
-/// The validity is the TTL of the copy: once that time has passed the copy
-/// is expired and the deployment does not promise it.
-pub fn the_plane_with(
-    upstream: &TheUpstream,
-    ttl: std::time::Duration,
-) -> hodei_artifacts_api::mirror::MirrorPlane {
-    let mut plane = the_plane(upstream);
+    let mut plane =
+        hodei_artifacts_api::mirror::MirrorPlane::new(configured, ttl, 10, page_limit, fetcher);
     plane.ttl = ttl;
     plane
 }
