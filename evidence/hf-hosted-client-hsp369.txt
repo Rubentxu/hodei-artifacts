@@ -1,7 +1,7 @@
 # ingesta real de modelos con el cliente hf (HSP-369)
 #
-# corrida ejecutada en: c4098761b9f4c3b12f734b83532ad659bc33bb14
-# fecha real de la corrida: 2026-12-05T16:16:56Z (UTC)
+# corrida ejecutada en: cf509ca4e01b415a26f3d94f60fb6d32f1102353
+# fecha real de la corrida: 2026-12-05T16:23:18Z (UTC)
 # rama: feat/hsp-369-hf-hosted (sobre origin/main 4d61c8c)
 #
 # El commit de arriba es el arbol que se ejecuto: el codigo, el contrato
@@ -26,7 +26,7 @@
 #   HF_BIN=/var/mnt/DiscoAgentic/tools/hf-toolchain/bin/hf \
 #   cargo test --test hsp369_hf_hosted_client -- --test-threads=1 --nocapture
 #
-# resultado: 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out (41.20s)
+# resultado: 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out (43.17s)
 #
 # Lo que la corrida prueba, con el cliente real y no un simulacro:
 #
@@ -35,7 +35,7 @@
 #   no es el exit 0: es el sha256 de lo instalado en la cache del
 #   cliente igual al sha256 de lo publicado, con la cache del cliente
 #   vacia y otro HF_HOME, para que nada se resuelva desde la cache.
-#     commit de la publicacion: fc02d288f23e300055b3b4711fc93511fdbf3cf5
+#     commit de la publicacion: 398ad5870ca31d57506b5ed337a5856ef407393a
 #     sha256 de model.safetensors (publicado = instalado): 1905784d22fa432789bdddc3ef3d3edaa78214b139405b17505b6338ffb8113d
 #   El commit tiene 40 hexadecimales porque el cliente solo trata como
 #   commit lo que casa con REGEX_COMMIT_HASH = ^[0-9a-f]{40}$; lo nombra
