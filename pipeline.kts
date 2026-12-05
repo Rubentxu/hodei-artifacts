@@ -575,6 +575,12 @@ pipeline {
                         // binario real y Dgraph real (la idempotencia sobre el grafo
                         // es lo que el catalogo en memoria no puede ver).
                         "--test hsp380_mcp_mirror_it",
+                        // HSP-381: el recorrido reproducible del stack aprobado (mise
+                        // instala la herramienta, apm instala la skill y el consumidor
+                        // MCP obtiene el descriptor y el artefacto; el paseo se repite
+                        // con la cache del cliente vacia y la red externa cerrada, y la
+                        // revocacion se mide).
+                        "--test hsp381_approved_stack_it",
                         "--test hsp112_pypi_e2e",
                         "--test hsp143_npm_namespaces_cli",
                         "--test hsp123_migration_e2e",
