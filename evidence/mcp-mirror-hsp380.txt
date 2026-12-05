@@ -2,8 +2,7 @@
 #
 # fecha real de la corrida: 2026-12-05 (UTC)
 # rama: feat/hsp-380-mcp-mirror
-# commit atribuido: 6718f0f (el arbol que se corrio; el commit de esta
-#               evidencia va encima y no toca codigo)
+# commit atribuido: dc7367cbebb3c561de3de20d9f7db2f99a81d992
 #
 # Que se mide: los gates PROPORCIONALES de esta tarea (los del brief),
 # nada global. El upstream de las pruebas es un FIXTURE EN PROCESO que
@@ -20,12 +19,9 @@
 #   las pruebas es un fixture en proceso con el dialecto medido. El
 #   CONTRATO se midio en vivo (evidence/mcp-registry-upstream-hsp380.txt).
 # - la descarga de un paquete del upstream oficial: no esta acreditada.
-# - la sincronizacion contra un Dgraph real: la suite usa un catalogo en
-#   memoria; el Dgraph propio se uso para los gates que lo necesitan
-#   (hsp142, hsp114).
-# - un target *_it del ESPEJO con el binario real y un Dgraph real: el
-#   espejo no tiene ese target. El que existe (hsp372_mcp_consumer_it) es
-#   del subregistro privado, no del espejo.
+# - un target *_it del ESPEJO: ya no es un limite. Desde dc7367c el espejo
+#   tiene tests/hsp380_mcp_mirror_it.rs (binario real, Dgraph real,
+#   upstream en proceso), y su corrida esta en la seccion final.
 
 --------------------------------------------------------------------------------
 $ cargo fmt --all -- --check
@@ -184,25 +180,39 @@ running 17 tests
 test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
 
 --------------------------------------------------------------------------------
-# CORRIDA FINAL, sobre el commit 6718f0f (arbol exacto que se corrio)
+# CORRIDA FINAL, sobre el commit dc7367cbebb3c561de3de20d9f7db2f99a81d992
+# (arbol exacto que se corrio)
 #
-# (la de arriba se hizo sobre 4cf6d9e; desde entonces: la traduccion a
-#  ingles de los comentarios del espejo y su laboratorio, sin tocar el
-#  comportamiento; el limite que faltaba declarado en el documento de
-#  producto: el espejo no tiene un target *_it con el binario real y un
-#  Dgraph real; y el doc-comment del upstream muerto, que estaba en la
-#  funcion de al lado, en su funcion)
+# Que cambio desde la corrida anterior (6718f0f), y por que:
 #
-# CARACTER DE LA CORRIDA: correccion de idioma. Ningun comando cambia el
-# resultado con el mismo codigo; lo que se mide es que la traduccion no
-# rompio nada. Los seis mensajes de asercion que cambiaron son mensajes,
-# no expectativas: las expectativas de la suite son las de antes.
+# - DOS HALLAZGOS CONFIRMADOS POR EL SUPERVISOR, corregidos:
+#   (1) el catalogo en memoria del laboratorio insertaba versiones
+#       incondicionalmente; el grafo real guarda UNA fila de version por
+#       coordenadas y declara Conflict ANTES de leer el overwrite. Con el
+#       laboratorio fiel, 12 de las 17 pruebas se pusieron ROJAS: el espejo
+#       escribia el registro bajo las coordenadas del documento y el estado
+#       bajo (upstream, upstream), contenido mutable bajo coordenadas
+#       inmutables, y la segunda corrida chocaba con la fila de la primera.
+#       Corregido: documento = coordenadas del descriptor (inmutable); el
+#       registro y el estado = coordenadas companeras dirigidas por su
+#       contenido (nombre#record y upstream#state, la forma del packument
+#       de npm).
+#   (2) la superficie raw servia por GET y HEAD el contenido del repositorio
+#       del espejo: lo pendiente, lo revocado y lo caducado se descargaban
+#       por la puerta lateral sin pasar por la revision. Corregido: el
+#       repositorio del espejo esta reservado tambien de lectura, y la
+#       prueba lo ejercita con contenido detras de la puerta.
+# - EL TARGET *_it QUE FALTABA: tests/hsp380_mcp_mirror_it.rs, binario real
+#   sobre el Dgraph real, con el upstream en proceso. La idempotencia sobre
+#   el grafo (segunda corrida created == 0) es la prueba de que el cambio
+#   de coordenadas es correcto contra la regla que el laboratorio ahora
+#   aplica.
 
 $ cargo fmt --all -- --check
 (sin salida = limpio)
 
 $ cargo clippy --workspace --all-targets -- -D warnings
-    Finished `dev` profile [unoptimized + debuginfo] target(s) in 36.94s
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.71s
 
 $ bash scripts/check-openapi.sh
 the OpenAPI contract validates clean and the bundle is in sync
@@ -217,11 +227,11 @@ test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 421 filtered out; f
 
 $ cargo test --test hsp380_mcp_mirror
 running 17 tests
-test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.27s
 
 $ cargo test --test hsp372_mcp_registry
 running 47 tests
-test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.03s
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.18s
 
 $ cargo test --test hsp385_console_fixture
 running 17 tests
@@ -234,8 +244,32 @@ test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fin
 
 $ cargo test --test hsp142_capability_matrix -- --test-threads=1
 running 6 tests
-test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.98s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.33s
 
 $ cargo test --test hsp114_console_contract -- --test-threads=1
 running 18 tests
-test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 106.90s
+test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 109.67s
+
+# EL RECORRIDO REAL DEL ESPEJO: binario real (target/debug/hodei-artifacts-api)
+# sobre el mismo Dgraph, con un upstream en proceso que habla el dialecto
+# medido. HODEI_REQUIRE_IT=1: un salto seria un rojo, no un verde.
+
+$ cargo test --test hsp380_mcp_mirror_it -- --test-threads=1
+running 2 tests
+test the_mirror_synchronizes_the_graph_and_serves_only_the_approved ... ok
+test the_mirror_resumes_a_run_that_stops_at_its_page_limit ... ok
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.83s
+
+# Lo que ese recorrido acredita, contra el grafo real:
+# - sync -> 200 con created == 3 y completed == true;
+# - la lectura por la raw del registro y del documento PENDIENTES -> 403
+#   (la reserva de lectura, con alice teniendo el permiso de descarga);
+# - SEGUNDO sync -> 200 con created == 0, unchanged == 3 y conflicts == 0
+#   (la idempotencia sobre el grafo real; sin el cambio de coordenadas esta
+#   peticion chocaba con la fila de version de la primera corrida);
+# - aprobar -> 200; el listado muestra SOLO lo aprobado, con la marca
+#   is_latest del upstream;
+# - una corrida con max_pages == 1 se corta (completed == false, cursor
+#   conservado) y la siguiente CONTINUA donde paro (completed == true,
+#   resumed_from == el cursor de la corrida anterior), y el estado escrito
+#   dos veces con dos contenidos distintos nunca colisiona.
