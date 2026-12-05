@@ -227,6 +227,12 @@ async fn admin_gate(
         Some("/api/v1/mcp/servers/{name}/versions/{version}") => {
             "mcp-servers-name-versions-version".to_string()
         }
+        // The revision of a mirrored descriptor is authorized by its
+        // static route identity too: the name of the server is
+        // untrusted data and must not reach the HRN.
+        Some("/api/v1/mcp/mirror/descriptors/{name}/versions/{version}") => {
+            "mcp-mirror-descriptors-name-versions-version".to_string()
+        }
         _ if path.is_empty() => "surface".to_string(),
         _ => path.replace('/', "-"),
     };
@@ -439,6 +445,17 @@ fn admin_v1_routes(app_state: AppState) -> Router {
         .route(
             "/mcp/servers/{name}/versions/{version}",
             put(crate::handlers::mcp::publish),
+        )
+        // The mirror of the upstream MCP registry (HSP-380): the
+        // synchronization and the revision of what it synchronized. The
+        // synchronization is administrative for the same reason the
+        // publication is: it is an act of the administration of the
+        // deployment, and it decides what enters the catalog of the
+        // account.
+        .route("/mcp/mirror/sync", post(crate::handlers::mcp_mirror::sync))
+        .route(
+            "/mcp/mirror/descriptors/{name}/versions/{version}",
+            put(crate::handlers::mcp_mirror::review),
         )
         // TODO: Add more routes as needed
         // .route("/users", post(crate::handlers::users::create_user))
@@ -811,6 +828,19 @@ fn repository_v1_routes(app_state: AppState, investigation_enabled: bool) -> Rou
         .route(
             "/mcp/servers/{name}/versions/{version}",
             get(crate::handlers::mcp::describe),
+        )
+        // The mirror of the upstream MCP registry (HSP-380): the listing of
+        // the mirrored descriptors of the account and the detail of one of
+        // them. It is a **private** listing: it applies the approval, it
+        // hides what the upstream retired, and it never shows the mirror of
+        // another account.
+        .route(
+            "/mcp/mirror/servers",
+            get(crate::handlers::mcp_mirror::list_servers),
+        )
+        .route(
+            "/mcp/mirror/servers/{name}/versions/{version}",
+            get(crate::handlers::mcp_mirror::get_server_version),
         )
         // The search of the catalog and the detail of a package. They
         // answer with the account of the verified principal and with the

@@ -422,3 +422,324 @@ McpProblem:
       type: array
       description: Los problemas del documento, cuando los hay.
       items: { $ref: './mcp.yaml#/McpValidationIssue' }
+
+# Los esquemas del espejo del registro oficial de MCP (HSP-380).
+#
+# El espejo es una **copia con procedencia y revisión**: lo que se guarda
+# es el documento del fabricante tal y como él lo publicó, y lo que se
+# añade es de Hodei: de dónde vino, quién lo aprobó, y qué puede hacer
+# este despliegue con sus paquetes.
+McpMirrorList:
+  type: object
+  description: La página de los descriptores sincronizados y aprobados.
+  required: [servers, metadata]
+  properties:
+    servers:
+      type: array
+      description: Los descriptores de la página.
+      items: { $ref: './mcp.yaml#/McpMirrorRecord' }
+    metadata:
+      type: object
+      description: Lo que la página dice de sí misma.
+      required: [count]
+      properties:
+        count:
+          type: integer
+          description: Cuántos descriptores trae la página.
+          example: 1
+McpMirrorRecord:
+  type: object
+  description: >
+    Un descriptor sincronizado: su procedencia, su revisión y el estado de
+    sus paquetes. El **documento** del fabricante no es parte de esta
+    vista: es el mismo que el upstream publicó, y lo tiene el detalle.
+  required: [name, version, provenance, approval, packages, fresh]
+  properties:
+    name:
+      type: string
+      description: El nombre del servidor.
+      example: 'acme/weather'
+    version:
+      type: string
+      description: La versión del servidor.
+      example: '1.0.0'
+    provenance:
+      $ref: './mcp.yaml#/McpMirrorProvenance'
+    approval:
+      $ref: './mcp.yaml#/McpMirrorApproval'
+    packages:
+      type: array
+      description: >
+        Los paquetes del descriptor y lo que este despliegue puede hacer
+        con ellos. Un paquete **externo** no está vendorizado: el espejo
+        no descarga paquetes.
+      items: { $ref: './mcp.yaml#/McpMirrorPackage' }
+    valid_until:
+      type: string
+      format: date-time
+      nullable: true
+      description: >
+        Hasta cuándo la copia es fresca. Pasada esta fecha la copia está
+        **caducada** y el despliegue no la promete: en modo offline el
+        paquete pasa a `not_ready_offline`.
+    fresh:
+      type: boolean
+      description: Si la copia está dentro de su validez.
+      example: true
+McpMirrorProvenance:
+  type: object
+  description: De dónde vino el descriptor.
+  required: [upstream_id, upstream_base, status, is_latest, retrieved_at, document_digest]
+  properties:
+    upstream_id:
+      type: string
+      description: El identificador del upstream configurado.
+      example: 'official'
+    upstream_base:
+      type: string
+      description: >
+        La base del upstream configurado. Es el **único** destino al que
+        va el espejo: las direcciones de un descriptor no deciden a dónde
+        se va.
+      example: 'https://registry.modelcontextprotocol.io/'
+    status:
+      type: string
+      enum: [active, deprecated, deleted]
+      description: >
+        El estado que declara el upstream. Un descriptor `deleted` está
+        retirado, aunque el upstream lo marque como su última versión.
+      example: active
+    status_message:
+      type: string
+      nullable: true
+      description: La advertencia del upstream, si la declara.
+    published_at:
+      type: string
+      format: date-time
+      nullable: true
+      description: Cuándo lo publicó el upstream.
+    is_latest:
+      type: boolean
+      description: >
+        La marca del upstream. El espejo **no la recalcula**: el listado
+        del upstream va por texto y la marca la calcula por precedencia.
+      example: true
+    retrieved_at:
+      type: string
+      format: date-time
+      description: Cuándo lo leyó el espejo.
+    document_digest:
+      type: string
+      description: >
+        El digest del **documento del fabricante**. Es el digest de lo
+        que él publicó, no el de una reescritura.
+      example: '4f32757ac4e7d34334b50598a07e41bb5781bdefa41fcca1762407b3cfb00e1c'
+McpMirrorApproval:
+  type: object
+  description: >
+    La revisión del descriptor. Un descriptor sincronizado está
+    `pending` y el listado privado no lo muestra hasta que alguien lo
+    aprueba.
+  required: [state]
+  properties:
+    state:
+      type: string
+      enum: [pending, approved, revoked]
+      description: El estado de la revisión.
+      example: approved
+    by:
+      type: string
+      description: Quién aprobó o revocó, si alguien lo hizo.
+      example: alice
+    at:
+      type: string
+      format: date-time
+      description: Cuándo se decidió.
+    reason:
+      type: string
+      nullable: true
+      description: Por qué se revocó, si se dijo.
+McpMirrorPackage:
+  type: object
+  description: Un paquete de un descriptor sincronizado.
+  required: [registry_type, identifier, state]
+  properties:
+    registry_type:
+      type: string
+      description: El tipo de registro del que viene el paquete.
+      example: npm
+    identifier:
+      type: string
+      description: El nombre del paquete.
+      example: 'weather-mcp'
+    version:
+      type: string
+      nullable: true
+      description: La versión que declara el descriptor.
+      example: '1.0.0'
+    file_sha256:
+      type: string
+      nullable: true
+      description: El digest que declara el descriptor.
+    registry_base_url:
+      type: string
+      nullable: true
+      description: La dirección del registro del que viene el paquete.
+    state:
+      $ref: './mcp.yaml#/McpMirrorPackageState'
+McpMirrorPackageState:
+  type: object
+  description: >
+    Lo que este despliegue puede hacer con el paquete. Es **explícito**:
+    un catálogo de descriptores no es una caché de binarios.
+  required: [kind]
+  properties:
+    kind:
+      type: string
+      enum: [hosted, mirrorable, not_vendored, not_ready_offline]
+      description: >
+        `hosted`: el paquete lo aloja este despliegue. `mirrorable`: se
+        puede pedir al espejo de este despliegue para ese ecosistema.
+        `not_vendored`: es una referencia a otro registro y este
+        despliegue no la aloja ni la descarga. `not_ready_offline`: el
+        despliegue no puede alcanzar al upstream ahora, así que los bytes
+        no están prometidos.
+      example: hosted
+    repository:
+      type: string
+      description: El repositorio de la cuenta que lo guarda o lo espeja.
+      example: 'npm-hosted'
+    digest:
+      type: string
+      description: El digest del artefacto en el catálogo (con `hosted`).
+    format:
+      type: string
+      description: El formato del repositorio que lo espeja (con `mirrorable`).
+      example: npm
+    path:
+      type: string
+      nullable: true
+      description: >
+        La ruta del paquete en ese espejo, cuando se puede calcular sin
+        preguntarle a nadie (con `mirrorable`).
+      example: 'weather-mcp/-/weather-mcp-1.0.0.tgz'
+McpMirrorDescriptor:
+  type: object
+  description: >
+    El descriptor sincronizado: el **documento del fabricante** y la
+    ficha de Hodei sobre él.
+  required: [server, record]
+  properties:
+    server:
+      type: object
+      description: >
+        El documento `server.json` del fabricante, **literal**: el espejo
+        no lo reescribe ni lo re-firma.
+      additionalProperties: true
+    record:
+      $ref: './mcp.yaml#/McpMirrorRecord'
+McpMirrorSyncResult:
+  type: object
+  description: Lo que hizo una corrida de la sincronización.
+  required: [upstream, report, pending]
+  properties:
+    upstream:
+      type: string
+      description: El identificador del upstream configurado.
+      example: 'official'
+    report:
+      $ref: './mcp.yaml#/McpMirrorSyncReport'
+    pending:
+      type: array
+      description: >
+        Los descriptores que esperan una revisión: `nombre:versión`. Un
+        descriptor sincronizado no está aprobado, y sin aprobación no
+        aparece en el listado privado.
+      items: { type: string }
+      example: ['acme/weather:1.0.0']
+McpMirrorSyncReport:
+  type: object
+  description: >
+    La cuenta de una corrida: lo que se leyó, lo que se escribió y lo que
+    quedó pendiente.
+  required:
+    [
+      upstream_id,
+      pages,
+      records,
+      created,
+      unchanged,
+      retired,
+      refused,
+      conflicts,
+      completed,
+    ]
+  properties:
+    upstream_id:
+      type: string
+      description: El identificador del upstream configurado.
+      example: 'official'
+    pages:
+      type: integer
+      description: Cuántas páginas se leyeron.
+      example: 1
+    records:
+      type: integer
+      description: Cuántos registros envió el upstream.
+      example: 2
+    created:
+      type: integer
+      description: Cuántas copias se escribieron.
+      example: 2
+    unchanged:
+      type: integer
+      description: Cuántas copias ya estaban y no cambiaron.
+      example: 0
+    retired:
+      type: integer
+      description: >
+        Cuántos descriptores declaró el upstream como retirados
+        (`deleted`).
+      example: 1
+    refused:
+      type: integer
+      description: Cuántos registros del upstream no se pudieron leer.
+      example: 0
+    conflicts:
+      type: integer
+      description: >
+        Cuántos descriptores cambiaron de documento y no se reescribieron:
+        el fabricante tampoco reescribe lo que publicó.
+      example: 0
+    completed:
+      type: boolean
+      description: >
+        Si la corrida llegó al final del listado. Si no, el cursor y la
+        marca de agua quedan donde estaban y la siguiente corrida
+        continúa.
+      example: true
+    resumed_from:
+      type: string
+      nullable: true
+      description: >
+        El cursor del upstream con el que empezó la corrida, si retomó
+        una anterior. Es **opaco**: se reenvía tal cual.
+    next_cursor:
+      type: string
+      nullable: true
+      description: El cursor que queda para la siguiente corrida.
+    updated_since:
+      type: string
+      format: date-time
+      nullable: true
+      description: >
+        La marca de agua con la que se le pidió al upstream. Es el filtro
+        `updated_since`, que en el upstream implica `include_deleted`: por
+        eso una retirada no se pierde.
+    watermark:
+      type: string
+      format: date-time
+      nullable: true
+      description: >
+        La marca de agua que queda detrás. Solo se mueve cuando la
+        corrida **completó**.

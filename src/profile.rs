@@ -336,6 +336,27 @@ pub async fn assemble_graph_profile(
     )
     .with_allowed_credentials(config.proxy.allowed_credentials.iter().cloned())
     .with_offline(config.proxy.offline);
+    // The mirror of the upstream MCP registry (HSP-380): it reads the
+    // **configured** upstream with the **same** egress client, and
+    // therefore with the same egress policy. A deployment that does not
+    // declare a mirror does not mirror, and the surface says so.
+    let mirror_plane = match config.mcp.mirror.as_ref() {
+        Some(mirror) => {
+            let upstream = mirror.upstream.to_upstream().map_err(|error| {
+                BootstrapError::Initialization(format!(
+                    "the upstream of the mirror is not valid: {error}"
+                ))
+            })?;
+            Some(Arc::new(crate::mirror::MirrorPlane::new(
+                upstream,
+                std::time::Duration::from_secs(mirror.ttl_secs),
+                mirror.max_pages,
+                mirror.page_limit,
+                fetcher.clone(),
+            )))
+        }
+        None => None,
+    };
     let proxy_plane = Arc::new(crate::proxy::ProxyPlane::new(fetcher, provenance_ledger));
     // The rollback/freeze ledger of signed mirror indexes (HSP-167): durable
     // on the same graph, so the accepted dates survive a restart.
@@ -405,6 +426,10 @@ pub async fn assemble_graph_profile(
     // GC and scrub open or warn, as in the embedded profile: a
     // deletion surface that cannot check what is alive is a
     // surface that must remain closed, not one that deletes blindly.
+    let state = match mirror_plane {
+        Some(plane) => state.with_mirror(plane),
+        None => state,
+    };
     let state = match scrub {
         Ok(scrub) => state.with_scrub(Arc::new(scrub)),
         Err(error) => {

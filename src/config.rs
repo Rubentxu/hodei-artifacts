@@ -1183,6 +1183,145 @@ impl UploadBudgetConfig {
     }
 }
 
+/// The mirror of an upstream MCP registry (HSP-380).
+///
+/// The mirror is **absent** by default: a deployment that does not declare
+/// it does not mirror anything, and the surface that would mirror says so
+/// instead of pretending that it did.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct McpConfig {
+    /// The mirror of the upstream.
+    #[serde(default)]
+    pub mirror: Option<MirrorConfig>,
+}
+
+impl McpConfig {
+    /// The configuration has to make sense before the service starts.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if let Some(mirror) = &self.mirror {
+            mirror.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// The mirror of one upstream.
+///
+/// The upstream is declared with the **same shape** that the proxy
+/// declares its upstream with: a base, a set of scopes and, maybe, a
+/// reference to a credential. That is deliberate: the destination of the
+/// mirror is judged by the egress policy of the deployment exactly like the
+/// destination of a proxy repository, and the scopes say what may be asked
+/// for.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorConfig {
+    /// The upstream the mirror reads.
+    pub upstream: MirrorUpstreamConfig,
+    /// How long a synced descriptor stays fresh, in seconds.
+    #[serde(default = "the_default_mirror_ttl_secs")]
+    pub ttl_secs: u64,
+    /// The maximum number of pages one run of the synchronization reads.
+    #[serde(default = "the_default_mirror_max_pages")]
+    pub max_pages: usize,
+    /// The number of records a page brings.
+    #[serde(default = "the_default_mirror_page_limit")]
+    pub page_limit: usize,
+}
+
+impl MirrorConfig {
+    /// The configuration has to make sense before the service starts.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.ttl_secs == 0 || self.ttl_secs > hodei_catalog::mcp::mirror::MAX_TTL_SECS {
+            return Err(ConfigError::Message(format!(
+                "Invalid mirror configuration: ttl_secs must be between 1 and {} seconds",
+                hodei_catalog::mcp::mirror::MAX_TTL_SECS
+            )));
+        }
+        if self.max_pages == 0 || self.max_pages > hodei_catalog::mcp::mirror::MAX_PAGES_CEILING {
+            return Err(ConfigError::Message(format!(
+                "Invalid mirror configuration: max_pages must be between 1 and {}",
+                hodei_catalog::mcp::mirror::MAX_PAGES_CEILING
+            )));
+        }
+        if self.page_limit == 0 || self.page_limit > hodei_catalog::mcp::mirror::MAX_PAGE_LIMIT {
+            return Err(ConfigError::Message(format!(
+                "Invalid mirror configuration: page_limit must be between 1 and {}",
+                hodei_catalog::mcp::mirror::MAX_PAGE_LIMIT
+            )));
+        }
+        self.upstream.to_upstream().map_err(|error| {
+            ConfigError::Message(format!("Invalid mirror configuration: {error}"))
+        })?;
+        Ok(())
+    }
+}
+
+/// The upstream the mirror reads, as it is written in the configuration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorUpstreamConfig {
+    /// The identifier of the upstream.
+    pub id: String,
+    /// The base of the upstream.
+    pub url: String,
+    /// The path prefixes that may be asked for.
+    pub scopes: Vec<String>,
+    /// Where the credential comes from, if the upstream asks for one.
+    #[serde(default)]
+    pub credential_ref: Option<String>,
+    /// The redirects that are followed.
+    #[serde(default)]
+    pub redirects: Option<MirrorRedirectsConfig>,
+    /// The byte cap of a response, if the mirror narrows it.
+    #[serde(default)]
+    pub max_bytes: Option<u64>,
+    /// Whether the upstream has to declare the checksum of what it sends.
+    #[serde(default)]
+    pub require_checksum: bool,
+}
+
+/// The redirects that the mirror follows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorRedirectsConfig {
+    /// How many redirects are followed at most.
+    #[serde(default)]
+    pub max: Option<u8>,
+    /// Whether a redirect to another origin is allowed.
+    #[serde(default)]
+    pub cross_origin: bool,
+}
+
+impl MirrorUpstreamConfig {
+    /// The upstream, already validated.
+    ///
+    /// The validation is the one of the proxy's upstream: the same shape,
+    /// the same rules and the same refusals.
+    pub fn to_upstream(
+        &self,
+    ) -> Result<hodei_catalog::UpstreamConfig, hodei_catalog::UpstreamConfigError> {
+        let value = serde_json::to_value(self)
+            .map_err(|error| hodei_catalog::UpstreamConfigError(error.to_string()))?;
+        hodei_catalog::UpstreamConfig::parse(&value)
+    }
+}
+
+/// The default validity of a synced descriptor, in seconds.
+fn the_default_mirror_ttl_secs() -> u64 {
+    hodei_catalog::mcp::mirror::DEFAULT_TTL_SECS
+}
+
+/// The default number of pages one run of the synchronization reads.
+fn the_default_mirror_max_pages() -> usize {
+    hodei_catalog::mcp::mirror::DEFAULT_MAX_PAGES
+}
+
+/// The default number of records a page brings.
+fn the_default_mirror_page_limit() -> usize {
+    hodei_catalog::mcp::mirror::DEFAULT_PAGE_LIMIT
+}
+
 /// The egress of the remote proxy: where the service may fetch from.
 ///
 /// A proxy repository names an upstream, but the repository configuration
@@ -1371,6 +1510,13 @@ pub struct AppConfig {
     /// The egress of the remote proxy.
     #[serde(default)]
     pub proxy: ProxyConfig,
+
+    /// The mirror of an upstream MCP registry (HSP-380).
+    ///
+    /// Absent: the deployment does not mirror any registry, and the
+    /// surface of the mirror says so instead of pretending that it did.
+    #[serde(default)]
+    pub mcp: McpConfig,
 
     /// The keys that sign the short-lived URLs of the provider mirror.
     #[serde(default)]
@@ -1845,6 +1991,7 @@ impl AppConfig {
         self.public_url.validate()?;
         self.signing.validate()?;
         self.trust.validate()?;
+        self.mcp.validate()?;
         Ok(())
     }
 

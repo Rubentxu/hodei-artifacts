@@ -1,0 +1,1416 @@
+//! The laboratory of the mirror of the upstream MCP registry (HSP-380).
+//!
+//! It has four pieces, and they live here and not in the file of one case
+//! because two suites use them:
+//!
+//! - a **catalog in memory**: the rows of the account, without a graph;
+//! - an **upstream in process** that speaks the dialect of la lectura del
+//!   contrato (`GET /v0.1/servers`), con paginación por cursor, con
+//!   `updated_since` y con los tres estados (`active`, `deprecated` y
+//!   `deleted`);
+//! - las **aplicaciones** que conectan el espejo con uno o con el otro:
+//!   con el espejo, sin el espejo, sin el catálogo, sin el autenticador;
+//! - la **provocación** de los casos del catálogo de fallos del espejo,
+//!   que es la parte que la comprobación de HSP-372 lee.
+//!
+//! El upstream del laboratorio es **un upstream de verdad**: escucha en un
+//! puerto de loopback y habla HTTP, de modo que la ruta del espejo se
+//! ejercita de punta a punta (la allowlist de egress, el ámbito de los
+//! caminos, el cursor opaco y la marca de agua).
+
+#![allow(dead_code)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+use async_trait::async_trait;
+use axum::Router;
+use axum::extract::{Query, State};
+use axum::routing::get;
+use hodei_artifacts_api::app_state::AppState;
+use hodei_artifacts_api::authorization::AuthorizerPort;
+use hodei_artifacts_api::composition_root::CompositionRoot;
+use hodei_artifacts_api::proxy::egress::{AllowedHost, EgressPolicy};
+use hodei_artifacts_api::proxy::fetch::{FetchLimits, ProxyFetcher};
+use hodei_artifacts_api::{AppConfig, router::build_router};
+use hodei_authz::cedar::CedarAuthorizer;
+use hodei_authz::hrn_mapper::HrnCedarMapper;
+use hodei_authz::{
+    AccountId, AuthenticationError, Credentials, PrincipalAuthenticator, PrincipalClaims,
+    PrincipalId,
+};
+use hodei_catalog::search::{SearchHit, SearchPage, SearchQuery};
+use hodei_catalog::{
+    AssetDeletion, AssetDisposition, AssetRecord, BlobReference, CatalogError, CatalogReader,
+    CatalogSearch, CatalogWriter, DigestScope, MutableTag, PackageCoordinates, PackageVersion,
+    Precondition, Publication, PublishOutcome, ReferrerRecord, RepositoryConfig,
+    RepositoryDescriptor, RepositoryFormat, RepositoryMode, TrustState,
+};
+use hodei_evidence::domain::content::ContentDigest;
+use hodei_hub::blob::FileBlobStore;
+use hodei_policies::build_schema::error::BuildSchemaError;
+use hodei_policies::build_schema::ports::SchemaStoragePort;
+use serde_json::{Value, json};
+
+/// The account of the principal of the laboratory.
+pub const ACCOUNT: &str = "acme";
+
+/// The address the deployment is published at.
+pub const PUBLIC_BASE_URL: &str = "https://artifacts.example.com";
+
+// ---------------------------------------------------------------------------
+// The catalog of the laboratory
+// ---------------------------------------------------------------------------
+
+/// What the catalog of the laboratory keeps.
+#[derive(Default)]
+pub struct CatalogState {
+    /// The repositories, by account and by key.
+    pub repositories: BTreeMap<(String, String), RepositoryDescriptor>,
+    /// The assets, by account, by repository and by path.
+    pub assets: BTreeMap<(String, String, String), AssetRecord>,
+    /// The versions, by account, by repository and by coordinates.
+    pub versions: BTreeMap<(String, String, String, String), PackageVersion>,
+    /// The references to the blobs.
+    pub references: BTreeMap<(String, String, String), BlobReference>,
+    /// The tags.
+    pub tags: BTreeMap<(String, String, String), MutableTag>,
+}
+
+/// A catalog in memory.
+#[derive(Default)]
+pub struct MemoryCatalog {
+    /// What it keeps.
+    pub state: Mutex<CatalogState>,
+}
+
+impl MemoryCatalog {
+    /// A repository of the account.
+    pub fn add_repository(&self, account: &str, repo_key: &str, format: RepositoryFormat) {
+        let now = chrono::Utc::now();
+        let descriptor = RepositoryDescriptor {
+            hrn: hodei_catalog::repository_hrn("hodei", "artifacts", "eu", account, repo_key),
+            account: account.to_string(),
+            repo_key: repo_key.to_string(),
+            format,
+            mode: RepositoryMode::Hosted,
+            config: RepositoryConfig::new(DigestScope::Global),
+            created_at: now,
+            updated_at: now,
+        };
+        self.state
+            .lock()
+            .expect("the catalog")
+            .repositories
+            .insert((account.to_string(), repo_key.to_string()), descriptor);
+    }
+
+    /// How many assets the catalog holds of a repository.
+    pub fn the_assets(&self, account: &str, repository: &str) -> Vec<AssetRecord> {
+        let guard = self.state.lock().expect("the catalog");
+        guard
+            .assets
+            .values()
+            .filter(|asset| asset.account == account && asset.repository == repository)
+            .cloned()
+            .collect()
+    }
+}
+
+#[async_trait]
+impl CatalogReader for MemoryCatalog {
+    async fn repository(
+        &self,
+        principal_account: &str,
+        repo_key: &str,
+    ) -> Result<RepositoryDescriptor, CatalogError> {
+        self.state
+            .lock()
+            .expect("the catalog")
+            .repositories
+            .get(&(principal_account.to_string(), repo_key.to_string()))
+            .cloned()
+            .ok_or_else(|| CatalogError::missing("repository", repo_key))
+    }
+
+    async fn assets_under(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        prefix: &str,
+    ) -> Result<Vec<AssetRecord>, CatalogError> {
+        let guard = self.state.lock().expect("the catalog");
+        let mut found: Vec<AssetRecord> = guard
+            .assets
+            .values()
+            .filter(|asset| {
+                asset.account == principal_account
+                    && asset.repository == repository
+                    && asset.asset_path.starts_with(prefix)
+            })
+            .cloned()
+            .collect();
+        found.sort_by(|one, other| one.asset_path.cmp(&other.asset_path));
+        Ok(found)
+    }
+
+    async fn asset(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        asset_path: &str,
+    ) -> Result<AssetRecord, CatalogError> {
+        self.state
+            .lock()
+            .expect("the catalog")
+            .assets
+            .get(&(
+                principal_account.to_string(),
+                repository.to_string(),
+                asset_path.to_string(),
+            ))
+            .cloned()
+            .ok_or_else(|| CatalogError::missing("asset", asset_path))
+    }
+
+    async fn version(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        coordinates: &PackageCoordinates,
+    ) -> Result<PackageVersion, CatalogError> {
+        self.state
+            .lock()
+            .expect("the catalog")
+            .versions
+            .get(&(
+                principal_account.to_string(),
+                repository.to_string(),
+                coordinates.package_name.clone(),
+                coordinates.package_version.clone(),
+            ))
+            .cloned()
+            .ok_or_else(|| CatalogError::missing("version", &coordinates.package_version))
+    }
+
+    async fn tag(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        tag_name: &str,
+    ) -> Result<MutableTag, CatalogError> {
+        self.state
+            .lock()
+            .expect("the catalog")
+            .tags
+            .get(&(
+                principal_account.to_string(),
+                repository.to_string(),
+                tag_name.to_string(),
+            ))
+            .cloned()
+            .ok_or_else(|| CatalogError::missing("tag", tag_name))
+    }
+
+    async fn reference(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        asset_path: &str,
+    ) -> Result<BlobReference, CatalogError> {
+        self.state
+            .lock()
+            .expect("the catalog")
+            .references
+            .get(&(
+                principal_account.to_string(),
+                repository.to_string(),
+                asset_path.to_string(),
+            ))
+            .cloned()
+            .ok_or_else(|| CatalogError::missing("reference", asset_path))
+    }
+
+    async fn tags(
+        &self,
+        principal_account: &str,
+        repository: &str,
+    ) -> Result<Vec<MutableTag>, CatalogError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("the catalog")
+            .tags
+            .values()
+            .filter(|tag| tag.account == principal_account && tag.repository == repository)
+            .cloned()
+            .collect())
+    }
+
+    async fn referrers(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        _subject: &ContentDigest,
+    ) -> Result<Vec<ReferrerRecord>, CatalogError> {
+        let guard = self.state.lock().expect("the catalog");
+        Ok(guard
+            .assets
+            .values()
+            .filter(|asset| {
+                asset.account == principal_account
+                    && asset.repository == repository
+                    && asset.subject.is_some()
+            })
+            .map(|asset| ReferrerRecord {
+                account: asset.account.clone(),
+                repository: asset.repository.clone(),
+                asset_path: asset.asset_path.clone(),
+                digest: asset.digest.clone(),
+                size_bytes: asset.size_bytes,
+                subject: asset.subject.clone().expect("a referrer has a subject"),
+            })
+            .collect())
+    }
+}
+
+#[async_trait]
+impl CatalogWriter for MemoryCatalog {
+    async fn create_repository(
+        &self,
+        principal_account: &str,
+        descriptor: RepositoryDescriptor,
+    ) -> Result<RepositoryDescriptor, CatalogError> {
+        self.state.lock().expect("the catalog").repositories.insert(
+            (principal_account.to_string(), descriptor.repo_key.clone()),
+            descriptor.clone(),
+        );
+        Ok(descriptor)
+    }
+
+    async fn update_config(
+        &self,
+        principal_account: &str,
+        repo_key: &str,
+        config: RepositoryConfig,
+    ) -> Result<RepositoryDescriptor, CatalogError> {
+        let mut guard = self.state.lock().expect("the catalog");
+        let descriptor = guard
+            .repositories
+            .get_mut(&(principal_account.to_string(), repo_key.to_string()))
+            .ok_or_else(|| CatalogError::missing("repository", repo_key))?;
+        descriptor.config = config;
+        Ok(descriptor.clone())
+    }
+
+    async fn publish(
+        &self,
+        principal_account: &str,
+        publication: Publication,
+    ) -> Result<PublishOutcome, CatalogError> {
+        let mut guard = self.state.lock().expect("the catalog");
+        let key = (
+            principal_account.to_string(),
+            publication.repository.clone(),
+            publication.asset_path.clone(),
+        );
+        let existing = guard.assets.get(&key).cloned();
+        if let Some(precondition) = &publication.precondition {
+            match precondition {
+                Precondition::Absent if existing.is_some() => {
+                    return Err(CatalogError::PreconditionFailed {
+                        kind: "asset",
+                        key: publication.asset_path.clone(),
+                        detail: "the asset is already there".to_string(),
+                    });
+                }
+                Precondition::Present(expected) => match &existing {
+                    Some(current) if expected.contains(&current.digest) => {}
+                    _ => {
+                        return Err(CatalogError::PreconditionFailed {
+                            kind: "asset",
+                            key: publication.asset_path.clone(),
+                            detail: "the digest is not the one that was there".to_string(),
+                        });
+                    }
+                },
+                _ => {}
+            }
+        }
+        if !publication.overwrite && existing.is_some() {
+            return Err(CatalogError::conflict(
+                "asset",
+                &publication.asset_path,
+                "the asset is already there",
+            ));
+        }
+        let now = chrono::Utc::now();
+        let version = PackageVersion {
+            account: principal_account.to_string(),
+            repository: publication.repository.clone(),
+            coordinates: publication.coordinates.clone(),
+            digest: publication.digest.clone(),
+            size_bytes: publication.size_bytes,
+            published_at: now,
+        };
+        let asset = AssetRecord {
+            account: principal_account.to_string(),
+            repository: publication.repository.clone(),
+            asset_path: publication.asset_path.clone(),
+            coordinates: publication.coordinates.clone(),
+            digest: publication.digest.clone(),
+            size_bytes: publication.size_bytes,
+            subject: publication.subject.clone(),
+            updated_at: now,
+        };
+        let reference = BlobReference {
+            account: principal_account.to_string(),
+            repository: publication.repository.clone(),
+            asset_path: publication.asset_path.clone(),
+            digest: publication.digest.clone(),
+            scope: DigestScope::Global,
+            size_bytes: publication.size_bytes,
+            trust_state: TrustState::Quarantined,
+            updated_at: now,
+        };
+        let created = existing.is_none();
+        guard.assets.insert(key.clone(), asset.clone());
+        guard.references.insert(key, reference.clone());
+        guard.versions.insert(
+            (
+                principal_account.to_string(),
+                publication.repository.clone(),
+                publication.coordinates.package_name.clone(),
+                publication.coordinates.package_version.clone(),
+            ),
+            version.clone(),
+        );
+        Ok(PublishOutcome {
+            version,
+            asset,
+            reference,
+            created,
+            disposition: if created {
+                AssetDisposition::Created
+            } else {
+                AssetDisposition::Replaced
+            },
+        })
+    }
+
+    async fn move_tag(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        tag_name: &str,
+        coordinates: PackageCoordinates,
+    ) -> Result<MutableTag, CatalogError> {
+        let now = chrono::Utc::now();
+        let tag = MutableTag {
+            account: principal_account.to_string(),
+            repository: repository.to_string(),
+            tag_name: tag_name.to_string(),
+            coordinates,
+            updated_at: now,
+        };
+        self.state.lock().expect("the catalog").tags.insert(
+            (
+                principal_account.to_string(),
+                repository.to_string(),
+                tag_name.to_string(),
+            ),
+            tag.clone(),
+        );
+        Ok(tag)
+    }
+
+    async fn move_asset(
+        &self,
+        _principal_account: &str,
+        _repository: &str,
+        asset_path: &str,
+        _coordinates: PackageCoordinates,
+    ) -> Result<AssetRecord, CatalogError> {
+        Err(CatalogError::missing("asset", asset_path))
+    }
+
+    async fn delete_asset(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        asset_path: &str,
+        _actor: &str,
+        _correlation_id: &str,
+    ) -> Result<AssetDeletion, CatalogError> {
+        let mut guard = self.state.lock().expect("the catalog");
+        let key = (
+            principal_account.to_string(),
+            repository.to_string(),
+            asset_path.to_string(),
+        );
+        let removed = guard.assets.remove(&key).is_some();
+        guard.references.remove(&key);
+        Ok(AssetDeletion {
+            removed,
+            released: vec![],
+            versions_removed: usize::from(removed),
+            settled: true,
+            partial: false,
+        })
+    }
+}
+
+#[async_trait]
+impl CatalogSearch for MemoryCatalog {
+    async fn repositories(
+        &self,
+        principal_account: &str,
+    ) -> Result<Vec<RepositoryDescriptor>, CatalogError> {
+        Ok(self
+            .state
+            .lock()
+            .expect("the catalog")
+            .repositories
+            .values()
+            .filter(|repository| repository.account == principal_account)
+            .cloned()
+            .collect())
+    }
+
+    async fn search(
+        &self,
+        principal_account: &str,
+        repositories: &[RepositoryDescriptor],
+        query: &SearchQuery,
+    ) -> Result<SearchPage, CatalogError> {
+        let guard = self.state.lock().expect("the catalog");
+        let mut results: Vec<SearchHit> = guard
+            .assets
+            .values()
+            .filter(|asset| asset.account == principal_account)
+            .filter(|asset| {
+                repositories
+                    .iter()
+                    .any(|repository| repository.repo_key == asset.repository)
+            })
+            .filter(|asset| {
+                query
+                    .package_name
+                    .as_ref()
+                    .is_none_or(|name| &asset.coordinates.package_name == name)
+            })
+            .filter(|asset| {
+                query
+                    .package_version
+                    .as_ref()
+                    .is_none_or(|version| &asset.coordinates.package_version == version)
+            })
+            .map(|asset| SearchHit {
+                repository: asset.repository.clone(),
+                format: RepositoryFormat::Raw,
+                asset_path: asset.asset_path.clone(),
+                package_name: asset.coordinates.package_name.clone(),
+                package_version: asset.coordinates.package_version.clone(),
+                digest: asset.digest.clone(),
+                size_bytes: asset.size_bytes,
+                trust_state: TrustState::Quarantined,
+                updated_at: asset.updated_at,
+            })
+            .collect();
+        results.sort_by(|one, other| {
+            one.repository
+                .cmp(&other.repository)
+                .then_with(|| one.package_name.cmp(&other.package_name))
+                .then_with(|| one.package_version.cmp(&other.package_version))
+        });
+        let total = results.len();
+        let limit = query.limit.max(1);
+        let page: Vec<SearchHit> = results.into_iter().skip(query.offset).take(limit).collect();
+        Ok(SearchPage {
+            total: Some(total),
+            more: false,
+            limit,
+            offset: query.offset,
+            results: page,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The upstream of the laboratory
+// ---------------------------------------------------------------------------
+
+/// A record of the upstream of the laboratory.
+#[derive(Clone, Debug)]
+pub struct UpstreamRecord {
+    /// The name of the server.
+    pub name: String,
+    /// The version of the server.
+    pub version: String,
+    /// The state the upstream declares.
+    pub status: String,
+    /// Whether the upstream marks it as the latest of its server.
+    pub is_latest: bool,
+    /// When the upstream last moved it.
+    pub updated_at: String,
+    /// The packages the descriptor declares.
+    pub packages: Value,
+}
+
+impl UpstreamRecord {
+    /// A record that is active and carries no package.
+    pub fn of(name: &str, version: &str, is_latest: bool) -> Self {
+        Self {
+            name: name.to_string(),
+            version: version.to_string(),
+            status: "active".to_string(),
+            is_latest,
+            updated_at: "2026-11-01T00:00:00Z".to_string(),
+            packages: json!([]),
+        }
+    }
+
+    /// The record with a state that is not `active`.
+    pub fn with_status(mut self, status: &str) -> Self {
+        self.status = status.to_string();
+        self
+    }
+
+    /// The record with packages.
+    pub fn with_packages(mut self, packages: Value) -> Self {
+        self.packages = packages;
+        self
+    }
+}
+
+/// The state of the upstream of the laboratory.
+#[derive(Clone)]
+struct FixtureState {
+    records: Vec<UpstreamRecord>,
+    asked: Arc<Mutex<Vec<String>>>,
+}
+
+/// The upstream of the laboratory: a server that speaks the dialect.
+///
+/// It listens on a puerto de loopback and cuenta las peticiones que
+/// recibe, para que el laboratorio pueda afirmar que el espejo no le pide
+/// al upstream lo que no tiene que pedirle.
+pub struct TheUpstream {
+    /// La base del upstream.
+    pub base: String,
+    /// El puerto en el que escucha.
+    pub port: u16,
+    /// Las peticiones que ha recibido.
+    pub asked: Arc<Mutex<Vec<String>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for TheUpstream {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// The parameters of the listing of the upstream.
+#[derive(Debug, Default, serde::Deserialize)]
+struct ListingQuery {
+    limit: Option<String>,
+    cursor: Option<String>,
+    updated_since: Option<String>,
+}
+
+/// Starts the upstream of the laboratory.
+pub async fn the_upstream(records: Vec<UpstreamRecord>) -> TheUpstream {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the port of the upstream");
+    let port = listener.local_addr().expect("the address").port();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let state = FixtureState {
+        records,
+        asked: asked.clone(),
+    };
+    let app = Router::new()
+        .route("/v0.1/servers", get(the_listing))
+        .with_state(state);
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    TheUpstream {
+        base: format!("http://127.0.0.1:{port}"),
+        port,
+        asked,
+        handle,
+    }
+}
+
+/// The listing of the upstream of the laboratory.
+///
+/// It speaks the dialect del contrato: el cursor es opaco (`nombre:version`),
+/// la página trae `metadata.nextCursor`, y el `updated_since` filtra por el
+/// momento del último movimiento.
+async fn the_listing(
+    State(state): State<FixtureState>,
+    Query(query): Query<ListingQuery>,
+) -> axum::Json<Value> {
+    state
+        .asked
+        .lock()
+        .expect("the asked")
+        .push(query.cursor.clone().unwrap_or_default());
+    let limit = query
+        .limit
+        .as_deref()
+        .and_then(|text| text.trim().parse::<usize>().ok())
+        .unwrap_or(30)
+        .clamp(1, 100);
+    let since = query
+        .updated_since
+        .as_deref()
+        .and_then(|text| chrono::DateTime::parse_from_rfc3339(text.trim()).ok())
+        .map(|moment| moment.with_timezone(&chrono::Utc));
+
+    let mut records: Vec<&UpstreamRecord> = state.records.iter().collect();
+    // The order of the upstream: by name and then by version **as text**.
+    records.sort_by(|one, other| {
+        one.name
+            .cmp(&other.name)
+            .then_with(|| one.version.cmp(&other.version))
+    });
+    if let Some(cursor) = query.cursor.as_deref() {
+        let after = cursor.split_once(':');
+        records.retain(|record| {
+            let key = (record.name.as_str(), record.version.as_str());
+            match after {
+                Some((name, version)) => key > (name, version),
+                None => true,
+            }
+        });
+    }
+    if let Some(since) = since {
+        records.retain(|record| {
+            chrono::DateTime::parse_from_rfc3339(&record.updated_at)
+                .map(|moment| moment.with_timezone(&chrono::Utc) >= since)
+                .unwrap_or(false)
+        });
+    }
+
+    let more = records.len() > limit;
+    let page: Vec<&UpstreamRecord> = records.into_iter().take(limit).collect();
+    let servers: Vec<Value> = page
+        .iter()
+        .map(|record| {
+            let mut server = json!({
+                "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+                "name": record.name,
+                "description": format!("the server {} of the manufacturer", record.name),
+                "version": record.version,
+            });
+            if let Some(packages) = record.packages.as_array()
+                && !packages.is_empty()
+            {
+                server["packages"] = Value::Array(packages.clone());
+            }
+            json!({
+                "server": server,
+                "_meta": {
+                    "io.modelcontextprotocol.registry/official": {
+                        "status": record.status,
+                        "statusChangedAt": record.updated_at,
+                        "publishedAt": record.updated_at,
+                        "updatedAt": record.updated_at,
+                        "isLatest": record.is_latest,
+                    }
+                }
+            })
+        })
+        .collect();
+    let mut metadata = json!({ "count": servers.len() });
+    if more && let Some(last) = page.last() {
+        metadata["nextCursor"] = json!(format!("{}:{}", last.name, last.version));
+    }
+    axum::Json(json!({ "servers": servers, "metadata": metadata }))
+}
+
+// ---------------------------------------------------------------------------
+// The applications of the laboratory
+// ---------------------------------------------------------------------------
+
+/// The schema storage of the laboratory.
+#[derive(Clone)]
+struct StubSchemaStorage;
+
+#[async_trait]
+impl SchemaStoragePort for StubSchemaStorage {
+    async fn save_schema(
+        &self,
+        _schema_json: String,
+        _version: Option<String>,
+    ) -> Result<String, BuildSchemaError> {
+        Ok("stub".to_string())
+    }
+
+    async fn get_latest_schema(&self) -> Result<Option<String>, BuildSchemaError> {
+        Ok(None)
+    }
+
+    async fn get_schema_by_version(
+        &self,
+        _version: &str,
+    ) -> Result<Option<String>, BuildSchemaError> {
+        Ok(None)
+    }
+
+    async fn delete_schema(&self, _schema_id: &str) -> Result<bool, BuildSchemaError> {
+        Ok(false)
+    }
+
+    async fn list_schema_versions(&self) -> Result<Vec<String>, BuildSchemaError> {
+        Ok(vec![])
+    }
+}
+
+/// The policy adapter of the laboratory.
+#[derive(Clone)]
+struct StubPolicyAdapter;
+
+#[async_trait]
+impl hodei_iam::features::create_policy::ports::CreatePolicyPort for StubPolicyAdapter {
+    async fn create(
+        &self,
+        _command: hodei_iam::features::create_policy::dto::CreatePolicyCommand,
+    ) -> Result<
+        hodei_iam::features::create_policy::dto::CreatedPolicy,
+        hodei_iam::features::create_policy::error::CreatePolicyError,
+    > {
+        Err(
+            hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
+                "stub".into(),
+            ),
+        )
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::get_policy::ports::PolicyReader for StubPolicyAdapter {
+    async fn get_by_hrn(
+        &self,
+        _hrn: &kernel::Hrn,
+    ) -> Result<
+        hodei_iam::features::get_policy::dto::PolicyView,
+        hodei_iam::features::get_policy::error::GetPolicyError,
+    > {
+        Err(hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound("stub".into()))
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::list_policies::ports::PolicyLister for StubPolicyAdapter {
+    async fn list(
+        &self,
+        _query: hodei_iam::features::list_policies::dto::ListPoliciesQuery,
+    ) -> Result<
+        hodei_iam::features::list_policies::dto::ListPoliciesResponse,
+        hodei_iam::features::list_policies::error::ListPoliciesError,
+    > {
+        Ok(
+            hodei_iam::features::list_policies::dto::ListPoliciesResponse {
+                policies: vec![],
+                total_count: 0,
+                has_next_page: false,
+                has_previous_page: false,
+            },
+        )
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::update_policy::ports::UpdatePolicyPort for StubPolicyAdapter {
+    async fn update(
+        &self,
+        _command: hodei_iam::features::update_policy::dto::UpdatePolicyCommand,
+    ) -> Result<
+        hodei_iam::features::update_policy::dto::PolicyView,
+        hodei_iam::features::update_policy::error::UpdatePolicyError,
+    > {
+        Err(
+            hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
+                "stub".into(),
+            ),
+        )
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::delete_policy::ports::DeletePolicyPort for StubPolicyAdapter {
+    async fn delete(
+        &self,
+        _policy_id: &str,
+    ) -> Result<(), hodei_iam::features::delete_policy::error::DeletePolicyError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderPort for StubPolicyAdapter {
+    async fn get_effective_policies(
+        &self,
+        _principal_hrn: &kernel::Hrn,
+    ) -> Result<
+        kernel::domain::policy::HodeiPolicySet,
+        hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderError,
+    > {
+        Ok(kernel::domain::policy::HodeiPolicySet::new(Vec::new()))
+    }
+}
+
+/// The credential verifier of the laboratory.
+///
+/// The token is the name of the person: there is no secret here, and the
+/// account comes from the token and not from a header.
+struct TestAuthenticator;
+
+#[async_trait]
+impl PrincipalAuthenticator for TestAuthenticator {
+    async fn authenticate(
+        &self,
+        credentials: &Credentials,
+    ) -> Result<PrincipalClaims, AuthenticationError> {
+        let token = match credentials {
+            Credentials::Bearer(token) => token.as_str(),
+            _ => return Err(AuthenticationError::InvalidCredentials),
+        };
+        let (account, name) = match token {
+            "alice" => (ACCOUNT, "alice"),
+            "bob" => (ACCOUNT, "bob"),
+            "carol" => ("other", "carol"),
+            _ => return Err(AuthenticationError::InvalidCredentials),
+        };
+        Ok(PrincipalClaims::new(
+            PrincipalId::new(format!("hrn:hodei:iam::{account}:User/{name}")).unwrap(),
+            AccountId::new(account).unwrap(),
+        ))
+    }
+}
+
+/// An authenticator that cannot answer.
+struct UnavailableAuthenticator;
+
+#[async_trait]
+impl PrincipalAuthenticator for UnavailableAuthenticator {
+    async fn authenticate(
+        &self,
+        _credentials: &Credentials,
+    ) -> Result<PrincipalClaims, AuthenticationError> {
+        Err(AuthenticationError::ProviderUnavailable(
+            "the verifier of the laboratory is down".to_string(),
+        ))
+    }
+}
+
+/// The policy of the laboratory.
+///
+/// Alice reaches the administrative surface and reads what su cuenta
+/// publica; Bob is an ordinary user of the account and no puede leer el
+/// espejo.
+pub fn cedar() -> Arc<dyn AuthorizerPort> {
+    cedar_of(
+        r#"permit(
+        principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+        action in [Admin::Action::"AccessAdminApi", Artifacts::Action::"CreateRepository", Artifacts::Action::"DownloadAsset"],
+        resource
+    );
+    permit(
+        principal == Iam::User::"hrn:hodei:iam::acme:User/bob",
+        action == Artifacts::Action::"DownloadAsset",
+        resource == Artifacts::Repository::"hrn:hodei:artifacts:eu:acme:repository/mcp-registry"
+    );"#,
+    )
+}
+
+/// The authorizer of a policy.
+pub fn cedar_of(policy: &str) -> Arc<dyn AuthorizerPort> {
+    Arc::new(hodei_artifacts_api::authorization::SharedAuthorizer::new(
+        Arc::new(
+            CedarAuthorizer::from_policies_unchecked(
+                policy,
+                cedar_policy::Entities::empty(),
+                Arc::new(HrnCedarMapper),
+            )
+            .expect("the authorizer of the laboratory"),
+        ),
+    ))
+}
+
+/// The application of the laboratory, con su catálogo y su almacén.
+///
+/// The mirror is **wired** to the upstream that is given, and the egress
+/// policy allows that upstream and only that one.
+pub fn the_app(
+    upstream: &TheUpstream,
+    catalog: Arc<MemoryCatalog>,
+    dir: &tempfile::TempDir,
+) -> axum::Router {
+    the_app_with(upstream, catalog, dir, cedar(), true)
+}
+
+/// The application of the laboratory, with the pieces that are given.
+pub fn the_app_with(
+    upstream: &TheUpstream,
+    catalog: Arc<MemoryCatalog>,
+    dir: &tempfile::TempDir,
+    authorizer: Arc<dyn AuthorizerPort>,
+    with_mirror: bool,
+) -> axum::Router {
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let root =
+        CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+    let mut state = AppState::from_composition_root("test".to_string(), root)
+        .with_authorization(authorizer)
+        .with_authenticator(Arc::new(TestAuthenticator))
+        .with_catalog(catalog.clone(), catalog.clone())
+        .with_catalog_search(catalog)
+        .with_content_store(store)
+        .with_public_url(
+            hodei_artifacts_api::public_url::PublicUrl::of(Some(PUBLIC_BASE_URL), &[])
+                .expect("the public address of the laboratory"),
+        );
+    if with_mirror {
+        state = state.with_mirror(Arc::new(the_plane(upstream)));
+    }
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    config.security.raw_api_enabled = true;
+    config.public_url.public_base_url = Some(PUBLIC_BASE_URL.to_string());
+    build_router(state, &config)
+}
+
+/// The application of the laboratory **without catálogo**: la superficie no
+/// puede leerlo, y lo dice con un `503`.
+pub fn the_app_without_a_catalog(upstream: &TheUpstream, dir: &tempfile::TempDir) -> axum::Router {
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let root =
+        CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+    let state = AppState::from_composition_root("test".to_string(), root)
+        .with_authorization(cedar())
+        .with_authenticator(Arc::new(TestAuthenticator))
+        .with_content_store(store)
+        .with_public_url(
+            hodei_artifacts_api::public_url::PublicUrl::of(Some(PUBLIC_BASE_URL), &[])
+                .expect("the public address of the laboratory"),
+        )
+        .with_mirror(Arc::new(the_plane(upstream)));
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    config.security.raw_api_enabled = true;
+    config.public_url.public_base_url = Some(PUBLIC_BASE_URL.to_string());
+    build_router(state, &config)
+}
+
+/// The application of the laboratory con un autenticador que no puede
+/// contestar.
+pub fn the_app_with_an_unavailable_authenticator(
+    upstream: &TheUpstream,
+    catalog: Arc<MemoryCatalog>,
+    dir: &tempfile::TempDir,
+) -> axum::Router {
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let root =
+        CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
+    let state = AppState::from_composition_root("test".to_string(), root)
+        .with_authorization(cedar())
+        .with_authenticator(Arc::new(UnavailableAuthenticator))
+        .with_catalog(catalog.clone(), catalog.clone())
+        .with_catalog_search(catalog)
+        .with_content_store(store)
+        .with_public_url(
+            hodei_artifacts_api::public_url::PublicUrl::of(Some(PUBLIC_BASE_URL), &[])
+                .expect("the public address of the laboratory"),
+        )
+        .with_mirror(Arc::new(the_plane(upstream)));
+    let mut config = AppConfig::default();
+    config.security.admin_api_enabled = true;
+    config.security.raw_api_enabled = true;
+    config.public_url.public_base_url = Some(PUBLIC_BASE_URL.to_string());
+    build_router(state, &config)
+}
+
+/// The plane of the espejo of the laboratorio.
+///
+/// The upstream is **configured**: a base, un ámbito (`v0.1/`) y nada
+/// más. The egress policy allows the host of the upstream and only that
+/// one.
+pub fn the_plane(upstream: &TheUpstream) -> hodei_artifacts_api::mirror::MirrorPlane {
+    let policy = EgressPolicy::new(vec![AllowedHost {
+        host: "127.0.0.1".to_string(),
+        port: Some(upstream.port),
+        allow_private: true,
+        allow_http: true,
+    }])
+    .expect("the egress policy of the laboratory");
+    let fetcher = ProxyFetcher::new(
+        policy,
+        FetchLimits {
+            connect_timeout: std::time::Duration::from_secs(5),
+            total_timeout: std::time::Duration::from_secs(30),
+            max_bytes: 1 << 20,
+        },
+        4,
+    );
+    let configured = hodei_catalog::UpstreamConfig::parse(&json!({
+        "id": "official",
+        "url": format!("{}/", upstream.base),
+        "scopes": ["v0.1/"],
+    }))
+    .expect("the upstream of the laboratory");
+    hodei_artifacts_api::mirror::MirrorPlane::new(
+        configured,
+        std::time::Duration::from_secs(3600),
+        10,
+        30,
+        fetcher,
+    )
+}
+
+/// A plane whose upstream **no contesta**: the puerto está cerrado.
+pub fn the_plane_of_a_dead_upstream(port: u16) -> hodei_artifacts_api::mirror::MirrorPlane {
+    let policy = EgressPolicy::new(vec![AllowedHost {
+        host: "127.0.0.1".to_string(),
+        port: Some(port),
+        allow_private: true,
+        allow_http: true,
+    }])
+    .expect("the egress policy of the laboratory");
+    let fetcher = ProxyFetcher::new(
+        policy,
+        FetchLimits {
+            connect_timeout: std::time::Duration::from_secs(1),
+            total_timeout: std::time::Duration::from_secs(5),
+            max_bytes: 1 << 20,
+        },
+        4,
+    );
+    let configured = hodei_catalog::UpstreamConfig::parse(&json!({
+        "id": "official",
+        "url": format!("http://127.0.0.1:{port}/"),
+        "scopes": ["v0.1/"],
+    }))
+    .expect("the upstream of the laboratory");
+    hodei_artifacts_api::mirror::MirrorPlane::new(
+        configured,
+        std::time::Duration::from_secs(3600),
+        10,
+        30,
+        fetcher,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The provocación de los casos de fallo
+// ---------------------------------------------------------------------------
+
+/// The status and the type of content of an answer.
+pub async fn the_answer(
+    app: axum::Router,
+    request: axum::http::Request<axum::body::Body>,
+) -> (axum::http::StatusCode, String) {
+    use tower::ServiceExt;
+    let response = app.oneshot(request).await.expect("the response");
+    let status = response.status();
+    let content_type = response
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    (status, content_type)
+}
+
+/// A request with a credential.
+pub fn request(
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> axum::http::Request<axum::body::Body> {
+    use axum::body::Body;
+    let mut builder = axum::http::Request::builder().method(method).uri(path);
+    if let Some(token) = token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    match body {
+        Some(body) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .expect("a request"),
+        None => builder.body(Body::empty()).expect("a request"),
+    }
+}
+
+/// The answer that the code really serves for a case of the catalogue of
+/// the failure modes of the mirror.
+///
+/// Cada caso se **provoca**: la petición que lo provoca va al servicio de
+/// verdad, y lo que se mira es el estado y el tipo de contenido.
+pub async fn the_mirror_answer(key: &str) -> (axum::http::StatusCode, String) {
+    use axum::http::StatusCode;
+    let upstream = the_upstream(Vec::new()).await;
+    let dir = tempfile::tempdir().expect("the directory of the laboratory");
+    let catalog = Arc::new(MemoryCatalog::default());
+    catalog.add_repository(ACCOUNT, "mcp-mirror", RepositoryFormat::Raw);
+
+    match key {
+        // -- the synchronization ------------------------------------------------
+        "mirror_sync_no_credential" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request("POST", "/api/v1/mcp/mirror/sync", None, Some("{}")),
+            )
+            .await
+        }
+        "mirror_sync_permission_denied" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request("POST", "/api/v1/mcp/mirror/sync", Some("bob"), Some("{}")),
+            )
+            .await
+        }
+        "mirror_sync_bad_request" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request(
+                    "POST",
+                    "/api/v1/mcp/mirror/sync",
+                    Some("alice"),
+                    Some("this is not a document"),
+                ),
+            )
+            .await
+        }
+        "mirror_sync_unavailable" => {
+            let app = the_app_with(&upstream, catalog, &dir, cedar(), false);
+            the_answer(
+                app,
+                request("POST", "/api/v1/mcp/mirror/sync", Some("alice"), Some("{}")),
+            )
+            .await
+        }
+        "mirror_sync_upstream_failed" => {
+            // A port that nothing listens on: the upstream cannot be read.
+            let dead = {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                    .await
+                    .expect("the port");
+                let port = listener.local_addr().expect("the address").port();
+                drop(listener);
+                port
+            };
+            let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+            let root = CompositionRoot::production(
+                Arc::new(StubSchemaStorage),
+                Arc::new(StubPolicyAdapter),
+            );
+            let state = AppState::from_composition_root("test".to_string(), root)
+                .with_authorization(cedar())
+                .with_authenticator(Arc::new(TestAuthenticator))
+                .with_catalog(catalog.clone(), catalog.clone())
+                .with_catalog_search(catalog)
+                .with_content_store(store)
+                .with_public_url(
+                    hodei_artifacts_api::public_url::PublicUrl::of(Some(PUBLIC_BASE_URL), &[])
+                        .expect("the public address of the laboratory"),
+                )
+                .with_mirror(Arc::new(the_plane_of_a_dead_upstream(dead)));
+            let mut config = AppConfig::default();
+            config.security.admin_api_enabled = true;
+            config.public_url.public_base_url = Some(PUBLIC_BASE_URL.to_string());
+            let app = build_router(state, &config);
+            the_answer(
+                app,
+                request("POST", "/api/v1/mcp/mirror/sync", Some("alice"), Some("{}")),
+            )
+            .await
+        }
+        // -- the synchronization ---
+        // -- the revision ------------------------------------------------------
+        "mirror_review_no_credential" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    "/api/v1/mcp/mirror/descriptors/acme%2Fweather/versions/1.0.0",
+                    None,
+                    Some(r#"{"decision":"approve"}"#),
+                ),
+            )
+            .await
+        }
+        "mirror_review_permission_denied" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    "/api/v1/mcp/mirror/descriptors/acme%2Fweather/versions/1.0.0",
+                    Some("bob"),
+                    Some(r#"{"decision":"approve"}"#),
+                ),
+            )
+            .await
+        }
+        "mirror_review_bad_request" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    "/api/v1/mcp/mirror/descriptors/not%20a%20name/versions/1.0.0",
+                    Some("alice"),
+                    Some(r#"{"decision":"approve"}"#),
+                ),
+            )
+            .await
+        }
+        "mirror_review_not_found" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    "/api/v1/mcp/mirror/descriptors/acme%2Fweather/versions/1.0.0",
+                    Some("alice"),
+                    Some(r#"{"decision":"approve"}"#),
+                ),
+            )
+            .await
+        }
+        "mirror_review_unavailable" => {
+            let app = the_app_without_a_catalog(&upstream, &dir);
+            the_answer(
+                app,
+                request(
+                    "PUT",
+                    "/api/v1/mcp/mirror/descriptors/acme%2Fweather/versions/1.0.0",
+                    Some("alice"),
+                    Some(r#"{"decision":"approve"}"#),
+                ),
+            )
+            .await
+        }
+        // -- the revision ---
+        // -- the listing -------------------------------------------------------
+        "mirror_list_no_credential" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request("GET", "/api/v1/mcp/mirror/servers", None, None),
+            )
+            .await
+        }
+        "mirror_list_permission_denied" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request("GET", "/api/v1/mcp/mirror/servers", Some("bob"), None),
+            )
+            .await
+        }
+        "mirror_list_bad_query" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/mirror/servers?limit=0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "mirror_list_unavailable" => {
+            let app = the_app_without_a_catalog(&upstream, &dir);
+            the_answer(
+                app,
+                request("GET", "/api/v1/mcp/mirror/servers", Some("alice"), None),
+            )
+            .await
+        }
+        // -- the listing ---
+        // -- the detail --------------------------------------------------------
+        "mirror_version_no_credential" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/mirror/servers/acme%2Fweather/versions/1.0.0",
+                    None,
+                    None,
+                ),
+            )
+            .await
+        }
+        "mirror_version_permission_denied" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/mirror/servers/acme%2Fweather/versions/1.0.0",
+                    Some("bob"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "mirror_version_bad_name" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/mirror/servers/not%20a%20name/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "mirror_version_not_found" => {
+            let app = the_app(&upstream, catalog, &dir);
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/mirror/servers/acme%2Fweather/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        "mirror_version_unavailable" => {
+            let app = the_app_without_a_catalog(&upstream, &dir);
+            the_answer(
+                app,
+                request(
+                    "GET",
+                    "/api/v1/mcp/mirror/servers/acme%2Fweather/versions/1.0.0",
+                    Some("alice"),
+                    None,
+                ),
+            )
+            .await
+        }
+        // -- the detail ---
+        other => {
+            let _ = StatusCode::OK;
+            panic!("the failure mode {other} is not provoked by this laboratory")
+        }
+    }
+}

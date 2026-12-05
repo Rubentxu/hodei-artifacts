@@ -5087,6 +5087,13 @@ async fn the_served_answer(key: &str) -> (StatusCode, String) {
             )
             .await
         }
+        // The mirror of the upstream MCP registry (HSP-380) has its own
+        // laboratory, in the shared support: the upstream in process, the
+        // catalog in memory and the applications that wire the mirror with
+        // one or the other.
+        other if other.starts_with("mirror_") => {
+            support::mcp_mirror_lab::the_mirror_answer(other).await
+        }
         other => panic!("the failure mode {other} is not provoked by this check"),
     }
 }

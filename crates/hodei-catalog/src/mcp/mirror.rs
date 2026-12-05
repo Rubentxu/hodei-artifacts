@@ -501,6 +501,12 @@ pub struct UpstreamEntry {
     pub status_message: Option<String>,
     /// When the upstream published it, if it says so.
     pub published_at: Option<DateTime<Utc>>,
+    /// When the upstream last moved it, if it says so.
+    ///
+    /// It is the moment the watermark of the synchronization follows: the
+    /// upstream filters with `updated_since`, and the filter is on the
+    /// movement, not on the publication.
+    pub updated_at: Option<DateTime<Utc>>,
     /// Whether the upstream marks it as the latest of its server.
     pub is_latest: bool,
 }
@@ -611,6 +617,11 @@ pub fn the_entry(item: &Value) -> Result<UpstreamEntry, EntryError> {
         .and_then(Value::as_str)
         .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
         .map(|moment| moment.with_timezone(&Utc));
+    let updated_at = meta
+        .get("updatedAt")
+        .and_then(Value::as_str)
+        .and_then(|text| DateTime::parse_from_rfc3339(text).ok())
+        .map(|moment| moment.with_timezone(&Utc));
     let is_latest = meta
         .get("isLatest")
         .and_then(Value::as_bool)
@@ -622,6 +633,7 @@ pub fn the_entry(item: &Value) -> Result<UpstreamEntry, EntryError> {
         status,
         status_message,
         published_at,
+        updated_at,
         is_latest,
     })
 }

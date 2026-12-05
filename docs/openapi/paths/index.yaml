@@ -62,3 +62,10 @@
 # camino: la publicación de un descriptor (PUT) y la lectura que dice
 # dónde están de verdad los paquetes que el descriptor apunta (GET).
 /api/v1/mcp/servers/{name}/versions/{version}: { $ref: './mcp-admin.yaml#/mcpServerVersion' }
+
+# El espejo del registro oficial de MCP (HSP-380): la sincronizacion y la
+# revision son administrativas, y la lectura del espejo es privada.
+/api/v1/mcp/mirror/sync: { $ref: './mcp-admin.yaml#/mcpMirrorSync' }
+/api/v1/mcp/mirror/descriptors/{name}/versions/{version}: { $ref: './mcp-admin.yaml#/mcpMirrorDescriptor' }
+/api/v1/mcp/mirror/servers: { $ref: './mcp.yaml#/mcpMirrorServers' }
+/api/v1/mcp/mirror/servers/{name}/versions/{version}: { $ref: './mcp.yaml#/mcpMirrorServerVersion' }

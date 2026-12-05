@@ -1,0 +1,1128 @@
+//! The mirror of the upstream MCP registry (HSP-380): the synchronization
+//! and the reading of what it synchronized.
+//!
+//! The surface is **two** surfaces and they answer different questions.
+//!
+//! - The **synchronization** is administrative: `POST
+//!   /api/v1/mcp/mirror/sync` is behind the administrative gate, and it is
+//!   the only thing that writes in the upstream's direction. It is
+//!   paginated, idempotent and resumable, and it writes what the
+//!   manufacturer published **verbatim**, with its provenance and a
+//!   revision that starts **pending**.
+//! - The **reading** is private: the listing answers only what is
+//!   **approved**, and only what the upstream has not retired. It speaks
+//!   the dialect of Hodei, not the dialect of the contract, because a
+//!   mirror is not a registry: it says where every descriptor came from,
+//!   who approved it, and what this deployment can do with its packages.
+//!
+//! # What it does not do
+//!
+//! It does not proxy a session of an MCP server, it does not download a
+//! remote because a descriptor names one, and it does not execute any
+//! instruction that comes with a descriptor. The destination of the
+//! synchronization is the **configured** upstream, and the addresses of a
+//! descriptor never decide where the service goes.
+
+use std::sync::Arc;
+
+use axum::{
+    Extension, Json,
+    body::Body,
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
+    http::HeaderMap,
+};
+use hodei_authz::VerifiedContext;
+use hodei_catalog::{
+    CatalogError, CatalogReader, CatalogWriter, PackageCoordinates, Publication, RepositoryConfig,
+    RepositoryDescriptor, RepositoryFormat, RepositoryMode, mcp,
+    mcp::mirror::{
+        self, Approval, MirrorRecord, MirrorState, PackageLink, PackageState, Provenance,
+        SyncReport, UpstreamStatus,
+    },
+};
+use hodei_evidence::domain::content::ContentDigest;
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::app_state::AppState;
+use crate::audit::AuditResult;
+use crate::handlers::mcp::{Failure, the_resolution};
+use crate::handlers::{correlation_id, record_audit, the_context};
+use crate::mirror::MirrorPlane as Plane;
+
+/// The maximum size of the body of a synchronization request.
+const MAX_REQUEST_BYTES: usize = 8 * 1024;
+
+/// The region of the repositories of the deployment.
+const DEFAULT_REGION: &str = "eu";
+
+// ---------------------------------------------------------------------------
+// The catalogue of the failure modes
+// ---------------------------------------------------------------------------
+
+// ---------------------------------------------------------------------------
+// The parameters
+// ---------------------------------------------------------------------------
+
+/// The parameters of a run of the synchronization.
+#[derive(Debug, Default, Deserialize)]
+pub struct SyncParameters {
+    /// The maximum number of pages the run reads.
+    max_pages: Option<usize>,
+    /// The number of records a page brings.
+    limit: Option<usize>,
+}
+
+/// The parameters of the listing of the mirror.
+#[derive(Debug, Default, Deserialize)]
+pub struct MirrorParameters {
+    /// How many descriptors the page brings.
+    limit: Option<String>,
+}
+
+/// The decision of a revision.
+#[derive(Debug, Deserialize)]
+pub struct ReviewRequest {
+    /// The decision: `approve` or `revoke`.
+    decision: String,
+    /// Why, if the reviewer says so.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// The synchronization
+// ---------------------------------------------------------------------------
+
+/// `POST /api/v1/mcp/mirror/sync`
+///
+/// One run of the synchronization: it reads the upstream **page by page**,
+/// it stops at its limit, and it leaves behind the cursor and the
+/// watermark that the next run continues from.
+///
+/// The run is **idempotent**: a page that is read twice writes nothing the
+/// second time. It is **resumable**: a run that stops at the limit keeps the
+/// cursor of the upstream and the watermark, and the next run asks the
+/// upstream exactly the same thing.
+pub async fn sync(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    headers: HeaderMap,
+    request: axum::extract::Request<Body>,
+) -> Result<Json<Value>, Failure> {
+    let correlation = correlation_id(&headers, &state.identity);
+    let account = context.account().as_str().to_string();
+    let actor = context.principal().subject().as_str().to_string();
+
+    let parameters = the_parameters(request).await?;
+    let Some(plane) = state.mirror.as_ref() else {
+        return Err(Failure::unavailable(
+            "the mirror is not configured in this deployment",
+        ));
+    };
+    let max_pages = match parameters.max_pages {
+        None => plane.max_pages,
+        Some(pages) if pages == 0 || pages > plane.max_pages => {
+            return Err(Failure::bad_request(format!(
+                "the number of pages must be between 1 and {}",
+                plane.max_pages
+            )));
+        }
+        Some(pages) => pages,
+    };
+    let limit = match parameters.limit {
+        None => plane.page_limit,
+        Some(limit) if limit == 0 || limit > mirror::MAX_PAGE_LIMIT => {
+            return Err(Failure::bad_request(format!(
+                "the number of records must be between 1 and {}",
+                mirror::MAX_PAGE_LIMIT
+            )));
+        }
+        Some(limit) => limit,
+    };
+
+    let (report, pending) = match synchronize(&state, &context, plane, max_pages, limit).await {
+        Ok(report) => report,
+        Err(failure) => {
+            record_audit(
+                &state,
+                &actor,
+                &account,
+                "mcp.mirror.sync",
+                &plane.upstream.id,
+                AuditResult::Denied,
+                &correlation,
+            );
+            return Err(failure);
+        }
+    };
+
+    record_audit(
+        &state,
+        &actor,
+        &account,
+        "mcp.mirror.sync",
+        &plane.upstream.id,
+        AuditResult::Allowed,
+        &correlation,
+    );
+
+    Ok(Json(json!({
+        "upstream": plane.upstream.id,
+        "report": report,
+        "pending": pending,
+    })))
+}
+
+/// The body of a synchronization request, as it arrives.
+///
+/// The body may be **absent**: the run then takes the limits of the
+/// configuration. A body that is there and is not a document is a `400`.
+async fn the_parameters(request: axum::extract::Request<Body>) -> Result<SyncParameters, Failure> {
+    let bytes = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES)
+        .await
+        .map_err(|_| Failure::bad_request("the body could not be read"))?;
+    if bytes.is_empty() {
+        return Ok(SyncParameters::default());
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| Failure::bad_request("the body is not a JSON document"))
+}
+
+/// The engine of the synchronization.
+async fn synchronize(
+    state: &AppState,
+    context: &VerifiedContext,
+    plane: &Plane,
+    max_pages: usize,
+    limit: usize,
+) -> Result<(SyncReport, Vec<String>), Failure> {
+    let (reader, _) = the_catalog(state)?;
+    let account = context.account().as_str();
+    let repository = the_mirror_repository(state, context).await?;
+    let mut mirror_state = the_state(state, reader.as_ref(), account, &plane.upstream.id).await?;
+
+    let resumed_from = mirror_state.cursor.clone();
+    let asked_since = mirror_state.updated_since;
+    let mut cursor = mirror_state.cursor.clone();
+    let mut run_watermark = mirror_state.updated_since;
+    let mut pending: Vec<String> = Vec::new();
+    let mut report = SyncReport {
+        upstream_id: plane.upstream.id.clone(),
+        pages: 0,
+        records: 0,
+        created: 0,
+        unchanged: 0,
+        retired: 0,
+        refused: 0,
+        conflicts: 0,
+        completed: false,
+        resumed_from: resumed_from.clone(),
+        next_cursor: None,
+        updated_since: asked_since,
+        watermark: None,
+    };
+
+    for _ in 0..max_pages {
+        let url = plane
+            .the_listing(cursor.as_deref(), asked_since, limit)
+            .map_err(|_| {
+                Failure::unavailable(
+                    "the path of the listing is outside the scopes of the configured upstream",
+                )
+            })?;
+        let answer = the_page_of(plane, url).await?;
+        let (page, refused) = mirror::the_page(&answer).map_err(|_| {
+            Failure::bad_gateway("the answer of the upstream is not a listing of the contract")
+        })?;
+        report.pages += 1;
+        report.records += page.entries.len();
+        report.refused += refused;
+
+        for entry in &page.entries {
+            let (outcome, waiting) = the_entry(state, context, &repository, entry, plane).await?;
+            match outcome {
+                Outcome::Created => report.created += 1,
+                Outcome::Unchanged => report.unchanged += 1,
+                Outcome::Retired => report.retired += 1,
+                Outcome::Conflict => report.conflicts += 1,
+            }
+            if let Some(waiting) = waiting {
+                pending.push(waiting);
+            }
+        }
+
+        let seen = page
+            .entries
+            .iter()
+            .map(|entry| entry.updated_at.or(entry.published_at));
+        if let Some(candidate) = mirror::the_watermark(None, seen)
+            && run_watermark.is_none_or(|current| candidate > current)
+        {
+            run_watermark = Some(candidate);
+        }
+
+        match page.next_cursor.clone() {
+            Some(next) => {
+                cursor = Some(next);
+            }
+            None => {
+                report.completed = true;
+                cursor = None;
+                break;
+            }
+        }
+    }
+
+    // The watermark only moves when the run **completed**: a run that stops
+    // at its limit keeps the filter of the next run, and the upstream's
+    // `updated_since` is what makes a retirement visible instead of lost.
+    let committed = if report.completed {
+        run_watermark
+    } else {
+        mirror_state.updated_since
+    };
+    report.next_cursor = cursor.clone();
+    report.watermark = committed;
+
+    mirror_state.cursor = cursor;
+    mirror_state.updated_since = committed;
+    mirror_state.last_run_at = Some(state.identity.now());
+    mirror_state.last_report = Some(report.clone());
+    write_the_state(state, &repository, &mirror_state).await?;
+
+    Ok((report, pending))
+}
+
+/// The outcome of one record of the synchronization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// The copy was written.
+    Created,
+    /// The copy was there and nothing changed.
+    Unchanged,
+    /// The upstream declared the descriptor retired.
+    Retired,
+    /// The manufacturer changed a document that is already there.
+    Conflict,
+}
+
+/// The synchronization of one record of the upstream.
+async fn the_entry(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    entry: &mirror::UpstreamEntry,
+    plane: &Plane,
+) -> Result<(Outcome, Option<String>), Failure> {
+    let account = context.account().as_str();
+    let parsed = mcp::ServerName::parse(&entry.name).map_err(|error| {
+        Failure::bad_request(format!("the name of the server is not valid: {error}"))
+    })?;
+
+    // The document of the manufacturer, **verbatim**: the canonical bytes
+    // are the bytes that are stored, and their digest is the digest of the
+    // manufacturer.
+    let canonical = mcp::canonical_bytes(&entry.document);
+    let digest = ContentDigest::of_bytes(&canonical);
+    let document_path = mirror::document_path(parsed.namespace(), parsed.name(), &entry.version);
+
+    let (reader, writer) = the_catalog(state)?;
+    let stored = reader
+        .asset(account, &repository.repo_key, &document_path)
+        .await
+        .ok();
+    let verdict = mirror::the_verdict(
+        stored.as_ref().map(|asset| asset.digest.value.as_str()),
+        digest.value.as_str(),
+    );
+    if verdict == mirror::Verdict::Conflict {
+        // The manufacturer does not rewrite what it published, and neither
+        // does the mirror.
+        return Ok((Outcome::Conflict, None));
+    }
+    if verdict == mirror::Verdict::Create {
+        write_the_content(state, account, &canonical, digest.clone()).await?;
+        let publication = Publication {
+            repository: repository.repo_key.clone(),
+            asset_path: document_path,
+            coordinates: PackageCoordinates {
+                package_name: entry.name.clone(),
+                package_version: entry.version.clone(),
+            },
+            digest: digest.clone(),
+            size_bytes: canonical.len() as u64,
+            tags: Vec::new(),
+            actor: context.principal().subject().as_str().to_string(),
+            correlation_id: String::new(),
+            overwrite: false,
+            precondition: None,
+            subject: None,
+        };
+        writer
+            .publish(account, publication)
+            .await
+            .map_err(|error| the_catalog_error(&error))?;
+    }
+
+    // The record: the provenance, the revision and the state of the
+    // packages. The revision of the record that is already there is kept:
+    // the synchronization does not approve anything.
+    let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &entry.version);
+    let stored_record = the_record(state, reader.as_ref(), account, &record_path).await?;
+    let approval = stored_record
+        .as_ref()
+        .map(|record| record.approval.clone())
+        .unwrap_or_default();
+    let packages = the_packages(state, context, &entry.document).await;
+    let now = state.identity.now();
+    let record = MirrorRecord {
+        name: entry.name.clone(),
+        version: entry.version.clone(),
+        provenance: Provenance {
+            upstream_id: plane.upstream.id.clone(),
+            upstream_base: plane.upstream.base.to_string(),
+            status: entry.status,
+            status_message: entry.status_message.clone(),
+            published_at: entry.published_at,
+            is_latest: entry.is_latest,
+            retrieved_at: now,
+            document_digest: digest.value.clone(),
+        },
+        approval,
+        packages,
+        valid_until: Some(now + chrono::Duration::from_std(plane.ttl).unwrap_or_default()),
+    };
+
+    let changed = match &stored_record {
+        None => true,
+        Some(stored) => !the_same_substance(stored, &record) || !stored.is_fresh(now),
+    };
+    if changed {
+        write_the_record(state, &repository, &record).await?;
+    }
+
+    let outcome = match entry.status {
+        UpstreamStatus::Deleted => Outcome::Retired,
+        _ if verdict == mirror::Verdict::Create => Outcome::Created,
+        _ if changed => Outcome::Created,
+        _ => Outcome::Unchanged,
+    };
+    // The worklist of the reviewer: a descriptor that nobody approved yet
+    // is not in the private listing, and the reviewer needs to know that
+    // it is there.
+    let waiting = match &record.approval {
+        Approval::Pending => Some(format!("{}:{}", entry.name, entry.version)),
+        _ => None,
+    };
+    Ok((outcome, waiting))
+}
+
+/// Whether two records say the same thing, apart from when they were read.
+///
+/// The retrieval moment and the validity move with every run, and they are
+/// not what the record **says**: what it says is the provenance of the
+/// manufacturer, the revision and the state of the packages.
+fn the_same_substance(one: &MirrorRecord, other: &MirrorRecord) -> bool {
+    one.name == other.name
+        && one.version == other.version
+        && one.approval == other.approval
+        && one.packages == other.packages
+        && one.provenance.upstream_id == other.provenance.upstream_id
+        && one.provenance.document_digest == other.provenance.document_digest
+        && one.provenance.status == other.provenance.status
+        && one.provenance.status_message == other.provenance.status_message
+        && one.provenance.published_at == other.provenance.published_at
+        && one.provenance.is_latest == other.provenance.is_latest
+}
+
+/// The packages of a mirrored descriptor, and what this deployment can do
+/// with them.
+///
+/// The resolution is the one of the registry: a package that this
+/// deployment hosts is **hosted**, with its repository and its digest; a
+/// package that lives elsewhere is a **reference**, and this deployment
+/// either has a mirror of that ecosystem or it has not.
+async fn the_packages(
+    state: &AppState,
+    context: &VerifiedContext,
+    document: &Value,
+) -> Vec<PackageLink> {
+    let Some(descriptor) = mcp::Descriptor::of(document) else {
+        return Vec::new();
+    };
+    let resolution = the_resolution(state, context, &descriptor).await.ok();
+    let repositories = the_repositories(state, context).await;
+    let offline = state.mirror.as_ref().is_none_or(|plane| plane.is_offline());
+    descriptor
+        .packages
+        .iter()
+        .enumerate()
+        .map(|(index, package)| {
+            let verdict = resolution
+                .as_ref()
+                .and_then(|resolution| resolution.packages.get(index).map(|entry| entry.clone()));
+            let state = match verdict {
+                Some(verdict) => match &verdict.hosting {
+                    mcp::Hosting::Hosted { repository, digest } => PackageState::Hosted {
+                        repository: repository.clone(),
+                        digest: digest.clone(),
+                    },
+                    mcp::Hosting::External => the_mirrorable(package, repositories.as_slice()),
+                },
+                None => PackageState::NotVendored,
+            };
+            // A deployment that cannot reach the upstream does not promise
+            // the bytes: the descriptor is there and the package is not.
+            let state = match state {
+                PackageState::Mirrorable { .. } if offline => PackageState::NotReadyOffline,
+                other => other,
+            };
+            PackageLink {
+                registry_type: package.registry_type.clone(),
+                identifier: package.identifier.clone(),
+                version: package.version.clone(),
+                file_sha256: package.file_sha256.clone(),
+                registry_base_url: package.registry_base_url.clone(),
+                state,
+            }
+        })
+        .collect()
+}
+
+/// The mirror of this deployment for the ecosystem of a package, if it has
+/// one.
+fn the_mirrorable(package: &mcp::Package, repositories: &[RepositoryDescriptor]) -> PackageState {
+    let Some(format) = mcp::the_format_of(&package.registry_type) else {
+        return PackageState::NotVendored;
+    };
+    let Some(repository) = repositories
+        .iter()
+        .find(|repository| repository.format == format && repository.mode == RepositoryMode::Proxy)
+    else {
+        return PackageState::NotVendored;
+    };
+    PackageState::Mirrorable {
+        repository: repository.repo_key.clone(),
+        format: format.as_str().to_string(),
+        path: the_path_in_the_mirror(package, format),
+    }
+}
+
+/// The path of a package in the mirror of the deployment, when it can be
+/// computed without asking anybody.
+///
+/// The npm surface serves the tarball of a package at a path that its own
+/// grammar knows, and the OCI surface serves the manifest of an image at
+/// another one. The others (PyPI names its files with the index of the
+/// project, and a raw bundle is an address) do not have a path that can be
+/// computed here, and the mirror says so instead of inventing one.
+fn the_path_in_the_mirror(package: &mcp::Package, format: RepositoryFormat) -> Option<String> {
+    match format {
+        RepositoryFormat::Npm => {
+            let name = hodei_catalog::npm::PackageName::parse(&package.identifier, false).ok()?;
+            let version = package.version.as_deref()?;
+            Some(name.tarball_path(version))
+        }
+        RepositoryFormat::Oci => {
+            let version = package.version.as_deref()?;
+            Some(format!("manifests/{version}"))
+        }
+        _ => None,
+    }
+}
+
+/// The repositories of the account.
+async fn the_repositories(
+    state: &AppState,
+    context: &VerifiedContext,
+) -> Vec<RepositoryDescriptor> {
+    let Some(search) = state.catalog_search.as_ref() else {
+        return Vec::new();
+    };
+    search
+        .repositories(context.account().as_str())
+        .await
+        .unwrap_or_default()
+}
+
+/// The page of the upstream, read through the egress client.
+async fn the_page_of(plane: &Plane, url: url::Url) -> Result<Value, Failure> {
+    let mut opened = match plane
+        .fetcher
+        .open_conditional_at(&plane.upstream, url, Some("application/json"), None)
+        .await
+    {
+        Ok(crate::proxy::fetch::Fetched::Content(opened)) => *opened,
+        Ok(crate::proxy::fetch::Fetched::NotModified(_)) => {
+            return Err(Failure::bad_gateway(
+                "the upstream answered that it did not change, and no validator was sent",
+            ));
+        }
+        Ok(crate::proxy::fetch::Fetched::Unauthorized { .. }) => {
+            return Err(Failure::bad_gateway(
+                "the upstream asks for a credential that the deployment cannot give",
+            ));
+        }
+        Err(error) => {
+            return Err(Failure::bad_gateway(format!(
+                "the upstream could not be read: {error}"
+            )));
+        }
+    };
+    let budget = plane.upstream.max_bytes.unwrap_or(u64::MAX);
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = opened.chunk().await.map_err(|error| {
+        Failure::bad_gateway(format!("the answer of the upstream was cut short: {error}"))
+    })? {
+        if bytes.len() as u64 + chunk.len() as u64 > budget {
+            return Err(Failure::bad_gateway(
+                "the answer of the upstream is larger than the mirror admits",
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes)
+        .map_err(|_| Failure::bad_gateway("the answer of the upstream is not a JSON document"))
+}
+
+// ---------------------------------------------------------------------------
+// The revision
+// ---------------------------------------------------------------------------
+
+/// `PUT /api/v1/mcp/mirror/descriptors/{name}/versions/{version}`
+///
+/// The revision of a mirrored descriptor: somebody approves it, or revokes
+/// the approval.
+///
+/// The synchronization does **not** approve anything: a descriptor that
+/// has just been read is **pending**, and the private listing does not show
+/// it until somebody approves it.
+pub async fn review(
+    State(state): State<AppState>,
+    Extension(context): Extension<VerifiedContext>,
+    path: Result<Path<(String, String)>, PathRejection>,
+    headers: HeaderMap,
+    request: axum::extract::Request<Body>,
+) -> Result<Json<Value>, Failure> {
+    let Path((name, version)) = path.map_err(|rejection| the_malformed("path", rejection))?;
+    let correlation = correlation_id(&headers, &state.identity);
+    let account = context.account().as_str().to_string();
+    let actor = context.principal().subject().as_str().to_string();
+
+    let parsed = mcp::ServerName::parse(&name).map_err(|error| {
+        Failure::bad_request(format!("the name of the server is not valid: {error}"))
+    })?;
+    if !mcp::version_is_sane(&version) {
+        return Err(Failure::bad_request(
+            "the version of the path is not a version and not a range",
+        ));
+    }
+    let (decision, reason) = the_decision(request).await?;
+    let (reader, _) = the_catalog(&state)?;
+    let Some(repository) = the_mirror_repository_of(&state, &context).await? else {
+        return Err(Failure::not_found("there is no such mirrored descriptor"));
+    };
+    let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &version);
+    let Some(mut record) = the_record(&state, reader.as_ref(), &account, &record_path).await?
+    else {
+        return Err(Failure::not_found("there is no such mirrored descriptor"));
+    };
+    let now = state.identity.now();
+    match decision {
+        Decision::Approve => record.approval.approve(&actor, now),
+        Decision::Revoke => record.approval.revoke(&actor, now, reason.as_deref()),
+    }
+    write_the_record(&state, &repository, &record).await?;
+    record_audit(
+        &state,
+        &actor,
+        &account,
+        "mcp.mirror.review",
+        record.name.as_str(),
+        AuditResult::Allowed,
+        &correlation,
+    );
+    Ok(Json(json!({ "record": the_record_view(&record, now) })))
+}
+
+/// The decision of a revision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Decision {
+    Approve,
+    Revoke,
+}
+
+/// The decision of a revision, as it arrives.
+async fn the_decision(
+    request: axum::extract::Request<Body>,
+) -> Result<(Decision, Option<String>), Failure> {
+    let bytes = axum::body::to_bytes(request.into_body(), MAX_REQUEST_BYTES)
+        .await
+        .map_err(|_| Failure::bad_request("the body could not be read"))?;
+    let parsed: ReviewRequest = serde_json::from_slice(&bytes)
+        .map_err(|_| Failure::bad_request("the body is not a document of a revision"))?;
+    let reason = parsed.reason.filter(|reason| !reason.trim().is_empty());
+    match parsed.decision.as_str() {
+        "approve" => Ok((Decision::Approve, reason)),
+        "revoke" => Ok((Decision::Revoke, reason)),
+        other => Err(Failure::bad_request(format!(
+            "the decision {other:?} is not one of the two of the revision"
+        ))),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The reading
+// ---------------------------------------------------------------------------
+
+/// `GET /api/v1/mcp/mirror/servers`
+///
+/// The listing of the mirrored descriptors of the account.
+///
+/// It applies the **approval**: a descriptor that nobody approved is not in
+/// it, and a descriptor that the upstream retired is not in it either.
+pub async fn list_servers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    query: Result<Query<MirrorParameters>, QueryRejection>,
+) -> Result<Json<Value>, Failure> {
+    let Query(parameters) = query.map_err(|rejection| the_malformed("query", rejection))?;
+    let context = authenticate(&state, &headers).await?;
+    let limit = the_limit(parameters.limit.as_deref())?;
+    let Some(repository) = the_mirror_repository_of(&state, &context).await? else {
+        return Ok(Json(json!({ "servers": [], "metadata": { "count": 0 } })));
+    };
+    the_permission(&state, &context, &repository)?;
+    let records = the_records(&state, &context, &repository).await?;
+    let now = state.identity.now();
+    let mut servers = Vec::new();
+    for record in records {
+        if !record.is_servable(now) {
+            continue;
+        }
+        servers.push(the_record_view(&record, now));
+        if servers.len() >= limit {
+            break;
+        }
+    }
+    Ok(Json(json!({
+        "servers": servers,
+        "metadata": { "count": servers.len() },
+    })))
+}
+
+/// `GET /api/v1/mcp/mirror/servers/{name}/versions/{version}`
+///
+/// One mirrored descriptor: the document of the manufacturer, its
+/// provenance, its revision and the state of its packages.
+pub async fn get_server_version(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    path: Result<Path<(String, String)>, PathRejection>,
+) -> Result<Json<Value>, Failure> {
+    let Path((name, version)) = path.map_err(|rejection| the_malformed("path", rejection))?;
+    let context = authenticate(&state, &headers).await?;
+    let parsed = mcp::ServerName::parse(&name).map_err(|error| {
+        Failure::bad_request(format!("the name of the server is not valid: {error}"))
+    })?;
+    let Some(repository) = the_mirror_repository_of(&state, &context).await? else {
+        return Err(Failure::not_found("there is no such mirrored descriptor"));
+    };
+    the_permission(&state, &context, &repository)?;
+    let (reader, _) = the_catalog(&state)?;
+    let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &version);
+    let Some(record) = the_record(
+        &state,
+        reader.as_ref(),
+        context.account().as_str(),
+        &record_path,
+    )
+    .await?
+    else {
+        return Err(Failure::not_found("there is no such mirrored descriptor"));
+    };
+    let now = state.identity.now();
+    if !record.is_servable(now) {
+        return Err(Failure::not_found("there is no such mirrored descriptor"));
+    }
+    let document = the_document(&state, &record.provenance.document_digest).await?;
+    Ok(Json(json!({
+        "server": document,
+        "record": the_record_view(&record, now),
+    })))
+}
+
+/// The view of a record, as the surface serves it.
+fn the_record_view(record: &MirrorRecord, now: chrono::DateTime<chrono::Utc>) -> Value {
+    json!({
+        "name": record.name,
+        "version": record.version,
+        "provenance": {
+            "upstream_id": record.provenance.upstream_id,
+            "upstream_base": record.provenance.upstream_base,
+            "status": record.provenance.status.as_str(),
+            "status_message": record.provenance.status_message,
+            "published_at": record.provenance.published_at.map(|moment| moment.to_rfc3339()),
+            "is_latest": record.provenance.is_latest,
+            "retrieved_at": record.provenance.retrieved_at.to_rfc3339(),
+            "document_digest": record.provenance.document_digest,
+        },
+        "approval": record.approval,
+        "packages": record.packages,
+        "valid_until": record.valid_until.map(|moment| moment.to_rfc3339()),
+        "fresh": record.is_fresh(now),
+    })
+}
+
+/// The number of descriptors a page brings.
+fn the_limit(text: Option<&str>) -> Result<usize, Failure> {
+    match text {
+        None => Ok(mirror::DEFAULT_PAGE_LIMIT),
+        Some(text) => {
+            let parsed: usize = text
+                .trim()
+                .parse()
+                .map_err(|_| Failure::bad_request("the limit is not a number"))?;
+            if parsed == 0 || parsed > mirror::MAX_PAGE_LIMIT {
+                return Err(Failure::bad_request(format!(
+                    "the limit must be between 1 and {}",
+                    mirror::MAX_PAGE_LIMIT
+                )));
+            }
+            Ok(parsed)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The catalog of the mirror
+// ---------------------------------------------------------------------------
+
+/// The catalog of the deployment.
+fn the_catalog(
+    state: &AppState,
+) -> Result<(Arc<dyn CatalogReader>, Arc<dyn CatalogWriter>), Failure> {
+    match (&state.catalog_reader, &state.catalog_writer) {
+        (Some(reader), Some(writer)) => Ok((reader.clone(), writer.clone())),
+        _ => Err(Failure::unavailable(
+            "the catalog is not configured in this deployment",
+        )),
+    }
+}
+
+fn the_catalog_error(error: &CatalogError) -> Failure {
+    match error {
+        CatalogError::Missing { .. } => Failure::not_found("there is nothing there"),
+        CatalogError::Denied { .. } => Failure::forbidden("the permission was denied"),
+        CatalogError::Conflict { .. } => Failure::conflict("the path already holds a version"),
+        CatalogError::Unavailable { .. } => Failure::unavailable("the catalog cannot be read"),
+        _ => Failure::unavailable("the catalog cannot be read"),
+    }
+}
+
+/// The repository of the mirror of the account, if it has one.
+async fn the_mirror_repository_of(
+    state: &AppState,
+    context: &VerifiedContext,
+) -> Result<Option<RepositoryDescriptor>, Failure> {
+    let (reader, _) = the_catalog(state)?;
+    match reader
+        .repository(context.account().as_str(), mirror::MIRROR_REPOSITORY_KEY)
+        .await
+    {
+        Ok(repository) if repository.format == RepositoryFormat::Raw => Ok(Some(repository)),
+        Ok(_) => Ok(None),
+        Err(CatalogError::Missing { .. }) | Err(CatalogError::Denied { .. }) => Ok(None),
+        Err(_) => Err(Failure::unavailable("the catalog cannot be read")),
+    }
+}
+
+/// The repository of the mirror of the account, created when it does not
+/// exist.
+async fn the_mirror_repository(
+    state: &AppState,
+    context: &VerifiedContext,
+) -> Result<RepositoryDescriptor, Failure> {
+    if let Some(repository) = the_mirror_repository_of(state, context).await? {
+        return Ok(repository);
+    }
+    let account = context.account().as_str();
+    let hrn = hodei_catalog::repository_hrn(
+        "hodei",
+        "artifacts",
+        DEFAULT_REGION,
+        account,
+        mirror::MIRROR_REPOSITORY_KEY,
+    );
+    let outcome = state
+        .authorize_resource
+        .execute_canonical(context.clone(), crate::actions::create_repository(), &hrn)
+        .map_err(|_| Failure::unavailable("the authorization cannot be asked"))?;
+    if !outcome.allows_access() {
+        return Err(Failure::forbidden(
+            "the permission to create the mirror of the account was denied",
+        ));
+    }
+    let now = state.identity.now();
+    let descriptor = RepositoryDescriptor {
+        hrn,
+        account: account.to_string(),
+        repo_key: mirror::MIRROR_REPOSITORY_KEY.to_string(),
+        format: RepositoryFormat::Raw,
+        mode: RepositoryMode::Hosted,
+        config: RepositoryConfig::new(hodei_catalog::DigestScope::Global),
+        created_at: now,
+        updated_at: now,
+    };
+    let (_, writer) = the_catalog(state)?;
+    writer
+        .create_repository(account, descriptor.clone())
+        .await
+        .map_err(|error| the_catalog_error(&error))?;
+    Ok(descriptor)
+}
+
+/// The decision of Cedar over the mirror of the account.
+fn the_permission(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+) -> Result<(), Failure> {
+    let outcome = state
+        .authorize_resource
+        .execute_repository(
+            context.clone(),
+            crate::actions::download_asset(),
+            repository,
+        )
+        .map_err(|_| Failure::unavailable("the authorization cannot be asked"))?;
+    match outcome {
+        hodei_authz::AuthorizationOutcome::Permit => Ok(()),
+        hodei_authz::AuthorizationOutcome::Deny(_) => {
+            Err(Failure::forbidden("the permission was denied"))
+        }
+        hodei_authz::AuthorizationOutcome::Indeterminate(_) => {
+            Err(Failure::unavailable("the authorization cannot be asked"))
+        }
+    }
+}
+
+/// The records of the mirror of the account.
+async fn the_records(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+) -> Result<Vec<MirrorRecord>, Failure> {
+    let (reader, _) = the_catalog(state)?;
+    let assets = reader
+        .assets_under(context.account().as_str(), &repository.repo_key, "records/")
+        .await
+        .map_err(|error| the_catalog_error(&error))?;
+    let mut records = Vec::with_capacity(assets.len());
+    for asset in assets {
+        if mirror::the_record_at(&asset.asset_path).is_none() {
+            continue;
+        }
+        if let Some(record) = the_record(
+            state,
+            reader.as_ref(),
+            context.account().as_str(),
+            &asset.asset_path,
+        )
+        .await?
+        {
+            records.push(record);
+        }
+    }
+    records.sort_by(|one, other| {
+        one.name
+            .cmp(&other.name)
+            .then_with(|| one.version.cmp(&other.version))
+    });
+    Ok(records)
+}
+
+/// The record at a path, if there is one.
+async fn the_record(
+    state: &AppState,
+    reader: &dyn CatalogReader,
+    account: &str,
+    path: &str,
+) -> Result<Option<MirrorRecord>, Failure> {
+    let asset = match reader
+        .asset(account, mirror::MIRROR_REPOSITORY_KEY, path)
+        .await
+    {
+        Ok(asset) => asset,
+        Err(CatalogError::Missing { .. }) => return Ok(None),
+        Err(error) => return Err(the_catalog_error(&error)),
+    };
+    let bytes = the_content(state, &asset.digest).await?;
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(None);
+    };
+    Ok(serde_json::from_str(&text).ok())
+}
+
+/// The state of the synchronization, as it is stored.
+async fn the_state(
+    state: &AppState,
+    reader: &dyn CatalogReader,
+    account: &str,
+    upstream_id: &str,
+) -> Result<MirrorState, Failure> {
+    let asset = match reader
+        .asset(
+            account,
+            mirror::MIRROR_REPOSITORY_KEY,
+            &mirror::state_path(),
+        )
+        .await
+    {
+        Ok(asset) => asset,
+        Err(CatalogError::Missing { .. }) => return Ok(MirrorState::of(upstream_id)),
+        Err(error) => return Err(the_catalog_error(&error)),
+    };
+    let bytes = the_content(state, &asset.digest).await?;
+    let Ok(text) = String::from_utf8(bytes) else {
+        return Ok(MirrorState::of(upstream_id));
+    };
+    Ok(serde_json::from_str(&text).unwrap_or_else(|_| MirrorState::of(upstream_id)))
+}
+
+/// The content of a digest.
+async fn the_content(state: &AppState, digest: &ContentDigest) -> Result<Vec<u8>, Failure> {
+    let store = state
+        .content_store
+        .as_ref()
+        .ok_or_else(|| Failure::unavailable("the content store is not configured"))?;
+    store
+        .get(digest)
+        .await
+        .map_err(|_| Failure::unavailable("the content of the mirror cannot be read"))
+}
+
+/// The document of the manufacturer, read from the content store.
+async fn the_document(state: &AppState, digest: &str) -> Result<Value, Failure> {
+    let digest = ContentDigest::sha256(digest);
+    let bytes = the_content(state, &digest).await?;
+    serde_json::from_slice(&bytes)
+        .map_err(|_| Failure::unavailable("the content of the mirror is not a document"))
+}
+
+/// The record of the mirror, written.
+async fn write_the_record(
+    state: &AppState,
+    repository: &RepositoryDescriptor,
+    record: &MirrorRecord,
+) -> Result<(), Failure> {
+    let parsed = mcp::ServerName::parse(&record.name)
+        .map_err(|error| Failure::bad_request(format!("the name is not valid: {error}")))?;
+    let path = mirror::record_path(parsed.namespace(), parsed.name(), &record.version);
+    write_the_asset(
+        state,
+        repository,
+        &path,
+        &record.name,
+        &record.version,
+        &serde_json::to_vec(record).unwrap_or_default(),
+        true,
+    )
+    .await
+}
+
+/// The state of the synchronization, written.
+async fn write_the_state(
+    state: &AppState,
+    repository: &RepositoryDescriptor,
+    mirror_state: &MirrorState,
+) -> Result<(), Failure> {
+    let bytes = serde_json::to_vec(mirror_state).unwrap_or_default();
+    write_the_asset(
+        state,
+        repository,
+        &mirror::state_path(),
+        &mirror_state.upstream_id,
+        &mirror_state.upstream_id,
+        &bytes,
+        true,
+    )
+    .await
+}
+
+/// An asset of the mirror, written.
+async fn write_the_asset(
+    state: &AppState,
+    repository: &RepositoryDescriptor,
+    path: &str,
+    name: &str,
+    version: &str,
+    bytes: &[u8],
+    overwrite: bool,
+) -> Result<(), Failure> {
+    let digest = ContentDigest::of_bytes(bytes);
+    write_the_content(state, &repository.account, bytes, digest.clone()).await?;
+    let publication = Publication {
+        repository: repository.repo_key.clone(),
+        asset_path: path.to_string(),
+        coordinates: PackageCoordinates {
+            package_name: name.to_string(),
+            package_version: version.to_string(),
+        },
+        digest,
+        size_bytes: bytes.len() as u64,
+        tags: Vec::new(),
+        actor: "mcp.mirror".to_string(),
+        correlation_id: String::new(),
+        overwrite,
+        precondition: None,
+        subject: None,
+    };
+    let (_, writer) = the_catalog(state)?;
+    writer
+        .publish(&repository.account, publication)
+        .await
+        .map(|_| ())
+        .map_err(|error| the_catalog_error(&error))
+}
+
+/// The content of the mirror, written in the content store.
+async fn write_the_content(
+    state: &AppState,
+    account: &str,
+    bytes: &[u8],
+    digest: ContentDigest,
+) -> Result<(), Failure> {
+    let body = Body::from(bytes.to_vec());
+    crate::resolution::write_the_content(state, account, body, Some(digest), None)
+        .await
+        .map(|_| ())
+        .map_err(|error| Failure::unavailable(format!("the content cannot be written: {error:?}")))
+}
+
+// ---------------------------------------------------------------------------
+// The requests
+// ---------------------------------------------------------------------------
+
+/// The credential of the request.
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<VerifiedContext, Failure> {
+    the_context(state, headers)
+        .await
+        .map_err(|failure| match failure {
+            crate::handlers::Authentication::Unauthorized => Failure::unauthorized(),
+            crate::handlers::Authentication::Unavailable => {
+                Failure::unavailable("the authenticator cannot answer")
+            }
+        })
+}
+
+/// The `400` of a request that the extractor could not read.
+fn the_malformed(what: &str, rejection: impl std::fmt::Display) -> Failure {
+    Failure::bad_request(format!(
+        "the {what} of the request is not valid: {rejection}"
+    ))
+}
