@@ -19,6 +19,10 @@
 #   release-signing-key.asc
 #   SHA256SUMS
 #   SHA256SUMS.asc
+#   conformance-receipts/*.json   (only when the tree recorded receipts:
+#     ObservationReport sidecars naming the build, the client version and
+#     the route of the conformance runs this tree executed; their absence
+#     is an explicitly not-verified report, never a build failure)
 #
 # Cross-architecture (HSP-287): `HODEI_OCI_ARCH=aarch64` builds the arm64
 # binary with cargo-zigbuild, the arm64 tarball and the `linux/arm64` image
@@ -161,12 +165,18 @@ else
 fi
 
 echo "==> building OCI image $IMAGE_TAG ($OCI_PLATFORM)"
+# The revision the image carries (OCI label and, through the Containerfile,
+# the default of HODEI_DEPLOYMENT_COMMIT) is the FULL commit, not its short
+# form: the conformance receipts stamp builds with the exact SHA the tree
+# runs, and the verifier compares builds exactly. A short SHA in the label
+# would never line up with a receipt, and a receipt that never lines up is
+# a deployment that verifies nothing.
 "${PODMAN_CMD[@]}" build \
   --platform "$OCI_PLATFORM" \
   --format oci \
   --timestamp "$SOURCE_DATE_EPOCH" \
   --build-arg "VERSION=$VERSION" \
-  --build-arg "VCS_REF=$SHORT_COMMIT" \
+  --build-arg "VCS_REF=$COMMIT" \
   --build-arg "BUILD_DATE=$BUILD_DATE" \
   -f "$ROOT/Containerfile" \
   "${TAG_ARGS[@]}" \
@@ -438,6 +448,30 @@ EOF
     "$SIGNING_KEY_NAME" \
     > SHA256SUMS
 )
+
+# The conformance receipts the tree recorded, when it recorded any: each
+# receipt is an ObservationReport naming the build it ran on, the client
+# version that ran it and the route it exercised. They travel with the
+# release as sidecars, hashed and signed like everything else in the
+# bundle, so a published build can carry the report of its own execution.
+# No receipts is NOT an error and NOT a silent lie: a deployment without a
+# report is explicitly not verified, and it says so on the wire — the
+# absence of a report is never turned into a universal blocker here. A
+# stale receipt of another build travels with its own commit and verifies
+# nothing for a deployment of another build, by construction.
+RECEIPTS_SOURCE="$TARGET_DIR/uat/hsp111-npm-receipts"
+if compgen -G "$RECEIPTS_SOURCE/*.json" > /dev/null; then
+  echo "==> packaging conformance receipts"
+  mkdir -p "$OUT_DIR/conformance-receipts"
+  cp "$RECEIPTS_SOURCE"/*.json "$OUT_DIR/conformance-receipts/"
+  (
+    cd "$OUT_DIR"
+    sha256sum conformance-receipts/*.json >> SHA256SUMS
+  )
+  echo "conformance-receipts: $OUT_DIR/conformance-receipts"
+else
+  echo "==> no conformance receipts recorded in this tree: the release ships without a report, and says so"
+fi
 
 echo "==> signing SHA256SUMS and $MANIFEST_NAME with OpenPGP ($SIGNING_KEY_MODE)"
 GNUPGHOME="$GPG_HOME" gpg --batch --yes --armor --detach-sign -u "$GPG_KEY_ID" -o "$OUT_DIR/SHA256SUMS.asc" "$OUT_DIR/SHA256SUMS"
