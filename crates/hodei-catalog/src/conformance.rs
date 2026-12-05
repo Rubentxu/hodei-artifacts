@@ -351,6 +351,13 @@ fn evidence_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [&'st
         // redirect that is not followed, the scope that is not crossed,
         // the digest that does not match) are inside the same case.
         (RepositoryFormat::Hf, RepositoryMode::Proxy) => &["hsp368_hf_proxy"],
+        // The hosted one is proven with the real client: the suite
+        // publishes a model with `hf upload` and downloads it by its
+        // commit, and the bytes that are installed are the ones that
+        // were published. The refusals of AC-2 (the credential, the
+        // authorization, the quota and the publication that fails half
+        // way) are inside the same case.
+        (RepositoryFormat::Hf, RepositoryMode::Hosted) => &["hsp369_hf_hosted_client"],
         (RepositoryFormat::Terraform, RepositoryMode::Hosted) => {
             &["hsp158_terraform_modules_client"]
         }
@@ -749,6 +756,15 @@ fn cases_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static [Conform
             client: "hf",
             modality: "proxy",
         }],
+        // The hosted one is proven with the real client too: the suite
+        // publishes a model and downloads it by the commit the
+        // publication left.
+        (Hf, Hosted) => &[ConformanceCase {
+            suite: "hsp369_hf_hosted_client",
+            case: "the_hf_client_publishes_a_model_and_downloads_it_by_commit",
+            client: "hf",
+            modality: "hosted",
+        }],
         (Helm, Hosted) => &[ConformanceCase {
             suite: "hsp364_helm_client",
             case: "the_helm_client_publishes_reads_the_index_and_pulls_the_exact_version",
@@ -1060,7 +1076,7 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
              read whole is not served, and the group never publishes (hsp376_galaxy_group)"
         }
         (RepositoryFormat::Hf, RepositoryMode::Hosted) => {
-            "hf seeded content is read-only content that the operator seeds: there is no API ingestion, so it is not a modality that can be declared; the seeded downloads are verified with hf in hsp218_hf_client"
+            "hf hosted of models: the client publishes the model with `hf upload` (the creation of the repository, the preupload, the batch of LFS, the bytes on a signed URL and the commit) and resolves it with `hf download`; the commit is a name of 40 hexadecimal characters that does not move, and the revision is visible only when its objects are complete; the content the operator seeds is read by the same dialect; the xet transfer is not served, and the publication needs a signing key (hsp369_hf_hosted_client)"
         }
         (RepositoryFormat::Hf, RepositoryMode::Proxy) => {
             "hf proxy of models: the client resolves a model against the upstream hub the repository declares and the bytes served are the upstream's, checked against the sha256 it declares; the revision that moves is pinned to the commit it resolves to; the redirections of the upstream are followed here and the client never sees them; only models are served, and datasets, spaces, inference and the xet protocol are not"

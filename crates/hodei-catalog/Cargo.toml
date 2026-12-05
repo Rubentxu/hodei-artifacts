@@ -13,6 +13,11 @@ kernel = { path = "../kernel" }
 serde = { workspace = true }
 semver = "1.0"
 serde_json = { workspace = true }
+# El commit de una revision ingerida se nombra con un sha1 de 40 hex: es la
+# forma que el cliente reconoce como commit (REGEX_COMMIT_HASH).
+sha1 = { workspace = true }
+# El contenido que viaja dentro de un commit va en base64.
+base64 = { workspace = true }
 # El `apm.yml` del dialecto APM (HSP-371) es YAML: el manifiesto se lee
 # aqui, en el modulo puro del dialecto, y no en el adaptador HTTP.
 serde_yaml = "0.9"

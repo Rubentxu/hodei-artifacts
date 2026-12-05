@@ -280,9 +280,9 @@ Capabilities:
     declared_formats:
       type: array
       description: >
-        Matriz completa del vocabulario del catálogo, incluidos los formatos no
-        servidos (`helm`, `hf`), con su estado explícito declarable, servido y
-        de acreditación.
+        Matriz completa del vocabulario del catálogo, incluidas las
+        combinaciones de formato y modalidad que este despliegue no sirve,
+        con su estado explícito declarable, servido y de acreditación.
       items: { $ref: './console.yaml#/FormatCapability' }
     profiles:
       type: array

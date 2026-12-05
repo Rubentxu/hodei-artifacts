@@ -193,11 +193,11 @@ describe('filterCapabilityCells', () => {
         name: 'hf',
         operations: [
           operation({
-            mode: 'hosted',
+            mode: 'group',
             declarable: false,
             served: false,
             accreditation: 'not_supported',
-            dialect: 'hf-hub-seeded-readonly',
+            dialect: 'hf-group-unsupported',
           }),
         ],
       },
@@ -239,12 +239,12 @@ describe('filterCapabilityCells', () => {
       'rpm:proxy',
     ]);
 
-    const unsupportedHosted = filterCapabilityCells(cells, {
+    const unsupportedGroup = filterCapabilityCells(cells, {
       format: ALL_FILTER_VALUE,
-      mode: 'hosted',
+      mode: 'group',
       state: 'unsupported',
     });
-    expect(unsupportedHosted.map(cell => cell.format)).toEqual(['hf']);
+    expect(unsupportedGroup.map(cell => cell.format)).toEqual(['hf']);
   });
 
   it('counts each state exactly once', () => {

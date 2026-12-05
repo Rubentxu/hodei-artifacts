@@ -56,9 +56,11 @@
 //! spaces, no inference, no Git, no LFS and no Xet. It is the read of a
 //! model's revision and of its files, and nothing else.
 
+use base64::Engine as _;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{Value, json};
-use sha2::{Digest as _, Sha256};
+use sha1::{Digest as _, Sha1};
+use sha2::Sha256;
 
 /// The identity of a model: `owner/name`, the client's `repo_id`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +190,14 @@ pub enum Route {
     /// `GET /api/models/{owner}/{name}/revision/{rev}`: the model's
     /// revision document.
     ApiRevision(ModelRef, String),
+    /// `GET /api/models/{owner}/{name}`: the model at the head of its
+    /// branch. The client asks it when it is not told which revision it
+    /// wants.
+    ApiModel(ModelRef),
+    /// `GET /api/models/{owner}/{name}/tree/{rev}`: the tree of a
+    /// revision, the listing the client asks for when the siblings of the
+    /// revision document are not trustworthy.
+    Tree(ModelRef, String),
     /// `HEAD`/`GET /{owner}/{name}/resolve/{rev}/{rfilename}`: the
     /// file metadata (the resolve's `302`) and, on `GET`, the
     /// bytes without redirect.
@@ -220,8 +230,12 @@ pub fn parse(rest: &str) -> Option<Route> {
     }
     let segments: Vec<&str> = rest.split('/').collect();
     match segments.as_slice() {
+        ["api", "models", owner, name] => Some(Route::ApiModel(the_model(owner, name)?)),
         ["api", "models", owner, name, "revision", rev] if valid_revision(rev) => {
             Some(Route::ApiRevision(the_model(owner, name)?, rev.to_string()))
+        }
+        ["api", "models", owner, name, "tree", rev] if valid_revision(rev) => {
+            Some(Route::Tree(the_model(owner, name)?, rev.to_string()))
         }
         [owner, name, "resolve", rev, rest @ ..] if valid_revision(rev) && !rest.is_empty() => {
             let filename = rest.join("/");
@@ -532,6 +546,526 @@ pub fn the_upstream_file_path(model: &ModelRef, commit: &str, filename: &str) ->
         "{}/{}/resolve/{}/{}",
         model.owner, model.name, commit, filename
     )
+}
+
+// ---------------------------------------------------------------------------
+// The write dialect: the publication of a model
+// ---------------------------------------------------------------------------
+
+/// What the client asks on the write side of the hf dialect.
+///
+/// The routes are the ones the client walks when it publishes a model
+/// (`hf upload` of `huggingface_hub` 1.x). They were **measured** against
+/// the real client, not guessed: the transcript is in
+/// `docs/community/hf-hosted-contract.md` and the harness that produced
+/// it is in `uat/hf-contract/`.
+///
+/// The order is the one of the client:
+///
+/// 1. `POST /api/repos/create`: the model repository is created (or found).
+/// 2. `POST /api/models/{owner}/{name}/preupload/{rev}`: the mode of every
+///    file of the commit.
+/// 3. `POST /{owner}/{name}.git/info/lfs/objects/batch`: the instructions of
+///    the objects of the commit.
+/// 4. `PUT` of every object, on the URL the batch declared. The bytes
+///    travel **without** a credential: the URL is the credential.
+/// 5. `POST` of the verification of every object.
+/// 6. `POST /api/models/{owner}/{name}/commit/{rev}`: the commit, as ndjson.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteRoute {
+    /// `POST /api/repos/create`: the creation of the model repository.
+    CreateRepo,
+    /// `POST /api/models/{owner}/{name}/preupload/{rev}`: the mode of every
+    /// file of the commit.
+    Preupload(ModelRef, String),
+    /// `POST /{owner}/{name}.git/info/lfs/objects/batch`: the instructions of
+    /// the objects of the commit.
+    LfsBatch(ModelRef),
+    /// `PUT /lfs/put/{owner}/{name}/{oid}/{size}`: the bytes of one object.
+    ///
+    /// The digest and the length are in the path because they are what the
+    /// URL is bound to: the bytes that arrive have to be the ones the
+    /// commit names.
+    LfsPut(ModelRef, String, u64),
+    /// `POST /lfs/verify/{owner}/{name}/{oid}`: the verification of one
+    /// object.
+    LfsVerify(ModelRef, String),
+    /// `POST /api/models/{owner}/{name}/commit/{rev}`: the commit.
+    Commit(ModelRef, String),
+    /// `POST /api/models/{owner}/{name}/branch/{branch}`: the creation of a
+    /// branch.
+    CreateBranch(ModelRef, String),
+}
+
+/// The write side of the grammar, interpreted.
+///
+/// The input is what remains of `/hf/{repository}/` in the URI, **not**
+/// decoded, exactly as in the read side: the protocol grammar is the only
+/// one that may look at a `%2f`.
+pub fn parse_write(rest: &str) -> Option<WriteRoute> {
+    let rest = rest.trim_start_matches('/').trim_end_matches('/');
+    if rest.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    match segments.as_slice() {
+        ["api", "repos", "create"] => Some(WriteRoute::CreateRepo),
+        ["api", "models", owner, name, "preupload", rev] if valid_revision(rev) => Some(
+            WriteRoute::Preupload(the_model(owner, name)?, rev.to_string()),
+        ),
+        ["api", "models", owner, name, "commit", rev] if valid_revision(rev) => {
+            Some(WriteRoute::Commit(the_model(owner, name)?, rev.to_string()))
+        }
+        ["api", "models", owner, name, "branch", branch] if valid_branch(branch) => Some(
+            WriteRoute::CreateBranch(the_model(owner, name)?, branch.to_string()),
+        ),
+        // The batch is addressed by the **git** name of the repository: the
+        // client appends `.git` to the name of the model.
+        [owner, name, "info", "lfs", "objects", "batch"] if name.ends_with(".git") => {
+            let name = &name[..name.len() - ".git".len()];
+            Some(WriteRoute::LfsBatch(the_model(owner, name)?))
+        }
+        ["lfs", "put", owner, name, oid, size] if valid_sha256(oid) => {
+            let size = size.parse::<u64>().ok()?;
+            Some(WriteRoute::LfsPut(
+                the_model(owner, name)?,
+                oid.to_ascii_lowercase(),
+                size,
+            ))
+        }
+        ["lfs", "verify", owner, name, oid] if valid_sha256(oid) => Some(WriteRoute::LfsVerify(
+            the_model(owner, name)?,
+            oid.to_ascii_lowercase(),
+        )),
+        _ => None,
+    }
+}
+
+/// A branch name: the name that moves.
+///
+/// It is the same shape as the parts of a repository name: letters, digits,
+/// hyphen, dot and underscore. A name with a slash in it is not a branch
+/// this dialect carries, and the client is told so instead of being given
+/// a branch that is not the one it asked for.
+pub fn valid_branch(text: &str) -> bool {
+    !text.is_empty() && text.len() <= 96 && valid_repo_part(text)
+}
+
+/// The path of the upload of one object.
+///
+/// The path carries the model, the digest and the length: the URL of an
+/// upload is the credential, and a credential that does not say what it
+/// uploads is not a credential.
+pub fn the_upload_path(base: &str, model: &ModelRef, oid: &str, size: u64) -> String {
+    format!("{base}/lfs/put/{}/{}/{oid}/{size}", model.owner, model.name)
+}
+
+/// The path of the verification of one object.
+pub fn the_verify_path(base: &str, model: &ModelRef, oid: &str) -> String {
+    format!("{base}/lfs/verify/{}/{}/{oid}", model.owner, model.name)
+}
+
+/// The answer of the preupload: the mode of every file.
+///
+/// `lfs` is the mode of every file that has content: the bytes travel out
+/// of the band, in the object the batch describes, and the commit only
+/// names them. A file without content is `regular`, because an empty file
+/// is not an object of a large file store.
+///
+/// The `shouldIgnore` is always false: this dialect has no `.gitignore`,
+/// and what it does not ignore is not ignored.
+pub fn the_preupload_response(files: &[(String, u64)]) -> Value {
+    json!({
+        "files": files
+            .iter()
+            .map(|(path, size)| json!({
+                "path": path,
+                "size": size,
+                "uploadMode": if *size == 0 { "regular" } else { "lfs" },
+                "shouldIgnore": false,
+            }))
+            .collect::<Vec<Value>>(),
+    })
+}
+
+/// An object of the commit, as the batch answers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchObject {
+    /// The digest of the object (its sha256).
+    pub oid: String,
+    /// The length of the object, in bytes.
+    pub size: u64,
+    /// Where the bytes go, when they have to travel.
+    pub upload: Option<String>,
+    /// Where the bytes are checked, when they travel.
+    pub verify: Option<String>,
+}
+
+/// The answer of the batch: the instructions of every object.
+///
+/// The transfer is `basic`: the client offers `basic`, `multipart` and
+/// `xet`, and the **server** chooses. This one chooses the transfer of a
+/// single `PUT`, and does not serve Xet (the limit is declared in
+/// `docs/community/hf-hosted-contract.md`).
+///
+/// An object whose content the store already holds has no `actions` at
+/// all: the client then does not upload it again, and the commit names
+/// the content that is already there.
+pub fn the_batch_response(objects: &[BatchObject]) -> Value {
+    json!({
+        "transfer": "basic",
+        "objects": objects
+            .iter()
+            .map(|object| {
+                let mut value = json!({ "oid": object.oid, "size": object.size });
+                if let Some(href) = object.upload.as_ref() {
+                    let mut actions = json!({ "upload": { "href": href } });
+                    if let Some(verify) = object.verify.as_ref() {
+                        actions["verify"] = json!({ "href": verify });
+                    }
+                    value["actions"] = actions;
+                }
+                value
+            })
+            .collect::<Vec<Value>>(),
+    })
+}
+
+/// The answer of the commit: the commit that was made.
+pub fn the_commit_response(commit_url: &str, commit: &str) -> Value {
+    json!({ "commitUrl": commit_url, "commitOid": commit })
+}
+
+/// A file of an ingested revision: its name, its digest and its length.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestedFile {
+    /// The `rfilename` of the file: its path inside the model.
+    pub filename: String,
+    /// The sha256 of the content.
+    pub sha256: String,
+    /// The length of the content, in bytes.
+    pub size: u64,
+}
+
+/// The document of an ingested revision.
+///
+/// It is the document the client reads, with the fields it reads: `id`,
+/// `sha` (the commit) and `siblings[]`. The digest of every file travels
+/// in `hodeiDigest`, a field of this dialect: the client ignores it, and
+/// this service needs it to know which bytes a file of a commit is.
+pub fn the_ingested_document(
+    model: &ModelRef,
+    commit: &str,
+    last_modified: DateTime<Utc>,
+    files: &[IngestedFile],
+) -> Value {
+    json!({
+        "id": model.repo_id(),
+        "sha": commit,
+        "lastModified": the_timestamp(last_modified),
+        "siblings": files
+            .iter()
+            .map(|file| json!({
+                "rfilename": file.filename,
+                "size": file.size,
+                "hodeiDigest": file.sha256,
+            }))
+            .collect::<Vec<Value>>(),
+    })
+}
+
+/// The revision an ingested document declares.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestedRevision {
+    /// The commit that names the revision.
+    pub commit: String,
+    /// The moment the revision was made, when the document carries one.
+    pub last_modified: Option<String>,
+    /// The files of the revision, in the order the document declares them.
+    pub files: Vec<IngestedFile>,
+}
+
+/// Reads the document of an ingested revision.
+///
+/// `None` when the document is not a revision: a document that does not
+/// name a commit, or whose files are not named, is not a revision that
+/// can be served.
+pub fn read_the_ingested_document(value: &Value) -> Option<IngestedRevision> {
+    let commit = value.get("sha")?.as_str()?;
+    if !valid_commit(commit) {
+        return None;
+    }
+    let last_modified = value
+        .get("lastModified")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    let siblings = value.get("siblings")?.as_array()?;
+    let mut files = Vec::with_capacity(siblings.len());
+    for sibling in siblings {
+        let filename = sibling.get("rfilename")?.as_str()?;
+        if !valid_filename(filename) {
+            return None;
+        }
+        let sha256 = sibling.get("hodeiDigest")?.as_str()?;
+        if !valid_sha256(sha256) {
+            return None;
+        }
+        let size = sibling.get("size").and_then(Value::as_u64).unwrap_or(0);
+        files.push(IngestedFile {
+            filename: filename.to_string(),
+            sha256: sha256.to_ascii_lowercase(),
+            size,
+        });
+    }
+    Some(IngestedRevision {
+        commit: commit.to_string(),
+        last_modified,
+        files,
+    })
+}
+
+/// The tree of a revision: the listing the client asks for when the
+/// siblings of the document are not trustworthy.
+pub fn the_tree_response(files: &[IngestedFile]) -> Value {
+    json!(
+        files
+            .iter()
+            .map(|file| json!({
+                "type": "file",
+                "path": file.filename,
+                "size": file.size,
+                "oid": file.sha256,
+            }))
+            .collect::<Vec<Value>>()
+    )
+}
+
+/// A file of a commit, as the client declares it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommittedFile {
+    /// The content travels inside the commit, in base64.
+    Inline {
+        /// The path of the file inside the model.
+        filename: String,
+        /// The content of the file.
+        content: Vec<u8>,
+    },
+    /// The content was uploaded as an object: its digest and its length.
+    Object {
+        /// The path of the file inside the model.
+        filename: String,
+        /// The sha256 of the content.
+        sha256: String,
+        /// The length of the content, in bytes.
+        size: u64,
+    },
+}
+
+/// The operations of a commit.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct CommitOperations {
+    /// The summary of the commit.
+    pub summary: String,
+    /// The description of the commit.
+    pub description: String,
+    /// The commit the client says it builds upon, when it says one.
+    pub parent: Option<String>,
+    /// The files of the commit.
+    pub files: Vec<CommittedFile>,
+    /// The files the commit deletes.
+    pub deleted_files: Vec<String>,
+    /// The folders the commit deletes.
+    pub deleted_folders: Vec<String>,
+}
+
+/// Reads the ndjson of a commit.
+///
+/// The client sends one JSON object per line: the header first, and then
+/// one object per operation. A line that is not one of those is a commit
+/// that is not read: nothing is invented here, and a commit that cannot
+/// be read is not committed.
+///
+/// A key that is not one of the four is ignored: the client may add
+/// operations that this dialect does not know, and a commit that carries
+/// one of them is still a commit.
+pub fn read_the_commit(body: &[u8]) -> Option<CommitOperations> {
+    let text = std::str::from_utf8(body).ok()?;
+    let mut operations = CommitOperations::default();
+    let mut header = false;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let value: Value = serde_json::from_str(line).ok()?;
+        let key = value.get("key")?.as_str()?;
+        let payload = value.get("value")?;
+        match key {
+            "header" => {
+                if header {
+                    return None;
+                }
+                header = true;
+                operations.summary = payload
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                operations.description = payload
+                    .get("description")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                operations.parent = payload
+                    .get("parentCommit")
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+            }
+            "file" => {
+                let filename = payload.get("path")?.as_str()?.to_string();
+                if !valid_filename(&filename) {
+                    return None;
+                }
+                let encoding = payload
+                    .get("encoding")
+                    .and_then(Value::as_str)
+                    .unwrap_or("base64");
+                if encoding != "base64" {
+                    return None;
+                }
+                let content = payload.get("content")?.as_str()?;
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(content)
+                    .ok()?;
+                operations.files.push(CommittedFile::Inline {
+                    filename,
+                    content: bytes,
+                });
+            }
+            "lfsFile" => {
+                let filename = payload.get("path")?.as_str()?.to_string();
+                if !valid_filename(&filename) {
+                    return None;
+                }
+                let algo = payload
+                    .get("algo")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sha256");
+                if algo != "sha256" {
+                    return None;
+                }
+                let oid = payload.get("oid")?.as_str()?;
+                if !valid_sha256(oid) {
+                    return None;
+                }
+                let size = payload.get("size").and_then(Value::as_u64).unwrap_or(0);
+                operations.files.push(CommittedFile::Object {
+                    filename,
+                    sha256: oid.to_ascii_lowercase(),
+                    size,
+                });
+            }
+            "deletedFile" => {
+                let path = payload.get("path")?.as_str()?.to_string();
+                if !valid_filename(&path) {
+                    return None;
+                }
+                operations.deleted_files.push(path);
+            }
+            "deletedFolder" => {
+                let path = payload.get("path")?.as_str()?.to_string();
+                if !valid_filename(&path) {
+                    return None;
+                }
+                operations.deleted_folders.push(path);
+            }
+            _ => {}
+        }
+    }
+    if !header {
+        return None;
+    }
+    Some(operations)
+}
+
+/// The tree of a revision: the sha1 of its sorted listing.
+///
+/// The listing is `digest filename`, one per line, in order: the tree of
+/// two revisions with the same content is the same tree.
+pub fn the_tree_of(files: &[(String, String)]) -> String {
+    let mut listing: Vec<String> = files
+        .iter()
+        .map(|(filename, digest)| format!("{digest} {filename}\n"))
+        .collect();
+    listing.sort();
+    let mut hasher = Sha1::new();
+    for line in listing {
+        hasher.update(line.as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+/// The commit of an ingested revision.
+///
+/// It is a **40 hexadecimal** identifier, the shape of the git commit the
+/// hub names its revisions with. The client only treats a revision as a
+/// commit when it is 40 hexadecimal characters (`REGEX_COMMIT_HASH`), and
+/// the parent of a commit is validated with a name of that shape
+/// (`REGEX_COMMIT_OID`, five to forty hexadecimal characters): a name of
+/// another length is a branch that the client has to resolve before it
+/// can download it, and a parent it cannot name.
+///
+/// The identifier is a sha1 over the tree of the revision, its parent, the
+/// summary of the commit and the moment it was made. It is **not** a git
+/// object: there is no author, no committer and no signature, and nothing
+/// of it can be checked with git. What it is, is the name of an immutable
+/// revision: the same tree with the same parent, the same summary and the
+/// same moment is the same commit, and a commit never moves.
+pub fn the_commit_of(
+    files: &[(String, String)],
+    parent: Option<&str>,
+    summary: &str,
+    at: DateTime<Utc>,
+) -> String {
+    let tree = the_tree_of(files);
+    let mut message = String::new();
+    message.push_str("hodei-hf-commit-1\n");
+    message.push_str(&format!("tree {tree}\n"));
+    if let Some(parent) = parent {
+        message.push_str(&format!("parent {parent}\n"));
+    }
+    message.push_str(&format!("summary {summary}\n"));
+    message.push_str(&format!("moment {}\n", the_timestamp(at)));
+    let mut listing: Vec<String> = files
+        .iter()
+        .map(|(filename, digest)| format!("{digest} {filename}\n"))
+        .collect();
+    listing.sort();
+    for line in listing {
+        message.push_str(&line);
+    }
+    format!("{:x}", Sha1::digest(message.as_bytes()))
+}
+
+/// The catalog path of the bytes of a file of an ingested revision.
+///
+/// The **digest** is in the path and not the commit: the bytes of a file
+/// are named by their content, and the same content published in two
+/// commits is one asset and one blob. The revision that holds them is
+/// what says which commit they belong to.
+pub fn the_ingested_file_asset_path(model: &ModelRef, digest: &str, filename: &str) -> String {
+    format!(
+        "{}/{}/file/{}/{}",
+        model.owner, model.name, digest, filename
+    )
+}
+
+/// The catalog path of the document of an ingested revision.
+///
+/// The document of a commit does not move, and the document of a branch
+/// does: the branch is the name that moves, and the commit is the one
+/// that does not.
+pub fn the_ingested_revision_asset_path(model: &ModelRef, rev: &str) -> String {
+    the_revision_asset_path(model, rev)
 }
 
 #[cfg(test)]
@@ -933,5 +1467,310 @@ mod tests {
             "the Location is a path, not a URL"
         );
         assert!(!location.contains("://"), "the Location names no host");
+    }
+
+    // -----------------------------------------------------------------------
+    // The write dialect
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn every_write_route_of_the_client_parses() {
+        let model = the_model();
+        assert_eq!(
+            parse_write("api/repos/create"),
+            Some(WriteRoute::CreateRepo)
+        );
+        assert_eq!(
+            parse_write("api/models/hodei/demo-model/preupload/main"),
+            Some(WriteRoute::Preupload(model.clone(), "main".into()))
+        );
+        assert_eq!(
+            parse_write("api/models/hodei/demo-model/commit/main"),
+            Some(WriteRoute::Commit(model.clone(), "main".into()))
+        );
+        assert_eq!(
+            parse_write("api/models/hodei/demo-model/branch/main"),
+            Some(WriteRoute::CreateBranch(model.clone(), "main".into()))
+        );
+        assert_eq!(
+            parse_write("hodei/demo-model.git/info/lfs/objects/batch"),
+            Some(WriteRoute::LfsBatch(model.clone()))
+        );
+        assert_eq!(
+            parse_write(&format!("lfs/put/hodei/demo-model/{THE_SHA256}/27")),
+            Some(WriteRoute::LfsPut(model.clone(), THE_SHA256.into(), 27))
+        );
+        assert_eq!(
+            parse_write(&format!("lfs/verify/hodei/demo-model/{THE_SHA256}")),
+            Some(WriteRoute::LfsVerify(model.clone(), THE_SHA256.into()))
+        );
+    }
+
+    #[test]
+    fn a_write_path_that_is_not_one_is_not_a_route() {
+        assert_eq!(parse_write(""), None);
+        assert_eq!(parse_write("api/repos"), None);
+        assert_eq!(
+            parse_write("api/models/hodei/demo-model/preupload/dev"),
+            None
+        );
+        assert_eq!(
+            parse_write("hodei/demo-model/info/lfs/objects/batch"),
+            None,
+            "the batch is addressed by the git name of the repository"
+        );
+        assert_eq!(parse_write("lfs/put/hodei/demo-model/short/27"), None);
+        assert_eq!(parse_write("lfs/put/hodei/demo-model/aaaa/27"), None);
+        assert_eq!(
+            parse_write("api/models/hodei/demo-model/branch/with space"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_upload_path_carries_the_model_the_digest_and_the_length() {
+        let path = the_upload_path("/hf/hf-hosted", &the_model(), THE_SHA256, 27);
+        assert_eq!(
+            path,
+            format!("/hf/hf-hosted/lfs/put/hodei/demo-model/{THE_SHA256}/27")
+        );
+        let verify = the_verify_path("/hf/hf-hosted", &the_model(), THE_SHA256);
+        assert_eq!(
+            verify,
+            format!("/hf/hf-hosted/lfs/verify/hodei/demo-model/{THE_SHA256}")
+        );
+    }
+
+    #[test]
+    fn the_preupload_answers_a_mode_and_an_ignore_for_every_file() {
+        let response = the_preupload_response(&[
+            ("config.json".to_string(), 27),
+            ("empty.bin".to_string(), 0),
+        ]);
+        let files = response["files"].as_array().expect("the files");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["path"], "config.json");
+        assert_eq!(files[0]["uploadMode"], "lfs");
+        assert_eq!(files[0]["shouldIgnore"], false);
+        assert_eq!(files[1]["uploadMode"], "regular");
+    }
+
+    #[test]
+    fn the_batch_answers_the_transfer_and_the_instructions() {
+        let response = the_batch_response(&[
+            BatchObject {
+                oid: THE_SHA256.into(),
+                size: 27,
+                upload: Some("http://hub/hf/hf-hosted/lfs/put/abc".into()),
+                verify: Some("http://hub/hf/hf-hosted/lfs/verify/abc".into()),
+            },
+            // The content the store already holds: no instructions, and the
+            // client does not upload it again.
+            BatchObject {
+                oid: "aa".repeat(32),
+                size: 12,
+                upload: None,
+                verify: None,
+            },
+        ]);
+        assert_eq!(response["transfer"], "basic");
+        let objects = response["objects"].as_array().expect("the objects");
+        assert_eq!(objects[0]["oid"], THE_SHA256);
+        assert_eq!(objects[0]["size"], 27);
+        assert_eq!(
+            objects[0]["actions"]["upload"]["href"],
+            "http://hub/hf/hf-hosted/lfs/put/abc"
+        );
+        assert_eq!(
+            objects[0]["actions"]["verify"]["href"],
+            "http://hub/hf/hf-hosted/lfs/verify/abc"
+        );
+        assert!(
+            objects[1].get("actions").is_none(),
+            "an object that is already there has no instructions"
+        );
+    }
+
+    #[test]
+    fn the_commit_of_the_client_is_read_as_it_is_sent() {
+        let body = [
+            format!(
+                r#"{{"key":"header","value":{{"summary":"publicacion","description":"","parentCommit":"{THE_COMMIT}"}}}}"#
+            ),
+            format!(
+                r#"{{"key":"lfsFile","value":{{"path":"config.json","algo":"sha256","oid":"{THE_SHA256}","size":27}}}}"#
+            ),
+            r#"{"key":"file","value":{"content":"aGVsbG8=","path":"README.md","encoding":"base64"}}"#.to_string(),
+            r#"{"key":"deletedFile","value":{"path":"old.bin"}}"#.to_string(),
+            r#"{"key":"deletedFolder","value":{"path":"sub"}}"#.to_string(),
+        ]
+        .join("\n");
+        let operations = read_the_commit(body.as_bytes()).expect("a commit");
+        assert_eq!(operations.summary, "publicacion");
+        assert_eq!(operations.description, "");
+        assert_eq!(operations.parent.as_deref(), Some(THE_COMMIT));
+        assert_eq!(
+            operations.files,
+            vec![
+                CommittedFile::Object {
+                    filename: "config.json".into(),
+                    sha256: THE_SHA256.into(),
+                    size: 27,
+                },
+                CommittedFile::Inline {
+                    filename: "README.md".into(),
+                    content: b"hello".to_vec(),
+                },
+            ]
+        );
+        assert_eq!(operations.deleted_files, vec!["old.bin".to_string()]);
+        assert_eq!(operations.deleted_folders, vec!["sub".to_string()]);
+    }
+
+    #[test]
+    fn a_commit_that_cannot_be_read_is_not_read() {
+        // No header.
+        assert!(
+            read_the_commit(
+                br#"{"key":"lfsFile","value":{"path":"a","algo":"sha256","oid":"aa","size":1}}"#
+            )
+            .is_none()
+        );
+        // A digest that is not one.
+        assert!(
+            read_the_commit(
+                br#"{"key":"header","value":{"summary":"s"}}
+{"key":"lfsFile","value":{"path":"a","algo":"sha256","oid":"short","size":1}}"#
+            )
+            .is_none()
+        );
+        // A path that hides a traversal.
+        assert!(
+            read_the_commit(
+                br#"{"key":"header","value":{"summary":"s"}}
+{"key":"lfsFile","value":{"path":"../a","algo":"sha256","oid":"aa","size":1}}"#
+            )
+            .is_none()
+        );
+        // Content that is not base64.
+        assert!(
+            read_the_commit(
+                br#"{"key":"header","value":{"summary":"s"}}
+{"key":"file","value":{"content":"!!!","path":"a","encoding":"base64"}}"#
+            )
+            .is_none()
+        );
+        // Two headers.
+        assert!(
+            read_the_commit(
+                br#"{"key":"header","value":{"summary":"s"}}
+{"key":"header","value":{"summary":"t"}}"#
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn the_commit_of_a_revision_is_forty_hexadecimal_and_it_does_not_move() {
+        let files = vec![("config.json".to_string(), THE_SHA256.to_string())];
+        let at = DateTime::parse_from_rfc3339("2026-12-05T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let commit = the_commit_of(&files, None, "publicacion", at);
+        assert_eq!(commit.len(), 40);
+        assert!(commit.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(valid_commit(&commit));
+        // The same tree, the same parent and the same moment are the same
+        // commit.
+        assert_eq!(commit, the_commit_of(&files, None, "publicacion", at));
+        // Another parent, another summary or another moment are another
+        // commit.
+        assert_ne!(
+            commit,
+            the_commit_of(&files, Some(THE_COMMIT), "publicacion", at)
+        );
+        assert_ne!(commit, the_commit_of(&files, None, "otra", at));
+        assert_ne!(
+            commit,
+            the_commit_of(
+                &files,
+                None,
+                "publicacion",
+                at + chrono::Duration::seconds(1)
+            )
+        );
+        // And another tree is another commit.
+        assert_ne!(
+            commit,
+            the_commit_of(
+                &[("otro.json".to_string(), THE_SHA256.to_string())],
+                None,
+                "publicacion",
+                at
+            )
+        );
+    }
+
+    #[test]
+    fn the_document_of_an_ingested_revision_carries_the_digest_of_every_file() {
+        let files = vec![IngestedFile {
+            filename: "config.json".into(),
+            sha256: THE_SHA256.into(),
+            size: 27,
+        }];
+        let document = the_ingested_document(
+            &the_model(),
+            THE_COMMIT,
+            DateTime::parse_from_rfc3339("2026-12-05T10:00:00Z")
+                .unwrap()
+                .with_timezone(&Utc),
+            &files,
+        );
+        assert_eq!(document["id"], "hodei/demo-model");
+        assert_eq!(document["sha"], THE_COMMIT);
+        let revision = read_the_ingested_document(&document).expect("a revision");
+        assert_eq!(revision.commit, THE_COMMIT);
+        assert_eq!(revision.files, files);
+        // The tree is the listing the client asks for.
+        let tree = the_tree_response(&files);
+        let entries = tree.as_array().expect("the tree");
+        assert_eq!(entries[0]["type"], "file");
+        assert_eq!(entries[0]["path"], "config.json");
+        assert_eq!(entries[0]["size"], 27);
+        assert_eq!(entries[0]["oid"], THE_SHA256);
+    }
+
+    #[test]
+    fn a_document_that_is_not_an_ingested_revision_is_not_read_as_one() {
+        for case in [
+            serde_json::json!({}),
+            serde_json::json!({"sha": THE_SHA256, "siblings": []}),
+            serde_json::json!({"sha": THE_COMMIT}),
+            serde_json::json!({"sha": THE_COMMIT, "siblings": [{"rfilename": "a"}]}),
+            serde_json::json!({"sha": THE_COMMIT, "siblings": [
+                {"rfilename": "a", "hodeiDigest": "short"}]}),
+        ] {
+            assert!(read_the_ingested_document(&case).is_none(), "{case}");
+        }
+    }
+
+    #[test]
+    fn the_bytes_of_an_ingested_file_are_named_by_their_content() {
+        let model = the_model();
+        assert_eq!(
+            the_ingested_file_asset_path(&model, THE_SHA256, "config.json"),
+            format!("hodei/demo-model/file/{THE_SHA256}/config.json")
+        );
+        // The document of a commit is at the path of a revision, and the
+        // document of a branch is at the same shape with the name of the
+        // branch.
+        assert_eq!(
+            the_ingested_revision_asset_path(&model, THE_COMMIT),
+            format!("hodei/demo-model/revision/{THE_COMMIT}")
+        );
+        assert_eq!(
+            the_ingested_revision_asset_path(&model, "main"),
+            "hodei/demo-model/revision/main"
+        );
     }
 }

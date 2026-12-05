@@ -3,11 +3,11 @@
  *
  * The fixture mirrors what `GET /api/v1/capabilities` declares today:
  * the complete matrix of declared formats and modalities, with the cells
- * the release refuses (the seeded hub of hf, the group of hf and the
- * group of terraform) and one degraded cell (the terraform provider
- * mirror without signing keys). Everything the view shows is derived
- * from the fixture, so a format the API adds is a change of the
- * fixture — never of the component.
+ * the release refuses (the group of hf and the group of terraform) and
+ * the degraded cells (the ones that need signing keys when the
+ * deployment has none). Everything the view shows is derived from the
+ * fixture, so a format the API adds is a change of the fixture — never
+ * of the component.
  *
  * The oracle of the fixture is the release itself: the cells the
  * release serves are the ones `RepositoryFormat::serves_modes` serves
@@ -57,8 +57,6 @@ const MODES = ['hosted', 'proxy', 'group'] as const;
  * it.
  */
 const UNSUPPORTED_NOTES: Record<string, string> = {
-  'hf:hosted':
-    'hf seeded content is read-only content that the operator seeds: there is no API ingestion, so it is not a modality that can be declared; the seeded downloads are verified with hf in hsp218_hf_client',
   'hf:group':
     'hf has no group modality: the composition of a resolution across members is not proven with the real client',
   'terraform:group':
@@ -136,6 +134,7 @@ const CELL_DIALECTS: Record<string, string> = {
   'galaxy:hosted': 'ansible-galaxy-v3',
   'galaxy:proxy': 'ansible-galaxy-v3',
   'galaxy:group': 'ansible-galaxy-v3',
+  'hf:hosted': 'hf-hub-hosted',
   'hf:proxy': 'hf-hub-proxy',
   'apm:hosted': 'apm-registry',
   'apm:proxy': 'apm-registry',
@@ -147,7 +146,6 @@ const CELL_DIALECTS: Record<string, string> = {
  * still names the wire the cell would have spoken.
  */
 const REFUSED_DIALECTS: Record<string, string> = {
-  'hf:hosted': 'hf-hub-seeded-readonly',
   'hf:group': 'hf-group-unsupported',
 };
 
@@ -175,12 +173,13 @@ const CELL_REQUIRES: Record<string, string[]> = {
   'terraform:proxy': ['proxy', 'signed_urls'],
   'conan:proxy': ['proxy'],
   'galaxy:proxy': ['proxy'],
+  'hf:hosted': ['signed_urls'],
   'hf:proxy': ['proxy'],
   'apm:proxy': ['proxy'],
 };
 
 const SIGNED_URLS_REASON =
-  'no signing key is configured in [signing]; terraform provider mirror archive URLs require signing keys';
+  'no signing key is configured in [signing]; the URLs that carry no credential require signing keys';
 
 const CONFORMANCE: Record<string, ModeCapability['conformance']> = {
   'maven2:hosted': {
@@ -402,8 +401,12 @@ const capabilitiesPayload = (
       apt_snapshots: { available: true },
       rpm_snapshots: { available: true },
       signed_urls: {
-        available: !('terraform:proxy' in degradedReasons),
-        reason: degradedReasons['terraform:proxy'],
+        available:
+          !('terraform:proxy' in degradedReasons) &&
+          !('hf:hosted' in degradedReasons),
+        reason:
+          degradedReasons['terraform:proxy'] ??
+          degradedReasons['hf:hosted'],
       },
     },
     public_base_url: 'https://artifacts.example.com',
@@ -511,14 +514,25 @@ describe('CapabilityExplorer', () => {
     );
   });
 
-  it('names the reason of an unsupported format and ties it to its badge', async () => {
+  it('serves the hosted hf, where the client publishes the model', async () => {
     renderExplorer();
 
     const hfHosted = await screen.findByTestId('capability-cell-hf-hosted');
+    expect(within(hfHosted).getByText('Served')).toBeInTheDocument();
+    expect(within(hfHosted).getByText('hf-hub-hosted')).toBeInTheDocument();
+    expect(
+      within(hfHosted).getByText('Native client accredited')
+    ).toBeInTheDocument();
+  });
+
+  it('names the reason of an unsupported format and ties it to its badge', async () => {
+    renderExplorer();
+
+    const hfGroup = await screen.findByTestId('capability-cell-hf-group');
     // The refusal is said twice in the row, as the operational state and
     // as the declared accreditation; only the state badge carries the
     // reason.
-    const notSupportedBadges = within(hfHosted).getAllByText('Not supported');
+    const notSupportedBadges = within(hfGroup).getAllByText('Not supported');
     expect(notSupportedBadges).toHaveLength(2);
     const badge = notSupportedBadges.find(
       candidate => candidate.getAttribute('aria-describedby') !== null
@@ -527,14 +541,19 @@ describe('CapabilityExplorer', () => {
     const reasonId = badge?.getAttribute('aria-describedby');
     expect(reasonId).toBeTruthy();
     expect(document.getElementById(reasonId ?? '')?.textContent).toContain(
-      'hf seeded content is read-only content that the operator seeds'
+      'hf has no group modality'
     );
     // A refused cell offers nothing the API would refuse back.
-    expect(within(hfHosted).queryByRole('button')).not.toBeInTheDocument();
+    expect(within(hfGroup).queryByRole('button')).not.toBeInTheDocument();
   });
 
   it('shows a degraded cell with its missing dependency and no creation offer', async () => {
-    const degradedReasons = { 'terraform:proxy': SIGNED_URLS_REASON };
+    // The signing keys are what the mirror of terraform and the hosted hf
+    // need: without them, both are unavailable.
+    const degradedReasons = {
+      'terraform:proxy': SIGNED_URLS_REASON,
+      'hf:hosted': SIGNED_URLS_REASON,
+    };
     server.use(
       http.get('/api/v1/capabilities', () =>
         HttpResponse.json(capabilitiesPayload(degradedReasons))
@@ -661,9 +680,12 @@ describe('CapabilityExplorer', () => {
     expect(
       screen.getByText(showingText(visibleCellCount({ state: 'unsupported' })))
     ).toBeInTheDocument();
-    expect(rowOf('hf', 'hosted')).toBeInTheDocument();
     expect(rowOf('hf', 'group')).toBeInTheDocument();
     expect(rowOf('terraform', 'group')).toBeInTheDocument();
+    // The hosted hf is served: the client publishes the model there.
+    expect(
+      screen.queryByTestId('capability-cell-hf-hosted')
+    ).not.toBeInTheDocument();
     // The galaxy group and the apm group are served now, so they are not
     // refused cells.
     expect(

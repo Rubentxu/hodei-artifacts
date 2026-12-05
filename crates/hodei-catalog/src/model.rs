@@ -30,9 +30,8 @@ use serde_json::Value;
 /// does **not** mean a repository of that format can be created: only the
 /// `(format, mode)` pairs listed by [`RepositoryFormat::served`] and
 /// [`RepositoryFormat::serves_modes`] are declarable and served in this
-/// release. The combinations that are not served are refused on creation: the
-/// seeded read-only hub of `hf` is not a modality, `hf` has no `group`, and
-/// `terraform` has no `group`.
+/// release. The combinations that are not served are refused on creation: `hf` has no
+/// `group`, and `terraform` has no `group`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RepositoryFormat {
@@ -119,23 +118,31 @@ pub enum RepositoryFormat {
     /// compatibility with another implementation of the dialect is
     /// claimed.
     Galaxy,
-    /// Hugging Face, models via the hub's read dialect.
+    /// Hugging Face, models via the hub's dialect.
     ///
-    /// Two surfaces speak it, and they are told apart:
+    /// Two modalities are served, and they are told apart:
     ///
-    /// - **seeded** (not a modality): an `hf` client (`huggingface_hub`)
-    ///   resolves with `hf download` against a hub whose content the
-    ///   operator seeded (JSON revision and resolve with relative
-    ///   redirects to the CAS). There is no API ingestion (`GET`/`HEAD`
-    ///   only), so the repository is provisioned, not created.
-    /// - **proxy** (a modality): the client resolves a model against the
-    ///   upstream hub the repository declares, and the service keeps what
-    ///   it downloads. The revision the upstream moves is **pinned to the
+    /// - **hosted**: an `hf` client (`huggingface_hub`) **publishes** a
+    ///   model with `hf upload` and resolves it with `hf download`. The
+    ///   publication is the one the client speaks: the creation of the
+    ///   repository, the preupload, the batch of LFS, the bytes on a
+    ///   signed URL (the upload travels with no credential: the URL is
+    ///   the credential) and the commit. The commit is a name of 40
+    ///   hexadecimal characters, the shape the client treats as a commit,
+    ///   and it does not move. The evidence is `hsp369_hf_hosted_client`.
+    ///   What the operator seeds is still read by the same dialect, and
+    ///   the history the client publishes is what a published model
+    ///   serves.
+    /// - **proxy**: the client resolves a model against the upstream hub
+    ///   the repository declares, and the service keeps what it
+    ///   downloads. The revision the upstream moves is **pinned to the
     ///   commit** it resolves to, and the bytes are checked against the
     ///   sha256 the upstream declares before they are served.
     ///
     /// Neither datasets nor spaces nor inference are served: the dialect
-    /// is the read of a **model**'s revision and of its files.
+    /// is the read and the write of a **model**'s revision and of its
+    ///   files. The Xet transfer is not served, and the limit is
+    ///   declared.
     Hf,
     /// APM (Agent Package Manager), the Microsoft APM Registry HTTP API v1
     /// dialect (`apm-registry`, experimental): versioned ZIP packages whose
@@ -246,11 +253,13 @@ impl RepositoryFormat {
     ///   mirrors an upstream index.yaml with digest and .prov verification; the
     ///   `group` composes the hosted and the proxy members into one index, and
     ///   every chart version belongs to the member that owns it (HSP-374).
-    /// - `hf` serves `proxy`: the client resolves a model against the
-    ///   upstream hub the repository declares, and the revision that moves
-    ///   is pinned to the commit it resolves to. The seeded read-only hub
-    ///   is **not** a modality: there is no API ingestion, so the seeded
-    ///   repository is provisioned by the operator and not created.
+    /// - `hf` serves `hosted`: the client publishes the model with `hf
+    ///   upload` and resolves it with `hf download`, and the commit it
+    ///   publishes does not move. It also serves `proxy`: the client
+    ///   resolves a model against the upstream hub the repository
+    ///   declares, and the revision that moves is pinned to the commit it
+    ///   resolves to. What the operator seeds is read by the hosted
+    ///   dialect too.
     /// - `apm` (the APM Registry HTTP API v1 dialect, experimental) serves
     ///   `hosted`: the native client publishes the immutable package and
     ///   installs what the registry stores. It also serves `proxy`: the
@@ -344,10 +353,19 @@ impl RepositoryFormat {
             // moves is pinned to the commit it resolves to, so that what
             // is served is a fixed revision and not a name that moves.
             //
-            // The seeded read-only hub is **not** a modality: there is no
-            // API ingestion, so the seeded repository is provisioned by
-            // the operator and not created through the API.
-            RepositoryFormat::Hf => &[RepositoryMode::Proxy],
+            // The hosted one: the client publishes the model with `hf
+            // upload` and resolves it with `hf download`. The proxy one:
+            // the client resolves a model against the upstream hub the
+            // repository declares and the service keeps what it
+            // downloads, checking the bytes against the sha256 the
+            // upstream declares. The revision the upstream moves is
+            // pinned to the commit it resolves to, so that what is
+            // served is a fixed revision and not a name that moves.
+            //
+            // What the operator seeds is read by the hosted dialect too,
+            // and the history the client publishes is what a published
+            // model serves.
+            RepositoryFormat::Hf => &[RepositoryMode::Hosted, RepositoryMode::Proxy],
             // Helm serves the hosted one and the proxy one: the hosted
             // index is derived from the committed assets and the proxy
             // mirrors an upstream index.yaml with digest and .prov
@@ -407,10 +425,6 @@ impl RepositoryFormat {
         if !self.supports(&mode) {
             return match (self, mode) {
                 (RepositoryFormat::Helm, _) => "helm-classic-unsupported",
-                // The seeded hub is served by the surface but is not a
-                // modality that can be declared: the content is seeded by
-                // the operator and there is no API ingestion.
-                (RepositoryFormat::Hf, RepositoryMode::Hosted) => "hf-hub-seeded-readonly",
                 (RepositoryFormat::Hf, _) => "hf-group-unsupported",
                 // The dialect the surface speaks for a modality that is
                 // not declarable: the name on the wire is the one the APM
@@ -461,8 +475,10 @@ impl RepositoryFormat {
                 RepositoryFormat::Helm,
                 RepositoryMode::Hosted | RepositoryMode::Proxy | RepositoryMode::Group,
             ) => "helm-classic-index",
-            // The hub's read dialect, spoken against an upstream: the
-            // revision document and the resolve with relative redirects.
+            // The hub's dialect: the revision document, the resolve with
+            // relative redirects and, in the hosted modality, the
+            // publication of the model.
+            (RepositoryFormat::Hf, RepositoryMode::Hosted) => "hf-hub-hosted",
             (RepositoryFormat::Hf, RepositoryMode::Proxy) => "hf-hub-proxy",
             _ => "unsupported",
         }
@@ -498,9 +514,9 @@ impl RepositoryFormat {
     /// The formats this release declares, whether it serves them or not.
     ///
     /// A format can be part of the vocabulary of the registry —it parses,
-    /// it has a name on the wire— without serving every modality: `hf` is
-    /// declared and no `hf` repository can be created yet, and the declared
-    /// formats that do serve a modality refuse the ones they do not. A client
+    /// it has a name on the wire— without serving every modality: the
+    /// declared formats that do not serve a modality refuse it, and a
+    /// client
     /// that builds a matrix of what exists and what is refused walks this
     /// list, and the refusal of a declared but unserved combination is an
     /// answer, not a failure: the registry knows the name and says no.
@@ -1227,9 +1243,9 @@ mod tests {
                 "helm-classic-index"
             );
             assert!(RepositoryFormat::Helm.supports(&mode));
-            // The hf proxy is a modality of its own, and the seeded hub is
-            // not: the dialect of the seeded one is the read-only hub, and
-            // the group is not served at all.
+            // The hf hosted is a modality of its own (the client
+            // publishes the model) and the proxy is another one: the two
+            // dialects are told apart, and the group is not served at all.
             assert_eq!(
                 RepositoryFormat::Hf.dialect_for(RepositoryMode::Proxy),
                 "hf-hub-proxy"
@@ -1237,22 +1253,23 @@ mod tests {
             assert!(RepositoryFormat::Hf.supports(&RepositoryMode::Proxy));
             assert_eq!(
                 RepositoryFormat::Hf.dialect_for(RepositoryMode::Hosted),
-                "hf-hub-seeded-readonly"
+                "hf-hub-hosted"
             );
-            assert!(!RepositoryFormat::Hf.supports(&RepositoryMode::Hosted));
+            assert!(RepositoryFormat::Hf.supports(&RepositoryMode::Hosted));
             assert_eq!(
                 RepositoryFormat::Hf.dialect_for(RepositoryMode::Group),
                 "hf-group-unsupported"
             );
             assert!(!RepositoryFormat::Hf.supports(&RepositoryMode::Group));
         }
-        // The seeded hub is not a modality, but the proxy is: the two
-        // dialects are told apart and only one of them can be declared.
+        // The hosted and the proxy are modalities, and the group is not:
+        // the dialects are told apart and only the served ones can be
+        // declared.
         assert_eq!(
             RepositoryFormat::Hf.dialect_for(RepositoryMode::Hosted),
-            "hf-hub-seeded-readonly"
+            "hf-hub-hosted"
         );
-        assert!(!RepositoryFormat::Hf.supports(&RepositoryMode::Hosted));
+        assert!(RepositoryFormat::Hf.supports(&RepositoryMode::Hosted));
         assert_eq!(
             RepositoryFormat::Hf.dialect_for(RepositoryMode::Group),
             "hf-group-unsupported"

@@ -6,6 +6,9 @@ la superficie *read-only seeded* que ya existía (HSP-218): el contenido
 sembrado por el operador se sigue leyendo igual, y ahora hay además un
 repositorio **creable** que resuelve modelos contra un upstream declarado.
 
+La modalidad **hosted** de `hf` —la que **publica** modelos con el cliente
+real— tiene su propio documento: [`hf-hosted.md`](hf-hosted.md).
+
 > **Alcance exacto.** Lo que se proxya son **modelos**: su documento de
 > revisión y sus ficheros. **No** se proxyan *datasets*, *spaces*, inferencia,
 > ni el protocolo Git/LFS/Xet. No es un Hub completo y no se promete que lo
@@ -209,13 +212,14 @@ upstream, la dirección del upstream ni la de su CDN.
 | Formato | Modalidad | Dialecto | Acreditación | Suite |
 | --- | --- | --- | --- | --- |
 | `hf` | `proxy` | `hf-hub-proxy` | cliente nativo (`hf`) | `tests/hsp368_hf_proxy.rs` |
-| `hf` | `hosted` | `hf-hub-seeded-readonly` | no acreditada como modalidad | — |
+| `hf` | `hosted` | `hf-hub-hosted` | cliente nativo (`hf`) | `tests/hsp369_hf_hosted_client.rs` |
 | `hf` | `group` | `hf-group-unsupported` | no acreditada | — |
 
 El hub *seeded* (HSP-218) **sigue funcionando**: es la superficie de lectura
-del contenido que el operador siembra, y no es una modalidad que se pueda
-crear por API porque no hay ingesta por API. La tabla de capacidades lo dice
-out loud: `hf` se ofrece con `["proxy"]` y nada más.
+del contenido que el operador siembra. Desde HSP-369 la modalidad `hosted` de
+`hf` **también** ingiere modelos con el cliente real, y lo publica bajo el
+mismo dialecto (ver [`hf-hosted.md`](hf-hosted.md)); la tabla de capacidades
+lo dice out loud: `hf` se ofrece con `["hosted", "proxy"]`.
 
 Tampoco se declara el `group` de `hf`: componer una resolución entre miembros
 no está probado con el cliente real.

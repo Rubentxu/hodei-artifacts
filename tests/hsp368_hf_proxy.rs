@@ -1381,7 +1381,15 @@ fn the_capability_of_the_format_says_exactly_what_is_accredited() {
             the_upstream(url, &["hodei/"], serde_json::json!({})),
         )]
     });
-    let mut service = lab.start(&[]);
+    // The ring of signing keys: the hosted modality issues the URL of an
+    // upload, and that URL is signed. Without the ring the cell is
+    // declarable but degraded, and the answer says so.
+    let ring = support::the_signing_ring();
+    let extra: Vec<(&str, &str)> = ring
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let mut service = lab.start(&extra);
     let port = service.port;
     let token = support::token(FIRST_ACCOUNT, "alice");
 
@@ -1396,42 +1404,62 @@ fn the_capability_of_the_format_says_exactly_what_is_accredited() {
         .expect("the hf format is offered");
     assert_eq!(
         hf["modes"],
-        serde_json::json!(["proxy"]),
-        "the hf format offers the proxy of models and nothing else"
+        serde_json::json!(["hosted", "proxy"]),
+        "the hf format offers the hosted modality (the real client publishes \
+         there) and the proxy of models"
     );
     let operations = hf["operations"].as_array().expect("the operations");
     assert_eq!(
         operations.len(),
-        1,
-        "the hf format offers one operation: the proxy"
+        2,
+        "the hf format offers two operations: the hosted and the proxy"
     );
-    assert_eq!(operations[0]["mode"], "proxy");
-    assert_eq!(operations[0]["dialect"], "hf-hub-proxy");
-    assert_eq!(operations[0]["accreditation"], "native_client");
-    assert_eq!(operations[0]["accredited_with_native_client"], true);
+    let hosted_of = |operations: &[serde_json::Value]| -> serde_json::Value {
+        operations
+            .iter()
+            .find(|operation| operation["mode"] == "hosted")
+            .expect("the hosted operation")
+            .clone()
+    };
+    let proxy_of = |operations: &[serde_json::Value]| -> serde_json::Value {
+        operations
+            .iter()
+            .find(|operation| operation["mode"] == "proxy")
+            .expect("the proxy operation")
+            .clone()
+    };
+    let proxy = proxy_of(operations);
+    assert_eq!(proxy["dialect"], "hf-hub-proxy");
+    assert_eq!(proxy["accreditation"], "native_client");
+    assert_eq!(proxy["accredited_with_native_client"], true);
     assert_eq!(
-        operations[0]["requires"],
+        proxy["requires"],
         serde_json::json!(["proxy"]),
         "the proxy of models needs the egress of the service"
     );
+    let hosted = hosted_of(operations);
+    assert_eq!(hosted["dialect"], "hf-hub-hosted");
+    assert_eq!(hosted["accreditation"], "native_client");
+    assert_eq!(
+        hosted["requires"],
+        serde_json::json!(["signed_urls"]),
+        "the hosted modality issues the URL of an upload, and that URL is signed"
+    );
 
-    // The seeded hub is not a modality that can be created: the
-    // registry says so out loud.
+    // The hosted modality is declarable and served: the real client
+    // publishes a model there. The seeded content is served by the same
+    // dialect, and the group is not served.
     let declared = capabilities["declared_formats"]
         .as_array()
         .expect("the declared formats")
         .iter()
         .find(|format| format["name"] == "hf")
         .expect("the hf format is declared");
-    let hosted = declared["operations"]
-        .as_array()
-        .expect("the operations")
-        .iter()
-        .find(|operation| operation["mode"] == "hosted")
-        .expect("the hosted operation");
-    assert_eq!(hosted["declarable"], false);
-    assert_eq!(hosted["served"], false);
-    assert_eq!(hosted["dialect"], "hf-hub-seeded-readonly");
+    let declared_operations = declared["operations"].as_array().expect("the operations");
+    let hosted = hosted_of(declared_operations);
+    assert_eq!(hosted["declarable"], true);
+    assert_eq!(hosted["served"], true);
+    assert_eq!(hosted["dialect"], "hf-hub-hosted");
     let group = declared["operations"]
         .as_array()
         .expect("the operations")

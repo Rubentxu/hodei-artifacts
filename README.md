@@ -77,7 +77,7 @@ Derived from [`RepositoryFormat::served()`](crates/hodei-catalog/src/model.rs), 
 | `galaxy` | Yes | Yes | Yes | `/galaxy/{repo}/...` collections API v3; the group composes its members and every collection version belongs to the member that declares it (see [`docs/community/galaxy-group.md`](docs/community/galaxy-group.md)) |
 | `apm` | Yes | Yes | Yes | `/apm/{repo}/...` |
 | `helm` | Yes | Yes | Yes | `/helm/{repo}/...` classic `index.yaml` (hosted derived index via `PUT /helm/{repo}/...` and proxy mirror with egress/digest/.prov verification & offline cache; the group composes both into one index whose chart versions each belong to one member, never publishes; no classic `helm push`); Helm OCI keeps riding `oci` (`/v2/`) |
-| `hf` | No | Yes | No | `/hf/{repo}/...` read-only hub dialect: the proxy of models resolves a revision against the upstream hub and pins the commit it resolves to; the seeded read-only hub is not a modality that can be created |
+| `hf` | Yes | Yes | No | `/hf/{repo}/...` hub dialect: the hosted modality ingests models with the real `hf` client (`hf upload` publishes, `hf download --revision <commit>` resolves the same bytes) and the seeded read-only content keeps being served by the same dialect; the proxy of models resolves a revision against the upstream hub and pins the commit it resolves to (see [`docs/community/hf-hosted.md`](docs/community/hf-hosted.md)) |
 
 The [MCP descriptor subregistry](docs/community/mcp-registry.md) offers protocol-only discovery of `server.json` (MCP Registry v0.1); it runs no server and claims no official publisher authentication, and its publication profile is closed: the descriptor is composed of controlled values and reference slots, and anything else is refused before anything is written.
 
