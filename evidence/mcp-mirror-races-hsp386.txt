@@ -134,3 +134,87 @@ $ cargo clippy --workspace --all-targets -- -D warnings
 # - Empates mas alla de MAX_WRITE_ATTEMPTS (4) terminan en 409: no hay
 #   medida de ese camino por fuerza bruta; es el cierre por el lado
 #   cerrado del escritor que no gana su carrera.
+
+================================================================================
+# RONDA 2 (residuales P2 de la revision independiente), arbol 4015375
+#
+# fecha real de la corrida: 2026-12-05 (UTC)
+# commit atribuido: 4015375 fix(mcp): el reintento adopta el registro fresco
+#   entero, deja traza y dice que quedo (encima de 67d313c, la ronda 1)
+#
+# Que se mide: los tres residuales, cada uno con su prueba de barrera:
+# - F-1 (el borde real del AC#2): dos corridas cruzadas sobre el MISMO
+#   registro con un upstream que MUTA entre sus lecturas (el fixture
+#   scripted sirve una pagina distinta por peticion: active, active,
+#   deleted). La perdedora queda retenida en la puerta de su escritura
+#   con el listado viejo; la ganadora escribe el retiro entera en medio;
+#   el reintento de la perdedora adopta el registro fresco ENTERO y el
+#   retiro queda (deleted + approved, la lectura lo niega). SIN el fix el
+#   registro final vuelve a decir active: el enmascaramiento, reproducido.
+# - F-2: la resistencia del catalogo (el rechazo TIPADO del almacen real,
+#   PreconditionFailed, intento a intento) agota los 4 intentos de una
+#   revision; la respuesta es 409 y el sumidero de auditoria del
+#   laboratorio guarda UNA traza mcp.mirror.review Denied. SIN el fix, la
+#   traza no existe.
+# - F-3: la respuesta de la corrida perdedora de la carrera del estado
+#   (la misma prueba de barrera de la ronda 1) informa ahora la watermark
+#   y el cursor del estado que QUEDO persistido.
+#
+# Que NO se afirma de esta ronda:
+# - F-1 NO cabe de forma determinista en la IT del grafo: el tramo entre
+#   la lectura del registro y su escritura vive dentro del binario real y
+#   no hay puerta externa (HTTP ni fixture) que lo detenga ahi; es el
+#   mismo limite declarado en la ronda 1 para la carrera del registro.
+#   El mecanismo de escritura condicional del registro SI corre contra el
+#   escritor Dgraph real en la IT de la ronda 1 (CAS del estado).
+# - El ROJO de esta ronda se corrio una sola vez (contra los fixes
+#   revertidos en el arbol), en la misma sesion; el literal queda abajo.
+
+--------------------------------------------------------------------------------
+# EL ROJO DE LA RONDA 2 (fixes F-1 y F-2 revertidos, pruebas identicas)
+#
+# $ cargo test --test hsp380_mcp_mirror -- --test-threads=1 \
+#     the_run_that_loses_the_race a_review_that_loses
+
+
+thread 'the_run_that_loses_the_race_does_not_mask_the_retirement_the_winner_saw' (2317336) panicked at tests/hsp380_mcp_mirror.rs:1205:5:
+assertion `left == right` failed: the retirement the winner saw is not masked by the older listing: {"name":"io.modelcontextprotocol/filesystem","version":"2.0.0","provenance":{"upstream_id":"official","upstream_base":"http://127.0.0.1:38437/","status":"active","status_message":null,"published_at":"2026-11-01T00:00:00Z","is_latest":true,"retrieved_at":"2026-12-05T22:30:23.637395870Z","document_digest":"59cc0ba9ec9d271443487ed8fa145090ea630db0ee3f86689f808c8077865a5d"},"approval":{"state":"approved","by":"hrn:hodei:iam::acme:User/alice","at":"2026-12-05T22:30:23.618995431Z"},"packages":[],"valid_until":"2026-12-05T22:30:23.638395870Z"}
+  left: String("active")
+ right: "deleted"
+
+
+failures:
+    a_review_that_loses_its_race_past_every_attempt_leaves_its_trace
+    the_run_that_loses_the_race_does_not_mask_the_retirement_the_winner_saw
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 19 filtered out; finished in 0.13s
+
+error: test failed, to rerun pass `--test hsp380_mcp_mirror`
+
+--------------------------------------------------------------------------------
+# EL VERDE DE LA RONDA 2 (arbol 4015375)
+
+$ cargo test --test hsp380_mcp_mirror   (21: las 19 de la ronda 1 + F-1 + F-2)
+test a_stale_copy_is_not_served ... ok
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+
+
+$ HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19431 HODEI_GRAPH_IT_ADMIN=127.0.0.1:19430 HODEI_GRAPH_IT_USER=groot HODEI_GRAPH_IT_PASSWORD=password HODEI_REQUIRE_IT=1 cargo test --test hsp380_mcp_mirror_it -- --test-threads=1
+test two_runs_that_overlap_leave_the_watermark_of_the_newest_one ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.28s
+
+
+$ cargo test -p hodei-catalog mcp::mirror
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 441 filtered out; finished in 0.00s
+
+$ cargo test --test hsp383_mcp_group --test hsp372_mcp_registry
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.18s
+
+$ cargo fmt --all -- --check
+(limpio: sin salida)
+
+$ cargo clippy --workspace --all-targets -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.64s
