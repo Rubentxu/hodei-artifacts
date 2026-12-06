@@ -558,6 +558,7 @@ fn every_serde_config_field_is_documented_in_configuration_md() {
         profile: None,
         part_size: None,
         max_inflight_parts: None,
+        small_object_threshold: None,
     });
     config.graph = Some(GraphClientConfig {
         endpoint: "127.0.0.1:9080".into(),

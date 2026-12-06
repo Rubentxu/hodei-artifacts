@@ -562,6 +562,13 @@ async fn the_content_store(
             if let Some(parts) = table.max_inflight_parts {
                 s3_config = s3_config.with_max_inflight_parts(parts as usize);
             }
+            // The small-object threshold (HSP-412): content under it is
+            // published with one conditional PUT and no multipart upload.
+            // The store re-checks it against the part size; the
+            // configuration validation already refuses anything above.
+            if let Some(threshold) = table.small_object_threshold {
+                s3_config = s3_config.with_small_object_threshold(threshold as usize);
+            }
             if upload_budget.is_joint() {
                 s3_config = s3_config.with_budget(Arc::new(
                     crate::upload_budget::MultipartBudgetAdapter::new(upload_budget.clone()),

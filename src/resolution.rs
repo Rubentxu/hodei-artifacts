@@ -1311,10 +1311,23 @@ pub(crate) async fn write_content(
         .quota
         .begin(account, None)
         .map_err(ResolutionError::Quota)?;
-    let mut session = store
-        .begin()
-        .await
-        .map_err(|error| the_blob_error(&error))?;
+    // The write strategy's strongest precondition travels here (HSP-412):
+    // a DECLARED digest is known before any byte moves, so the store may
+    // open its upload straight on the CAS key -- the direct multipart
+    // route -- wherever its capability matrix accredits every
+    // precondition. Undeclared content keeps the ordinary session: the
+    // route stays with the store, and the commit validates the digest
+    // exactly as always.
+    let mut session = match &declared {
+        Some(expected) => store
+            .begin_declared(expected)
+            .await
+            .map_err(|error| the_blob_error(&error))?,
+        None => store
+            .begin()
+            .await
+            .map_err(|error| the_blob_error(&error))?,
+    };
     let mut hasher = Sha256::new();
     let mut length: u64 = 0;
     let limit = state.max_body_size as u64;
