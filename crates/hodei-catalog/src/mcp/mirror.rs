@@ -557,6 +557,12 @@ fn the_later_moment(
 /// are the identity of the descriptor.
 pub const THE_DOCUMENTS_PREFIX: &str = "descriptors/";
 
+/// The prefix of the catalog that holds the records of the mirror: the
+/// mutable companions of the documents, whose coordinates name the
+/// descriptor with the mark of a record (`{name}#record`) and carry the
+/// digest of the record itself.
+pub const THE_RECORDS_PREFIX: &str = "records/";
+
 /// The path of the manufacturer's document of a mirrored descriptor.
 pub fn document_path(namespace: &str, name: &str, version: &str) -> String {
     format!("descriptors/{namespace}/{name}/{version}.json")

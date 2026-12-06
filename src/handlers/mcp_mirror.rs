@@ -23,6 +23,7 @@
 //! synchronization is the **configured** upstream, and the addresses of a
 //! descriptor never decide where the service goes.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::{
@@ -1298,6 +1299,11 @@ pub(crate) async fn the_window(
         let handed = page.items.len();
         examined += handed;
         more = page.more;
+        // The rows of the page that carry the mark of a document, in the
+        // order the page handed them: the order the records of the window
+        // keep.
+        let mut documents: Vec<(hodei_catalog::AssetRecord, String, String)> = Vec::new();
+        let mut rows_of_name: BTreeMap<String, usize> = BTreeMap::new();
         for asset in page.items {
             after = Some((
                 asset.coordinates.package_name.clone(),
@@ -1311,10 +1317,36 @@ pub(crate) async fn the_window(
             {
                 continue;
             }
-            let parsed = mcp::ServerName::parse(&name).map_err(|_| the_divergent_identity())?;
-            let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &version);
-            let Some(record) = the_record(state, reader.as_ref(), account, &record_path).await?
-            else {
+            *rows_of_name.entry(name.clone()).or_default() += 1;
+            documents.push((asset, name, version));
+        }
+        // The companions of the page, read **grouped**: the documents of
+        // one name that land in one window share their records, and the
+        // records of one name are one read by the canonical key of the
+        // package — not one read of a path per version. A name that holds
+        // a single row in the page keeps the exact read of its one
+        // companion: grouping one row would not reduce the queries. The
+        // cache holds the read itself, not what it found: a name whose
+        // companions are all missing is read once, not once per version.
+        let mut grouped: BTreeMap<String, Option<BTreeMap<String, MirrorRecord>>> = BTreeMap::new();
+        for (asset, name, version) in documents {
+            let record = if rows_of_name.get(&name).copied().unwrap_or(0) > 1 {
+                let cached = grouped.entry(name.clone()).or_insert(None);
+                if cached.is_none() {
+                    *cached = Some(
+                        the_companions_of_the_name(state, reader.as_ref(), account, &name).await?,
+                    );
+                }
+                cached
+                    .as_ref()
+                    .and_then(|companions| companions.get(&version))
+                    .cloned()
+            } else {
+                let parsed = mcp::ServerName::parse(&name).map_err(|_| the_divergent_identity())?;
+                let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &version);
+                the_record(state, reader.as_ref(), account, &record_path).await?
+            };
+            let Some(record) = record else {
                 continue;
             };
             if record.name != name || record.version != version {
@@ -1342,6 +1374,51 @@ pub(crate) async fn the_window(
         more,
         examined,
     })
+}
+
+/// The companion records of one name, read **grouped**: the rows under the
+/// records prefix whose coordinates name the descriptor with the mark of a
+/// record (`{name}#record`), reached through the canonical key of the
+/// package in one read of the catalog. A record whose bytes cannot be read
+/// as a record is no companion, the same refusal the exact read answers
+/// with.
+///
+/// The grouped read is the read of the **listing**: the integrity checks
+/// the download path makes on one asset (the version row and the blob
+/// reference of the exact path) are not the checks the walk of the listing
+/// needs — the record it serves is the one whose identity adds up with the
+/// document beside it, and the bytes come from the content store by their
+/// own digest.
+async fn the_companions_of_the_name(
+    state: &AppState,
+    reader: &dyn CatalogReader,
+    account: &str,
+    name: &str,
+) -> Result<BTreeMap<String, MirrorRecord>, Failure> {
+    let assets = reader
+        .assets_of_package(
+            account,
+            mirror::MIRROR_REPOSITORY_KEY,
+            mirror::THE_RECORDS_PREFIX,
+            &format!("{name}#record"),
+        )
+        .await
+        .map_err(|error| the_catalog_error(&error))?;
+    let mut by_version = BTreeMap::new();
+    for asset in assets {
+        let Some((_, version)) = mirror::the_record_at(&asset.asset_path) else {
+            continue;
+        };
+        let bytes = the_content(state, &asset.digest).await?;
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<MirrorRecord>(&text) else {
+            continue;
+        };
+        by_version.insert(version, record);
+    }
+    Ok(by_version)
 }
 
 /// The servable records of one name, read by the identity.

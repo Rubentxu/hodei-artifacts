@@ -279,6 +279,11 @@ struct ListingProbe {
     inner: Arc<MemoryCatalog>,
     /// The rows handed out by the listing reads, since the last mark.
     rows_served: AtomicUsize,
+    /// The reads of one exact asset (the read of a path), since the last
+    /// mark.
+    asset_reads: AtomicUsize,
+    /// The reads of one package by its canonical key, since the last mark.
+    package_reads: AtomicUsize,
 }
 
 impl ListingProbe {
@@ -286,17 +291,31 @@ impl ListingProbe {
         Arc::new(Self {
             inner: Arc::new(MemoryCatalog::default()),
             rows_served: AtomicUsize::new(0),
+            asset_reads: AtomicUsize::new(0),
+            package_reads: AtomicUsize::new(0),
         })
     }
 
     /// Marks the counter, before a request.
     fn mark(&self) {
         self.rows_served.store(0, Ordering::SeqCst);
+        self.asset_reads.store(0, Ordering::SeqCst);
+        self.package_reads.store(0, Ordering::SeqCst);
     }
 
     /// The rows the catalog handed to the handler since the mark.
     fn rows_served(&self) -> usize {
         self.rows_served.load(Ordering::SeqCst)
+    }
+
+    /// The reads of one exact asset since the mark.
+    fn asset_reads(&self) -> usize {
+        self.asset_reads.load(Ordering::SeqCst)
+    }
+
+    /// The reads of one package by its canonical key since the mark.
+    fn package_reads(&self) -> usize {
+        self.package_reads.load(Ordering::SeqCst)
     }
 
     /// The count of a listing read, recorded.
@@ -357,6 +376,7 @@ impl CatalogReader for ListingProbe {
             .assets_of_package(principal_account, repository, prefix, package_name)
             .await?;
         self.count(assets.len());
+        self.package_reads.fetch_add(1, Ordering::SeqCst);
         Ok(assets)
     }
 
@@ -366,6 +386,7 @@ impl CatalogReader for ListingProbe {
         repository: &str,
         asset_path: &str,
     ) -> Result<AssetRecord, CatalogError> {
+        self.asset_reads.fetch_add(1, Ordering::SeqCst);
         self.inner
             .asset(principal_account, repository, asset_path)
             .await
@@ -1210,5 +1231,89 @@ async fn the_group_page_stops_at_the_budget_and_keeps_the_walk_coherent() {
     assert!(
         requests <= (private_corpus + mirror_corpus) / budget + 6,
         "the group is amortized over {requests} requests, one budget at a time"
+    );
+}
+
+/// The companion records of one name are read **grouped**: the documents of
+/// one name that land in one window share their records, and the records
+/// of the name are one read by the canonical key of the package — not one
+/// read of a path per version. The queries the listing pays are the ones
+/// the grouping reduces.
+///
+/// HSP-394 (F04): the walk read the companion record of every document
+/// row at its exact path, one read of a path per version of the name.
+#[tokio::test]
+async fn the_companion_records_of_one_name_are_read_grouped() {
+    let dir = tempfile::tempdir().expect("the directory of the laboratory");
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let probe = ListingProbe::new();
+    probe
+        .inner
+        .add_repository(ACCOUNT, MIRROR_KEY, RepositoryFormat::Raw);
+    // Two names with three versions each: the six documents land in one
+    // window, and every name holds more than one row of it.
+    for name in ["io.mirror/first", "io.mirror/second"] {
+        for version in ["1.0.0", "1.1.0", "2.0.0"] {
+            let digest =
+                seed_a_mirror_document(&probe.inner, Some(store.as_ref()), name, version).await;
+            seed_a_mirror_record(&probe.inner, &store, name, version, digest).await;
+        }
+    }
+    let app = the_probed_app(probe.clone(), store);
+
+    probe.mark();
+    let (status, listing) = the_answer(
+        app.clone(),
+        request(
+            "GET",
+            "/api/v1/mcp/mirror/servers?limit=20",
+            Some("alice"),
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the page of the mirror answers: {listing}"
+    );
+    let served = the_mirror_names(&listing);
+    let expected_versions = ["1.0.0", "1.1.0", "2.0.0"];
+    let expected: Vec<String> = ["io.mirror/first", "io.mirror/second"]
+        .iter()
+        .flat_map(|name| {
+            expected_versions
+                .iter()
+                .map(move |version| format!("{name}@{version}"))
+        })
+        .collect();
+    let served_pairs: Vec<String> = listing["servers"]
+        .as_array()
+        .expect("the listing carries the records")
+        .iter()
+        .map(|item| {
+            format!(
+                "{}@{}",
+                item["name"].as_str().expect("the name"),
+                item["version"].as_str().expect("the version")
+            )
+        })
+        .collect();
+    assert_eq!(
+        served_pairs, expected,
+        "the walk serves every servable record once, in the order of the contract: {listing}"
+    );
+    assert_eq!(served.len(), 6, "every version of every name is served");
+    // The reads the walk paid: one read of the package per name, and no
+    // read of a path at all.
+    assert_eq!(
+        probe.package_reads(),
+        2,
+        "the companions of each name are one read by the canonical key"
+    );
+    assert_eq!(
+        probe.asset_reads(),
+        0,
+        "no companion is read at its exact path when the name shares the window"
     );
 }
