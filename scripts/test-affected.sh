@@ -429,11 +429,19 @@ budget_expired() {
 # process table, or nothing is signaled. A recycled pgid never gets a
 # signal from this script (HSP-397).
 group_identity_matches() {
-    local reg_file="$1" record leader lstart observed
+    local reg_file="$1" record leader lstart observed pgid
+    # The pgid comes from the registration file's NAME, the token from its
+    # content: both must name the same leader, or nothing is signaled. A
+    # file named after one group while holding another leader's token
+    # verifies nothing (HSP-397 review hardening).
+    pgid="$(basename "${reg_file}")"
+    pgid="${pgid%%.*}"
+    case "${pgid}" in ''|*[!0-9]*) return 1 ;; esac
     record="$(cat "${reg_file}" 2>/dev/null || true)"
     record="$(printf '%s' "${record}" | sed 's/[[:space:]]\{1,\}/ /g; s/^ //; s/ $//')"
     leader="${record%% *}"
     lstart="${record#* }"
+    [ "${leader}" = "${pgid}" ] || return 1
     case "${leader}" in ''|*[!0-9]*) return 1 ;; esac
     [ -n "${lstart}" ] || return 1
     observed="$(group_identity_token "${leader}")"
