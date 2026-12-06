@@ -6,7 +6,10 @@
 //! - the **destination is the deployment's**, never the request's;
 //! - the bytes are read from the origin and hashed **here**: bytes that do not
 //!   hash to the digest are never written anywhere, so a damaged origin does
-//!   not spread (the remedy is the repair, not the migration);
+//!   not spread (the remedy is the repair, not the migration); they travel
+//!   in ONE bounded transfer (HSP-413): a continuous read session, hashed
+//!   incrementally into a write session of the destination -- the temporary
+//!   staging --, never the whole object collected in process;
 //! - after the destination stored them they are verified again by re-hashing
 //!   what the destination holds; only then is the digest reported `migrated`;
 //! - the origin is **never written and never deleted** by a migration. There is
@@ -32,8 +35,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hodei_evidence::ContentDigest;
+use hodei_hub::blob::{BlobReadSession, BlobWriteSession, CommitExpectation, ReadRequest};
 use hodei_hub::{BlobError, BlobStore};
 use serde::Serialize;
+
+use super::transfer;
 
 /// The most migrations that run at the same time.
 pub const MAX_CONCURRENT: usize = 2;
@@ -369,6 +375,136 @@ impl Run {
             return Moved::Deferred;
         }
 
+        // The transfer (HSP-413): the bytes come from the origin through
+        // ONE continuous read session into a write session of the
+        // destination, hashed here as they pass. The write session is the
+        // temporary staging: the commit publishes only what matches, and
+        // every failure before the commit aborts the staging -- no partial
+        // reference ever remains.
+        //
+        // The fallback belongs to the open: whatever the reason the origin
+        // does not hand over a session -- it does not stream, the call was
+        // cut short, the copy is already gone --, its own verified read
+        // takes over, exactly as before, and that verdict is the one the
+        // materialized transfer would have given. While nothing has been
+        // written anywhere.
+        let opened = self
+            .io(
+                self.source.open_read(
+                    digest,
+                    ReadRequest {
+                        range: None,
+                        expected_length: Some(length),
+                    },
+                ),
+            )
+            .await;
+        let mut session = match opened {
+            Ok(session) => session,
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "the origin does not open a read session: its verified read takes over"
+                );
+                return self.one_materialized(digest, copied).await;
+            }
+        };
+
+        let write_opened = self.io(self.destination.begin_declared(digest)).await;
+        let mut write = match write_opened {
+            Ok(write) => write,
+            Err(error) => {
+                let _ = session.close().await;
+                tracing::error!(%error, "the destination could not stage the bytes");
+                return Moved::DestinationFailed;
+            }
+        };
+
+        let moved = self
+            .pump_then_publish(digest, &mut *session, &mut *write, copied)
+            .await;
+        if !matches!(moved, Moved::Migrated { .. }) {
+            // Nothing was published: the staging dies with the failure.
+            let _ = write.abort().await;
+        }
+        let _ = session.close().await;
+        moved
+    }
+
+    /// The heart of the bounded transfer: pump the origin into the write
+    /// session of the destination, publish with the commit, and read the
+    /// copy back. Every failure leaves the staging aborted and the origin
+    /// untouched: a migration never deletes or writes the origin, and never
+    /// publishes what it has not verified.
+    async fn pump_then_publish(
+        &self,
+        digest: &ContentDigest,
+        session: &mut dyn BlobReadSession,
+        write: &mut dyn BlobWriteSession,
+        copied: &mut u64,
+    ) -> Moved {
+        let bound = transfer::Bound::Until {
+            per_call: self.io_timeout,
+            deadline: self.deadline,
+        };
+        let pumped = match transfer::pump(&bound, session, write, digest, self.max_blob_bytes).await
+        {
+            Ok(pumped) => pumped,
+            // The ceiling that applies while reading keeps the name the
+            // materialized transfer gave it: the origin lied about its
+            // length, and a lying origin is corrupt.
+            Err(transfer::PumpFailure::TooLarge { .. }) => return Moved::SourceCorrupt,
+            // The only check that matters, made here and not delegated to
+            // the origin: nothing that does not hash to the digest is ever
+            // written.
+            Err(transfer::PumpFailure::Mismatch) => return Moved::SourceCorrupt,
+            Err(transfer::PumpFailure::Source(BlobError::NotFound)) => {
+                return Moved::SourceAbsent;
+            }
+            Err(transfer::PumpFailure::Source(
+                BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. },
+            )) => return Moved::SourceCorrupt,
+            Err(transfer::PumpFailure::SourceTimedOut)
+            | Err(transfer::PumpFailure::Source(_)) => {
+                tracing::error!("the origin could not be read");
+                return Moved::SourceFailed;
+            }
+            Err(transfer::PumpFailure::DestinationTimedOut)
+            | Err(transfer::PumpFailure::Destination(_)) => {
+                tracing::error!("the destination could not take the bytes");
+                return Moved::DestinationFailed;
+            }
+        };
+
+        // The publication: the commit publishes exactly what matches the
+        // digest and the length, under the destination's rules.
+        match self
+            .io(write.commit(CommitExpectation {
+                digest: digest.clone(),
+                length: pumped.bytes,
+            }))
+            .await
+        {
+            Ok(stored) if &stored == digest => {}
+            Ok(_) => return Moved::DestinationFailed,
+            Err(error) => {
+                tracing::error!(%error, "the destination could not store the bytes");
+                return Moved::DestinationFailed;
+            }
+        }
+        // A copy that is not read back is a claim, not a fact.
+        if self.io(self.destination.verify(digest)).await.is_err() {
+            return Moved::DestinationFailed;
+        }
+        *copied += pumped.bytes;
+        Moved::Migrated { bytes: pumped.bytes }
+    }
+
+    /// The materialized transfer: the origin's own verified read takes over
+    /// for the stores that do not open a session. It is the transfer of
+    /// HSP-163 exactly as it was: the bytes come whole from the origin, are
+    /// hashed here, and nothing is written until they match.
+    async fn one_materialized(&self, digest: &ContentDigest, copied: &mut u64) -> Moved {
         let bytes = match self.io(self.source.get(digest)).await {
             Ok(bytes) => bytes,
             Err(BlobError::NotFound) => return Moved::SourceAbsent,
