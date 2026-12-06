@@ -42,6 +42,13 @@
 #                 nunca cuenta como verde entero)
 #   --report RUTA   donde escribe el informe JSON
 #
+# Cada corrida vive en su propio directorio target/test-affected/run.<pid>/
+# (plan, schedule, results, phases, output y logs): dos corridas
+# concurrentes en el mismo checkout no se pisan (HSP-397). La cancelacion
+# (presupuesto, TERM/INT) re-verifica la identidad de cada grupo registrado
+# antes de senalar y registra por ROL (worker/paso), de modo que el
+# unregister del paso no deja al worker sin cobertura.
+#
 # Salida: 0 si todo esta bien, 1 si algo falla.
 
 set -euo pipefail
@@ -153,11 +160,37 @@ BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo HEAD)"
 
 # ───────────────────────── el plan ─────────────────────────
 
+# El estado de cada corrida vive en su PROPIO directorio (HSP-397 F12):
+# plan, schedule, results, phases, output y logs van dentro de run.$$,
+# debajo de PLAN_DIR. Dos corridas concurrentes de este script en el
+# mismo checkout ya no comparten --ni se borran-- el estado: cada una
+# escribe y limpia solo su directorio. El pid se puede reciclar: por eso
+# la ruta de ESTA corrida se limpia siempre al empezar, y los restos de
+# corridas muertas se barren al arranque (un pid vivo de otra corrida
+# nunca se toca: se comprueba la existencia en /proc, no la senal).
 PLAN_DIR="${GIT_ROOT}/target/test-affected"
-mkdir -p "${PLAN_DIR}/logs"
+RUN_ID="run.$$"
+RUN_DIR="${PLAN_DIR}/${RUN_ID}"
+
+prune_dead_run_dirs() {
+    local dir owner_pid
+    for dir in "${PLAN_DIR}"/run.*; do
+        [ -d "${dir}" ] || continue
+        [ "${dir}" != "${RUN_DIR}" ] || continue
+        owner_pid="$(basename "${dir}")"
+        owner_pid="${owner_pid#run.}"
+        case "${owner_pid}" in ''|*[!0-9]*) continue ;; esac
+        if [ ! -d "/proc/${owner_pid}" ]; then
+            rm -rf "${dir}"
+        fi
+    done
+}
+prune_dead_run_dirs
+rm -rf "${RUN_DIR}"
+mkdir -p "${RUN_DIR}/logs"
 
 if [ -z "${REPORT_PATH}" ]; then
-    REPORT_PATH="${PLAN_DIR}/report.json"
+    REPORT_PATH="${RUN_DIR}/report.json"
 elif [ "${REPORT_PATH#/}" = "${REPORT_PATH}" ]; then
     REPORT_PATH="${GIT_ROOT}/${REPORT_PATH}"
 fi
@@ -173,8 +206,8 @@ if ! printf '%s\n' "${FILES}" | python3 "${PLANNER}" plan \
         --fmt "${RUN_CLIPPY}" \
         --tests "${RUN_TESTS}" \
         --force-openapi "${RUN_OPENAPI}" \
-        --out "${PLAN_DIR}/plan.json" \
-        --tsv "${PLAN_DIR}/plan.tsv"; then
+        --out "${RUN_DIR}/plan.json" \
+        --tsv "${RUN_DIR}/plan.tsv"; then
     echo "no se pudo calcular el plan de lo afectado: no se ejecuta ninguna prueba" >&2
     exit 1
 fi
@@ -182,9 +215,10 @@ fi
 echo "── comparacion ──"
 echo "  base: ${BASE_REF} -> ${BASE_COMMIT} (ancestro comun ${MERGE_BASE})"
 echo "  commit: ${HEAD_COMMIT} (${BRANCH})"
+echo "  corrida: ${RUN_DIR}"
 echo "  ficheros cambiados: $(printf '%s\n' "${FILES}" | grep -c . || true)"
 
-python3 "${PLANNER}" explain --plan "${PLAN_DIR}/plan.json"
+python3 "${PLANNER}" explain --plan "${RUN_DIR}/plan.json"
 
 # ─────────────────── la seleccion de reevaluacion ───────────────────
 
@@ -193,7 +227,7 @@ python3 "${PLANNER}" explain --plan "${PLAN_DIR}/plan.json"
 # cuenta como verde entero.
 declare -A ONLY_GATES_SET=()
 if [ -n "${ONLY_GATES}" ]; then
-    PLAN_GATES="$(python3 - "${PLAN_DIR}/plan.json" <<'PYSEL'
+    PLAN_GATES="$(python3 - "${RUN_DIR}/plan.json" <<'PYSEL'
 import json
 import sys
 
@@ -270,31 +304,29 @@ if [ "${PLAN_ONLY}" = "1" ]; then
     echo "── plan ──"
     echo "  no se ejecuta nada: es un plan, no un resultado"
     python3 "${PLANNER}" report \
-        --plan "${PLAN_DIR}/plan.json" \
+        --plan "${RUN_DIR}/plan.json" \
         --out "${REPORT_PATH}" \
         --mode plan \
         --limits "${LIMITS}"
     exit 0
 fi
 
-SCHEDULE_DIR="${PLAN_DIR}/schedule"
+SCHEDULE_DIR="${RUN_DIR}/schedule"
 COMPILE_STATUS_DIR="${SCHEDULE_DIR}/compile_status"
-RESULTS_DIR="${PLAN_DIR}/results.d"
-PHASES_DIR="${PLAN_DIR}/phases.d"
-OUTPUT_DIR="${PLAN_DIR}/output.d"
+RESULTS_DIR="${RUN_DIR}/results.d"
+PHASES_DIR="${RUN_DIR}/phases.d"
+OUTPUT_DIR="${RUN_DIR}/output.d"
 
-rm -rf "${SCHEDULE_DIR}" "${RESULTS_DIR}" "${PHASES_DIR}" "${OUTPUT_DIR}"
-rm -f "${PLAN_DIR}"/logs/*.log "${PLAN_DIR}"/logs/*.usage
-mkdir -p "${PLAN_DIR}/logs" "${SCHEDULE_DIR}" "${COMPILE_STATUS_DIR}" "${RESULTS_DIR}" "${PHASES_DIR}" "${OUTPUT_DIR}"
+mkdir -p "${RUN_DIR}/logs" "${SCHEDULE_DIR}" "${COMPILE_STATUS_DIR}" "${RESULTS_DIR}" "${PHASES_DIR}" "${OUTPUT_DIR}"
 
-RESULTS="${PLAN_DIR}/results.tsv"
+RESULTS="${RUN_DIR}/results.tsv"
 : > "${RESULTS}"
 
 # Per-phase measurements (HSP-290): one row per measured step of a gate with
 # gate, phase, status, duration_ms, cpu_user_ms, cpu_sys_ms, max_rss_kib.
 # CPU and RSS come from GNU time (rusage of the reaped process tree); where
 # the host has no GNU time they are written as UNKNOWN, never as zero.
-PHASES="${PLAN_DIR}/phases.tsv"
+PHASES="${RUN_DIR}/phases.tsv"
 : > "${PHASES}"
 
 HAVE_TIME=0
@@ -315,7 +347,7 @@ sanitize_key() {
     printf '%s' "$1" | tr ':/ ' '___'
 }
 
-# ───────────── presupuesto de entrega y cancelacion (HSP-392) ─────────────
+# ───────── presupuesto de entrega y cancelacion (HSP-392 + HSP-397) ─────────
 #
 # `--budget-seconds N` pone un presupuesto de pared a la ejecucion. Al
 # agotarse: se paran SOLO los grupos de proceso que este script registro
@@ -326,50 +358,130 @@ sanitize_key() {
 # la evidencia quedan guardados (plan, results, phases, logs, informe) y se
 # propone la reevaluacion seleccionable con --only-gates.
 #
-# El estado es POR CORRIDA (namespacing con $$): dos corridas concurrentes
-# del script no comparten registros ni flag, un vigilante huerfano no puede
-# barrer el WORKERS_DIR de otra corrida, y un flag escrito por una corrida no
-# rotula la de al lado. El pid puede reciclarse: por eso el borrado al empezar
-# la ejecucion limpia SIEMPRE las rutas de esta corrida.
+# El estado es POR CORRIDA (HSP-397 F12): todo, incluido el registro de
+# cancelacion y el flag de agotamiento, vive dentro de RUN_DIR (run.$$), asi
+# que dos corridas concurrentes del script no comparten registros ni flag,
+# un vigilante huerfano no puede barrer el registro de otra corrida y un
+# flag escrito por una corrida no rotula la de al lado.
+#
+# El registro es POR ROL (HSP-397 F13): en la lane paralela el paso comparte
+# el grupo del worker (bash 5.3: hereda el grupo), asi que un registro de un
+# solo fichero por pgid se lo disputan dos roles. El paso registra
+# `<pgid>.step` y el worker `<pgid>.worker`: el unregister del paso solo
+# borra su fichero y el registro del worker sobrevive; un presupuesto que
+# expira DESPUES de terminar un paso todavia alcanza al worker vivo.
+#
+# Cada fichero guarda el TOKEN DE IDENTIDAD del lider del grupo:
+# `<lider_pid> <lider_lstart>`. ANTES DE CADA SENAL se re-verifica el token
+# contra ps: si el lider ya no existe, o existe pero su lstart difiere (el
+# pid se reciclo en otro proceso) o ya no lidera ese grupo, NO se senala
+# nada. Un pgid reciclado jamas recibe una senal de este script.
 BUDGET_ACTIVE=0
-WORKERS_DIR="${PLAN_DIR}/budget.$$.workers.d"
-EXPIRED_FLAG="${PLAN_DIR}/budget.$$.expired"
+WORKERS_DIR="${RUN_DIR}/workers.d"
+EXPIRED_FLAG="${RUN_DIR}/budget.expired"
 WATCHDOG_PID=""
 
-register_worker() {
-    : > "${WORKERS_DIR}/$1"
+# Identity token of a live process: "<pgid> <lstart>", whitespace
+# normalized, LC_ALL=C so the date format does not drift. Empty when the
+# process is gone.
+group_identity_token() {
+    local token
+    token="$(LC_ALL=C ps -o pgid=,lstart= -p "$1" 2>/dev/null || true)"
+    printf '%s' "${token}" | sed 's/[[:space:]]\{1,\}/ /g; s/^ //; s/ $//'
 }
 
-unregister_worker() {
-    rm -f "${WORKERS_DIR}/$1"
+register_group() {
+    # register_group <pgid> <role> <leader_pid>: the file name carries the
+    # role, the content carries the leader's identity token.
+    local pgid="$1" role="$2" leader="$3" token
+    token="$(group_identity_token "${leader}")"
+    printf '%s\n' "${token}" > "${WORKERS_DIR}/${pgid}.${role}"
+}
+
+align_step_registration() {
+    # align_step_registration <step_pid> <expected_pgid> <role>: cross-check
+    # the deduced pgid against ps once the step is running. The registration
+    # already exists, so this only ever CORRECTS it: if the step is gone,
+    # there is nothing to align; if the observed group matches, nothing
+    # changes; if it differs, the registration moves to the observed group
+    # (the group leader is the process whose pid equals the pgid).
+    local step_pid="$1" expected_pgid="$2" role="$3" observed
+    observed="$(LC_ALL=C ps -o pgid= -p "${step_pid}" 2>/dev/null || true)"
+    observed="$(printf '%s' "${observed}" | tr -d '[:space:]')"
+    [ -n "${observed}" ] || return 0
+    [ "${observed}" != "${expected_pgid}" ] || return 0
+    case "${observed}" in ''|*[!0-9]*) return 0 ;; esac
+    unregister_group "${expected_pgid}" "${role}"
+    register_group "${observed}" "${role}" "${observed}"
+}
+
+unregister_group() {
+    # Only the exact role file: the worker's registration survives the
+    # step's unregister (HSP-397 F13).
+    rm -f "${WORKERS_DIR}/$1.$2"
 }
 
 budget_expired() {
     [ -f "${EXPIRED_FLAG}" ]
 }
 
+# Re-verify BEFORE every signal: the recorded token must match the live
+# process table, or nothing is signaled. A recycled pgid never gets a
+# signal from this script (HSP-397).
+group_identity_matches() {
+    local reg_file="$1" record leader lstart observed
+    record="$(cat "${reg_file}" 2>/dev/null || true)"
+    record="$(printf '%s' "${record}" | sed 's/[[:space:]]\{1,\}/ /g; s/^ //; s/ $//')"
+    leader="${record%% *}"
+    lstart="${record#* }"
+    case "${leader}" in ''|*[!0-9]*) return 1 ;; esac
+    [ -n "${lstart}" ] || return 1
+    observed="$(group_identity_token "${leader}")"
+    [ "${observed}" = "${leader} ${lstart}" ] || return 1
+    return 0
+}
+
+# Cancel registered groups: re-verify identity, then signal. Never trust a
+# registration file blindly, never signal anything this script did not
+# register (fencing, HSP-392).
+signal_registered_groups() {
+    local signal="$1" reg pgid
+    [ -d "${WORKERS_DIR}" ] || return 0
+    for reg in "${WORKERS_DIR}"/*; do
+        [ -e "${reg}" ] || continue
+        pgid="$(basename "${reg}")"
+        pgid="${pgid%%.*}"
+        case "${pgid}" in ''|*[!0-9]*) continue ;; esac
+        if group_identity_matches "${reg}"; then
+            kill "${signal}" -- "-${pgid}" 2>/dev/null || true
+        fi
+    done
+}
+
 # El vigilante del presupuesto: espera la fecha limite, declara el
 # agotamiento y frena los grupos registrados. No mira ninguna otra cosa de
-# la maquina: lo que no registro este script no es candidato.
+# la maquina: lo que no registro este script no es candidato. Vuelve a
+# pasar TERM durante la gracia: un paso que se registra DESPUES del
+# agotamiento (ventana lanzamiento->registro) lo alcanza un pase posterior;
+# los que se registran aun mas tarde se cancelan a si mismos (comprobacion
+# tras el registro en run_step y en la lane), asi que la ventana queda
+# acotada por ambos lados.
 budget_watchdog() {
-    local deadline="$1" pgid
+    local deadline="$1" waited
+    # Granularidad fina al acercarse a la fecha limite: el TERM no llega
+    # hasta un segundo tarde, que es justo la ventana que este fix acota.
     while [ "$(now_ms)" -lt "${deadline}" ]; do
-        sleep 1
+        sleep 0.25
     done
     : > "${EXPIRED_FLAG}"
-    if [ -d "${WORKERS_DIR}" ]; then
-        for pgid in "${WORKERS_DIR}"/*; do
-            [ -e "${pgid}" ] || continue
-            kill -TERM -- "-$(basename "${pgid}")" 2>/dev/null || true
-        done
-    fi
-    sleep 5
-    if [ -d "${WORKERS_DIR}" ]; then
-        for pgid in "${WORKERS_DIR}"/*; do
-            [ -e "${pgid}" ] || continue
-            kill -KILL -- "-$(basename "${pgid}")" 2>/dev/null || true
-        done
-    fi
+    signal_registered_groups "-TERM"
+    waited=0
+    while [ "${waited}" -lt 5 ]; do
+        sleep 1
+        waited=$(( waited + 1 ))
+        signal_registered_groups "-TERM"
+    done
+    signal_registered_groups "-KILL"
 }
 
 # La seleccion --only-gates cubre algun gate de este grupo de compilacion.
@@ -395,7 +507,7 @@ append_phase_file() {
 # Materialize the structured execution schedule from plan.json (compile_plan + lanes).
 # Uses ASCII unit separator (0x1f) because it is non-whitespace for bash IFS, so
 # empty fields never collapse and spaces inside commands/reasons are preserved.
-if ! python3 - "${PLAN_DIR}/plan.json" "${SCHEDULE_DIR}" <<'PYEOF'
+if ! python3 - "${RUN_DIR}/plan.json" "${SCHEDULE_DIR}" <<'PYEOF'
 import json
 import os
 import sys
@@ -491,7 +603,7 @@ with open(os.path.join(out_dir, "serial_exclusive.tsv"), "w", encoding="utf-8") 
         ser_out.write(row + "\n")
 PYEOF
 then
-    echo "no se pudo leer el schedule de ${PLAN_DIR}/plan.json" >&2
+    echo "no se pudo leer el schedule de ${RUN_DIR}/plan.json" >&2
     exit 1
 fi
 
@@ -500,7 +612,8 @@ fi
 # wrapper INSIDE the bound so the rusage covers the real process tree.
 run_step() {
     local command="$1" log="$2"
-    local usage="${log}.${BASHPID:-$$}.usage" start end step_pid step_pgid
+    local usage="${log}.${BASHPID:-$$}.usage" start end step_pid
+    local reg_pgid reg_role group_leader group_safe
     local -a wrapper=()
     : > "${usage}"
     if [ "${HAVE_TIME}" = "1" ]; then
@@ -509,28 +622,53 @@ run_step() {
 
     start="$(now_ms)"
     if [ "${BUDGET_ACTIVE}" = "1" ]; then
-        # Paso cercado (HSP-392): se registra el GRUPO REAL del paso, no su
-        # pid. En el shell principal con `set -m` el paso es lider de su
-        # grupo (pgid == pid), pero dentro del subshell worker de la lane
-        # paralela NO lo es (bash 5.3: hereda el grupo del worker), y un
-        # kill -- -pid ajeno a un grupo falla con ESRCH. El pgid leido de ps
-        # es correcto en ambos carriles; si el paso ya termino, no hay nada
-        # que registrar.
+        # Paso cercado (HSP-392 + HSP-397): se registra el GRUPO del paso
+        # POR ROL (fichero <pgid>.step) con el token de identidad de su
+        # lider. El pgid se DEDUCE del contexto de lanzamiento, sin
+        # carrera: en el shell principal con `set -m` el paso arranca en
+        # un grupo nuevo cuyo lider es el propio paso (pgid == pid); en
+        # el subshell worker de la lane paralela NO hay job control
+        # (bash 5.3: hereda el grupo del worker, y el worker SI es lider
+        # de su grupo), asi que el pgid del paso es el BASHPID del
+        # worker. La lectura de ps despues del lanzamiento queda solo
+        # como comprobacion cruzada: corrige el registro si el grupo
+        # observado difiere, sin abrir una ventana sin registro.
+        reg_role="step"
+        if [ "${BASHPID}" = "$$" ]; then
+            group_safe=1
+        else
+            group_safe=0
+        fi
         if [ "${USE_BOUNDED}" = "1" ]; then
             bounded "${wrapper[@]}" bash -c "${command}" > "${log}" 2>&1 &
         else
             "${wrapper[@]}" bash -c "${command}" > "${log}" 2>&1 &
         fi
         step_pid=$!
-        step_pgid="$(ps -o pgid= -p "${step_pid}" 2>/dev/null || true)"
-        step_pgid="$(printf '%s' "${step_pgid}" | tr -d '[:space:]')"
-        if [ -n "${step_pgid}" ]; then
-            register_worker "${step_pgid}"
+        if [ "${group_safe}" = "1" ]; then
+            reg_pgid="${step_pid}"
+            group_leader="${step_pid}"
+        else
+            reg_pgid="${BASHPID}"
+            group_leader="${BASHPID}"
+        fi
+        register_group "${reg_pgid}" "${reg_role}" "${group_leader}"
+        align_step_registration "${step_pid}" "${reg_pgid}" "${reg_role}"
+        # Ventana lanzamiento->registro acotada (HSP-397): si el presupuesto
+        # expiro antes de este registro, el vigilante ya paso de largo. El
+        # paso se cancela a si mismo aqui. Desde el shell principal el paso
+        # lidera su propio grupo: se senala el grupo. Desde el subshell
+        # worker el grupo es el del propio worker: se senala solo el paso
+        # y el worker deja la marca NOT_RUN.
+        if budget_expired; then
+            if [ "${group_safe}" = "1" ]; then
+                kill -TERM -- "-${reg_pgid}" 2>/dev/null || true
+            else
+                kill -TERM "${step_pid}" 2>/dev/null || true
+            fi
         fi
         if wait "${step_pid}" 2>/dev/null; then STEP_EXIT=0; else STEP_EXIT=$?; fi
-        if [ -n "${step_pgid}" ]; then
-            unregister_worker "${step_pgid}"
-        fi
+        unregister_group "${reg_pgid}" "${reg_role}"
     elif [ "${USE_BOUNDED}" = "1" ]; then
         bounded "${wrapper[@]}" bash -c "${command}" > "${log}" 2>&1 && STEP_EXIT=0 || STEP_EXIT=$?
     else
@@ -613,7 +751,7 @@ run_compile_plan() {
         IFS=$'\x1f' read -r cp_idx group command <<< "${row}"
         safe_group="$(sanitize_key "${group}")"
         compile_key="compile_plan:${group}"
-        compile_log="${PLAN_DIR}/logs/compile_plan_${safe_group}.log"
+        compile_log="${RUN_DIR}/logs/compile_plan_${safe_group}.log"
         result_file="${RESULTS_DIR}/0000_${cp_idx}_compile_${safe_group}.tsv"
         phase_file="${PHASES_DIR}/0000_${cp_idx}_compile_${safe_group}.tsv"
         status_file="${COMPILE_STATUS_DIR}/${safe_group}.tsv"
@@ -665,7 +803,7 @@ run_gate() {
     local idx="$1" gate="$2" kind="$3" package="$4" compile_group="$5" test_threads="$6" command="$7" reason="$8" lane="$9"
     local safe_gate
     safe_gate="$(printf '%s' "${gate}" | tr ':' '_')"
-    local log="${PLAN_DIR}/logs/${safe_gate}.log"
+    local log="${RUN_DIR}/logs/${safe_gate}.log"
     local result_file="${RESULTS_DIR}/${idx}_${safe_gate}.tsv"
     local phase_file="${PHASES_DIR}/${idx}_${safe_gate}.tsv"
     local status exit_code note duration skip_reason
@@ -978,10 +1116,21 @@ run_parallel_lane() {
         # El fencing de esta lane (HSP-392) vive en el GRUPO del worker: con
         # el `set -m` del presupuesto, este subshell SI es lider de su grupo
         # (pgid == pid) y contiene al paso y todo su arbol; el paso interior
-        # no es lider, asi que el registro que importa es este. Solo con
-        # presupuesto: sin el no hay vigilante ni registro que mantener.
+        # no es lider. El registro es POR ROL (HSP-397 F13): el worker
+        # registra <pgid>.worker y el paso, dentro, <pgid>.step; el
+        # unregister del paso no borra el del worker, asi que un presupuesto
+        # que expira despues de terminar un paso todavia alcanza al worker
+        # vivo. Solo con presupuesto: sin el no hay vigilante ni registro.
         if [ "${BUDGET_ACTIVE}" = "1" ]; then
-            register_worker "${pid}"
+            register_group "${pid}" "worker" "${pid}"
+            # Ventana lanzamiento->registro acotada (HSP-397): si el
+            # presupuesto expiro entre el lanzamiento y este registro, el
+            # vigilante ya paso de largo; se cancela aqui mismo. El grupo
+            # del worker no contiene a este shell: la senal de grupo es
+            # segura.
+            if budget_expired; then
+                kill -TERM -- "-${pid}" 2>/dev/null || true
+            fi
         fi
         active_pids+=("${pid}")
         all_pids+=("${pid}")
@@ -997,7 +1146,7 @@ run_parallel_lane() {
         worker_rc=0
         wait "${all_pids[$i]}" || worker_rc=$?
         if [ "${BUDGET_ACTIVE}" = "1" ]; then
-            unregister_worker "${all_pids[$i]}"
+            unregister_group "${all_pids[$i]}" "worker"
         fi
         if [ -s "${worker_outs[$i]}" ]; then
             cat "${worker_outs[$i]}"
@@ -1077,8 +1226,9 @@ consolidate_tsv_dir() {
 
 echo "── ejecucion ──"
 RUN_START_MS="$(now_ms)"
-# El estado de una corrida anterior no puede envenenar esta: sin este
-# borrado, un budget.expired viejo cancelaria una corrida sin presupuesto.
+# El estado de una corrida anterior no puede envenenar esta: el registro y
+# el flag de agotamiento viven dentro de RUN_DIR, que se limpio al empezar
+# esta corrida (HSP-397 F12).
 rm -f "${EXPIRED_FLAG}"
 rm -rf "${WORKERS_DIR}"
 if [ "${BUDGET_SECONDS}" -gt 0 ]; then
@@ -1087,10 +1237,15 @@ if [ "${BUDGET_SECONDS}" -gt 0 ]; then
     mkdir -p "${WORKERS_DIR}"
     budget_watchdog "$(( RUN_START_MS + BUDGET_SECONDS * 1000 ))" &
     WATCHDOG_PID=$!
-    # El vigilante muere con su script: en salida normal (ya lo matamos
-    # abajo), por senal (TERM/INT convierten en exit para que corra el trap
-    # de EXIT), y su estado es de esta corrida y de nadie mas.
-    trap 'trap - TERM INT; kill "${WATCHDOG_PID}" 2>/dev/null || true; rm -rf "${WORKERS_DIR}"; rm -f "${EXPIRED_FLAG}"' EXIT
+    # TERM/INT cancelan los DESCENDIENTES propios registrados (HSP-397):
+    # las senales convierten en exit, el trap de EXIT mata primero al
+    # vigilante y luego senala, con re-verificacion de identidad, todos los
+    # grupos registrados (gracia breve y KILL a lo que siga). Sin
+    # presupuesto no hay registro ni grupos propios: un TERM/INT dirigido
+    # SOLO al pid del script no alcanza a los pasos (limite declarado); el
+    # Ctrl-C de terminal si los alcanza, porque sin `set -m` todos comparten
+    # el grupo de primer plano del script.
+    trap 'trap - TERM INT; kill "${WATCHDOG_PID}" 2>/dev/null || true; signal_registered_groups "-TERM"; sleep 2; signal_registered_groups "-KILL"; rm -rf "${WORKERS_DIR}"; rm -f "${EXPIRED_FLAG}"' EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT
     echo "  presupuesto: ${BUDGET_SECONDS} s de pared; al agotarse se paran solo los grupos propios (fencing)"
@@ -1110,24 +1265,28 @@ consolidate_tsv_dir "${PHASES_DIR}" "${PHASES}"
 
 report_rc=0
 python3 "${PLANNER}" report \
-    --plan "${PLAN_DIR}/plan.json" \
+    --plan "${RUN_DIR}/plan.json" \
     --results "${RESULTS}" \
     --phases "${PHASES}" \
     --wall-duration-ms "${WALL_DURATION_MS}" \
     --out "${REPORT_PATH}" \
     --mode run \
     --limits "${LIMITS}" || report_rc=$?
+echo "── informe ──"
+echo "  ${REPORT_PATH}"
 
 # Register the run in the local cost history. The history is evidence, not a
 # gate: a failed registration never changes the verdict, but it is NEVER
 # silent -- the warning goes to stderr (HSP-290). The recorder only reads
-# inputs under target/reports, so the report and the logs are staged there.
+# inputs under target/reports, so the report and the logs are staged there;
+# the staging is namespaced per run (HSP-397): two concurrent runs never
+# overwrite each other's staged inputs.
 if [ -f "${SCRIPT_DIR}/test-cost-history.py" ]; then
     HISTORY_DIR="${GIT_ROOT}/target/reports"
-    INPUTS_DIR="${HISTORY_DIR}/inputs"
+    INPUTS_DIR="${HISTORY_DIR}/inputs/${RUN_ID}"
     if mkdir -p "${INPUTS_DIR}/logs" \
         && cp "${REPORT_PATH}" "${INPUTS_DIR}/report.json" \
-        && { find "${INPUTS_DIR}/logs" -type f -name '*.log' -delete; find "${PLAN_DIR}/logs" -maxdepth 1 -type f -name '*.log' -exec cp -t "${INPUTS_DIR}/logs/" {} +; } \
+        && { find "${INPUTS_DIR}/logs" -type f -name '*.log' -delete; find "${RUN_DIR}/logs" -maxdepth 1 -type f -name '*.log' -exec cp -t "${INPUTS_DIR}/logs/" {} +; } \
         && python3 "${SCRIPT_DIR}/test-cost-history.py" record \
             --source-type test-affected \
             --input "${INPUTS_DIR}/report.json" \

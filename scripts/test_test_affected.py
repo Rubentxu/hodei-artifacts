@@ -463,6 +463,13 @@ def _read_log_files(root: Path, name: str) -> list[Path]:
     return sorted(base.rglob(name))
 
 
+def _only_report(root: Path) -> Path:
+    """The single run report a non-concurrent invocation leaves behind."""
+    reports = _read_run_reports(root)
+    assert len(reports) == 1, f"expected exactly one run report, found {reports}"
+    return reports[0]
+
+
 def _read_trace_events(trace_dir: Path) -> list[dict]:
     events_file = trace_dir / "events.jsonl"
     if not events_file.exists():
@@ -765,7 +772,7 @@ print(f"test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered o
                     self.assertIn("--test-threads=1", ev["args"], ev)
 
             # 6) Report and cost history recorded compile_plan once + all 7 gates cleanly.
-            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
             self.assertEqual(report["result"], "PASS")
             self.assertEqual(len(report["compile_plan"]), 1)
             self.assertEqual(report["compile_plan"][0]["status"], "PASS")
@@ -852,7 +859,7 @@ print("test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered ou
             self.assertEqual(len(events), 1, events)
             self.assertIn("--no-run", events[0]["args"])
 
-            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
             self.assertEqual(report["result"], "FAIL")
             self.assertEqual(report["compile_plan"][0]["status"], "FAIL")
             for gate in report["gates"]:
@@ -926,7 +933,7 @@ print("test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered ou
             proc = _run_affected_sh(root, bin_dir, trace_dir, extra_env={"HODEI_AFFECTED_JOBS": "2"})
 
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
             self.assertEqual(report["result"], "FAIL")
             by_gate = {g["gate"]: g["status"] for g in report["gates"]}
             self.assertEqual(by_gate, {"test:ok_pkg": "PASS", "test:bad_pkg": "FAIL"})
@@ -995,7 +1002,7 @@ print("test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered ou
 
             # Fail-closed: NOT_RUN must exit 1, never 0.
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
             self.assertEqual(report["result"], "NOT_RUN")
             by_gate = {g["gate"]: g for g in report["gates"]}
             self.assertEqual(by_gate["test:ignored_pkg"]["status"], "NOT_RUN")
@@ -1095,7 +1102,7 @@ with open(events_file, "a", encoding="utf-8") as h:
             proc = _run_affected_sh(root, bin_dir, trace_dir, extra_env={"HODEI_AFFECTED_JOBS": "2"})
             # helm-chart missing prerequisite -> NOT_RUN -> overall exit 1 (never PASS).
             self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
-            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
             self.assertEqual(report["result"], "NOT_RUN")
             by_gate = {g["gate"]: g["status"] for g in report["gates"]}
             self.assertEqual(
@@ -1239,9 +1246,7 @@ class BudgetCancellationTests(unittest.TestCase):
                 elapsed, 30, f"the run took {elapsed:.1f}s: the budget did not stop the slow gate"
             )
 
-            report = json.loads(
-                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
-            )
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
             statuses = {g["gate"]: g["status"] for g in report["gates"]}
             notes = {g["gate"]: g.get("note", "") for g in report["gates"]}
 
@@ -1261,8 +1266,9 @@ class BudgetCancellationTests(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
 
             # Candidate and evidence survive the cancellation: plan,
-            # results, phases, logs and report are all on disk.
-            evidence = root / "target/test-affected"
+            # results, phases, logs and report are all on disk, inside the
+            # run's own directory (HSP-397: per-run isolation).
+            evidence = _only_report(root).parent
             for artifact in ["plan.json", "results.tsv", "phases.tsv", "report.json"]:
                 self.assertTrue((evidence / artifact).exists(), f"missing {artifact}")
             self.assertTrue(
@@ -1295,9 +1301,7 @@ class BudgetCancellationTests(unittest.TestCase):
                 root, bin_dir, trace_dir, extra_args=["--only-gates", "test:slow"]
             )
 
-            report = json.loads(
-                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
-            )
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
             statuses = {g["gate"]: g["status"] for g in report["gates"]}
             notes = {g["gate"]: g.get("note", "") for g in report["gates"]}
 
@@ -1333,9 +1337,7 @@ class BudgetCancellationTests(unittest.TestCase):
             plan = self._budget_plan()
             bin_dir, trace_dir = _make_executor_repo(root, plan, self._PASS_THROUGH_CARGO)
             proc = _run_affected_sh(root, bin_dir, trace_dir)
-            report = json.loads(
-                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
-            )
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
             statuses = {g["gate"]: g["status"] for g in report["gates"]}
             self.assertEqual(report["result"], "PASS", statuses)
             self.assertEqual(proc.returncode, 0)
@@ -1345,6 +1347,9 @@ class BudgetCancellationTests(unittest.TestCase):
         # Found by the real-repo demonstration (HSP-392): a budget.expired
         # left behind by a previous run cancelled the next budget-less run,
         # because the flag was only cleaned inside the budget activation.
+        # HSP-397 moves every flag into the run's own directory and sweeps
+        # the leftovers of dead runs at startup: neither the old shared
+        # flag location nor a stale run directory may poison this run.
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             plan = self._budget_plan()
@@ -1352,16 +1357,25 @@ class BudgetCancellationTests(unittest.TestCase):
             stale = root / "target/test-affected"
             stale.mkdir(parents=True, exist_ok=True)
             (stale / "budget.expired").write_text("", encoding="utf-8")
+            # A run directory owned by a process that no longer exists:
+            # its pid comes from a finished child, so it is genuinely dead.
+            departed = subprocess.Popen(["sleep", "0"])
+            departed.wait()
+            stale_run = stale / f"run.{departed.pid}"
+            (stale_run / "logs").mkdir(parents=True, exist_ok=True)
+            (stale_run / "budget.expired").write_text("", encoding="utf-8")
 
             proc = _run_affected_sh(root, bin_dir, trace_dir)
 
-            report = json.loads(
-                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
-            )
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
             statuses = {g["gate"]: g["status"] for g in report["gates"]}
             self.assertEqual(report["result"], "PASS", statuses)
             self.assertEqual(proc.returncode, 0)
             self.assertNotIn("presupuesto", proc.stdout)
+            # The dead run's leftovers were swept; the live run's own
+            # directory remains.
+            self.assertFalse(stale_run.exists(), "stale run dir of a dead run survived")
+            self.assertTrue(_only_report(root).parent.exists())
 
     @staticmethod
     def _parallel_budget_plan() -> dict:
@@ -1458,9 +1472,7 @@ class BudgetCancellationTests(unittest.TestCase):
                 f"the parallel lane took {elapsed:.1f}s: the budget did not stop the slow gate",
             )
 
-            report = json.loads(
-                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
-            )
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
             statuses = {g["gate"]: g["status"] for g in report["gates"]}
             notes = {g["gate"]: g.get("note", "") for g in report["gates"]}
 
@@ -1501,9 +1513,7 @@ class BudgetCancellationTests(unittest.TestCase):
                 extra_args=["--budget-seconds", "2", "--only-gates", "test:quick,test:slow"],
             )
 
-            report = json.loads(
-                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
-            )
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
             statuses = {g["gate"]: g["status"] for g in report["gates"]}
             notes = {g["gate"]: g.get("note", "") for g in report["gates"]}
             self.assertEqual(statuses["test:quick"], "PASS", notes["test:quick"])
@@ -1768,19 +1778,25 @@ class WorkerSurvivesItsStepTests(unittest.TestCase):
             proc = _run_affected_sh(root, bin_dir, trace_dir, extra_args=["--budget-seconds", "3"])
             elapsed = time.monotonic() - started
 
-            # The budget, not the log scan, bounds the run: cancellation
-            # reaches the live worker even though its step already finished.
-            self.assertLess(
-                elapsed,
-                5.5,
-                f"the run took {elapsed:.1f}s: the budget expired with the worker alive and did not stop it",
-            )
-
             report = json.loads(
                 _read_run_reports(root)[0].read_text(encoding="utf-8")
             )
             statuses = {g["gate"]: g["status"] for g in report["gates"]}
             notes = {g["gate"]: g.get("note", "") for g in report["gates"]}
+
+            # The budget, not the log scan, bounds the run: cancellation
+            # reaches the live worker even though its step already finished.
+            # The WALL of the execution itself is what the budget bounds;
+            # the report's wall_duration_ms excludes the afterwards staging
+            # of the (large) logs into the cost history, which is not the
+            # budget's business.
+            self.assertLess(
+                report["wall_duration_ms"],
+                4500,
+                f"wall {report['wall_duration_ms']} ms: the budget expired with the worker alive and did not stop it",
+            )
+            # Coarse sanity guard on the whole invocation.
+            self.assertLess(elapsed, 15, f"the run took {elapsed:.1f}s")
 
             # A cancellation is not a failure and never a pass: the gate the
             # worker was finishing is NOT_RUN with the budget reason spelled out.
@@ -1796,6 +1812,196 @@ class WorkerSurvivesItsStepTests(unittest.TestCase):
                 ["pgrep", "-f", "cargo test -p postwork"], capture_output=True, text=True
             )
             self.assertEqual(leftover.stdout.strip(), "", "postwork-gate processes survived")
+
+
+class CancellationIdentityTests(unittest.TestCase):
+    """HSP-397: before EVERY signal the executor re-verifies the identity of
+    the registered group against the live process table (leader pid + ps
+    lstart). A recycled pgid must never be signaled; a registration whose
+    token matches still gets the signal."""
+
+    @staticmethod
+    def _single_slow_gate_plan() -> dict:
+        return {
+            "affected_crates": [{"name": "slowpar"}],
+            "gates": [
+                {
+                    "gate": "test:slowpar",
+                    "kind": "test",
+                    "package": "slowpar",
+                    "command": "cargo test -p slowpar",
+                    "reason": "slowpar changed",
+                    "compile_group": "default-profile",
+                    "isolation": "isolated",
+                    "parallelizable": True,
+                    "shared_resources": [],
+                    "test_threads": None,
+                },
+            ],
+            "compile_plan": [
+                {
+                    "group": "default-profile",
+                    "features": "default",
+                    "profile": "test",
+                    "command": "cargo test --no-run -p slowpar",
+                    "gates": ["test:slowpar"],
+                }
+            ],
+            "lanes": {
+                "parallel_isolated": ["test:slowpar"],
+                "serial_exclusive": [],
+            },
+        }
+
+    @staticmethod
+    def _sleeping_cargo_body() -> str:
+        return (
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "trace = Path(os.environ['TRACE_DIR']) / 'events.jsonl'\n"
+            "trace.parent.mkdir(parents=True, exist_ok=True)\n"
+            "args = sys.argv[1:]\n"
+            "if '--no-run' in args:\n"
+            "    with open(trace, 'a', encoding='utf-8') as h:\n"
+            "        h.write(json.dumps({'kind': 'compile_no_run'}) + '\\n')\n"
+            "    sys.exit(0)\n"
+            "pkg = args[args.index('-p') + 1] if '-p' in args else 'unknown'\n"
+            "with open(trace, 'a', encoding='utf-8') as h:\n"
+            "    h.write(json.dumps({'kind': 'run', 'pkg': pkg}) + '\\n')\n"
+            "time.sleep(45)\n"
+            "sys.exit(0)\n"
+        )
+
+    def _start_sleeper(self, seconds: int = 120):
+        proc = subprocess.Popen(
+            ["sleep", str(seconds)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait()))
+        return proc
+
+    @staticmethod
+    def _sleeper_token(pid: int) -> str:
+        """The lstart of the sleeper, normalized exactly like the executor
+        does: LC_ALL=C, whitespace collapsed."""
+        raw = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            capture_output=True,
+            text=True,
+            env={"LC_ALL": "C", "PATH": os.environ["PATH"]},
+        ).stdout
+        return " ".join(raw.split())
+
+    def _wait_for_workers_dir(self, root: Path, timeout: float = 30.0) -> Path | None:
+        deadline = time.monotonic() + timeout
+        base = root / "target" / "test-affected"
+        while time.monotonic() < deadline:
+            for run_dir in sorted(base.glob("run.*")):
+                workers = run_dir / "workers.d"
+                if workers.is_dir():
+                    return workers
+            time.sleep(0.05)
+        return None
+
+    @staticmethod
+    def _wait_gone(proc: subprocess.Popen, timeout: float = 10.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                return True
+            time.sleep(0.1)
+        return proc.poll() is not None
+
+    def test_a_recycled_pgid_registration_is_never_signaled(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = _make_executor_repo(
+                root, self._single_slow_gate_plan(), self._sleeping_cargo_body()
+            )
+            wrong_token_sleeper = self._start_sleeper()
+            right_token_sleeper = self._start_sleeper()
+
+            proc = _start_affected_sh(root, bin_dir, trace_dir, extra_args=["--budget-seconds", "3"])
+            try:
+                workers = self._wait_for_workers_dir(root)
+                self.assertIsNotNone(workers, "the cancellation registry never appeared")
+
+                # Forged entries: same pgid, two identities. The wrong-token
+                # one simulates a RECYCLED pgid (the recorded lstart belongs
+                # to a dead incarnation); the right-token one matches the
+                # live sleeper, whose own session makes pgid == pid.
+                (workers / f"{wrong_token_sleeper.pid}.worker").write_text(
+                    f"{wrong_token_sleeper.pid} Wed Jan  1 00:00:00 2020\n", encoding="utf-8"
+                )
+                (workers / f"{right_token_sleeper.pid}.worker").write_text(
+                    f"{right_token_sleeper.pid} {self._sleeper_token(right_token_sleeper.pid)}\n",
+                    encoding="utf-8",
+                )
+
+                proc.wait(timeout=60)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+            self.assertNotEqual(proc.returncode, 0, proc.stdout.read() + proc.stderr.read())
+
+            # The budget fired: the real gate is not green.
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            statuses = {g["gate"]: g["status"] for g in report["gates"]}
+            self.assertEqual(statuses["test:slowpar"], "NOT_RUN", statuses)
+
+            # The wrong-token (recycled-looking) registration never signaled
+            # its pgid: that sleeper is still alive...
+            self.assertIsNone(
+                wrong_token_sleeper.poll(),
+                "a recycled-looking registration got its pgid signaled",
+            )
+            # ...while the matching registration did deliver the signal.
+            self.assertTrue(
+                self._wait_gone(right_token_sleeper),
+                "a registration with a matching identity was not signaled",
+            )
+
+    def test_sigint_cancels_the_registered_descendants(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = _make_executor_repo(
+                root, self._single_slow_gate_plan(), self._sleeping_cargo_body()
+            )
+            unrelated = self._start_sleeper()
+
+            proc = _start_affected_sh(root, bin_dir, trace_dir, extra_args=["--budget-seconds", "600"])
+            try:
+                deadline = time.monotonic() + 30
+                started = False
+                while time.monotonic() < deadline:
+                    for event in _read_trace_events(trace_dir):
+                        if event.get("kind") == "run" and event.get("pkg") == "slowpar":
+                            started = True
+                            break
+                    if started:
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(started, "the slow gate never started")
+                proc.send_signal(signal.SIGINT)
+                proc.wait(timeout=30)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+
+            # INT becomes exit 130, and the EXIT trap cancels the registered
+            # groups: the gate's process tree dies with the script.
+            self.assertEqual(proc.returncode, 130, proc.stdout.read() + proc.stderr.read())
+            leftover = subprocess.run(
+                ["pgrep", "-f", f"{root}/bin/cargo test -p slowpar"], capture_output=True, text=True
+            )
+            self.assertEqual(leftover.stdout.strip(), "", "INT left the gate's processes alive")
+            # Fencing: the unrelated sleeper is still alive.
+            self.assertIsNone(unrelated.poll(), "the unrelated process was killed by INT")
 
 
 if __name__ == "__main__":
