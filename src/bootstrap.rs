@@ -125,6 +125,7 @@ pub async fn bootstrap(
 /// do.
 async fn open_content_store(
     config: &AppConfig,
+    upload_budget: &crate::upload_budget::UploadBudget,
 ) -> Result<
     (
         Arc<dyn hodei_hub::blob::BlobStore>,
@@ -132,7 +133,7 @@ async fn open_content_store(
     ),
     BootstrapError,
 > {
-    let (chosen, content_check) = the_content_store(config).await?;
+    let (chosen, content_check) = the_content_store(config, upload_budget).await?;
     let content: Arc<dyn hodei_hub::blob::BlobStore> = chosen.as_blob();
     let margin = Duration::from_secs(the_staging_margin_secs(config));
     let cleanup = match chosen {
@@ -240,10 +241,51 @@ async fn bootstrap_graph_profile(
         .as_ref()
         .map(|_| AUTHORIZATION_BUNDLE_SCHEMA_ID.to_string());
 
+    // The joint per-replica budget (HSP-403): built ONCE, before the
+    // content store, so the S3 write sessions and the npm/PyPI uploads
+    // draw the very same pool and the very same classes. The boot says
+    // what the replica enforces and what stays outside the limit, the
+    // same way the capability matrix says what it does not accredit.
+    let upload_budget = config.upload_budget.the_budget(config.server.max_body_size);
+    match upload_budget.the_data_plane_limits() {
+        Some(limits) => {
+            let spool = if limits.max_spool_bytes == 0 {
+                "unlimited (declared)".to_string()
+            } else {
+                format!("{} bytes", limits.max_spool_bytes)
+            };
+            let per_account = if limits.max_concurrent_per_account == 0 {
+                "unlimited (declared)".to_string()
+            } else {
+                limits.max_concurrent_per_account.to_string()
+            };
+            info!(
+                pool_bytes = %upload_budget.max_in_flight_bytes(),
+                profile = %limits.profile_name(),
+                validations = %limits.max_concurrent_validations,
+                multipart_sessions = %limits.max_multipart_sessions,
+                multipart_bytes = %limits.max_multipart_bytes,
+                maintenance_transfers = %limits.max_maintenance_transfers,
+                maintenance_bytes = %limits.max_maintenance_bytes,
+                per_account = %per_account,
+                spool = %spool,
+                replicas = %limits.replicas,
+                deployment_ceiling_bytes = %upload_budget
+                    .the_deployment_ceiling()
+                    .map_or(0, |ceiling| ceiling.total_bytes()),
+                declared_unbudgeted_margin_bytes = %crate::upload_budget::THE_DECLARED_UNBUDGETED_MARGIN_BYTES,
+                "joint data-plane budget ready: one pool per replica, every                  class bounded on top of it; the declared uncovered margin                  (SDK/TLS/framing buffers, allocator overhead, verdict                  registry, runtime stacks) stays OUTSIDE the enforced limit"
+            );
+        }
+        None => warn!(
+            "the upload budget is standalone (no joint classes): the              deployment is running without the per-replica data-plane              limits of HSP-403"
+        ),
+    }
+
     // Step 2: the bytes. The content store decision and its readiness: an S3 deployment that
     // cannot reach its bucket does not boot, and never writes the
     // filesystem CAS on the side.
-    let (content, content_check) = open_content_store(config).await?;
+    let (content, content_check) = open_content_store(config, &upload_budget).await?;
 
     // Step 3: the use cases over the graph. The IAM ports of the
     // composition root are the Dgraph adapter's, and the schema provider is
@@ -294,9 +336,11 @@ async fn bootstrap_graph_profile(
     // `DgraphQuotaStore` waits for its production consumer), and the
     // production security bundle, which on this profile is the file-based
     // gate without the persistence step.
+    // The same joint budget the S3 sessions already draw (HSP-403): one
+    // pool, the same classes.
     let app_state = app_state
         .with_body_limit(config.server.max_body_size)
-        .with_upload_budget(config.upload_budget.the_budget(config.server.max_body_size));
+        .with_upload_budget(upload_budget);
     // Readiness of the graph profile: the alpha (reachable + valid ACL
     // login, one authenticated read) and the content store. Without this the
     // default `NothingRequired` probe would report ready with the alpha down.
@@ -429,6 +473,7 @@ impl ChosenContentStore {
 /// answer in time is an unreachable bucket, and unreachable is an error.
 async fn the_content_store(
     config: &AppConfig,
+    upload_budget: &crate::upload_budget::UploadBudget,
 ) -> Result<(ChosenContentStore, crate::readiness::ContentCheck), BootstrapError> {
     use crate::config::ContentBackend;
     match config.content.backend {
@@ -502,10 +547,27 @@ async fn the_content_store(
                 .as_deref()
                 .and_then(hodei_hub_s3::S3BackendProfile::from_name)
                 .unwrap_or(hodei_hub_s3::S3BackendProfile::Unknown);
-            let store = hodei_hub_s3::S3BlobStore::new(
-                client.clone(),
-                hodei_hub_s3::S3BlobConfig::new(table.bucket.clone()).with_profile(profile),
-            )
+            // The multipart shape is a decision of the configuration
+            // (HSP-403): part size and parts in flight, over the S3
+            // minimum the store re-checks; absent keeps the store's own
+            // defaults. The write sessions draw the joint budget's
+            // multipart class: one slot per live staging stream, the
+            // parts pending and the one being built under the class's
+            // share.
+            let mut s3_config = hodei_hub_s3::S3BlobConfig::new(table.bucket.clone())
+                .with_profile(profile);
+            if let Some(part_size) = table.part_size {
+                s3_config = s3_config.with_part_size(part_size as usize);
+            }
+            if let Some(parts) = table.max_inflight_parts {
+                s3_config = s3_config.with_max_inflight_parts(parts as usize);
+            }
+            if upload_budget.is_joint() {
+                s3_config = s3_config.with_budget(Arc::new(
+                    crate::upload_budget::MultipartBudgetAdapter::new(upload_budget.clone()),
+                ));
+            }
+            let store = hodei_hub_s3::S3BlobStore::new(client.clone(), s3_config)
             .map_err(|error| {
                 BootstrapError::Initialization(format!(
                     "the content store of bucket {:?} was declared with values it cannot serve: {error:?}",

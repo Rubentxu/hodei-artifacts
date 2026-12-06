@@ -3176,3 +3176,44 @@ pub(crate) mod test_support {
         }
     }
 }
+
+/// The injection of the joint budget into the S3 write sessions (HSP-403),
+/// the same pattern the capability matrix uses: the deployment injects the
+/// implementation, the store never builds one. The adapter speaks the
+/// store's sync seam and the joint budget's multipart class answers: the
+/// session slot of the sessions class, and the bytes of the parts pending
+/// and of the one being built under the class's share.
+#[derive(Debug, Clone)]
+pub struct MultipartBudgetAdapter {
+    budget: UploadBudget,
+}
+
+impl MultipartBudgetAdapter {
+    /// The adapter over a (joint or standalone) budget.
+    pub fn new(budget: UploadBudget) -> Self {
+        Self { budget }
+    }
+}
+
+/// The lease wearing the sessions-class guard hat.
+struct LeaseSessionGuard(BudgetLease);
+impl hodei_hub_s3::SessionGuard for LeaseSessionGuard {}
+
+/// The lease wearing the bytes-guard hat.
+struct LeaseBytesGuard(BudgetLease);
+impl hodei_hub_s3::BytesGuard for LeaseBytesGuard {}
+
+impl hodei_hub_s3::TransferBudget for MultipartBudgetAdapter {
+    fn try_open_session(&self) -> Option<Box<dyn hodei_hub_s3::SessionGuard>> {
+        self.budget
+            .try_multipart_session()
+            .ok()
+            .map(|lease| Box::new(LeaseSessionGuard(lease)) as Box<dyn hodei_hub_s3::SessionGuard>)
+    }
+
+    fn try_reserve_bytes(&self, bytes: usize) -> Option<Box<dyn hodei_hub_s3::BytesGuard>> {
+        self.budget
+            .try_multipart_bytes(bytes)
+            .map(|lease| Box::new(LeaseBytesGuard(lease)) as Box<dyn hodei_hub_s3::BytesGuard>)
+    }
+}
