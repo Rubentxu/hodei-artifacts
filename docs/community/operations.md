@@ -539,7 +539,9 @@ contrato operativo y los parámetros versionados.
 
 - **Lean**: una instancia con `replicationFactor` 1. El render no lleva
   anti-afinidad, ni dispersión, ni `PodDisruptionBudget`: **no anuncia HA** y
-  no la ofrece. Es la topología por defecto del chart (`garage.replicas: 1`).
+  no la ofrece. Es la topología por defecto del chart (`garage.replicas: 1`),
+  y declarar más réplicas bajo lean **falla el render**: el perfil ligero es
+  exactamente una instancia (la redundancia es el perfil balanced).
 - **Balanced**: tres réplicas en failure domains distintos con
   `replicationFactor` 3, un nivel de replicación deliberado. Con más de una
   réplica el chart renderiza anti-afinidad de pod **obligatoria** sobre
@@ -547,7 +549,9 @@ contrato operativo y los parámetros versionados.
   `Pending`: fallar visible antes que colocarse junto en silencio), una
   restricción de dispersión (`maxSkew` 1, `DoNotSchedule`) y el PDB **de
   Garage** con `minAvailable` en el quóum de escritura (`rf/2 + 1`; 2 con rf
-  3, sobreponible con `garage.pdb.minAvailable`).
+  3, sobreponible con `garage.pdb.minAvailable`, pero **nunca por debajo**
+  del quóum: una declaración inferior **falla el render**, porque dos
+  desalojos voluntarios dejarían las escrituras sin quóum).
 
 Bajo `balanced`, desactivar la anti-afinidad, la dispersión o el PDB, o
 declarar `replicationFactor` menor que 2, **falla el render** con el motivo:

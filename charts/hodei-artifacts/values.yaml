@@ -252,10 +252,12 @@ garage:
   antiAffinity: true
   topologySpread: true
   # PodDisruptionBudget of the Garage StatefulSet (the API keeps none,
-  # HSP-407). Rendered only with more than one replica: the lean topology
-  # protects no availability, so a PDB there is an incoherent declaration
-  # and fails the render. minAvailable defaults to the write quorum of the
-  # declared replicationFactor (rf/2 + 1, rounded up).
+  # HSP-407). It only renders with more than one replica, and the lean
+  # profile allows exactly one (goldfish review): so the PDB exists only
+  # under balanced. minAvailable defaults to the write quorum of the
+  # declared replicationFactor (rf/2 + 1, rounded up); an explicit integer
+  # >= 1 wins, but under the balanced profile it may not go BELOW that
+  # quorum (a lower declaration fails the render).
   pdb:
     enabled: true
     minAvailable: 0  # 0 lets the chart derive the quorum; an integer >= 1 wins

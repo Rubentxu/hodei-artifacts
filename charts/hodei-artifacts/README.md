@@ -98,7 +98,8 @@ ofrece (la pregunta falsable de la ficha):
 
 - **Lean** (fixture `fixtures/profile-lean.yaml`): una instancia,
   `replicationFactor` 1, sin anti-afinidad, sin dispersión y sin PDB — el
-  render **no anuncia HA** y no la ofrece.
+  render **no anuncia HA** y no la ofrece. Declarar más réplicas bajo lean
+  **falla el render**: el perfil ligero es exactamente una instancia.
 - **Balanced** (fixture `fixtures/profile-balanced.yaml`): tres réplicas en
   failure domains distintos con `replicationFactor` 3, un nivel de
   replicación deliberado. Con más de una réplica el chart renderiza una
@@ -107,9 +108,11 @@ ofrece (la pregunta falsable de la ficha):
   restricción de dispersión (`maxSkew` 1, `DoNotSchedule`) y el
   **`PodDisruptionBudget` de Garage** con `minAvailable` en el quóum de
   escritura (`rf/2 + 1`; 2 con rf 3, sobreponible con
-  `garage.pdb.minAvailable`). Bajo `balanced`, desactivar la anti-afinidad,
-  la dispersión, el PDB o declarar `replicationFactor` menor que 2 **falla
-  el render** con el motivo (fixture `fixtures/rojo-balanced-no-topology.yaml`,
+  `garage.pdb.minAvailable`, pero nunca por debajo del quóum: una
+  declaración inferior **falla el render**). Bajo `balanced`, desactivar la
+  anti-afinidad, la dispersión, el PDB o declarar `replicationFactor` menor
+  que 2 **falla el render** con el motivo (fixture
+  `fixtures/rojo-balanced-no-topology.yaml`,
   que en la base renderizaba sin topología alguna).
 
 Las dos topologías comparten el resto del contrato: dos PVC por réplica con

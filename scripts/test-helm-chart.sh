@@ -109,6 +109,11 @@ check "balanced: PDB selects the Garage pods only" "$([ "$(q "$balanced" 'select
 check "balanced: an explicit rf=1 declaration fails (redundancy announced but not offered)" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml" --set garage.replicationFactor=1 --set storageBinding.redundancy.storeReplicas=1)" = no ] && echo ok || echo no)"
 check "balanced: disabling the topology spread fails (HA without topology)" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml" --set garage.topologySpread=false)" = no ] && echo ok || echo no)"
 check "balanced: disabling the Garage PDB fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml" --set garage.pdb.enabled=false)" = no ] && echo ok || echo no)"
+check "balanced: a PDB below the write quorum fails (goldfish P2)" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml" --set garage.pdb.minAvailable=1)" = no ] && echo ok || echo no)"
+check "balanced: a PDB at the write quorum renders (minAvailable 2)" "$([ "$(q "$(helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml" --set garage.pdb.minAvailable=2)" 'select(.kind=="PodDisruptionBudget") | .spec.minAvailable')" = 2 ] && echo ok || echo no)"
+check "lean: more than one replica fails (the light topology is one, goldfish P3-B)" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml" --set garage.replicas=3)" = no ] && echo ok || echo no)"
+check "binding: lean projects NO active topology (antiAffinity/topologySpread false, goldfish P3-A)" "$(grep -q 'antiAffinity: false' <<<"$(q "$lean" "$bindcm")" && grep -q 'topologySpread: false' <<<"$(q "$lean" "$bindcm")" && echo ok || echo no)"
+check "binding: balanced projects the active topology" "$(grep -q 'antiAffinity: true' <<<"$(q "$balanced" "$bindcm")" && grep -q 'topologySpread: true' <<<"$(q "$balanced" "$bindcm")" && echo ok || echo no)"
 check "engine config: an fsync=false declaration fails (durability base is explicit)" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml" --set garage.config.metadataFsync=false)" = no ] && echo ok || echo no)"
 check "engine config: an unknown compression level fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml" --set garage.config.compressionLevel=compression)" = no ] && echo ok || echo no)"
 check "engine config: 'none' compression is an accepted opt-in" "$(yes helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml" --set garage.config.compressionLevel=none)"
@@ -139,7 +144,7 @@ for f in "$chart"/fixtures/rojo-*.yaml "$chart"/fixtures/invalid-*.yaml; do
   if helm template t "$chart" -f "$f" >/dev/null 2>/tmp/hsp404-err; then
     check "fixture $n fails" no
   else
-    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level" /tmp/hsp404-err && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
+    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level\|below the write quorum" /tmp/hsp404-err && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
   fi
 done
 

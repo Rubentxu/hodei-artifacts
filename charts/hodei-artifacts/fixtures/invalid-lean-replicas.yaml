@@ -1,0 +1,32 @@
+# INVALID fixture (goldfish review of HSP-408, P3-B): the lean profile with
+# more than one replica. Lean IS the light topology, announced as such: one
+# instance, no anti-affinity, no spread, no PDB. Three replicas under lean
+# would render HA topology under a profile that declares no HA.
+# This render FAILS with: "storageBinding.profile=lean declares the light
+# topology: garage.replicas must be 1 (got 3); declare profile balanced for
+# a redundant Garage".
+profile: graph
+replicaCount: 2
+storageBinding:
+  provider: garage
+  profile: lean
+  contentFamily: ""
+  credentialMode: secretRef
+  capacity:
+    declared: 50G
+  redundancy:
+    storeReplicas: 1
+    underlyingReplicated: false
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+s3:
+  tls: false
+  existingSecret: hodei-s3
+garage:
+  enabled: true
+  existingSecret: hodei-garage
+  replicas: 3
+  replicationFactor: 1
+  capacity: 50G

@@ -28,6 +28,12 @@ fail-closed, instead of announcing HA a single failure domain provides. */}}
 {{- if and $balanced (lt (int $g.replicationFactor) 2) }}
 {{- fail (printf "profile balanced announces a deliberate redundancy level but garage.replicationFactor=%d keeps a single copy of every byte; declare profile lean for a single-copy Garage" (int $g.replicationFactor)) }}
 {{- end }}
+{{- /* Lean IS the light topology, announced as such: one instance. More
+replicas would render anti-affinity, spread and a PDB under a profile that
+declares no HA (goldfish P3-B). */}}
+{{- if and (eq (toString $binding.profile) "lean") (gt (int $g.replicas) 1) }}
+{{- fail (printf "storageBinding.profile=lean declares the light topology: garage.replicas must be 1 (got %d); declare profile balanced for a redundant Garage" (int $g.replicas)) }}
+{{- end }}
 {{- /* The Garage PDB is the only PDB of this chart (the API keeps none,
 HSP-407). With one replica it protects nothing, so it is not rendered. */}}
 {{- if and (ne (toString $g.pdb.enabled) "true") (ne (toString $g.pdb.enabled) "false") }}
@@ -37,13 +43,17 @@ HSP-407). With one replica it protects nothing, so it is not rendered. */}}
 {{- fail "profile balanced announces redundancy but garage.pdb.enabled=false renders no PodDisruptionBudget: a voluntary disruption could take the write quorum down; keep the Garage PDB enabled" }}
 {{- end }}
 {{- $pdbMin := int $g.pdb.minAvailable }}
+{{- /* The Garage write quorum: replicationFactor/2 + 1 (goldfish P2). */}}
+{{- $quorum := add (div (int $g.replicationFactor) 2) 1 }}
 {{- if gt $pdbMin 0 }}
 {{- if gt $pdbMin (int $g.replicas) }}
 {{- fail (printf "garage.pdb.minAvailable (%d) cannot exceed garage.replicas (%d): the budget would be unsatisfiable" $pdbMin (int $g.replicas)) }}
 {{- end }}
+{{- if and $balanced (lt $pdbMin $quorum) }}
+{{- fail (printf "garage.pdb.minAvailable (%d) is below the write quorum (%d) of replicationFactor %d under profile balanced: a voluntary disruption could take the writes below quorum; declare at least the quorum or leave it unset to derive it" $pdbMin $quorum (int $g.replicationFactor)) }}
+{{- end }}
 {{- else }}
-{{- /* Derive the Garage write quorum: replicationFactor/2 + 1. */}}
-{{- $pdbMin = add (div (int $g.replicationFactor) 2) 1 }}
+{{- $pdbMin = $quorum }}
 {{- end }}
 {{- /* Retention of the claims, declared per role. Kubernetes applies ONE
 claim-retention policy per StatefulSet, so the two roles must agree: a

@@ -1,0 +1,34 @@
+# INVALID fixture (goldfish review of HSP-408, P2): the balanced profile
+# with a PodDisruptionBudget below the write quorum. With replicationFactor
+# 3 the write quorum is 2 (rf/2 + 1); minAvailable 1 would let a voluntary
+# disruption evict two of the three replicas and take the writes below
+# quorum, which contradicts the fail-closed topology contract of balanced.
+# This render FAILS with: "garage.pdb.minAvailable (1) is below the write
+# quorum (2) of replicationFactor 3 under profile balanced...".
+profile: graph
+replicaCount: 2
+storageBinding:
+  provider: garage
+  profile: balanced
+  contentFamily: ""
+  credentialMode: secretRef
+  capacity:
+    declared: 50G
+  redundancy:
+    storeReplicas: 3
+    underlyingReplicated: true
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+s3:
+  tls: false
+  existingSecret: hodei-s3
+garage:
+  enabled: true
+  existingSecret: hodei-garage
+  replicas: 3
+  replicationFactor: 3
+  capacity: 50G
+  pdb:
+    minAvailable: 1
