@@ -769,3 +769,11 @@ path = "tests/repository_create.rs"
 [[test]]
 name = "repository_read"
 path = "tests/repository_read.rs"
+
+[[test]]
+name = "hsp387_mcp_pagination"
+path = "tests/hsp387_mcp_pagination.rs"
+
+[[test]]
+name = "hsp387_mcp_pagination_it"
+path = "tests/hsp387_mcp_pagination_it.rs"

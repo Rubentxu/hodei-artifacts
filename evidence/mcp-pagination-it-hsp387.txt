@@ -1,0 +1,47 @@
+# la IT del grafo de HSP-387: la marcha de paginas y la lectura exacta sobre Dgraph real
+#
+# arbol ejecutado: 999ca1b9d013da17788fc185a5d3667a2611ce71
+# fecha real de la corrida: 2026-12-06T02:29+01:00
+# rama: feat/hsp-387-rev02-mcp-pagination
+# carril Dgraph propio: http 127.0.0.1:19450, grpc 127.0.0.1:19451, contenedores hsp387-zero/hsp387-alpha (v25.5.1, ACL con groot/password), volumenes propios, whitelist con la pasarela
+#
+# Lo que esta evidencia certifica y lo que no. Certifica, sobre Dgraph
+# real: que la marcha por ventanas trae el prefijo entero en el orden de
+# la identidad (nombre, version como texto), que un insert que cae
+# durante la marcha se sirve una vez cuando sigue al cursor y no vuelve
+# cuando lo precede, y que la lectura exacta por la clave canonica
+# contesta solo las filas del nombre. Y certifica la corrida opt-in del
+# corpus mayor que el tope (20.001 filas) con sus medidas, en la misma
+# maquina y el mismo caso. No certifica nada fuera del carril hsp387 ni
+# un despliegue de produccion: los numeros de latencia son de una
+# maquina de desarrollo con el grafo en contenedores locales.
+#
+# salida literal:
+
+$ cargo test --test hsp387_mcp_pagination_it -- --test-threads=1
+
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.96s
+
+$ cargo test --test hsp380_mcp_mirror_it -- --test-threads=1 (regresion del espejo sobre el grafo)
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 17.39s
+
+$ cargo test --test hsp372_mcp_consumer_it -- --test-threads=1 (el consumidor real del contrato)
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.12s
+
+$ cargo test --test hsp387_mcp_pagination_it -- --ignored --test-threads=1 --nocapture (opt-in: corpus mayor que el tope, con medidas)
+# old read on a prefix beyond the cap: refused in 970.5 ms as Some(Unavailable { detail: "the Dgraph server rejected the request 'query' with a protocol error: status: OutOfRange, message: \"Error, decoded message length too large: found 11841142 bytes, the limit is: 4194304 bytes\", details: [], metadata: MetadataMap { headers: {\"content-type\": \"application/grpc\", \"dgraph-toucheduids\": \"565516\"} }" })
+# old read on a small prefix: 1 query, 3000 rows, 366.6 ms
+# walk on the same small prefix: 31 queries (1 DQL each), 3000 rows, total 5463.0 ms, p95 of one page 200.3 ms
+# walk on a prefix beyond the cap: 201 queries (1 DQL each), 20001 rows, total 67209.7 ms, p95 of one page 476.6 ms
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 150.94s
+
+# el rojo, reproducido en su arbol: 7b7cc09 (el primer commit, que NO es
+# la entrega). Los cuatro casos fallan por lo que dicen:
+$ git checkout --detach 7b7cc09 && cargo test --test hsp387_mcp_pagination
+test result: FAILED. 0 passed; 4 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s
+assertion `left == right` failed: a catalog beyond the cap is still listed: {"type":"about:blank","title":"Service Unavailable","status":503,"detail":"the catalog cannot be read","errors":[]} (left: 503, right: 200)
+one page of the group pulls the window of each member: the catalog handed 705 rows (bound 230)
+the versions of one server are an exact read: the catalog handed 5004 rows (bound 200)
+el cuarto caso (el espejo) corta en 20 registros sin nextCursor: la marcha no puede continuar y la union queda en 20 de 120

@@ -1,0 +1,85 @@
+# la marcha de paginas MCP por identidad: gates focalizados y suites, en verde sobre HEAD (HSP-387)
+#
+# arbol ejecutado: 999ca1b9d013da17788fc185a5d3667a2611ce71
+# fecha real de la corrida: 2026-12-06T02:26+01:00
+# rama: feat/hsp-387-rev02-mcp-pagination
+#
+# Lo que esta evidencia certifica y lo que no. Certifica que el arbol
+# final esta formateado (fmt sin salida), pasa clippy de los tres crates
+# tocados con -D warnings y tests, que la segmentacion de suites sigue
+# exacta (ci_suites 11/11, con los dos target nuevos de HSP-387 dentro
+# de las suites MCP que ya existian: la rapida y la de Dgraph), que el
+# contrato OpenAPI valida y el bundle esta en sincronia (el espejo gana
+# cursor y nextCursor), que las cuatro suites MCP en memoria quedan
+# verdes (47 + 21 + 15 + 4) y que las unidades de los tres crates
+# quedan verdes (650 + 457 + 27). No certifica la IT opt-in del corpus
+# mayor que el tope en este arbol (corrida aparte, atribuida en
+# mcp-pagination-it-hsp387.txt) ni ninguna corrida completa del
+# pipeline: verificacion proporcional, no gates globales.
+#
+# salida literal:
+
+$ cargo fmt --all -- --check
+(sin salida: el arbol esta formateado)
+$ cargo clippy -p hodei-catalog -p hodei-catalog-storage -p hodei-artifacts-api --tests -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 02s
+$ cargo test --test ci_suites
+
+$ bash scripts/check-openapi.sh
+the OpenAPI contract validates clean and the bundle is in sync
+$ cargo test --test hsp372_mcp_registry --test hsp380_mcp_mirror --test hsp383_mcp_group --test hsp387_mcp_pagination
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.07s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.22s
+$ cargo test --lib (api) y cargo test -p hodei-catalog -p hodei-catalog-storage --lib
+
+test result: ok. 457 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.19s
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+$ cargo test --test ci_suites (salida completa, la linea previa salio vacia por el tail)
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+$ cargo test --lib (api)
+test result: ok. 650 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 1.21s
+
+# -----------------------------------------------------------------------------
+# MICRO-RONDA POST-REVISION (declaraciones corregidas), atribuida al arbol final
+#
+# arbol ejecutado: 031ea55b78deef4081796ef0b738f1dbb4371ce9
+# fecha real de la corrida: 2026-12-06T02:58+01:00
+# rama: feat/hsp-387-rev02-mcp-pagination
+#
+# Lo que esta micro-ronda corrige, y lo que esta evidencia certifica.
+# Tres imprecisiones de declaracion: (1) las cifras de p95 de la doc no
+# eran las de la corrida atribuida (decia ~150/~414; la corrida mide
+# 200,3 y 476,6) — alineadas con la evidencia; (2) "1 consulta DQL por
+# pagina" no era exacto: la marcha cuesta HASTA DOS (la ventana y, cuando
+# el corte parte un grupo de un mismo nombre, la lectura exacta que lo
+# repara; en los corpora medidos, un nombre y una version, ocurre en cada
+# pagina llena) — la doc lo dice y la etiqueta del test deja de decir
+# "1 DQL each"; el p95 medido sigue siendo honesto porque el cronometro
+# envuelve assets_page entera, las dos consultas incluidas; (3) el puerto
+# generico declara la precondicion del orden (claves escapadas == orden de
+# identidad; un nombre con % | @ puede invertirlas y la reparacion no
+# devuelve lo que el filtro del cursor ya excluyo) y la doc nombra las
+# tres cerraduras que cierran el caso en las superficies MCP (repositorios
+# reservados, gramatica del nombre, version fuera de la clave).
+# No hay cambio de codigo de producto ni de wire: check-openapi no se
+# mueve y las suites quedan como estaban. No certifica la IT del grafo en
+# este arbol (sin cambios que la afecten; su corrida sigue atribuida a
+# 999ca1b en mcp-pagination-it-hsp387.txt).
+#
+# salida literal:
+
+$ cargo fmt --all -- --check
+(sin salida: el arbol esta formateado)
+$ cargo clippy -p hodei-catalog -p hodei-artifacts-api --tests -- -D warnings
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.69s
+$ cargo test --test hsp387_mcp_pagination
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.20s
+
+$ cargo test --test hsp372_mcp_registry --test hsp380_mcp_mirror --test hsp383_mcp_group
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.14s
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+$ bash scripts/check-openapi.sh
+the OpenAPI contract validates clean and the bundle is in sync

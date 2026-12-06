@@ -501,6 +501,19 @@ pub trait BlobIntegrityProbe: Send + Sync {
 /// The maximum number of assets that `assets_under` returns.
 pub const MAX_ASSETS_UNDER: usize = 20_000;
 
+/// One page of the assets of a prefix, in the order of the identity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CatalogPage {
+    /// The assets of the page, in the order of the identity.
+    pub items: Vec<AssetRecord>,
+    /// Whether the prefix holds more rows after the last one of this page.
+    ///
+    /// It is the store's honest signal: `true` only when the store knows
+    /// the prefix continues past this page. A walk that follows the identity
+    /// cursor never needs to guess.
+    pub more: bool,
+}
+
 /// The catalog read.
 ///
 /// All reads carry the account of the verified principal. The account
@@ -528,6 +541,78 @@ pub trait CatalogReader: Send + Sync {
         repository: &str,
         prefix: &str,
     ) -> Result<Vec<AssetRecord>, CatalogError>;
+
+    /// One page of the assets under a prefix, in the order of the identity.
+    ///
+    /// The order is the one the listings read with: the name of the package,
+    /// then the version **as text**. The `after` cursor names the identity
+    /// the page starts behind: a row is in the page when its identity
+    /// `(package_name, package_version)` is strictly greater than the
+    /// cursor's. Because the cursor is the identity and not an offset, an
+    /// insert that lands before it does not push the walk forward and an
+    /// insert that lands after it does not hide a row the walk has not
+    /// served yet: the page that follows the cursor starts where the page
+    /// before stopped, in the same order, whatever was written in between.
+    ///
+    /// The rows of one identity under the prefix are **one** identity: a
+    /// caller of a listing walks rows whose `(name, version)` is unique
+    /// under the prefix it reads. A store that cannot walk a page refuses
+    /// instead of materializing the prefix: handing a listing the whole
+    /// world to serve one page is the scale failure this read exists not to
+    /// have.
+    ///
+    /// # The walk's precondition: the store's order must be the identity's
+    ///
+    /// A store pages through an **index**, and the index orders the
+    /// *escaped* keys it was built with, not the identities themselves.
+    /// The walk is only lossless while those two orders agree: when they
+    /// diverge — a name carrying a character the key's escaping rewrites
+    /// (`%`, `|`, `@` are escaped to `%25`, `%7C`, `%40`, all of which
+    /// sort before the letters the raw names may carry), a page whose
+    /// `first` cut lands between the two orders leaves rows behind that
+    /// the next page's identity filter has already excluded, and **no
+    /// repair can bring them back**. Callers whose package names may hold
+    /// those characters must validate that the escaped order equals the
+    /// identity order before walking, or bound the walk to names where it
+    /// does. The MCP surfaces of this deployment hold that equivalence by
+    /// construction: their repositories are reserved (only the
+    /// publication and the synchronization write them) and their names
+    /// are parsed by a grammar that admits none of the escaped
+    /// characters, and the version never enters the key at all — the
+    /// port settles the rows of one name itself, as text.
+    async fn assets_page(
+        &self,
+        _principal_account: &str,
+        _repository: &str,
+        _prefix: &str,
+        _after: Option<(&str, &str)>,
+        _limit: usize,
+    ) -> Result<CatalogPage, CatalogError> {
+        Err(CatalogError::Unavailable {
+            detail: "this store does not walk pages of a listing".to_string(),
+        })
+    }
+
+    /// The assets of one package under a prefix, by the canonical key.
+    ///
+    /// It is the exact read of the identity: the rows whose package name is
+    /// the one asked, reached through the canonical key of the package and
+    /// not through a walk of the prefix. It is the read that says which
+    /// version of a name is the latest one, and the read the versions of
+    /// one server are served with. A package that holds more rows than the
+    /// catalog is willing to list fails, with the same honesty
+    /// [`CatalogReader::assets_under`] fails with.
+    async fn assets_of_package(
+        &self,
+        _principal_account: &str,
+        _repository: &str,
+        _prefix: &str,
+        _package_name: &str,
+    ) -> Result<Vec<AssetRecord>, CatalogError> {
+        Err(CatalogError::Unavailable {
+            detail: "this store does not read a package by its identity".to_string(),
+        })
+    }
 
     /// The asset at a path of the repository.
     async fn asset(

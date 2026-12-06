@@ -210,6 +210,11 @@ pipeline {
                                     // dialecto sobre el privado y el espejo, con su colision
                                     // identificada, su aislamiento y su paginacion determinista.
                                     "--test hsp383_mcp_group",
+                                    // HSP-387: la marcha de paginas por identidad de los tres
+                                    // listados MCP (privado, espejo y grupo), medida con un
+                                    // catalogo que cuenta lo que entrega y fiel al tope del
+                                    // almacen real.
+                                    "--test hsp387_mcp_pagination",
                                 ).joinToString(" "),
                             )
                         )
@@ -579,6 +584,11 @@ pipeline {
                         // binario real y Dgraph real (la idempotencia sobre el grafo
                         // es lo que el catalogo en memoria no puede ver).
                         "--test hsp380_mcp_mirror_it",
+                        // HSP-387: la marcha de paginas y la lectura exacta por la
+                        // clave canonica sobre Dgraph real; el corpus mayor que el
+                        // tope se corre aparte con --ignored (la carga no va en el
+                        // gate focalizado).
+                        "--test hsp387_mcp_pagination_it",
                         // HSP-381: el recorrido reproducible del stack aprobado (mise
                         // instala la herramienta, apm instala la skill y el consumidor
                         // MCP obtiene el descriptor y el artefacto; el paseo se repite

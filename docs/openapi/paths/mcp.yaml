@@ -411,12 +411,28 @@ mcpMirrorServers:
       Un descriptor sincronizado **no** es un paquete descargado: el estado
       de cada paquete lo dice (`hosted`, `mirrorable`, `not_vendored` o
       `not_ready_offline`).
+
+      La página se recorre con el cursor que el metadata nombra
+      (`nextCursor`): el cursor es la **identidad** del último registro de
+      la página (`nombre:versión`), no un desplazamiento, así que la página
+      que lo sigue empieza donde la anterior paró, en el mismo orden,
+      escribiese lo que se escribiese en medio. Un registro que el lector
+      no tiene permiso de ver no vuelve, ni siquiera por el cursor: el
+      permiso se decide antes de leer, y la cuenta entra en la consulta.
     parameters:
       - name: limit
         in: query
         required: false
         description: Cuántos descriptores trae la página (1 a 100).
         schema: { type: integer, minimum: 1, maximum: 100, default: 30 }
+      - name: cursor
+        in: query
+        required: false
+        description: |
+          La identidad que la página empieza detrás, como la nombró el
+          `nextCursor` de la página anterior (`nombre:versión`). Un cursor
+          que no es un cursor de este espejo se refusa con un `400`.
+        schema: { type: string }
     responses:
       '200':
         description: La página de los descriptores aprobados.
