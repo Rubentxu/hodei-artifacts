@@ -139,9 +139,159 @@ pub struct ValidationKey {
 
 /// The ceiling of recorded verdicts. The registry is a mark of "these exact
 /// bytes were already validated for this validator and identity", not a
-/// cache of content: when it fills, it is emptied wholesale and the next
-/// validations re-record. A cap keeps the budget bounded by construction.
+/// cache of content: a cap keeps the budget bounded by construction.
 pub const MAX_VALIDATION_VERDICTS: usize = 4_096;
+
+/// How much of a full registry one overflow evicts: an eighth of the cap,
+/// the oldest recorded verdicts first (HSP-395). A burst of fresh verdicts
+/// churns a bounded slice per overflow instead of forgetting the whole
+/// registry at once — the wholesale emptying produced a burst of
+/// revalidation right after every cap.
+pub const VERDICT_EVICT_SLICE: usize = MAX_VALIDATION_VERDICTS / 8;
+
+/// The settled outcome of a validation flight (HSP-395).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ValidationOutcome {
+    /// The bytes passed the structural validation: the verdict is
+    /// recorded under the flight's key.
+    Validated,
+    /// The bytes failed it: nobody serves them, and every follower
+    /// answers its own consumer without re-validating.
+    Rejected,
+    /// The leader died before settling — the request that owned the
+    /// validation was cancelled. The outcome is unknown and the flight
+    /// must be led again.
+    Abandoned,
+}
+
+/// One in-flight structural validation, shared by every consumer that
+/// asked for the same [`ValidationKey`] while it ran (HSP-395).
+#[derive(Debug, Default)]
+struct ValidationFlight {
+    /// Wakes the followers when the leader settles.
+    notified: tokio::sync::Notify,
+    /// The settled outcome, written exactly once by the leader.
+    outcome: std::sync::Mutex<Option<ValidationOutcome>>,
+}
+
+impl ValidationFlight {
+    /// Settles the flight: the first settlement wins, the followers wake.
+    fn settle(&self, outcome: ValidationOutcome) {
+        let mut slot = self
+            .outcome
+            .lock()
+            .expect("the flight outcome is never poisoned past a panic-free lock");
+        if slot.is_none() {
+            *slot = Some(outcome);
+        }
+        self.notified.notify_waiters();
+    }
+
+    /// The settled verdict of the flight.
+    async fn the_verdict(&self) -> ValidationOutcome {
+        loop {
+            // The `Notified` future is created while the outcome is held:
+            // a settlement that lands between the check and the wait
+            // cannot be missed.
+            let notified = {
+                let slot = self
+                    .outcome
+                    .lock()
+                    .expect("the flight outcome is never poisoned past a panic-free lock");
+                if let Some(outcome) = *slot {
+                    return outcome;
+                }
+                self.notified.notified()
+            };
+            notified.await;
+        }
+    }
+}
+
+/// The recorded verdicts and the flights that produce them, behind one
+/// lock: a consumer's admission is one atomic fact — the verdict is
+/// already recorded, a flight is live, or this consumer leads one.
+#[derive(Debug, Default)]
+struct ValidationRegistry {
+    /// The recorded successful verdicts, bounded by
+    /// [`MAX_VALIDATION_VERDICTS`].
+    verdicts: std::collections::HashSet<ValidationKey>,
+    /// The verdicts in recording order: the bounded eviction evicts the
+    /// oldest slice, never the whole registry.
+    order: std::collections::VecDeque<ValidationKey>,
+    /// The validations currently in flight, one per key.
+    flights: std::collections::HashMap<ValidationKey, Arc<ValidationFlight>>,
+}
+
+/// How a consumer joins the validation flight of a [`ValidationKey`]
+/// (HSP-395): the three roles the singleflight hands out.
+#[derive(Debug)]
+pub enum ValidationJoin {
+    /// The verdict is already recorded: nothing to validate.
+    Recorded,
+    /// A live flight exists for the key: follow it and collect its
+    /// settled verdict instead of re-validating the same bytes.
+    Followed(ValidationFollower),
+    /// No verdict and no flight: this consumer leads the validation and
+    /// owes the flight its settlement.
+    Led(ValidationLeader),
+}
+
+/// The consumer that owns a validation flight: it runs the structural
+/// validation and owes the flight its settled outcome — success,
+/// refusal, or, dropped without settling (its request was cancelled
+/// mid-validation), an [`ValidationOutcome::Abandoned`] that wakes the
+/// followers and frees the key for whoever follows.
+#[derive(Debug)]
+pub struct ValidationLeader {
+    budget: UploadBudget,
+    key: ValidationKey,
+    flight: Arc<ValidationFlight>,
+    settled: bool,
+}
+
+impl ValidationLeader {
+    /// Settles the flight. On success the verdict is recorded under the
+    /// key — bounded eviction included — and every follower wakes with
+    /// it; on refusal the followers wake with the refusal and nothing
+    /// is recorded.
+    pub fn settle(mut self, validated: bool) {
+        self.settled = true;
+        if validated {
+            self.budget.record_validation(self.key.clone());
+        }
+        let outcome = if validated {
+            ValidationOutcome::Validated
+        } else {
+            ValidationOutcome::Rejected
+        };
+        self.budget.settle_flight(&self.key, &self.flight, outcome);
+    }
+}
+
+impl Drop for ValidationLeader {
+    fn drop(&mut self) {
+        if !self.settled {
+            self.budget
+                .settle_flight(&self.key, &self.flight, ValidationOutcome::Abandoned);
+        }
+    }
+}
+
+/// A consumer that joined a live flight: it waits for the leader's
+/// settled verdict, and the leader's work is the only validation it
+/// pays for.
+#[derive(Debug)]
+pub struct ValidationFollower {
+    flight: Arc<ValidationFlight>,
+}
+
+impl ValidationFollower {
+    /// The settled verdict of the flight this follower followed.
+    pub async fn the_verdict(self) -> ValidationOutcome {
+        self.flight.the_verdict().await
+    }
+}
 
 /// Shared process-wide upload memory and concurrency gate.
 #[derive(Debug, Clone)]
@@ -149,7 +299,7 @@ pub struct UploadBudget {
     limits: UploadBudgetLimits,
     slots: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
-    validations: Arc<std::sync::Mutex<std::collections::HashSet<ValidationKey>>>,
+    validations: Arc<std::sync::Mutex<ValidationRegistry>>,
 }
 
 impl UploadBudget {
@@ -170,12 +320,12 @@ impl UploadBudget {
             limits.max_in_flight_bytes > 0 && limits.max_in_flight_bytes <= u32::MAX as usize,
             "max_in_flight_bytes must be between 1 and u32::MAX"
         );
-        Self {
-            slots: Arc::new(Semaphore::new(limits.max_concurrent_uploads)),
-            bytes: Arc::new(Semaphore::new(limits.max_in_flight_bytes)),
-            validations: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
-            limits,
-        }
+            Self {
+                slots: Arc::new(Semaphore::new(limits.max_concurrent_uploads)),
+                bytes: Arc::new(Semaphore::new(limits.max_in_flight_bytes)),
+                validations: Arc::new(std::sync::Mutex::new(ValidationRegistry::default())),
+                limits,
+            }
     }
 
     /// Default budget anchored to `max_body_size`.
@@ -286,19 +436,31 @@ impl UploadBudget {
         self.validations
             .lock()
             .expect("the verdict registry is never poisoned past a panic-free lock")
+            .verdicts
             .contains(key)
     }
 
     /// Records a successful validation verdict under `key`.
+    ///
+    /// Past the cap the registry evicts a **bounded** oldest slice
+    /// ([`VERDICT_EVICT_SLICE`], HSP-395): a burst of fresh verdicts
+    /// churns a slice per overflow and never empties the registry
+    /// wholesale.
     pub fn record_validation(&self, key: ValidationKey) {
-        let mut verdicts = self
+        let mut registry = self
             .validations
             .lock()
             .expect("the verdict registry is never poisoned past a panic-free lock");
-        if verdicts.len() >= MAX_VALIDATION_VERDICTS {
-            verdicts.clear();
+        if registry.verdicts.len() >= MAX_VALIDATION_VERDICTS {
+            for _ in 0..VERDICT_EVICT_SLICE {
+                if let Some(oldest) = registry.order.pop_front() {
+                    registry.verdicts.remove(&oldest);
+                }
+            }
         }
-        verdicts.insert(key);
+        if registry.verdicts.insert(key.clone()) {
+            registry.order.push_back(key);
+        }
     }
 
     /// How many verdicts are recorded (tests and diagnostics).
@@ -306,7 +468,69 @@ impl UploadBudget {
         self.validations
             .lock()
             .expect("the verdict registry is never poisoned past a panic-free lock")
+            .verdicts
             .len()
+    }
+
+    /// Joins the validation flight of `key` as a singleflight (HSP-395).
+    ///
+    /// The admission is one atomic fact behind the registry's lock: a
+    /// recorded verdict answers at once
+    /// ([`ValidationJoin::Recorded`]), a live flight is joined
+    /// ([`ValidationJoin::Followed`]) and the first consumer that finds
+    /// neither leads it ([`ValidationJoin::Led`]). Ten consumers asking
+    /// for the same ZIP put **one** structural validation in the air;
+    /// the other nine wait for its settled verdict instead of paying
+    /// nine more validations with the budget's CPU.
+    ///
+    /// A leader owes the flight a settlement — success, refusal, or,
+    /// when it is dropped without settling (its request was cancelled
+    /// mid-validation), an [`ValidationOutcome::Abandoned`] that wakes
+    /// the followers and frees the key for whoever follows.
+    pub fn the_validation_flight(&self, key: &ValidationKey) -> ValidationJoin {
+        let mut registry = self
+            .validations
+            .lock()
+            .expect("the verdict registry is never poisoned past a panic-free lock");
+        if registry.verdicts.contains(key) {
+            return ValidationJoin::Recorded;
+        }
+        if let Some(flight) = registry.flights.get(key) {
+            return ValidationJoin::Followed(ValidationFollower {
+                flight: Arc::clone(flight),
+            });
+        }
+        let flight = Arc::new(ValidationFlight::default());
+        registry.flights.insert(key.clone(), Arc::clone(&flight));
+        ValidationJoin::Led(ValidationLeader {
+            budget: self.clone(),
+            key: key.clone(),
+            flight,
+            settled: false,
+        })
+    }
+
+    /// Settles the flight a leader led, freeing its key: the entry goes
+    /// only while it is still this flight — an abandoned one may already
+    /// have been replaced by the successor that re-led it.
+    fn settle_flight(
+        &self,
+        key: &ValidationKey,
+        flight: &Arc<ValidationFlight>,
+        outcome: ValidationOutcome,
+    ) {
+        let mut registry = self
+            .validations
+            .lock()
+            .expect("the verdict registry is never poisoned past a panic-free lock");
+        if registry
+            .flights
+            .get(key)
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
+            registry.flights.remove(key);
+        }
+        flight.settle(outcome);
     }
 
     /// Acquires one concurrency slot and `bytes_needed` memory permits in strict
@@ -722,8 +946,9 @@ mod tests {
         }
     }
 
-    /// The verdict registry is bounded by construction: past the cap it is
-    /// emptied wholesale, so the budget never grows with the served set.
+    /// The verdict registry is bounded by construction: past the cap the
+    /// oldest slice is evicted, so the budget never grows with the served
+    /// set.
     #[test]
     fn the_verdict_registry_is_bounded() {
         let budget = tight_budget(4096, 1);
@@ -737,6 +962,175 @@ mod tests {
         assert!(
             budget.recorded_verdicts() <= crate::upload_budget::MAX_VALIDATION_VERDICTS,
             "the registry stays within its cap"
+        );
+    }
+
+    fn the_indexed_key(index: usize) -> ValidationKey {
+        crate::upload_budget::ValidationKey {
+            digest: format!("{index:064x}"),
+            validator: "apm-verify-1".to_string(),
+            identity: "acme/web-skills@1.0.0".to_string(),
+        }
+    }
+
+    /// HSP-395 AC#3: ten consumers joining the same key put **one**
+    /// flight in the air — the first leads, the rest follow — and all of
+    /// them collect the leader's settled verdict, which is recorded for
+    /// the consumers that come later.
+    #[tokio::test]
+    async fn ten_consumers_of_the_same_key_put_one_flight_and_all_collect_the_verdict() {
+        let budget = tight_budget(4096, 1);
+        let key = the_indexed_key(1);
+        let joins: Vec<_> = (0..10).map(|_| budget.the_validation_flight(&key)).collect();
+        assert!(
+            matches!(joins[0], crate::upload_budget::ValidationJoin::Led(_)),
+            "the first consumer leads the flight"
+        );
+        assert!(
+            joins[1..]
+                .iter()
+                .all(|join| matches!(join, crate::upload_budget::ValidationJoin::Followed(_))),
+            "every other consumer follows the live flight"
+        );
+        let mut followers = Vec::new();
+        for join in joins {
+            match join {
+                crate::upload_budget::ValidationJoin::Followed(follower) => {
+                    followers.push(follower)
+                }
+                crate::upload_budget::ValidationJoin::Led(leader) => leader.settle(true),
+                crate::upload_budget::ValidationJoin::Recorded => {
+                    panic!("nothing was recorded when the flight started")
+                }
+            }
+        }
+        for follower in followers {
+            assert_eq!(
+                follower.the_verdict().await,
+                crate::upload_budget::ValidationOutcome::Validated,
+                "the follower collects the leader's verdict"
+            );
+        }
+        assert!(
+            matches!(
+                budget.the_validation_flight(&key),
+                crate::upload_budget::ValidationJoin::Recorded
+            ),
+            "the settled flight answers later consumers from the verdict"
+        );
+        assert_eq!(budget.recorded_verdicts(), 1);
+    }
+
+    /// A different key is its own flight: following is bound to the key,
+    /// never inherited across digest, validator or identity.
+    #[test]
+    fn another_key_leads_its_own_flight() {
+        let budget = tight_budget(4096, 1);
+        assert!(matches!(
+            budget.the_validation_flight(&the_indexed_key(1)),
+            crate::upload_budget::ValidationJoin::Led(_)
+        ));
+        assert!(matches!(
+            budget.the_validation_flight(&the_indexed_key(2)),
+            crate::upload_budget::ValidationJoin::Led(_)
+        ));
+    }
+
+    /// A leader dropped without settling — its request was cancelled
+    /// mid-validation — abandons the flight: its followers wake with the
+    /// abandonment and the key can be led again by whoever comes next.
+    #[tokio::test]
+    async fn an_abandoned_leader_wakes_its_followers_and_frees_the_key() {
+        let budget = tight_budget(4096, 1);
+        let key = the_indexed_key(3);
+        let leader = match budget.the_validation_flight(&key) {
+            crate::upload_budget::ValidationJoin::Led(leader) => leader,
+            _ => panic!("the first consumer leads"),
+        };
+        let follower = match budget.the_validation_flight(&key) {
+            crate::upload_budget::ValidationJoin::Followed(follower) => follower,
+            _ => panic!("the second consumer follows"),
+        };
+        // The cancellation: the leader's future dies without settling.
+        drop(leader);
+        assert_eq!(
+            follower.the_verdict().await,
+            crate::upload_budget::ValidationOutcome::Abandoned,
+            "the follower wakes with the abandonment"
+        );
+        assert!(
+            matches!(
+                budget.the_validation_flight(&key),
+                crate::upload_budget::ValidationJoin::Led(_)
+            ),
+            "the abandoned flight freed the key"
+        );
+    }
+
+    /// A refused flight — the bytes failed the structural validation —
+    /// settles every follower with the refusal: nobody re-validates the
+    /// same bytes, and nothing is recorded for them.
+    #[tokio::test]
+    async fn a_rejected_flight_settles_its_followers_without_recording_a_verdict() {
+        let budget = tight_budget(4096, 1);
+        let key = the_indexed_key(4);
+        let leader = match budget.the_validation_flight(&key) {
+            crate::upload_budget::ValidationJoin::Led(leader) => leader,
+            _ => panic!("the first consumer leads"),
+        };
+        let follower = match budget.the_validation_flight(&key) {
+            crate::upload_budget::ValidationJoin::Followed(follower) => follower,
+            _ => panic!("the second consumer follows"),
+        };
+        leader.settle(false);
+        assert_eq!(
+            follower.the_verdict().await,
+            crate::upload_budget::ValidationOutcome::Rejected,
+            "the follower collects the refusal"
+        );
+        assert_eq!(
+            budget.recorded_verdicts(),
+            0,
+            "a refusal records no verdict"
+        );
+        assert!(
+            matches!(
+                budget.the_validation_flight(&key),
+                crate::upload_budget::ValidationJoin::Led(_)
+            ),
+            "the refused flight freed the key for a retry"
+        );
+    }
+
+    /// HSP-395 AC#4: overflowing the registry evicts a bounded oldest
+    /// slice — a burst of fresh verdicts never empties the registry
+    /// wholesale, and a verdict recorded before the burst survives it.
+    #[test]
+    fn a_burst_of_fresh_verdicts_evicts_a_bounded_slice_not_the_registry() {
+        let budget = tight_budget(4096, 1);
+        for index in 0..crate::upload_budget::MAX_VALIDATION_VERDICTS {
+            budget.record_validation(the_indexed_key(index));
+        }
+        // The burst: a quarter of the cap in fresh verdicts.
+        for index in crate::upload_budget::MAX_VALIDATION_VERDICTS
+            ..(crate::upload_budget::MAX_VALIDATION_VERDICTS
+                + crate::upload_budget::MAX_VALIDATION_VERDICTS / 4)
+        {
+            budget.record_validation(the_indexed_key(index));
+        }
+        assert!(
+            budget.recorded_verdicts() <= crate::upload_budget::MAX_VALIDATION_VERDICTS,
+            "the registry stays within its cap through the burst"
+        );
+        assert!(
+            budget.recorded_verdicts() > crate::upload_budget::MAX_VALIDATION_VERDICTS / 2,
+            "the burst did not empty the registry: a bounded slice was evicted \
+             (the wholesale emptying left a quarter of the cap or less)"
+        );
+        let survivor = the_indexed_key(crate::upload_budget::MAX_VALIDATION_VERDICTS / 2);
+        assert!(
+            budget.the_validation_verdict(&survivor),
+            "a verdict recorded before the burst survives it"
         );
     }
 }
