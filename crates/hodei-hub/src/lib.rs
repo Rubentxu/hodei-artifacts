@@ -48,8 +48,8 @@ pub mod reclaim;
 
 pub use blob::{
     BlobError, BlobReadSession, BlobStore, BlobWriteSession, CommitExpectation,
-    FileBlobReadSession, FileBlobStore, FileBlobWriteSession, InMemoryBlobStore,
-    InMemoryBlobReadSession, InMemoryBlobWriteSession, READ_CHUNK_BYTES, ReadPolicy, ReadRange,
+    FileBlobReadSession, FileBlobStore, FileBlobWriteSession, InMemoryBlobReadSession,
+    InMemoryBlobStore, InMemoryBlobWriteSession, READ_CHUNK_BYTES, ReadPolicy, ReadRange,
     ReadRequest, ReadSessionInfo, StagingEntry,
 };
 pub use hub::{

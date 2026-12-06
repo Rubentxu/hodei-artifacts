@@ -191,6 +191,10 @@ pipeline {
                                     "--test standards_contract",
                                     "--test hsp93_counterfactual",
                                     "--test hsp116_parity_suite",
+                                    // HSP-401: la sesion de lectura nativa y su doble de
+                                    // transporte con contadores, en proceso sobre el
+                                    // localhost, sin contenedores.
+                                    "--test hsp401_read_session_transport",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",

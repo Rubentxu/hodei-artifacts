@@ -281,7 +281,11 @@ async fn case_read_session_serves_the_whole_content(store: &dyn BlobStore) {
     assert_eq!(drained, bytes, "lo que sale en orden es lo que entro");
     assert_eq!(session.bytes_read(), bytes.len() as u64, "la cuenta justa");
     assert!(
-        session.next_chunk().await.expect("agotada dice que no hay").is_none(),
+        session
+            .next_chunk()
+            .await
+            .expect("agotada dice que no hay")
+            .is_none(),
         "agotada sigue diciendo que no hay: None es idempotente"
     );
 }
@@ -295,7 +299,10 @@ async fn case_read_session_serves_exactly_the_interval(store: &dyn BlobStore) {
         .open_read(
             &digest,
             ReadRequest {
-                range: Some(ReadRange { offset: 10, length: 5 }),
+                range: Some(ReadRange {
+                    offset: 10,
+                    length: 5,
+                }),
                 ..ReadRequest::default()
             },
         )
@@ -303,7 +310,11 @@ async fn case_read_session_serves_exactly_the_interval(store: &dyn BlobStore) {
         .expect("la sesion de rango abre");
 
     let info = session.the_info().clone();
-    assert_eq!(info.total_length, bytes.len() as u64, "la total no es la del tramo");
+    assert_eq!(
+        info.total_length,
+        bytes.len() as u64,
+        "la total no es la del tramo"
+    );
     assert_eq!((info.offset, info.length), (10, 5), "el tramo fijado");
 
     let mut drained: Vec<u8> = Vec::new();
@@ -327,10 +338,7 @@ async fn case_read_session_close_is_explicit(store: &dyn BlobStore) {
     session.close().await.expect("cerrar es limpio");
     let error = session.next_chunk().await.unwrap_err();
     assert_eq!(error, BlobError::SessionClosed, "cerrada, no sirve");
-    session
-        .close()
-        .await
-        .expect("cerrar dos veces no es error");
+    session.close().await.expect("cerrar dos veces no es error");
 }
 
 /// The range that does not exist fails closed, named, before any byte:
@@ -344,7 +352,10 @@ async fn case_read_session_rejects_a_range_that_does_not_exist(store: &dyn BlobS
     let error = the_open_error(store.open_read(
         &digest,
         ReadRequest {
-            range: Some(ReadRange { offset: 4995, length: 10 }),
+            range: Some(ReadRange {
+                offset: 4995,
+                length: 10,
+            }),
             ..ReadRequest::default()
         },
     ))
@@ -362,7 +373,10 @@ async fn case_read_session_rejects_a_range_that_does_not_exist(store: &dyn BlobS
     let error = the_open_error(store.open_read(
         &digest,
         ReadRequest {
-            range: Some(ReadRange { offset: 10_000, length: 1 }),
+            range: Some(ReadRange {
+                offset: 10_000,
+                length: 1,
+            }),
             ..ReadRequest::default()
         },
     ))
@@ -402,7 +416,10 @@ async fn case_read_session_rejects_a_lying_expected_length(store: &dyn BlobStore
     let error = the_open_error(store.open_read(
         &digest,
         ReadRequest {
-            range: Some(ReadRange { offset: 0, length: 5 }),
+            range: Some(ReadRange {
+                offset: 0,
+                length: 5,
+            }),
             expected_length: Some(1),
         },
     ))
@@ -456,7 +473,11 @@ async fn case_read_session_of_empty_content(store: &dyn BlobStore) {
         .expect("el vacio abre");
     assert_eq!(whole.the_info().length, 0);
     assert!(
-        whole.next_chunk().await.expect("el vacio no emite").is_none(),
+        whole
+            .next_chunk()
+            .await
+            .expect("el vacio no emite")
+            .is_none(),
         "el vacio esta agotado antes de la primera pregunta"
     );
     assert_eq!(whole.bytes_read(), 0);
@@ -468,15 +489,28 @@ async fn case_read_session_of_empty_content(store: &dyn BlobStore) {
         .open_read(
             &digest,
             ReadRequest {
-                range: Some(ReadRange { offset: 3, length: 0 }),
+                range: Some(ReadRange {
+                    offset: 3,
+                    length: 0,
+                }),
                 ..ReadRequest::default()
             },
         )
         .await
         .expect("el tramo vacio abre");
-    assert_eq!((empty_interval.the_info().offset, empty_interval.the_info().length), (3, 0));
+    assert_eq!(
+        (
+            empty_interval.the_info().offset,
+            empty_interval.the_info().length
+        ),
+        (3, 0)
+    );
     assert!(
-        empty_interval.next_chunk().await.expect("el tramo vacio no emite").is_none(),
+        empty_interval
+            .next_chunk()
+            .await
+            .expect("el tramo vacio no emite")
+            .is_none(),
         "un tramo de cero bytes esta agotado de nacimiento"
     );
 }

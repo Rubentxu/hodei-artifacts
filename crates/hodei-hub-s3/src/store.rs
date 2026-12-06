@@ -905,15 +905,12 @@ impl BlobStore for S3BlobStore {
                 // An empty interval: the GET would be a protocol oddity for
                 // nothing. One HEAD settles existence, total and the offset
                 // bound, and the session is born exhausted.
-                let total = self
-                    .head(digest)
-                    .await?
-                    .ok_or_else(|| {
-                        Self::unavailable(
-                            "look up the content",
-                            "the object store served no content-length",
-                        )
-                    })?;
+                let total = self.head(digest).await?.ok_or_else(|| {
+                    Self::unavailable(
+                        "look up the content",
+                        "the object store served no content-length",
+                    )
+                })?;
                 if let Some(expected) = request.expected_length
                     && expected != total
                 {

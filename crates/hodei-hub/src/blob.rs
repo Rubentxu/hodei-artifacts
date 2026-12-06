@@ -1591,10 +1591,7 @@ impl InMemoryBlobReadSession {
     ) -> Result<Self, BlobError> {
         let size = {
             let blobs = blobs.lock().expect("el almacén no está envenenado");
-            blobs
-                .get(&digest.value)
-                .ok_or(BlobError::NotFound)?
-                .len() as u64
+            blobs.get(&digest.value).ok_or(BlobError::NotFound)?.len() as u64
         };
         if let Some(expected) = request.expected_length
             && expected != size
@@ -1652,8 +1649,8 @@ impl BlobReadSession for InMemoryBlobReadSession {
                 .get(&self.info.digest.value)
                 .ok_or(BlobError::NotFound)?;
             let start = self.info.offset + self.read;
-            let end = start
-                .saturating_add((self.info.length - self.read).min(READ_CHUNK_BYTES as u64));
+            let end =
+                start.saturating_add((self.info.length - self.read).min(READ_CHUNK_BYTES as u64));
             bytes[start as usize..end as usize].to_vec()
         };
         self.read += chunk.len() as u64;

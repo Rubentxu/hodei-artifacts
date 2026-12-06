@@ -330,8 +330,8 @@ impl BlobStore for LocatedStore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     use hodei_hub::blob::{InMemoryBlobStore, ReadRange, ReadSessionInfo};
 
@@ -356,129 +356,128 @@ mod tests {
             }
         }
 
-    fn the_asked(&self) -> usize {
-        self.asked.load(Ordering::SeqCst)
-    }
-}
-
-/// A store whose native read session dies after the first part when the
-/// transfer is marked broken: the mid-transfer death of a source, spoken
-/// of by AC3, made observable.
-struct FragileSessionStore {
-    inner: InMemoryBlobStore,
-    broken: Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl FragileSessionStore {
-    /// The store with its content already in, and its transfers healthy
-    /// until someone marks one broken.
-    async fn holding(bytes: &[u8]) -> Self {
-        let inner = InMemoryBlobStore::empty();
-        inner.put(bytes).await.expect("el contenido se guarda");
-        Self {
-            inner,
-            broken: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        fn the_asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
         }
     }
 
-    fn break_the_transfer(&self) {
-        self.broken
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
-/// The session that dies after the first part of a broken transfer, with
-/// its source's own error: `NotFound`. It never serves bytes of anyone
-/// else.
-struct FragileReadSession {
-    inner: Box<dyn BlobReadSession>,
-    broken: Arc<std::sync::atomic::AtomicBool>,
-    served_chunks: usize,
-}
-
-#[async_trait]
-impl BlobReadSession for FragileReadSession {
-    fn the_info(&self) -> &ReadSessionInfo {
-        self.inner.the_info()
+    /// A store whose native read session dies after the first part when the
+    /// transfer is marked broken: the mid-transfer death of a source, spoken
+    /// of by AC3, made observable.
+    struct FragileSessionStore {
+        inner: InMemoryBlobStore,
+        broken: Arc<std::sync::atomic::AtomicBool>,
     }
 
-    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
-        if self.broken.load(std::sync::atomic::Ordering::SeqCst) && self.served_chunks >= 1 {
-            // The source died under the session's feet.
-            return Err(BlobError::NotFound);
+    impl FragileSessionStore {
+        /// The store with its content already in, and its transfers healthy
+        /// until someone marks one broken.
+        async fn holding(bytes: &[u8]) -> Self {
+            let inner = InMemoryBlobStore::empty();
+            inner.put(bytes).await.expect("el contenido se guarda");
+            Self {
+                inner,
+                broken: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
         }
-        let chunk = self.inner.next_chunk().await?;
-        if chunk.is_some() {
-            self.served_chunks += 1;
+
+        fn break_the_transfer(&self) {
+            self.broken.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        Ok(chunk)
     }
 
-    fn bytes_read(&self) -> u64 {
-        self.inner.bytes_read()
+    /// The session that dies after the first part of a broken transfer, with
+    /// its source's own error: `NotFound`. It never serves bytes of anyone
+    /// else.
+    struct FragileReadSession {
+        inner: Box<dyn BlobReadSession>,
+        broken: Arc<std::sync::atomic::AtomicBool>,
+        served_chunks: usize,
     }
 
-    async fn close(&mut self) -> Result<(), BlobError> {
-        self.inner.close().await
-    }
-}
+    #[async_trait]
+    impl BlobReadSession for FragileReadSession {
+        fn the_info(&self) -> &ReadSessionInfo {
+            self.inner.the_info()
+        }
 
-#[async_trait]
-impl BlobStore for FragileSessionStore {
-    async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
-        self.inner.put(bytes).await
-    }
+        async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+            if self.broken.load(std::sync::atomic::Ordering::SeqCst) && self.served_chunks >= 1 {
+                // The source died under the session's feet.
+                return Err(BlobError::NotFound);
+            }
+            let chunk = self.inner.next_chunk().await?;
+            if chunk.is_some() {
+                self.served_chunks += 1;
+            }
+            Ok(chunk)
+        }
 
-    async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
-        self.inner.get(digest).await
-    }
+        fn bytes_read(&self) -> u64 {
+            self.inner.bytes_read()
+        }
 
-    async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
-        self.inner.exists(digest).await
-    }
-
-    async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
-        self.inner.begin().await
-    }
-
-    async fn get_with(
-        &self,
-        digest: &ContentDigest,
-        policy: ReadPolicy,
-    ) -> Result<Vec<u8>, BlobError> {
-        self.inner.get_with(digest, policy).await
+        async fn close(&mut self) -> Result<(), BlobError> {
+            self.inner.close().await
+        }
     }
 
-    async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
-        self.inner.length(digest).await
-    }
+    #[async_trait]
+    impl BlobStore for FragileSessionStore {
+        async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+            self.inner.put(bytes).await
+        }
 
-    async fn read_range(
-        &self,
-        digest: &ContentDigest,
-        offset: u64,
-        length: u64,
-    ) -> Result<Vec<u8>, BlobError> {
-        self.inner.read_range(digest, offset, length).await
-    }
+        async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+            self.inner.get(digest).await
+        }
 
-    async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
-        self.inner.verify(digest).await
-    }
+        async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+            self.inner.exists(digest).await
+        }
 
-    async fn open_read(
-        &self,
-        digest: &ContentDigest,
-        request: ReadRequest,
-    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
-        let inner = self.inner.open_read(digest, request).await?;
-        Ok(Box::new(FragileReadSession {
-            inner,
-            broken: Arc::clone(&self.broken),
-            served_chunks: 0,
-        }))
+        async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+            self.inner.begin().await
+        }
+
+        async fn get_with(
+            &self,
+            digest: &ContentDigest,
+            policy: ReadPolicy,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.inner.get_with(digest, policy).await
+        }
+
+        async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+            self.inner.length(digest).await
+        }
+
+        async fn read_range(
+            &self,
+            digest: &ContentDigest,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.inner.read_range(digest, offset, length).await
+        }
+
+        async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+            self.inner.verify(digest).await
+        }
+
+        async fn open_read(
+            &self,
+            digest: &ContentDigest,
+            request: ReadRequest,
+        ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+            let inner = self.inner.open_read(digest, request).await?;
+            Ok(Box::new(FragileReadSession {
+                inner,
+                broken: Arc::clone(&self.broken),
+                served_chunks: 0,
+            }))
+        }
     }
-}
 
     #[async_trait]
     impl LocationJournal for CountingJournal {

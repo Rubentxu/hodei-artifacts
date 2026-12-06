@@ -72,14 +72,7 @@ impl TheDouble {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                serve(
-                    stream,
-                    &loop_body,
-                    &loop_gets,
-                    &loop_heads,
-                    &loop_bend,
-                )
-                .await;
+                serve(stream, &loop_body, &loop_gets, &loop_heads, &loop_bend).await;
             }
         });
         Self {
@@ -106,11 +99,8 @@ impl TheDouble {
     }
 
     async fn a_store(&self) -> S3BlobStore {
-        S3BlobStore::new(
-            self.a_client().await,
-            S3BlobConfig::new("hsp401-transport"),
-        )
-        .expect("el almacen abre")
+        S3BlobStore::new(self.a_client().await, S3BlobConfig::new("hsp401-transport"))
+            .expect("el almacen abre")
     }
 
     fn the_gets(&self) -> usize {
@@ -153,13 +143,12 @@ async fn serve(
     let head = String::from_utf8_lossy(&head);
     let mut lines = head.lines();
     let request_line = lines.next().unwrap_or_default().to_string();
-    let range = lines
-        .take_while(|line| !line.is_empty())
-        .find_map(|line| {
-            let (name, value) = line.split_once(':')?;
-            name.trim().eq_ignore_ascii_case("range")
-                .then(|| value.trim().to_string())
-        });
+    let range = lines.take_while(|line| !line.is_empty()).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("range")
+            .then(|| value.trim().to_string())
+    });
 
     if request_line.starts_with("HEAD") {
         heads.fetch_add(1, Ordering::SeqCst);
@@ -173,7 +162,9 @@ async fn serve(
     }
     if !request_line.starts_with("GET") {
         let _ = stream
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
             .await;
         let _ = stream.shutdown().await;
         return;
@@ -344,7 +335,13 @@ async fn an_empty_interval_spends_one_head_and_no_get() {
         )
         .await
         .expect("el tramo vacio abre");
-    assert!(session.next_chunk().await.expect("nada que servir").is_none());
+    assert!(
+        session
+            .next_chunk()
+            .await
+            .expect("nada que servir")
+            .is_none()
+    );
     assert_eq!(double.the_gets(), 0, "el tramo vacio no trae bytes");
     assert_eq!(double.the_heads(), 1, "el tramo vacio mira una vez");
 }
@@ -407,10 +404,7 @@ async fn a_range_past_the_end_is_refused_with_what_there_was() {
 
     // The offset past the end: nothing to serve.
     let error = match store
-        .open_read(
-            &digest,
-            ReadRequest::the_range(THE_SIZE as u64 + 1, 1),
-        )
+        .open_read(&digest, ReadRequest::the_range(THE_SIZE as u64 + 1, 1))
         .await
     {
         Err(error) => error,
@@ -427,10 +421,7 @@ async fn a_range_past_the_end_is_refused_with_what_there_was() {
     // The range that overruns the end: the server clamps it, and the
     // session says how much there was instead of serving it short.
     let error = match store
-        .open_read(
-            &digest,
-            ReadRequest::the_range(THE_SIZE as u64 - 2, 10),
-        )
+        .open_read(&digest, ReadRequest::the_range(THE_SIZE as u64 - 2, 10))
         .await
     {
         Err(error) => error,
