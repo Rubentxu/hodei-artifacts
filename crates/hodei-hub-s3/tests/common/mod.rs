@@ -8,6 +8,7 @@
 // The test binaries share this module: each one uses a part.
 #![allow(dead_code)]
 
+pub mod conditional_double;
 pub mod conformity;
 pub mod localstack;
 pub mod rustfs;

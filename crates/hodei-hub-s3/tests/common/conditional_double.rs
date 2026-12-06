@@ -1,0 +1,779 @@
+//! An S3 server in the same process, built to answer one question the
+//! real benches cannot: what the store does when the backend **accepts a
+//! precondition and ignores it**, or refuses with a code the store does
+//! not expect.
+//!
+//! LocalStack, RustFS and Garage honor the conditions they accept; the
+//! failure mode the contract has to survive is the one the oracle names
+//! ("a double that ignores the condition, and a double that answers
+//! 409/412"): a server that speaks S3, greenlights `head_bucket`, and
+//! then treats `If-None-Match` and `If-Match` as decoration. Against
+//! such a backend, every silent degradation the store has is exposed
+//! here.
+//!
+//! The surface is exactly what `S3BlobStore` uses --bucket and object
+//! operations, multipart, copy-- with enough XML for the SDK to parse.
+//! Signature verification does not exist here: the credentials are
+//! fixed and nobody checks them, exactly like the LocalStack harness.
+
+// The observers of the double's state (current version, bytes) are read
+// by some suites and not by others; a support module is not dead when a
+// suite that needs it has not landed yet.
+#![allow(dead_code)]
+
+use std::collections::{BTreeMap, HashMap};
+
+use aws_credential_types::Credentials;
+use aws_sdk_s3::Client;
+use aws_sdk_s3::config::Region;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// How the double treats the preconditions a request carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Conditions {
+    /// The preconditions are evaluated; a failed one answers 412
+    /// `PreconditionFailed`. The control against which the ignoring
+    /// doubles are read.
+    Honored,
+    /// The preconditions are accepted and **ignored**: every write
+    /// proceeds. This is the backend the oracle warns about.
+    Ignored,
+    /// The store's precondition detection only knows the 412 family:
+    /// a duplicate create-if-absent is refused with **409 Conflict**,
+    /// the code AWS documents for concurrent conditional writers.
+    Conflict409,
+}
+
+/// One stored version of one key: bytes, its ETag and the metadata map.
+struct Version {
+    etag: String,
+    bytes: Vec<u8>,
+    metadata: BTreeMap<String, String>,
+}
+
+struct Upload {
+    key: String,
+    parts: BTreeMap<i32, Vec<u8>>,
+}
+
+#[derive(Default)]
+struct Bucket {
+    /// The object's versions, oldest first; the last one is current.
+    objects: HashMap<String, Vec<Version>>,
+    uploads: HashMap<String, Upload>,
+}
+
+/// The in-process S3 double. `S3BlobStore` talks to it through a plain
+/// `aws_sdk_s3::Client` over the loopback network, the same as it talks
+/// to any other backend.
+pub struct ConditionalDouble {
+    conditions: Conditions,
+    buckets: std::sync::Mutex<HashMap<String, Bucket>>,
+    etag_counter: std::sync::atomic::AtomicU64,
+}
+
+impl ConditionalDouble {
+    /// A double with the given treatment of preconditions.
+    pub fn with_conditions(conditions: Conditions) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            conditions,
+            buckets: std::sync::Mutex::new(HashMap::new()),
+            etag_counter: std::sync::atomic::AtomicU64::new(1),
+        })
+    }
+
+    /// A double that accepts and ignores every precondition.
+    pub fn ignoring_conditions() -> std::sync::Arc<Self> {
+        Self::with_conditions(Conditions::Ignored)
+    }
+
+    fn next_etag(&self) -> String {
+        let number = self
+            .etag_counter
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        format!("\"{number:x}{number:x}\"")
+    }
+
+    /// The ETag of the current version of a key, if it exists.
+    pub fn current_etag(&self, bucket: &str, key: &str) -> Option<String> {
+        let buckets = self.buckets.lock().unwrap();
+        buckets
+            .get(bucket)?
+            .objects
+            .get(key)
+            .and_then(|versions| versions.last())
+            .map(|version| version.etag.clone())
+    }
+
+    /// Whether an object exists, whatever its content.
+    pub fn object_exists(&self, bucket: &str, key: &str) -> bool {
+        let buckets = self.buckets.lock().unwrap();
+        buckets
+            .get(bucket)
+            .is_some_and(|bucket| bucket.objects.contains_key(key))
+    }
+
+    /// The bytes of the current version of a key.
+    pub fn current_bytes(&self, bucket: &str, key: &str) -> Option<Vec<u8>> {
+        let buckets = self.buckets.lock().unwrap();
+        buckets
+            .get(bucket)?
+            .objects
+            .get(key)
+            .and_then(|versions| versions.last())
+            .map(|version| version.bytes.clone())
+    }
+
+    /// The HTTP endpoint the SDK client is pointed at.
+    pub async fn serve(self: &std::sync::Arc<Self>) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("el doble S3 escucha en el loopback");
+        let address = listener.local_addr().expect("la direccion local");
+        let this = self.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    return;
+                };
+                let this = this.clone();
+                tokio::spawn(async move {
+                    this.answer(stream).await;
+                });
+            }
+        });
+        format!("http://127.0.0.1:{}", address.port())
+    }
+
+    /// An SDK client against this double, path style, the same shape the
+    /// deployment builds for a non-AWS endpoint.
+    pub async fn client(self: &std::sync::Arc<Self>) -> Client {
+        let endpoint = self.serve().await;
+        let credentials = Credentials::from_keys("test", "test", None);
+        let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(credentials)
+            .load()
+            .await;
+        let s3_config = aws_sdk_s3::config::Builder::from(&sdk)
+            .endpoint_url(&endpoint)
+            .force_path_style(true)
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .build();
+        Client::from_conf(s3_config)
+    }
+
+    /// Answers one HTTP connection. One request per connection keeps the
+    /// parser honest; the SDK opens a new connection when the answer
+    /// closes it.
+    async fn answer(self: std::sync::Arc<Self>, mut stream: TcpStream) {
+        let Ok(request) = read_request(&mut stream).await else {
+            return;
+        };
+        let answer = self.route(&request).await;
+        let _ = stream.write_all(&answer).await;
+        let _ = stream.flush().await;
+        let _ = stream.shutdown().await;
+    }
+
+    async fn route(&self, request: &Request) -> Vec<u8> {
+        let (bucket, key) = split_path(&request.path);
+        let query = Query::parse(&request.query);
+        let Some(bucket) = bucket else {
+            return xml_respond(400, "InvalidArgument", "the double serves bucketed paths");
+        };
+        match request.method.as_str() {
+            "HEAD" if key.is_none() => respond(
+                200,
+                &[],
+                &[
+                    ("x-amz-bucket-region", "us-east-1"),
+                    ("Content-Length", "0"),
+                ],
+                true,
+            ),
+            "HEAD" => self.head_object(bucket, key.expect("the object key")),
+            "PUT" if key.is_none() => respond(200, &[], &[("Content-Length", "0")], true),
+            "PUT" if query.has("partNumber") => self.upload_part(bucket, &query, &request.body),
+            "PUT" => {
+                let key = key.expect("the object key");
+                let source = request.header("x-amz-copy-source");
+                match source {
+                    Some(source) => self.copy_object(bucket, key, &source, request),
+                    None => self.put_object(bucket, key, request),
+                }
+            }
+            "POST" if query.has("uploads") => {
+                self.create_upload(bucket, key.expect("the object key"))
+            }
+            "POST" if query.has("uploadId") => {
+                self.complete_upload(bucket, key.expect("the object key"), &query, request)
+            }
+            "DELETE" if query.has("uploadId") => respond(204, &[], &[], true),
+            "DELETE" => self.delete_object(bucket, key.expect("the object key"), request),
+            "GET" if key.is_none() && query.has("uploads") => self.list_uploads(bucket),
+            "GET" if key.is_none() => self.list_objects(bucket),
+            "GET" if query.has("uploadId") => self.list_parts(bucket, &query),
+            "GET" => self.get_object(bucket, key.expect("the object key"), request),
+            _ => xml_respond(405, "MethodNotAllowed", "the double does not serve this"),
+        }
+    }
+
+    /// The HEAD of an object: the metadata a `head_marker` or a stamp
+    /// check reads, served the way S3 serves it (no body, all headers).
+    fn head_object(&self, bucket: &str, key: &str) -> Vec<u8> {
+        let buckets = self.buckets.lock().unwrap();
+        let Some(version) = buckets
+            .get(bucket)
+            .and_then(|bucket| bucket.objects.get(key))
+            .and_then(|versions| versions.last())
+        else {
+            return respond(404, &[], &[("Content-Length", "0")], true);
+        };
+        let mut headers: Vec<(String, String)> = vec![
+            ("ETag".to_string(), version.etag.clone()),
+            (
+                "Last-Modified".to_string(),
+                "Mon, 06 Dec 2026 00:00:00 GMT".to_string(),
+            ),
+            (
+                "Content-Length".to_string(),
+                version.bytes.len().to_string(),
+            ),
+        ];
+        for (name, value) in &version.metadata {
+            headers.push((format!("x-amz-meta-{name}"), value.clone()));
+        }
+        let borrowed: Vec<(&str, &str)> = headers
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        respond(200, &[], &borrowed, true)
+    }
+
+    fn put_object(&self, bucket: &str, key: &str, request: &Request) -> Vec<u8> {
+        let exists = self.object_exists(bucket, key);
+        if let Some(decision) = self.decide_put(&request.header("if-none-match"), exists) {
+            return decision;
+        }
+        let etag = self.next_etag();
+        let metadata = self.metadata_of(request);
+        let mut buckets = self.buckets.lock().unwrap();
+        buckets
+            .entry(bucket.to_string())
+            .or_default()
+            .objects
+            .entry(key.to_string())
+            .or_default()
+            .push(Version {
+                etag: etag.clone(),
+                bytes: request.body.clone(),
+                metadata,
+            });
+        respond(200, &[], &[("ETag", &etag)], true)
+    }
+
+    /// The precondition verdict of a conditional write, when the
+    /// double's treatment of conditions produces a refusal.
+    fn decide_put(&self, if_none_match: &Option<String>, exists: bool) -> Option<Vec<u8>> {
+        let refusing = exists
+            && if_none_match.as_deref() == Some("*")
+            && self.conditions != Conditions::Ignored;
+        if !refusing {
+            return None;
+        }
+        Some(match self.conditions {
+            Conditions::Conflict409 => xml_respond(
+                409,
+                "Conflict",
+                "a concurrent conditional writer holds the key",
+            ),
+            _ => xml_respond(
+                412,
+                "PreconditionFailed",
+                "at least one precondition failed",
+            ),
+        })
+    }
+
+    fn copy_object(&self, bucket: &str, key: &str, source: &str, request: &Request) -> Vec<u8> {
+        let (source_bucket, source_key) = split_path(source.strip_prefix('/').unwrap_or(source));
+        let (Some(source_bucket), Some(source_key)) = (source_bucket, source_key) else {
+            return xml_respond(400, "InvalidArgument", "copy source");
+        };
+        let current = {
+            let buckets = self.buckets.lock().unwrap();
+            buckets
+                .get(source_bucket)
+                .and_then(|bucket| bucket.objects.get(source_key))
+                .and_then(|versions| versions.last())
+                .map(|version| (version.bytes.clone(), version.etag.clone()))
+        };
+        let Some((bytes, source_etag)) = current else {
+            return xml_respond(404, "NoSuchKey", "the copy source does not exist");
+        };
+        // The source condition is evaluated only when the double honors
+        // conditions; the ignoring double copies whatever version is
+        // current, which is exactly the degradation under test.
+        let mismatch = self.conditions == Conditions::Honored
+            && request
+                .header("x-amz-copy-source-if-match")
+                .is_some_and(|expected| expected != source_etag);
+        if mismatch {
+            return xml_respond(412, "PreconditionFailed", "the source version changed");
+        }
+        let exists = self.object_exists(bucket, key);
+        if let Some(decision) = self.decide_put(&request.header("if-none-match"), exists) {
+            return decision;
+        }
+        let etag = self.next_etag();
+        let metadata = self.metadata_of(request);
+        let mut buckets = self.buckets.lock().unwrap();
+        buckets
+            .entry(bucket.to_string())
+            .or_default()
+            .objects
+            .entry(key.to_string())
+            .or_default()
+            .push(Version {
+                etag: etag.clone(),
+                bytes,
+                metadata,
+            });
+        let body = format!(
+            "<CopyObjectResult><ETag>{etag}</ETag><LastModified>2026-12-06T00:00:00.000Z</LastModified></CopyObjectResult>"
+        );
+        respond(200, body.as_bytes(), &[("ETag", &etag)], false)
+    }
+
+    fn delete_object(&self, bucket: &str, key: &str, request: &Request) -> Vec<u8> {
+        let buckets = self.buckets.lock().unwrap();
+        let current = buckets
+            .get(bucket)
+            .and_then(|bucket| bucket.objects.get(key))
+            .and_then(|versions| versions.last());
+        let Some(current) = current else {
+            // A plain DELETE of a missing key succeeds on S3; with an
+            // `If-Match` to honor, the absence is the honest verdict.
+            if self.conditions == Conditions::Honored && request.header("if-match").is_some() {
+                return xml_respond(404, "NoSuchKey", "nothing to delete");
+            }
+            return respond(204, &[], &[], true);
+        };
+        let mismatch = self.conditions == Conditions::Honored
+            && request
+                .header("if-match")
+                .is_some_and(|expected| expected != current.etag);
+        if mismatch {
+            return xml_respond(
+                412,
+                "PreconditionFailed",
+                "the version to delete is not the current one",
+            );
+        }
+        // Honored or ignored, the deletion proceeds: the ignoring double
+        // is the backend under test, the honored one the control.
+        drop(buckets);
+        let mut buckets = self.buckets.lock().unwrap();
+        if let Some(bucket) = buckets.get_mut(bucket) {
+            bucket.objects.remove(key);
+        }
+        respond(204, &[], &[], true)
+    }
+
+    fn get_object(&self, bucket: &str, key: &str, request: &Request) -> Vec<u8> {
+        let wanted_range = request.header("range");
+        let current = {
+            let buckets = self.buckets.lock().unwrap();
+            buckets
+                .get(bucket)
+                .and_then(|bucket| bucket.objects.get(key))
+                .and_then(|versions| versions.last())
+                .map(|version| (version.bytes.clone(), version.etag.clone()))
+        };
+        let Some((bytes, etag)) = current else {
+            return xml_respond(404, "NoSuchKey", "the key does not exist");
+        };
+        if let Some(range) = wanted_range
+            && let Some((first, last)) = parse_range(&range, bytes.len() as u64)
+        {
+            let window = bytes[first as usize..(last + 1) as usize].to_vec();
+            let content_range = format!("bytes {first}-{last}/{}", bytes.len());
+            return respond(
+                206,
+                &window,
+                &[("ETag", &etag), ("Content-Range", &content_range)],
+                false,
+            );
+        }
+        respond(200, &bytes, &[("ETag", &etag)], false)
+    }
+
+    fn create_upload(&self, bucket: &str, key: &str) -> Vec<u8> {
+        let id = self.next_etag();
+        let upload_id = format!("upload-{}", id.trim_matches('"'));
+        let mut buckets = self.buckets.lock().unwrap();
+        buckets
+            .entry(bucket.to_string())
+            .or_default()
+            .uploads
+            .insert(
+                upload_id.clone(),
+                Upload {
+                    key: key.to_string(),
+                    parts: BTreeMap::new(),
+                },
+            );
+        let body = format!(
+            "<InitiateMultipartUploadResult><Bucket>{bucket}</Bucket><Key>{key}</Key><UploadId>{upload_id}</UploadId></InitiateMultipartUploadResult>"
+        );
+        respond(200, body.as_bytes(), &[], false)
+    }
+
+    fn upload_part(&self, bucket: &str, query: &Query, body: &[u8]) -> Vec<u8> {
+        let Some(upload_id) = query.get("uploadId") else {
+            return xml_respond(400, "InvalidArgument", "uploadId");
+        };
+        let number: i32 = query
+            .get("partNumber")
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        let mut buckets = self.buckets.lock().unwrap();
+        let Some(upload) = buckets
+            .get_mut(bucket)
+            .and_then(|bucket| bucket.uploads.get_mut(upload_id))
+        else {
+            return xml_respond(404, "NoSuchUpload", "the upload does not exist");
+        };
+        upload.parts.insert(number, body.to_vec());
+        let etag = self.next_etag();
+        respond(200, &[], &[("ETag", &etag)], true)
+    }
+
+    fn complete_upload(
+        &self,
+        bucket: &str,
+        key: &str,
+        query: &Query,
+        request: &Request,
+    ) -> Vec<u8> {
+        let Some(upload_id) = query.get("uploadId") else {
+            return xml_respond(400, "InvalidArgument", "uploadId");
+        };
+        let bytes = {
+            let mut buckets = self.buckets.lock().unwrap();
+            let Some(upload) = buckets
+                .get_mut(bucket)
+                .and_then(|bucket| bucket.uploads.remove(upload_id))
+            else {
+                return xml_respond(404, "NoSuchUpload", "the upload does not exist");
+            };
+            if upload.key != key {
+                return xml_respond(400, "InvalidArgument", "the key does not match the upload");
+            }
+            let mut bytes = Vec::new();
+            for part in upload.parts.values() {
+                bytes.extend_from_slice(part);
+            }
+            bytes
+        };
+        let exists = self.object_exists(bucket, key);
+        if let Some(decision) = self.decide_put(&request.header("if-none-match"), exists) {
+            return decision;
+        }
+        let etag = self.next_etag();
+        let mut buckets = self.buckets.lock().unwrap();
+        buckets
+            .entry(bucket.to_string())
+            .or_default()
+            .objects
+            .entry(key.to_string())
+            .or_default()
+            .push(Version {
+                etag: etag.clone(),
+                bytes,
+                metadata: BTreeMap::new(),
+            });
+        let body = format!(
+            "<CompleteMultipartUploadResult><Location>http://localhost/{bucket}/{key}</Location><Bucket>{bucket}</Bucket><Key>{key}</Key><ETag>{etag}</ETag></CompleteMultipartUploadResult>"
+        );
+        respond(200, body.as_bytes(), &[], false)
+    }
+
+    fn list_parts(&self, bucket: &str, query: &Query) -> Vec<u8> {
+        let Some(upload_id) = query.get("uploadId") else {
+            return xml_respond(400, "InvalidArgument", "uploadId");
+        };
+        let buckets = self.buckets.lock().unwrap();
+        let Some(upload) = buckets
+            .get(bucket)
+            .and_then(|bucket| bucket.uploads.get(upload_id))
+        else {
+            return xml_respond(404, "NoSuchUpload", "the upload does not exist");
+        };
+        let mut body = format!(
+            "<ListPartsResult><Bucket>{bucket}</Bucket><Key>{}</Key><UploadId>{upload_id}</UploadId><IsTruncated>false</IsTruncated>",
+            upload.key
+        );
+        for (number, bytes) in &upload.parts {
+            body.push_str(&format!(
+                "<Part><PartNumber>{number}</PartNumber><Size>{}</Size><ETag>\"part\"</ETag><LastModified>2026-12-06T00:00:00.000Z</LastModified></Part>",
+                bytes.len()
+            ));
+        }
+        body.push_str("</ListPartsResult>");
+        respond(200, body.as_bytes(), &[], false)
+    }
+
+    fn list_uploads(&self, bucket: &str) -> Vec<u8> {
+        let buckets = self.buckets.lock().unwrap();
+        let mut body = format!(
+            "<ListMultipartUploadsResult><Bucket>{bucket}</Bucket><IsTruncated>false</IsTruncated>"
+        );
+        if let Some(bucket) = buckets.get(bucket) {
+            for (upload_id, upload) in &bucket.uploads {
+                body.push_str(&format!(
+                    "<Upload><Key>{}</Key><UploadId>{upload_id}</UploadId><Initiated>2026-12-06T00:00:00.000Z</Initiated></Upload>",
+                    upload.key
+                ));
+            }
+        }
+        body.push_str("</ListMultipartUploadsResult>");
+        respond(200, body.as_bytes(), &[], false)
+    }
+
+    fn list_objects(&self, bucket: &str) -> Vec<u8> {
+        let buckets = self.buckets.lock().unwrap();
+        let mut keys: Vec<&String> = buckets
+            .get(bucket)
+            .map(|bucket| bucket.objects.keys().collect())
+            .unwrap_or_default();
+        keys.sort();
+        let mut body = format!(
+            "<ListBucketResult><Name>{bucket}</Name><Prefix></Prefix><KeyCount>{}</KeyCount><IsTruncated>false</IsTruncated>",
+            keys.len()
+        );
+        for key in &keys {
+            let size = buckets
+                .get(bucket)
+                .and_then(|bucket| bucket.objects.get(*key))
+                .and_then(|versions| versions.last())
+                .map(|version| version.bytes.len())
+                .unwrap_or(0);
+            body.push_str(&format!(
+                "<Contents><Key>{key}</Key><Size>{size}</Size><ETag>\"listed\"</ETag><LastModified>2026-12-06T00:00:00.000Z</LastModified></Contents>"
+            ));
+        }
+        body.push_str("</ListBucketResult>");
+        respond(200, body.as_bytes(), &[], false)
+    }
+
+    /// The user metadata a request carried: the store's stamp travels
+    /// under `x-amz-meta-`.
+    fn metadata_of(&self, request: &Request) -> BTreeMap<String, String> {
+        let mut metadata = BTreeMap::new();
+        for (name, value) in &request.headers {
+            if let Some(leaf) = name.strip_prefix("x-amz-meta-") {
+                metadata.insert(leaf.to_string(), value.clone());
+            }
+        }
+        metadata
+    }
+}
+
+/// One parsed HTTP request: the line, the head's fields (lowercase
+/// names) and the body, read to its declared length.
+struct Request {
+    method: String,
+    path: String,
+    query: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Request {
+    /// One head field, by its lowercase name.
+    fn header(&self, name: &str) -> Option<String> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
+    }
+}
+
+/// Reads one HTTP request, answering `100 Continue` first when the SDK
+/// asks for it (it always does for the body-carrying operations).
+async fn read_request(stream: &mut TcpStream) -> std::io::Result<Request> {
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "the connection closed before the head ended",
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+        if let Some(position) = find_head_end(&buffer) {
+            break position;
+        }
+    };
+    let head = String::from_utf8_lossy(&buffer[..head_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut pieces = request_line.split(' ');
+    let method = pieces.next().unwrap_or_default().to_string();
+    let target = pieces.next().unwrap_or_default().to_string();
+    let mut headers = Vec::new();
+    for line in lines {
+        if let Some((name, value)) = line.split_once(':') {
+            headers.push((name.trim().to_ascii_lowercase(), value.trim().to_string()));
+        }
+    }
+    if headers
+        .iter()
+        .any(|(name, value)| name == "expect" && value.eq_ignore_ascii_case("100-continue"))
+    {
+        stream.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+        stream.flush().await?;
+    }
+    let length: usize = headers
+        .iter()
+        .find(|(name, _)| name == "content-length")
+        .and_then(|(_, value)| value.parse().ok())
+        .unwrap_or(0);
+    let mut body = buffer[head_end + 4..].to_vec();
+    while body.len() < length {
+        let read = stream.read(&mut chunk).await?;
+        if read == 0 {
+            break;
+        }
+        body.extend_from_slice(&chunk[..read]);
+    }
+    body.truncate(length);
+    let (path, query) = match target.split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (target, String::new()),
+    };
+    Ok(Request {
+        method,
+        path,
+        query,
+        headers,
+        body,
+    })
+}
+
+/// The offset of the `\r\n\r\n` that closes the head.
+fn find_head_end(buffer: &[u8]) -> Option<usize> {
+    buffer.windows(4).position(|window| window == b"\r\n\r\n")
+}
+
+/// `/bucket/key...` into its two pieces; a bare bucket has no key.
+fn split_path(path: &str) -> (Option<&str>, Option<&str>) {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    match path.split_once('/') {
+        Some((bucket, key)) if !key.is_empty() => (Some(bucket), Some(key)),
+        _ => {
+            let bucket = path.split('/').next().unwrap_or_default();
+            if bucket.is_empty() {
+                (None, None)
+            } else {
+                (Some(bucket), None)
+            }
+        }
+    }
+}
+
+/// The parsed query of a request; value-less flags (like `uploads`)
+/// travel with an empty value.
+struct Query<'a> {
+    pairs: Vec<(&'a str, &'a str)>,
+}
+
+impl<'a> Query<'a> {
+    fn parse(raw: &'a str) -> Self {
+        let pairs = raw
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .map(|pair| match pair.split_once('=') {
+                Some((name, value)) => (name, value),
+                None => (pair, ""),
+            })
+            .collect();
+        Self { pairs }
+    }
+
+    fn has(&self, name: &str) -> bool {
+        self.pairs.iter().any(|(key, _)| *key == name)
+    }
+
+    fn get(&self, name: &str) -> Option<&'a str> {
+        self.pairs
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| *value)
+    }
+}
+
+/// `bytes=first-last` into the inclusive window, when it is a plain
+/// first-to-last range inside the object.
+fn parse_range(range: &str, length: u64) -> Option<(u64, u64)> {
+    let raw = range.strip_prefix("bytes=")?;
+    let (first, last) = raw.split_once('-')?;
+    let first: u64 = first.parse().ok()?;
+    let last: u64 = last.parse().ok()?;
+    if first >= length {
+        return None;
+    }
+    Some((first, last.min(length - 1)))
+}
+
+/// An S3 error body: the code is what `ProvideErrorMetadata` reports.
+fn xml_error(code: &str, message: &str) -> String {
+    format!("<Error><Code>{code}</Code><Message>{message}</Message></Error>")
+}
+
+/// A full error response: status, the XML body and its length.
+fn xml_respond(status: u16, code: &str, message: &str) -> Vec<u8> {
+    respond(status, xml_error(code, message).as_bytes(), &[], false)
+}
+
+/// One HTTP/1.1 response. A bodyless answer (HEAD, 204) carries no
+/// auto Content-Length: its headers name whatever lengths are honest.
+fn respond(status: u16, body: &[u8], headers: &[(&str, &str)], bodyless: bool) -> Vec<u8> {
+    let reason = match status {
+        200 => "OK",
+        204 => "No Content",
+        206 => "Partial Content",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        412 => "Precondition Failed",
+        500 => "Internal Server Error",
+        _ => "Unknown",
+    };
+    let mut out = format!("HTTP/1.1 {status} {reason}\r\n");
+    for (name, value) in headers {
+        out.push_str(name);
+        out.push_str(": ");
+        out.push_str(value);
+        out.push_str("\r\n");
+    }
+    if bodyless {
+        out.push_str("Connection: close\r\n\r\n");
+    } else {
+        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        out.push_str("Content-Type: application/xml\r\nConnection: close\r\n\r\n");
+    }
+    let mut bytes = out.into_bytes();
+    if !bodyless {
+        bytes.extend_from_slice(body);
+    }
+    bytes
+}
