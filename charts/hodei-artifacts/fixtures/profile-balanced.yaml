@@ -1,8 +1,12 @@
-# StorageBinding fixture: profile BALANCED (HSP-404/LST-11).
+# StorageBinding fixture: profile BALANCED (HSP-404/LST-11, topology LST-10).
 #
-# The managed Garage with declared redundancy 2. The StorageClass beneath
-# the Garage volumes is declared as replicating too, so the render carries
-# the double-replication WARNING (annotation hodei.io/double-replication-risk
+# The managed Garage with the deliberate redundant level of the Lean
+# Storage initiative: 3 replicas on distinct failure domains (the chart
+# renders the required podAntiAffinity, the topologySpreadConstraint and
+# the Garage PodDisruptionBudget with the write quorum) and
+# replicationFactor 3. The StorageClass beneath the Garage volumes is
+# declared as replicating too, so the render carries the
+# double-replication WARNING (annotation hodei.io/double-replication-risk
 # and a NOTES warning): declared data, never a topology change.
 profile: graph
 replicaCount: 2
@@ -16,7 +20,7 @@ storageBinding:
   retention:
     days: 90
   redundancy:
-    storeReplicas: 2
+    storeReplicas: 3
     underlyingReplicated: true
 graph:
   endpoint: alpha.example.invalid:9080
@@ -28,6 +32,6 @@ s3:
 garage:
   enabled: true
   existingSecret: hodei-garage
-  replicas: 2
-  replicationFactor: 2
+  replicas: 3
+  replicationFactor: 3
   capacity: 50G

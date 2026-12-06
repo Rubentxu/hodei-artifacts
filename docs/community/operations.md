@@ -364,6 +364,10 @@ Copia `compose.env.example` a `.env` y ajústalo antes de levantar nada.
   defecto. El layout, el bucket y la clave de Garage los creas tú
   (`garage layout`, `garage bucket create`, `garage key create`); la cuenta
   `groot` del Alpha nace con la contraseña por defecto de Dgraph, cámbiala.
+  Desde HSP-408, `GARAGE_IMAGE` y el chart declaran el **mismo** pin v2
+  (`docker.io/dxflrs/garage:v2.1.0`) y `deploy/garage/garage.toml` lleva la
+  base de durabilidad versionada (LMDB, fsync explícito, snapshots; sección
+  8.3), la misma que renderiza el chart.
 
 Los ficheros no declaran perfil embebido (RocksDB + CAS en volumen): se retiró
 junto con la feature `legacy` y un despliegue sin `[graph]` se rechaza con
@@ -509,8 +513,9 @@ aquí queda el contrato operativo que ese perfil impone:
   `helm uninstall` no lo borra y el CAS sobrevive a la desinstalación. El
   destino de los bytes al soltar el release lo decide la `reclaimPolicy` del
   PV subjacente: `Retain` conserva los bytes, `Delete` los pierde junto con
-  el claim. (Las PVC que el chart sí crea, Garage y Dgraph, hoy no declaran
-  la anotación `helm.sh/resource-policy`.)
+  el claim. (Las PVC de Garage, que el chart sí crea, declaran desde HSP-408
+  su propia retención ante borrado y escalado; ver la sección 8. Dgraph no
+  declara la anotación `helm.sh/resource-policy`.)
 - **CAS y staging en el mismo filesystem.** El producto escribe el staging de
   las subidas dentro del propio CAS (`<content.cas_path>/staging`,
   `crates/hodei-hub/src/blob.rs`), así que publicar termina en un renombrado
@@ -523,7 +528,115 @@ aquí queda el contrato operativo que ese perfil impone:
   fallo de un nodo; la disponibilidad la aporta la operación (copias de la
   sección 4 y failover manual).
 
-## 8. Documentos relacionados
+## 8. Perfiles Lean y Balanced de Garage en Kubernetes (HSP-408/LST-10)
+
+El Garage gestionado del chart (`storageBinding.provider: garage`) declara dos
+topologías inequívocas. El detalle del render está en el
+[README del chart](../../charts/hodei-artifacts/README.md); aquí queda el
+contrato operativo y los parámetros versionados.
+
+### 8.1 Las dos topologías y lo que el render se atreve a anunciar
+
+- **Lean**: una instancia con `replicationFactor` 1. El render no lleva
+  anti-afinidad, ni dispersión, ni `PodDisruptionBudget`: **no anuncia HA** y
+  no la ofrece. Es la topología por defecto del chart (`garage.replicas: 1`),
+  y declarar más réplicas bajo lean **falla el render**: el perfil ligero es
+  exactamente una instancia (la redundancia es el perfil balanced).
+- **Balanced**: tres réplicas en failure domains distintos con
+  `replicationFactor` 3, un nivel de replicación deliberado. Con más de una
+  réplica el chart renderiza anti-afinidad de pod **obligatoria** sobre
+  `kubernetes.io/hostname` (si no hay segundo nodo, el pod se queda
+  `Pending`: fallar visible antes que colocarse junto en silencio), una
+  restricción de dispersión (`maxSkew` 1, `DoNotSchedule`) y el PDB **de
+  Garage** con `minAvailable` en el quóum de escritura (`rf/2 + 1`; 2 con rf
+  3, sobreponible con `garage.pdb.minAvailable`, pero **nunca por debajo**
+  del quóum: una declaración inferior **falla el render**, porque dos
+  desalojos voluntarios dejarían las escrituras sin quóum).
+
+Bajo `balanced`, desactivar la anti-afinidad, la dispersión o el PDB, o
+declarar `replicationFactor` menor que 2, **falla el render** con el motivo:
+anunciar HA con una topología que no la ofrece es la incoherencia que este
+perfil rechaza (el fixture `rojo-balanced-no-topology.yaml` documenta el caso
+que motivó la ficha). El único `PodDisruptionBudget` del chart es el de
+Garage: la API no renderiza ninguno (HSP-407). Y el alcance de la redundancia
+es solo el almacén de objetos: el Alpha de Dgraph sigue siendo una única
+réplica, así que este chart **no anuncia** alta disponibilidad de todo el
+producto.
+
+### 8.2 Volúmenes: dos PVC por instancia con retención por rol
+
+Cada réplica lleva dos claims `RWO` independientes: `meta` (pequeño, SSD de
+baja latencia) y `data` (capacidad). Cada rol declara su `storageClass`, su
+tamaño y su **retención** (`garage.persistence.{meta,data}.retention`,
+`Retain` por defecto): con `Retain`, los claims sobreviven al borrado y al
+escalado del StatefulSet (`persistentVolumeClaimRetentionPolicy`); con
+`Delete` se liberan. Kubernetes aplica **una** política por StatefulSet, así
+que los dos roles deben declarar el mismo valor: una declaración divergente
+falla el render en lugar de ignorar una de las dos decisiones. Ni esta
+retención ni los snapshots sustituyen a las copias de la sección 4.
+
+### 8.3 Configuración de motor versionada (base de durabilidad)
+
+El `garage.toml` que renderiza el chart (values `garage.config`) y su espejo
+Compose (`deploy/garage/garage.toml`) fijan la misma base, pensada para no
+perder escrituras confirmadas ante un apagón:
+
+| Parámetro | Valor declarado | Nota operativa |
+| --- | --- | --- |
+| `db_engine` | `lmdb` | El motor define el formato en disco: **no se cambia** sobre un volumen que ya guarda datos y no hay migración entre versiones mayores |
+| `metadata_fsync` | `true` | El valor por defecto upstream es `false`; aquí es explícito y declarar `false` **falla el render** |
+| `data_fsync` | `true` | Igual que arriba: sin `fsync=false` para adornar benchmarks |
+| `block_size` | `1048576` (1 MiB) | Solo afecta a subidas **nuevas**; no se cambia sobre volúmenes con datos |
+| `compression_level` | `1` | zstd ligero (menos I/O, coste de CPU bajo) |
+| `lmdb_map_size` | `1TiB` | Espacio que la base de metadatos puede llegar a mapear en disco; **no** es consumo de RAM |
+| `block_ram_buffer_max` | `256MiB` | Techo de los bloques que esperan en RAM; **no** es el RSS máximo del proceso |
+| `metadata_auto_snapshot_interval` | `6h` | Snapshot LMDB automático; guarda los dos más recientes y necesita espacio para ~4x la base de metadatos en el volumen `meta` |
+
+- **Presupuestos separados.** Los límites de recursos de Garage
+  (`garage.resources`) son el presupuesto del almacén de objetos y no se
+  suman al de la API (`resources`); el `block_ram_buffer_max` no acota el RSS
+  del proceso de Garage, solo el búfer de bloques en RAM.
+- **Opt-in para ficheros grandes sobre red rápida** (documentado, nunca
+  automático): `garage.config.blockSize: 10MiB` y
+  `garage.config.compressionLevel: none`. Ambos se evalúan **antes** de
+  crear el volumen: `block_size` no reescribe bloques existentes y el motor
+  no se cambia en caliente.
+- **Sin promesa de ausencia de pérdida ante desastre.** Fsync explícito,
+  snapshots LMDB y `Retain` reducen la ventana de pérdida; no la eliminan.
+  Las copias de la sección 4 siguen siendo la única red de seguridad frente a
+  un desastre.
+
+### 8.4 Un solo reconciliador y versiones compatibles
+
+- **El chart es el único reconciliador del cluster de Garage que instala.**
+  El layout lo aplica un Job de arranque idempotente contra la Admin API v2:
+  espera él mismo a que la API responda (no depende de la readiness de los
+  pods ni de `helm --wait`) e importa la clave desde un Secret existente
+  (nunca genera credenciales aleatorias fuera de un Secret).
+- **Operador y chart directo son excluyentes.** El operador comunitario de
+  Garage (matriz 0.9.x, que declara la serie v2) queda como **referencia
+  documentada optativa**: este workspace no instala ningún operador ni
+  ninguno de sus recursos. Si una instalación adopta el operador, deja de
+  usar el StatefulSet y el Job del chart para ese cluster: dos
+  reconciliadores sobre el mismo layout es el escenario que este contrato
+  veta. El perfil operado, cuando exista, se acreditará aparte (DST2-08).
+- **Pin v2 alineado.** `compose.external.yaml`, `compose.env.example` y el
+  chart (`garage.image.tag`) declaran la **misma** etiqueta v2
+  (`docker.io/dxflrs/garage:v2.1.0`); la divergencia Compose v1 / chart v2
+  que motivó la ficha está corregida y el script del chart la vigila. Las
+  etiquetas son versiones, no resúmenes verificados.
+
+### 8.5 Estado honesto
+
+Las topologías están probadas **solo en render y lint** (`helm template`,
+`helm lint` y `scripts/test-helm-chart.sh`, con el bootstrap contra un doble
+de la Admin API) y con fixtures válidos e inválidos. **No** se ha desplegado
+ningún cluster de Garage real: ni el quóum, ni la dispersión sobre nodos
+reales, ni los snapshots tienen evidencia en vivo; un smoke de perfil real se
+compartirá con DST2-15 cuando se anuncie una instalación soportada. No se
+atribuyen cifras de rendimiento externas al producto.
+
+## 9. Documentos relacionados
 
 - [`configuration.md`](configuration.md): claves, variables y perfiles.
 - [`release-notes-template.md`](release-notes-template.md): plantilla de notas de versión.

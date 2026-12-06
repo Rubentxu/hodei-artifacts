@@ -55,7 +55,7 @@ services:
       - hodei-external
 
   garage:
-    image: ${GARAGE_IMAGE:-docker.io/dxflrs/garage:v1.0.1}
+    image: ${GARAGE_IMAGE:-docker.io/dxflrs/garage:v2.1.0}
     hostname: garage
     restart: unless-stopped
     environment:

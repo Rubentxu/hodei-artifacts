@@ -30,6 +30,24 @@ SINGLE-WRITER FILESYSTEM CONTRACT (HSP-407):
 The projection of the contract (no secret values) is the ConfigMap
 {{ include "hodei.fullname" . }}-storage-binding: capacity, retention, redundancy,
 provider compatibility and role owners, consumable by an installation doctor.
+{{- if eq $binding.provider "garage" }}
+{{- $pdbMin := int .Values.garage.pdb.minAvailable }}{{- if not (gt $pdbMin 0) }}{{- $pdbMin = add (div (int .Values.garage.replicationFactor) 2) 1 }}{{- end }}
+
+GARAGE TOPOLOGY (HSP-408/LST-10): {{ .Values.garage.replicas }} replica(s) with replicationFactor
+{{ $binding.storeReplicas }}.{{- if gt (int .Values.garage.replicas) 1 }} The replicas carry a required
+podAntiAffinity and a topology spread constraint on kubernetes.io/hostname, and a
+PodDisruptionBudget keeps minAvailable {{ $pdbMin }} (the write quorum) during voluntary
+disruptions.{{- else }} Single node: this is the lean topology, NOT high availability, and
+no PodDisruptionBudget is rendered.{{- end }} The meta and data claims are kept
+({{ .Values.garage.persistence.data.retention }}) when the StatefulSet is deleted or scaled down.
+Engine: LMDB, block_size {{ .Values.garage.config.blockSize }}, zstd compression level
+{{ .Values.garage.config.compressionLevel }}, fsync explicitly enabled on metadata and data,
+metadata snapshots interval {{ .Values.garage.config.snapshotInterval | default "disabled" }}
+(reserve space for about 4x the metadata DB in the meta volume). None of this promises
+lossless disaster recovery: backups remain your safety net. Redundant Garage makes ONLY
+the object store redundant: the metadata Alpha stays a single replica, so this render
+does not announce product-wide high availability.
+{{- end }}
 {{- if $binding.doubleReplicationRisk }}
 
 WARNING (double replication): garage.replicationFactor={{ $binding.storeReplicas }} keeps

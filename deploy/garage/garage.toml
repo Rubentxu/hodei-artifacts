@@ -3,12 +3,39 @@
 # Garage keeps `metadata_dir` (meta) and `data_dir` (data) on SEPARATE volumes.
 # No secrets live here: GARAGE_RPC_SECRET and GARAGE_ADMIN_TOKEN are read from
 # the environment (see compose.env.example).
+#
+# The engine values below are the versioned durability base of HSP-408
+# (LST-10), mirrored by the chart (values `garage.config`, rendered into the
+# garage.toml ConfigMap): LMDB metadata, fsync explicitly enabled on metadata
+# AND data writes (the upstream default for both is false), 1 MiB blocks,
+# light zstd compression (level 1) and periodic LMDB metadata snapshots with
+# the map size reserving their space (a snapshot needs roughly the size of
+# the metadata database and Garage keeps the two most recent).
+# `block_size` only affects NEW uploads and `db_engine` defines the on-disk
+# format: never change either on a volume that already holds data, and do
+# not migrate between major Garage versions on an existing deployment.
+# Opt-in for large files over a fast network, documented in
+# docs/community/operations.md: block_size 10485760 (10 MiB, new uploads
+# only) and compression_level = "none". This configuration does NOT promise
+# lossless disaster recovery: backups remain your safety net.
 
 metadata_dir = "/var/lib/garage/meta"
 data_dir = "/var/lib/garage/data"
 db_engine = "lmdb"
 
 replication_factor = 1
+
+block_size = 1048576
+compression_level = 1
+metadata_fsync = true
+data_fsync = true
+# Disk-mapped metadata database: not bound by physical RAM. It reserves the
+# room the snapshots work in.
+lmdb_map_size = "1TiB"
+# A cap on the blocks held in RAM awaiting their storage nodes, NOT a hard
+# limit on the total RSS of the process.
+block_ram_buffer_max = "256MiB"
+metadata_auto_snapshot_interval = "6h"
 
 rpc_bind_addr = "[::]:3901"
 rpc_public_addr = "garage:3901"

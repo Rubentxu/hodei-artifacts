@@ -219,10 +219,10 @@ nodeSelector: {}
 tolerations: []
 affinity: {}
 
-# PodDisruptionBudget of the stateless API.
-pdb:
-  enabled: true
-  minAvailable: 1
+# The stateless API renders NO PodDisruptionBudget (HSP-407): the only PDB
+# of this chart belongs to the Garage StatefulSet, under garage.pdb below.
+# The former dead root `pdb` key was removed with HSP-408 (LST-10); it never
+# had a consumer in any template.
 
 # In-cluster Garage S3 (optional).
 garage:
@@ -243,10 +243,47 @@ garage:
   existingSecret: ""
   rpcSecretKey: rpc-secret
   adminTokenKey: admin-token
+  # Topology of the Garage StatefulSet (HSP-408 / LST-10). With more than
+  # one replica the chart renders a REQUIRED podAntiAffinity on
+  # kubernetes.io/hostname and a topologySpreadConstraint (maxSkew 1,
+  # DoNotSchedule) so the replicas land on distinct failure domains, plus
+  # the Garage PDB below. Declaring garage.affinity together with
+  # antiAffinity=true fails the render: one owner per scheduling decision.
+  antiAffinity: true
+  topologySpread: true
+  # PodDisruptionBudget of the Garage StatefulSet (the API keeps none,
+  # HSP-407). It only renders with more than one replica, and the lean
+  # profile allows exactly one (goldfish review): so the PDB exists only
+  # under balanced. minAvailable defaults to the write quorum of the
+  # declared replicationFactor (rf/2 + 1, rounded up); an explicit integer
+  # >= 1 wins, but under the balanced profile it may not go BELOW that
+  # quorum (a lower declaration fails the render).
+  pdb:
+    enabled: true
+    minAvailable: 0  # 0 lets the chart derive the quorum; an integer >= 1 wins
+  # Engine configuration (LST-10), rendered into the garage.toml ConfigMap
+  # and mirrored in deploy/garage/garage.toml for Compose. The durability
+  # base is explicit: LMDB metadata with fsync on metadata AND data writes
+  # (the upstream default for both is false), 1 MiB blocks and light zstd
+  # compression (level 1), periodic LMDB metadata snapshots with the map
+  # size reserving their space. block_size only affects NEW uploads and
+  # db_engine defines the on-disk format: neither is changed automatically
+  # on volumes that already hold data (docs/community/operations.md).
+  config:
+    blockSize: 1MiB            # block_size, rendered as integer bytes
+    compressionLevel: 1        # zstd level 1; 'none' is a documented opt-in
+    metadataFsync: true        # upstream default false: explicit for durability
+    dataFsync: true            # upstream default false: explicit for durability
+    lmdbMapSize: 1TiB          # lmdb_map_size; disk-mapped, not bound by RAM
+    blockRamBufferMax: 256MiB  # block_ram_buffer_max; NOT a hard RSS limit
+    snapshotInterval: 6h       # metadata_auto_snapshot_interval; "" disables
   # Two separate RWO volumes per replica: meta (small, low latency) and data.
+  # retention declares the persistentVolumeClaimRetentionPolicy of the role
+  # (Retain keeps the claims when the StatefulSet is deleted or scaled down,
+  # Delete releases them): declared per role, Retain by default.
   persistence:
-    meta: {storageClass: "", size: 5Gi, accessModes: [ReadWriteOnce]}
-    data: {storageClass: "", size: 100Gi, accessModes: [ReadWriteOnce]}
+    meta: {storageClass: "", size: 5Gi, accessModes: [ReadWriteOnce], retention: Retain}
+    data: {storageClass: "", size: 100Gi, accessModes: [ReadWriteOnce], retention: Retain}
   podSecurityContext:
     runAsNonRoot: true
     runAsUser: 10001
@@ -256,7 +293,10 @@ garage:
     seccompProfile:
       type: RuntimeDefault
   resources:
+    # The Garage budget is separate from the Hodei API budget above: this
+    # StatefulSet carries the object store, the API pod only talks to it.
     requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: "1", memory: 1Gi}
   nodeSelector: {}
   tolerations: []
   affinity: {}
