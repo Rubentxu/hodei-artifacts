@@ -1023,9 +1023,42 @@ fn note_of(format: RepositoryFormat, mode: RepositoryMode) -> &'static str {
         (RepositoryFormat::NuGet, RepositoryMode::Group) => {
             "a nuget group composes versions across members and resolves each id/version from a single member in configured precedence order, never mixing metadata and bytes from different origins"
         }
+        // REV-05: the RPM family carries three distinct guarantees and the
+        // accreditation names each one's honest state. The repository
+        // metadata signature (repomd) is verified by the real dnf5 client
+        // (`repo_gpgcheck=1`) against the key the repository itself serves;
+        // the package checksum is verified against the committed metadata
+        // (tampered content fails closed); the per-package RPM signature is
+        // NOT a Hodei guarantee — the server neither signs nor verifies
+        // individual packages, the fixture packages are unsigned and the
+        // fixture repo runs `gpgcheck=0`. When the client policy demands the
+        // signature (`gpgcheck=1`), the real client refuses an RPM that is
+        // unsigned or signed by an unauthorized key: that enforcement is the
+        // client's, exercised in hsp235_rpm_proxy, and the server's only part
+        // is serving the bytes faithfully so the client's check is meaningful.
         (RepositoryFormat::Rpm, RepositoryMode::Proxy) => {
             "protocol-verified only (hsp235_rpm_proxy); standalone dnf proxy accreditation is not \
-             declared yet (group dnf install is accredited in hsp236_rpm_group)"
+             declared yet (group dnf install is accredited in hsp236_rpm_group). Guarantees, \
+             named apart: the repomd signature is verified by the real dnf5 client \
+             (repo_gpgcheck=1) against the upstream key the proxy serves; the package checksum \
+             is verified by the proxy against the committed primary (tampered content fails \
+             closed); the per-package RPM signature is not a Hodei guarantee (the fixture runs \
+             gpgcheck=0), and with gpgcheck=1 the real client refuses an unsigned or \
+             unauthorized-signed package (hsp235_rpm_proxy)"
+        }
+        (RepositoryFormat::Rpm, RepositoryMode::Hosted) => {
+            "the real dnf5 client verifies the signed repository metadata (repo_gpgcheck=1 \
+             against the hub key /key.asc serves, hsp122_yum_client); the primary the server \
+             derives declares every published package's checksum; the per-package RPM \
+             signature is not a Hodei guarantee: the server neither signs nor verifies \
+             individual packages and the client's gpgcheck policy governs it (the fixture \
+             runs gpgcheck=0)"
+        }
+        (RepositoryFormat::Rpm, RepositoryMode::Group) => {
+            "the real dnf5 client installs hosted and proxy packages through the group and \
+             verifies the Hodei-signed repository metadata (repo_gpgcheck=1, \
+             hsp236_rpm_group); the per-package RPM signature is not a Hodei guarantee and \
+             the fixture runs gpgcheck=0"
         }
         (RepositoryFormat::Apt, RepositoryMode::Proxy) => {
             "protocol-verified only over a real graph (hsp195_apt_dgraph_it); the real apt-get \

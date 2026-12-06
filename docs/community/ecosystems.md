@@ -493,8 +493,12 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
 
 ### RPM / Yum (`rpm`)
 
-- **Estado:** `NOT_RUN` para el cliente real: el contrato del proxy y sus snapshots se ejercitan en `hsp235_rpm_proxy`, pero falta ejecutar DNF5 contra un upstream compatible y un RPM instalable firmado (AC1).
-- **Versión de cliente:** DNF5: sin versión mínima validada por una instalación real.
+- **Estado:** `VERIFIED` con el cliente DNF5 real de un contenedor Fedora: en `hosted` por `hsp122_yum_client`, en `proxy` por `hsp235_rpm_proxy` (instalación, reinstalación offline desde el snapshot comprometido y rechazos con el cliente real) y en `group` por `hsp236_rpm_group`; la celda proxy se declara `protocol_only` en la matriz porque el caso declarado de la celda es de protocolo (`http`), no de cliente nativo (ver [matriz de capacidades](../../crates/hodei-catalog/src/conformance.rs)).
+- **Versión de cliente:** DNF5 de la imagen `quay.io/fedora/fedora` (la suite graba la versión que corre); sin versión mínima garantizada más allá de la acreditada.
+- **Garantías de firma (REV-05, cada una con su estado):**
+  1. **Firma de los metadatos (`repomd.xml.asc`):** acreditada. El cliente real la verifica con `repo_gpgcheck=1` contra la clave que el propio repositorio sirve (`/key.asc`); en `proxy`, además, el servidor verifica la firma del upstream contra la clave fijada en `gpg_key_armor` antes de comprometer el snapshot.
+  2. **Checksum del RPM:** acreditado. El proxy solo sirve lo declarado por el `repomd` comprometido y el contenido que no cumple el checksum que anuncia el `primary` no se sirve (fail closed, con cliente real).
+  3. **Firma individual del RPM: NO es una garantía de Hodei.** El servidor ni firma ni verifica paquetes individuales: la verificación por paquete es cosa del cliente y su política (`gpgcheck`). Cuando la política del cliente la exige (`gpgcheck=1`), el DNF5 real rechaza un RPM sin firma y un RPM firmado por una clave no autorizada — los casos negativos de `hsp235_rpm_proxy` lo miden con un paquete firmado por una clave que el cliente no importa. No prometas verificación de firma individual como comportamiento del servidor: lo que Hodei garantiza es servir los bytes fieles (checksum) para que esa comprobación del cliente signifique algo.
 - **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream`; RPM publica `hosted`, `proxy` y `group`. El proxy requiere `gpg_key_armor` con la clave pública del upstream para verificar y servir la firma de `repomd.xml`.
 - **Rutas reales:**
   - `hosted`: `PUT /yum/{repo}/pool/{pkg}.rpm`, `GET /yum/{repo}/repodata/repomd.xml`, `GET /yum/{repo}/repodata/repomd.xml.asc`, `GET /yum/{repo}/key.asc`
@@ -502,6 +506,7 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
   - Límite de carga: `max_body_size` + `256 KiB` (publicación hosted).
 - **Integridad y caché:** el servicio verifica la firma upstream y los checksums de metadata y paquetes antes de publicar el snapshot; offline solo sirve bytes ya almacenados, sin fallback directo.
 - **Credenciales seguras y firma:** configura `gpgcheck=1` y `repo_gpgcheck=1` con `gpgkey=https://artifacts.example.com/yum/doc-rpm/key.asc`; **nunca** uses `gpgcheck=0` ni `sslverify=0` en producción.
+- **Acreditación con el cliente real:** la suite `hsp235_rpm_proxy` acredita los metadatos con `repo_gpgcheck=1` y ejercita la firma por paquete con `gpgcheck=1` contra la clave que el repositorio sirve (ver garantías más arriba); las suites de hosted (`hsp122`) y group (`hsp236`) acreditan solo los metadatos, sin ejercitar la firma individual.
 
 **Ejemplo offline de repositorio hosted (laboratorio local `127.0.0.1`):**
 
