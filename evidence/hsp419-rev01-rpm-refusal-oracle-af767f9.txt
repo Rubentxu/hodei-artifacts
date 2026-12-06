@@ -1,0 +1,152 @@
+# HSP-419 (OPT-01): oraculo de rechazo de firma RPM mas preciso, en verde sobre su arbol
+#
+# arbol ejecutado: af767f97875bca3e460859a939dd1c9579209f8b
+# rama: fix/hsp-419-rpm-refusal-oracle (worktree hodei-artifacts-wt-hsp419), base 0239e1a
+# fecha real de la corrida: 2026-12-06T17:00+0100
+# rojo determinista: corrido sobre el arbol del commit b6cc51f5a2c53a20d6056c2e549cf0b424d29607
+#   (primer commit, NO es la entrega; el test fallo contra el oraculo VIEJO tal como pide el brief)
+#
+# Que cambia y por que. El oraculo dnf_refusal_holds (tests/hsp235_rpm_proxy.rs) aceptaba
+# como rechazo de firma cualquier salida que contuviera 'key' suelto: un fallo de keyring
+# de rpmdb, una cache, cualquier error con la palabra key, pasaba por rechazo de firma y el
+# caso podia aprobar por el motivo equivocado (gap F10 de la reauditoria, OPT-01).
+#
+# Criterio inequivoco elegido: el rechazo debe nombrar la comprobacion de firma con el
+# VOCABULARIO PROPIO DEL VERIFICADOR, y 'key' suelto deja de ser senal:
+#   gpg       -> dnf4 "Error: GPG check FAILED"; la politica gpgcheck/repo_gpgcheck hablando
+#   signature -> dnf5 "Transaction failed: Signature verification failed."; librpm
+#                "Header ... Signature, key ID ...: NOKEY"; estados ": BAD"/": NOTFOUND"
+#   nokey     -> estado NOKEY de librpm rpmcliVerifySignatures
+#   not signed-> dnf5 "The package is not signed."; dnf4 "Package ... is not signed"
+#   openpgp   -> dnf5 "OpenPGP check for package ... has failed: ..." (cubre el caso de
+#                clave ausente aunque cambie el titular del fallo)
+# Fuentes de los literales: libdnf5/rpm/rpm_signature.cpp (RPM_SIGNATURE_CHECK_RESULT_DICT y
+# el parseo de los estados NOKEY/NOTTRUSTED/NOTFOUND/BAD de rpmcliVerifySignatures), issue
+# dnf5 #2580 (formato literal del rechazo de paquete sin firma) y po/dnf.pot de dnf4.
+# La salida REAL de dnf5 5.4.8.0 para ambos casos negativos nombra "Signature verification
+# failed" y "The package is not signed." / "No corresponding key was found.", de modo que
+# los dos casos reales siguen en verde sin 'key' suelto.
+#
+# Certifica, SOBRE este arbol:
+#   - el oraculo nuevo rechaza una salida de fallo que solo menciona 'key' generico
+#     (keyring de rpmdb) que el oraculo VIEJO aceptaba (rojo determinista, commit b6cc51f);
+#   - el oraculo nuevo acepta las salidas literales de rechazo de dnf5 para paquete sin
+#     firma y paquete firmado por clave no autorizada (test unitario del oraculo, sin lab);
+#   - la bateria completa de hsp235_rpm_proxy (22 tests) en verde con cliente dnf5 REAL:
+#     informe del laboratorio 24 casos, 9 PASS + 15 rechazos esperados, 0 NOT_RUN,
+#     0 fallos inesperados, green=true, complete=true; dnf5 5.4.8.0 en
+#     quay.io/fedora/fedora:latest; los dos casos negativos reales que ejercitan el
+#     oraculo quedan refused con sus causas;
+#   - hsp243_user_guides 7/7 y ci_suites 11/11, fmt sin salida, clippy 0 avisos en el
+#     target tocado;
+#   - carril Dgraph EFIMERO PROPIO hsp419-* (receta de la ola del brief de hsp400: imagen
+#     dgraph v25.5.1 por digest, red/volumenes/puertos propios 127.0.0.1:19540/19541,
+#     HODEI_GRAPH_IT_ENDPOINT/ADMIN/USER/PASSWORD + HODEI_REQUIRE_IT=1), derribado al
+#     terminar. No se toco ninguna otra lane (hsp401-*, hodei-hsp139-*, hodei-hsp116-*,
+#     ikf-*, pk*, fabric-*, kind-*, qoder-*).
+#
+# DESVIACION DECLARADA del brief: el brief dice "Sin carril Dgraph (el radio no lo exige)"
+# y NO cuadra con el codigo: el perfil graph es el unico perfil (tests/support/mod.rs
+# graph_profile() -> true, HSP-314 F4) y sin HODEI_GRAPH_IT_ENDPOINT el binario de tests
+# sale 0 en silencio tras arrancar el primer caso de laboratorio (tests/support/
+# graph_profile.rs:52, skip_unless_configured -> std::process::exit(0)). Sin alpha, la
+# orden del AC2 ("cargo test --test hsp235_rpm_proxy -- completo en verde") es un SALTO
+# SILENCIOSO con cero tests, no un verde: aqui esta la corrida literal sin alpha:
+#
+# $ cargo test --test hsp235_rpm_proxy -- --test-threads=1    (sin HODEI_GRAPH_IT_ENDPOINT)
+# running 22 tests
+# test a_partial_metadata_refresh_keeps_the_previous_snapshot_after_restart ... HSP235_EXIT=0
+# (sin ninguna linea "test result": el binario salio 0 con cero tests ejecutados)
+#
+# La nota de la tarea HSP-419 en el backlog ya preveia el carril para acreditar el AC2
+# ("carriles hsp390-* reanimables") y la evidencia de HSP-390 (bb11f92) corrio con "el
+# alpha del carril hsp390 19460/19461". Se aplico la receta de la ola con carril propio.
+#
+# Que NO certifica esta evidencia:
+#   - NO toca el producto (src/): cero cambios fuera de tests/hsp235_rpm_proxy.rs y
+#     evidence/; no reabre HSP-390 ni sus tres garantias; no anade casos de firma nuevos;
+#   - la firma individual del rpm NO es una garantia de Hodei y sigue sin prometerse como
+#     comportamiento del servidor: el oraculo mide la exigencia del CLIENTE (gpgcheck=1);
+#   - el vocabulario del oraculo es el de dnf4/dnf5/librpm CONOCIDOS (dnf5 5.4.8.0,
+#     Fedora quay.io/fedora:latest de la corrida): si el verificador cambia sus textos,
+#     el vocabulario hay que actualizarlo; el oraculo no valida el paquete por si mismo;
+#   - la familia Fedora completa, upstreams publicos y los modos hosted/group no se
+#     acreditan aqui (los casos con gpgcheck=1 corren solo contra el proxy directo);
+#   - la senal 'openpgp' no aparece en la salida literal de esta corrida: se anade por el
+#     formato documentado de dnf5 (defensa del caso de clave ausente), no por observacion;
+#   - el rojo determinista se acredito tambien SIN lab (test unitario del oraculo); la
+#     corrida completa con cliente real exige el carril, como queda declarado arriba.
+#
+# comando (carril hsp419 levantado y sano, --test-threads=1):
+#   git rev-parse HEAD;
+#   cargo test --test hsp235_rpm_proxy a_refusal_that_only_names_a_generic_key_is_not_a_signature_refusal
+#   cargo test --test hsp235_rpm_proxy -- --test-threads=1   (con HODEI_GRAPH_IT_* + REQUIRE_IT=1)
+#   cargo test --test hsp243_user_guides -- --test-threads=1;
+#   cargo test --test ci_suites -- --test-threads=1;
+#   cargo fmt --all -- --check;
+#   cargo clippy --test hsp235_rpm_proxy
+#
+# salida literal:
+
+$ git rev-parse HEAD
+af767f97875bca3e460859a939dd1c9579209f8b
+
+# --- ROJO determinista (arbol del commit b6cc51f, oraculo VIEJO; NO es la entrega) ---
+$ cargo test --test hsp235_rpm_proxy a_refusal_that_only_names_a_generic_key_is_not_a_signature_refusal
+running 1 test
+test a_refusal_that_only_names_a_generic_key_is_not_a_signature_refusal ... FAILED
+
+failures:
+
+---- a_refusal_that_only_names_a_generic_key_is_not_a_signature_refusal stdout ----
+
+thread 'a_refusal_that_only_names_a_generic_key_is_not_a_signature_refusal' (1899053) panicked at tests/hsp235_rpm_proxy.rs:2067:5:
+the oracle accepted a generic-key failure as a signature refusal:
+error: cannot open the rpmdb keyring for the transaction: permission denied
+UNSIGNED_INSTALL_REFUSED
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    a_refusal_that_only_names_a_generic_key_is_not_a_signature_refusal
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.00s
+
+# --- VERDE del oraculo (arbol af767f9, oraculo NUEVO; misma orden) ---
+running 1 test
+test a_refusal_that_only_names_a_generic_key_is_not_a_signature_refusal ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 21 filtered out; finished in 0.00s
+
+# --- Bateria completa con cliente dnf5 real (carril hsp419, --test-threads=1) ---
+$ cargo test --test hsp235_rpm_proxy -- --test-threads=1
+test result: ok. 22 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 182.94s
+HSP235_EXIT=0
+
+# informe del laboratorio (target/uat/hsp235-rpm-proxy.json), corrida del arbol af767f9:
+summary: {"pass": 9, "fail": 15, "not_run": 0, "expected_failures": 15, "unexpected_failures": 0, "green": true, "complete": true}
+
+# recibos literales de los casos que ejercitan el oraculo (los rechazos esperados se graban FAIL con expected=true):
+{"id": "ac2-an-unsigned-package-is-refused-under-gpgcheck-for-a-real-dnf-client", "result": "FAIL", "expected": true, "cause": "the unsigned package was refused by the real client and nothing was installed"}
+{"id": "ac2-a-package-signed-by-an-unauthorized-key-is-refused-for-a-real-dnf-client", "result": "FAIL", "expected": true, "cause": "the unauthorized-signed package was refused by the real client and nothing was installed"}
+# conservados y verdes en la misma corrida (garantias 1 y 2 y replay offline):
+PASS ac1-a-real-dnf-client-installs-through-the-direct-proxy
+PASS ac1-a-fresh-dnf-client-installs-offline-from-the-proxy-cache
+FAIL ac2-tampered-package-content-fails-closed-for-a-real-dnf-client (expected=true)
+# comando grabado en el recibo: "(gpgcheck=1, dnf5 version 5.4.8.0 in quay.io/fedora/fedora:latest)"
+
+$ cargo test --test hsp243_user_guides -- --test-threads=1
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+
+$ cargo test --test ci_suites -- --test-threads=1
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+$ cargo fmt --all -- --check
+(sin salida; FMT_EXIT=0)
+
+$ cargo clippy --test hsp235_rpm_proxy
+0 avisos/errors (CLIPPY_EXIT=0)
+
+# carril hsp419-* derribado tras la corrida (podman rm -f hsp419-alpha hsp419-zero;
+# network rm hsp419-net; volume rm hsp419-secrets hsp419-zero-data hsp419-alpha-data)
