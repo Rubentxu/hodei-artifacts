@@ -492,9 +492,19 @@ async fn the_content_store(
                 builder = builder.force_path_style(true);
             }
             let client = aws_sdk_s3::Client::from_conf(builder.build());
+            // The capability profile is a decision of the configuration:
+            // the family the endpoint belongs to names the declared
+            // matrix of what the store may send and believe. Absent is
+            // the conservative path (nothing unaccredited is sent), and
+            // an unknown name was refused by `ContentConfig::validate`.
+            let profile = table
+                .profile
+                .as_deref()
+                .and_then(hodei_hub_s3::S3BackendProfile::from_name)
+                .unwrap_or(hodei_hub_s3::S3BackendProfile::Unknown);
             let store = hodei_hub_s3::S3BlobStore::new(
                 client.clone(),
-                hodei_hub_s3::S3BlobConfig::new(table.bucket.clone()),
+                hodei_hub_s3::S3BlobConfig::new(table.bucket.clone()).with_profile(profile),
             )
             .map_err(|error| {
                 BootstrapError::Initialization(format!(
@@ -502,15 +512,48 @@ async fn the_content_store(
                     table.bucket
                 ))
             })?;
-            // The preflight. `head_bucket` is the cheapest call that
-            // says both "the credentials work" and "the bucket exists".
+            // The preflight. `head_bucket` is the cheapest call that says
+            // both "the credentials work" and "the bucket exists" -- and
+            // NOTHING else: it does not say whether the backend honors a
+            // conditional write, an `If-Match` delete or a range. That
+            // claim lives in the declared matrix the profile selected,
+            // and what it does not accredit is reported right here, at
+            // boot: the store limits itself and says so, instead of
+            // degrading silently (HSP-402).
             let reachable = tokio::time::timeout(
                 std::time::Duration::from_secs(10),
                 client.head_bucket().bucket(table.bucket.clone()).send(),
             )
             .await;
             match reachable {
-                Ok(Ok(_response)) => {}
+                Ok(Ok(_response)) => {
+                    let capabilities = store.capabilities();
+                    let limits = capabilities.the_limits();
+                    if limits.is_empty() {
+                        info!(
+                            bucket = %table.bucket,
+                            profile = %profile,
+                            "content store ready: every capability of profile \
+                             '{profile}' is accredited by the declaration ({date})",
+                            date = capabilities.the_declaration_date(),
+                        );
+                    } else {
+                        let names: Vec<String> = limits
+                            .iter()
+                            .map(|(operation, state)| format!("{} ({state})", operation.as_str()))
+                            .collect();
+                        warn!(
+                            bucket = %table.bucket,
+                            profile = %profile,
+                            limits = %names.join(", "),
+                            "content store of profile '{profile}' limits itself on \
+                             capabilities its declaration does not accredit \
+                             ({date}): the conservative path runs and nothing \
+                             unaccredited is sent or believed",
+                            date = capabilities.the_declaration_date(),
+                        );
+                    }
+                }
                 // The bucket is there but not ours --403 says that more
                 // often than 404, which is why both are distinguished--:
                 // still an error, never a fallback.

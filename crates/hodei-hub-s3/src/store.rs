@@ -20,6 +20,8 @@ use hodei_hub::reclaim::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::capabilities::{S3BackendProfile, S3Capabilities, S3Operation};
+
 /// The prefix under which content lives inside the bucket.
 const BLOB_PREFIX: &str = "blobs";
 
@@ -59,16 +61,32 @@ pub struct S3BlobConfig {
     pub part_size: usize,
     /// How many parts a session allows in flight before waiting.
     pub max_inflight_parts: usize,
+    /// The backend family the endpoint belongs to: the key of the
+    /// declared capability matrix. The default is [`S3BackendProfile::Unknown`]
+    /// -- the conservative path for every operation nothing accredits.
+    /// A deployment that declares its family enables exactly what the
+    /// declaration accredits, and never more.
+    pub profile: S3BackendProfile,
 }
 
 impl S3BlobConfig {
-    /// The configuration with the deployment's default values.
+    /// The configuration with the deployment's default values: the
+    /// conservative profile, which sends no precondition it cannot
+    /// prove.
     pub fn new(bucket: impl Into<String>) -> Self {
         Self {
             bucket: bucket.into(),
             part_size: 8 * 1024 * 1024,
             max_inflight_parts: 4,
+            profile: S3BackendProfile::Unknown,
         }
+    }
+
+    /// The configuration naming the endpoint's family: what the declared
+    /// matrix accredits is what the store sends.
+    pub fn with_profile(mut self, profile: S3BackendProfile) -> Self {
+        self.profile = profile;
+        self
     }
 
     /// The memory ceiling per in-progress session, in bytes.
@@ -100,6 +118,10 @@ impl S3BlobConfig {
 pub struct S3BlobStore {
     client: Client,
     config: S3BlobConfig,
+    /// The declared matrix of the configured profile: what the store
+    /// sends and what it believes comes from here, never from a probe
+    /// or from a vendor name in a handler.
+    capabilities: S3Capabilities,
     /// The barrier between publishing a blob and collecting it, the same one
     /// guaranteed in-process by the file store.
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -112,6 +134,7 @@ impl std::fmt::Debug for S3BlobStore {
             .field("bucket", &self.config.bucket)
             .field("part_size", &self.config.part_size)
             .field("max_inflight_parts", &self.config.max_inflight_parts)
+            .field("profile", &self.config.profile)
             .finish_non_exhaustive()
     }
 }
@@ -120,11 +143,20 @@ impl S3BlobStore {
     /// The store over an already configured client.
     pub fn new(client: Client, config: S3BlobConfig) -> Result<Self, S3BlobConfigError> {
         config.check()?;
+        let capabilities = S3Capabilities::for_profile(config.profile);
         Ok(Self {
             client,
             config,
+            capabilities,
             gate: Arc::new(tokio::sync::Mutex::new(())),
         })
+    }
+
+    /// The declared matrix this store runs on: the states, the source
+    /// and the date of the declaration. Readiness and the boot report
+    /// use it to say what the store limits itself on.
+    pub fn capabilities(&self) -> &S3Capabilities {
+        &self.capabilities
     }
 
     /// The key of a content item.
@@ -232,18 +264,24 @@ impl S3BlobStore {
             // path (nobody has published the content yet).
             return repair.await;
         };
-        match the_stamp_of(&head) {
-            // With its own stamp, the identity of the content is guaranteed by
-            // whoever wrote it, verifying before stamping.
-            Some(stamped) if stamped == *digest => return Ok(()),
-            Some(_) => {
-                // It carries the stamp of ANOTHER digest under this one's key: the
-                // key and the content disagree. It is repaired by writing
-                // what was sent; whoever calls and wants the integrity
-                // verdict should ask afterwards with `verify`.
-                return repair.await;
+        // The stamp is trusted only where the declaration accredits it:
+        // a backend whose user metadata is unknown is a backend whose
+        // stamp may not even survive the write. Unaccredited, the
+        // pre-existing object is verified by reading it (or repaired).
+        if self.capabilities.accredits(S3Operation::DigestStamp) {
+            match the_stamp_of(&head) {
+                // With its own stamp, the identity of the content is guaranteed by
+                // whoever wrote it, verifying before stamping.
+                Some(stamped) if stamped == *digest => return Ok(()),
+                Some(_) => {
+                    // It carries the stamp of ANOTHER digest under this one's key: the
+                    // key and the content disagree. It is repaired by writing
+                    // what was sent; whoever calls and wants the integrity
+                    // verdict should ask afterwards with `verify`.
+                    return repair.await;
+                }
+                None => {}
             }
-            None => {}
         }
         // No stamp: it is not known to be what the key says.
         let length = head.content_length.unwrap_or(0).max(0) as u64;
@@ -307,10 +345,21 @@ impl S3BlobStore {
             .put_object()
             .bucket(&self.config.bucket)
             .key(self.the_key_of(digest))
-            .content_md5(Self::content_md5(bytes))
             .set_metadata(Some(Self::the_stamp_map(digest)))
             .body(ByteStream::from(bytes.to_vec()));
-        if only_if_absent {
+        // The integrity condition of the body travels only where the
+        // declaration accredits it; unaccredited, the commit's digest
+        // check remains the honest one.
+        if self.capabilities.accredits(S3Operation::PartChecksum) {
+            request = request.content_md5(Self::content_md5(bytes));
+        }
+        // The create-if-absent condition travels only where the
+        // declaration accredits it. A backend that accepts and IGNORES
+        // the condition is invisible to a client that sends it -- the
+        // only defense is not to send it, and the CAS semantics of the
+        // plain PUT (the key is the digest of the content) keep the
+        // publication correct, without accrediting create-if-absent.
+        if only_if_absent && self.capabilities.accredits(S3Operation::ConditionalPut) {
             request = request.if_none_match("*");
         }
         request.send().await.map(|_| ()).map_err(Box::new)
@@ -534,10 +583,17 @@ fn is_not_found(error: &aws_sdk_s3::error::SdkError<impl ProvideErrorMetadata>) 
 
 /// Whether the service error is the no-overwrite precondition: the
 /// object was already there when the conditional PUT tried to create it.
+/// Whether the service error is the precondition family of a
+/// conditional write: the refusal that means "the key is not free".
+/// The 412 `PreconditionFailed` is the classic; the **409 `Conflict`**
+/// is the code AWS documents for concurrent conditional writers
+/// (a delete that lands before a conditional write completes). Both
+/// belong to the settle criterion -- the pre-existing object is
+/// checked, never a blind retry -- and neither is an outage.
 fn is_precondition_failed(error: &aws_sdk_s3::error::SdkError<impl ProvideErrorMetadata>) -> bool {
     matches!(
         ProvideErrorMetadata::code(error),
-        Some("PreconditionFailed")
+        Some("PreconditionFailed") | Some("Conflict")
     )
 }
 
@@ -666,6 +722,7 @@ impl BlobStore for S3BlobStore {
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
+            capabilities: self.capabilities,
             gate: Arc::clone(&self.gate),
             staging_key,
             upload_id,
@@ -699,6 +756,20 @@ impl BlobStore for S3BlobStore {
         handle: &str,
         written: u64,
     ) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, BlobError> {
+        // The resume lives off `ListParts` and the prefix semantics: a
+        // backend whose profile does not accredit them cannot hold half
+        // of an upload's truth, and half a truth is worse than no
+        // resume -- the upload is redone instead.
+        if !self.capabilities.accredits(S3Operation::MultipartResume) {
+            return Err(BlobError::Unavailable(format!(
+                "the backend profile '{}' does not accredit `multipart resume` \
+                 (declared state: {}); the upload is redone",
+                self.config.profile.name(),
+                self.capabilities
+                    .state(S3Operation::MultipartResume)
+                    .as_str(),
+            )));
+        }
         let (key, upload_id) = handle.split_once('\u{0}').ok_or_else(|| {
             BlobError::Unavailable("the session handle is not a multipart".to_owned())
         })?;
@@ -773,6 +844,7 @@ impl BlobStore for S3BlobStore {
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
+            capabilities: self.capabilities,
             gate: Arc::clone(&self.gate),
             staging_key: key.to_owned(),
             upload_id: upload_id.to_owned(),
@@ -819,10 +891,11 @@ impl BlobStore for S3BlobStore {
         offset: u64,
         length: u64,
     ) -> Result<Vec<u8>, BlobError> {
-        // The total length is queried before requesting the range: S3
-        // happily returns a truncated range, and a client that asks for
-        // 100 bytes and receives 40 cannot know that 60 are missing. The
-        // port contract does not allow that treatment.
+        // The range is sent only where the declaration accredits it.
+        // Unaccredited (unknown or unsupported), the window is served by
+        // reading the whole object and slicing it in process: slower on
+        // big blobs, and never a window the backend decided to
+        // truncate.
         let size = self.length(digest).await?;
         if length == 0 {
             return Ok(Vec::new());
@@ -839,6 +912,18 @@ impl BlobStore for S3BlobStore {
                 expected: length,
                 found: available,
             });
+        }
+        if !self.capabilities.accredits(S3Operation::RangeRead) {
+            let whole = self.read(digest, None).await?;
+            let start = offset as usize;
+            let end = start + length as usize;
+            return whole
+                .get(start..end)
+                .map(<[u8]>::to_vec)
+                .ok_or(BlobError::LengthMismatch {
+                    expected: length,
+                    found: whole.len() as u64,
+                });
         }
         let range = format!("bytes={}-{}", offset, offset + length - 1);
         let bytes = self.read(digest, Some(&range)).await?;
@@ -1028,6 +1113,10 @@ impl BlobStore for S3BlobStore {
 fn is_conditional_mismatch(error: &aws_sdk_s3::error::SdkError<impl ProvideErrorMetadata>) -> bool {
     match ProvideErrorMetadata::code(error) {
         Some("PreconditionFailed") => true,
+        // The concurrent-writer conflict of the conditional family
+        // (AWS documents it for writes; a marker that lost the race is
+        // `NotApplied`, never released).
+        Some("Conflict") => true,
         // S3 also returns 412 as a pure `If-Match` depending on the endpoint.
         Some(status) => status.contains("Precondition"),
         None => false,
@@ -1036,15 +1125,15 @@ fn is_conditional_mismatch(error: &aws_sdk_s3::error::SdkError<impl ProvideError
 
 #[async_trait::async_trait]
 impl ConditionalBlob for S3BlobStore {
+    /// The DECLARED verdict, not an assumption. The collector's ladder
+    /// (conditional / quarantine / refuse) walks from here: a profile
+    /// whose matrix does not accredit `If-Match` on DELETE is answered
+    /// `false`, and the pass limits itself instead of releasing a key
+    /// it cannot prove untouched. The old unconditional `true` was the
+    /// silent degradation: a backend that accepts and ignores the
+    /// condition deletes the unmarked version and is told `Applied`.
     fn supports_conditional_delete(&self) -> bool {
-        // The latest S3 generation (and the S3-compatible endpoints
-        // that implement it) accepts `If-Match` on DELETE and
-        // `x-amz-copy-source-if-match` on COPY. The collector asks
-        // here, in the store's type; not in a flag that can be
-        // set wrongly. An endpoint that does not support it is detected at the
-        // first failed condition: the copy returns 412 and touches
-        // nothing, which is exactly the fail-closed contract.
-        true
+        self.capabilities.accredits(S3Operation::ConditionalDelete)
     }
 
     fn quarantine_key_of(&self, digest: &ContentDigest, run_id: &str) -> String {
@@ -1055,6 +1144,20 @@ impl ConditionalBlob for S3BlobStore {
         &self,
         digest: &ContentDigest,
     ) -> Result<Option<VersionMarker>, BlobError> {
+        // The marker is the ETag a condition is built on: without the
+        // declaration of a version marker there is no mark, and the
+        // collector is told so instead of conditioning on a guess.
+        if !self.capabilities.accredits(S3Operation::VersionMarker) {
+            return Err(Self::unavailable(
+                "look up the blob version",
+                format!(
+                    "the backend profile '{}' does not accredit a `version marker` \
+                     (declared state: {}); the collector cannot condition on it",
+                    self.config.profile.name(),
+                    self.capabilities.state(S3Operation::VersionMarker).as_str()
+                ),
+            ));
+        }
         let key = self.the_key_of(digest);
         match self
             .client
@@ -1087,6 +1190,14 @@ impl ConditionalBlob for S3BlobStore {
         digest: &ContentDigest,
         marker: &VersionMarker,
     ) -> Result<ConditionalOutcome, BlobError> {
+        // Defense in depth: the collector's ladder already asks
+        // `supports_conditional_delete` before walking this path, and
+        // an unaccredited profile must not delete even if a caller
+        // bypasses the ladder. The key stays; the pass reports
+        // `NotApplied` and the profile is reconciled or limited.
+        if !self.capabilities.accredits(S3Operation::ConditionalDelete) {
+            return Ok(ConditionalOutcome::NotApplied);
+        }
         let key = self.the_key_of(digest);
         match self
             .client
@@ -1119,49 +1230,77 @@ impl ConditionalBlob for S3BlobStore {
             ));
         }
         let source = self.the_key_of(digest);
-        // Step 1: COPY conditional on the marked version. A 412 here
-        // means that the original key is NOT what the pass saw:
-        // nothing is touched. A 404 means it is no longer there.
-        let copied = self
-            .client
-            .copy_object()
-            .bucket(&self.config.bucket)
-            .copy_source(format!("{}/{}", self.config.bucket, source))
-            .set_copy_source_if_match(Some(marker.marker.clone()))
-            .key(quarantine_key)
-            .send()
-            .await;
-        match copied {
-            Ok(_) => {}
-            Err(error) if is_conditional_mismatch(&error) => {
-                return Ok(ConditionalOutcome::NotApplied);
+        // The two-step quarantine is built on two conditions: the
+        // source's version (`copy-source-if-match`) and the release
+        // (`If-Match`). Where either is not accredited, the steps
+        // cannot prove what they claim: the original key is NOT
+        // released, the current bytes are preserved under the
+        // quarantine name as best effort, and the honest verdict is
+        // `NotApplied` -- the pass forbids the key's reuse until the
+        // profile is reconciled or accredited.
+        let accredits_source = self
+            .capabilities
+            .accredits(S3Operation::ConditionalCopySource);
+        let accredits_delete = self.capabilities.accredits(S3Operation::ConditionalDelete);
+        if !accredits_source || !accredits_delete {
+            let preserved = self
+                .client
+                .copy_object()
+                .bucket(&self.config.bucket)
+                .copy_source(format!("{}/{}", self.config.bucket, source))
+                .key(quarantine_key)
+                .send()
+                .await;
+            match preserved {
+                Ok(_) => Ok(ConditionalOutcome::NotApplied),
+                Err(error) if is_not_found(&error) => Ok(ConditionalOutcome::NotApplied),
+                Err(error) => Err(Self::unavailable("preserve the blob version", error)),
             }
-            Err(error) if is_not_found(&error) => {
-                return Ok(ConditionalOutcome::Gone);
+        } else {
+            // Step 1: COPY conditional on the marked version. A 412 here
+            // means that the original key is NOT what the pass saw:
+            // nothing is touched. A 404 means it is no longer there.
+            let copied = self
+                .client
+                .copy_object()
+                .bucket(&self.config.bucket)
+                .copy_source(format!("{}/{}", self.config.bucket, source))
+                .set_copy_source_if_match(Some(marker.marker.clone()))
+                .key(quarantine_key)
+                .send()
+                .await;
+            match copied {
+                Ok(_) => {}
+                Err(error) if is_conditional_mismatch(&error) => {
+                    return Ok(ConditionalOutcome::NotApplied);
+                }
+                Err(error) if is_not_found(&error) => {
+                    return Ok(ConditionalOutcome::Gone);
+                }
+                Err(error) => {
+                    return Err(Self::unavailable("quarantine the marked version", error));
+                }
             }
-            Err(error) => {
-                return Err(Self::unavailable("quarantine the marked version", error));
+            // Step 2: DELETE conditional on the same ETag. If between the copy
+            // and the delete someone rewrote the key, the delete fails with
+            // 412 and the quarantine remains as an exact copy of the marked
+            // version: reconcilable, never lost.
+            match self
+                .client
+                .delete_object()
+                .bucket(&self.config.bucket)
+                .key(&source)
+                .set_if_match(Some(marker.marker.clone()))
+                .send()
+                .await
+            {
+                Ok(_) => Ok(ConditionalOutcome::Applied {
+                    length: marker.length,
+                }),
+                Err(error) if is_not_found(&error) => Ok(ConditionalOutcome::Gone),
+                Err(error) if is_conditional_mismatch(&error) => Ok(ConditionalOutcome::NotApplied),
+                Err(error) => Err(Self::unavailable("release the quarantined key", error)),
             }
-        }
-        // Step 2: DELETE conditional on the same ETag. If between the copy
-        // and the delete someone rewrote the key, the delete fails with
-        // 412 and the quarantine remains as an exact copy of the marked
-        // version: reconcilable, never lost.
-        match self
-            .client
-            .delete_object()
-            .bucket(&self.config.bucket)
-            .key(&source)
-            .set_if_match(Some(marker.marker.clone()))
-            .send()
-            .await
-        {
-            Ok(_) => Ok(ConditionalOutcome::Applied {
-                length: marker.length,
-            }),
-            Err(error) if is_not_found(&error) => Ok(ConditionalOutcome::Gone),
-            Err(error) if is_conditional_mismatch(&error) => Ok(ConditionalOutcome::NotApplied),
-            Err(error) => Err(Self::unavailable("release the quarantined key", error)),
         }
     }
 }
@@ -1386,6 +1525,9 @@ type UploadedPart = Result<CompletedPart, BlobError>;
 pub struct S3BlobWriteSession {
     client: Client,
     config: S3BlobConfig,
+    /// The declared matrix of the session's profile: which
+    /// preconditions travel and which verdicts are believed.
+    capabilities: S3Capabilities,
     gate: Arc<tokio::sync::Mutex<()>>,
     staging_key: String,
     upload_id: String,
@@ -1431,15 +1573,24 @@ impl S3BlobWriteSession {
         let bucket = self.config.bucket.clone();
         let key = self.staging_key.clone();
         let upload_id = self.upload_id.clone();
+        // The same gate as `conditional_put`: the part's integrity
+        // condition travels only where the declaration accredits it.
+        // Unaccredited, the header is NOT sent -- a backend that would
+        // refuse it cannot kill the part with an unnamed error -- and
+        // the authority on the bytes remains the in-process hasher the
+        // commit checks before completing.
+        let accredits_checksum = self.capabilities.accredits(S3Operation::PartChecksum);
         let handle = tokio::spawn(async move {
-            let md5 = S3BlobStore::content_md5(&bytes);
-            let sent = client
+            let mut request = client
                 .upload_part()
                 .bucket(&bucket)
                 .key(&key)
                 .upload_id(&upload_id)
-                .part_number(number)
-                .content_md5(md5)
+                .part_number(number);
+            if accredits_checksum {
+                request = request.content_md5(S3BlobStore::content_md5(&bytes));
+            }
+            let sent = request
                 .body(ByteStream::from(bytes))
                 .send()
                 .await
@@ -1518,17 +1669,20 @@ impl S3BlobWriteSession {
         if self.completed.is_empty() {
             // Not a single byte: there is nothing to complete, and S3 does not allow
             // empty multipart uploads. Empty content is published
-            // with a normal PUT, conditional like the rest.
-            let answer = self
+            // with a normal PUT, conditional like the rest -- where the
+            // declaration accredits the condition.
+            let conditional = self.capabilities.accredits(S3Operation::ConditionalPut);
+            let mut request = self
                 .client
                 .put_object()
                 .bucket(&self.config.bucket)
                 .key(target)
                 .set_metadata(Some(S3BlobStore::the_stamp_map(digest)))
-                .if_none_match("*")
-                .body(ByteStream::from_static(&[]))
-                .send()
-                .await;
+                .body(ByteStream::from_static(&[]));
+            if conditional {
+                request = request.if_none_match("*");
+            }
+            let answer = request.send().await;
             return match answer {
                 Ok(_) => Ok(()),
                 Err(error) if is_precondition_failed(&error) => {
@@ -1542,6 +1696,7 @@ impl S3BlobWriteSession {
                     let store = S3BlobStore {
                         client: self.client.clone(),
                         config: self.config.clone(),
+                        capabilities: self.capabilities,
                         gate: self.gate.clone(),
                     };
                     let repair = async {
@@ -1623,9 +1778,46 @@ impl S3BlobWriteSession {
                 });
             }
         }
-        let copied = if self.written > MAX_SIMPLE_COPY {
-            self.copy_as_multipart(target, digest, true).await
-        } else {
+        // What travels conditioned is what the declaration accredits:
+        // the destination condition of the simple copy and the complete
+        // condition of the multipart copy. Unaccredited, the write is
+        // unconditional and the destination is **verified** afterwards
+        // by the same settle criterion -- the publication is correct
+        // without accrediting create-if-absent, and a backend that
+        // accepts and ignores a condition finds nothing to ignore.
+        enum Publication {
+            /// The write went in. `destination` says whether a
+            /// condition the declaration accredits proved the
+            /// destination free; without that proof, the destination
+            /// must be verified before the publication is done.
+            Done { destination: bool },
+            /// The conditioned write was refused (the 412 family):
+            /// someone published first.
+            Refused,
+        }
+        let conditional_copy = self
+            .capabilities
+            .accredits(S3Operation::ConditionalCopyDestination);
+        let conditional_complete = self
+            .capabilities
+            .accredits(S3Operation::ConditionalMultipartComplete);
+        let publication: Result<Publication, BlobError> = if self.written > MAX_SIMPLE_COPY {
+            match self
+                .copy_as_multipart(target, digest, conditional_complete)
+                .await
+            {
+                Ok(wrote) if conditional_complete && !wrote => {
+                    // The conditional complete refused: the destination
+                    // was already there. Same honest criterion as the
+                    // simple copy's 412.
+                    Ok(Publication::Refused)
+                }
+                Ok(_) => Ok(Publication::Done {
+                    destination: conditional_complete,
+                }),
+                Err(error) => Err(error),
+            }
+        } else if conditional_copy {
             // The copy is server-side: the bytes do not pass through
             // the process again, and it only goes in if the destination is free.
             match self
@@ -1640,26 +1832,36 @@ impl S3BlobWriteSession {
                 .send()
                 .await
             {
-                Ok(_) => Ok(true),
-                Err(error) if is_precondition_failed(&error) => Ok(false),
+                Ok(_) => Ok(Publication::Done { destination: true }),
+                Err(error) if is_precondition_failed(&error) => Ok(Publication::Refused),
                 Err(error) => Err(S3BlobStore::unavailable("publish the blob", error)),
             }
+        } else {
+            match self.copy_unconditioned(target, digest).await {
+                Ok(()) => Ok(Publication::Done { destination: false }),
+                Err(error) => Err(error),
+            }
         };
-        let copied = match copied {
-            // The normal path: the copy went in, or the failure is already stated.
-            Ok(true) => Ok(()),
-            // Someone published first. Whether it is THIS content is
-            // checked by the same honest decision as the `put` path:
-            // stamp, or read; what does not add up is repaired. Here we do not
-            // have the bytes in the process (they are in the store,
-            // under the already completed staging key), so the
-            // repair is to copy again without condition. The store
-            // view is cheap (the client is an Arc) and shares the
-            // barrier: the caller holds the gate since the commit.
-            Ok(false) => {
+        let copied = match publication {
+            // The conditioned copy went in where the server proves the
+            // destination was free: done.
+            Ok(Publication::Done { destination: true }) => Ok(()),
+            // The write went in without a proven condition, or someone
+            // published first under the condition. Whether the
+            // destination is THIS content is checked by the same honest
+            // decision as the `put` path: stamp (where accredited), or
+            // read; what does not add up is repaired by copying again.
+            // Here we do not have the bytes in the process (they are in
+            // the store, under the already completed staging key), so
+            // the staging is only dropped AFTER this settles: the
+            // repair copies from it. The store view is cheap (the
+            // client is an Arc) and shares the barrier: the caller
+            // holds the gate since the commit.
+            Ok(Publication::Done { destination: false }) | Ok(Publication::Refused) => {
                 let store = S3BlobStore {
                     client: self.client.clone(),
                     config: self.config.clone(),
+                    capabilities: self.capabilities,
                     gate: self.gate.clone(),
                 };
                 let repair = self.copy_unconditioned(target, digest);

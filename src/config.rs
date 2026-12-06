@@ -288,6 +288,21 @@ pub struct S3ContentConfig {
     /// the SDK chain provides in the clear.
     #[serde(default = "the_default_s3_tls")]
     pub tls: bool,
+    /// The backend family the endpoint belongs to: the key that selects
+    /// the declared capability matrix of the store (`aws`, `garage`,
+    /// `rustfs`, `seaweedfs`, `ceph`, `localstack`, `unknown`).
+    ///
+    /// `head_bucket` only proves access; what the store may SEND and
+    /// BELIEVE (conditional writes, `If-Match` deletes, ranges,
+    /// checksums, the digest stamp) comes from the declaration of this
+    /// family. Absent or `unknown` means the conservative path for
+    /// everything: nothing unaccredited is sent, and the boot reports
+    /// the limits. A name outside the set is refused: an incompatible
+    /// profile is explicit, never guessed.
+    ///
+    /// Default: absent (conservative).
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 fn the_default_s3_tls() -> bool {
@@ -406,6 +421,24 @@ impl ContentConfig {
                 Err(ConfigError::Message(
                     "Invalid content configuration: [content.s3].bucket cannot be empty. Set HODEI_CONTENT__S3__BUCKET".to_string(),
                 ))
+            }
+            // The capability profile is explicit or absent: a name
+            // outside the declared families is refused, because a
+            // guessed family is exactly the silent degradation the
+            // declared matrix exists to prevent. Absent is the
+            // conservative path, and it is a legitimate choice.
+            (ContentBackend::S3, Some(table)) => {
+                match &table.profile {
+                    None => Ok(()),
+                    Some(name) if name.trim().is_empty() => Ok(()),
+                    Some(name) => match hodei_hub_s3::S3BackendProfile::from_name(name) {
+                        Some(_) => Ok(()),
+                        None => Err(ConfigError::Message(format!(
+                            "Invalid content configuration: [content.s3].profile = \"{}\" is not a declared backend family; use one of aws, garage, rustfs, seaweedfs, ceph, localstack, unknown (or leave it absent for the conservative path)",
+                            name
+                        ))),
+                    },
+                }
             }
             _ => Ok(()),
         }
@@ -3003,6 +3036,54 @@ bucket = "  "
             error.to_string().contains("bucket"),
             "the error must name the field: {error}"
         );
+    }
+
+    /// HSP-402 (AC1): the capability profile is explicit or absent. A
+    /// name outside the declared families is refused with the list --
+    /// an incompatible profile is never guessed; absent (or `unknown`)
+    /// is the legitimate conservative path.
+    #[test]
+    fn an_unknown_capability_profile_is_refused_with_the_families() {
+        let content = the_content_from(
+            r#"
+[content]
+backend = "s3"
+[content.s3]
+bucket = "hodei-content"
+profile = "minio"
+"#,
+        );
+        let error = content
+            .validate()
+            .expect_err("a family outside the declaration is not a guess");
+        let said = error.to_string();
+        assert!(
+            said.contains("profile") && said.contains("aws") && said.contains("garage"),
+            "the refusal names the field and the declared families: {said}"
+        );
+
+        let content = the_content_from(
+            r#"
+[content]
+backend = "s3"
+[content.s3]
+bucket = "hodei-content"
+profile = "garage"
+"#,
+        );
+        content.validate().expect("a declared family is accepted");
+
+        let content = the_content_from(
+            r#"
+[content]
+backend = "s3"
+[content.s3]
+bucket = "hodei-content"
+"#,
+        );
+        content
+            .validate()
+            .expect("the absent profile is the conservative path and is valid");
     }
 
     /// An absent table under a directory backend is fine even if it

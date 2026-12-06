@@ -15,7 +15,7 @@ use aws_sdk_s3::config::Region;
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobError, BlobStore};
 use hodei_hub::reclaim::Reclaimed;
-use hodei_hub_s3::{S3BlobConfig, S3BlobConfigError, S3BlobStore};
+use hodei_hub_s3::{S3BackendProfile, S3BlobConfig, S3BlobConfigError, S3BlobStore};
 
 #[tokio::test]
 async fn the_s3_store_passes_the_suite() {
@@ -176,6 +176,7 @@ async fn a_part_size_below_the_s3_minimum_is_refused_at_construction() {
         bucket,
         part_size: 1024,
         max_inflight_parts: 2,
+        profile: S3BackendProfile::Localstack,
     };
     let error = S3BlobStore::new(client, small).expect_err("S3 exige 5 MiB por trozo");
     assert_eq!(

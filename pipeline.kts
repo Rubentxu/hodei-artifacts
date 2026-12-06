@@ -827,6 +827,11 @@ pipeline {
                         "--test hsp116_s3_bench",
                         "--test hsp139_localstack_conformance",
                         "--test hsp139_rustfs_conformance",
+                        // HSP-402: la matriz de capacidades S3 declarada.
+                        // El doble en proceso que ignora precondiciones no
+                        // necesita contenedor; la mitad observada contra
+                        // LocalStack comparte el banco de esta etapa.
+                        "--test hsp402_s3_capabilities",
                         // El recorrido del perfil de grafo (HSP-237, HSP-292):
                         // con HSP237_PROFILE_E2E=1 levanta con podman un
                         // Dgraph real y un S3, arranca el binario en perfil

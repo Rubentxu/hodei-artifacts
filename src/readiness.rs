@@ -281,7 +281,11 @@ impl ContentCheck {
                 // `head_bucket` is the cheapest call that says at once
                 // that the bucket exists and that the credentials work. The bucket is not
                 // listed: a listing would download the object catalog,
-                // and readiness does not need the objects.
+                // and readiness does not need the objects. What this
+                // check does NOT say is what the backend can do: the
+                // capabilities come from the declared matrix the
+                // configuration selected (HSP-402), reported at boot --
+                // access and capability are two different facts.
                 match client.head_bucket().bucket(bucket).send().await {
                     Ok(_) => Ok(()),
                     Err(error) => {

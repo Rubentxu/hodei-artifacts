@@ -19,7 +19,7 @@ use std::process::Command;
 use aws_credential_types::Credentials;
 use aws_sdk_s3::Client;
 use aws_sdk_s3::config::Region;
-use hodei_hub_s3::{S3BlobConfig, S3BlobStore};
+use hodei_hub_s3::{S3BackendProfile, S3BlobConfig, S3BlobStore};
 
 const IMAGE: &str = "localstack/localstack:4.14";
 
@@ -195,5 +195,9 @@ pub async fn a_bucket(client: &Client, name: &str) {
 pub async fn a_store(bucket: &str) -> S3BlobStore {
     let client = a_client().await;
     a_bucket(&client, bucket).await;
-    S3BlobStore::new(client, S3BlobConfig::new(bucket)).expect("el almacen abre")
+    S3BlobStore::new(
+        client,
+        S3BlobConfig::new(bucket).with_profile(S3BackendProfile::Localstack),
+    )
+    .expect("el almacen abre")
 }

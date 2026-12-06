@@ -117,6 +117,7 @@ sección 3:
 | `content.s3.endpoint` | `"127.0.0.1:4566"` | `HODEI_CONTENT__S3__ENDPOINT` | Endpoint propio, para almacenes compatibles con S3 que no son AWS. Por defecto, el de AWS para la región. |
 | `content.s3.region` | `"eu-west-1"` | `HODEI_CONTENT__S3__REGION` | Región del *bucket*. Por defecto la resuelve el SDK. |
 | `content.s3.tls` | `false` | `HODEI_CONTENT__S3__TLS` | Habla TLS con el endpoint. Por defecto `true`. |
+| `content.s3.profile` | — | `HODEI_CONTENT__S3__PROFILE` | Familia del backend (`aws`, `garage`, `rustfs`, `seaweedfs`, `ceph`, `localstack`, `unknown`). Selecciona la matriz declarada de capacidades; ausente o `unknown` = camino conservador (nada no acreditado se envía). Un nombre fuera del conjunto se rechaza. |
 
 ### Estado: el único perfil es el de grafo
 
