@@ -1,0 +1,97 @@
+# REV-05 (HSP-390): las tres garantias rpm distinguidas, en verde sobre su arbol
+#
+# arbol ejecutado: bb11f92a6d5efe1df64b1c711e6e529b72260208
+# fecha real de la corrida: 2026-12-06T01:36+0100
+# rama: feat/hsp-390-rev05-rpm-signature (worktree hodei-artifacts-wt-hsp390)
+#
+# Lo que esta evidencia certifica y lo que no. La auditoria externa (REV-05)
+# senalo que el fixture dnf corre con gpgcheck=0 y repo_gpgcheck=1: la
+# acreditacion rpm acredita la firma de los METADATOS (repomd), no la firma
+# individual de los paquetes. Este arbol distingue las TRES garantias sin
+# inflar (HSP-390):
+#   1. firma de repomd: acreditada - el cliente dnf5 real la verifica con
+#      repo_gpgcheck=1 contra la clave que el propio repositorio sirve;
+#   2. checksum del rpm: acreditado - el proxy no sirve contenido que no
+#      cumpla el checksum del primary comprometido (fail closed, cliente real);
+#   3. firma individual del rpm: NO es una garantia de Hodei y NO se promete
+#      como comportamiento del servidor. La declaracion lo dice en la matriz
+#      (notas de las tres celdas rpm en conformance.rs), en la documentacion
+#      (docs/community/ecosystems.md) y en los recibos (los casos nuevos
+#      nombran su garantia). Los dos casos negativos nuevos de hsp235_rpm_proxy
+#      acreditan la exigencia del CLIENTE con dnf5 real: con gpgcheck=1, un rpm
+#      sin firma y un rpm firmado por una clave no autorizada (firma hecha en
+#      contenedor efimero con rpm-sign y clave gpg que el cliente no importa)
+#      NO se instalan. Ningun estado de celda cambio: rpm proxy sigue
+#      protocol_only (la guarda de hsp142 lo exige) y los casos dnf reales no
+#      se promovieron a casos declarados de la celda.
+# Certifica, SOBRE este arbol: catalogo 457, hsp142 9/9 con alpha real de
+# Dgraph (carril propio hsp390, puertos 19460/19461, namespaces efimeros),
+# hsp235 21/21 con cliente dnf5 real (informe del laboratorio completo:
+# 24 casos, 9 PASS + 15 rechazos esperados, 0 NOT_RUN, 0 fallos inesperados,
+# green=true; dnf5 5.4.8.0 en quay.io/fedora/fedora:latest), fmt sin salida,
+# clippy sin avisos en los targets tocados.
+# NO certifica: la familia Fedora completa, upstreams publicos, la firma
+# individual como comportamiento del SERVIDOR (no existe tal comportamiento y
+# no se declara), ni verificacion de firma por paquete en los modos hosted y
+# group (alli el fixture sigue con gpgcheck=0; el rechazo por firma solo se
+# ejercita contra el proxy directo). El caso de firma no autorizada depende de
+# una firma que se construye en el contenedor: si fallara, el caso queda
+# NOT_RUN declarado y no acredita nada.
+#
+# Los recibos de los casos nuevos no arrastran credenciales del fixture: el
+# comando grabado es la linea dnf sin credenciales, el origin no lleva el
+# token de alice y el sha256 es el del paquete publicado (AC#3 conservado:
+# autenticacion en el .repo del caso y replay offline verde en el informe).
+#
+# comando (IT con el alpha del carril hsp390 19460/19461 y --test-threads=1):
+#   git rev-parse HEAD; cargo test -p hodei-catalog --lib; cargo fmt --all -- --check;
+#   cargo clippy --test hsp235_rpm_proxy --test hsp142_capability_matrix;
+#   cargo clippy -p hodei-catalog --lib;
+#   cargo test --test hsp235_rpm_proxy -- --test-threads=1;
+#   cargo test --test hsp142_capability_matrix -- --test-threads=1
+#
+# salida literal:
+
+$ git rev-parse HEAD
+bb11f92a6d5efe1df64b1c711e6e529b72260208
+
+$ cargo test -p hodei-catalog --lib
+test result: ok. 457 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.19s
+
+$ cargo fmt --all -- --check
+(sin salida; FMT_EXIT=0)
+
+$ cargo clippy --test hsp235_rpm_proxy --test hsp142_capability_matrix
+0 avisos/errors (CLIPPY1_EXIT=0)
+$ cargo clippy -p hodei-catalog --lib
+0 avisos/errors (CLIPPY2_EXIT=0)
+
+$ cargo test --test hsp235_rpm_proxy -- --test-threads=1
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 178.89s
+RPM_EXIT=0
+
+$ cargo test --test hsp142_capability_matrix -- --test-threads=1
+test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 31.96s
+MATRIX_EXIT=0
+
+# informe del laboratorio (target/uat/hsp235-rpm-proxy.json), corrida del arbol bb11f92:
+summary: {"pass": 9, "fail": 15, "not_run": 0, "expected_failures": 15, "unexpected_failures": 0, "green": true, "complete": true}
+product: igual al summary (scope product)
+
+# recibos literales de los casos nuevos (los rechazos esperados se graban FAIL con expected=true):
+{
+ "id": "ac2-an-unsigned-package-is-refused-under-gpgcheck-for-a-real-dnf-client",
+ "result": "FAIL", "expected": true,
+ "cause": "the unsigned package was refused by the real client and nothing was installed",
+ "command": "bash -c 'dnf -y --disablerepo=* --enablerepo=hodei-proxy makecache; dnf -y --disablerepo=* --enablerepo=hodei-proxy install hello-hodei' (gpgcheck=1, dnf5 version 5.4.8.0 in quay.io/fedora/fedora:latest)"
+}
+{
+ "id": "ac2-a-package-signed-by-an-unauthorized-key-is-refused-for-a-real-dnf-client",
+ "result": "FAIL", "expected": true,
+ "cause": "the unauthorized-signed package was refused by the real client and nothing was installed",
+ "command": "bash -c 'dnf -y --disablerepo=* --enablerepo=hodei-proxy makecache; dnf -y --disablerepo=* --enablerepo=hodei-proxy install hello-hodei' (gpgcheck=1, dnf5 version 5.4.8.0 in quay.io/fedora/fedora:latest)"
+}
+# conservados y verdes en la misma corrida (garantias 1 y 2 y replay offline):
+PASS ac1-a-real-dnf-client-installs-through-the-direct-proxy
+PASS ac1-a-fresh-dnf-client-installs-offline-from-the-proxy-cache
+FAIL ac2-tampered-package-content-fails-closed-for-a-real-dnf-client (expected=true)
