@@ -210,6 +210,12 @@ pipeline {
                                     // (LST-04B), en proceso sin grafo; la mayor peticion unica a
                                     // la fuente es un numero y las condiciones HTTP se conservan.
                                     "--test hsp410_raw_verified_read",
+                                    // HSP-411: las descargas APM hosted/proxy y los blobs HF por
+                                    // el lector comun verificado (LST-04C), en proceso sin grafo
+                                    // ni contenedores; una sesion nativa por lectura, la integridad
+                                    // del objeto actual antes del primer byte, y el dialecto
+                                    // Range/ETag y el singleflight de validacion intactos.
+                                    "--test hsp411_apm_hf_verified_read",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",
