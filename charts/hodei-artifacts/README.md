@@ -23,7 +23,9 @@ Si algo de aquí discrepa del código, manda el código.
   reales es el binario y la imagen en perfil de grafo (`hsp237`, `hsp308`).
   El perfil Nano (HSP-407) está en el mismo caso: el render y sus fixtures
   inválidos están probados; **no se ha ejecutado** una instalación real con
-  restart sobre un claim, ni se declara como instalada.
+  restart sobre un claim, ni se declara como instalada. Las topologías Lean y
+  Balanced de Garage (HSP-408) tampoco salen del render y del doble de la API
+  de administración: sin despliegue en vivo, sin prometer HA operada.
 - **Superficies cerradas hasta F3 (HSP-314):** la investigación, los hechos de
   riesgo y el reactor de CVE no tienen cableado sobre Dgraph y siguen cerrados
   en este perfil.
@@ -35,9 +37,10 @@ esquema `https`.
 ## Qué renderiza
 
 - **API**: sin estado, sin PVC bajo las autoridades S3; **no** se renderiza
-  `PodDisruptionBudget` (la plantilla `pdb.yaml` está vacía y la clave `pdb`
-  de `values.yaml` no tiene consumo en las plantillas). La estrategia de
-  rollout la decide el contrato de almacenamiento:
+  `PodDisruptionBudget` para la API (HSP-407): el único PDB del chart es el
+  del StatefulSet de Garage (`garage.pdb`, HSP-408). La clave raíz `pdb`,
+  que nunca tuvo consumo en las plantillas, se retiró con HSP-408. La
+  estrategia de rollout la decide el contrato de almacenamiento:
   `RollingUpdate` (con `maxUnavailable` 0 y `maxSurge` 1) para S3, `Recreate`
   bajo la autoridad filesystem (perfil Nano, HSP-407). Corre como no-root
   (UID/GID y `fsGroup` 10001, el de la imagen), con `readOnlyRootFilesystem`,
@@ -49,9 +52,11 @@ esquema `https`.
   `values-graph.yaml`.
 - **Garage** (opcional, `garage.enabled`): un StatefulSet con **dos
   `volumeClaimTemplates` RWO separados** por réplica (`meta`, pensado para SSD
-  de baja latencia, y `data`, para capacidad) y un Job de arranque idempotente
-  (layout, bucket e importación de clave desde un Secret mediante la API de
-  administración v2 de Garage).
+  de baja latencia, y `data`, para capacidad), topología declarada
+  (anti-afinidad, dispersión y PDB con más de una réplica, HSP-408) y un Job
+  de arranque idempotente (layout, bucket e importación de clave desde un
+  Secret mediante la API de administración v2 de Garage). Detalles en la
+  sección siguiente.
 - **ConfigMap `<release>-storage-binding`**: la proyección del contrato
   StorageBinding (HSP-404): proveedor, perfil, familia de backend declarada,
   capacidad, retención, redundancia y riesgo de doble replicación, modo de
@@ -70,7 +75,7 @@ combinación que no puede cumplir:
 | --- | --- | --- |
 | `nano` | `filesystem` | PVC existente (BYO), `replicaCount` 1 (un solo escritor), rollout `Recreate` obligado (HSP-407) |
 | `lean` | `garage` | `garage.replicationFactor` 1, capacidad igual a `garage.capacity` |
-| `balanced` | `garage` | Redundancia declarada = `garage.replicationFactor` |
+| `balanced` | `garage` | Redundancia declarada = `garage.replicationFactor`; la topología debe ofrecer lo que anuncia (HSP-408, sección siguiente) |
 | `external` | `s3External` | `s3.bucket` y credenciales de una sola fuente (`secretRef` o identidad de workload) |
 
 Se rechaza con el motivo en el mensaje: dos autoridades a la vez (Garage
@@ -84,6 +89,61 @@ misma que `[content.s3].profile` del producto—), retención negativa,
 S3 compatible sin `endpoint`. Los campos de una autoridad ajena que queden
 en los valores (un claim bajo `external`, p. ej.) no se proyectan: quedan a
 cero en el ConfigMap.
+
+## Perfiles Lean y Balanced: la topología de Garage (HSP-408/LST-10)
+
+El chart declara dos topologías inequívocas para el Garage gestionado y
+**falla el render** cuando la declaración anuncia algo que la topología no
+ofrece (la pregunta falsable de la ficha):
+
+- **Lean** (fixture `fixtures/profile-lean.yaml`): una instancia,
+  `replicationFactor` 1, sin anti-afinidad, sin dispersión y sin PDB — el
+  render **no anuncia HA** y no la ofrece.
+- **Balanced** (fixture `fixtures/profile-balanced.yaml`): tres réplicas en
+  failure domains distintos con `replicationFactor` 3, un nivel de
+  replicación deliberado. Con más de una réplica el chart renderiza una
+  anti-afinidad de pod **obligatoria** sobre `kubernetes.io/hostname` (fallar
+  en el scheduling, nunca colocarse en el mismo nodo en silencio), una
+  restricción de dispersión (`maxSkew` 1, `DoNotSchedule`) y el
+  **`PodDisruptionBudget` de Garage** con `minAvailable` en el quóum de
+  escritura (`rf/2 + 1`; 2 con rf 3, sobreponible con
+  `garage.pdb.minAvailable`). Bajo `balanced`, desactivar la anti-afinidad,
+  la dispersión, el PDB o declarar `replicationFactor` menor que 2 **falla
+  el render** con el motivo (fixture `fixtures/rojo-balanced-no-topology.yaml`,
+  que en la base renderizaba sin topología alguna).
+
+Las dos topologías comparten el resto del contrato: dos PVC por réplica con
+`storageClass` y retención declaradas por rol
+(`garage.persistence.{meta,data}.retention: Retain|Delete`; Kubernetes aplica
+una sola política por StatefulSet, así que los roles deben coincidir o el
+render falla), límites de CPU/memoria explícitos (presupuesto separado del de
+la API) y la configuración de motor versionada de la sección siguiente. La
+proyección `garageTopology` del ConfigMap `<release>-storage-binding` y las
+NOTES anuncian la topología realmente renderizada.
+
+### Configuración de motor versionada (`garage.config`)
+
+El ConfigMap `garage.toml` (y su espejo Compose
+[`deploy/garage/garage.toml`](../../deploy/garage/garage.toml)) renderiza la
+base de durabilidad declarada:
+
+| Parámetro | Valor | Contrato |
+| --- | --- | --- |
+| `db_engine` | `lmdb` | Motor de metadatos; define el formato en disco: **no se cambia** sobre volúmenes con datos |
+| `metadata_fsync` | `true` | El valor por defecto upstream es `false`: aquí es explícito y declarar `false` **falla el render** |
+| `data_fsync` | `true` | Igual que arriba; sin `fsync=false` para adornar benchmarks |
+| `block_size` | `1048576` (1 MiB) | Solo afecta a subidas **nuevas**; no se cambia sobre volúmenes con datos |
+| `compression_level` | `1` | zstd ligero; `none` es opt-in documentado |
+| `lmdb_map_size` | `1TiB` | Reserva el espacio donde trabajan los snapshots (disco mapeado, no RAM) |
+| `block_ram_buffer_max` | `256MiB` | Techo de bloques en RAM, **no** es el RSS máximo del proceso |
+| `metadata_auto_snapshot_interval` | `6h` | Snapshot LMDB; guarda los dos más recientes y necesita espacio para ~4x la base de metadatos en el volumen `meta` |
+
+Nada de esto **promete ausencia de pérdida ante desastre**: las copias de
+seguridad siguen siendo tu red de seguridad. El opt-in para ficheros grandes
+sobre red rápida (`block_size: 10MiB`, `compression_level: none`) está
+documentado en
+[`docs/community/operations.md`](../../docs/community/operations.md) y nunca
+se aplica automáticamente a un volumen existente.
 
 La familia declarada llega a la API como `HODEI_CONTENT__S3__PROFILE`; sin
 declarar queda ausente, que es el camino conservador del producto. La
@@ -181,6 +241,8 @@ helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/values-graph
 helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/fixtures/profile-external.yaml
 # Garage gestionado ligero (perfil lean, un solo factor de replicación)
 helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/fixtures/profile-lean.yaml
+# Garage gestionado redundante (perfil balanced: 3 réplicas, rf 3, topología y PDB)
+helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/fixtures/profile-balanced.yaml
 SOURCE_DATE_EPOCH=1700000000 helm package charts/hodei-artifacts            # reproducible
 ```
 
