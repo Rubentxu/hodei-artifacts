@@ -918,6 +918,82 @@ async fn two_publishers_converge_on_the_real_server() {
     );
 }
 
+/// The cold-resumed direct session NEVER completes the CAS key without
+/// the full-hash proof (AC2, the cold-offset clause): its local hasher
+/// did not see the parts another replica flew, so the commit refuses,
+/// aborts its upload and names the redo -- the key appears whole or
+/// never appears.
+#[tokio::test]
+async fn a_cold_resumed_direct_session_never_completes_without_the_full_hash_proof() {
+    let bucket = common::localstack::a_unique_bucket("hsp412-cold");
+    let (client, store) = a_localstack_store(&bucket, 5 * 1024 * 1024, 1024 * 1024).await;
+
+    let bytes = the_bulk(37, 5 * 1024 * 1024 + 512 * 1024);
+    let expected = the_digest_of(&bytes);
+    let mut first = store
+        .begin_declared(&expected)
+        .await
+        .expect("la sesion directa abre");
+    for chunk in bytes.chunks(1024 * 1024) {
+        first.append(chunk).await.expect("el trozo entra");
+    }
+    // The journal's authority: what the SERVER confirmed. The buffer's
+    // tail never left this process.
+    let declared = first.flush_durable().await.expect("el offset durable");
+    let handle = first
+        .the_staging_handle()
+        .expect("el upload directo entrega handle")
+        .to_owned();
+    first.mark_durable();
+    drop(first);
+    assert!(declared > 0 && declared < bytes.len() as u64);
+    assert_eq!(
+        handle
+            .split_once('\u{0}')
+            .map(|(key, _)| key.starts_with("blobs/")),
+        Some(true)
+    );
+
+    // The cold reopen: another session, same journal offset, same key.
+    let mut cold = store
+        .resume(&handle, declared)
+        .await
+        .expect("el resume directo abre");
+    assert!(
+        !cold.the_digest_covers_all(),
+        "un resume frio no puede afirmar el digest completo"
+    );
+    cold.append(&bytes[declared as usize..])
+        .await
+        .expect("el rabo vuelve por el resume");
+
+    let error = cold
+        .commit(CommitExpectation::of(&bytes))
+        .await
+        .expect_err("sin prueba del hash completo la clave CAS no se completa");
+    let hodei_hub::blob::BlobError::Unavailable(reason) = error else {
+        panic!("el rechazo nombra el redo");
+    };
+    assert!(
+        reason.contains("cannot prove the full digest"),
+        "el motivo dice la regla: {reason}"
+    );
+    assert_eq!(
+        store.the_write_route_snapshot().abort_multipart,
+        1,
+        "el upload sin prueba murio"
+    );
+    assert!(
+        the_objects(&client, &bucket, "blobs/").await.is_empty(),
+        "la clave CAS no existe: el objeto aparece entero o no aparece"
+    );
+    assert_eq!(
+        the_multipart_uploads(&client, &bucket, None).await,
+        0,
+        "sin uploads sobrevivientes al rechazo"
+    );
+}
+
 /// A threshold above the part size is refused at construction: the small
 /// path lives INSIDE the session's own buffer reservation, never outside
 /// the budget.
