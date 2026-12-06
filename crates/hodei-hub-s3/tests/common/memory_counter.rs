@@ -69,3 +69,9 @@ pub fn begin() {
 pub fn the_peak_extra() -> usize {
     PEAK.load(Ordering::Relaxed) - BASELINE.load(Ordering::Relaxed)
 }
+
+/// The whole-process witness is ONE counter: two tests allocating while
+/// another one's window is open would pollute its peak. Every test of a
+/// binary that carries this module holds this guard for its whole body,
+/// so the windows never overlap, whatever the runner's thread count.
+pub static SEQUENTIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
