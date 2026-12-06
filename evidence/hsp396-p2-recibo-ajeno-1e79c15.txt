@@ -1,0 +1,117 @@
+# HSP-396 P2 (revision goldfish): el empaquetador podia producir un bundle que su propio verificador rechaza — ROJO y VERDE por SHA
+#
+# arboles ejecutados:
+#   ROJO : 9b4d311953f95c788253764ba215141c18f0f7be (test(hsp396): ROJO del empaquetador
+#          con recibo envenenado envelope!=observacion — solo la suite del gate; NO entrega)
+#   VERDE: 1e79c15aa9d097a8842a2501f431773dffec4495 (fix(hsp396): el filtro del informe
+#          exige build de este release por cada observacion)
+# fecha real de las corridas: 2026-12-06 (tarde-noche, CET)
+# rama: feat/hsp-396-fix04-release-evidence-chain
+# suite: scripts/test-release-conformance.sh (maneja el empaquetador REAL
+#        scripts/package-oci.sh extremo a extremo con dos recibos sinteticos: uno
+#        honesto de este build y otro cuyo sobre noma este build mientras su
+#        observacion pertenece a otro; restaura el directorio de recibos al acabar)
+#
+# El camino que se reproduce (real hoy): target/uat/hsp111-npm-receipts/ no se limpia
+# entre builds; un recibo ajeno o manipulado con sobre de ESTE build y observacion de
+# OTRO entraba entero en el informe, porque el filtro solo miraba el sobre. El
+# verificador exige observacion.commit == sobre == manifest.commit y mata el bundle.
+#
+# comandos (en cada arbol):
+#   CARGO_TARGET_DIR=$PWD/target PATH="/home/rubentxu/.local/bin:$PATH" \
+#     scripts/test-release-conformance.sh
+#
+# === salida literal del ROJO (arbol 9b4d311, productor sin el filtro por observacion) ===
+#
+#     == suite of the conformance report of the release cycle
+#        tree: 9b4d311953f95c788253764ba215141c18f0f7be
+#     ==> packaging (the real scripts/package-oci.sh, minutes, not seconds)
+#     ok - the packager produced the bundle (exit 0)
+#     ok - the bundle carries the report at the root
+#     FAIL: the report carries the observation of another build:
+#             },
+#             {
+#               "case": "poisoned_case_of_another_build",
+#               "client_version": "npm 11.12.1",
+#               "commit": "another-build-aaaa",
+#               "outcome": "pass",
+#               "route": "/npm/npm-all/left-pad",
+#     ok - the report carries the honest observation of this build
+#     FAIL: the bundle is REJECTED by its own verifier (exit 1) — the producer
+#           emitted a bundle the release cannot verify:
+#        conformance observation `hsp111_npm_cli::poisoned_case_of_another_build` belongs to build another-build-aaaa, but the report envelope names build 9b4d311953f95c788253764ba215141c18f0f7be: a report that contradicts itself verifies nothing
+#     suite RED: 2 check(s) failed, 3 passed
+#     suite-exit=1
+#
+#   El productor salio 0 y ESCRIBIO el informe con la observacion ajena; su propio
+#   verificador mato el bundle. Ese era el hueco (P2).
+#
+# === salida literal del VERDE (arbol 1e79c15, filtro por observacion) ===
+#
+#     == suite of the conformance report of the release cycle
+#        tree: 1e79c15aa9d097a8842a2501f431773dffec4495
+#     ==> packaging (the real scripts/package-oci.sh, minutes, not seconds)
+#     ok - the packager produced the bundle (exit 0)
+#     ok - the bundle carries the report at the root
+#     ok - the report carries no observation of another build
+#     ok - the report carries the honest observation of this build
+#     ok - the bundle survives its own verifier
+#        conformance: 1 observation(s) of build 1e79c15aa9d0 carried by the signed manifest of x86_64
+#        OK: verified hodei-artifacts-api v0.2.0 (x86_64) commit=1e79c15aa9d0 oci_digest=sha256:341aa3706c0b83f3be116125c3a650abf5f4fa1f0d75d328897ccc55cf713031 signing=openpgp-detached/ephemeral-local
+#     suite ok: 5 check(s) passed
+#     suite-exit=0
+#
+#   El empaquetador aplico el filtro por observacion (package-oci.sh imprime
+#   "observation excluded (other build): `<ref>` of <receipt> claims build
+#   another-build-aaaa" en la salida del build; el WORK de la suite se destruye al
+#   salir, asi que lo capturado es la consecuencia observable: la observacion ajena
+#   NO aparece en el informe y la honesta si), guardo la honesta y el bundle verifica.
+#
+# === tabla comando -> resultado (P2) ===
+#
+#   empaquetador con recibo sobre=este build + observacion=otro build (9b4d311): sale 0, informe CON la observacion ajena; verificador -> exit 1 (belongs to build another-build-aaaa, envelope names 9b4d311...)
+#   empaquetador con el mismo recibo (1e79c15):                    excluye la observacion ajena (linea en la salida del build); informe solo con la honesta; verificador -> exit 0
+#   todo ajeno (recibo de otro build entero):                      se excluye el recibo entero (ya existia); si nada queda -> informe ausente explicito (exit 3 del merge -> "report": null en el manifiesto)
+#
+# === P3 (sobreafirmacion del print, mismo commit 1e79c15) ===
+#
+#   antes: conformance: N observation(s) of build <c12> linked to artifact sha256:<digest>
+#          (el informe no lleva campo de digest y ninguna comprobacion ata una
+#           observacion al digest OCI: sobreafirmaba)
+#   ahora: conformance: N observation(s) of build <c12> carried by the signed manifest of <arch>
+#          (el vinculo real es POR COMMIT a traves del manifiesto firmado, que nombra
+#           el sha256 del informe junto a los digests del artefacto)
+#
+# === bateria minima sobre 1e79c15 ===
+#
+#   scripts/test-release-conformance.sh : suite ok: 5 check(s) passed (exit 0)
+#   ci_suites                           : test result: ok. 11 passed; 0 failed
+#   hsp243_user_guides                  : test result: ok. 7 passed; 0 failed
+#   cargo fmt --all --check             : OK (exit 0)
+#   cargo clippy --workspace --all-targets -- -D warnings : Finished, exit 0
+#
+# === limites declarados (sin implementar) ===
+#
+# 1. Un positivo previo sobrevive a una muerte SIN unwind (SIGKILL, OOM killer,
+#    timeout del harness, panic="abort"): write_failure_receipt solo corre en la
+#    rama Err del wrapper (catch_unwind), y una muerte sin unwind no ejecuta codigo
+#    alguno — el recibo previo (posiblemente un verde obsoleto del mismo build
+#    quedaria coherente para el verificador) sobrevive. Los comentarios de
+#    tests/hsp111_npm_cli.rs lo dicen ahora; es un limite del mecanismo, no un fix.
+# 2. La rama Err del wrapper the_run_receives NO esta probada directamente por
+#    ningun test: el test del productor llama a write_failure_receipt a mano tras
+#    un catch_unwind manual. La via directa (provocar el fallo dentro del wrapper)
+#    quedaria como prueba del reanudado del panico y del eprintln.
+# 3. Prefijo /repository/ compartido Raw<->Maven2 (ya declarado por disenio en
+#    route_prefix_of y su doc): un recibo de un caso raw con ruta de maven2 (o
+#    viceversa) pasa el check de formato; separarlos exigiria vocabulario por
+#    dialecto, no por formato.
+# 4. El recuento conf.conformance.observations del manifiesto es opcional para el
+#    verificador (solo se comprueba si el manifiesto lo declara como int). Sin
+#    camino real hoy: el manifiesto lo escribe siempre el empaquetador y va
+#    firmado.
+#
+# Lo que NO se afirma: que el directorio de recibos se limpie entre builds (el fix
+# hace el filtro inmune a lo que quede, no limpia); que la suite del gate cubra el
+# recibo de otro build ENTERO en el mismo informe (ese caso ya estaba filtrado y
+# verificado en la evidencia anterior); ni comportamiento bajo muertes sin unwind.
