@@ -44,7 +44,9 @@ Engine: LMDB, block_size {{ .Values.garage.config.blockSize }}, zstd compression
 {{ .Values.garage.config.compressionLevel }}, fsync explicitly enabled on metadata and data,
 metadata snapshots interval {{ .Values.garage.config.snapshotInterval | default "disabled" }}
 (reserve space for about 4x the metadata DB in the meta volume). None of this promises
-lossless disaster recovery: backups remain your safety net.
+lossless disaster recovery: backups remain your safety net. Redundant Garage makes ONLY
+the object store redundant: the metadata Alpha stays a single replica, so this render
+does not announce product-wide high availability.
 {{- end }}
 {{- if $binding.doubleReplicationRisk }}
 

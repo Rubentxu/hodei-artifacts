@@ -554,7 +554,10 @@ declarar `replicationFactor` menor que 2, **falla el render** con el motivo:
 anunciar HA con una topología que no la ofrece es la incoherencia que este
 perfil rechaza (el fixture `rojo-balanced-no-topology.yaml` documenta el caso
 que motivó la ficha). El único `PodDisruptionBudget` del chart es el de
-Garage: la API no renderiza ninguno (HSP-407).
+Garage: la API no renderiza ninguno (HSP-407). Y el alcance de la redundancia
+es solo el almacén de objetos: el Alpha de Dgraph sigue siendo una única
+réplica, así que este chart **no anuncia** alta disponibilidad de todo el
+producto.
 
 ### 8.2 Volúmenes: dos PVC por instancia con retención por rol
 

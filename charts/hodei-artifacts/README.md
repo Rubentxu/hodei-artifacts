@@ -119,7 +119,10 @@ una sola política por StatefulSet, así que los roles deben coincidir o el
 render falla), límites de CPU/memoria explícitos (presupuesto separado del de
 la API) y la configuración de motor versionada de la sección siguiente. La
 proyección `garageTopology` del ConfigMap `<release>-storage-binding` y las
-NOTES anuncian la topología realmente renderizada.
+NOTES anuncian la topología realmente renderizada. **El alcance de la
+redundancia es el almacén de objetos**: el Alpha de Dgraph sigue siendo una
+única réplica, así que ningún render de este chart anuncia alta
+disponibilidad de todo el producto.
 
 ### Configuración de motor versionada (`garage.config`)
 
