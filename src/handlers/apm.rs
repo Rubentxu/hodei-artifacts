@@ -76,7 +76,6 @@ use axum::{
 };
 use base64::Engine as _;
 use futures_util::StreamExt as _;
-use sha2::Digest as _;
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
     AssetRecord, CatalogError, PackageCoordinates, RepositoryDescriptor, RepositoryFormat,
@@ -86,6 +85,7 @@ use hodei_catalog::{
 use hodei_evidence::domain::content::ContentDigest;
 use hodei_hub::BlobStore;
 use serde_json::{Value, json};
+use sha2::Digest as _;
 use std::sync::Arc;
 use url::Url;
 
@@ -1879,8 +1879,7 @@ fn the_leased_stream(
             // hasher is cloned for the check so the stream state keeps
             // carrying it whole until the body dies.
             let final_frame = offset + length >= size;
-            if final_frame
-                && crate::resolution::hex_of(&hasher.clone().finalize()) != digest.value
+            if final_frame && crate::resolution::hex_of(&hasher.clone().finalize()) != digest.value
             {
                 return Err(std::io::Error::other(
                     "the stored object no longer matches the digest its verdict carries",
@@ -3167,23 +3166,24 @@ mod hsp400 {
     use tower::ServiceExt;
 
     use crate::quota::QuotaLimits;
-    use crate::upload_budget::test_support::UploadTestHarness;
     use crate::upload_budget::UploadBudgetLimits;
+    use crate::upload_budget::test_support::UploadTestHarness;
 
     /// The identity every case publishes and asks for.
     const THE_REPO: &str = "hosted";
     const THE_OWNER: &str = "acme";
     const THE_NAME: &str = "web-skills";
     const THE_VERSION: &str = "1.0.0";
-    const THE_DOWNLOAD: &str =
-        "/apm/hosted/v1/packages/acme/web-skills/versions/1.0.0/download";
+    const THE_DOWNLOAD: &str = "/apm/hosted/v1/packages/acme/web-skills/versions/1.0.0/download";
     const THE_PUBLISH: &str = "/apm/hosted/v1/packages/acme/web-skills/versions/1.0.0";
 
     /// Valid `SKILL.md` frontmatter, the same fixture the proxy IT uses.
     const VALID_SKILL_DOC: &[u8] = b"---\nname: hello\ndescription: says hello\n---\n\n# hello\n";
 
     fn the_manifest() -> String {
-        format!("name: {THE_OWNER}/{THE_NAME}\nversion: {THE_VERSION}\ndescription: a skill package of the suite\n")
+        format!(
+            "name: {THE_OWNER}/{THE_NAME}\nversion: {THE_VERSION}\ndescription: a skill package of the suite\n"
+        )
     }
 
     fn with_entry(writer: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, path: &str, body: &[u8]) {
@@ -3218,7 +3218,11 @@ mod hsp400 {
         }
     }
 
-    fn apm_request(method: Method, uri: &'static str, body: Option<Vec<u8>>) -> axum::http::Request<Body> {
+    fn apm_request(
+        method: Method,
+        uri: &'static str,
+        body: Option<Vec<u8>>,
+    ) -> axum::http::Request<Body> {
         let builder = axum::http::Request::builder()
             .method(method)
             .uri(uri)
@@ -3230,8 +3234,14 @@ mod hsp400 {
             Some(bytes) => {
                 let length = bytes.len().to_string();
                 builder
-                    .header(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"))
-                    .header(header::CONTENT_LENGTH, HeaderValue::from_str(&length).expect("length"))
+                    .header(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/zip"),
+                    )
+                    .header(
+                        header::CONTENT_LENGTH,
+                        HeaderValue::from_str(&length).expect("length"),
+                    )
                     .body(Body::from(bytes))
                     .expect("the request builds")
             }
@@ -3264,7 +3274,8 @@ mod hsp400 {
             QuotaLimits::default(),
         );
         let zip = a_package();
-        let published = the_answer(&harness.router, Method::PUT, THE_PUBLISH, Some(zip.clone())).await;
+        let published =
+            the_answer(&harness.router, Method::PUT, THE_PUBLISH, Some(zip.clone())).await;
         assert_eq!(
             published.status(),
             StatusCode::CREATED,
@@ -3327,9 +3338,6 @@ mod hsp400 {
         let head_body = axum::body::to_bytes(head.into_body(), 64)
             .await
             .expect("the head body");
-        assert!(
-            head_body.is_empty(),
-            "the HEAD carries no bytes to verify"
-        );
+        assert!(head_body.is_empty(), "the HEAD carries no bytes to verify");
     }
 }
