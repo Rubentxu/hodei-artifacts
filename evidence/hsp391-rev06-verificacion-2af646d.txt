@@ -1,0 +1,80 @@
+# HSP-391 [REV-06]: verificacion de la extraccion del modulo de lectura paginada
+#
+# arbol ejecutado: 2af646d (feat/hsp-391-rev06-catalog-cohesion, base 0f541a2)
+# fecha real de la corrida: 2026-12-06 (noche)
+# carril Dgraph propio: http 127.0.0.1:19480, grpc 127.0.0.1:19481, contenedores
+#   hsp391-zero / hsp391-alpha (dgraph v25.5.1, imagen fijada por digest
+#   sha256:f7459f39..., ACL con groot/password, red interna podman hsp391-net,
+#   un volumen por contenedor, secreto hmac en volumen, whitelist con la pasarela).
+#   Misma receta que tests/support/graph_lab.rs (start_dgraph), nombres y puertos fijos.
+#
+# Lo que esta evidencia certifica y lo que no. Certifica que la extraccion de la
+# lectura paginada/por identidad a dgraph/paged_reads.rs mantiene el contrato
+# previo: mismas consultas DQL, mismo orden, mismos errores, misma doble puerta de
+# autorizacion en la reparacion del grupo frontera, verificado contra Dgraph real
+# por la IT del puerto que HSP-387 introdujo. NO certifica: despliegues de
+# produccion, las demas ITs de carriles ajenos (no se tocaron), rendimiento
+# (las latencias de la corrida opt-in de HSP-387 no se repitieron aqui: la
+# extraccion no cambia consultas ni ventanas, y el corpus mayor que el tope no
+# forma parte del gate focal), ni la IT ignorada del corpus de 20.001 filas.
+#
+# salida literal (CARGO_TARGET_DIR=$PWD/target):
+
+$ cargo test -p hodei-catalog --lib
+
+test result: ok. 458 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.19s
+
+$ cargo test -p hodei-catalog-storage --lib
+
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+$ cargo test --test hsp387_mcp_pagination
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.29s
+
+$ cargo test --test hsp380_mcp_mirror
+
+test result: ok. 21 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.26s
+
+$ cargo test --test hsp383_mcp_group
+
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+
+$ cargo test --test hsp372_mcp_registry
+
+test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.01s
+
+$ cargo fmt --check
+
+(sin salida, exit 0)
+
+$ cargo clippy -p hodei-catalog-storage -p hodei-catalog --all-targets -- -D warnings
+
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 12.48s
+
+$ cargo clippy --workspace --all-targets -- -D warnings
+
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 29s
+
+$ HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19481 HODEI_GRAPH_IT_ADMIN=127.0.0.1:19480 \
+  HODEI_GRAPH_IT_USER=groot HODEI_GRAPH_IT_PASSWORD=password HODEI_REQUIRE_IT=1 \
+  cargo test --test hsp387_mcp_pagination_it -- --test-threads=1
+
+test a_corpus_beyond_the_cap_is_refused_by_the_old_read_and_served_by_the_walk ... ignored, the corpus beyond the cap is seeded per run: run it apart with --ignored when the scaling is certified
+test the_exact_read_of_the_graph_answers_one_name ... ok
+test the_walk_of_the_graph_orders_by_identity_and_survives_an_insert ... ok
+
+test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 2.10s
+
+$ cargo test --test ci_suites
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+# decision sobre la segunda extraccion: NO se hace. El inventario
+# (evidence/hsp391-inventario-duplicacion-cohesion.md, commit ee12598) no
+# encontro duplicacion demostrada fuera de la zona A: la composicion canonica
+# (package_key/asset_key) ya vive en un solo sitio y ningun handler la
+# reconstruye (zona B), la ventana de busqueda tiene raices y cursor propios
+# con sus tests (zona C), y las lecturas por package_key que sirven a
+# mutaciones comparten solo un esqueleto de una linea (zona D). Un refactor sin
+# defecto demostrado no se hace (AC#3).
