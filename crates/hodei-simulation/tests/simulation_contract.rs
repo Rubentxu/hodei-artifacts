@@ -421,11 +421,11 @@ async fn a_decision_that_does_not_change_is_not_a_change() {
 fn the_conclusion_of_spike_008_is_written_down() {
     let source = include_str!("../src/lib.rs");
     assert!(
-        source.contains("superposicion, no copia"),
+        source.contains("overlay, not copy"),
         "the conclusion says which mechanism was chosen"
     );
     assert!(
-        source.contains("no tiene un metodo de escritura"),
+        source.contains("has no write method"),
         "and it says why the isolation is a construction"
     );
 }

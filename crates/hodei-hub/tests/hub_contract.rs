@@ -36,12 +36,12 @@ fn the_conclusion_of_spike_010_is_written_down_and_applied() {
 
     // The conclusion: native ownership gives the enforcement point.
     assert!(
-        source.contains("Compite como punto de imposicion"),
+        source.contains("competes as an enforcement point"),
         "the conclusion says where the native property wins"
     );
     // And the non-goals are explicit.
     assert!(
-        source.contains("Maven y npm no"),
+        source.contains("Maven and npm are not"),
         "and the non-goals are explicit"
     );
 
