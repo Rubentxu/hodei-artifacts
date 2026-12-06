@@ -1035,8 +1035,11 @@ async fn a_walk_cut_by_the_budget_finds_every_match_exactly_once() {
     for index in 0..corpus {
         seed_a_descriptor(&probe.inner, None, &a_big_name(index), "1.0.0").await;
     }
-    // The one row the search matches, in the middle of the corpus, with
-    // its document stored: the page that serves it reads it.
+    // The one row the search matches, at the **end** of the identity
+    // order (every `big-*` name sorts before `middle-*`), with its
+    // document stored: the page that serves it reads it. The walk reaches
+    // it on the last pages, after the budget has cut several times; a
+    // lost or a repeated match shows in the walked list.
     seed_a_descriptor(
         &probe.inner,
         Some(store.as_ref()),
@@ -1202,10 +1205,12 @@ async fn the_group_page_stops_at_the_budget_and_keeps_the_walk_coherent() {
     assert_eq!(status, StatusCode::CREATED, "the group is declared");
 
     let budget = the_walk_budget(20);
-    // The rows one request may hand: the budget of the composition, plus
-    // the windows the members pull on the way (one per member per
-    // composition batch).
-    let bound = budget + 2 * 20 * 60;
+    // The rows one request may hand: the budget of the request, plus the
+    // **small declared slack of the frontier** — the window that was
+    // walking when the budget was spent, and the rows its members held
+    // behind the cut. The refills of the members pay the same budget, so
+    // there is no extra allowance for them.
+    let bound = budget + 150;
     let mut query = "catalog=mcp-group&search=zzz-nothing&limit=20".to_string();
     let mut requests = 0;
     loop {
@@ -1231,6 +1236,97 @@ async fn the_group_page_stops_at_the_budget_and_keeps_the_walk_coherent() {
     assert!(
         requests <= (private_corpus + mirror_corpus) / budget + 6,
         "the group is amortized over {requests} requests, one budget at a time"
+    );
+}
+
+/// The **refills** of the group's member windows pay the budget of the
+/// request: without allowance there is no pull. A member flooded with rows
+/// that yield no records cannot make one request read its whole catalog,
+/// pull by pull — the pull that finds the budget spent is the last one,
+/// and the cursor names the frontier the walk stands at.
+///
+/// HSP-394 (P3): the refill loop re-armed its own allowance on every
+/// pull, so a flooded member was walked to its end in bounded chunks —
+/// the request examined its whole member catalog whatever the declared
+/// budget said.
+#[tokio::test]
+async fn the_group_refill_pays_the_budget_of_the_request() {
+    let dir = tempfile::tempdir().expect("the directory of the laboratory");
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let probe = ListingProbe::new();
+    probe
+        .inner
+        .add_repository(ACCOUNT, mcp::REGISTRY_REPOSITORY_KEY, RepositoryFormat::Raw);
+    probe
+        .inner
+        .add_repository(ACCOUNT, MIRROR_KEY, RepositoryFormat::Raw);
+    // The private member: a small servable corpus the walk composes.
+    let private_corpus = 200usize;
+    for index in 0..private_corpus {
+        seed_a_descriptor(&probe.inner, None, &a_big_name(index), "1.0.0").await;
+    }
+    // The mirror member: a flood of documents whose record is missing.
+    // Every pull examines rows and hands no record; the flood is bigger
+    // than the budget, so the pre-fix refill walked it member-whole.
+    let flood = 2_500usize;
+    for index in 0..flood {
+        seed_a_mirror_document(
+            &probe.inner,
+            None,
+            &format!("io.mirror/flood-{index:05}"),
+            "1.0.0",
+        )
+        .await;
+    }
+    let app = the_probed_app(probe.clone(), store);
+    let group_body = serde_json::json!({
+        "name": "mcp-group",
+        "format": "raw",
+        "mode": "group",
+        "settings": { "group": { "members": [mcp::REGISTRY_REPOSITORY_KEY, MIRROR_KEY] } }
+    })
+    .to_string();
+    let (status, _) = the_answer(
+        app.clone(),
+        request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            Some("alice"),
+            Some(&group_body),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "the group is declared");
+
+    let budget = the_walk_budget(20);
+    // The budget of the request, plus the small declared slack of the
+    // frontier (the window that was walking when the budget was spent).
+    let bound = budget + 150;
+    let mut query = "catalog=mcp-group&search=zzz-nothing&limit=20".to_string();
+    let mut requests = 0;
+    loop {
+        probe.mark();
+        let (status, listing) = the_private_listing(&app, &query).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the page of the group answers: {listing}"
+        );
+        requests += 1;
+        assert!(
+            probe.rows_served() <= bound,
+            "every request of the group pays its budget, refills included: the catalog handed {} rows (bound {bound})",
+            probe.rows_served()
+        );
+        let Some(cursor) = the_next_cursor(&listing) else {
+            break;
+        };
+        query = format!("catalog=mcp-group&search=zzz-nothing&limit=20&cursor={cursor}");
+        assert!(requests < 10, "the walk of the flooded group ends");
+    }
+    assert!(
+        requests <= flood / budget + 3,
+        "the flooded member is amortized over {requests} requests, one budget at a time"
     );
 }
 
