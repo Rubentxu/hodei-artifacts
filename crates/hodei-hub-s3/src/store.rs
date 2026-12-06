@@ -928,7 +928,7 @@ enum WinnerVerdict {
     Gone,
     /// The store could not settle the question: not a content verdict,
     /// and never treated as one.
-    Unverifiable(String),
+    Unverifiable(#[allow(dead_code)] String),
 }
 
 /// Whether the key is an in-progress write of this store.
@@ -2602,20 +2602,22 @@ impl S3BlobWriteSession {
     ///   `ConditionalMultipartComplete` opened this session; the complete
     ///   always travels conditioned.
     ///
-    /// The loser's policy, bounded to one repair round: the refusal is
-    /// not a failure but a race, the winner is verified (its stamp where
-    /// accredited, its bytes by stream otherwise), and
+    /// The loser's policy, bounded and blind-writing-proof: the refusal
+    /// is not a failure but a race, the winner is verified (its stamp
+    /// where accredited, its bytes by stream otherwise), and
     /// - the winner IS the content (the concurrent publisher, or the
     ///   lost ack of a retry): dedupe, our upload dies, the digest is
     ///   returned -- nothing is lost and nothing is rewritten;
     /// - the winner is NOT the content (a corrupt or foreign object):
-    ///   the corruption is repaired the one way a direct session can --
-    ///   the proved-corrupt object is deleted and the conditioned
-    ///   complete is retried once. The retry is conditioned too, so a
-    ///   healthy publisher that landed meanwhile is never overwritten:
-    ///   it refuses again and the winner is verified again;
-    /// - the winner cannot be verified (the store fails mid-check): our
-    ///   upload dies, the verdict is `Unavailable` -- bounded, honest,
+    ///   the corruption is NAMED -- `Corrupted`, with both digests -- and
+    ///   our upload dies; the object is not touched and no dedupe is
+    ///   presented. The direct route has no second write to give (a
+    ///   refused complete consumed this upload on measured backends), so
+    ///   the repair is the settled routes' work -- the `put` route's
+    ///   settle reads and repairs, the staging route's settle copies;
+    /// - the winner cannot be verified or has raced away (the store
+    ///   fails mid-check, the destination vanishes): our upload dies,
+    ///   the verdict is `Unavailable` and retryable -- bounded, honest,
     ///   never a silent overwrite.
     async fn publish_direct(&mut self, declared: &ContentDigest) -> Result<(), BlobError> {
         let upload_id = self.upload_id.clone().ok_or_else(|| {
@@ -2644,76 +2646,48 @@ impl S3BlobWriteSession {
                 found,
             });
         }
-        // The bounded loser loop: at most one repair round (the corrupt
-        // winner deleted, the conditioned complete retried), at most two
-        // completes, and every refusal is resolved by verifying the
-        // winner -- never by writing over it blind.
-        for attempt in 0..2u8 {
-            match self.complete_the_direct(&key, &upload_id).await? {
-                true => {
-                    // Published in place: the upload is consumed, there
-                    // is nothing to abort and no staging to delete.
-                    let _ = self.upload_id.take();
-                    return Ok(());
-                }
-                false => match self.the_winner_verdict(declared).await {
-                    // The concurrent publisher or the retry's lost ack:
-                    // the content is there, under the key it belongs to.
-                    WinnerVerdict::IsTheContent => {
-                        self.abort_the_upload(&key, &upload_id).await;
-                        return Ok(());
-                    }
-                    // A corrupt or foreign object holds the key. The
-                    // repair is bounded: one delete of the PROVED object
-                    // and one conditioned retry; a healthy publisher
-                    // that landed between them refuses the retry and
-                    // wins the verdict.
-                    WinnerVerdict::IsCorrupt { .. } if attempt == 0 => {
-                        let _ = self
-                            .client
-                            .delete_object()
-                            .bucket(&self.config.bucket)
-                            .key(&key)
-                            .send()
-                            .await;
-                        continue;
-                    }
-                    WinnerVerdict::IsCorrupt { found } => {
-                        self.abort_the_upload(&key, &upload_id).await;
-                        return Err(S3BlobStore::unavailable(
-                            "complete the direct upload",
-                            format!(
-                                "the destination still holds an object that is not the \
-                                 content after one bounded repair round: the key holds \
-                                 {found} where {declared} was declared; the corruption \
-                                 is named, not overwritten"
-                            ),
-                        ));
-                    }
-                    // The destination raced away between the refusal and
-                    // the check: the conditioned retry takes it -- or a
-                    // new publisher refuses it and is verified.
-                    WinnerVerdict::Gone if attempt == 0 => continue,
-                    WinnerVerdict::Gone => {
-                        self.abort_the_upload(&key, &upload_id).await;
-                        return Err(S3BlobStore::unavailable(
-                            "complete the direct upload",
-                            "the destination raced away twice under this session: \
-                             the upload is aborted and the publication is retried \
-                             by whoever owns it",
-                        ));
-                    }
-                    WinnerVerdict::Unverifiable(reason) => {
-                        self.abort_the_upload(&key, &upload_id).await;
-                        return Err(S3BlobStore::unavailable(
-                            "verify the winner of the direct complete",
-                            reason,
-                        ));
-                    }
-                },
+        // ONE conditioned complete: the publication or the race. The
+        // loser resolves the refusal by verifying the winner -- never by
+        // writing over it blind.
+        match self.complete_the_direct(&key, &upload_id).await? {
+            true => {
+                // Published in place: the upload is consumed, there is
+                // nothing to abort and no staging to delete.
+                let _ = self.upload_id.take();
+                Ok(())
             }
+            false => match self.the_winner_verdict(declared).await {
+                // The concurrent publisher or the retry's lost ack: the
+                // content is there, under the key it belongs to.
+                WinnerVerdict::IsTheContent => {
+                    self.abort_the_upload(&key, &upload_id).await;
+                    Ok(())
+                }
+                // A corrupt or foreign object holds the key. The direct
+                // route names it and does not touch it: no dedupe is
+                // presented and nothing is overwritten; the repair is
+                // the settled routes' work.
+                WinnerVerdict::IsCorrupt { found } => {
+                    self.abort_the_upload(&key, &upload_id).await;
+                    Err(BlobError::Corrupted {
+                        expected: declared.clone(),
+                        found,
+                    })
+                }
+                // The destination raced away between the refusal and the
+                // check -- or the store could not settle the question.
+                // Both are retryable verdicts, and neither is a content
+                // verdict: the upload dies, the publication is retried
+                // by whoever owns it.
+                WinnerVerdict::Gone | WinnerVerdict::Unverifiable(_) => {
+                    self.abort_the_upload(&key, &upload_id).await;
+                    Err(S3BlobStore::unavailable(
+                        "complete the direct upload",
+                        "the destination was refused, then it raced away or                          could not be verified: the upload is aborted and the                          publication is retried by whoever owns it",
+                    ))
+                }
+            },
         }
-        unreachable!("the bounded loop returns on every second-round verdict")
     }
 
     /// The conditioned complete of the direct route. `true` is the
