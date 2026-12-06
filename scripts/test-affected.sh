@@ -325,9 +325,15 @@ sanitize_key() {
 # su motivo (un cancelado no es un FAIL y nunca es un PASS), el candidato y
 # la evidencia quedan guardados (plan, results, phases, logs, informe) y se
 # propone la reevaluacion seleccionable con --only-gates.
+#
+# El estado es POR CORRIDA (namespacing con $$): dos corridas concurrentes
+# del script no comparten registros ni flag, un vigilante huerfano no puede
+# barrer el WORKERS_DIR de otra corrida, y un flag escrito por una corrida no
+# rotula la de al lado. El pid puede reciclarse: por eso el borrado al empezar
+# la ejecucion limpia SIEMPRE las rutas de esta corrida.
 BUDGET_ACTIVE=0
-WORKERS_DIR="${PLAN_DIR}/budget.workers.d"
-EXPIRED_FLAG="${PLAN_DIR}/budget.expired"
+WORKERS_DIR="${PLAN_DIR}/budget.$$.workers.d"
+EXPIRED_FLAG="${PLAN_DIR}/budget.$$.expired"
 WATCHDOG_PID=""
 
 register_worker() {
@@ -1081,6 +1087,12 @@ if [ "${BUDGET_SECONDS}" -gt 0 ]; then
     mkdir -p "${WORKERS_DIR}"
     budget_watchdog "$(( RUN_START_MS + BUDGET_SECONDS * 1000 ))" &
     WATCHDOG_PID=$!
+    # El vigilante muere con su script: en salida normal (ya lo matamos
+    # abajo), por senal (TERM/INT convierten en exit para que corra el trap
+    # de EXIT), y su estado es de esta corrida y de nadie mas.
+    trap 'trap - TERM INT; kill "${WATCHDOG_PID}" 2>/dev/null || true; rm -rf "${WORKERS_DIR}"; rm -f "${EXPIRED_FLAG}"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
     echo "  presupuesto: ${BUDGET_SECONDS} s de pared; al agotarse se paran solo los grupos propios (fencing)"
 fi
 run_compile_plan
