@@ -2431,11 +2431,23 @@ mod hsp403_joint_budget_tests {
     }
 
     /// AC#1: cancellation leaks nothing and releases nothing early: a
-    /// download waiter cancelled mid-wait leaves the pool whole, and a
-    /// lease that already held permits keeps them until IT dies.
+    /// download waiter cancelled MID-WAIT (the wait is real: two seconds
+    /// of window, held capacity, the waiter parked on the pool) leaves
+    /// the pool whole, and a lease that already held permits keeps them
+    /// until IT dies.
     #[tokio::test]
     async fn cancellation_leaks_no_permit_and_releases_nothing_early() {
-        let budget = Arc::new(the_joint_budget(1024, 2, the_joint_limits()));
+        let budget = Arc::new(UploadBudget::the_joint_budget(
+            UploadBudgetLimits {
+                max_metadata_bytes: 1024,
+                max_payload_bytes: 4096,
+                max_in_flight_bytes: 1024,
+                max_concurrent_uploads: 2,
+                acquire_timeout: Duration::from_secs(2),
+                retry_after_secs: 2,
+            },
+            the_joint_limits(),
+        ));
         let held = budget
             .acquire_download(768, Some("acme"))
             .await
