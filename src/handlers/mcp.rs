@@ -912,6 +912,21 @@ pub const THE_FAILURE_MODES: &[FailureMode] = &[
 // The records
 // ---------------------------------------------------------------------------
 
+/// The factor of the walk's budget: the rows of the catalog one listing
+/// request may examine, as a multiple of the page it serves. A filter that
+/// discards almost everything cannot make one request walk the whole
+/// catalog: the walk stops at the budget and names the cursor that follows
+/// the last row it examined, so the next request starts exactly behind it
+/// and the walk across requests neither repeats nor skips a row. The bound
+/// is **per request**: the catalog is amortized over several requests, and
+/// no single request pays for the world.
+pub(crate) const THE_WALK_FACTOR: usize = 50;
+
+/// The budget of the walk of one request, in rows examined.
+pub(crate) fn the_walk_budget(limit: usize) -> usize {
+    THE_WALK_FACTOR * limit.max(1)
+}
+
 /// A published descriptor, as the registry knows it.
 #[derive(Debug, Clone)]
 struct Record {
@@ -1415,7 +1430,18 @@ async fn the_group_page(
     // second one, and a collision that nobody can see is a choice made in
     // silence.
     let mut named: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    // The budget of the request, in rows handed into the composition: the
+    // walk stops composing when the budget is spent, and it stops **on the
+    // boundary of an identity** — never in the middle of one — so the
+    // collisions of every composed coordinate are recorded before the cut.
+    // A filter that discards everything cannot make one request compose
+    // the whole group: the walk cuts at the identity it examined last, and
+    // the cursor keeps the rest reachable, request by request.
+    let budget = the_walk_budget(query.limit);
+    let mut examined = 0usize;
+    let mut last_identity: Option<(String, String)> = None;
     let mut follows = false;
+    let mut budget_cut = false;
     'walk: loop {
         // The members whose window ran out ask for the window that
         // follows, while they may hold more.
@@ -1453,6 +1479,7 @@ async fn the_group_page(
                 }
                 let record = member.window.records.remove(0);
                 member.window.after = Some(identity.clone());
+                examined += 1;
                 match &served {
                     None => served = Some(record),
                     Some(first) => {
@@ -1480,13 +1507,25 @@ async fn the_group_page(
             }
         }
         let record = served.expect("the identity came from the front of a member");
+        last_identity = Some(identity.clone());
         if the_group_record_matches(state, context, group, &record, query, &mut latest).await? {
             page.push(record);
         }
+        let rows_behind = members
+            .iter()
+            .any(|member| !member.window.records.is_empty() || !member.exhausted);
         if page.len() == query.limit {
-            follows = members
-                .iter()
-                .any(|member| !member.window.records.is_empty() || !member.exhausted);
+            follows = rows_behind;
+            break 'walk;
+        }
+        // The budget is spent before the page is full: the walk cuts on
+        // the boundary of the identity it composed last. The cursor it
+        // names is that identity, so the next request starts strictly
+        // behind it, and every coordinate the cut leaves behind was
+        // composed whole — served or discarded, with its collisions.
+        if examined >= budget {
+            follows = rows_behind;
+            budget_cut = rows_behind;
             break 'walk;
         }
     }
@@ -1505,6 +1544,14 @@ async fn the_group_page(
     let next = if follows && page.len() == query.limit {
         page.last()
             .map(|record| mcp::Cursor::of(&record.name, &record.version))
+    } else if budget_cut {
+        // The page is not full and the budget is spent: the cursor is the
+        // identity of the last coordinate the walk composed, served or
+        // not. The page that follows it starts strictly behind that
+        // identity, in the same order, whatever was written in between.
+        last_identity
+            .as_ref()
+            .map(|(name, version)| mcp::Cursor::of(name, version))
     } else {
         None
     };
@@ -1682,6 +1729,9 @@ struct TheWindow<T> {
     after: Option<(String, String)>,
     /// Whether the catalog may hold more rows behind this window.
     more: bool,
+    /// The rows of the catalog this window examined, whatever it served:
+    /// the number the budget of the request is spent with.
+    examined: usize,
 }
 
 /// The window of the private registry: the descriptors that follow an
@@ -1716,6 +1766,11 @@ async fn the_private_window(
     let mut records: Vec<Record> = Vec::new();
     let mut after = after;
     let mut more = false;
+    // The allowance of one window: the rows of the catalog the window may
+    // examine before it hands what it has. A prefix flooded with rows that
+    // are not descriptors cannot make one window read the whole prefix.
+    let allowance = the_walk_budget(take);
+    let mut examined = 0usize;
     while records.len() < take {
         let page = reader
             .assets_page(
@@ -1730,6 +1785,7 @@ async fn the_private_window(
             .await
             .map_err(|error| the_catalog_error(&error))?;
         let handed = page.items.len();
+        examined += handed;
         more = page.more;
         for asset in page.items {
             after = Some((
@@ -1743,7 +1799,7 @@ async fn the_private_window(
                 }
             }
         }
-        if handed == 0 || !more || records.len() == take {
+        if handed == 0 || !more || records.len() == take || examined >= allowance {
             break;
         }
     }
@@ -1751,6 +1807,7 @@ async fn the_private_window(
         records,
         after,
         more,
+        examined,
     })
 }
 
@@ -1954,10 +2011,19 @@ async fn the_page_of_records(
         .cursor
         .as_ref()
         .map(|cursor| (cursor.name.clone(), cursor.version.clone()));
-    let mut follows = false;
+    // The budget of the request, in rows of the catalog: the windows the
+    // walk pulls examine rows, and the walk stops asking when the budget
+    // is spent — at a window boundary, where the cursor is the frontier
+    // the window names. A filter that discards everything cuts the walk
+    // before the whole catalog, and the cursor keeps the rest of it
+    // reachable, request by request.
+    let budget = the_walk_budget(query.limit);
+    let mut examined = 0usize;
+    let mut next: Option<mcp::Cursor> = None;
     loop {
         let window =
             the_private_window(state, context, repository, after.clone(), query.limit).await?;
+        examined += window.examined;
         let mut consumed = 0usize;
         for record in &window.records {
             consumed += 1;
@@ -1969,14 +2035,36 @@ async fn the_page_of_records(
             }
         }
         if consumed < window.records.len() {
-            follows = true;
+            // The page filled before the window was consumed: the rows the
+            // window still holds are the ones behind the page.
+            next = records
+                .last()
+                .map(|record| mcp::Cursor::of(&record.name, &record.version));
+            break;
+        }
+        if records.len() == query.limit {
+            if window.more {
+                next = records
+                    .last()
+                    .map(|record| mcp::Cursor::of(&record.name, &record.version));
+            }
+            break;
+        }
+        // The budget is spent before the page is full: the walk cuts, and
+        // the cursor it names is the frontier the window leaves — the
+        // identity of the last row it examined, served or not. The page
+        // that follows it starts strictly behind that identity, so the
+        // walk across requests neither repeats nor skips a row. A walk
+        // that spent the budget exactly at the end of the catalog names
+        // no continuation: there is nothing behind to reach.
+        if examined >= budget && window.more {
+            next = window
+                .after
+                .as_ref()
+                .map(|(name, version)| mcp::Cursor::of(name, version));
             break;
         }
         after = window.after.clone();
-        if records.len() == query.limit && window.more {
-            follows = true;
-            break;
-        }
         if !window.more {
             break;
         }
@@ -1993,13 +2081,6 @@ async fn the_page_of_records(
     {
         latest.of_private(state, context, repository, &name).await?;
     }
-    let next = if follows && records.len() == query.limit {
-        records
-            .last()
-            .map(|record| mcp::Cursor::of(&record.name, &record.version))
-    } else {
-        None
-    };
     Ok((records, next, latest.the_map()))
 }
 

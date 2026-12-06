@@ -947,12 +947,19 @@ pub async fn list_servers(
     the_permission(&state, &context, &repository)?;
     // The page: the servable records that follow the identity, one window
     // of the catalog at a time. The catalog is asked for what the page is
-    // missing, never for the whole mirror.
+    // missing, never for the whole mirror — and the request pays a
+    // **budget of examined rows**: a mirror flooded with rows that are not
+    // servable cannot make one request read the whole mirror. When the
+    // budget is spent before the page is full, the walk cuts at the
+    // frontier the window names and the cursor keeps the rest reachable,
+    // request by request.
     let now = state.identity.now();
+    let budget = crate::handlers::mcp::the_walk_budget(limit);
+    let mut examined = 0usize;
     let mut servers = Vec::new();
     let mut last_served: Option<(String, String)> = None;
+    let mut continuation: Option<(String, String)> = None;
     let mut after = after;
-    let mut follows = false;
     loop {
         let window = the_window(
             &state,
@@ -962,6 +969,7 @@ pub async fn list_servers(
             limit - servers.len(),
         )
         .await?;
+        examined += window.examined;
         let mut consumed = 0usize;
         for record in &window.records {
             consumed += 1;
@@ -972,23 +980,31 @@ pub async fn list_servers(
             }
         }
         if consumed < window.records.len() {
-            follows = true;
+            continuation = last_served.clone();
+            break;
+        }
+        if servers.len() == limit {
+            if window.more {
+                continuation = last_served.clone();
+            }
+            break;
+        }
+        // The budget is spent before the page is full: the walk cuts, and
+        // the cursor it names is the frontier the window leaves — the
+        // identity of the last row it examined, served or not. The page
+        // that follows it starts strictly behind that identity, so the
+        // walk across requests neither repeats nor skips a row.
+        if examined >= budget && window.more {
+            continuation = window.after.clone();
             break;
         }
         after = window.after.clone();
-        if servers.len() == limit && window.more {
-            follows = true;
-            break;
-        }
         if !window.more {
             break;
         }
     }
     let mut metadata = json!({ "count": servers.len() });
-    if follows
-        && servers.len() == limit
-        && let Some((name, version)) = last_served
-    {
+    if let Some((name, version)) = continuation {
         metadata["nextCursor"] = Value::String(mcp::Cursor::of(&name, &version).as_str());
     }
     Ok(Json(json!({
@@ -1229,6 +1245,9 @@ pub(crate) struct TheMirrorWindow {
     pub after: Option<(String, String)>,
     /// Whether the catalog may hold more rows behind this window.
     pub more: bool,
+    /// The rows of the catalog this window examined, whatever it served:
+    /// the number the budget of the request is spent with.
+    pub examined: usize,
 }
 
 /// The walk of the mirror is over the **documents** of the manufacturer,
@@ -1258,6 +1277,11 @@ pub(crate) async fn the_window(
     let mut records: Vec<MirrorRecord> = Vec::new();
     let mut after = after;
     let mut more = false;
+    // The allowance of one window: the rows of the catalog the window may
+    // examine before it hands what it has. A mirror flooded with rows that
+    // are not servable cannot make one window read the whole mirror.
+    let allowance = crate::handlers::mcp::the_walk_budget(take);
+    let mut examined = 0usize;
     while records.len() < take {
         let page = reader
             .assets_page(
@@ -1272,6 +1296,7 @@ pub(crate) async fn the_window(
             .await
             .map_err(|error| the_catalog_error(&error))?;
         let handed = page.items.len();
+        examined += handed;
         more = page.more;
         for asset in page.items {
             after = Some((
@@ -1307,7 +1332,7 @@ pub(crate) async fn the_window(
                 break;
             }
         }
-        if handed == 0 || !more || records.len() == take {
+        if handed == 0 || !more || records.len() == take || examined >= allowance {
             break;
         }
     }
@@ -1315,6 +1340,7 @@ pub(crate) async fn the_window(
         records,
         after,
         more,
+        examined,
     })
 }
 

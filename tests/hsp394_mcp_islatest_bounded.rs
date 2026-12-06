@@ -16,14 +16,34 @@
 mod support;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use async_trait::async_trait;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use cedar_policy::Entities;
+use hodei_artifacts_api::authorization::AuthorizerPort;
+use hodei_authz::cedar::CedarAuthorizer;
+use hodei_authz::hrn_mapper::HrnCedarMapper;
+use hodei_authz::{
+    AccountId, AuthenticationError, Credentials, PrincipalAuthenticator, PrincipalClaims,
+    PrincipalId,
+};
 use hodei_catalog::mcp;
-use hodei_catalog::{CatalogWriter, PackageCoordinates, Publication, RepositoryFormat};
-use hodei_hub::blob::BlobStore;
+use hodei_catalog::mcp::mirror::MIRROR_REPOSITORY_KEY as MIRROR_KEY;
+use hodei_catalog::{
+    AssetDeletion, AssetRecord, BlobReference, CatalogError, CatalogPage, CatalogReader,
+    CatalogSearch, CatalogWriter, MutableTag, PackageCoordinates, PackageVersion, Publication,
+    PublishOutcome, ReferrerRecord, RepositoryConfig, RepositoryFormat,
+};
+use hodei_evidence::domain::content::ContentDigest;
+use hodei_hub::blob::{BlobStore, FileBlobStore};
+use hodei_policies::build_schema::error::BuildSchemaError;
+use hodei_policies::build_schema::ports::SchemaStoragePort;
 use serde_json::Value;
-use support::mcp_mirror_lab::{ACCOUNT, MemoryCatalog, cedar, request, the_app_with_option};
+use support::mcp_mirror_lab::{
+    ACCOUNT, MemoryCatalog, PUBLIC_BASE_URL, cedar, request, the_app_with_option,
+};
 use tower::ServiceExt;
 
 /// The key of the metadata of the contract, where `isLatest` lives.
@@ -226,5 +246,969 @@ async fn the_latest_filter_and_the_versions_endpoint_keep_their_dialect() {
             ("acme/alpha@1.0.0".to_string(), false),
         ],
         "the endpoint of versions keeps its own mark: {versions}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The bounded walk: the budget of one request, and the cursor that keeps
+// the rest reachable
+// ---------------------------------------------------------------------------
+
+use hodei_catalog::mcp as catalog_mcp;
+
+/// The factor the walk's budget is declared with: the rows one request may
+/// examine, as a multiple of the page it serves. It is the number the
+/// assertions of this suite hold the handler to; the production constant
+/// lives in the handler (`THE_WALK_FACTOR`), and a change to one is a
+/// change to the other.
+const THE_WALK_FACTOR: usize = 50;
+
+/// The budget of the walk of one request, in rows examined.
+fn the_walk_budget(limit: usize) -> usize {
+    THE_WALK_FACTOR * limit.max(1)
+}
+
+/// A catalog that counts the rows of the listing reads it serves.
+///
+/// The count is the number the assertions hold the handler to: "one
+/// request examined at most its budget" is a number and not a hope. The
+/// bound of every case is written next to its assertion, with the slack of
+/// its window frictions.
+struct ListingProbe {
+    /// The catalog of the laboratory, as the other suites know it.
+    inner: Arc<MemoryCatalog>,
+    /// The rows handed out by the listing reads, since the last mark.
+    rows_served: AtomicUsize,
+}
+
+impl ListingProbe {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: Arc::new(MemoryCatalog::default()),
+            rows_served: AtomicUsize::new(0),
+        })
+    }
+
+    /// Marks the counter, before a request.
+    fn mark(&self) {
+        self.rows_served.store(0, Ordering::SeqCst);
+    }
+
+    /// The rows the catalog handed to the handler since the mark.
+    fn rows_served(&self) -> usize {
+        self.rows_served.load(Ordering::SeqCst)
+    }
+
+    /// The count of a listing read, recorded.
+    fn count(&self, rows: usize) {
+        self.rows_served.fetch_add(rows, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl CatalogReader for ListingProbe {
+    async fn repository(
+        &self,
+        principal_account: &str,
+        repo_key: &str,
+    ) -> Result<hodei_catalog::RepositoryDescriptor, CatalogError> {
+        self.inner.repository(principal_account, repo_key).await
+    }
+
+    async fn assets_under(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        prefix: &str,
+    ) -> Result<Vec<AssetRecord>, CatalogError> {
+        let assets = self
+            .inner
+            .assets_under(principal_account, repository, prefix)
+            .await?;
+        self.count(assets.len());
+        Ok(assets)
+    }
+
+    async fn assets_page(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        prefix: &str,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<CatalogPage, CatalogError> {
+        let page = self
+            .inner
+            .assets_page(principal_account, repository, prefix, after, limit)
+            .await?;
+        self.count(page.items.len());
+        Ok(page)
+    }
+
+    async fn assets_of_package(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        prefix: &str,
+        package_name: &str,
+    ) -> Result<Vec<AssetRecord>, CatalogError> {
+        let assets = self
+            .inner
+            .assets_of_package(principal_account, repository, prefix, package_name)
+            .await?;
+        self.count(assets.len());
+        Ok(assets)
+    }
+
+    async fn asset(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        asset_path: &str,
+    ) -> Result<AssetRecord, CatalogError> {
+        self.inner
+            .asset(principal_account, repository, asset_path)
+            .await
+    }
+
+    async fn version(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        coordinates: &PackageCoordinates,
+    ) -> Result<PackageVersion, CatalogError> {
+        self.inner
+            .version(principal_account, repository, coordinates)
+            .await
+    }
+
+    async fn tag(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        tag_name: &str,
+    ) -> Result<MutableTag, CatalogError> {
+        self.inner
+            .tag(principal_account, repository, tag_name)
+            .await
+    }
+
+    async fn reference(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        asset_path: &str,
+    ) -> Result<BlobReference, CatalogError> {
+        self.inner
+            .reference(principal_account, repository, asset_path)
+            .await
+    }
+
+    async fn tags(
+        &self,
+        principal_account: &str,
+        repository: &str,
+    ) -> Result<Vec<MutableTag>, CatalogError> {
+        self.inner.tags(principal_account, repository).await
+    }
+
+    async fn referrers(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        subject: &ContentDigest,
+    ) -> Result<Vec<ReferrerRecord>, CatalogError> {
+        self.inner
+            .referrers(principal_account, repository, subject)
+            .await
+    }
+}
+
+#[async_trait]
+impl CatalogWriter for ListingProbe {
+    async fn create_repository(
+        &self,
+        principal_account: &str,
+        descriptor: hodei_catalog::RepositoryDescriptor,
+    ) -> Result<hodei_catalog::RepositoryDescriptor, CatalogError> {
+        self.inner
+            .create_repository(principal_account, descriptor)
+            .await
+    }
+
+    async fn update_config(
+        &self,
+        principal_account: &str,
+        repo_key: &str,
+        config: RepositoryConfig,
+    ) -> Result<hodei_catalog::RepositoryDescriptor, CatalogError> {
+        self.inner
+            .update_config(principal_account, repo_key, config)
+            .await
+    }
+
+    async fn publish(
+        &self,
+        principal_account: &str,
+        publication: Publication,
+    ) -> Result<PublishOutcome, CatalogError> {
+        self.inner.publish(principal_account, publication).await
+    }
+
+    async fn move_tag(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        tag_name: &str,
+        coordinates: PackageCoordinates,
+    ) -> Result<MutableTag, CatalogError> {
+        self.inner
+            .move_tag(principal_account, repository, tag_name, coordinates)
+            .await
+    }
+
+    async fn move_asset(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        asset_path: &str,
+        coordinates: PackageCoordinates,
+    ) -> Result<AssetRecord, CatalogError> {
+        self.inner
+            .move_asset(principal_account, repository, asset_path, coordinates)
+            .await
+    }
+
+    async fn delete_asset(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        asset_path: &str,
+        actor: &str,
+        correlation_id: &str,
+    ) -> Result<AssetDeletion, CatalogError> {
+        self.inner
+            .delete_asset(
+                principal_account,
+                repository,
+                asset_path,
+                actor,
+                correlation_id,
+            )
+            .await
+    }
+}
+
+#[async_trait]
+impl CatalogSearch for ListingProbe {
+    async fn repositories(
+        &self,
+        principal_account: &str,
+    ) -> Result<Vec<hodei_catalog::RepositoryDescriptor>, CatalogError> {
+        self.inner.repositories(principal_account).await
+    }
+
+    async fn search(
+        &self,
+        principal_account: &str,
+        repositories: &[hodei_catalog::RepositoryDescriptor],
+        query: &hodei_catalog::SearchQuery,
+    ) -> Result<hodei_catalog::SearchPage, CatalogError> {
+        self.inner
+            .search(principal_account, repositories, query)
+            .await
+    }
+}
+
+/// Alice reaches the administrative surface and reads every repository of
+/// her account.
+fn cedar_of_the_probe() -> Arc<dyn AuthorizerPort> {
+    Arc::new(hodei_artifacts_api::authorization::SharedAuthorizer::new(
+        Arc::new(
+            CedarAuthorizer::from_policies_unchecked(
+                r#"permit(
+                principal == Iam::User::"hrn:hodei:iam::acme:User/alice",
+                action in [Admin::Action::"AccessAdminApi", Artifacts::Action::"CreateRepository", Artifacts::Action::"DownloadAsset"],
+                resource
+            );"#,
+                Entities::empty(),
+                Arc::new(HrnCedarMapper),
+            )
+            .expect("the authorizer of the laboratory"),
+        ),
+    ))
+}
+
+#[derive(Clone)]
+struct StubSchemaStorage;
+
+#[async_trait]
+impl SchemaStoragePort for StubSchemaStorage {
+    async fn save_schema(
+        &self,
+        _schema_json: String,
+        _version: Option<String>,
+    ) -> Result<String, BuildSchemaError> {
+        Ok("stub".to_string())
+    }
+
+    async fn get_latest_schema(&self) -> Result<Option<String>, BuildSchemaError> {
+        Ok(None)
+    }
+
+    async fn get_schema_by_version(
+        &self,
+        _schema_id: &str,
+    ) -> Result<Option<String>, BuildSchemaError> {
+        Ok(None)
+    }
+
+    async fn delete_schema(&self, _schema_id: &str) -> Result<bool, BuildSchemaError> {
+        Ok(false)
+    }
+
+    async fn list_schema_versions(&self) -> Result<Vec<String>, BuildSchemaError> {
+        Ok(vec![])
+    }
+}
+
+/// The policy adapter the composition does not use in this suite.
+struct StubPolicyAdapter;
+
+#[async_trait]
+impl hodei_iam::features::create_policy::ports::CreatePolicyPort for StubPolicyAdapter {
+    async fn create(
+        &self,
+        _command: hodei_iam::features::create_policy::dto::CreatePolicyCommand,
+    ) -> Result<
+        hodei_iam::features::create_policy::dto::CreatedPolicy,
+        hodei_iam::features::create_policy::error::CreatePolicyError,
+    > {
+        Err(
+            hodei_iam::features::create_policy::error::CreatePolicyError::StorageError(
+                "stub".into(),
+            ),
+        )
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::get_policy::ports::PolicyReader for StubPolicyAdapter {
+    async fn get_by_hrn(
+        &self,
+        _hrn: &kernel::Hrn,
+    ) -> Result<
+        hodei_iam::features::get_policy::dto::PolicyView,
+        hodei_iam::features::get_policy::error::GetPolicyError,
+    > {
+        Err(hodei_iam::features::get_policy::error::GetPolicyError::PolicyNotFound("stub".into()))
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::list_policies::ports::PolicyLister for StubPolicyAdapter {
+    async fn list(
+        &self,
+        _query: hodei_iam::features::list_policies::dto::ListPoliciesQuery,
+    ) -> Result<
+        hodei_iam::features::list_policies::dto::ListPoliciesResponse,
+        hodei_iam::features::list_policies::error::ListPoliciesError,
+    > {
+        Ok(
+            hodei_iam::features::list_policies::dto::ListPoliciesResponse {
+                policies: vec![],
+                total_count: 0,
+                has_next_page: false,
+                has_previous_page: false,
+            },
+        )
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::update_policy::ports::UpdatePolicyPort for StubPolicyAdapter {
+    async fn update(
+        &self,
+        _command: hodei_iam::features::update_policy::dto::UpdatePolicyCommand,
+    ) -> Result<
+        hodei_iam::features::update_policy::dto::PolicyView,
+        hodei_iam::features::update_policy::error::UpdatePolicyError,
+    > {
+        Err(
+            hodei_iam::features::update_policy::error::UpdatePolicyError::PolicyNotFound(
+                "stub".into(),
+            ),
+        )
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::delete_policy::ports::DeletePolicyPort for StubPolicyAdapter {
+    async fn delete(
+        &self,
+        _policy_id: &str,
+    ) -> Result<(), hodei_iam::features::delete_policy::error::DeletePolicyError> {
+        Err(
+            hodei_iam::features::delete_policy::error::DeletePolicyError::PolicyNotFound(
+                "stub".into(),
+            ),
+        )
+    }
+}
+
+#[async_trait]
+impl hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderPort for StubPolicyAdapter {
+    async fn get_effective_policies(
+        &self,
+        _principal_hrn: &kernel::Hrn,
+    ) -> Result<
+        kernel::domain::policy::HodeiPolicySet,
+        hodei_iam::features::evaluate_iam_policies::ports::PolicyFinderError,
+    > {
+        Ok(kernel::domain::policy::HodeiPolicySet::new(Vec::new()))
+    }
+}
+
+/// Alice, the one principal of the laboratory.
+struct TestAuthenticator;
+
+#[async_trait]
+impl PrincipalAuthenticator for TestAuthenticator {
+    async fn authenticate(
+        &self,
+        credentials: &Credentials,
+    ) -> Result<PrincipalClaims, AuthenticationError> {
+        let Credentials::Bearer(token) = credentials else {
+            return Err(AuthenticationError::InvalidCredentials);
+        };
+        if token != "alice" {
+            return Err(AuthenticationError::InvalidCredentials);
+        }
+        Ok(PrincipalClaims::new(
+            PrincipalId::new(format!("hrn:hodei:iam::{ACCOUNT}:User/alice")).unwrap(),
+            AccountId::new(ACCOUNT).unwrap(),
+        ))
+    }
+}
+
+/// The application of the laboratory with the probe as the catalog.
+fn the_probed_app(probe: Arc<ListingProbe>, store: Arc<FileBlobStore>) -> axum::Router {
+    let root = hodei_artifacts_api::composition_root::CompositionRoot::production(
+        Arc::new(StubSchemaStorage),
+        Arc::new(StubPolicyAdapter),
+    );
+    let state =
+        hodei_artifacts_api::app_state::AppState::from_composition_root("test".to_string(), root)
+            .with_authorization(cedar_of_the_probe())
+            .with_authenticator(Arc::new(TestAuthenticator))
+            .with_catalog(probe.clone(), probe.clone())
+            .with_catalog_search(probe)
+            .with_content_store(store)
+            .with_public_url(
+                hodei_artifacts_api::public_url::PublicUrl::of(Some(PUBLIC_BASE_URL), &[])
+                    .expect("the public address of the laboratory"),
+            );
+    let mut config = hodei_artifacts_api::AppConfig::default();
+    config.security.admin_api_enabled = true;
+    config.security.raw_api_enabled = true;
+    config.public_url.public_base_url = Some(PUBLIC_BASE_URL.to_string());
+    hodei_artifacts_api::router::build_router(state, &config)
+}
+
+/// The name of the i-th server of a big corpus: three digits, so the text
+/// order and the number order are the same order.
+fn a_big_name(index: usize) -> String {
+    format!("acme/big-{index:05}")
+}
+
+/// Publishes one descriptor of the private registry, straight into the
+/// catalog. The document is stored when `stored` says so: the seeds the
+/// walk never serves carry a digest without bytes.
+async fn seed_a_descriptor(
+    catalog: &MemoryCatalog,
+    store: Option<&FileBlobStore>,
+    name: &str,
+    version: &str,
+) {
+    let parsed = mcp::ServerName::parse(name).expect("the name of the seed");
+    let document = serde_json::json!({
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+        "name": name,
+        "description": format!("the server {name} of the seed"),
+        "version": version,
+    });
+    let bytes = serde_json::to_vec(&document).expect("the document is written");
+    let digest = match store {
+        Some(store) => store.put(&bytes).await.expect("the document is stored"),
+        None => ContentDigest::sha256(format!("hsp394-not-stored:{name}@{version}")),
+    };
+    catalog
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: mcp::REGISTRY_REPOSITORY_KEY.to_string(),
+                asset_path: mcp::asset_path(parsed.namespace(), parsed.name(), version),
+                coordinates: PackageCoordinates {
+                    package_name: name.to_string(),
+                    package_version: version.to_string(),
+                },
+                digest,
+                size_bytes: bytes.len() as u64,
+                tags: Vec::new(),
+                actor: "the laboratory".to_string(),
+                correlation_id: String::new(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("the descriptor is seeded");
+}
+
+/// Publishes the document of the manufacturer of a mirrored descriptor.
+/// The bytes are stored when the store is given: a document whose record is
+/// missing is the flood the budget exists for, and its bytes are never
+/// read.
+async fn seed_a_mirror_document(
+    catalog: &MemoryCatalog,
+    store: Option<&FileBlobStore>,
+    name: &str,
+    version: &str,
+) -> ContentDigest {
+    let parsed = mcp::ServerName::parse(name).expect("the name of the seed");
+    let document = serde_json::json!({
+        "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+        "name": name,
+        "description": format!("the mirrored server {name} of the seed"),
+        "version": version,
+    });
+    let bytes = serde_json::to_vec(&document).expect("the document is written");
+    let digest = match store {
+        Some(store) => store.put(&bytes).await.expect("the document is stored"),
+        None => ContentDigest::sha256(format!("hsp394-unstored-document:{}@{}", name, version)),
+    };
+    catalog
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: MIRROR_KEY.to_string(),
+                asset_path: catalog_mcp::mirror::document_path(
+                    parsed.namespace(),
+                    parsed.name(),
+                    version,
+                ),
+                coordinates: PackageCoordinates {
+                    package_name: name.to_string(),
+                    package_version: version.to_string(),
+                },
+                digest: digest.clone(),
+                size_bytes: bytes.len() as u64,
+                tags: Vec::new(),
+                actor: "the laboratory".to_string(),
+                correlation_id: String::new(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("the mirror document is seeded");
+    digest
+}
+
+/// Publishes one record of the mirror, straight into the catalog: approved,
+/// active and fresh, the state of a record the listing serves.
+async fn seed_a_mirror_record(
+    catalog: &MemoryCatalog,
+    store: &FileBlobStore,
+    name: &str,
+    version: &str,
+    document_digest: ContentDigest,
+) {
+    use catalog_mcp::mirror::{Approval, MirrorRecord, Provenance, UpstreamStatus};
+    let parsed = mcp::ServerName::parse(name).expect("the name of the seed");
+    let moment = chrono::TimeZone::with_ymd_and_hms(&chrono::Utc, 2026, 12, 1, 12, 0, 0).unwrap();
+    let record = MirrorRecord {
+        name: name.to_string(),
+        version: version.to_string(),
+        provenance: Provenance {
+            upstream_id: "official".to_string(),
+            upstream_base: "https://registry.modelcontextprotocol.io/".to_string(),
+            status: UpstreamStatus::Active,
+            status_message: None,
+            published_at: Some(moment),
+            is_latest: true,
+            upstream_updated_at: Some(moment),
+            retrieved_at: moment,
+            document_digest: document_digest.value.clone(),
+        },
+        approval: Approval::Approved {
+            by: "alice".to_string(),
+            at: moment,
+        },
+        packages: Vec::new(),
+        valid_until: None,
+    };
+    let bytes = serde_json::to_vec(&record).expect("the record is written");
+    let digest = store.put(&bytes).await.expect("the record is stored");
+    catalog
+        .publish(
+            ACCOUNT,
+            Publication {
+                repository: MIRROR_KEY.to_string(),
+                asset_path: catalog_mcp::mirror::record_path(
+                    parsed.namespace(),
+                    parsed.name(),
+                    version,
+                ),
+                coordinates: PackageCoordinates {
+                    package_name: format!("{name}#record"),
+                    package_version: digest.value.clone(),
+                },
+                digest,
+                size_bytes: bytes.len() as u64,
+                tags: Vec::new(),
+                actor: "the laboratory".to_string(),
+                correlation_id: String::new(),
+                overwrite: false,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("the mirror record is seeded");
+}
+
+/// The cursor the metadata names, if it names one.
+fn the_next_cursor(listing: &Value) -> Option<String> {
+    listing["metadata"]["nextCursor"]
+        .as_str()
+        .map(str::to_string)
+}
+
+/// The names of the servers of a listing, in the order they came.
+fn the_names(listing: &Value) -> Vec<String> {
+    listing["servers"]
+        .as_array()
+        .expect("the listing carries the servers")
+        .iter()
+        .map(|item| {
+            item["server"]["name"]
+                .as_str()
+                .expect("the name of the server")
+                .to_string()
+        })
+        .collect()
+}
+
+/// The names of the records of a mirror listing, in the order they came.
+fn the_mirror_names(listing: &Value) -> Vec<String> {
+    listing["servers"]
+        .as_array()
+        .expect("the listing carries the records")
+        .iter()
+        .map(|item| {
+            item["name"]
+                .as_str()
+                .expect("the name of the record")
+                .to_string()
+        })
+        .collect()
+}
+
+/// A search that matches nothing stops at the budget of the request: the
+/// catalog hands the handler a bounded number of rows — not the whole
+/// corpus — and the answer names the cursor that follows the last row the
+/// walk examined, so the rest of the catalog stays reachable, request by
+/// request.
+///
+/// HSP-394 (F04): the walk examined every row of the catalog to answer an
+/// empty page, and the answer named no continuation for it.
+#[tokio::test]
+async fn a_search_that_matches_nothing_stops_at_the_budget_and_names_the_frontier() {
+    let dir = tempfile::tempdir().expect("the directory of the laboratory");
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let probe = ListingProbe::new();
+    probe
+        .inner
+        .add_repository(ACCOUNT, mcp::REGISTRY_REPOSITORY_KEY, RepositoryFormat::Raw);
+    let corpus = 2_000usize;
+    for index in 0..corpus {
+        seed_a_descriptor(&probe.inner, None, &a_big_name(index), "1.0.0").await;
+    }
+    let app = the_probed_app(probe.clone(), store);
+
+    let budget = the_walk_budget(20);
+    // The first request: an empty page, the frontier named, and a bounded
+    // number of rows examined. The slack is the friction of the windows
+    // (the rows of the boundary a window may hold when the budget lands
+    // inside it).
+    probe.mark();
+    let (status, listing) = the_private_listing(&app, "search=zzz-nothing&limit=20").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the empty search answers: {listing}"
+    );
+    assert!(
+        the_names(&listing).is_empty(),
+        "the search matches nothing: {listing}"
+    );
+    assert_eq!(
+        listing["metadata"]["count"], 0,
+        "the page is empty: {listing}"
+    );
+    let cursor = the_next_cursor(&listing)
+        .expect("the budget cut the walk before the catalog ended: the frontier is named");
+    let bound = budget + 200;
+    assert!(
+        probe.rows_served() <= bound,
+        "one request examines its budget, not the corpus: the catalog handed {} rows (bound {bound})",
+        probe.rows_served()
+    );
+
+    // The walk follows the frontier and ends: the cursor is coherent, so
+    // every request advances and the whole catalog is amortized over a
+    // handful of requests.
+    let mut requests = 1;
+    let mut query = format!("search=zzz-nothing&limit=20&cursor={cursor}");
+    loop {
+        probe.mark();
+        let (status, following) = the_private_listing(&app, &query).await;
+        assert_eq!(status, StatusCode::OK, "the page answers: {following}");
+        requests += 1;
+        assert!(
+            probe.rows_served() <= bound,
+            "every request examines its budget: the catalog handed {} rows (bound {bound})",
+            probe.rows_served()
+        );
+        let Some(cursor) = the_next_cursor(&following) else {
+            break;
+        };
+        query = format!("search=zzz-nothing&limit=20&cursor={cursor}");
+        assert!(
+            requests < 10,
+            "the walk of {corpus} rows ends within the budget per request"
+        );
+    }
+    assert!(
+        requests <= corpus / budget + 4,
+        "the catalog is amortized over {requests} requests, one budget at a time"
+    );
+}
+
+/// A walk cut by the budget finds every row that matches exactly once: the
+/// cursor names the identity of the last row examined, so the page that
+/// follows it starts strictly behind it and no row is repeated or skipped,
+/// whatever the cut landed on.
+#[tokio::test]
+async fn a_walk_cut_by_the_budget_finds_every_match_exactly_once() {
+    let dir = tempfile::tempdir().expect("the directory of the laboratory");
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let probe = ListingProbe::new();
+    probe
+        .inner
+        .add_repository(ACCOUNT, mcp::REGISTRY_REPOSITORY_KEY, RepositoryFormat::Raw);
+    let corpus = 2_000usize;
+    for index in 0..corpus {
+        seed_a_descriptor(&probe.inner, None, &a_big_name(index), "1.0.0").await;
+    }
+    // The one row the search matches, in the middle of the corpus, with
+    // its document stored: the page that serves it reads it.
+    seed_a_descriptor(
+        &probe.inner,
+        Some(store.as_ref()),
+        "acme/middle-01000",
+        "1.0.0",
+    )
+    .await;
+    let app = the_probed_app(probe.clone(), store);
+
+    let budget = the_walk_budget(20);
+    let bound = budget + 200;
+    let mut walked: Vec<String> = Vec::new();
+    let mut query = "search=middle-01000&limit=20".to_string();
+    let mut requests = 0;
+    loop {
+        probe.mark();
+        let (status, listing) = the_private_listing(&app, &query).await;
+        assert_eq!(status, StatusCode::OK, "the page answers: {listing}");
+        requests += 1;
+        assert!(
+            probe.rows_served() <= bound,
+            "every request examines its budget: the catalog handed {} rows (bound {bound})",
+            probe.rows_served()
+        );
+        walked.extend(the_names(&listing));
+        let Some(cursor) = the_next_cursor(&listing) else {
+            break;
+        };
+        query = format!("search=middle-01000&limit=20&cursor={cursor}");
+        assert!(requests < 12, "the walk of {corpus} rows ends");
+    }
+    assert_eq!(
+        walked,
+        vec!["acme/middle-01000".to_string()],
+        "the matched row comes exactly once, wherever the budget cut: {walked:?}"
+    );
+    assert!(
+        requests <= corpus / budget + 4,
+        "the walk ended in {requests} requests"
+    );
+}
+
+/// The listing of the mirror stops at the budget of the request: a mirror
+/// flooded with documents whose record is missing cannot make one request
+/// read the whole mirror, and the cursor it names keeps the rest reachable.
+///
+/// HSP-394 (F04): one window walked the whole mirror when the rows behind
+/// it were not servable, whatever the page asked for.
+#[tokio::test]
+async fn the_mirror_listing_stops_at_the_budget_and_names_the_frontier() {
+    let dir = tempfile::tempdir().expect("the directory of the laboratory");
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let probe = ListingProbe::new();
+    probe
+        .inner
+        .add_repository(ACCOUNT, MIRROR_KEY, RepositoryFormat::Raw);
+    // The flood: documents of the manufacturer whose record is missing.
+    // The walk examines them and leaves them behind; the budget exists so
+    // that the examination of one request is bounded.
+    let flood = 1_500usize;
+    for index in 0..flood {
+        seed_a_mirror_document(&probe.inner, None, &a_big_name(index), "1.0.0").await;
+    }
+    // The five descriptors the mirror really promises, at the end of the
+    // identity order, with their documents and their records.
+    let promised = 5usize;
+    for index in 0..promised {
+        let name = format!("acme/promised-{index:05}");
+        let digest =
+            seed_a_mirror_document(&probe.inner, Some(store.as_ref()), &name, "1.0.0").await;
+        seed_a_mirror_record(&probe.inner, &store, &name, "1.0.0", digest).await;
+    }
+    let app = the_probed_app(probe.clone(), store);
+
+    let budget = the_walk_budget(20);
+    let bound = budget + 200;
+    let mut walked: Vec<String> = Vec::new();
+    let mut query = "limit=20".to_string();
+    let mut requests = 0;
+    loop {
+        probe.mark();
+        let (status, listing) = the_answer(
+            app.clone(),
+            request(
+                "GET",
+                &format!("/api/v1/mcp/mirror/servers?{query}"),
+                Some("alice"),
+                None,
+            ),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the page of the mirror answers: {listing}"
+        );
+        requests += 1;
+        assert!(
+            probe.rows_served() <= bound,
+            "every request examines its budget: the catalog handed {} rows (bound {bound})",
+            probe.rows_served()
+        );
+        walked.extend(the_mirror_names(&listing));
+        let Some(cursor) = the_next_cursor(&listing) else {
+            break;
+        };
+        query = format!("limit=20&cursor={cursor}");
+        assert!(requests < 10, "the walk of the mirror ends");
+    }
+    let expected: Vec<String> = (0..promised)
+        .map(|index| format!("acme/promised-{index:05}"))
+        .collect();
+    assert_eq!(
+        walked, expected,
+        "the walk serves the descriptors the mirror promises, exactly once, whatever the cut: {walked:?}"
+    );
+}
+
+/// The page of the group stops at the budget of the request, and the
+/// collisions of every coordinate the walk composed are recorded before
+/// the cut: the walk stops on the boundary of an identity, never in the
+/// middle of one.
+#[tokio::test]
+async fn the_group_page_stops_at_the_budget_and_keeps_the_walk_coherent() {
+    let dir = tempfile::tempdir().expect("the directory of the laboratory");
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let probe = ListingProbe::new();
+    probe
+        .inner
+        .add_repository(ACCOUNT, mcp::REGISTRY_REPOSITORY_KEY, RepositoryFormat::Raw);
+    probe
+        .inner
+        .add_repository(ACCOUNT, MIRROR_KEY, RepositoryFormat::Raw);
+    let private_corpus = 2_000usize;
+    for index in 0..private_corpus {
+        seed_a_descriptor(&probe.inner, None, &a_big_name(index), "1.0.0").await;
+    }
+    let mirror_corpus = 2_000usize;
+    for index in 0..mirror_corpus {
+        let name = format!("io.mirror/small-{index:04}");
+        let digest =
+            seed_a_mirror_document(&probe.inner, Some(store.as_ref()), &name, "1.0.0").await;
+        seed_a_mirror_record(&probe.inner, &store, &name, "1.0.0", digest).await;
+    }
+    let app = the_probed_app(probe.clone(), store);
+    let group_body = serde_json::json!({
+        "name": "mcp-group",
+        "format": "raw",
+        "mode": "group",
+        "settings": { "group": { "members": [mcp::REGISTRY_REPOSITORY_KEY, MIRROR_KEY] } }
+    })
+    .to_string();
+    let (status, _) = the_answer(
+        app.clone(),
+        request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            Some("alice"),
+            Some(&group_body),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "the group is declared");
+
+    let budget = the_walk_budget(20);
+    // The rows one request may hand: the budget of the composition, plus
+    // the windows the members pull on the way (one per member per
+    // composition batch).
+    let bound = budget + 2 * 20 * 60;
+    let mut query = "catalog=mcp-group&search=zzz-nothing&limit=20".to_string();
+    let mut requests = 0;
+    loop {
+        probe.mark();
+        let (status, listing) = the_private_listing(&app, &query).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the page of the group answers: {listing}"
+        );
+        requests += 1;
+        assert!(
+            probe.rows_served() <= bound,
+            "every request of the group examines its budget: the catalog handed {} rows (bound {bound})",
+            probe.rows_served()
+        );
+        let Some(cursor) = the_next_cursor(&listing) else {
+            break;
+        };
+        query = format!("catalog=mcp-group&search=zzz-nothing&limit=20&cursor={cursor}");
+        assert!(requests < 12, "the walk of the group ends");
+    }
+    assert!(
+        requests <= (private_corpus + mirror_corpus) / budget + 6,
+        "the group is amortized over {requests} requests, one budget at a time"
     );
 }
