@@ -395,13 +395,12 @@ def _make_executor_repo(
     return bin_dir, trace_dir
 
 
-def _run_affected_sh(
+def _affected_sh_env(
     root: Path,
     bin_dir: Path,
     trace_dir: Path,
-    extra_args: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
-) -> subprocess.CompletedProcess:
+) -> dict:
     env = {
         **os.environ,
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
@@ -411,11 +410,57 @@ def _run_affected_sh(
     }
     if extra_env:
         env.update(extra_env)
+    return env
+
+
+def _affected_sh_cmd(root: Path, extra_args: list[str] | None = None) -> list[str]:
     cmd = ["bash", str(root / "scripts" / "test-affected.sh"), "--no-bounded"]
     if extra_args:
         cmd.extend(extra_args)
     cmd.append("main")
+    return cmd
+
+
+def _run_affected_sh(
+    root: Path,
+    bin_dir: Path,
+    trace_dir: Path,
+    extra_args: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess:
+    env = _affected_sh_env(root, bin_dir, trace_dir, extra_env)
+    cmd = _affected_sh_cmd(root, extra_args)
     return subprocess.run(cmd, capture_output=True, text=True, cwd=root, env=env)
+
+
+def _start_affected_sh(
+    root: Path,
+    bin_dir: Path,
+    trace_dir: Path,
+    extra_args: list[str] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.Popen:
+    """Start the executor script asynchronously (concurrent-run tests)."""
+    env = _affected_sh_env(root, bin_dir, trace_dir, extra_env)
+    cmd = _affected_sh_cmd(root, extra_args)
+    return subprocess.Popen(
+        cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+
+
+def _read_run_reports(root: Path) -> list[Path]:
+    """Every run report the checkout holds: one per isolated run directory."""
+    base = root / "target" / "test-affected"
+    if not base.exists():
+        return []
+    return sorted(base.rglob("report.json"))
+
+
+def _read_log_files(root: Path, name: str) -> list[Path]:
+    base = root / "target" / "test-affected"
+    if not base.exists():
+        return []
+    return sorted(base.rglob(name))
 
 
 def _read_trace_events(trace_dir: Path) -> list[dict]:
@@ -1477,6 +1522,158 @@ class BudgetCancellationTests(unittest.TestCase):
             self.assertIn("test:slow", proposal)
             self.assertNotIn("test:extra", proposal)
             self.assertNotIn("test:quick", proposal)
+
+
+class ConcurrentRunIsolationTests(unittest.TestCase):
+    """HSP-397 F12: two concurrent runs of the executor in the SAME checkout
+    must each keep their own plan, schedule, logs and results, intact.
+
+    In 305dd66 PLAN_DIR is fixed per checkout and every run starts by
+    rm -rf'ing schedule/, results.d/, phases.d/, output.d/ and the logs:
+    the second run erases the first one's state while it is still running,
+    and the shared report.json is whoever writes last.
+    """
+
+    @staticmethod
+    def _two_gate_plan() -> dict:
+        return {
+            "affected_crates": [{"name": "slow"}, {"name": "fast"}],
+            "gates": [
+                {
+                    "gate": "test:slow",
+                    "kind": "test",
+                    "package": "slow",
+                    "command": "cargo test -p slow",
+                    "reason": "slow changed",
+                    "compile_group": "default-profile",
+                    "isolation": "isolated",
+                    "parallelizable": True,
+                    "shared_resources": [],
+                    "test_threads": None,
+                },
+                {
+                    "gate": "test:fast",
+                    "kind": "test",
+                    "package": "fast",
+                    "command": "cargo test -p fast",
+                    "reason": "fast changed",
+                    "compile_group": "default-profile",
+                    "isolation": "isolated",
+                    "parallelizable": True,
+                    "shared_resources": [],
+                    "test_threads": None,
+                },
+            ],
+            "compile_plan": [
+                {
+                    "group": "default-profile",
+                    "features": "default",
+                    "profile": "test",
+                    "command": "cargo test --no-run -p slow -p fast",
+                    "gates": ["test:slow", "test:fast"],
+                }
+            ],
+            "lanes": {
+                "parallel_isolated": ["test:slow", "test:fast"],
+                "serial_exclusive": [],
+            },
+        }
+
+    @staticmethod
+    def _marker_cargo_body() -> str:
+        return (
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "trace = Path(os.environ['TRACE_DIR']) / 'events.jsonl'\n"
+            "trace.parent.mkdir(parents=True, exist_ok=True)\n"
+            "args = sys.argv[1:]\n"
+            "marker = os.environ.get('RUN_MARKER', 'NO_MARKER')\n"
+            "if '--no-run' in args:\n"
+            "    with open(trace, 'a', encoding='utf-8') as h:\n"
+            "        h.write(json.dumps({'kind': 'compile_no_run', 'marker': marker}) + '\\n')\n"
+            "    sys.exit(0)\n"
+            "pkg = args[args.index('-p') + 1] if '-p' in args else 'unknown'\n"
+            "with open(trace, 'a', encoding='utf-8') as h:\n"
+            "    h.write(json.dumps({'kind': 'run', 'pkg': pkg, 'marker': marker}) + '\\n')\n"
+            "print(marker, flush=True)\n"
+            "if pkg == 'slow':\n"
+            "    time.sleep(6)\n"
+            "print('test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
+            "sys.exit(0)\n"
+        )
+
+    @staticmethod
+    def _wait_for_event(trace_dir: Path, want: dict, timeout: float = 30.0) -> bool:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            for event in _read_trace_events(trace_dir):
+                if all(event.get(key) == value for key, value in want.items()):
+                    return True
+            time.sleep(0.05)
+        return False
+
+    def test_two_concurrent_runs_each_keep_their_own_intact_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, _ = _make_executor_repo(root, self._two_gate_plan(), self._marker_cargo_body())
+            trace_a = root / "trace-a"
+            trace_b = root / "trace-b"
+            trace_a.mkdir()
+            trace_b.mkdir()
+
+            run_a = _start_affected_sh(
+                root, bin_dir, trace_a, extra_env={"RUN_MARKER": "RUN_MARKER_A"}
+            )
+            self.assertTrue(
+                self._wait_for_event(trace_a, {"kind": "run", "pkg": "slow", "marker": "RUN_MARKER_A"}),
+                "run A never reached its slow gate",
+            )
+            # Run B starts while run A is mid-gate: at 305dd66 B's startup
+            # rm -rf deletes A's schedule/results/logs underneath it.
+            run_b = _start_affected_sh(
+                root, bin_dir, trace_b, extra_env={"RUN_MARKER": "RUN_MARKER_B"}
+            )
+            rc_a = run_a.wait(timeout=90)
+            rc_b = run_b.wait(timeout=90)
+            out_a = run_a.stdout.read()
+            err_a = run_a.stderr.read()
+            out_b = run_b.stdout.read()
+            err_b = run_b.stderr.read()
+
+            # Each run exits green on its own.
+            self.assertEqual(rc_a, 0, f"run A failed: {out_a}\n{err_a}")
+            self.assertEqual(rc_b, 0, f"run B failed: {out_b}\n{err_b}")
+
+            # Each run keeps its own report: two reports, not one shared
+            # file that whoever writes last gets to keep.
+            reports = _read_run_reports(root)
+            self.assertEqual(
+                len(reports),
+                2,
+                f"expected one intact report per run, found {len(reports)}: {reports}",
+            )
+            for report_path in reports:
+                report = json.loads(report_path.read_text(encoding="utf-8"))
+                statuses = {g["gate"]: g["status"] for g in report["gates"]}
+                self.assertEqual(report["result"], "PASS", f"{report_path}: {statuses}")
+                self.assertEqual(statuses, {"test:slow": "PASS", "test:fast": "PASS"})
+
+            # Each run keeps its own logs, with its own marker and nothing
+            # from the other run mixed in.
+            for log_name in ("test_slow.log", "test_fast.log"):
+                logs = _read_log_files(root, log_name)
+                self.assertEqual(len(logs), 2, f"expected one {log_name} per run, found {logs}")
+                contents = [path.read_text(encoding="utf-8") for path in logs]
+                has_a = [c for c in contents if "RUN_MARKER_A" in c]
+                has_b = [c for c in contents if "RUN_MARKER_B" in c]
+                self.assertEqual(len(has_a), 1, f"{log_name}: run A's log lost: {contents}")
+                self.assertEqual(len(has_b), 1, f"{log_name}: run B's log lost: {contents}")
+                self.assertNotIn(
+                    "RUN_MARKER_B", has_a[0], f"{log_name}: B's output leaked into A's log"
+                )
+                self.assertNotIn(
+                    "RUN_MARKER_A", has_b[0], f"{log_name}: A's output leaked into B's log"
+                )
 
 
 if __name__ == "__main__":
