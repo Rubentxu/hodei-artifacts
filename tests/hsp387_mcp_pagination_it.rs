@@ -562,7 +562,7 @@ async fn a_corpus_beyond_the_cap_is_refused_by_the_old_read_and_served_by_the_wa
     }
     let walk_cost = started.elapsed();
     println!(
-        "# walk on the same small prefix: {windows} queries (1 DQL each), {walked} rows, total {:.1} ms, p95 of one page {:.1} ms",
+        "# walk on the same small prefix: {windows} pages (harness = p95 of assets_page, both queries included), {walked} rows, total {:.1} ms, p95 of one page {:.1} ms",
         walk_cost.as_secs_f64() * 1000.0,
         the_p95(&per_page)
     );
@@ -606,7 +606,7 @@ async fn a_corpus_beyond_the_cap_is_refused_by_the_old_read_and_served_by_the_wa
     }
     let walk_cost = started.elapsed();
     println!(
-        "# walk on a prefix beyond the cap: {windows} queries (1 DQL each), {walked} rows, total {:.1} ms, p95 of one page {:.1} ms",
+        "# walk on a prefix beyond the cap: {windows} pages (harness = p95 of assets_page, both queries included), {walked} rows, total {:.1} ms, p95 of one page {:.1} ms",
         walk_cost.as_secs_f64() * 1000.0,
         the_p95(&per_page)
     );

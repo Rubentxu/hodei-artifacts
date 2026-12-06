@@ -560,6 +560,26 @@ pub trait CatalogReader: Send + Sync {
     /// instead of materializing the prefix: handing a listing the whole
     /// world to serve one page is the scale failure this read exists not to
     /// have.
+    ///
+    /// # The walk's precondition: the store's order must be the identity's
+    ///
+    /// A store pages through an **index**, and the index orders the
+    /// *escaped* keys it was built with, not the identities themselves.
+    /// The walk is only lossless while those two orders agree: when they
+    /// diverge — a name carrying a character the key's escaping rewrites
+    /// (`%`, `|`, `@` are escaped to `%25`, `%7C`, `%40`, all of which
+    /// sort before the letters the raw names may carry), a page whose
+    /// `first` cut lands between the two orders leaves rows behind that
+    /// the next page's identity filter has already excluded, and **no
+    /// repair can bring them back**. Callers whose package names may hold
+    /// those characters must validate that the escaped order equals the
+    /// identity order before walking, or bound the walk to names where it
+    /// does. The MCP surfaces of this deployment hold that equivalence by
+    /// construction: their repositories are reserved (only the
+    /// publication and the synchronization write them) and their names
+    /// are parsed by a grammar that admits none of the escaped
+    /// characters, and the version never enters the key at all — the
+    /// port settles the rows of one name itself, as text.
     async fn assets_page(
         &self,
         _principal_account: &str,
