@@ -222,7 +222,7 @@ async fn synchronize(
     let resumed_from = mirror_state.cursor.clone();
     let asked_since = mirror_state.updated_since;
     let mut cursor = mirror_state.cursor.clone();
-    let mut run_watermark = mirror_state.updated_since;
+    let mut seen_watermark: Option<chrono::DateTime<chrono::Utc>> = None;
     let mut pending: Vec<String> = Vec::new();
     let mut report = SyncReport {
         upstream_id: plane.upstream.id.clone(),
@@ -238,6 +238,7 @@ async fn synchronize(
         next_cursor: None,
         updated_since: asked_since,
         watermark: None,
+        observed_watermark: None,
     };
 
     for _ in 0..max_pages {
@@ -280,9 +281,9 @@ async fn synchronize(
             .iter()
             .map(|entry| entry.updated_at.or(entry.published_at));
         if let Some(candidate) = mirror::the_watermark(None, seen)
-            && run_watermark.is_none_or(|current| candidate > current)
+            && seen_watermark.is_none_or(|current| candidate > current)
         {
-            run_watermark = Some(candidate);
+            seen_watermark = Some(candidate);
         }
 
         match page.next_cursor.clone() {
@@ -297,16 +298,31 @@ async fn synchronize(
         }
     }
 
-    // The watermark only moves when the run **completed**: a run that stops
-    // at its limit keeps the filter of the next run, and the upstream's
-    // `updated_since` is what makes a retirement visible instead of lost.
+    // The state separates what is **confirmed** from what is merely
+    // **observed**:
+    //
+    // - the confirmed filter (`updated_since`) only moves when the run
+    //   **completed**: a run that stops at its limit keeps the filter of
+    //   the next run, and the upstream's `updated_since` is what makes a
+    //   retirement visible instead of lost;
+    // - the checkpoint (`observed_since`) is what **any** run observed,
+    //   committed whether the run completed or not. A run cut at its
+    //   limit has already seen moments of the upstream, and the run that
+    //   resumes reads the **rest** of the listing — the pages the cut run
+    //   read are not read again — so those moments only survive in the
+    //   checkpoint. Without it, the completed run that resumes leaves
+    //   behind a filter below what a previous run already saw, and the
+    //   run that follows asks the upstream for what another run read
+    //   before it.
+    let observed = mirror::the_watermark(mirror_state.observed_since, std::iter::once(seen_watermark));
     let committed = if report.completed {
-        run_watermark
+        mirror::the_watermark(mirror_state.updated_since, std::iter::once(observed))
     } else {
         mirror_state.updated_since
     };
     report.next_cursor = cursor.clone();
     report.watermark = committed;
+    report.observed_watermark = observed;
 
     // The commit of the state is **conditional**: the run read the state
     // at a digest, and its write only lands while the pointer still
@@ -322,6 +338,7 @@ async fn synchronize(
         upstream_id: plane.upstream.id.clone(),
         cursor: cursor.clone(),
         updated_since: committed,
+        observed_since: observed,
         last_run_at: Some(state.identity.now()),
         last_report: Some(report.clone()),
     };
@@ -356,9 +373,10 @@ async fn synchronize(
 
     // The answer says what the run **left behind**: when its commit lost
     // the race, what is left is the state of the run that won, and the
-    // cursor and the watermark of the answer are the ones of that state —
-    // not the ones this run carried and did not land.
+    // cursor, the watermark and the checkpoint of the answer are the ones
+    // of that state — not the ones this run carried and did not land.
     report.watermark = merged.updated_since;
+    report.observed_watermark = merged.observed_since;
     report.next_cursor = merged.cursor;
 
     Ok((report, pending))
