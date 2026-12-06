@@ -3,7 +3,9 @@
 # One filesystem authority on an existing BYO PVC with exactly one writer
 # (replicaCount 1). Renders: HODEI_CONTENT__BACKEND=filesystem, the CAS
 # path, a PVC volume, and NO S3 environment at all. There is no in-cluster
-# Garage and no bucket: any second authority would fail the render.
+# Garage and no bucket: any second authority would fail the render. The
+# rollout strategy resolves to Recreate (HSP-407): the old pod ends before
+# the new one starts, so a rollout can never run two writers on the claim.
 profile: graph
 replicaCount: 1
 storageBinding:

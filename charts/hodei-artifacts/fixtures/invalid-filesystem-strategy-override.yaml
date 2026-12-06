@@ -1,0 +1,30 @@
+# StorageBinding invalid fixture (HSP-407): the filesystem authority allows
+# exactly one writer, so an explicit RollingUpdate rollout override is
+# refused at render time: a rolling update would surge a second pod onto the
+# same CAS claim while the old one still writes it. The single writer
+# requires Recreate.
+profile: graph
+replicaCount: 1
+deployment:
+  strategy: RollingUpdate
+storageBinding:
+  provider: filesystem
+  profile: nano
+  contentFamily: ""
+  credentialMode: workloadIdentity
+  retention:
+    days: 30
+  redundancy:
+    storeReplicas: 1
+    underlyingReplicated: false
+  filesystem:
+    existingClaim: hodei-cas
+    casPath: /var/lib/hodei/cas
+s3:
+  bucket: ""
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+garage:
+  enabled: false
