@@ -87,6 +87,15 @@ un informe cuyo sobre nombra un build y cuyas observaciones pertenecen a
 otro se contradice a sí mismo, y un informe contradictorio no verifica
 nada.
 
+Para la pregunta previa —«¿tiene ya este caso un recibo utilizable para
+este build?»— el registro expone `count_verified_observations`: cuenta,
+caso a caso, cuántas observaciones grabadas verifican solas para el build
+preguntado. Un `NOT_RUN`, un fallo, un pase de otro build o un pase nativo
+anónimo no cuentan; el número dice cuántos recibos hay, no que la celda
+quede acreditada — ese veredicto sigue siendo de `verify_cell`. Es la
+lectura que permite a una revisión no re-ejecutar una garantía cuyo recibo
+sigue en pie para una revisión equivalente.
+
 **Límite de lo que el verificador valida (declarado, no prometido):** la
 `route` se exige **presente**, no «compatible» — el registro no lleva un
 vocabulario de rutas esperadas por caso, y validarlo exigiría una segunda

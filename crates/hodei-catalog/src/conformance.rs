@@ -2543,6 +2543,37 @@ pub fn verify_observation(
     }
 }
 
+/// Counts how many recorded observations of one case verify for the build
+/// `deployment_commit`.
+///
+/// Answering "does this case already carry a usable receipt for this
+/// build?" should not require opening every report and replaying
+/// [`verify_observation`] by hand: this count is that answer in one call.
+/// Each observation is offered to [`verify_observation`] on its own, so a
+/// receipt only counts when it verifies alone — a `NOT_RUN`, a failure, a
+/// pass of another build, or an anonymous native pass counts as nothing.
+/// The count says how many receipts exist; it does not say the case is
+/// accredited: that verdict stays with [`verify_cell`].
+pub fn count_verified_observations(
+    case: &ConformanceCase,
+    observations: &[CaseObservation],
+    deployment_commit: &str,
+    format: RepositoryFormat,
+) -> usize {
+    observations
+        .iter()
+        .filter(|observation| {
+            verify_observation(
+                case,
+                std::slice::from_ref(observation),
+                deployment_commit,
+                format,
+            )
+            .is_verified()
+        })
+        .count()
+}
+
 /// Whether the declared evidence of one cell is verified for the build
 /// `deployment_commit`.
 ///
@@ -3256,5 +3287,47 @@ mod tests {
         };
         let verdict = verify_observation(case, &[honest], "b1", RepositoryFormat::Cargo);
         assert!(verdict.is_verified());
+    }
+
+    /// The receipt count a reviewer reads before deciding whether a
+    /// guarantee already has usable evidence for one build: a pass of this
+    /// build counts (with the client identity a native case demands), and
+    /// a NOT_RUN, a failure, a pass of another build, or an anonymous
+    /// native pass counts as nothing.
+    #[test]
+    fn counted_observations_are_only_the_ones_that_verify() {
+        let cargo_proxy = cell(RepositoryFormat::Cargo, RepositoryMode::Proxy);
+        let case = cargo_proxy.cases.first().expect("a declared case");
+        let the_observation =
+            |outcome: Outcome, commit: &str, version: Option<&str>| CaseObservation {
+                suite: case.suite.to_string(),
+                case: case.case.to_string(),
+                outcome,
+                commit: commit.to_string(),
+                client_version: version.map(str::to_string),
+                route: version.map(|_| "/cargo/cargo-proxy/reg".to_string()),
+            };
+        let observations = vec![
+            // A usable receipt of this build: counts.
+            the_observation(Outcome::Pass, "b1", Some("cargo 1.78.0")),
+            // Selected but never executed: a name is not a run.
+            the_observation(Outcome::NotRun, "b1", Some("cargo 1.78.0")),
+            // Ran and did not hold: verifies nothing.
+            the_observation(Outcome::Fail, "b1", Some("cargo 1.78.0")),
+            // A pass of another build belongs to that build, not to b1.
+            the_observation(Outcome::Pass, "b2", Some("cargo 1.78.0")),
+            // An anonymous native pass is declared support, not a receipt.
+            the_observation(Outcome::Pass, "b1", None),
+        ];
+        assert_eq!(
+            count_verified_observations(case, &observations, "b1", RepositoryFormat::Cargo),
+            1,
+            "only the honest receipt of this build counts"
+        );
+        assert_eq!(
+            count_verified_observations(case, &observations, "b2", RepositoryFormat::Cargo),
+            1,
+            "the same set answers for the build the question names"
+        );
     }
 }
