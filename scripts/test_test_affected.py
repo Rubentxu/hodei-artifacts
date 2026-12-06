@@ -8,9 +8,11 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest import mock
 
@@ -1060,6 +1062,421 @@ with open(events_file, "a", encoding="utf-8") as h:
                     "helm-chart": "NOT_RUN",
                 },
             )
+
+
+class BudgetCancellationTests(unittest.TestCase):
+    """HSP-392 AC3: budget exhaustion stops only own process trees, keeps
+    the evidence, and offers a selectable re-evaluation; --only-gates runs
+    exactly its selection and declares the rest NOT_RUN."""
+
+    @staticmethod
+    def _budget_plan() -> dict:
+        return {
+            "affected_crates": [
+                {"name": "quick"},
+                {"name": "slow"},
+                {"name": "extra"},
+            ],
+            "gates": [
+                {
+                    "gate": "test:quick",
+                    "kind": "test",
+                    "package": "quick",
+                    "command": "cargo test -p quick",
+                    "reason": "quick changed",
+                    "compile_group": "default-profile",
+                    "isolation": "isolated",
+                    "parallelizable": True,
+                    "shared_resources": [],
+                    "test_threads": None,
+                },
+                {
+                    "gate": "test:slow",
+                    "kind": "test",
+                    "package": "slow",
+                    "command": "cargo test -p slow",
+                    "reason": "slow changed",
+                    "compile_group": "default-profile",
+                    "isolation": "exclusive",
+                    "parallelizable": False,
+                    "shared_resources": [],
+                    "test_threads": 1,
+                },
+                {
+                    "gate": "test:extra",
+                    "kind": "test",
+                    "package": "extra",
+                    "command": "cargo test -p extra",
+                    "reason": "extra changed",
+                    "compile_group": "default-profile",
+                    "isolation": "exclusive",
+                    "parallelizable": False,
+                    "shared_resources": [],
+                    "test_threads": 1,
+                },
+            ],
+            "compile_plan": [
+                {
+                    "group": "default-profile",
+                    "features": "default",
+                    "profile": "test",
+                    "command": "cargo test --no-run -p quick -p slow -p extra",
+                    "gates": ["test:quick", "test:slow", "test:extra"],
+                }
+            ],
+            "lanes": {
+                "parallel_isolated": ["test:quick"],
+                "serial_exclusive": ["test:slow", "test:extra"],
+            },
+        }
+
+    @staticmethod
+    def _sleeper_cargo_body() -> str:
+        return (
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "trace = Path(os.environ['TRACE_DIR']) / 'events.jsonl'\n"
+            "args = sys.argv[1:]\n"
+            "if '--no-run' in args:\n"
+            "    trace.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    with open(trace, 'a', encoding='utf-8') as h:\n"
+            "        h.write(json.dumps({'kind': 'compile_no_run'}) + '\\n')\n"
+            "    sys.exit(0)\n"
+            "pkg = args[args.index('-p') + 1] if '-p' in args else 'unknown'\n"
+            "with open(trace, 'a', encoding='utf-8') as h:\n"
+            "    h.write(json.dumps({'kind': 'run', 'pkg': pkg}) + '\\n')\n"
+            "if pkg == 'slow':\n"
+            "    time.sleep(45)\n"
+            "sys.exit(0)\n"
+        )
+
+    _PASS_THROUGH_CARGO = (
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        "trace = Path(os.environ['TRACE_DIR']) / 'events.jsonl'\n"
+        "args = sys.argv[1:]\n"
+        "if '--no-run' in args: sys.exit(0)\n"
+        "pkg = args[args.index('-p') + 1] if '-p' in args else 'unknown'\n"
+        "with open(trace, 'a', encoding='utf-8') as h:\n"
+        "    h.write(json.dumps({'kind': 'run', 'pkg': pkg}) + '\\n')\n"
+        "sys.exit(0)\n"
+    )
+
+    def _start_unrelated_sleeper(self):
+        # A process of nobody else's business: own session, never
+        # registered by the script under test. Cancellation must leave it
+        # alone.
+        proc = subprocess.Popen(
+            ["sleep", "120"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait()))
+        return proc
+
+    def test_budget_expiry_cancels_only_own_tree_and_never_reports_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = self._budget_plan()
+            bin_dir, trace_dir = _make_executor_repo(root, plan, self._sleeper_cargo_body())
+            unrelated = self._start_unrelated_sleeper()
+
+            started = time.monotonic()
+            proc = _run_affected_sh(
+                root, bin_dir, trace_dir, extra_args=["--budget-seconds", "2"]
+            )
+            elapsed = time.monotonic() - started
+
+            # The budget, not the 45 s sleeper, bounds the run.
+            self.assertLess(
+                elapsed, 30, f"the run took {elapsed:.1f}s: the budget did not stop the slow gate"
+            )
+
+            report = json.loads(
+                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
+            )
+            statuses = {g["gate"]: g["status"] for g in report["gates"]}
+            notes = {g["gate"]: g.get("note", "") for g in report["gates"]}
+
+            # The gate that finished before the deadline keeps its PASS.
+            self.assertEqual(statuses["test:quick"], "PASS", notes["test:quick"])
+            # The cancelled gate is NOT_RUN with the reason spelled out:
+            # a cancellation is not a failure and never a pass.
+            self.assertEqual(statuses["test:slow"], "NOT_RUN", notes["test:slow"])
+            self.assertIn("presupuesto", notes["test:slow"], notes["test:slow"])
+            # A gate that never got its turn is NOT_RUN with the budget
+            # reason too: nothing is silently dropped from the plan.
+            self.assertEqual(statuses["test:extra"], "NOT_RUN", notes["test:extra"])
+            self.assertIn("presupuesto", notes["test:extra"], notes["test:extra"])
+
+            # The report says NOT_RUN and the script refuses to call it green.
+            self.assertEqual(report["result"], "NOT_RUN")
+            self.assertNotEqual(proc.returncode, 0)
+
+            # Candidate and evidence survive the cancellation: plan,
+            # results, phases, logs and report are all on disk.
+            evidence = root / "target/test-affected"
+            for artifact in ["plan.json", "results.tsv", "phases.tsv", "report.json"]:
+                self.assertTrue((evidence / artifact).exists(), f"missing {artifact}")
+            self.assertTrue(
+                any((evidence / "logs").glob("test_slow.log")),
+                "the cancelled gate keeps its log",
+            )
+
+            # The proposal of a selectable re-evaluation names the
+            # cancelled gates and how to run exactly them.
+            self.assertIn("--only-gates", proc.stdout)
+            self.assertIn("test:slow", proc.stdout)
+            self.assertIn("test:extra", proc.stdout)
+
+            # Fencing: only this script's process trees were stopped. The
+            # unrelated sleeper is still alive...
+            self.assertIsNone(unrelated.poll(), "the unrelated process was killed by the budget")
+            # ...and nothing of the cancelled gate survives.
+            leftover = subprocess.run(
+                ["pgrep", "-f", "cargo test -p slow"], capture_output=True, text=True
+            )
+            self.assertEqual(leftover.stdout.strip(), "", "processes of the cancelled gate survived")
+
+    def test_only_gates_runs_the_selection_and_declares_the_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = self._budget_plan()
+            # Nothing sleeps here: the selection semantics are the subject.
+            bin_dir, trace_dir = _make_executor_repo(root, plan, self._PASS_THROUGH_CARGO)
+            proc = _run_affected_sh(
+                root, bin_dir, trace_dir, extra_args=["--only-gates", "test:slow"]
+            )
+
+            report = json.loads(
+                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
+            )
+            statuses = {g["gate"]: g["status"] for g in report["gates"]}
+            notes = {g["gate"]: g.get("note", "") for g in report["gates"]}
+
+            self.assertEqual(statuses["test:slow"], "PASS", notes["test:slow"])
+            self.assertEqual(statuses["test:quick"], "NOT_RUN")
+            self.assertIn("--only-gates", notes["test:quick"])
+            self.assertEqual(statuses["test:extra"], "NOT_RUN")
+            self.assertIn("--only-gates", notes["test:extra"])
+            # A partial re-evaluation is not a full green: NOT_RUN stays
+            # NOT_RUN and the exit code says so.
+            self.assertEqual(report["result"], "NOT_RUN")
+            self.assertNotEqual(proc.returncode, 0)
+
+            # The selection really ran only its gate.
+            events = _read_trace_events(trace_dir)
+            executed = [e["pkg"] for e in events if e.get("kind") == "run"]
+            self.assertEqual(executed, ["slow"], f"selection ran {executed}")
+
+    def test_only_gates_rejects_unknown_gate_names(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = self._budget_plan()
+            bin_dir, trace_dir = _make_executor_repo(root, plan, "import sys\nsys.exit(0)\n")
+            proc = _run_affected_sh(
+                root, bin_dir, trace_dir, extra_args=["--only-gates", "no-such-gate"]
+            )
+            self.assertEqual(proc.returncode, 2)
+            self.assertIn("no existe en el plan", proc.stderr)
+
+    def test_without_budget_the_flow_is_unchanged_and_green(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = self._budget_plan()
+            bin_dir, trace_dir = _make_executor_repo(root, plan, self._PASS_THROUGH_CARGO)
+            proc = _run_affected_sh(root, bin_dir, trace_dir)
+            report = json.loads(
+                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
+            )
+            statuses = {g["gate"]: g["status"] for g in report["gates"]}
+            self.assertEqual(report["result"], "PASS", statuses)
+            self.assertEqual(proc.returncode, 0)
+            self.assertFalse((root / "target/test-affected/budget.expired").exists())
+
+    def test_a_stale_expired_flag_does_not_poison_a_budgetless_run(self):
+        # Found by the real-repo demonstration (HSP-392): a budget.expired
+        # left behind by a previous run cancelled the next budget-less run,
+        # because the flag was only cleaned inside the budget activation.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = self._budget_plan()
+            bin_dir, trace_dir = _make_executor_repo(root, plan, self._PASS_THROUGH_CARGO)
+            stale = root / "target/test-affected"
+            stale.mkdir(parents=True, exist_ok=True)
+            (stale / "budget.expired").write_text("", encoding="utf-8")
+
+            proc = _run_affected_sh(root, bin_dir, trace_dir)
+
+            report = json.loads(
+                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
+            )
+            statuses = {g["gate"]: g["status"] for g in report["gates"]}
+            self.assertEqual(report["result"], "PASS", statuses)
+            self.assertEqual(proc.returncode, 0)
+            self.assertNotIn("presupuesto", proc.stdout)
+
+    @staticmethod
+    def _parallel_budget_plan() -> dict:
+        return {
+            "affected_crates": [
+                {"name": "quick"},
+                {"name": "slowpar"},
+            ],
+            "gates": [
+                {
+                    "gate": "test:quick",
+                    "kind": "test",
+                    "package": "quick",
+                    "command": "cargo test -p quick",
+                    "reason": "quick changed",
+                    "compile_group": "default-profile",
+                    "isolation": "isolated",
+                    "parallelizable": True,
+                    "shared_resources": [],
+                    "test_threads": None,
+                },
+                {
+                    "gate": "test:slowpar",
+                    "kind": "test",
+                    "package": "slowpar",
+                    "command": "cargo test -p slowpar",
+                    "reason": "slowpar changed",
+                    "compile_group": "default-profile",
+                    "isolation": "isolated",
+                    "parallelizable": True,
+                    "shared_resources": [],
+                    "test_threads": None,
+                },
+            ],
+            "compile_plan": [
+                {
+                    "group": "default-profile",
+                    "features": "default",
+                    "profile": "test",
+                    "command": "cargo test --no-run -p quick -p slowpar",
+                    "gates": ["test:quick", "test:slowpar"],
+                }
+            ],
+            "lanes": {
+                "parallel_isolated": ["test:quick", "test:slowpar"],
+                "serial_exclusive": [],
+            },
+        }
+
+    @staticmethod
+    def _parallel_sleeper_cargo_body() -> str:
+        return (
+            "import json, os, sys, time\n"
+            "from pathlib import Path\n"
+            "trace = Path(os.environ['TRACE_DIR']) / 'events.jsonl'\n"
+            "args = sys.argv[1:]\n"
+            "if '--no-run' in args:\n"
+            "    trace.parent.mkdir(parents=True, exist_ok=True)\n"
+            "    with open(trace, 'a', encoding='utf-8') as h:\n"
+            "        h.write(json.dumps({'kind': 'compile_no_run'}) + '\\n')\n"
+            "    sys.exit(0)\n"
+            "pkg = args[args.index('-p') + 1] if '-p' in args else 'unknown'\n"
+            "with open(trace, 'a', encoding='utf-8') as h:\n"
+            "    h.write(json.dumps({'kind': 'run', 'pkg': pkg}) + '\\n')\n"
+            "if pkg == 'slowpar':\n"
+            "    time.sleep(45)\n"
+            "sys.exit(0)\n"
+        )
+
+    def test_budget_cancels_a_slow_parallel_gate_midrun(self):
+        # F1 of the correction round: the worker subshell of the
+        # parallel_isolated lane is the process-group leader (the main
+        # shell's `set -m` assigns it one), the step inside it is NOT — so
+        # the fence must sweep the WORKER's group. A 45 s sleeper as a
+        # parallel gate must die by the budget, not run to its natural end.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = self._parallel_budget_plan()
+            bin_dir, trace_dir = _make_executor_repo(
+                root, plan, self._parallel_sleeper_cargo_body()
+            )
+            unrelated = self._start_unrelated_sleeper()
+
+            started = time.monotonic()
+            proc = _run_affected_sh(
+                root, bin_dir, trace_dir, extra_args=["--budget-seconds", "2"]
+            )
+            elapsed = time.monotonic() - started
+
+            # The budget, not the 45 s sleeper, bounds the run.
+            self.assertLess(
+                elapsed,
+                30,
+                f"the parallel lane took {elapsed:.1f}s: the budget did not stop the slow gate",
+            )
+
+            report = json.loads(
+                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
+            )
+            statuses = {g["gate"]: g["status"] for g in report["gates"]}
+            notes = {g["gate"]: g.get("note", "") for g in report["gates"]}
+
+            # The gate that finished before the deadline keeps its PASS.
+            self.assertEqual(statuses["test:quick"], "PASS", notes["test:quick"])
+            # The cancelled parallel gate is NOT_RUN with the reason spelled
+            # out: a cancellation is not a failure and never a pass.
+            self.assertEqual(statuses["test:slowpar"], "NOT_RUN", notes["test:slowpar"])
+            self.assertIn("presupuesto", notes["test:slowpar"], notes["test:slowpar"])
+
+            self.assertEqual(report["result"], "NOT_RUN")
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("--only-gates", proc.stdout)
+            self.assertIn("test:slowpar", proc.stdout)
+
+            # Fencing: the unrelated sleeper is still alive...
+            self.assertIsNone(unrelated.poll(), "the unrelated process was killed by the budget")
+            # ...and nothing of the cancelled parallel gate survives.
+            leftover = subprocess.run(
+                ["pgrep", "-f", "cargo test -p slowpar"], capture_output=True, text=True
+            )
+            self.assertEqual(leftover.stdout.strip(), "", "parallel-gate processes survived")
+
+    def test_budget_proposal_ignores_gates_excluded_by_selection(self):
+        # F3 of the correction round: the budget proposal must name the
+        # gates the BUDGET left pending, not the gates a --only-gates
+        # selection excluded on purpose.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = self._budget_plan()
+            # The sleeper body sleeps for package `slow`: selected here, so
+            # the budget really cancels something and the proposal fires.
+            bin_dir, trace_dir = _make_executor_repo(root, plan, self._sleeper_cargo_body())
+            proc = _run_affected_sh(
+                root,
+                bin_dir,
+                trace_dir,
+                extra_args=["--budget-seconds", "2", "--only-gates", "test:quick,test:slow"],
+            )
+
+            report = json.loads(
+                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
+            )
+            statuses = {g["gate"]: g["status"] for g in report["gates"]}
+            notes = {g["gate"]: g.get("note", "") for g in report["gates"]}
+            self.assertEqual(statuses["test:quick"], "PASS", notes["test:quick"])
+            self.assertEqual(statuses["test:slow"], "NOT_RUN", notes["test:slow"])
+            self.assertIn("presupuesto", notes["test:slow"], notes["test:slow"])
+            self.assertEqual(statuses["test:extra"], "NOT_RUN")
+            self.assertIn("fuera de la seleccion", notes["test:extra"])
+            self.assertEqual(report["result"], "NOT_RUN")
+            self.assertEqual(proc.returncode, 1)
+
+            # The proposal names the budget-pending gate and not the
+            # selection-excluded one (nor the gate that passed).
+            marker = "── presupuesto agotado ──"
+            self.assertIn(marker, proc.stdout)
+            proposal = proc.stdout.split(marker, 1)[1]
+            self.assertIn("test:slow", proposal)
+            self.assertNotIn("test:extra", proposal)
+            self.assertNotIn("test:quick", proposal)
 
 
 if __name__ == "__main__":

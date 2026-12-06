@@ -1,0 +1,129 @@
+HSP-392 - [REV-07] Demostracion del mecanismo: presupuesto agotado, cancelacion
+cercada y reevaluacion seleccionable
+================================================================================
+
+Fecha: 2026-12-06. Trabajador: worker HSP-392 (piloto de medicion).
+Arbol demostrado: 3e0521a2a8077e2c0c4c5e9a402542c252729827 (mecanismo) y
+b009596 (fix del flag envenenado, cazado por la demo 1; la demo 2 corre sobre
+el arbol con el fix). Rama feat/hsp-392-rev07-delivery-pilot.
+
+Que demuestra cada demo
+-----------------------
+El cambio representativo (e169ccd) toca scripts de CI al commitear el
+mecanismo, asi que el planner escala fail-closed al workspace entero
+("global toolchain config changed" no; aqui: cambio en scripts de CI):
+el plan de las demos tiene 50 gates (compile_plan unico del workspace +
+clippy/test de los 24 miembros + scripts:python). Ese plan mas grande es
+mejor caso para demostrar el presupuesto: mas garantias en juego.
+
+DEMO 1 -- presupuesto de 20 s (--budget-seconds 20)
+---------------------------------------------------
+Comando: scripts/test-affected.sh origin/main --budget-seconds 20 \
+           --report target/test-affected/report-demo1.json
+Resultado (log demo1.log, informe report-demo1.json):
+  - El compile_plan del workspace supero los 20 s: el vigilante declaro el
+    agotamiento y mando TERM al grupo del paso de compilacion.
+  - Informe: resultado NOT_RUN; gates: 50 (0 pass, 0 fail, 50 not_run).
+  - El script salio 1: "hay gates que NO se han ejecutado: un NOT_RUN no es
+    un PASS". Sin falso verde.
+  - Propuesta impresa de reevaluacion seleccionable con la lista completa de
+    los 50 gates NOT_RUN.
+  - Chequeo inmediato post-salida: 4 procesos [rustc] <defunct> (zombies ya
+    terminados por el TERM del fencing, pendientes de reap por el demonio
+    sccache, que es quien los forkedo; verificados como recolectados minutos
+    despues). Ningun compilador vivo. NOTA: el primer chequeo de proceso
+    ajeno de esta demo salio FENCING_FAIL por un artefacto del propio chequeo
+    (el pid de `setsid cmd &` es el de setsid, que muere al hacer fork); se
+    repitio correctamente en la DEMO 1b.
+Chequeo de rotulacion honesta: los gates cancelados llevan motivo
+  "presupuesto agotado: ... antes de ejecutarse" / "cancelado por presupuesto
+  agotado (fencing de grupos propios)"; el compile_plan queda NOT_RUN, no
+  FAIL (cancelar no es fracasar).
+
+DEMO 1b -- presupuesto de 8 s + prueba de fencing con proceso ajeno real
+------------------------------------------------------------------------
+Comando: scripts/test-affected.sh origin/main --budget-seconds 8 (mismo
+informe en report-demo1b.json); antes de la corrida se lanzo un proceso ajeno
+propio de nadie: `setsid sleep 300` (pid 3957218, sesion propia).
+Resultado:
+  - FENCING_OK: el proceso ajeno 3957218 SOBREVIVE a la cancelacion
+    (kill -0 tras la salida del script; luego se paro manualmente).
+  - rustc tras la gracia: ninguno (ni vivos ni zombies).
+  - 50 gates NOT_RUN con motivo; informe NOT_RUN; exit 1; propuesta completa.
+Esta es la prueba de que la cancelacion para SOLO los grupos que el script
+registro para sus propios pasos: lo que no registro, no es candidato.
+
+DEMO 2 -- reevaluacion seleccionable (--only-gates)
+----------------------------------------------------
+Comando: scripts/test-affected.sh origin/main --only-gates
+  "fmt:hodei-catalog,clippy:hodei-catalog,test:hodei-catalog,test:hodei-trust-policy-storage"
+  --report target/test-affected/report-demo2.json
+Resultado (arbol b009596, log demo2.log, informe report-demo2.json):
+  - La seleccion ejecuta solo sus gates y los 4 PASAN:
+      fmt:hodei-catalog                500 ms   PASS
+      clippy:hodei-catalog             2.5 s    PASS
+      test:hodei-catalog               6.5 s    PASS
+      test:hodei-trust-policy-storage  1.9 s    PASS
+  - Los 46 restantes quedan NOT_RUN con motivo "fuera de la seleccion
+    --only-gates (reevaluacion seleccionable)".
+  - El compile_plan compartido corre entero aunque la seleccion nombre pocos
+    gates: PASS en 328.9 s (wall total 338.4 s). El grupo de compilacion es
+    de grano grueso (un solo grupo "default-profile" para todo cargo test).
+    Limite del mecanismo declarado: la seleccion evita ejecuciones, no evita
+    la compilacion compartida. Cifra util: ese compile_plan del workspace
+    entero, con la cache del sistema ya llena por las vueltas R1-R4, costo
+    328.9 s (frente a los 419.1 s de R2 solo con 4 paquetes y target limpio:
+    la diferencia describe cuanto costaba terminar de construir los test
+    binaries de los ~20 paquetes que ninguna vuelta habia construido).
+  - Informe NOT_RUN, exit 1: una corrida parcial nunca cuenta como verde
+    entero; el verde combinado se lee cruzando los informes de las corridas,
+    cada uno atribuido a su arbol.
+
+Defecto real cazado por las demos (fix b009596)
+-----------------------------------------------
+La primera DEMO 2 (sin presupuesto, sobre 3e0521a) salio con TODOS sus gates
+NOT_RUN por "presupuesto agotado": el flag budget.expired de la demo 1
+seguia en target/test-affected y solo se borraba dentro de la activacion del
+presupuesto. Una corrida cancelada envenenaba a la siguiente sin presupuesto.
+Fix: el estado de la corrida anterior (budget.expired y budget.workers.d) se
+borra SIEMPRE al empezar la ejecucion. Prueba de regresion nueva:
+test_a_stale_expired_flag_does_not_poison_a_budgetless_run. La demo 2 valida
+corre sobre b009596.
+
+Pruebas focales del mecanismo (scripts/test_test_affected.py)
+-------------------------------------------------------------
+  BudgetCancellationTests (5):
+    test_budget_expiry_cancels_only_own_tree_and_never_reports_pass
+    test_only_gates_runs_the_selection_and_declares_the_rest
+    test_only_gates_rejects_unknown_gate_names
+    test_without_budget_the_flow_is_unchanged_and_green
+    test_a_stale_expired_flag_does_not_poison_a_budgetless_run
+  Suite completa del fichero: 20/20 OK (15 previas + 5 nuevas).
+
+Sin omitir garantia critica para release
+----------------------------------------
+El informe de cada demo contiene TODOS los gates del plan con estado explicito
+(PASS/FAIL/NOT_RUN) y motivo: nada se omite silenciosamente; lo cancelado es
+NOT_RUN y el script se niega a llamarlo verde (exit 1); la propuesta de
+reevaluacion nombra la lista completa de pendientes.
+
+Garantias cubiertas por recibos ejecutados una sola vez (AC2): dentro de cada
+corrida, compile-once + gates sin recompilar; entre corridas, la reutilizacion
+hoy es de compilacion (fingerprints); la de EJECUCION no existe (limite medido
+en hsp392-rev07-medicion-e169ccd.txt) y queda como propuesta, no implementada.
+
+NOT_RUN de estas demos
+----------------------
+- Los 46 gates fuera de la seleccion de la DEMO 2: NOT_RUN por seleccion.
+- El compile_plan de las DEMOS 1/1b: NOT_RUN por presupuesto (cancelado a
+  medias; su log conserva el punto exacto).
+- Los ITs de Dgraph de los gates de test: sin endpoint, las funciones gated
+  devuelven temprano (ver limites en hsp392-rev07-medicion-e169ccd.txt).
+
+Artefactos
+----------
+- demo1.log, demo1.meta, demo1b.log, demo1b.meta, demo2.log, demo2.meta en
+  /tmp/hsp392-pilot/ (preservados durante la sesion).
+- target/test-affected/report-demo1.json, report-demo1b.json,
+  report-demo2.json; runs 20261206T022218Z-3e0521a.json (demo 1) y el de la
+  demo 1b y la demo 2 en target/reports/runs/.

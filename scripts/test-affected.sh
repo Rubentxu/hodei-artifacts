@@ -32,6 +32,14 @@
 #   --openapi       corre el gate del contrato aunque no haya cambios
 #   --plan          solo calcula y ensena el plan: no corre nada
 #   --no-bounded    corre sin los limites de recursos de `bounded`
+#   --budget-seconds N  presupuesto de pared de la ejecucion: al agotarse se
+#                 paran con fencing los grupos de proceso propios, lo no
+#                 corrido queda NOT_RUN con motivo, el candidato y la
+#                 evidencia se guardan y se propone la reevaluacion
+#                 seleccionable (--only-gates)
+#   --only-gates A,B    corre solo esos gates; el resto queda NOT_RUN con
+#                 motivo (reevaluacion seleccionable: una corrida parcial
+#                 nunca cuenta como verde entero)
 #   --report RUTA   donde escribe el informe JSON
 #
 # Salida: 0 si todo esta bien, 1 si algo falla.
@@ -49,6 +57,8 @@ RUN_OPENAPI=0
 PLAN_ONLY=0
 USE_BOUNDED="auto"
 REPORT_PATH=""
+BUDGET_SECONDS="0"
+ONLY_GATES=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -57,6 +67,14 @@ while [ $# -gt 0 ]; do
         --openapi) RUN_OPENAPI=1 ;;
         --plan) PLAN_ONLY=1 ;;
         --no-bounded) USE_BOUNDED="0" ;;
+        --budget-seconds)
+            shift
+            BUDGET_SECONDS="${1:-}"
+            ;;
+        --only-gates)
+            shift
+            ONLY_GATES="${1:-}"
+            ;;
         --report)
             shift
             REPORT_PATH="${1:-}"
@@ -77,6 +95,18 @@ done
 if [ ! -f "${PLANNER}" ]; then
     echo "falta el planificador ${PLANNER}: no se puede saber que hay que correr" >&2
     exit 1
+fi
+
+case "${BUDGET_SECONDS}" in
+    ""|0) BUDGET_SECONDS="0" ;;
+    *[!0-9]*)
+        echo "--budget-seconds necesita un entero positivo, recibido: '${BUDGET_SECONDS}'" >&2
+        exit 2
+        ;;
+esac
+if [ -n "${ONLY_GATES}" ] && [ "${PLAN_ONLY}" = "1" ]; then
+    echo "--only-gates con --plan no filtra nada: un plan no ejecuta gates" >&2
+    exit 2
 fi
 
 # ───────────────────────── el repositorio ─────────────────────────
@@ -155,6 +185,37 @@ echo "  commit: ${HEAD_COMMIT} (${BRANCH})"
 echo "  ficheros cambiados: $(printf '%s\n' "${FILES}" | grep -c . || true)"
 
 python3 "${PLANNER}" explain --plan "${PLAN_DIR}/plan.json"
+
+# ─────────────────── la seleccion de reevaluacion ───────────────────
+
+# --only-gates (HSP-392): reevaluacion seleccionable. Los gates fuera de la
+# seleccion se declaran NOT_RUN con su motivo: una corrida parcial nunca
+# cuenta como verde entero.
+declare -A ONLY_GATES_SET=()
+if [ -n "${ONLY_GATES}" ]; then
+    PLAN_GATES="$(python3 - "${PLAN_DIR}/plan.json" <<'PYSEL'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    plan = json.load(handle)
+for gate in plan.get("gates", []):
+    print(gate["gate"])
+PYSEL
+)"
+    IFS=',' read -r -a SELECTED_GATES <<< "${ONLY_GATES}"
+    for SELECTED in "${SELECTED_GATES[@]}"; do
+        SELECTED="$(printf '%s' "${SELECTED}" | tr -d '[:space:]')"
+        [ -n "${SELECTED}" ] || continue
+        if ! printf '%s\n' "${PLAN_GATES}" | grep -q -x -- "${SELECTED}"; then
+            echo "--only-gates: el gate '${SELECTED}' no existe en el plan" >&2
+            exit 2
+        fi
+        ONLY_GATES_SET["${SELECTED}"]=1
+    done
+    echo "── seleccion ──"
+    echo "  --only-gates: solo se ejecutan los gates de la seleccion; el resto queda NOT_RUN"
+fi
 
 # ───────────────────────── los limites ─────────────────────────
 
@@ -254,6 +315,73 @@ sanitize_key() {
     printf '%s' "$1" | tr ':/ ' '___'
 }
 
+# ───────────── presupuesto de entrega y cancelacion (HSP-392) ─────────────
+#
+# `--budget-seconds N` pone un presupuesto de pared a la ejecucion. Al
+# agotarse: se paran SOLO los grupos de proceso que este script registro
+# para sus propios pasos (fencing: cada paso corre en su propio grupo con
+# `set -m` y el vigilante manda TERM, y tras una gracia KILL, a esos grupos
+# y a ninguno mas de la maquina), todo gate no ejecutado queda NOT_RUN con
+# su motivo (un cancelado no es un FAIL y nunca es un PASS), el candidato y
+# la evidencia quedan guardados (plan, results, phases, logs, informe) y se
+# propone la reevaluacion seleccionable con --only-gates.
+#
+# El estado es POR CORRIDA (namespacing con $$): dos corridas concurrentes
+# del script no comparten registros ni flag, un vigilante huerfano no puede
+# barrer el WORKERS_DIR de otra corrida, y un flag escrito por una corrida no
+# rotula la de al lado. El pid puede reciclarse: por eso el borrado al empezar
+# la ejecucion limpia SIEMPRE las rutas de esta corrida.
+BUDGET_ACTIVE=0
+WORKERS_DIR="${PLAN_DIR}/budget.$$.workers.d"
+EXPIRED_FLAG="${PLAN_DIR}/budget.$$.expired"
+WATCHDOG_PID=""
+
+register_worker() {
+    : > "${WORKERS_DIR}/$1"
+}
+
+unregister_worker() {
+    rm -f "${WORKERS_DIR}/$1"
+}
+
+budget_expired() {
+    [ -f "${EXPIRED_FLAG}" ]
+}
+
+# El vigilante del presupuesto: espera la fecha limite, declara el
+# agotamiento y frena los grupos registrados. No mira ninguna otra cosa de
+# la maquina: lo que no registro este script no es candidato.
+budget_watchdog() {
+    local deadline="$1" pgid
+    while [ "$(now_ms)" -lt "${deadline}" ]; do
+        sleep 1
+    done
+    : > "${EXPIRED_FLAG}"
+    if [ -d "${WORKERS_DIR}" ]; then
+        for pgid in "${WORKERS_DIR}"/*; do
+            [ -e "${pgid}" ] || continue
+            kill -TERM -- "-$(basename "${pgid}")" 2>/dev/null || true
+        done
+    fi
+    sleep 5
+    if [ -d "${WORKERS_DIR}" ]; then
+        for pgid in "${WORKERS_DIR}"/*; do
+            [ -e "${pgid}" ] || continue
+            kill -KILL -- "-$(basename "${pgid}")" 2>/dev/null || true
+        done
+    fi
+}
+
+# La seleccion --only-gates cubre algun gate de este grupo de compilacion.
+group_has_selected_gate() {
+    [ -f "${SCHEDULE_DIR}/compile_plan_groups.tsv" ] || return 1
+    awk -F'\t' -v grupo="$1" -v sel="${ONLY_GATES}" '
+        BEGIN { n = split(sel, partes, ","); for (i in partes) wanted[partes[i]] = 1 }
+        $1 == grupo && ($2 in wanted) { found = 1 }
+        END { exit found ? 0 : 1 }
+    ' "${SCHEDULE_DIR}/compile_plan_groups.tsv"
+}
+
 write_result_file() {
     local file="$1" gate="$2" status="$3" duration="$4" exit_code="$5" note="$6"
     printf '%s\t%s\t%s\t%s\t%s\n' "${gate}" "${status}" "${duration}" "${exit_code}" "${note}" > "${file}"
@@ -296,6 +424,14 @@ with open(os.path.join(out_dir, "compile_plan.tsv"), "w", encoding="utf-8") as c
         cp_out.write(SEP.join([f"{idx:04d}", group_name, cmd]) + "\n")
         for gate_name in group.get("gates") or []:
             gate_to_compile_group[gate_name] = group_name
+
+# Group -> gates map for the --only-gates selection (HSP-392): a compile
+# group only runs when one of its gates is in the selection.
+with open(os.path.join(out_dir, "compile_plan_groups.tsv"), "w", encoding="utf-8") as grp_out:
+    for idx, group in enumerate(compile_plan, start=1):
+        group_name = clean(group.get("group"), f"group-{idx}")
+        for gate_name in group.get("gates") or []:
+            grp_out.write(group_name + "\t" + clean(gate_name, "-") + "\n")
 
 gates = plan.get("gates") or []
 gates_by_name = {}
@@ -364,7 +500,7 @@ fi
 # wrapper INSIDE the bound so the rusage covers the real process tree.
 run_step() {
     local command="$1" log="$2"
-    local usage="${log}.${BASHPID:-$$}.usage" start end
+    local usage="${log}.${BASHPID:-$$}.usage" start end step_pid step_pgid
     local -a wrapper=()
     : > "${usage}"
     if [ "${HAVE_TIME}" = "1" ]; then
@@ -372,7 +508,30 @@ run_step() {
     fi
 
     start="$(now_ms)"
-    if [ "${USE_BOUNDED}" = "1" ]; then
+    if [ "${BUDGET_ACTIVE}" = "1" ]; then
+        # Paso cercado (HSP-392): se registra el GRUPO REAL del paso, no su
+        # pid. En el shell principal con `set -m` el paso es lider de su
+        # grupo (pgid == pid), pero dentro del subshell worker de la lane
+        # paralela NO lo es (bash 5.3: hereda el grupo del worker), y un
+        # kill -- -pid ajeno a un grupo falla con ESRCH. El pgid leido de ps
+        # es correcto en ambos carriles; si el paso ya termino, no hay nada
+        # que registrar.
+        if [ "${USE_BOUNDED}" = "1" ]; then
+            bounded "${wrapper[@]}" bash -c "${command}" > "${log}" 2>&1 &
+        else
+            "${wrapper[@]}" bash -c "${command}" > "${log}" 2>&1 &
+        fi
+        step_pid=$!
+        step_pgid="$(ps -o pgid= -p "${step_pid}" 2>/dev/null || true)"
+        step_pgid="$(printf '%s' "${step_pgid}" | tr -d '[:space:]')"
+        if [ -n "${step_pgid}" ]; then
+            register_worker "${step_pgid}"
+        fi
+        if wait "${step_pid}" 2>/dev/null; then STEP_EXIT=0; else STEP_EXIT=$?; fi
+        if [ -n "${step_pgid}" ]; then
+            unregister_worker "${step_pgid}"
+        fi
+    elif [ "${USE_BOUNDED}" = "1" ]; then
         bounded "${wrapper[@]}" bash -c "${command}" > "${log}" 2>&1 && STEP_EXIT=0 || STEP_EXIT=$?
     else
         "${wrapper[@]}" bash -c "${command}" > "${log}" 2>&1 && STEP_EXIT=0 || STEP_EXIT=$?
@@ -461,11 +620,30 @@ run_compile_plan() {
 
         echo "── ${compile_key} ──"
         echo "  ${command}"
+
+        if [ -n "${ONLY_GATES}" ] && ! group_has_selected_gate "${group}"; then
+            write_result_file "${result_file}" "${compile_key}" "NOT_RUN" 0 0 \
+                "sin gates en la seleccion --only-gates"
+            append_phase_file "${phase_file}" "${compile_key}" compile NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+            printf '  %-28s %-8s %s\n' "${compile_key}" "NOT_RUN" "fuera de la seleccion --only-gates"
+            continue
+        fi
+        if budget_expired; then
+            write_result_file "${result_file}" "${compile_key}" "NOT_RUN" 0 0 \
+                "presupuesto agotado: el paso de compilacion no llego a ejecutarse"
+            append_phase_file "${phase_file}" "${compile_key}" compile NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+            printf '  %-28s %-8s %s\n' "${compile_key}" "NOT_RUN" "presupuesto agotado"
+            continue
+        fi
+
         run_step "${command}" "${compile_log}"
 
         if [ "${STEP_EXIT}" -eq 0 ]; then
             status="PASS"
             note="log: ${compile_log}"
+        elif budget_expired; then
+            status="NOT_RUN"
+            note="cancelado por presupuesto agotado (fencing de grupos propios); codigo de salida ${STEP_EXIT}; log: ${compile_log}"
         else
             status="FAIL"
             note="codigo de salida ${STEP_EXIT}; log: ${compile_log}"
@@ -598,6 +776,11 @@ run_gate() {
                 note="${note}; log: ${log}"
                 append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
                     "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+            elif budget_expired; then
+                status="NOT_RUN"
+                note="cancelado por presupuesto agotado (fencing de grupos propios); codigo de salida ${exit_code}; log: ${log}"
+                append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
+                    "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
             else
                 status="FAIL"
                 note="codigo de salida ${exit_code}; log: ${log}"
@@ -652,7 +835,14 @@ run_gate() {
                     note="${note}; log: ${log}"
                     append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
                         "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+                elif budget_expired; then
+                    status="NOT_RUN"
+                    note="cancelado por presupuesto agotado (fencing de grupos propios); codigo de salida ${exit_code}; log: ${log}"
+                    append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
+                        "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
                 else
+                    status="FAIL"
+                    note="codigo de salida ${exit_code}; log: ${log}"
                     append_phase_file "${phase_file}" "${gate}" execution FAIL \
                         "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
                 fi
@@ -678,6 +868,10 @@ run_gate() {
             note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
             note="${note}; log: ${log}"
             append_phase_file "${phase_file}" "${gate}" "${phase}" NOT_RUN "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
+        elif budget_expired; then
+            status="NOT_RUN"
+            note="cancelado por presupuesto agotado (fencing de grupos propios); codigo de salida ${exit_code}; log: ${log}"
+            append_phase_file "${phase_file}" "${gate}" "${phase}" NOT_RUN "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
         else
             status="FAIL"
             note="codigo de salida ${exit_code}; log: ${log}"
@@ -693,6 +887,9 @@ run_gate() {
             status="NOT_RUN"
             note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
             note="${note}; log: ${log}"
+        elif budget_expired; then
+            status="NOT_RUN"
+            note="cancelado por presupuesto agotado (fencing de grupos propios); codigo de salida ${exit_code}; log: ${log}"
         else
             status="FAIL"
             note="codigo de salida ${exit_code}; log: ${log}"
@@ -729,6 +926,7 @@ run_parallel_lane() {
     local -a active_pids=()
     local -a all_pids=()
     local -a worker_gates=()
+    local -a worker_idxs=()
     local -a worker_results=()
     local -a worker_outs=()
     local -a worker_errs=()
@@ -741,6 +939,21 @@ run_parallel_lane() {
         out_file="${OUTPUT_DIR}/${idx}_${safe_gate}.out"
         err_file="${OUTPUT_DIR}/${idx}_${safe_gate}.err"
         res_file="${RESULTS_DIR}/${idx}_${safe_gate}.tsv"
+
+        if [ -n "${ONLY_GATES}" ] && [ -z "${ONLY_GATES_SET[${gate}]:-}" ]; then
+            write_result_file "${res_file}" "${gate}" "NOT_RUN" 0 0 \
+                "fuera de la seleccion --only-gates (reevaluacion seleccionable)"
+            append_phase_file "${PHASES_DIR}/${idx}_${safe_gate}.tsv" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+            printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "fuera de la seleccion --only-gates"
+            continue
+        fi
+        if budget_expired; then
+            write_result_file "${res_file}" "${gate}" "NOT_RUN" 0 0 \
+                "presupuesto agotado: cancelado con fencing de grupos propios antes de ejecutarse"
+            append_phase_file "${PHASES_DIR}/${idx}_${safe_gate}.tsv" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+            printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "presupuesto agotado"
+            continue
+        fi
 
         while [ "${#active_pids[@]}" -ge "${MAX_JOBS}" ]; do
             wait -n 2>/dev/null || true
@@ -762,28 +975,51 @@ run_parallel_lane() {
                 "${test_threads}" "${command}" "${reason}" "parallel_isolated"
         ) < /dev/null > "${out_file}" 2> "${err_file}" &
         pid=$!
+        # El fencing de esta lane (HSP-392) vive en el GRUPO del worker: con
+        # el `set -m` del presupuesto, este subshell SI es lider de su grupo
+        # (pgid == pid) y contiene al paso y todo su arbol; el paso interior
+        # no es lider, asi que el registro que importa es este. Solo con
+        # presupuesto: sin el no hay vigilante ni registro que mantener.
+        if [ "${BUDGET_ACTIVE}" = "1" ]; then
+            register_worker "${pid}"
+        fi
         active_pids+=("${pid}")
         all_pids+=("${pid}")
         worker_gates+=("${gate}")
+        worker_idxs+=("${idx}")
         worker_results+=("${res_file}")
         worker_outs+=("${out_file}")
         worker_errs+=("${err_file}")
     done
 
-    local i worker_rc
+    local i worker_rc safe_gate
     for i in "${!all_pids[@]}"; do
         worker_rc=0
         wait "${all_pids[$i]}" || worker_rc=$?
+        if [ "${BUDGET_ACTIVE}" = "1" ]; then
+            unregister_worker "${all_pids[$i]}"
+        fi
         if [ -s "${worker_outs[$i]}" ]; then
             cat "${worker_outs[$i]}"
         fi
         if [ -s "${worker_errs[$i]}" ]; then
             cat "${worker_errs[$i]}" >&2
         fi
-        # Fail-closed guard if a background worker died before writing its result.
+        # Fail-closed guard if a background worker died before writing its
+        # result. If the budget did it (fencing of the worker group), the
+        # honest label is NOT_RUN: a cancellation is not a failure.
         if [ ! -s "${worker_results[$i]}" ]; then
-            write_result_file "${worker_results[$i]}" "${worker_gates[$i]}" "FAIL" 0 "${worker_rc:-1}" \
-                "worker paralelo termino inesperadamente (codigo ${worker_rc:-1})"
+            if budget_expired; then
+                safe_gate="$(printf '%s' "${worker_gates[$i]}" | tr ':' '_')"
+                write_result_file "${worker_results[$i]}" "${worker_gates[$i]}" "NOT_RUN" 0 "${worker_rc:-1}" \
+                    "cancelado por presupuesto agotado (fencing del grupo del worker); codigo de salida ${worker_rc:-1}"
+                append_phase_file "${PHASES_DIR}/${worker_idxs[$i]}_${safe_gate}.tsv" \
+                    "${worker_gates[$i]}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+                printf '  %-28s %-8s %s\n' "${worker_gates[$i]}" "NOT_RUN" "presupuesto agotado (worker cancelado)"
+            else
+                write_result_file "${worker_results[$i]}" "${worker_gates[$i]}" "FAIL" 0 "${worker_rc:-1}" \
+                    "worker paralelo termino inesperadamente (codigo ${worker_rc:-1})"
+            fi
         fi
     done
 }
@@ -805,6 +1041,21 @@ run_serial_lane() {
     local idx gate kind package compile_group test_threads command reason
     for row in "${rows[@]}"; do
         IFS=$'\x1f' read -r idx gate kind package compile_group test_threads command reason <<< "${row}"
+        safe_gate="$(printf '%s' "${gate}" | tr ':' '_')"
+        if [ -n "${ONLY_GATES}" ] && [ -z "${ONLY_GATES_SET[${gate}]:-}" ]; then
+            write_result_file "${RESULTS_DIR}/${idx}_${safe_gate}.tsv" "${gate}" "NOT_RUN" 0 0 \
+                "fuera de la seleccion --only-gates (reevaluacion seleccionable)"
+            append_phase_file "${PHASES_DIR}/${idx}_${safe_gate}.tsv" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+            printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "fuera de la seleccion --only-gates"
+            continue
+        fi
+        if budget_expired; then
+            write_result_file "${RESULTS_DIR}/${idx}_${safe_gate}.tsv" "${gate}" "NOT_RUN" 0 0 \
+                "presupuesto agotado: cancelado con fencing de grupos propios antes de ejecutarse"
+            append_phase_file "${PHASES_DIR}/${idx}_${safe_gate}.tsv" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+            printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "presupuesto agotado"
+            continue
+        fi
         run_gate "${idx}" "${gate}" "${kind}" "${package}" "${compile_group}" \
             "${test_threads}" "${command}" "${reason}" "serial_exclusive"
     done
@@ -826,9 +1077,31 @@ consolidate_tsv_dir() {
 
 echo "── ejecucion ──"
 RUN_START_MS="$(now_ms)"
+# El estado de una corrida anterior no puede envenenar esta: sin este
+# borrado, un budget.expired viejo cancelaria una corrida sin presupuesto.
+rm -f "${EXPIRED_FLAG}"
+rm -rf "${WORKERS_DIR}"
+if [ "${BUDGET_SECONDS}" -gt 0 ]; then
+    BUDGET_ACTIVE=1
+    set -m
+    mkdir -p "${WORKERS_DIR}"
+    budget_watchdog "$(( RUN_START_MS + BUDGET_SECONDS * 1000 ))" &
+    WATCHDOG_PID=$!
+    # El vigilante muere con su script: en salida normal (ya lo matamos
+    # abajo), por senal (TERM/INT convierten en exit para que corra el trap
+    # de EXIT), y su estado es de esta corrida y de nadie mas.
+    trap 'trap - TERM INT; kill "${WATCHDOG_PID}" 2>/dev/null || true; rm -rf "${WORKERS_DIR}"; rm -f "${EXPIRED_FLAG}"' EXIT
+    trap 'exit 143' TERM
+    trap 'exit 130' INT
+    echo "  presupuesto: ${BUDGET_SECONDS} s de pared; al agotarse se paran solo los grupos propios (fencing)"
+fi
 run_compile_plan
 run_parallel_lane
 run_serial_lane
+if [ "${BUDGET_ACTIVE}" = "1" ] && [ -n "${WATCHDOG_PID}" ]; then
+    kill "${WATCHDOG_PID}" 2>/dev/null || true
+    wait "${WATCHDOG_PID}" 2>/dev/null || true
+fi
 RUN_END_MS="$(now_ms)"
 WALL_DURATION_MS=$(( RUN_END_MS - RUN_START_MS ))
 
@@ -864,6 +1137,25 @@ if [ -f "${SCRIPT_DIR}/test-cost-history.py" ]; then
         :
     else
         echo "aviso: no se pudo registrar el historico de coste de pruebas (el veredicto no cambia)" >&2
+    fi
+fi
+
+# Presupuesto agotado (HSP-392): el informe ya dice cuantos gates quedaron
+# sin ejecutar; aqui se nombra la reevaluacion seleccionable. Un cancelado
+# nunca cuenta como verde.
+if budget_expired; then
+    # La propuesta nombra solo lo pendiente del PRESUPUESTO: lo excluido por
+    # --only-gates no es pendiente de nadie, fue excluido a proposito.
+    PENDING_GATES="$(awk -F'\t' '$2 == "NOT_RUN" && $5 !~ /fuera de la seleccion/ { print $1 }' "${RESULTS}" | paste -sd ',' -)"
+    echo "── presupuesto agotado ──"
+    echo "  la ejecucion supero el presupuesto de ${BUDGET_SECONDS} s:"
+    echo "  se pararon solo los grupos de proceso registrados por este script (fencing)."
+    if [ -n "${PENDING_GATES}" ]; then
+        echo "  gates no ejecutados (NOT_RUN; un cancelado nunca es un PASS): ${PENDING_GATES}"
+        echo "  reevaluacion seleccionable:"
+        echo "    scripts/test-affected.sh ${BASE_REF} --only-gates \"${PENDING_GATES}\""
+    else
+        echo "  no quedaban gates pendientes al agotarse el presupuesto."
     fi
 fi
 

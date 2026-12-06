@@ -1,0 +1,127 @@
+HSP-392 - [REV-07] Ronda de correccion post-revision: fencing real de la lane
+paralela, estado por corrida, propuesta sin excluidos
+================================================================================
+
+Fecha: 2026-12-06. Trabajador: worker HSP-392. Revision previa: CORREGIR con
+F1 (P1), F2 (P2), F3 (P3), F4 (P3). Reglas intactas: sin push/PR/merge, sin
+backlog, codigo y commits en espanol sin acentos.
+Arbol final de la ronda: los commits F1/F2/F3 sobre b5544b7 (ver pie); la
+DEMO 3 y la suite focal corren atribuidas al arbol con los tres fixes.
+
+F1 (P1) -- el fencing era inoperante en parallel_isolated
+---------------------------------------------------------
+Probe propio en bash 5.3.15 (el de la maquina), antes de tocar nada:
+
+  worker subshell pid=4085877 pgid=4085877   -> lider de grupo (set -m del
+                                                shell principal)
+  paso interior  pid=4085879 pgid=4085878    -> NO es lider: hereda el grupo
+                                                del worker; kill -- -paso
+                                                devolvia ESRCH
+  flags $- dentro del subshell: "hmBc"       -> sigue mostrando m: no sirve
+                                                para discriminar
+
+El vigilante hacia kill -TERM/-KILL -- "-<pid del paso>": en la lane
+paralela ambas barridas fallaban con ESRCH y el paso corria hasta su fin
+natural. Confirmado con el test focal paralelo ANTES del fix: sleeper de
+45 s como gate paralelo con presupuesto de 2 s -> la corrida duro 45.7 s
+(el sleeper llego a su fin; ROJO por la razon correcta).
+
+Fix (probe-backed): el LIDER es el worker.
+  - run_parallel_lane registra el $! del worker (pgid == pid; su grupo
+    contiene al paso y todo su arbol) y lo desregistra al recolectarlo;
+    solo con presupuesto activo.
+  - run_step registra el PGID REAL del paso (ps -o pgid=), no su pid:
+    correcto en ambos carriles (en el shell principal pgid == pid; en el
+    worker, el grupo del worker, que es el mismo que ya registro la lane).
+  - Si el presupuesto mata al worker, este muere sin escribir resultado:
+    la recoleccion lo rotula NOT_RUN "cancelado por presupuesto agotado
+    (fencing del grupo del worker)", no FAIL (cancelar no es fracasar).
+
+DEMO 3 -- cancelacion real en la lane paralela (arbol con F1+F2+F3)
+-------------------------------------------------------------------
+Comando: scripts/test-affected.sh origin/main --budget-seconds 90
+El plan escalado (50 gates: cambio en scripts de CI) tiene compile_plan
+caliente de 1.2 s y una lane paralela con la mayoria de los gates; el
+presupuesto de 90 s vence en mitad de la lane.
+Resultados (report-demo3.json, wall 95561 ms; resultado NOT_RUN; exit 1):
+  - compile_plan: PASS en 1174 ms (cache de demo2b; el presupuesto no lo
+    toco: termino antes del deadline).
+  - 5 gates PARALELOS cancelados EN PLENA EJECUCION por el fencing del
+    grupo del worker (nota "cancelado por presupuesto agotado (fencing
+    del grupo del worker); codigo de salida 143"):
+      clippy:hodei-artifacts-api, clippy:hodei-catalog-storage,
+      clippy:hodei-counterfactual, test:hodei-catalog,
+      test:hodei-catalog-storage
+    (5 y no 4 porque entre la ronda TERM y la deteccion del hueco libre
+    la lane llego a lanzar un worker mas, tambien cancelado).
+  - 4 gates PASS (terminaron antes del deadline).
+  - 41 gates NOT_RUN "presupuesto agotado: ... antes de ejecutarse"
+    (la lane dejo de lanzar al vencer el presupuesto).
+  - Proceso ajeno setsid (sleep 300, sesion propia): SOBREVIVE
+    (FENCING_OK, pid 4126468).
+  - Procesos propios tras la gracia: cargo 0, rustc 0.
+  - Propuesta impresa sin excluidos por seleccion (no hubo seleccion en
+    esta demo; el filtro queda fijado por su test).
+
+F2 (P2) -- estado de corrida por pid y vigilante sin huerfanos
+--------------------------------------------------------------
+Antes: budget.workers.d y budget.expired eran rutas fijas compartidas.
+Tres caminos de riesgo: (a) una corrida B sin presupuesto borraba los
+registros de A y dejaba su vigilante ciego; (b) el flag de A rotulaba la
+corrida de B con "presupuesto agotado" sin presupuesto; (c) el vigilante
+huerfano de A (script muerto por senal) barreria el registro de B en su
+deadline antiguo.
+Fix: budget.$$.workers.d y budget.$$.expired (namespacing por $$). Dos
+corridas concurrentes no se pisam; el vigilante de A solo puede barrer SU
+directorio. El pid puede reciclarse: el borrado incondicional al empezar
+la ejecucion (fix b009596) limpia SIEMPRE las rutas propias. Trap minimo
+SOLO con presupuesto activo: en EXIT mata al vigilante y limpia sus
+ficheros; TERM/INT convierten en exit para que el trap corra. Sin
+presupuesto no hay traps ni cambios de comportamiento. NOT_RUN declarado:
+las corridas muertas por SIGKILL dejan su budget.<pid>.* hasta limpieza
+manual (SIGKILL no es trapeable).
+Los tests budgetless existentes (stale flag, flujo sin presupuesto) se
+mantienen verdes: el flag viejo de nombre fijo ya no se lee jamas.
+
+F3 (P3) -- propuesta sin excluidos por seleccion
+------------------------------------------------
+El listado de reevaluacion tras presupuesto tomaba todos los NOT_RUN,
+incluidos los excluidos por --only-gates (que no estan pendientes de
+nadie). Fix: el filtro excluye por motivo de seleccion. Test nuevo que
+fija el caso: seleccionado slow (cancelado por el presupuesto, aparece en
+la propuesta), excluido extra (NO aparece), quick paso (NO aparece).
+
+F4 (P3) -- contenedores de compose/helm: declarado, no mitigado
+---------------------------------------------------------------
+Los contenedores docker/podman de compose-smoke/test-helm-chart son hijos
+del daemon y viven FUERA del grupo cercado; el TERM del presupuesto no les
+ejecuta el trap cleanup EXIT y el KILL de gracia (5 s) no los alcanza.
+Mitigar exigia gracia por tipo de gate o un down pre-KILL: el vigilante
+solo conoce pgids, no tipos; se DECLARA como limite en docs/ci-strategy.md
+(en los planes de las demos de esta tarea no habia gate compose/helm).
+
+Verificacion proporcional
+-------------------------
+- Suite focal completa: BudgetCancellationTests (7 tests: el caso paralelo
+  nuevo, el de propuesta sin excluidos, y los 5 de presupuesto previos) +
+  las 15 previas del fichero = 22/22 OK sobre el arbol final de la ronda.
+- El test paralelo se verifico ROJO antes del fix (45.7 s > 30 s) y VERDE
+  despues (< 30 s, sleeper muerto, proceso ajeno sobrevive).
+- DEMO 3 real en la lane paralela (arbol final), log y reporte preservados.
+
+Not_run de esta ronda
+---------------------
+- Cancelacion de un gate compose/helm real bajo presupuesto: NOT_RUN (no
+  hubo gate compose/helm en el plan; el escape queda declarado en doc).
+- Corridas concurrentes reales A/B sobre el mismo target/test-affected:
+  NOT_RUN con corrida viva paralela (el namespacing y el trap estan
+  cubiertos por diseno y por la suite; dos corridas simultaneas comparten
+  ademas plan.json/results.d, cuyo conflicto es previo a esta tarea).
+
+Artefactos
+----------
+- /tmp/hsp392-pilot/: demo3.log, demo3.meta, report-demo3.json copiado,
+  probe de bash (salida citada arriba), v1/v2/final de los ficheros para
+  los commits separados por fix.
+- Commits de la ronda: 464252b (F1), 88a7373 (F2), 38d8fe8 (F3), mas el
+  commit de esta evidencia y la lectura de doc.
