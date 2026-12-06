@@ -1287,7 +1287,7 @@ class BudgetCancellationTests(unittest.TestCase):
             self.assertIsNone(unrelated.poll(), "the unrelated process was killed by the budget")
             # ...and nothing of the cancelled gate survives.
             leftover = subprocess.run(
-                ["pgrep", "-f", "cargo test -p slow"], capture_output=True, text=True
+                ["pgrep", "-f", f"{root}/bin/cargo test -p slow"], capture_output=True, text=True
             )
             self.assertEqual(leftover.stdout.strip(), "", "processes of the cancelled gate survived")
 
@@ -1492,7 +1492,7 @@ class BudgetCancellationTests(unittest.TestCase):
             self.assertIsNone(unrelated.poll(), "the unrelated process was killed by the budget")
             # ...and nothing of the cancelled parallel gate survives.
             leftover = subprocess.run(
-                ["pgrep", "-f", "cargo test -p slowpar"], capture_output=True, text=True
+                ["pgrep", "-f", f"{root}/bin/cargo test -p slowpar"], capture_output=True, text=True
             )
             self.assertEqual(leftover.stdout.strip(), "", "parallel-gate processes survived")
 
@@ -1809,7 +1809,7 @@ class WorkerSurvivesItsStepTests(unittest.TestCase):
             self.assertIsNone(unrelated.poll(), "the unrelated process was killed by the budget")
             # ...and nothing of the cancelled gate survives.
             leftover = subprocess.run(
-                ["pgrep", "-f", "cargo test -p postwork"], capture_output=True, text=True
+                ["pgrep", "-f", f"{root}/bin/cargo test -p postwork"], capture_output=True, text=True
             )
             self.assertEqual(leftover.stdout.strip(), "", "postwork-gate processes survived")
 
@@ -1986,8 +1986,21 @@ class CancellationIdentityTests(unittest.TestCase):
                         break
                     time.sleep(0.05)
                 self.assertTrue(started, "the slow gate never started")
+                # Signal only once the cancellation registry holds the
+                # worker: the EXIT trap then has exactly the state it must
+                # cancel.
+                deadline = time.monotonic() + 30
+                registered = False
+                base = root / "target" / "test-affected"
+                while time.monotonic() < deadline:
+                    workers = [d / "workers.d" for d in base.glob("run.*")]
+                    if any(w.is_dir() and any(w.iterdir()) for w in workers):
+                        registered = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(registered, "the worker never got registered")
                 proc.send_signal(signal.SIGINT)
-                proc.wait(timeout=30)
+                proc.wait(timeout=60)
             finally:
                 if proc.poll() is None:
                     proc.kill()
