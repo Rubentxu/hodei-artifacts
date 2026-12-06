@@ -151,8 +151,12 @@ pub struct AppState {
     pub(crate) content_store: Option<Arc<dyn BlobStore>>,
     /// Where the verified reads (HSP-405) keep their private spool: local
     /// disk, under the deployment's own content root, wired with the
-    /// store itself.
-    pub(crate) verified_spool_dir: std::path::PathBuf,
+    /// store itself. `None` -- the unwired default -- means the
+    /// deployment did not declare a private spool place, and the seam
+    /// **refuses verified serving** with a named verdict instead of
+    /// falling back to anything unverified or to a world-readable temp
+    /// directory.
+    pub(crate) verified_spool_dir: Option<std::path::PathBuf>,
     /// The deployment's readiness probe.
     ///
     /// It is a port and not a check: the `/health/ready` handler does not
@@ -413,7 +417,7 @@ impl AppState {
             apt_snapshot_store: None,
             rpm_snapshot_store: None,
             content_store: None,
-            verified_spool_dir: std::env::temp_dir().join("hodei-verified-spool"),
+            verified_spool_dir: None,
             readiness: Arc::new(crate::readiness::NothingRequired),
             gc: None,
             scrub: None,
@@ -512,7 +516,7 @@ impl AppState {
             apt_snapshot_store: None,
             rpm_snapshot_store: None,
             content_store: None,
-            verified_spool_dir: std::env::temp_dir().join("hodei-verified-spool"),
+            verified_spool_dir: None,
             readiness: Arc::new(crate::readiness::NothingRequired),
             gc: None,
             scrub: None,
@@ -896,9 +900,10 @@ impl AppState {
     /// Inject where the verified reads keep their private spool (HSP-405):
     /// the bootstrap puts it under the content root the deployment
     /// already owns, so the spool lives where the disk is already
-    /// counted.
+    /// counted. Without this wiring, verified serving answers the named
+    /// `VerifiedSpoolUnwired` refusal -- it never falls back.
     pub fn with_verified_spool_dir(mut self, spool_dir: std::path::PathBuf) -> Self {
-        self.verified_spool_dir = spool_dir;
+        self.verified_spool_dir = Some(spool_dir);
         self
     }
 

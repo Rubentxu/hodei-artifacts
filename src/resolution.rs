@@ -68,6 +68,17 @@ pub enum ResolutionError {
     Conflict(&'static str),
     /// Required catalog, store, or identity provider is unavailable.
     Unavailable,
+    /// The deployment never wired a private spool place for the verified
+    /// reads (HSP-405): verified serving is refused -- never fallen back
+    /// to an unverified read, never moved to a shared temp directory.
+    VerifiedSpoolUnwired,
+    /// The spool budget of the data plane stayed saturated past the
+    /// backpressure window (HSP-405/HSP-403): the explicit negative of a
+    /// strict read, with the `Retry-After` the budget advertised.
+    SpoolSaturated {
+        /// Seconds to wait, when the budget declared them.
+        retry_after_secs: Option<u64>,
+    },
     /// Operation or configuration is not supported in this release.
     NotImplemented(&'static str),
     /// HTTP method is not allowed for this repository or route.
@@ -143,6 +154,16 @@ impl ResolutionError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the surface is not available".to_string(),
             ),
+            Self::VerifiedSpoolUnwired => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "verified serving is not available: this deployment did not                  wire a private spool for it"
+                    .to_string(),
+            ),
+            Self::SpoolSaturated { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the spool budget of the data plane is saturated; the strict                  read does not degrade"
+                    .to_string(),
+            ),
             Self::NotImplemented(reason) => (StatusCode::NOT_IMPLEMENTED, reason.to_string()),
             Self::MethodNotAllowed(reason) => (StatusCode::METHOD_NOT_ALLOWED, reason.to_string()),
             Self::BadGateway(reason) => (StatusCode::BAD_GATEWAY, reason.to_string()),
@@ -177,6 +198,9 @@ impl ResolutionError {
             Self::Admission(refusal) if refusal.state == "pending" => {
                 Some(ADMISSION_RETRY_AFTER_SECS)
             }
+            // The spool budget's own hint travels whole: what the budget
+            // advertised is what the client gets (HSP-405 review P3-1).
+            Self::SpoolSaturated { retry_after_secs } => *retry_after_secs,
             _ => None,
         }
     }
@@ -1280,13 +1304,31 @@ pub(crate) const THE_VERIFIED_SMALL_BYTES: u64 = 1024 * 1024;
 pub(crate) fn the_verified_reader(
     state: &AppState,
 ) -> Result<hodei_hub::verified_read::VerifiedReader, ResolutionError> {
-    let store = Arc::clone(the_content_store(state)?);
     let gate: Arc<dyn hodei_hub::verified_read::VerifiedReadGate> =
         Arc::clone(&state.upload_budget) as _;
-    Ok(hodei_hub::verified_read::VerifiedReader::strict(
-        store,
+    the_verified_reader_of(
+        Arc::clone(the_content_store(state)?),
         Some(gate),
         state.verified_spool_dir.clone(),
+    )
+}
+
+/// The seam's reader over its ingredients, with the unwired-spool
+/// verdict where it is testable: the strict read spools privately or
+/// does not run -- an unwired spool place is the named refusal, never a
+/// shared temp directory and never an unverified fallback.
+pub(crate) fn the_verified_reader_of(
+    store: Arc<dyn BlobStore>,
+    gate: Option<Arc<dyn hodei_hub::verified_read::VerifiedReadGate>>,
+    spool_dir: Option<std::path::PathBuf>,
+) -> Result<hodei_hub::verified_read::VerifiedReader, ResolutionError> {
+    let Some(spool_dir) = spool_dir else {
+        return Err(ResolutionError::VerifiedSpoolUnwired);
+    };
+    Ok(hodei_hub::verified_read::VerifiedReader::strict(
+        store,
+        gate,
+        spool_dir,
         THE_VERIFIED_SMALL_BYTES,
     ))
 }
@@ -1312,9 +1354,12 @@ pub(crate) fn the_verified_error(
         }
         TheError::Store(_) => ResolutionError::Unavailable,
         // The explicit negatives: the content does not fit the declared
-        // spool, or the gate is saturated. Never a degraded read.
+        // spool, or the gate is saturated. Never a degraded read; the
+        // saturation keeps the budget's `Retry-After` hint whole.
         TheError::SpoolExceeds | TheError::BufferExceeds => ResolutionError::PayloadTooLarge,
-        TheError::SpoolSaturated { .. } => ResolutionError::Unavailable,
+        TheError::SpoolSaturated { retry_after_secs } => ResolutionError::SpoolSaturated {
+            retry_after_secs: *retry_after_secs,
+        },
         TheError::SpoolWrite(_) => ResolutionError::Unavailable,
         // The other contract is disabled at birth; no handler reaches it.
         TheError::TrustedStreamingDisabled => ResolutionError::Internal,
@@ -2273,7 +2318,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn a_saturated_spool_gate_is_unavailable() {
+        async fn a_saturated_spool_gate_is_the_named_saturation_verdict() {
             let content = the_large_content();
             let (store, _directory, digest) = a_store_with(&content).await;
             let budget = the_budget(64 * 1024 * 1024, 4 * 1024 * 1024);
@@ -2285,14 +2330,18 @@ mod tests {
             let (reader, _spool) = the_reader(store, budget).await;
             let answer = reader.the_whole(&digest, Some(content.len() as u64)).await;
             let error = answer.expect_err("the saturation is the refusal");
+            let translated = the_verified_error(&error);
             assert!(
                 matches!(
-                    the_verified_error(&error),
-                    super::super::ResolutionError::Unavailable
+                    translated,
+                    super::super::ResolutionError::SpoolSaturated {
+                        retry_after_secs: Some(2)
+                    }
                 ),
-                "the saturation translates to Unavailable, got {:?}",
-                the_verified_error(&error)
+                "the saturation is the named verdict with the budget's own \
+                 hint (the test budget advertises 2), got {translated:?}"
             );
+            assert_eq!(translated.the_retry_after(), Some(2));
         }
 
         #[tokio::test]
@@ -2316,6 +2365,53 @@ mod tests {
                 ),
                 "the corruption translates to Untrustworthy"
             );
+        }
+
+        /// The unwired spool place is the named refusal: the seam
+        /// refuses verified serving instead of moving it to a shared
+        /// temp directory or falling back to anything unverified.
+        #[test]
+        fn an_unwired_spool_place_is_a_named_refusal_not_a_fallback() {
+            let directory = TempDir::new().expect("the temporal directory");
+            let store = FileBlobStore::new(directory.path()).expect("the store");
+            let budget = the_budget(1024 * 1024, 1024 * 1024);
+            let gate: Arc<dyn hodei_hub::verified_read::VerifiedReadGate> = Arc::new(budget);
+            let unwired = super::super::the_verified_reader_of(Arc::new(store), Some(gate), None);
+            assert!(
+                matches!(
+                    unwired,
+                    Err(super::super::ResolutionError::VerifiedSpoolUnwired)
+                ),
+                "the unwired spool is VerifiedSpoolUnwired: {unwired:?}"
+            );
+        }
+
+        /// The saturation verdict keeps the budget's `Retry-After` hint
+        /// whole, on the error and on the HTTP adapter (review P3-1).
+        #[test]
+        fn the_saturation_verdict_keeps_the_retry_after_hint() {
+            let error = VerifiedReadError::SpoolSaturated {
+                retry_after_secs: Some(9),
+            };
+            let translated = the_verified_error(&error);
+            assert!(
+                matches!(
+                    translated,
+                    super::super::ResolutionError::SpoolSaturated {
+                        retry_after_secs: Some(9)
+                    }
+                ),
+                "the hint travels in the seam error: {translated:?}"
+            );
+            assert_eq!(
+                translated.the_retry_after(),
+                Some(9),
+                "the hint reaches the Retry-After header"
+            );
+            let silent = the_verified_error(&VerifiedReadError::SpoolSaturated {
+                retry_after_secs: None,
+            });
+            assert_eq!(silent.the_retry_after(), None, "no hint, no header");
         }
 
         #[tokio::test]

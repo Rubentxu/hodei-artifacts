@@ -12,13 +12,18 @@
 //! - **Large**: a **private spool** under the data-plane budget. The
 //!   native read session (HSP-401) fixes object and expected length
 //!   before the first byte; the chunks stream once, are hashed
-//!   incrementally and land in a spool file this module opens and
-//!   **holds on to**: the same descriptor is the one that serves later,
-//!   and no name is ever reopened between the hash and the delivery.
-//!   When the session is exhausted, the digest is settled: on a mismatch
-//!   the spool dies and `Corrupted` comes back without a byte served; on
-//!   a match the verified spool serves -- and the spool name is removed
-//!   at the handover, so the descriptor is the only handle left.
+//!   incrementally and land in a spool file this module created for
+//!   itself (`create_new`, `0o600`, in a `0o700` directory of the
+//!   caller's choosing). When the session is exhausted, the digest is
+//!   settled: on a mismatch the spool dies and `Corrupted` comes back
+//!   without a byte served; on a match the verified spool serves -- by
+//!   **reopening its own private name on every serving operation** and
+//!   **proving the opened file's identity** (same device, same inode,
+//!   same size) against the descriptor the verification wrote. The
+//!   mutable-name hazard -- another writer changing the bytes behind a
+//!   shared path between the hash and the delivery -- does not exist for
+//!   a name that only this read ever holds, and the identity proof makes
+//!   it a refusal instead of a guess even if it did.
 //! - **Refusal over degradation**: without a block manifest, a strict
 //!   range verifies the whole artifact first and then serves the interval
 //!   from what is verified. If the artifact does not fit the declared
@@ -38,7 +43,8 @@
 //!   verdict exists.
 //! - Mixing origins: a verified read is bound to **one** digest of **one**
 //!   store for its whole life; the verified spool serves from its own
-//!   descriptor and from no other source.
+//!   private file -- identity-proved on every read -- and from no other
+//!   source.
 //!
 //! The budget is consumed, not re-declared (HSP-403): the caller wires a
 //! [`VerifiedReadGate`] over the joint data-plane budget, and the buffer
@@ -195,8 +201,9 @@ pub enum VerifiedContent {
         lease: Box<dyn VerifiedLease>,
     },
     /// The large route: the artifact, whole, hashed to its digest while
-    /// it streamed once into a private spool file, and served from **the
-    /// same descriptor** the verification wrote.
+    /// it streamed once into a private spool file, and served from that
+    /// file -- every serving read proves it against the identity of the
+    /// descriptor the verification wrote.
     OnSpool(VerifiedSpool),
 }
 
@@ -213,7 +220,7 @@ impl VerifiedContent {
     ///
     /// The interval bounds were checked before the content was even
     /// opened; a serving failure of the spool is an I/O verdict of the
-    /// descriptor, not a silent short answer.
+    /// private file, not a silent short answer.
     pub async fn the_interval(
         &self,
         offset: u64,
@@ -241,15 +248,17 @@ impl VerifiedContent {
     }
 }
 
-/// The verified private spool: one descriptor, opened once, written by
-/// the verification and served **unchanged**.
+/// The verified private spool: created for one read, written by the
+/// verification, and served **unchanged**.
 ///
-/// The file had a name of its own while it was written, but the name is
-/// removed at the handover: the descriptor the verification wrote is the
-/// only handle the serving has, so no mutation of any name between the
-/// hash and the delivery can change what the client receives. The lease
-/// of the spool travels with the descriptor and dies with it; the data
-/// dies with the descriptor, on any exit.
+/// The discipline is **identity-proved reopening**: the serving opens
+/// the spool **by its private name** on every operation and proves the
+/// opened file against the identity -- device, inode, size -- taken from
+/// the descriptor the verification wrote, at the handover. A file that
+/// is not the verified one is a refusal, never bytes. The name is born
+/// with the read, is held by nobody else, and is removed when the read
+/// dies -- on any exit, Drop included, which is what a cancellation is.
+/// The budget lease dies with the spool; the data dies with the name.
 pub struct VerifiedSpool {
     /// The private name of the verified spool file. Born with the read,
     /// known to nobody else, removed when the read dies: the mutable-name
@@ -568,8 +577,8 @@ impl VerifiedReader {
     }
 
     /// The large route: private spool under the budget, one streaming
-    /// pass of the native session, incremental SHA-256, and the same
-    /// descriptor for the serving.
+    /// pass of the native session, incremental SHA-256, and the serving
+    /// from the spool file, identity-proved on every read.
     async fn the_spooled(
         &self,
         digest: &ContentDigest,
@@ -702,14 +711,25 @@ struct SpoolGuard {
 impl SpoolGuard {
     /// Creates the private spool file under `directory`.
     async fn create(directory: &Path) -> Result<Self, VerifiedReadError> {
-        tokio::fs::create_dir_all(directory)
-            .await
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // The directory is the caller's private-spool place: created
+        // here and narrowed to owner-only (0o700): no group or other
+        // bit survives, whatever the umask was.
+        std::fs::create_dir_all(directory)
+            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
             .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
         let path = directory.join(format!("verified-{}.spool", new_spool_id()));
-        // The create is one syscall on the caller's thread: the private
-        // spool has no reason to go through the blocking pool, and the
+        // The create is exclusive (`create_new`) and private to the
+        // owner (0o600, umask permitting): nobody can pre-plant the name
+        // or read along. One syscall on the caller's thread; the
         // descriptor stays owned by the thread that verifies with it.
-        let file = std::fs::File::create(&path)
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
             .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
         Ok(Self {
             path: Some(path),
@@ -1141,12 +1161,19 @@ mod tests {
             THE_SMALL_BYTES,
         );
         // Without a declared length the reader takes the store metadata,
-        // which now agrees with the truncated file -- so the failure has
-        // to come from the serving of the verified spool, not before.
-        // With the declared length the verdict is at open. Both are
-        // refusals; the strict one is the one under contract.
+        // which now agrees with the truncated file: the session opens,
+        // the truncated stream is hashed whole, and the digest verdict
+        // -- the digest names the FULL content -- fails as `Corrupted`
+        // before a byte is served. With the declared length the verdict
+        // is at open, `LengthMismatch`. Both are closed refusals.
         let answer = reader.the_whole(&digest, None).await;
-        assert!(answer.is_ok() || answer.is_err(), "it answers");
+        assert!(
+            matches!(
+                answer,
+                Err(VerifiedReadError::Store(BlobError::Corrupted { .. }))
+            ),
+            "the truncated stream fails the digest verdict: {answer:?}"
+        );
         let answer = reader
             .the_whole(&digest, Some(the_large_content().len() as u64))
             .await;
@@ -1277,6 +1304,42 @@ mod tests {
         assert!(VerifiedContract::Strict.is_enabled());
         assert!(!VerifiedContract::TrustedStreaming.is_enabled());
         assert_eq!(VerifiedContract::default(), VerifiedContract::Strict);
+    }
+
+    /// The private spool is born private: exclusive create, owner-only
+    /// mode on the file (0o600, umask permitting) and on the directory
+    /// (0o700): no group or other bit survives, so nobody can read along
+    /// or pre-plant the name.
+    #[tokio::test]
+    async fn the_private_spool_is_born_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = TempDir::new().expect("the temporal directory");
+        let mut guard = SpoolGuard::create(directory.path())
+            .await
+            .expect("the spool");
+        guard.write(b"private bytes").expect("the chunk");
+        let path = guard
+            .path
+            .clone()
+            .expect("the guard holds the name while it verifies");
+        let file_mode = std::fs::metadata(&path)
+            .expect("the spool file")
+            .permissions()
+            .mode();
+        assert_eq!(
+            file_mode & 0o077,
+            0,
+            "the spool file carries no group or other permission: {file_mode:o}"
+        );
+        let dir_mode = std::fs::metadata(directory.path())
+            .expect("the spool directory")
+            .permissions()
+            .mode();
+        assert_eq!(
+            dir_mode & 0o077,
+            0,
+            "the spool directory carries no group or other permission: {dir_mode:o}"
+        );
     }
 
     /// The strict range checks its bounds before any reading: an

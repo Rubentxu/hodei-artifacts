@@ -177,6 +177,12 @@ impl Failure {
                 RawApiError::Offline(reason) => (StatusCode::SERVICE_UNAVAILABLE, (*reason).into()),
                 RawApiError::ReservedNamespace(reason) => (StatusCode::FORBIDDEN, reason.clone()),
                 RawApiError::Admission(_) => error.the_verdict(),
+                // The named verdicts of the verified read speak for
+                // themselves (HSP-405): unwired spool and spool
+                // saturation are the 503s they are named to be.
+                RawApiError::VerifiedSpoolUnwired | RawApiError::SpoolSaturated { .. } => {
+                    error.the_verdict()
+                }
                 RawApiError::Internal => {
                     (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())
                 }
