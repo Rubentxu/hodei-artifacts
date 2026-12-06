@@ -303,6 +303,22 @@ pub struct S3ContentConfig {
     /// Default: absent (conservative).
     #[serde(default)]
     pub profile: Option<String>,
+    /// The part size of the multipart upload, in bytes (HSP-403): the
+    /// in-flight memory of one write session is bounded by
+    /// `part_size * max_inflight_parts`, and the parts pending plus the
+    /// one being built draw the budget's multipart class. Must respect
+    /// the minimum S3 accepts for every part that is not the last: five
+    /// megabytes.
+    ///
+    /// Default: absent (the store's own 8 MiB).
+    #[serde(default)]
+    pub part_size: Option<u64>,
+    /// How many parts one write session allows in flight before waiting
+    /// (HSP-403). Must be at least 1.
+    ///
+    /// Default: absent (the store's own 4).
+    #[serde(default)]
+    pub max_inflight_parts: Option<u32>,
 }
 
 fn the_default_s3_tls() -> bool {
@@ -428,6 +444,23 @@ impl ContentConfig {
             // declared matrix exists to prevent. Absent is the
             // conservative path, and it is a legitimate choice.
             (ContentBackend::S3, Some(table)) => {
+                // The multipart shape (HSP-403): the part size keeps the
+                // S3 minimum of five megabytes — every part that is not
+                // the last one — and there cannot be zero in-flight
+                // parts. Absent keeps the store's own defaults.
+                if let Some(part_size) = table.part_size {
+                    const S3_MINIMUM_PART: u64 = 5 * 1024 * 1024;
+                    if part_size < S3_MINIMUM_PART {
+                        return Err(ConfigError::Message(format!(
+                            "Invalid content configuration: [content.s3].part_size ({part_size}) is below the minimum S3 accepts for every part that is not the last ({S3_MINIMUM_PART}). Set HODEI_CONTENT__S3__PART_SIZE at or above it"
+                        )));
+                    }
+                }
+                if table.max_inflight_parts == Some(0) {
+                    return Err(ConfigError::Message(
+                        "Invalid content configuration: [content.s3].max_inflight_parts cannot be zero: a session that may hold no part cannot ever write. Set HODEI_CONTENT__S3__MAX_INFLIGHT_PARTS to at least 1".to_string(),
+                    ));
+                }
                 match &table.profile {
                     None => Ok(()),
                     Some(name) if name.trim().is_empty() => Ok(()),
@@ -1121,6 +1154,78 @@ pub struct UploadBudgetConfig {
     /// Default: 1.
     #[serde(default = "the_default_upload_retry_after_secs")]
     pub retry_after_secs: u64,
+    /// The named bundle of joint limits the data plane resolves (HSP-403):
+    /// `lean`, `balanced` or `throughput`. The absent profile is
+    /// `balanced` — a deployment that says nothing gets what it had plus
+    /// the joint classes. A name outside the set is refused with the
+    /// declared names, the same fail-closed shape the S3 capability
+    /// profile uses (HSP-402): an incompatible profile is never guessed.
+    ///
+    /// Default: absent (balanced).
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// Concurrent validation workers: the validation CPU has its own
+    /// turns, decoupled from the upload turnstile. Must be at least 1.
+    ///
+    /// Default: the profile's (balanced: 4).
+    #[serde(default)]
+    pub max_concurrent_validations: Option<usize>,
+    /// Concurrent live staging streams (multipart sessions). Must be at
+    /// least 1.
+    ///
+    /// Default: the profile's (balanced: 4).
+    #[serde(default)]
+    pub max_multipart_sessions: Option<usize>,
+    /// Bytes the multipart class holds at once: the parts pending and the
+    /// one being built, across every live session. Must not exceed
+    /// `max_in_flight_bytes`; when the S3 backend is declared it must fit
+    /// at least one full session (`part_size * (max_inflight_parts + 1)`).
+    ///
+    /// Default: the profile's (balanced: half the pool).
+    #[serde(default)]
+    pub max_multipart_bytes: Option<usize>,
+    /// Concurrent maintenance transfers (collection sweeps, verification,
+    /// repairs). Must be at least 1.
+    ///
+    /// Default: the profile's (balanced: 1).
+    #[serde(default)]
+    pub max_maintenance_transfers: Option<usize>,
+    /// Bytes maintenance holds at once: a SHARE of the pool, never the
+    /// whole, so a sweep cannot monopolize the interactive traffic. Must
+    /// not exceed `max_in_flight_bytes`.
+    ///
+    /// Default: the profile's (balanced: a quarter of the pool).
+    #[serde(default)]
+    pub max_maintenance_bytes: Option<usize>,
+    /// Live leases per account (HSP-403 AC#3): the fairness the budget
+    /// enforces without saying anything about whether a blob exists and
+    /// without ever replacing the per-request authorization. `0` is the
+    /// DECLARED unlimited, and it is valid.
+    ///
+    /// Default: 0 (the declared unlimited).
+    #[serde(default)]
+    pub max_concurrent_per_account: Option<usize>,
+    /// Staging disk ceiling, in bytes (HSP-403 AC#2): the spool gate is
+    /// its own budget, not the RAM pool. `0` is the DECLARED unlimited,
+    /// and it is valid: the local staging of the file store stays outside
+    /// the limit and the margin is declared.
+    ///
+    /// Default: 0 (the declared unlimited).
+    #[serde(default)]
+    pub max_spool_bytes: Option<usize>,
+    /// How many replicas the deployment runs. The deployment's ceiling is
+    /// per replica TIMES replicas, EXPOSED for operators and observability
+    /// and NEVER a semaphore: each replica keeps enforcing its own pool,
+    /// because a semaphore of one process does not know about the replicas
+    /// it does not live in. Must be at least 1.
+    ///
+    /// Default: 1.
+    #[serde(default = "the_default_deployment_replicas")]
+    pub deployment_replicas: u32,
+}
+
+fn the_default_deployment_replicas() -> u32 {
+    1
 }
 
 fn the_default_upload_max_metadata_bytes() -> usize {
@@ -1152,12 +1257,33 @@ impl Default for UploadBudgetConfig {
             max_concurrent_uploads: the_default_upload_max_concurrent_uploads(),
             acquire_timeout_ms: the_default_upload_acquire_timeout_ms(),
             retry_after_secs: the_default_upload_retry_after_secs(),
+            profile: None,
+            max_concurrent_validations: None,
+            max_multipart_sessions: None,
+            max_multipart_bytes: None,
+            max_maintenance_transfers: None,
+            max_maintenance_bytes: None,
+            max_concurrent_per_account: None,
+            max_spool_bytes: None,
+            deployment_replicas: the_default_deployment_replicas(),
         }
     }
 }
 
 impl UploadBudgetConfig {
-    /// Validates upload budget fields and coherence against `server.max_body_size`.
+    /// The pool of this configuration: the in-flight bytes every class of
+    /// the replica draws from.
+    fn the_pool(&self) -> usize {
+        self.max_in_flight_bytes
+    }
+
+    /// Validates upload budget fields and coherence against `server.max_body_size`,
+    /// the joint classes included (HSP-403): a profile outside the declared
+    /// names is refused with them; zero turns and zero replicas are
+    /// refused; a class cap above the pool or past the semaphore's permit
+    /// range is refused; a DECLARED profile whose minimum memory the pool
+    /// does not meet is refused with its name. `0` per account and `0`
+    /// spool are the declared unlimited, and they are valid.
     pub fn validate(&self, server_max_body_size: usize) -> Result<(), ConfigError> {
         if self.max_metadata_bytes == 0 {
             return Err(ConfigError::Message(
@@ -1199,21 +1325,160 @@ impl UploadBudgetConfig {
                 "Invalid upload_budget configuration: retry_after_secs must be at least 1 second, and 0 was given".to_string(),
             ));
         }
+        // The joint classes (HSP-403): the same fail-closed shapes, one
+        // declaration at a time.
+        let profile = self.the_profile()?;
+        if let Some(name) = &self.profile {
+            // A DECLARED profile brings its minimum memory: below it the
+            // class shares would be nonsense, and the refusal names the
+            // profile and the minimum it needs.
+            let minimum = profile.the_minimum_pool();
+            if self.the_pool() < minimum {
+                return Err(ConfigError::Message(format!(
+                    "Invalid upload_budget configuration: profile '{}' needs a max_in_flight_bytes of at least {minimum} bytes, and {} was given",
+                    name,
+                    self.the_pool()
+                )));
+            }
+        }
+        for (value, field) in [
+            (self.max_concurrent_validations, "max_concurrent_validations"),
+            (self.max_multipart_sessions, "max_multipart_sessions"),
+            (self.max_maintenance_transfers, "max_maintenance_transfers"),
+        ] {
+            if value == Some(0) {
+                return Err(ConfigError::Message(format!(
+                    "Invalid upload_budget configuration: {field} must be at least 1: a class with zero turns cannot ever be admitted. Set HODEI_UPLOAD_BUDGET__{0} to at least 1",
+                    field.to_uppercase()
+                )));
+            }
+        }
+        if self.deployment_replicas == 0 {
+            return Err(ConfigError::Message(
+                "Invalid upload_budget configuration: deployment_replicas must be at least 1: a deployment runs at least the replica reading this. Set HODEI_UPLOAD_BUDGET__DEPLOYMENT_REPLICAS to at least 1".to_string(),
+            ));
+        }
+        let pool = self.the_pool();
+        for (value, field) in [
+            (self.max_multipart_bytes, "max_multipart_bytes"),
+            (self.max_maintenance_bytes, "max_maintenance_bytes"),
+        ] {
+            if let Some(value) = value {
+                if value == 0 {
+                    return Err(ConfigError::Message(format!(
+                        "Invalid upload_budget configuration: {field} must be greater than zero: a class share of zero bytes starves the class forever. Set HODEI_UPLOAD_BUDGET__{0} to a positive byte share",
+                        field.to_uppercase()
+                    )));
+                }
+                if value > u32::MAX as usize {
+                    return Err(ConfigError::Message(format!(
+                        "Invalid upload_budget configuration: {field} ({value}) must be at most {} (the semaphore's permit range)",
+                        u32::MAX
+                    )));
+                }
+                if value > pool {
+                    return Err(ConfigError::Message(format!(
+                        "Invalid upload_budget configuration: {field} ({value}) cannot exceed max_in_flight_bytes ({pool}): a class share above the pool it draws from is incoherent"
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
+    /// The declared profile, refused with the names when outside them.
+    fn the_profile(
+        &self,
+    ) -> Result<crate::upload_budget::BudgetProfile, ConfigError> {
+        match &self.profile {
+            None => Ok(crate::upload_budget::BudgetProfile::Balanced),
+            Some(name) => crate::upload_budget::BudgetProfile::from_name(name).ok_or_else(|| {
+                ConfigError::Message(format!(
+                    "Invalid upload_budget configuration: profile = \"{}\" is not a declared \
+                     bundle; use one of lean, balanced, throughput (or leave it absent for \
+                     the balanced defaults)",
+                    name
+                ))
+            }),
+        }
+    }
+
+    /// Resolves the joint per-replica limits (HSP-403): the profile's
+    /// coherent bundle over the pool, the explicit overrides winning, and
+    /// the declared unlimited (`0`) for per-account and spool when the
+    /// deployment says nothing.
+    pub fn the_joint_limits(
+        &self,
+    ) -> Result<crate::upload_budget::DataPlaneLimits, ConfigError> {
+        let profile = self.the_profile()?;
+        let pool = self.the_pool();
+        let (validations, sessions, multipart, transfers, maintenance) =
+            profile.the_class_defaults(pool);
+        let resolved = crate::upload_budget::DataPlaneLimits {
+            profile,
+            max_concurrent_validations: self.max_concurrent_validations.unwrap_or(validations),
+            max_multipart_sessions: self.max_multipart_sessions.unwrap_or(sessions),
+            max_multipart_bytes: self.max_multipart_bytes.unwrap_or(multipart),
+            max_maintenance_transfers: self.max_maintenance_transfers.unwrap_or(transfers),
+            max_maintenance_bytes: self.max_maintenance_bytes.unwrap_or(maintenance),
+            max_concurrent_per_account: self.max_concurrent_per_account.unwrap_or(0),
+            max_spool_bytes: self.max_spool_bytes.unwrap_or(0),
+            replicas: self.deployment_replicas,
+            per_replica_bytes: pool,
+        };
+        Ok(resolved)
+    }
+
     /// Builds the runtime [`crate::upload_budget::UploadBudget`] anchored to
-    /// `server.max_body_size`.
+    /// `server.max_body_size`, JOINT over the resolved data-plane limits
+    /// (HSP-403): the upload gate the npm and PyPI contracts know, plus
+    /// the joint classes drawn over the very same pool.
+    ///
+    /// # Panics
+    ///
+    /// Panics when the configuration was never validated: every caller
+    /// validates first (`AppConfig::validate`), the same contract
+    /// `UploadBudget::new` has always had with its zero invariants.
     pub fn the_budget(&self, server_max_body_size: usize) -> crate::upload_budget::UploadBudget {
-        crate::upload_budget::UploadBudget::new(crate::upload_budget::UploadBudgetLimits {
+        let limits = crate::upload_budget::UploadBudgetLimits {
             max_metadata_bytes: self.max_metadata_bytes,
             max_payload_bytes: self.max_payload_bytes.unwrap_or(server_max_body_size),
             max_in_flight_bytes: self.max_in_flight_bytes,
             max_concurrent_uploads: self.max_concurrent_uploads,
             acquire_timeout: std::time::Duration::from_millis(self.acquire_timeout_ms),
             retry_after_secs: self.retry_after_secs,
-        })
+        };
+        let joint = self
+            .the_joint_limits()
+            .expect("the upload budget configuration is validated before the budget is built");
+        crate::upload_budget::UploadBudget::the_joint_budget(limits, joint)
     }
+}
+
+/// The deployment's real resources, declared so the budget can be checked
+/// against them (HSP-403 AC#2, AC#4).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourcesConfig {
+    /// The limits of the container the replica runs in.
+    #[serde(default)]
+    pub limits: ResourceLimits,
+}
+
+/// The limits of the container the replica runs in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceLimits {
+    /// The memory the container gives this replica, in bytes. When it is
+    /// declared, the joint budget plus the DECLARED uncovered margin
+    /// (SDK read windows, TLS buffers, framing buffers, allocator
+    /// overhead) has to fit inside it: a budget that eats the whole
+    /// container starves everything the budget cannot name, and the
+    /// refusal says both numbers.
+    ///
+    /// Default: absent (no container claim to check against).
+    #[serde(default)]
+    pub memory_bytes: Option<u64>,
 }
 
 /// The mirror of an upstream MCP registry (HSP-380).
@@ -1563,6 +1828,12 @@ pub struct AppConfig {
     /// Memory and concurrency budgets for npm and PyPI package uploads (HSP-338).
     #[serde(default)]
     pub upload_budget: UploadBudgetConfig,
+
+    /// The real resources the replica runs in (HSP-403): the claim the
+    /// joint budget is checked against, with the declared uncovered
+    /// margin. Absent is a deployment that made no container claim.
+    #[serde(default)]
+    pub resources: Option<ResourcesConfig>,
 
     /// The public address of the deployment: the URL the clients are
     /// told about, and the proxies whose forwarded headers are believed.
@@ -2021,10 +2292,55 @@ impl AppConfig {
         self.investigation.validate()?;
         self.quota.validate()?;
         self.upload_budget.validate(self.server.max_body_size)?;
+        self.validate_data_plane()?;
         self.public_url.validate()?;
         self.signing.validate()?;
         self.trust.validate()?;
         self.mcp.validate()?;
+        Ok(())
+    }
+
+    /// The joint data plane checked ACROSS tables (HSP-403): the multipart
+    /// class must fit at least one full write session of the declared S3
+    /// backend (the parts pending and the one being built), and the joint
+    /// budget plus the DECLARED uncovered margin must fit the memory the
+    /// container claims in `[resources.limits]`.
+    fn validate_data_plane(&self) -> Result<(), ConfigError> {
+        let joint = self.upload_budget.the_joint_limits()?;
+        if self.content.backend == ContentBackend::S3 {
+            if let Some(table) = &self.content.s3 {
+                let part_size = table.part_size.unwrap_or(8 * 1024 * 1024);
+                let inflight = table.max_inflight_parts.unwrap_or(4) as u64;
+                // The parts pending and the one being built: inflight + 1
+                // parts of the part size, per session.
+                let one_session = part_size.saturating_mul(inflight.saturating_add(1));
+                let class_bytes = joint.max_multipart_bytes as u64;
+                if class_bytes < one_session {
+                    return Err(ConfigError::Message(format!(
+                        "Invalid upload_budget configuration: max_multipart_bytes ({}) cannot hold one session of parts of the declared S3 backend (part_size {part_size} x {} parts in flight plus the one being built = {one_session} bytes). Raise max_multipart_bytes, lower part_size or max_inflight_parts",
+                        joint.max_multipart_bytes,
+                        inflight
+                    )));
+                }
+            }
+        }
+        if let Some(resources) = &self.resources {
+            if let Some(memory_bytes) = resources.limits.memory_bytes {
+                let need = self
+                    .upload_budget
+                    .max_in_flight_bytes
+                    .saturating_add(crate::upload_budget::THE_DECLARED_UNBUDGETED_MARGIN_BYTES);
+                if need as u64 > memory_bytes {
+                    return Err(ConfigError::Message(format!(
+                        "Invalid upload_budget configuration: the joint budget ({}) plus the declared uncovered margin ({}) needs {} bytes and [resources.limits] memory_bytes declares {}: a budget that eats the whole container starves everything the budget cannot name. Lower max_in_flight_bytes or raise memory_bytes",
+                        self.upload_budget.max_in_flight_bytes,
+                        crate::upload_budget::THE_DECLARED_UNBUDGETED_MARGIN_BYTES,
+                        need,
+                        memory_bytes
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3637,7 +3953,10 @@ mod hsp403_data_plane_config_tests {
 
     fn the_upload_budget_from(toml: &str) -> UploadBudgetConfig {
         let built = ::config::Config::builder()
-            .add_source(::config::File::from_str(toml, ::config::FileFormat::Toml))
+            .add_source(::config::File::from_str(
+                &format!("[upload_budget]\n{toml}"),
+                ::config::FileFormat::Toml,
+            ))
             .build()
             .expect("the table is valid TOML");
         built
@@ -3657,10 +3976,25 @@ mod hsp403_data_plane_config_tests {
             .expect("the table deserializes into the content configuration")
     }
 
-    fn the_config_with_budget(pool: usize) -> UploadBudgetConfig {
-        UploadBudgetConfig {
-            max_in_flight_bytes: pool,
-            ..Default::default()
+    /// A base the whole validation can run over: the graph profile the
+    /// service requires, everything else default.
+    fn an_app_config_with_graph() -> AppConfig {
+        AppConfig {
+            graph: Some(hodei_graph_client::GraphClientConfig {
+                endpoint: "127.0.0.1:9080".to_string(),
+                tls: hodei_graph_client::GraphTlsConfig {
+                    enabled: false,
+                    ca_cert_path: None,
+                    client_cert_path: None,
+                    client_key_path: None,
+                    server_name: None,
+                },
+                credentials: None,
+                connect_timeout_ms: 5_000,
+                request_timeout_ms: 30_000,
+                namespace: 0,
+            }),
+            ..AppConfig::default()
         }
     }
 
@@ -3739,8 +4073,11 @@ mod hsp403_data_plane_config_tests {
             let config = the_upload_budget_from(&format!("max_in_flight_bytes = {pool}\n{toml}\n"));
             let error = config
                 .validate(64 * 1024 * 1024)
-                .unwrap_or_else(|_| panic!("{field} = 0 is refused"));
-            let _ = error;
+                .expect_err(&format!("{field} = 0 is refused"));
+            assert!(
+                error.to_string().contains(field),
+                "the refusal names the field: {error}"
+            );
         }
         let unlimited = the_upload_budget_from(&format!(
             "max_in_flight_bytes = {pool}\nmax_concurrent_per_account = 0\nmax_spool_bytes = 0\n"
@@ -3856,7 +4193,7 @@ bucket = "hodei-content"
         );
         config.validate().expect("the defaults are valid");
 
-        let mut app = AppConfig::default();
+        let mut app = an_app_config_with_graph();
         app.content = the_content_table_from(
             r#"
 [content]
@@ -3885,7 +4222,7 @@ bucket = "hodei-content"
     /// numbers.
     #[test]
     fn the_budget_and_its_declared_margin_must_fit_resources_limits() {
-        let mut app = AppConfig::default();
+        let mut app = an_app_config_with_graph();
         app.upload_budget = the_upload_budget_from("max_in_flight_bytes = 134217728\n");
         app.resources = Some(ResourcesConfig {
             limits: ResourceLimits {
@@ -3915,15 +4252,17 @@ bucket = "hodei-content"
     /// ceiling is their product.
     #[test]
     fn the_deployment_ceiling_is_per_replica_times_replicas() {
-        let config = the_upload_budget_from(
-            "max_in_flight_bytes = 2048\ndeployment_replicas = 3\nmax_concurrent_per_account = 0\nmax_spool_bytes = 0\n",
-        );
+        let pool = 8 * 1024 * 1024;
+        let config = the_upload_budget_from(&format!(
+            "max_in_flight_bytes = {pool}\ndeployment_replicas = 3\nmax_concurrent_per_account = 0\nmax_spool_bytes = 0\n"
+        ));
         config
             .validate(64 * 1024 * 1024)
             .expect("replicas are a declaration, not a semaphore");
         let joint = config.the_joint_limits().expect("resolved");
         assert_eq!(joint.replicas, 3);
-        assert_eq!(joint.the_deployment_ceiling(), 2048 * 3);
+        assert_eq!(joint.per_replica_bytes, pool);
+        assert_eq!(joint.the_deployment_ceiling(), pool * 3);
     }
 
     /// AC#4: the credentials stay outside the TOML: a table that carries
@@ -3950,7 +4289,8 @@ secret_key = "wJalrXUtnFEMI"
 "#,
         );
         assert_eq!(
-            clean, with_fake_credentials,
+            serde_json::to_value(&clean).expect("the table serializes"),
+            serde_json::to_value(&with_fake_credentials).expect("the table serializes"),
             "no credential key reaches the configuration"
         );
     }

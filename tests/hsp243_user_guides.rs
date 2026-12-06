@@ -556,6 +556,8 @@ fn every_serde_config_field_is_documented_in_configuration_md() {
         region: Some("r".into()),
         tls: true,
         profile: None,
+        part_size: None,
+        max_inflight_parts: None,
     });
     config.graph = Some(GraphClientConfig {
         endpoint: "127.0.0.1:9080".into(),
