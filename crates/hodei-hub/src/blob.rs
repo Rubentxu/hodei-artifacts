@@ -1051,15 +1051,23 @@ impl BlobWriteSession for FileBlobWriteSession {
         // read again. When the session was reopened cold --another
         // process wrote the first bytes--, the local hasher does NOT
         // cover them: comparing that partial digest against what was declared would give
-        // a false `DigestMismatch` and abort a good upload. It is
-        // recomputed over the complete staging, only once, on publishing.
+        // a false `DigestMismatch` and abort a good upload. The staging
+        // is then verified BY STREAM (HSP-406): one continuous read in
+        // bounded chunks, the digest computed incrementally inside that
+        // pass, and the length counted from the bytes actually read.
+        // The staging is never collected whole into the process.
         let found = if self.covers_all {
             ContentDigest::sha256(hex_of(&self.hasher.finalize_reset()))
         } else {
-            let bytes = tokio::fs::read(&self.staging_path)
-                .await
-                .map_err(|error| BlobError::Unavailable(error.to_string()))?;
-            ContentDigest::of_bytes(&bytes)
+            let (digest, streamed) = verify_the_staging_by_stream(&self.staging_path).await?;
+            if streamed != self.written {
+                self.discard();
+                return Err(BlobError::LengthMismatch {
+                    expected: self.written,
+                    found: streamed,
+                });
+            }
+            digest
         };
 
         // The length is checked against the declared one.
@@ -1820,6 +1828,41 @@ fn hex_of(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// Verifies a staging file **by stream** (HSP-406).
+///
+/// One continuous read of the whole file in bounded chunks -- the same
+/// bound a read session serves --, the SHA-256 computed incrementally
+/// inside that pass, and the length counted from the bytes actually
+/// read. The process never holds the staging whole: its memory does not
+/// grow with the size of the artifact. The verdict travels with the
+/// count, so the caller can name a staging shorter than the offset the
+/// journal declared.
+///
+/// Returns `(digest, bytes_read)`.
+async fn verify_the_staging_by_stream(path: &Path) -> Result<(ContentDigest, u64), BlobError> {
+    use tokio::io::AsyncReadExt;
+    let mut file = match tokio::fs::File::open(path).await {
+        Ok(file) => file,
+        Err(error) => return Err(BlobError::Unavailable(error.to_string())),
+    };
+    let mut hasher = Sha256::new();
+    let mut streamed = 0u64;
+    let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+    loop {
+        let granted = file
+            .read(&mut chunk)
+            .await
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        if granted == 0 {
+            break;
+        }
+        hasher.update(&chunk[..granted]);
+        streamed += granted as u64;
+    }
+    let digest = ContentDigest::sha256(hex_of(&hasher.finalize()));
+    Ok((digest, streamed))
 }
 
 /// Renews the date of a blob: "it was used now".
