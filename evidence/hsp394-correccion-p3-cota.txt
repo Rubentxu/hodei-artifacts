@@ -1,0 +1,162 @@
+HSP-394 - Ronda de correccion P3: la cota declarada se cumple en el grupo
+==========================================================================
+
+Fecha: 2026-12-06. Worker: HSP-394. Veredicto goldfish aislado: CORREGIR
+solo P3 (ni perdidas ni repeticiones ni isLatest miente; el problema es
+que la cota DECLARADA en la doc de producto no se cumplia literalmente en
+la superficie group, y eso toca el AC #3 «cota declarada y testeada»).
+
+P3-1 - el relleno de ventanas del grupo no pagaba el presupuesto
+-----------------------------------------------------------------
+El bucle de relleno de ventanas de miembro (the_group_page,
+src/handlers/mcp.rs) rearma su propia allowance en cada tirón: un miembro
+inundado de filas sin registro entrega 0 por tirón y la peticion recorre
+su catalogo entero por bloques. El contador del grupo solo contaba
+coordenadas compuestas.
+
+ROJO (commit c170c84, evidencia, NO es la entrega; src de b4eaaa5 con los
+tests tensados):
+
+  Test: the_group_refill_pays_the_budget_of_the_request
+  (tests/hsp394_mcp_islatest_bounded.rs). Grupo [mcp-registry (100
+  descriptores servibles), mcp-mirror (1.500 documentos sin registro)],
+  search sin resultados, limit 20, presupuesto declarado 1.000.
+
+  thread 'the_group_refill_pays_the_budget_of_the_request' panicked at
+  tests/hsp394_mcp_islatest_bounded.rs:1311:9:
+  every request of the group pays its budget, refills included: the
+  catalog handed 2700 rows (bound 1150)
+
+  (2.700 = el miembro espejo entero: 1.500 filas de flood mas las
+  relecturas del tiro de 1.000; el bound declara presupuesto + holgura.)
+
+VERDE (commit bea8d99):
+
+  - Cada tirón de ventana de miembro descuenta las filas que examinó
+    (campo examined de TheMemberWindow) del presupuesto de la petición, y
+    sin presupuesto no hay tirón: el miembro queda **bloqueado** con la
+    ventana vacía y su catálogo detrás.
+  - Los miembros bloqueados sin registros **acotan la composición**:
+    examinaron hasta su frontera y no entregaron nada, así que toda
+    identidad hasta esa frontera está completa sin ellos; una identidad
+    más allá puede necesitar las filas que tienen detrás, y ahí corta el
+    paseo.
+  - La composición camina **lo que los tirones entregaron** (trabajo ya
+    pagado): el presupuesto gobierna los tirones, no lo compuesto.
+  - Cursor al cortar: la última identidad compuesta de la petición, o —si
+    no queda nada por componer— la **frontera compartida** de los
+    miembros no agotados, cuando esa frontera avanza el cursor de la
+    petición. Sin pérdidas: toda coordenada ≤ cursor quedó compuesta por
+    cada miembro.
+
+  $ cargo test --test hsp394_mcp_islatest_bounded
+  test result: ok. 9 passed; 0 failed
+
+Forma de la marcha medida en el test del flood: mientras el cursor cruza
+el miembro privado, cada petición compone una página suya y vuelve a
+pagar un presupuesto por el tirón del miembro inundado (el cursor no ha
+llegado a su frontera); cuando el cursor se planta sobre el flood, cada
+petición avanza un presupuesto de él. El trabajo REPETIDO del miembro
+bloqueado mientras el cursor no alcanza su frontera es acotado por
+petición y queda declarado aquí como coste de la cota.
+
+El bound del test de grupo (el de los dos miembros servibles) queda
+tensado a presupuesto + 150 (la holgura de frontera declarada: la ventana
+que estaba caminando cuando el presupuesto se agotó), sin el slack extra
+que delataba la contabilidad anterior.
+
+P3-2 - la frase exacta que queda en la doc de producto
+-------------------------------------------------------
+docs/community/mcp-registry.md, bullet «El presupuesto de una petición»
+(primera frase, verdadera en las TRES superficies):
+
+  «La marcha de una petición tiene un presupuesto de **cincuenta veces el
+  límite de la página** en filas del catálogo, y la comprobación del
+  presupuesto cae en **fronteras de ventana** — así que una petición puede
+  examinar hasta el presupuesto **más una ventana de holgura**: la ventana
+  que estaba caminando cuando el presupuesto se agotó la termina
+  (HSP-394).»
+
+Y sobre el grupo, en el mismo bullet:
+
+  «El presupuesto gobierna también el **relleno de las ventanas de los
+  miembros del grupo**: cada tirón descuenta las filas que examinó, y sin
+  presupuesto no hay tirón — un miembro inundado de filas sin registro
+  queda bloqueado en su frontera en vez de recorrer su catálogo entero por
+  bloques.»
+
+Bateria tras el fix (arbol bea8d99 + docs)
+------------------------------------------
+  hsp394_mcp_islatest_bounded   9 passed (1 test nuevo de la ronda)
+  hsp387_mcp_pagination         4 passed
+  hsp380_mcp_mirror            23 passed
+  hsp383_mcp_group             15 passed
+  hsp372_mcp_registry          47 passed
+  hsp243_user_guides            7 passed
+  cargo fmt --check             sin diferencias
+  cargo clippy --all-targets -- -D warnings   sin avisos
+
+(No se toco mcp_mirror.rs en esta ronda: la IT del espejo no se repite.)
+
+P3-3 / P3-4 / P3-5 - declaraciones (sin codigo)
+------------------------------------------------
+- P3-3 (cursores de corte y gramatica): los cursores de corte pueden
+  poner en el wire identidades que la gramática de los nombres no
+  admitiría (la frontera de una ventana puede caer en una fila escrita
+  por otra superficie). INALCANZABLE hoy: los repositorios de los
+  descriptores (mcp-registry) y del espejo (mcp-mirror) están reservados
+  — la superficie raw los rechaza al publicar y al borrar, y solo la
+  publicación y la sincronización escriben en ellos, con nombre y versión
+  validados por la gramática. Queda declarado como defensa en profundidad
+  pendiente, y con una línea en el bullet del presupuesto de
+  mcp-registry.md.
+- P3-4 (TheLatest::of_private sin la marca is_a_descriptor): la lectura
+  exacta que alimenta el latest (TheLatest::of_private,
+  src/handlers/mcp.rs) mapea TODAS las filas del nombre sin filtrar por
+  la marca de descriptor (camino y coordenadas coincidentes), a diferencia
+  de the_records_of_name, que sí la exige. Es un comportamiento
+  PREEXISTENTE que la corrección del isLatest amplificó al listado
+  ordinario: una fila del nombre que no sea descriptor podría ganar la
+  regla de la última versión. INALCANZABLE hoy por las mismas cerraduras
+  (el repositorio del registro está reservado; toda fila de servers/ la
+  escribió la publicación con la marca). Queda declarado, sin cambio de
+  codigo en esta ronda.
+- P3-5 (puerta de gramática asimétrica en la lectura agrupada del
+  espejo): en the_window, un nombre con varias filas en la ventana lee
+  sus registros agrupados y salta en SILENCIO las filas de registro cuyo
+  camino no se puede leer como registro (the_record_at -> None), mientras
+  el nombre con una sola fila conserva la lectura exacta de camino, que
+  falla RUIDOSO (ServerName::parse -> the_divergent_identity). Los
+  vínculos de alineación digest/identidad quedan íntegros en ambas ramas
+  (el registro se compara con el documento que lo acompaña y su digest
+  con el del documento); la asimetría es de POLÍTICA DE ERROR, no de
+  datos servidos. Queda declarado.
+
+Nota menor
+----------
+El comentario del test a_walk_cut_by_the_budget_finds_every_match_exactly_once
+decía «in the middle of the corpus» y era inexacto: acme/middle-01000
+ordena al FINAL del orden de identidad (todo big-* ordena antes que
+middle-*). El comentario lo describe ahora; el test conserva su poder
+para discriminar REPETICIÓN y PÉRDIDA (la lista caminada debe ser
+exactamente [middle-01000]), pero ya no discrimina un corte a mitad del
+corpus en particular. Queda dicho aquí.
+
+Lo que NO se afirma
+-------------------
+- No se afirma que el presupuesto por petición sea el óptimo: es la cota
+  declarada y testeada; cambiarla es cambiar THE_WALK_FACTOR y la
+  constante del test a la vez.
+- No se afirma progreso garantizado en el caso degenerado «el miembro
+  inundado ordena ANTES que la primera fila servible del otro miembro y
+  agota el presupuesto antes de que el otro miembro tire»: ahí la
+  frontera compartida no avanza el cursor y el paseo termina sin
+  continuación (acotado, sin pérdida, declarado). El orden de miembros del
+  grupo de este despliegue (registro privado primero, espejo después) y
+  el orden de identidad hacen ese caso inalcanzable en los corpora
+  testeados.
+- La cota «presupuesto más una ventana de holgura» sigue siendo cierta
+  para privado y espejo SIN cambio de codigo: la comprobación ya caía en
+  fronteras de ventana; lo que esta ronda cambia es que la frase de la
+  doc lo dice, y que el grupo cumple la misma frase.
+- La IT del espejo no se corre en esta ronda: mcp_mirror.rs no se toca.
