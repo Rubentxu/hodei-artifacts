@@ -1254,28 +1254,39 @@ async fn the_proxy_archive_of(
                 // The single read that validates is the one that serves;
                 // the SHA-256 the read recomputes runs under this lease,
                 // inside the budget (HSP-395).
+                //
+                // The flight lives with the worker, not with the request
+                // (HSP-400 AC#3): the leader travels into the
+                // `spawn_blocking` worker and settles there, so a request
+                // cancelled mid-validation cannot abandon a flight whose
+                // worker is still running — the followers keep waiting and
+                // collect the real verdict, and nobody re-leads a second
+                // concurrent validation of the same key while the first
+                // worker lives. A worker that panics without settling is
+                // a genuine abandonment: the followers re-lead, and a
+                // refusal never lands in the verdict registry.
                 let (verified, bytes, lease) = crate::upload_budget::with_lease_on_worker(
                     lease,
                     Bytes::from(bytes),
                     move |buffer| {
-                        apm::verify_package(buffer, &package_for_verify, &version_for_verify)
+                        let verified =
+                            apm::verify_package(buffer, &package_for_verify, &version_for_verify);
+                        leader.settle(verified.is_ok());
+                        verified
                     },
                 )
                 .await
                 .map_err(|_| Failure::Raw(RawApiError::Internal))?;
                 match verified {
                     Ok(_) => {
-                        leader.settle(true);
                         // The bytes stay with the lease that names them:
                         // the reservation dies when the body dies.
                         validated = Some((bytes, lease));
                     }
                     Err(apm::PackageError::TooLarge) => {
-                        leader.settle(false);
                         return Err(Failure::Raw(RawApiError::PayloadTooLarge));
                     }
                     Err(_) => {
-                        leader.settle(false);
                         return Err(Failure::the_problem(
                             StatusCode::BAD_GATEWAY,
                             "invalid",
