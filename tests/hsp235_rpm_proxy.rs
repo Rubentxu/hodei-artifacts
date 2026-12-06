@@ -1989,8 +1989,20 @@ fn dnf_refusal_script(repo: &str, marker: &str) -> String {
 
 /// Whether one refusal pass did what it had to do: the script finished (the
 /// metadata check passed, or `set -e` would have died earlier), the install
-/// was refused, nothing was installed, and the refusal **names the
-/// signature check** instead of a broken download or a broken package.
+/// was refused, nothing was installed, and the refusal **names the signature
+/// check** with the verifier's own vocabulary instead of a broken download
+/// or a broken package.
+///
+/// The signals are the verifier's own, and only its: `gpg` (dnf4's
+/// `GPG check FAILED`, the `gpgcheck` policy talking), `signature` (dnf5's
+/// `Transaction failed: Signature verification failed.`, librpm's
+/// `Header ... Signature, key ID ...: NOKEY`), `nokey` (librpm's NOKEY
+/// status), `not signed` (dnf5's `The package is not signed.`, dnf4's
+/// `Package ... is not signed`) and `openpgp` (dnf5's `OpenPGP check for
+/// package ... has failed`). A generic `key` is **not** a signal (HSP-419):
+/// keyrings, cache keys and rpmdb failures mention a key without any
+/// signature check being exercised, and accepting them is how the refusal
+/// could pass for the wrong reason.
 fn dnf_refusal_holds(output: &std::process::Output, marker: &str) -> Result<(), String> {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() {
@@ -2003,7 +2015,7 @@ fn dnf_refusal_holds(output: &std::process::Output, marker: &str) -> Result<(), 
         return Err(format!("the client did not fail closed: {}", stdout.trim()));
     }
     let lowered = stdout.to_lowercase();
-    let names_the_signature_check = ["gpg", "signature", "nokey", "not signed", "key"]
+    let names_the_signature_check = ["gpg", "signature", "nokey", "not signed", "openpgp"]
         .iter()
         .any(|needle| lowered.contains(needle));
     if !names_the_signature_check {
@@ -2024,7 +2036,7 @@ fn dnf_refusal_holds(output: &std::process::Output, marker: &str) -> Result<(), 
 fn a_refusal_that_only_names_a_generic_key_is_not_a_signature_refusal() {
     use std::os::unix::process::ExitStatusExt as _;
 
-    /// A finished run (`set -e` did not die) whose stdout is the given text.
+    // A finished run (`set -e` did not die) whose stdout is the given text.
     let finished = |stdout: &str| std::process::Output {
         status: std::process::ExitStatus::from_raw(0),
         stdout: stdout.as_bytes().to_vec(),
