@@ -44,6 +44,48 @@ esquema `https`.
   de baja latencia, y `data`, para capacidad) y un Job de arranque idempotente
   (layout, bucket e importación de clave desde un Secret mediante la API de
   administración v2 de Garage).
+- **ConfigMap `<release>-storage-binding`**: la proyección del contrato
+  StorageBinding (HSP-404): proveedor, perfil, familia de backend declarada,
+  capacidad, retención, redundancia y riesgo de doble replicación, modo de
+  credenciales y dueño de cada rol. Solo referencias, nunca valores de secretos.
+
+## StorageBinding: el contrato declarativo de almacenamiento (HSP-404)
+
+La sección `storageBinding` de `values.yaml` es la **única declaración de la
+autoridad del contenido**: qué almacén guarda los bytes y bajo qué capacidad,
+retención y redundancia declaradas. Las secciones `s3`, `garage` y `dgraph`
+siguen siendo las dueñas del cableado de bajo nivel; el contrato valida su
+coherencia y **falla al renderizar** (sin reserva local silenciosa) toda
+combinación que no puede cumplir:
+
+| Perfil de instalación | `provider` | Condición que impone |
+| --- | --- | --- |
+| `nano` | `filesystem` | PVC existente (BYO), `replicaCount` 1 (un solo escritor) |
+| `lean` | `garage` | `garage.replicationFactor` 1, capacidad igual a `garage.capacity` |
+| `balanced` | `garage` | Redundancia declarada = `garage.replicationFactor` |
+| `external` | `s3External` | `s3.bucket` y credenciales de una sola fuente (`secretRef` o identidad de workload) |
+
+Se rechaza con el motivo en el mensaje: dos autoridades a la vez (Garage
+instalado y `s3.endpoint` externo, bucket declarado bajo `filesystem`),
+`storageBinding.contentFamily` fuera de la matriz declarada de HSP-402
+(`aws`, `garage`, `rustfs`, `seaweedfs`, `ceph`, `localstack`, `unknown` —la
+misma que `[content.s3].profile` del producto—), retención negativa,
+`storeReplicas` distinto de `garage.replicationFactor` y familia S3
+compatible sin `endpoint`.
+
+La familia declarada llega a la API como `HODEI_CONTENT__S3__PROFILE`; sin
+declarar queda ausente, que es el camino conservador del producto. La
+proyección completa del contrato (sin ningún valor de secreto, solo
+referencias por nombre) queda en el ConfigMap
+`<release>-storage-binding`: proveedor, familia, capacidad, retención,
+redundancia, riesgo de doble replicación, dueño de cada rol de volumen y
+capacidades esperadas; un doctor de instalación futuro podrá consumirlo.
+Con `credentialMode: workloadIdentity` el chart no renderiza credenciales:
+la cadena del SDK (IRSA / Pod Identity) las aporta; si el Secret de S3 y
+workloadIdentity se declaran a la vez, el render falla.
+
+Los fixtures de los cuatro perfiles y de las combinaciones inválidas viven
+en `fixtures/` (excluidos del paquete por `.helmignore`).
 
 ## Secretos
 
@@ -77,6 +119,10 @@ helm install hodei charts/hodei-artifacts \
   --set s3.existingSecret=hodei-s3 --set s3.endpoint=s3.example.com
 # Dgraph dentro del clúster
 helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/values-graph.yaml
+# S3 externo declarado como contrato (perfil external, familia aws)
+helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/fixtures/profile-external.yaml
+# Garage gestionado ligero (perfil lean, un solo factor de replicación)
+helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/fixtures/profile-lean.yaml
 SOURCE_DATE_EPOCH=1700000000 helm package charts/hodei-artifacts            # reproducible
 ```
 

@@ -135,6 +135,24 @@ profile = "garage"             # aws | garage | rustfs | seaweedfs | ceph | loca
   corregir el perfil o acreditar la familia con sondas propias (véase la
   sección anterior sobre sondas *opt-in*).
 
+## Integración con la instalación: StorageBinding (HSP-404)
+
+El chart de Helm de `hodei-artifacts` (`charts/hodei-artifacts`) declara
+esta misma familia en su contrato de valores, sección `storageBinding`,
+campo `contentFamily`, con **el mismo conjunto y la misma semántica**:
+`aws`, `garage`, `rustfs`, `seaweedfs`, `ceph`, `localstack`, `unknown`.
+El chart renderiza la familia como la variable `HODEI_CONTENT__S3__PROFILE`
+que alimenta `[content.s3].profile`; sin declarar queda ausente, que es el
+camino conservador de arriba.
+
+Una sola fuente de verdad: la matriz vive en `hodei_hub_s3::capabilities`
+(producto) y el chart solo la **cita** —no la duplica—: si este documento y
+el código discrepan, manda el código. El chart, además, rechaza al
+renderizar una familia fuera del conjunto y proyecta el contrato completo
+(proveedor, capacidad, retención, redundancia y riesgo de doble
+replicación) en el ConfigMap `<release>-storage-binding`, sin valores de
+secretos.
+
 ## Referencias
 
 - Escrituras condicionales de S3 (AWS):
