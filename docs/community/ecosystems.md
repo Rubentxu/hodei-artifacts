@@ -112,13 +112,33 @@ honesto, la versión no siempre.
 Los recibos de ejecución reales no se inventan: los produce la suite de
 cliente real (`tests/hsp111_npm_cli.rs` escribe un `ObservationReport` por
 caso en `target/uat/hsp111-npm-receipts/`, con la versión del `npm` que de
-verdad corrió y la ruta que ejerció) y el empaquetado de la imagen los
-distribuye como sidecars (`conformance-receipts/*.json`) hasheados y firmados
-con el resto del bundle. La imagen publica además su revisión completa como
-label OCI `org.opencontainers.image.revision` y como valor por defecto de
-`HODEI_DEPLOYMENT_COMMIT` (misma origen, un solo `ARG`). Un recibo de otro
-build viaja con su propio commit y no verifica nada para un despliegue de
-otro build, por construcción.
+verdad corrió y la ruta que ejerció) y el empaquetado de la imagen los funde
+en **un solo informe en la raíz del bundle**
+(`hodei-artifacts-api-<versión>-<arquitectura>.conformance.json`), hasheado
+y firmado con el resto del bundle. La raíz no es un capricho: el verificador
+rechaza cualquier ruta de `SHA256SUMS` que lleve `/`, de modo que unos
+sidecars en un subdirectorio no sobrevivirían a su propio verificador (hueco
+F07 de la reauditoría del 06-12; el informe único es la propuesta preferente
+del auditor y la guarda de rutas queda intacta). El manifiesto firmado de la
+release nombra el informe junto a los digests del artefacto (sha256 del
+tarball y del archive OCI, digest de la imagen) y declara cuántas
+observaciones lleva: ese nombre firmado **es** el vínculo entre lo que corrió
+y lo que se distribuye (hueco F09, el mínimo verificable de la cadena), y
+`verify-release.sh` lo comprueba: toda observación del informe debe
+pertenecer al build que el manifiesto declara, un informe de otro build no es
+la evidencia de este artefacto, un caso observado dos veces no verifica nada
+y un manifiesto que cuente observaciones que el informe no lleva se rechaza.
+El informe lleva solo las observaciones de **este** build: un recibo de otro
+commit se queda fuera y el log del empaquetado lo dice. Si el árbol no grabó
+recibos de este build, el manifiesto lo declara (`"report": null`) y la
+verificación lo imprime como `NOT_RUN`: una release sin informe es una
+release explícitamente no verificada, nunca una rota. Lo que queda **fuera**
+de esta cadena se declara, no se finge: el consumo acreditado desde el
+despliegue real —que lo que corre en el clúster es exactamente este digest—
+pertenece al evolutivo Distribution & Deployment. La imagen publica además
+su revisión completa como label OCI `org.opencontainers.image.revision` y
+como valor por defecto de `HODEI_DEPLOYMENT_COMMIT` (misma origen, un solo
+`ARG`).
 
 ---
 
