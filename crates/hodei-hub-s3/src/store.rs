@@ -1204,8 +1204,14 @@ impl BlobStore for S3BlobStore {
         // destination is already published, the race settled without this
         // replica: the resume refuses, the sweep aborts the stale upload
         // and the journal reconciles against the published content.
-        let route = if is_a_staging_key(key) {
-            WriteRoute::Staging
+        // The reopened session CARRIES the digest its key names: the
+        // direct route's key IS the digest (HSP-412), so the resumed
+        // session knows its expected digest exactly as a fresh
+        // `begin_declared` one does -- and the commit's guard (the
+        // expectation of open versus the expectation of commit) stays
+        // strict and meaningful for it too.
+        let (route, opened_for) = if is_a_staging_key(key) {
+            (WriteRoute::Staging, None)
         } else {
             let Some(digest) = Self::digest_of_key(key) else {
                 return Err(BlobError::Unavailable(
@@ -1233,7 +1239,7 @@ impl BlobStore for S3BlobStore {
                         .to_owned(),
                 ));
             }
-            WriteRoute::Direct
+            (WriteRoute::Direct, Some(digest))
         };
         let mut listed: Vec<(i32, u64, String)> = Vec::new();
         let mut marker: Option<String> = None;
@@ -1321,7 +1327,7 @@ impl BlobStore for S3BlobStore {
             upload_key: key.to_owned(),
             upload_id: Some(upload_id.to_owned()),
             route,
-            expected: None,
+            expected: opened_for,
             budget,
             _session_slot: session_slot,
             buffer_budget,
