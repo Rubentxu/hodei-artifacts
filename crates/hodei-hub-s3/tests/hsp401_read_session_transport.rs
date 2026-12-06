@@ -1,0 +1,501 @@
+//! The transport double of the native read session (HSP-401, AC1): a
+//! minimal S3-shaped HTTP server that **counts** what the session asks of
+//! the wire. The production claim is one GET for a whole read and one
+//! Range GET for an interval, with a HEAD only where the session says it
+//! may spend one; here that claim is counted, against the real SDK, on a
+//! logical size big enough (16 MiB) that any per-frame or per-buffer
+//! behavior would show.
+//!
+//! What this double is not: it does not replace the LocalStack benches,
+//! and it does not measure the server. It measures **the store's own
+//! behavior on the wire**, call by call.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use aws_credential_types::Credentials;
+use aws_sdk_s3::Client;
+use aws_sdk_s3::config::Region;
+use hodei_evidence::ContentDigest;
+use hodei_hub::blob::{BlobError, BlobStore, ReadRange, ReadRequest};
+use hodei_hub_s3::{S3BlobConfig, S3BlobStore};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// The object the double serves: big enough that a session that collected
+/// or re-asked would show in the counters and in the loop.
+const THE_SIZE: usize = 16 * 1024 * 1024;
+
+/// The distinguishable body of the double's object.
+fn the_pattern() -> Vec<u8> {
+    (0..THE_SIZE)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(7))
+        .collect()
+}
+
+/// How far the double's honesty may be bent, one bend per case.
+#[derive(Clone, Copy, PartialEq)]
+enum Bend {
+    /// A straight object store: what is asked is what is served, an
+    /// unsatisfiable offset is a 416 and a range past the end is clamped,
+    /// exactly as a real S3 serves.
+    None,
+    /// A range served shorter than asked, but inside the total: the
+    /// server's own decision to serve less than the closed range.
+    ShortRange,
+    /// A content-range whose start is not the asked one.
+    WrongStart,
+}
+
+struct TheDouble {
+    endpoint: String,
+    gets: Arc<AtomicUsize>,
+    heads: Arc<AtomicUsize>,
+}
+
+impl TheDouble {
+    /// The double listening on its own port, with its own counters.
+    async fn serving(body: Arc<Vec<u8>>, bend: Bend) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("el doble escucha en el localhost");
+        let endpoint = format!("http://{}", listener.local_addr().expect("la direccion"));
+        let gets = Arc::new(AtomicUsize::new(0));
+        let heads = Arc::new(AtomicUsize::new(0));
+        let loop_body = Arc::clone(&body);
+        let loop_gets = Arc::clone(&gets);
+        let loop_heads = Arc::clone(&heads);
+        let loop_bend = Arc::new(Mutex::new(bend));
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                serve(stream, &loop_body, &loop_gets, &loop_heads, &loop_bend).await;
+            }
+        });
+        Self {
+            endpoint,
+            gets,
+            heads,
+        }
+    }
+
+    /// The client of the store, pointed at the double with path-style
+    /// addressing, exactly as a deployment points at its endpoint.
+    async fn a_client(&self) -> Client {
+        let credentials = Credentials::from_keys("test", "test", None);
+        let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(credentials)
+            .load()
+            .await;
+        let s3_config = aws_sdk_s3::config::Builder::from(&sdk)
+            .endpoint_url(&self.endpoint)
+            .force_path_style(true)
+            .build();
+        Client::from_conf(s3_config)
+    }
+
+    async fn a_store(&self) -> S3BlobStore {
+        S3BlobStore::new(self.a_client().await, S3BlobConfig::new("hsp401-transport"))
+            .expect("el almacen abre")
+    }
+
+    fn the_gets(&self) -> usize {
+        self.gets.load(Ordering::SeqCst)
+    }
+
+    fn the_heads(&self) -> usize {
+        self.heads.load(Ordering::SeqCst)
+    }
+}
+
+/// One connection of the double: the request head is read, the method and
+/// the Range header are recorded, and the answer is written part by part,
+/// the way an object store streams a body.
+async fn serve(
+    mut stream: TcpStream,
+    body: &Arc<Vec<u8>>,
+    gets: &AtomicUsize,
+    heads: &AtomicUsize,
+    bend: &Mutex<Bend>,
+) {
+    let mut head = Vec::new();
+    let mut buffer = [0u8; 4096];
+    // The head ends at the first empty line; the body of a GET is empty,
+    // so nothing of interest follows it.
+    loop {
+        let read = match stream.read(&mut buffer).await {
+            Ok(0) => return,
+            Ok(read) => read,
+            Err(_) => return,
+        };
+        head.extend_from_slice(&buffer[..read]);
+        if head.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+        if head.len() > 64 * 1024 {
+            return;
+        }
+    }
+    let head = String::from_utf8_lossy(&head);
+    let mut lines = head.lines();
+    let request_line = lines.next().unwrap_or_default().to_string();
+    let range = lines.take_while(|line| !line.is_empty()).find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.trim()
+            .eq_ignore_ascii_case("range")
+            .then(|| value.trim().to_string())
+    });
+
+    if request_line.starts_with("HEAD") {
+        heads.fetch_add(1, Ordering::SeqCst);
+        let answer = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = stream.write_all(answer.as_bytes()).await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+    if !request_line.starts_with("GET") {
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            )
+            .await;
+        let _ = stream.shutdown().await;
+        return;
+    }
+    gets.fetch_add(1, Ordering::SeqCst);
+
+    // Copied out of the lock: the guard must not cross an await.
+    let bend_now = *bend.lock().expect("la torcedura no esta envenenada");
+    match (bend_now, range.as_deref()) {
+        (_, None) => {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream_the_body(&mut stream, head, body).await;
+        }
+        (Bend::None, Some(asked)) => {
+            // The straight serve, with the bounds a real S3 serves: an
+            // offset past the end is a 416, a range that overruns the end
+            // is clamped to the end.
+            let Some((start, end)) = the_range_bounds_of(asked) else {
+                return;
+            };
+            if start >= body.len() {
+                let answer = "HTTP/1.1 416 Requested Range Not Satisfiable\r\n\
+                    Content-Type: application/xml\r\nConnection: close\r\n\r\n\
+                    <Error><Code>InvalidRange</Code><Message>The requested range is not satisfiable</Message></Error>";
+                let _ = stream.write_all(answer.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                return;
+            }
+            let end = end.min(body.len() - 1);
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len(),
+                end - start + 1
+            );
+            stream_the_body(&mut stream, head, &body[start..=end]).await;
+        }
+        (Bend::ShortRange, Some(asked)) => {
+            // Two bytes of the asked interval: a shorter serve, declared
+            // honestly in the content-range.
+            let Some((start, _end)) = the_range_bounds_of(asked) else {
+                return;
+            };
+            let served_end = start + 1;
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{served_end}/{}\r\n\
+                 Content-Length: 2\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream_the_body(&mut stream, head, &body[start..=served_end]).await;
+        }
+        (Bend::WrongStart, Some(asked)) => {
+            // The asked length, at the wrong offset: the content-range
+            // names a range the caller did not ask for.
+            let Some((_start, end)) = the_range_bounds_of(asked) else {
+                return;
+            };
+            let wrong_start = 20.min(body.len() - 1);
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {wrong_start}-{end}/{}\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len(),
+                end - wrong_start + 1
+            );
+            stream_the_body(&mut stream, head, &body[wrong_start..=end]).await;
+        }
+    }
+}
+
+/// The answer's head and its body, the body in bounded parts, the way a
+/// real server streams it.
+async fn stream_the_body(stream: &mut TcpStream, head: String, slice: &[u8]) {
+    let _ = stream.write_all(head.as_bytes()).await;
+    for part in slice.chunks(256 * 1024) {
+        if stream.write_all(part).await.is_err() {
+            return;
+        }
+    }
+    let _ = stream.shutdown().await;
+}
+
+/// The `bytes=start-end` of a Range header, as the two bounds.
+fn the_range_bounds_of(header: &str) -> Option<(usize, usize)> {
+    let rest = header.strip_prefix("bytes=")?;
+    let (start, end) = rest.split_once('-')?;
+    Some((start.trim().parse().ok()?, end.trim().parse().ok()?))
+}
+
+/// AC1: a whole read of a 16 MiB object is **one** GET and no HEAD, and
+/// the bytes come out in parts that add up to exactly the object.
+#[tokio::test]
+async fn a_whole_read_is_one_get_and_no_head() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::None).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+
+    let mut session = store
+        .open_read(&digest, ReadRequest::default())
+        .await
+        .expect("la sesion entera abre");
+    let mut hasher = Sha256::new();
+    let mut asks = 0usize;
+    while let Some(chunk) = session.next_chunk().await.expect("el trozo sale") {
+        hasher.update(&chunk);
+        asks += 1;
+    }
+    assert_eq!(
+        ContentDigest::sha256(hex_of(&hasher.finalize())),
+        digest,
+        "los trozos, en orden, son el objeto entero"
+    );
+    assert_eq!(session.bytes_read(), THE_SIZE as u64);
+    // Few buffers, big logical size: the session asked in bounded parts,
+    // not in one giant collect.
+    assert!(
+        asks > 1,
+        "el objeto sale en partes acotadas, no en una sola pieza: {asks}"
+    );
+    assert_eq!(double.the_gets(), 1, "una lectura entera, un GET");
+    assert_eq!(double.the_heads(), 0, "una lectura entera no mira antes");
+}
+
+/// AC1: a range read is **one** Range GET with the asked bounds, and no
+/// HEAD.
+#[tokio::test]
+async fn a_range_read_is_one_range_get_and_no_head() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::None).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+
+    let mut session = store
+        .open_read(&digest, ReadRequest::the_range(4096, 1024))
+        .await
+        .expect("la sesion de tramo abre");
+    let mut drained = Vec::new();
+    while let Some(chunk) = session.next_chunk().await.expect("el trozo sale") {
+        drained.extend_from_slice(&chunk);
+    }
+    assert_eq!(drained, body[4096..5120], "exactamente el tramo pedido");
+    assert_eq!(double.the_gets(), 1, "un tramo, un Range GET");
+    assert_eq!(double.the_heads(), 0, "un tramo no mira antes");
+}
+
+/// The empty interval spends the only HEAD the contract allows, and no
+/// GET: there is nothing to fetch.
+#[tokio::test]
+async fn an_empty_interval_spends_one_head_and_no_get() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::None).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+
+    let mut session = store
+        .open_read(
+            &digest,
+            ReadRequest {
+                range: Some(ReadRange {
+                    offset: 3,
+                    length: 0,
+                }),
+                ..ReadRequest::default()
+            },
+        )
+        .await
+        .expect("el tramo vacio abre");
+    assert!(
+        session
+            .next_chunk()
+            .await
+            .expect("nada que servir")
+            .is_none()
+    );
+    assert_eq!(double.the_gets(), 0, "el tramo vacio no trae bytes");
+    assert_eq!(double.the_heads(), 1, "el tramo vacio mira una vez");
+}
+
+/// AC2: a range served shorter than the asked one, inside the total, does
+/// not pass: the response does not declare the asked range, and the
+/// session refuses it at open, without a byte.
+#[tokio::test]
+async fn a_range_served_shorter_than_asked_is_refused_at_open() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::ShortRange).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+
+    let error = match store
+        .open_read(&digest, ReadRequest::the_range(10, 5))
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("un tramo servido corto no abre sesion"),
+    };
+    assert!(
+        matches!(error, BlobError::Unavailable(_)),
+        "el content-range que no declara lo pedido se nombra: {error}"
+    );
+    assert_eq!(double.the_gets(), 1, "el veredicto costo un GET, no dos");
+}
+
+/// AC2: a content-range whose start is not the asked one is incoherent,
+/// and it is refused at open without a byte.
+#[tokio::test]
+async fn a_content_range_with_the_wrong_start_is_refused_at_open() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::WrongStart).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+
+    let error = match store
+        .open_read(&digest, ReadRequest::the_range(10, 5))
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("un content-range de otro tramo no abre sesion"),
+    };
+    assert!(
+        matches!(error, BlobError::Unavailable(_)),
+        "la incoherencia se nombra: {error}"
+    );
+}
+
+/// The range that goes past the end is not served truncated: the verdict
+/// is `LengthMismatch` with what there was, the same numbers the
+/// compatibility `read_range` gives.
+#[tokio::test]
+async fn a_range_past_the_end_is_refused_with_what_there_was() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::None).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+
+    // The offset past the end: nothing to serve.
+    let error = match store
+        .open_read(&digest, ReadRequest::the_range(THE_SIZE as u64 + 1, 1))
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("un offset pasado del final no abre sesion"),
+    };
+    assert_eq!(
+        error,
+        BlobError::LengthMismatch {
+            expected: 1,
+            found: 0
+        }
+    );
+
+    // The range that overruns the end: the server clamps it, and the
+    // session says how much there was instead of serving it short.
+    let error = match store
+        .open_read(&digest, ReadRequest::the_range(THE_SIZE as u64 - 2, 10))
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("un tramo que asoma del final no se abre truncado"),
+    };
+    assert_eq!(
+        error,
+        BlobError::LengthMismatch {
+            expected: 10,
+            found: 2
+        }
+    );
+}
+
+/// The expected length is settled against the source's own declaration,
+/// before the first byte: a lie never opens.
+#[tokio::test]
+async fn a_lying_expected_length_never_opens() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::None).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+
+    let error = match store
+        .open_read(
+            &digest,
+            ReadRequest {
+                expected_length: Some(THE_SIZE as u64 - 1),
+                ..ReadRequest::default()
+            },
+        )
+        .await
+    {
+        Err(error) => error,
+        Ok(_) => panic!("una longitud mentirosa no abre sesion"),
+    };
+    assert_eq!(
+        error,
+        BlobError::LengthMismatch {
+            expected: THE_SIZE as u64 - 1,
+            found: THE_SIZE as u64
+        },
+        "la mentira se nombra con lo que hay"
+    );
+    // The verdict was taken from the response headers of the one GET:
+    // still one, and no byte of the 16 MiB crossed the process.
+    assert_eq!(double.the_gets(), 1);
+}
+
+/// A session closed in the middle of its interval says `SessionClosed`
+/// afterwards: explicit termination, not a half state.
+#[tokio::test]
+async fn a_session_closed_midstream_says_so_afterwards() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::None).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+
+    let mut session = store
+        .open_read(&digest, ReadRequest::default())
+        .await
+        .expect("la sesion abre");
+    let _ = session.next_chunk().await.expect("un trozo sale");
+    session.close().await.expect("cerrar es limpio");
+    let error = session.next_chunk().await.unwrap_err();
+    assert_eq!(error, BlobError::SessionClosed);
+}
+
+/// The hexadecimal of the bytes.
+fn hex_of(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
