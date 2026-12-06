@@ -14,7 +14,7 @@ Si algo de aquí discrepa del código, manda el código.
   lleva el motor embebido (RocksDB), así que `helm template` falla con un
   mensaje que remite al perfil `graph`.
 - El perfil `graph` (`values.yaml`, por defecto) renderiza una API sin estado
-  (`replicaCount >= 1`, `RollingUpdate`, sin PVC, `PodDisruptionBudget`) que
+  (`replicaCount >= 1`, `RollingUpdate`, sin PVC) que
   llega al Alpha por `graph.endpoint` o, con `dgraph.enabled`, al Alpha del
   propio chart. La contraseña ACL de la cuenta de servicio se referencia desde
   un Secret (`graph.credentials.existingSecret`): el chart nunca la renderiza.
@@ -34,8 +34,10 @@ esquema `https`.
 
 ## Qué renderiza
 
-- **API**: sin estado, sin PVC bajo las autoridades S3, `PodDisruptionBudget`.
-  La estrategia de rollout la decide el contrato de almacenamiento:
+- **API**: sin estado, sin PVC bajo las autoridades S3; **no** se renderiza
+  `PodDisruptionBudget` (la plantilla `pdb.yaml` está vacía y la clave `pdb`
+  de `values.yaml` no tiene consumo en las plantillas). La estrategia de
+  rollout la decide el contrato de almacenamiento:
   `RollingUpdate` (con `maxUnavailable` 0 y `maxSurge` 1) para S3, `Recreate`
   bajo la autoridad filesystem (perfil Nano, HSP-407). Corre como no-root
   (UID/GID y `fsGroup` 10001, el de la imagen), con `readOnlyRootFilesystem`,
