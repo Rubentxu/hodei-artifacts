@@ -1943,6 +1943,19 @@ mod rev03 {
         writer.finish().expect("the zip").into_inner()
     }
 
+    /// The same valid package carrying a payload of `payload_len` stored
+    /// (uncompressed) bytes, the shape of a real 50 MiB skill bundle for
+    /// the measurement of the reaudit scenario (HSP-395).
+    fn a_package_with_payload(payload_len: usize) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        with_entry(&mut writer, "apm.yml", the_manifest().as_bytes());
+        with_entry(&mut writer, ".apm/skills/hello/SKILL.md", VALID_SKILL_DOC);
+        with_entry(&mut writer, "README.md", b"# web-skills\n");
+        let payload = vec![b'0'; payload_len];
+        with_entry(&mut writer, ".apm/skills/hello/PAYLOAD.bin", &payload);
+        writer.finish().expect("the zip").into_inner()
+    }
+
     fn sha256_hex(bytes: &[u8]) -> String {
         use sha2::Digest as _;
         format!("{:x}", sha2::Sha256::digest(bytes))
@@ -2225,7 +2238,16 @@ mod rev03 {
         limits: UploadBudgetLimits,
         gate: Option<Arc<ArrivalGate>>,
     ) -> ProxyFixture {
-        let zip = a_package();
+        the_zip_proxy_fixture(limits, gate, a_package()).await
+    }
+
+    /// The fixture serving `zip` as the upstream's archive, for the
+    /// measurement of a real-size scenario (HSP-395).
+    async fn the_zip_proxy_fixture(
+        limits: UploadBudgetLimits,
+        gate: Option<Arc<ArrivalGate>>,
+        zip: Vec<u8>,
+    ) -> ProxyFixture {
         let zip_hex = sha256_hex(&zip);
         let zip_len = zip.len() as u64;
         let versions_document = serde_json::to_vec(&json!({
@@ -2704,6 +2726,52 @@ mod rev03 {
         let after = self_samples();
         eprintln!(
             "HSP-388-MEASUREMENT serves={serves} rss_before_kib={} rss_after_kib={} rss_delta_kib={} cpu_ticks_delta={} (utime+stime, {} Hz)",
+            before.0,
+            after.0,
+            after.0.saturating_sub(before.0),
+            after.1.saturating_sub(before.1),
+            clock_ticks_per_second(),
+        );
+    }
+
+    /// The scenario of the reaudit (HSP-395), now measured: thirty
+    /// downloads of a 50 MiB archive through the proxy, the load a build
+    /// cache produces at real size. The first GET validates; the other
+    /// twenty-nine answer from the recorded verdict. Run explicitly with
+    /// `--ignored` before and after the change, on the same process
+    /// harness, and record the numbers in the evidence of the SHA under
+    /// measurement.
+    #[tokio::test]
+    #[ignore = "HSP-395 measurement: run explicitly before and after the change"]
+    async fn the_measurement_of_thirty_fifty_mib_downloads_reports_rss_and_cpu() {
+        // The dialect's own archive cap is exactly 50 MiB: the payload
+        // leaves room for the manifest entries so the archive sits just
+        // under it, the biggest bundle this dialect serves.
+        let payload = 50 * 1024 * 1024 - 4096;
+        let wide = UploadBudgetLimits {
+            max_metadata_bytes: 256 * 1024,
+            max_payload_bytes: 64 * 1024 * 1024,
+            max_in_flight_bytes: 64 * 1024 * 1024,
+            max_concurrent_uploads: 4,
+            acquire_timeout: std::time::Duration::from_secs(5),
+            retry_after_secs: 1,
+        };
+        let fixture =
+            the_zip_proxy_fixture(wide, None, a_package_with_payload(payload)).await;
+        let serves = 30;
+        let before = self_samples();
+        for _ in 0..serves {
+            let answer = the_proxy_answer(&fixture, false).await;
+            assert_eq!(answer.status(), StatusCode::OK);
+        }
+        let after = self_samples();
+        eprintln!(
+            "HSP-395-MEASUREMENT serves={serves} archive_bytes={} archive_mib={:.2} full_reads={} \
+             rss_before_kib={} rss_after_kib={} rss_delta_kib={} cpu_ticks_delta={} \
+             (utime+stime, {} Hz)",
+            fixture.entry.size_bytes,
+            fixture.entry.size_bytes as f64 / (1024.0 * 1024.0),
+            fixture.zip_reads(),
             before.0,
             after.0,
             after.0.saturating_sub(before.0),
