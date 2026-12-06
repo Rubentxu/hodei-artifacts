@@ -15,9 +15,10 @@
 //!   rewrite it, does not re-sign it and does not compose one of its own.
 //!   The digest that identifies the copy is the digest of the
 //!   manufacturer's document;
-//! - the **record**: the provenance (which upstream, which status, when it
-//!   was read), the **revision** (who approved it, and whether the approval
-//!   was revoked) and the state of its packages.
+//! - the **record**: the provenance (which upstream, which status, which
+//!   revision of the manufacturer it carries, when it was read), the
+//!   **revision** (who approved it, and whether the approval was revoked)
+//!   and the state of its packages.
 //!
 //! # What it is not
 //!
@@ -326,10 +327,46 @@ pub struct Provenance {
     /// would be a second rule of `latest` (see
     /// `docs/community/mcp-registry-upstream.md`).
     pub is_latest: bool,
+    /// When the upstream last **moved** the descriptor, if it says so.
+    ///
+    /// It is the **revision** of the manufacturer: the moment the watermark
+    /// of the synchronization follows, conserved here so that the domain
+    /// decides whether one reading is newer than another with it — and not
+    /// with [`Self::retrieved_at`], which is the local moment a run built
+    /// its record, and says nothing about how fresh the upstream's answer
+    /// was. Two runs that read different listings are ordered by this
+    /// moment, whatever order they built their records in.
+    ///
+    /// An absent revision is the revision of a record persisted before the
+    /// mirror conserved it (or an upstream that does not declare it): the
+    /// comparisons treat it as the beginning of time.
+    #[serde(default)]
+    pub upstream_updated_at: Option<DateTime<Utc>>,
     /// When the mirror read it.
     pub retrieved_at: DateTime<Utc>,
     /// The digest of the manufacturer's document.
     pub document_digest: String,
+}
+
+/// Whether `one` carries a **newer revision** of the manufacturer than
+/// `other`.
+///
+/// The revision is the upstream's own [`Provenance::upstream_updated_at`]:
+/// the moment of the last movement the watermark follows. It is the only
+/// authority over which reading of the upstream is the fresher one — the
+/// local retrieval moment says when a record was built, not how fresh the
+/// answer it came from was, and a run that read **earlier** can still
+/// build its record **later**.
+///
+/// An absent revision is the beginning of time: a reading that carries a
+/// revision is newer than one that does not, and two readings without one
+/// are of the same age — neither wins.
+pub fn the_newer_revision(one: &Provenance, other: &Provenance) -> bool {
+    match (one.upstream_updated_at, other.upstream_updated_at) {
+        (Some(one), Some(other)) => one > other,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
 }
 
 /// A mirrored descriptor, as the mirror knows it.
@@ -822,6 +859,7 @@ mod tests {
                 status_message: None,
                 published_at: Some(a_moment("2026-01-01T10:30:00Z")),
                 is_latest: true,
+                upstream_updated_at: Some(a_moment("2026-11-01T00:00:00Z")),
                 retrieved_at: a_moment("2026-12-05T10:00:00Z"),
                 document_digest: "sha256:abc".to_string(),
             },
@@ -864,6 +902,7 @@ mod tests {
                 status_message: None,
                 published_at: None,
                 is_latest: true,
+                upstream_updated_at: Some(a_moment("2026-11-02T00:00:00Z")),
                 retrieved_at: a_moment("2026-12-05T10:00:00Z"),
                 document_digest: "sha256:abc".to_string(),
             },
@@ -977,6 +1016,87 @@ mod tests {
             "the watermark never moves backwards"
         );
         assert_eq!(the_watermark(None, [None].into_iter()), None);
+    }
+
+    /// A provenance with the revision that is given: the moment of the
+    /// upstream's last movement, conserved.
+    fn a_provenance(revision: Option<&str>) -> Provenance {
+        Provenance {
+            upstream_id: "official".to_string(),
+            upstream_base: "https://registry.modelcontextprotocol.io/".to_string(),
+            status: UpstreamStatus::Active,
+            status_message: None,
+            published_at: None,
+            is_latest: true,
+            upstream_updated_at: revision.map(a_moment),
+            retrieved_at: a_moment("2026-12-05T10:00:00Z"),
+            document_digest: "sha256:abc".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_revision_of_the_manufacturer_decides_which_reading_is_newer() {
+        // The reading that saw the later movement of the upstream is the
+        // newer one, whichever record was built first on the local clock.
+        assert!(
+            the_newer_revision(&a_provenance(Some("2026-11-02T00:00:00Z")), &a_provenance(Some(
+                "2026-11-01T00:00:00Z"
+            ))),
+            "the later movement is the newer revision"
+        );
+        assert!(
+            !the_newer_revision(&a_provenance(Some("2026-11-01T00:00:00Z")), &a_provenance(Some(
+                "2026-11-02T00:00:00Z"
+            ))),
+            "the earlier movement is not the newer revision"
+        );
+        assert!(
+            !the_newer_revision(&a_provenance(Some("2026-11-01T00:00:00Z")), &a_provenance(Some(
+                "2026-11-01T00:00:00Z"
+            ))),
+            "the same revision is of the same age: neither wins"
+        );
+        assert!(
+            the_newer_revision(&a_provenance(Some("2026-11-01T00:00:00Z")), &a_provenance(None)),
+            "a reading that carries a revision beats one without it"
+        );
+        assert!(
+            !the_newer_revision(&a_provenance(None), &a_provenance(Some("2026-11-01T00:00:00Z"))),
+            "a reading without a revision does not beat one with it"
+        );
+        assert!(
+            !the_newer_revision(&a_provenance(None), &a_provenance(None)),
+            "two readings without a revision are of the same age"
+        );
+    }
+
+    #[test]
+    fn an_old_provenance_without_the_upstream_revision_still_loads() {
+        // The provenance a deployment persisted before the mirror
+        // conserved the revision of the manufacturer: no
+        // `upstream_updated_at` there. It loads, and its revision is the
+        // beginning of time.
+        let text = r#"{
+            "upstream_id": "official",
+            "upstream_base": "https://registry.modelcontextprotocol.io/",
+            "status": "active",
+            "status_message": null,
+            "published_at": "2026-01-01T10:30:00Z",
+            "is_latest": true,
+            "retrieved_at": "2026-12-05T10:00:00Z",
+            "document_digest": "sha256:abc"
+        }"#;
+        let provenance: Provenance =
+            serde_json::from_str(text).expect("the old provenance loads");
+        assert_eq!(
+            provenance.upstream_updated_at, None,
+            "the revision of an old provenance is the beginning of time"
+        );
+        assert_eq!(provenance.status, UpstreamStatus::Active);
+        assert_eq!(
+            provenance.published_at,
+            Some(a_moment("2026-01-01T10:30:00Z"))
+        );
     }
 
     #[test]

@@ -761,6 +761,7 @@ async fn seed_a_mirror_record(
             status_message: None,
             published_at: Some(the_moment()),
             is_latest: true,
+            upstream_updated_at: Some(the_moment()),
             retrieved_at: the_moment(),
             document_digest: document_digest.value.clone(),
         },

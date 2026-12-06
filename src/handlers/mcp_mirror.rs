@@ -484,6 +484,7 @@ async fn the_entry(
             status_message: entry.status_message.clone(),
             published_at: entry.published_at,
             is_latest: entry.is_latest,
+            upstream_updated_at: entry.updated_at,
             retrieved_at: now,
             document_digest: digest.value.clone(),
         },
@@ -494,6 +495,24 @@ async fn the_entry(
         packages,
         valid_until: Some(now + chrono::Duration::from_std(plane.ttl).unwrap_or_default()),
     };
+
+    // The **revision of the manufacturer** decides whether this reading is
+    // worth writing over the one the record already holds. The upstream
+    // can answer from a replica that lags behind: a listing read just now
+    // can still carry an **older** revision than the one the record keeps,
+    // and writing it would mask the newer story — a retirement the mirror
+    // already knows about behind an `active` again. A reading that carries
+    // an older revision keeps the stored provenance and packages and only
+    // renews what is this deployment's own: the moment of the reading and
+    // the validity. The approval is untouched either way — the revision of
+    // the record is the review's authority, and the synchronization does
+    // not decide it.
+    if let Some((stored_record, _)) = &stored
+        && mirror::the_newer_revision(&stored_record.provenance, &record.provenance)
+    {
+        record.provenance = stored_record.provenance.clone();
+        record.packages = stored_record.packages.clone();
+    }
 
     // The write of the record is **conditional**: it carries the digest
     // the writer read, and the catalog only moves the pointer while it
@@ -530,18 +549,24 @@ async fn the_entry(
                 //
                 // - the revision always wins: the approval on the fresh
                 //   record is the one the retry carries;
-                // - the manufacturer wins with its **newest** reading: if
-                //   the writer that beat this one read the upstream after
-                //   this run did, its provenance is the newer one and the
-                //   retry adopts it whole — a retirement the winner saw
-                //   must not be masked by the listing this run read
-                //   before it. When this run is the one that read later,
-                //   its own provenance stands, and the retry writes it.
+                // - the manufacturer wins with its **newest** revision:
+                //   the freshness of a reading is the moment of the last
+                //   movement the upstream declared in it, conserved in the
+                //   provenance — not the local moment each record was
+                //   built at. If the writer that beat this one carries a
+                //   newer revision of the upstream, the retry adopts its
+                //   provenance whole — a retirement the winner saw must
+                //   not be masked by the listing this run read before it,
+                //   even when this run built its record later. When this
+                //   run carries the newer revision — it may have read a
+                //   listing the other one answered from a replica that
+                //   lagged — its own provenance stands, and the retry
+                //   writes it.
                 let Some((fresh, _)) = &stored else {
                     continue;
                 };
                 record.approval = fresh.approval.clone();
-                if fresh.provenance.retrieved_at > record.provenance.retrieved_at {
+                if mirror::the_newer_revision(&fresh.provenance, &record.provenance) {
                     record.provenance = fresh.provenance.clone();
                     record.packages = fresh.packages.clone();
                 }
@@ -570,7 +595,8 @@ async fn the_entry(
 ///
 /// The retrieval moment and the validity move with every run, and they are
 /// not what the record **says**: what it says is the provenance of the
-/// manufacturer, the revision and the state of the packages.
+/// manufacturer — its last movement included, conserved as the revision —
+/// the revision of the review and the state of the packages.
 fn the_same_substance(one: &MirrorRecord, other: &MirrorRecord) -> bool {
     one.name == other.name
         && one.version == other.version
@@ -582,6 +608,7 @@ fn the_same_substance(one: &MirrorRecord, other: &MirrorRecord) -> bool {
         && one.provenance.status_message == other.provenance.status_message
         && one.provenance.published_at == other.provenance.published_at
         && one.provenance.is_latest == other.provenance.is_latest
+        && one.provenance.upstream_updated_at == other.provenance.upstream_updated_at
 }
 
 /// The packages of a mirrored descriptor, and what this deployment can do
@@ -1004,6 +1031,7 @@ fn the_record_view(record: &MirrorRecord, now: chrono::DateTime<chrono::Utc>) ->
             "status_message": record.provenance.status_message,
             "published_at": record.provenance.published_at.map(|moment| moment.to_rfc3339()),
             "is_latest": record.provenance.is_latest,
+            "updated_at": record.provenance.upstream_updated_at.map(|moment| moment.to_rfc3339()),
             "retrieved_at": record.provenance.retrieved_at.to_rfc3339(),
             "document_digest": record.provenance.document_digest,
         },
