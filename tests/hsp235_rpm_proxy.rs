@@ -1967,7 +1967,10 @@ fn dnf_install_holds(output: &std::process::Output) -> Result<(), String> {
 /// One refusal pass of the real client: the metadata check runs first
 /// (`makecache` under `repo_gpgcheck=1`, which has to pass), and the
 /// install that follows has to die at the package's gpg check. The marker
-/// names the guarantee shape that the pass measures.
+/// names the guarantee shape that the pass measures. The script marks where
+/// the install's own output begins (`{marker}_INSTALL_OUTPUT`): everything
+/// before that mark is the metadata phase — which talks about the keys it
+/// imports — and the oracle does not scan it.
 fn dnf_refusal_script(repo: &str, marker: &str) -> String {
     format!(
         concat!(
@@ -1976,6 +1979,7 @@ fn dnf_refusal_script(repo: &str, marker: &str) -> String {
             "{repo}",
             "REPOEOF\n",
             "dnf -y --disablerepo='*' --enablerepo='hodei-proxy' makecache\n",
+            "echo {marker}_INSTALL_OUTPUT\n",
             "if dnf -y --disablerepo='*' --enablerepo='hodei-proxy' install hello-hodei ",
             ">/tmp/dnf-install.log 2>&1; then echo {marker}_INSTALL_ACCEPTED; exit 42; fi\n",
             "cat /tmp/dnf-install.log\n",
@@ -1989,8 +1993,28 @@ fn dnf_refusal_script(repo: &str, marker: &str) -> String {
 
 /// Whether one refusal pass did what it had to do: the script finished (the
 /// metadata check passed, or `set -e` would have died earlier), the install
-/// was refused, nothing was installed, and the refusal **names the
-/// signature check** instead of a broken download or a broken package.
+/// was refused, nothing was installed, and the refusal **names the signature
+/// check** with the verifier's own vocabulary in the **install's own
+/// output** — so a broken download or a broken package cannot pass because
+/// the metadata phase talked.
+///
+/// The scanned text starts at the mark the script writes once the metadata
+/// check is done (`{marker}_INSTALL_OUTPUT`), so it covers only what the
+/// install itself wrote: the metadata phase — whose `makecache` routinely
+/// says `Importing OpenPGP key 0x...` under `repo_gpgcheck=1` — is before
+/// the mark and is not scanned. Without the mark the oracle fails rather
+/// than scan a text it cannot attribute.
+///
+/// The signals are the verifier's own, and only its: `gpg` (dnf4's
+/// `GPG check FAILED`, the `gpgcheck` policy talking), `signature` (dnf5's
+/// `Transaction failed: Signature verification failed.`, librpm's
+/// `Header ... Signature, key ID ...: NOKEY`), `nokey` (librpm's NOKEY
+/// status), `not signed` (dnf5's `The package is not signed.`, dnf4's
+/// `Package ... is not signed`) and `openpgp` (dnf5's `OpenPGP check for
+/// package ... has failed`). A generic `key` is **not** a signal (HSP-419):
+/// keyrings, cache keys and rpmdb failures mention a key without any
+/// signature check being exercised, and accepting them is how the refusal
+/// could pass for the wrong reason.
 fn dnf_refusal_holds(output: &std::process::Output, marker: &str) -> Result<(), String> {
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     if !output.status.success() {
@@ -2002,8 +2026,14 @@ fn dnf_refusal_holds(output: &std::process::Output, marker: &str) -> Result<(), 
     if !stdout.contains(&format!("{marker}_INSTALL_REFUSED")) {
         return Err(format!("the client did not fail closed: {}", stdout.trim()));
     }
-    let lowered = stdout.to_lowercase();
-    let names_the_signature_check = ["gpg", "signature", "nokey", "not signed", "key"]
+    let Some((_, install_output)) = stdout.split_once(&format!("{marker}_INSTALL_OUTPUT")) else {
+        return Err(format!(
+            "the script did not mark where the install's own output begins: {}",
+            stdout.trim()
+        ));
+    };
+    let lowered = install_output.to_lowercase();
+    let names_the_signature_check = ["gpg", "signature", "nokey", "not signed", "openpgp"]
         .iter()
         .any(|needle| lowered.contains(needle));
     if !names_the_signature_check {
@@ -2013,6 +2043,93 @@ fn dnf_refusal_holds(output: &std::process::Output, marker: &str) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+/// The oracle's own contract, without the lab: the real refusals of dnf5 name
+/// the signature check in the **install's own output**, while the metadata
+/// phase's talk about the keys it imports is not a refusal, a failure that
+/// only mentions a generic `key` is not one either, and neither may pass as
+/// a signature refusal (HSP-419, goldfish review P2).
+#[test]
+fn a_refusal_that_only_names_a_generic_key_is_not_a_signature_refusal() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    // A finished run (`set -e` did not die) whose stdout is the given text.
+    let finished = |stdout: &str| std::process::Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: Vec::new(),
+    };
+
+    // What the metadata phase prints before the install runs: under
+    // `repo_gpgcheck=1` it imports the repository's key, and it says so.
+    let metadata_phase = concat!(
+        "Updating and loading repositories:\n",
+        "Repositories loaded.\n",
+        "Importing OpenPGP key 0x4db2a1f0:\n",
+        " Key imported successfully.\n",
+    );
+
+    // The real refusals of dnf5: the transaction dies at the package's
+    // OpenPGP check and the client names the verifier — in the install's own
+    // output, after the mark, despite the metadata phase's OpenPGP talk.
+    let unsigned_refusal = format!(
+        "{metadata_phase}\
+         UNSIGNED_INSTALL_OUTPUT\n\
+         Transaction failed: Signature verification failed.\n\
+         OpenPGP check for package \"hello-hodei-1.0.0-1.x86_64\" \
+         (/var/cache/libdnf5/hodei-proxy/packages/hello-hodei-1.0.0-1.x86_64.rpm) \
+         from repo \"hodei-proxy\" has failed: The package is not signed.\n\
+         UNSIGNED_INSTALL_REFUSED\n"
+    );
+    let unauthorized_refusal = format!(
+        "{metadata_phase}\
+         UNAUTHORIZED_INSTALL_OUTPUT\n\
+         Transaction failed: Signature verification failed.\n\
+         OpenPGP check for package \"hello-hodei-1.0.0-1.x86_64\" \
+         (/var/cache/libdnf5/hodei-proxy/packages/hello-hodei-1.0.0-1.x86_64.rpm) \
+         from repo \"hodei-proxy\" has failed: No corresponding key was found.\n\
+         UNAUTHORIZED_INSTALL_REFUSED\n"
+    );
+    for (name, refusal) in [
+        ("UNSIGNED", unsigned_refusal),
+        ("UNAUTHORIZED", unauthorized_refusal),
+    ] {
+        assert!(
+            dnf_refusal_holds(&finished(&refusal), name).is_ok(),
+            "the oracle rejected the real {name}-package refusal of dnf5:\n{refusal}"
+        );
+    }
+
+    // A failure that only names a generic `key` — here a keyring the
+    // transaction cannot open — is not a signature refusal, and the oracle
+    // must not accept it as one (HSP-419).
+    let generic_key_failure = concat!(
+        "error: cannot open the rpmdb keyring for the transaction: permission denied\n",
+        "UNSIGNED_INSTALL_REFUSED\n",
+    );
+    assert!(
+        dnf_refusal_holds(&finished(generic_key_failure), "UNSIGNED").is_err(),
+        "the oracle accepted a generic-key failure as a signature refusal:\n{generic_key_failure}"
+    );
+
+    // The metadata phase's OpenPGP talk is not the install's refusal: a run
+    // whose `makecache` imports the repository key while the install itself
+    // dies for a generic reason (a broken download) must NOT count as a
+    // signature refusal (goldfish review P2).
+    let metadata_talk_then_generic_failure = format!(
+        "{metadata_phase}\
+         UNSIGNED_INSTALL_OUTPUT\n\
+         Downloading packages:\n\
+         Curl error (28): Operation timed out\n\
+         Error: Downloading packages failed\n\
+         UNSIGNED_INSTALL_REFUSED\n"
+    );
+    assert!(
+        dnf_refusal_holds(&finished(&metadata_talk_then_generic_failure), "UNSIGNED").is_err(),
+        "the oracle counted the metadata phase's OpenPGP talk as a signature refusal:\n{}",
+        metadata_talk_then_generic_failure
+    );
 }
 
 #[test]
