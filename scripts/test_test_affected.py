@@ -1439,6 +1439,45 @@ class BudgetCancellationTests(unittest.TestCase):
             )
             self.assertEqual(leftover.stdout.strip(), "", "parallel-gate processes survived")
 
+    def test_budget_proposal_ignores_gates_excluded_by_selection(self):
+        # F3 of the correction round: the budget proposal must name the
+        # gates the BUDGET left pending, not the gates a --only-gates
+        # selection excluded on purpose.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = self._budget_plan()
+            # The sleeper body sleeps for package `slow`: selected here, so
+            # the budget really cancels something and the proposal fires.
+            bin_dir, trace_dir = _make_executor_repo(root, plan, self._sleeper_cargo_body())
+            proc = _run_affected_sh(
+                root,
+                bin_dir,
+                trace_dir,
+                extra_args=["--budget-seconds", "2", "--only-gates", "test:quick,test:slow"],
+            )
+
+            report = json.loads(
+                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
+            )
+            statuses = {g["gate"]: g["status"] for g in report["gates"]}
+            notes = {g["gate"]: g.get("note", "") for g in report["gates"]}
+            self.assertEqual(statuses["test:quick"], "PASS", notes["test:quick"])
+            self.assertEqual(statuses["test:slow"], "NOT_RUN", notes["test:slow"])
+            self.assertIn("presupuesto", notes["test:slow"], notes["test:slow"])
+            self.assertEqual(statuses["test:extra"], "NOT_RUN")
+            self.assertIn("fuera de la seleccion", notes["test:extra"])
+            self.assertEqual(report["result"], "NOT_RUN")
+            self.assertEqual(proc.returncode, 1)
+
+            # The proposal names the budget-pending gate and not the
+            # selection-excluded one (nor the gate that passed).
+            marker = "── presupuesto agotado ──"
+            self.assertIn(marker, proc.stdout)
+            proposal = proc.stdout.split(marker, 1)[1]
+            self.assertIn("test:slow", proposal)
+            self.assertNotIn("test:extra", proposal)
+            self.assertNotIn("test:quick", proposal)
+
 
 if __name__ == "__main__":
     unittest.main()

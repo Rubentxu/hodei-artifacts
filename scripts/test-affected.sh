@@ -1144,7 +1144,9 @@ fi
 # sin ejecutar; aqui se nombra la reevaluacion seleccionable. Un cancelado
 # nunca cuenta como verde.
 if budget_expired; then
-    PENDING_GATES="$(awk -F'\t' '$2 == "NOT_RUN" { print $1 }' "${RESULTS}" | paste -sd ',' -)"
+    # La propuesta nombra solo lo pendiente del PRESUPUESTO: lo excluido por
+    # --only-gates no es pendiente de nadie, fue excluido a proposito.
+    PENDING_GATES="$(awk -F'\t' '$2 == "NOT_RUN" && $5 !~ /fuera de la seleccion/ { print $1 }' "${RESULTS}" | paste -sd ',' -)"
     echo "── presupuesto agotado ──"
     echo "  la ejecucion supero el presupuesto de ${BUDGET_SECONDS} s:"
     echo "  se pararon solo los grupos de proceso registrados por este script (fencing)."
