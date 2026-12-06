@@ -190,7 +190,12 @@ posteriores a `hsp217_galaxy_client` no corrieron en ninguna vuelta.
   gates cargo; el cierre de dependencias del workspace para clippy, conservador), el
   comando, y el **SHA del artefacto compilado** — el paso de compilación corre con
   `--message-format=json`, cuyos mensajes `compiler-artifact` (también para unidades
-  fresh) dan los ejecutables que el manifiesto hashea por corrida. La identidad del
+  fresh) dan los ejecutables que el manifiesto hashea por corrida; y el **overlay de
+  causas de selección** del plan: las entradas de las causas policy, config, openapi,
+  frontend, chart, deploy, scripts, pipeline, toolchain, lockfile y unclassified
+  entran en el hash de todos los recibos de la corrida (una política o configuración
+  que la garantía lee en runtime nunca mueve los bytes del artefacto: solo su
+  contenido puede invalidar). La identidad del
   corredor (agente, sesión, tarea, run, host) queda grabada como procedencia y **nunca**
   invalida nada. Una re-corrida con las mismas entradas acredita por recibo — status
   `RECEIPT` en results/phases, y PASS con `accreditation: "receipt"` en el informe,

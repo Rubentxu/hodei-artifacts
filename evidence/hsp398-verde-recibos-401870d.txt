@@ -261,3 +261,128 @@ Que queda PROPUESTA (no hecho)
 - Reducir el coste del manifiesto cuando el numero de binarios sea muy
   alto (hoy el SHA de cada binario de test del grupo; en la forma medida,
   despreciable).
+
+Ronda de correccion (veredicto goldfish: CORREGIR, 1xP1 + 1xP2 + 3xP3)
+=======================================================================
+
+Arbol anadido sobre aa8b3b9:
+
+  c35ef99  test(hsp398): ROJO la identidad del recibo no cubre las causas
+           de seleccion                                   (NO es entrega)
+  252e06f  fix(hsp398): las causas de seleccion entran en la identidad del
+           recibo
+  aa3bc97  fix(hsp398): el overlay de seleccion solo cubre causas que no
+           ligan por paquete
+  (los P2 y P3 van dentro de 252e06f)
+
+P1 - Causas de seleccion fuera de la identidad (ROJO c35ef99 -> VERDE)
+----------------------------------------------------------------------
+ROJO, python: scripts.test_test_affected.SelectionCauseReceiptTests.
+test_policy_input_change_invalidates_the_receipt
+  Fixture real del executor: garantias alpha/beta dejaron recibos; despues
+  cambia el CONTENIDO de config/policy.cedar (entrada de la causa policy
+  que selecciona y que la garantia lee en runtime). Resultado literal del
+  ROJO:
+    AssertionError: 'receipt' != 'executed'
+  <- la corrida acredito por recibo sin ejecutar la garantia contra la
+  politica nueva.
+Fix: RECEIPT_SCHEMA pasa a hodei.execution-receipt/v2 y el receipt_id
+incluye "selection_overlay": el hash de las entradas de las causas de
+seleccion del plan (policy, config, openapi, frontend, chart, deploy,
+scripts, pipeline, toolchain, lockfile, workspace-manifest y los ficheros
+unclassified VERBATIM: lo que podria ser cualquerca cosa invalida todo lo
+que la corrida selecciono). Las causas code y docs quedan fuera: code ya
+esta ligada por gate (fuentes del paquete + artefacto) y meterla en el
+overlay convertia cualquier edicion en un tripwire global (descubierto y
+corregido en aa3bc97: la primera version invalidaba los recibos del
+paquete INTACTO al editar solo counterfactual); docs no selecciona
+ninguna garantia.
+VERDE, el mismo test post-fix: Ran 1 test, OK (ambas garantias
+re-ejecutan, accreditation "executed", receipt_id cambia).
+Listado de causas incorporadas al hash (via overlay cuando el plan las
+trae): policy, config, openapi, frontend, chart, deploy, scripts (con los
+scripts/*.py del arbol), pipeline (pipeline.kts), toolchain, lockfile,
+workspace-manifest, unclassified (ficheros verbatim). code y docs
+explicitamente fuera (code por ligacion por-paquete; docs no selecciona).
+
+P2 - Cargo test sin grupo de compilacion: fallo cerrado en record Y check
+-------------------------------------------------------------------------
+Antes: cmd_receipts_record grababa recibo con artifact "-" para un cargo
+test sin compile_group y cmd_receipts_check lo reutilizaba sin prueba de
+frescura (fail-open donde la doc declara fallo cerrado). Fix: en ambos, un
+gate cargo test EXIGE filas de artefacto de su grupo en el manifiesto de
+esta corrida; sin grupo (via legacy) no hay filas posibles -> sin recibo y
+sin credito (decision "unvalidated"). Coherente con
+docs/ci-strategy.md:212-213. Los tests de la suite lo ejercitan (el stub
+plan de test_test_cost_history no tiene compile_plan: sus corridas no
+dejan recibos y las re-corridas re-ejecutan).
+
+P3-1 - Doctests declarados relativos al PAQUETE
+-----------------------------------------------
+cargo nombra doctests relativos al paquete ("src/lib.rs - x (line N)"); la
+declaracion usaba la ruta relativa a la RAIZ y en crates bajo crates/ el
+match fallaba (sobre-bloqueo del ignora legitimo). Fix: la clave se
+declara en AMBAS relativizaciones (paquete y raiz): nombran la misma
+valla, asi que aceptar las dos solo puede declarar una valla que existe de
+verdad. Fixture del test actualizado al formato package-relative
+("test src/lib.rs - ignored_example (line 4) ... ignored").
+VERDE, python: test_doctest_ignore_declared_by_fence_is_legitimate OK.
+
+P3-2 - Frontera de modulo en el matching por prefijo
+----------------------------------------------------
+Antes "foo" quedaba declarada si existia "foobar"/"foo::bar". Fix:
+coincidencia exacta o prefijo que termine en frontera de modulo
+(name == d or d.startswith(name + "::")).
+
+P3-3 - FAIL borra el recibo aunque las decisiones no lo traigan
+---------------------------------------------------------------
+Antes el borrado dependia de que receipts-check hubiera corrido (si el
+check fallaba, la rama FAIL no encontraba receipt_id y un PASS viejo con
+entradas identicas lavaba el FAIL). Fix: la rama FAIL computa el
+receipt_id directamente cuando las decisiones no lo traen y, si ni eso es
+posible, invalida el recibo de todos modos (fallo cerrado).
+
+Bateria de la ronda (verde sobre aa3bc97)
+-----------------------------------------
+- python3 -m unittest scripts.test_test_affected scripts.test_test_cost_
+  history -> Ran 64 tests, OK (63 + el ROJO nuevo, ya VERDE).
+- cargo fmt --check --all -> exit 0.
+- cargo test -p hodei-artifacts-api --test test_affected_selection ->
+  22 passed. --test ci_suites -> 11 passed. --test hsp243_user_guides ->
+  7 passed.
+- Corridas reales del script con receipt_id v2 (forma de 6 gates, base
+  aa3bc97, CARGO_TARGET_DIR aislado):
+    R2c CALIENTE SIN RECIBOS: WALL_R2C_SIN_RECIBOS=6.56 s; recibos: 6
+    registrados, 0 reutilizados; resultado PASS, exit 0.
+    R3c CALIENTE CON RECIBOS: WALL_R3C_CON_RECIBOS=1.93 s; recibos: 0
+    registrados, 6 reutilizados; resultado PASS, exit 0.
+    R4c CALIENTE CON UNA ENTRADA INVALIDADA: WALL_R4C=4.64 s; recibos: 3
+    registrados, 3 reutilizados; counterfactual re-ejecuta (122/1740/1529
+    ms) y simulation-storage acredita por recibo. Resultado PASS, exit 0.
+  Ahorro caliente contra caliente: 6,56 s -> 1,93 s (-4,63 s, -70,6% en
+  esta forma caliente-plena; el wall caliente depende del estado del
+  target: la medida estable de la primera ronda sigue siendo 35,18 s ->
+  2,02 s con target frio de clippy).
+  Procedencia del recibo v2 (test:hodei-simulation-storage):
+    schema: hodei.execution-receipt/v2
+    receipt_id: f77829403c7b574d22e5095fa1034f4245b24ae7c532f09d0499df75ac9c7d99
+    recorded_at: run.3722447 commit aa3bc97646; reuses: 2;
+    procedencia: run.3724763 y run.3725002 (mismo commit, mismos ids).
+
+Defecto preexistente descubierto y DECLARADO (sin codigo, queda PROPUESTA)
+--------------------------------------------------------------------------
+Cuando el plan mezcla gates cargo test de paquete completo con un gate
+narrow (--test X) de OTRO paquete, _build_compile_plan los fusiona en UN
+comando ("cargo test --no-run -p a -p b -p api --test X") y el filtro
+--test de cargo es GLOBAL: las unidades de a y b salen del grafo de
+compilacion (0 mensajes compiler-artifact para ellas; el manifiesto queda
+con una sola fila). Los gates afectados siguen ejecutando (se compilan
+inline) y el resultado es correcto, pero bajo la maquinaria de recibos su
+frescura no es demostrable -> fallo cerrado: sin recibo para esos test
+gates y re-ejecucion (evidencia: corridas R2b/R3b de esta ronda, con
+manifiesto de 1 fila y avisos "recibo no registrado"). No es un falso
+verde: es perdida de ahorro, no de honestidad. Qeda PROPUESTA su propia
+tarea: agrupar los narrow targets en grupos de compilacion separados (con
+el campo compile_group de sus gates actualizado).
+
+Límites y PROPUESTA previos: sin cambios (los de arriba siguen valiendo).
