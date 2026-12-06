@@ -300,8 +300,30 @@ pub trait BlobWriteSession: Send {
     /// pair of the multipart in the object store. `None` says
     /// that this store cannot reopen a write: its sessions
     /// die with the process, as always.
+    ///
+    /// Since HSP-412 a session's staging can be LAZY -- the object
+    /// store's upload materializes when the first part flies --, so
+    /// `None` here can also mean "nothing durable exists yet", which is
+    /// not the same as "cannot reopen". A registry that needs durability
+    /// asks [`BlobWriteSession::the_durable_handle`], which materializes
+    /// what the handle will name.
     fn the_staging_handle(&self) -> Option<String> {
         None
+    }
+
+    /// The handle the journal persists, materializing first what is
+    /// still lazy (HSP-412).
+    ///
+    /// The default maps [`BlobWriteSession::the_staging_handle`]: for a
+    /// session whose staging already exists (the file store's file, the
+    /// parts that already flew), asking is enough. A store whose upload
+    /// materializes on demand overrides this: the journal's handle must
+    /// name a REAL upload -- another replica resumes by it --, so the
+    /// store creates it here, exactly once, when the session becomes the
+    /// authority's. `None` says nothing durable exists and none could be
+    /// made: the session stays local.
+    async fn the_durable_handle(&mut self) -> Option<String> {
+        self.the_staging_handle().map(|handle| handle.to_owned())
     }
 
     /// Whether the session digest covers **all** the bytes of the staging.
@@ -396,6 +418,27 @@ pub trait BlobStore: Send + Sync {
     /// The session is the way to upload content that does not fit in memory:
     /// the bytes come in in parts and the commit publishes the whole.
     async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError>;
+
+    /// Opens a streaming write session for content whose digest is
+    /// already known (HSP-412).
+    ///
+    /// The declared digest is the write strategy's strongest
+    /// precondition: the CAS key is known BEFORE any byte moves, and a
+    /// store that can prove the whole chain -- the expected digest up
+    /// front, the complete-hash proof at the commit, and a final
+    /// write whose condition the backend really honors -- may open its
+    /// upload directly on that key and publish with ONE conditioned
+    /// final write. What cannot be proven is never guessed: the default
+    /// opens the ordinary session, whose publication keeps its staging,
+    /// and the commit validates the declared digest exactly as always.
+    /// The digest travels as an expectation only; nothing is published
+    /// because it was declared -- the commit's proof rules.
+    async fn begin_declared(
+        &self,
+        _expected: &ContentDigest,
+    ) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.begin().await
+    }
 
     /// Reopens a write in progress by the handle left by
     /// [`BlobWriteSession::the_staging_handle`].

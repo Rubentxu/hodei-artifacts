@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use aws_sdk_s3::Client;
@@ -42,6 +43,15 @@ const DIGEST_METADATA: &str = "hodei-sha256";
 /// costs more than the copy being avoided, and it is repaired by writing.
 const MAX_VERIFY_ON_STAMP_MISS: u64 = 64 * 1024 * 1024;
 
+/// The default small-object threshold (HSP-412): content of up to one
+/// mebibyte publishes with ONE conditional PUT to the CAS key, and no
+/// multipart upload is ever created for it. Configurable per deployment
+/// with `with_small_object_threshold`; always bounded by the budget
+/// (`check` refuses a threshold above `part_size`, the reservation the
+/// session already holds), so the small path can never grow outside the
+/// memory the write sessions draw.
+pub const SMALL_OBJECT_THRESHOLD: usize = 1024 * 1024;
+
 /// What the store constructor declared wrongly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum S3BlobConfigError {
@@ -50,6 +60,11 @@ pub enum S3BlobConfigError {
     PartTooSmall { given: usize, minimum: usize },
     /// There cannot be zero simultaneous in-flight parts.
     NoInflightParts,
+    /// The small-object threshold is above the part size: a small write
+    /// would need a buffer the session's own reservation does not hold,
+    /// and the small path would grow outside the budget (HSP-403). The
+    /// threshold lives UNDER the part size, never above it.
+    SmallThresholdAbovePartSize { given: usize, maximum: usize },
 }
 
 /// How this store behaves.
@@ -75,6 +90,13 @@ pub struct S3BlobConfig {
     /// store as it always was: the session bounds itself by waiting over
     /// `max_inflight_parts` and nothing else.
     pub budget: Option<std::sync::Arc<dyn TransferBudget>>,
+    /// The small-object threshold, in bytes (HSP-412): content of up to
+    /// this size is published with ONE conditional PUT to the CAS key,
+    /// and no multipart upload is ever created for it -- an empty content
+    /// included. It lives UNDER the budget: the small session's buffer is
+    /// the same reservation every session holds (`part_size`), so the
+    /// check refuses a threshold above `part_size`.
+    pub small_object_threshold: usize,
 }
 
 impl S3BlobConfig {
@@ -88,6 +110,7 @@ impl S3BlobConfig {
             max_inflight_parts: 4,
             profile: S3BackendProfile::Unknown,
             budget: None,
+            small_object_threshold: SMALL_OBJECT_THRESHOLD,
         }
     }
 
@@ -96,6 +119,16 @@ impl S3BlobConfig {
     /// constructor checks it.
     pub fn with_part_size(mut self, part_size: usize) -> Self {
         self.part_size = part_size;
+        self
+    }
+
+    /// The small-object threshold, in bytes (HSP-412): content of up to
+    /// this size is published with one conditional PUT and no multipart
+    /// upload. The constructor refuses a threshold above the part size:
+    /// the small path lives under the session's own buffer reservation,
+    /// never outside the budget.
+    pub fn with_small_object_threshold(mut self, threshold: usize) -> Self {
+        self.small_object_threshold = threshold;
         self
     }
 
@@ -136,7 +169,134 @@ impl S3BlobConfig {
         if self.max_inflight_parts == 0 {
             return Err(S3BlobConfigError::NoInflightParts);
         }
+        if self.small_object_threshold > self.part_size {
+            return Err(S3BlobConfigError::SmallThresholdAbovePartSize {
+                given: self.small_object_threshold,
+                maximum: self.part_size,
+            });
+        }
         Ok(())
+    }
+}
+
+/// The counters of one store's write route (HSP-412 AC4): every site
+/// that talks to the object store on a publication increments exactly
+/// its own counter, so a route's cost is READ, not inferred -- the small
+/// route is one `put`, the staging route is create + parts + complete +
+/// copy, the direct route is create + parts + complete and no copy, and
+/// a refused or abandoned route leaves its abort visible. The counters
+/// live on the store and travel (shared) into every session it opens.
+#[derive(Debug, Default)]
+pub struct WriteRouteCounters {
+    puts: AtomicU64,
+    multipart_creates: AtomicU64,
+    part_uploads: AtomicU64,
+    part_copies: AtomicU64,
+    completes: AtomicU64,
+    copies: AtomicU64,
+    aborts: AtomicU64,
+}
+
+/// One instant of [`WriteRouteCounters`]: the numbers the decision's
+/// witness reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriteRouteSnapshot {
+    /// `PutObject` calls: the small route's write, the empty content's
+    /// write, and the repairs.
+    pub put_object: u64,
+    /// `CreateMultipartUpload` calls: staging sessions whose first part
+    /// flew, direct sessions' materializations, and multipart copies.
+    pub create_multipart: u64,
+    /// `UploadPart` calls.
+    pub upload_part: u64,
+    /// `UploadPartCopy` calls (the multipart copy of a >5 GiB staging).
+    pub upload_part_copy: u64,
+    /// `CompleteMultipartUpload` calls, refused ones included: an
+    /// attempt is an operation spent, whatever its verdict.
+    pub complete_multipart: u64,
+    /// `CopyObject` calls: the staging route's publication, the repairs
+    /// and the stamp renewals.
+    pub copy_object: u64,
+    /// `AbortMultipartUpload` calls: the routes that died before or at
+    /// the commit, and the reaper's leftovers.
+    pub abort_multipart: u64,
+}
+
+impl WriteRouteSnapshot {
+    /// The total object-store operations the route decision spent. The
+    /// "double of operations" the races are held to: a converged race
+    /// costs its writes and its aborts, and nothing invisible.
+    pub fn the_total_operations(&self) -> u64 {
+        self.put_object
+            + self.create_multipart
+            + self.upload_part
+            + self.upload_part_copy
+            + self.complete_multipart
+            + self.copy_object
+            + self.abort_multipart
+    }
+}
+
+/// The memory limits the route decision lives under (HSP-412 AC4): the
+/// small threshold, the session's buffer shape and its ceiling. Declared
+/// next to the counters so a route report says both what it spent and
+/// under what bounds it spent it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteRouteLimits {
+    /// Content of up to this size publishes with one conditional PUT.
+    pub small_object_threshold: usize,
+    /// The part size of the multipart route; the small path's buffer is
+    /// this same reservation, which is why the threshold never exceeds
+    /// it.
+    pub part_size: usize,
+    /// How many parts one session allows in flight before waiting.
+    pub max_inflight_parts: usize,
+    /// The memory ceiling per in-progress session:
+    /// `part_size * max_inflight_parts`.
+    pub the_memory_per_session: usize,
+}
+
+impl WriteRouteCounters {
+    fn the_put(&self) {
+        self.puts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn the_multipart_created(&self) {
+        self.multipart_creates.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn the_part_uploaded(&self) {
+        self.part_uploads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn the_part_copied(&self) {
+        self.part_copies.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn the_complete_attempted(&self) {
+        self.completes.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn the_copied(&self) {
+        self.copies.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn the_aborted(&self) {
+        self.aborts.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The instant of the counters.
+    pub fn the_snapshot(&self) -> WriteRouteSnapshot {
+        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        WriteRouteSnapshot {
+            put_object: of(&self.puts),
+            create_multipart: of(&self.multipart_creates),
+            upload_part: of(&self.part_uploads),
+            upload_part_copy: of(&self.part_copies),
+            complete_multipart: of(&self.completes),
+            copy_object: of(&self.copies),
+            abort_multipart: of(&self.aborts),
+        }
     }
 }
 
@@ -145,7 +305,9 @@ impl S3BlobConfig {
 /// The client arrives built from outside, with the credential chain that
 /// the deployment chose: the store sees no secrets and therefore cannot
 /// leak them. `Debug` prints the public configuration and the bucket, never
-/// the client.
+/// the client. A clone is the same store: the client, the gate and the
+/// route's counters are shared, only the handle differs.
+#[derive(Clone)]
 pub struct S3BlobStore {
     client: Client,
     config: S3BlobConfig,
@@ -156,6 +318,10 @@ pub struct S3BlobStore {
     /// The barrier between publishing a blob and collecting it, the same one
     /// guaranteed in-process by the file store.
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// The write route's counters (HSP-412 AC4): shared with every
+    /// session the store opens, so the whole route's cost is one
+    /// snapshot.
+    counters: Arc<WriteRouteCounters>,
 }
 
 impl std::fmt::Debug for S3BlobStore {
@@ -180,6 +346,7 @@ impl S3BlobStore {
             config,
             capabilities,
             gate: Arc::new(tokio::sync::Mutex::new(())),
+            counters: Arc::new(WriteRouteCounters::default()),
         })
     }
 
@@ -188,6 +355,24 @@ impl S3BlobStore {
     /// use it to say what the store limits itself on.
     pub fn capabilities(&self) -> &S3Capabilities {
         &self.capabilities
+    }
+
+    /// The instant of the write route's counters (HSP-412 AC4): what
+    /// every publication and every race has spent on the object store
+    /// since the store was built.
+    pub fn the_write_route_snapshot(&self) -> WriteRouteSnapshot {
+        self.counters.the_snapshot()
+    }
+
+    /// The memory limits the route decision lives under: the small
+    /// threshold, the part shape and the per-session ceiling.
+    pub fn the_write_route_limits(&self) -> WriteRouteLimits {
+        WriteRouteLimits {
+            small_object_threshold: self.config.small_object_threshold,
+            part_size: self.config.part_size,
+            max_inflight_parts: self.config.max_inflight_parts,
+            the_memory_per_session: self.config.the_memory_budget(),
+        }
     }
 
     /// The key of a content item.
@@ -334,6 +519,7 @@ impl S3BlobStore {
                 // copy onto itself with the REPLACE metadata directive
                 // is the only rewrite of the object that does not
                 // need to upload the body again.
+                self.counters.the_copied();
                 self.client
                     .copy_object()
                     .bucket(&self.config.bucket)
@@ -382,6 +568,7 @@ impl S3BlobStore {
         (),
         Box<aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::put_object::PutObjectError>>,
     > {
+        self.counters.the_put();
         let mut request = self
             .client
             .put_object()
@@ -493,7 +680,10 @@ impl S3BlobStore {
                     .send()
                     .await
                 {
-                    Ok(_) => cleanup.removed += 1,
+                    Ok(_) => {
+                        cleanup.removed += 1;
+                        self.counters.the_aborted();
+                    }
                     // The upload went away between the listing and the abort:
                     // someone (the owner, or the Drop of its session) closed
                     // it. It is not a failure, and it is not counted.
@@ -556,6 +746,90 @@ impl S3BlobStore {
             token = page.next_continuation_token.map(|value| value.to_string());
             if token.is_none() {
                 break;
+            }
+        }
+        // The DIRECT uploads (HSP-412) of a profile that accredits them
+        // live on blob keys, outside the staging prefix: a session that
+        // died between the first part and the complete leaves its parts
+        // under `blobs/`, invisible to `list_blobs` (an incomplete
+        // multipart is not an object) but paid for. The same promise, the
+        // same age logic: a live upload is not touched, an upload whose
+        // last byte is older than `max_age` is aborted. Under a profile
+        // that does not accredit the direct route there is nothing to
+        // look for -- the store never created one -- and the bucket is
+        // not even listed.
+        if self
+            .capabilities
+            .accredits(S3Operation::ConditionalMultipartComplete)
+        {
+            let mut key_marker: Option<String> = None;
+            let mut upload_marker: Option<String> = None;
+            loop {
+                let mut request = self
+                    .client
+                    .list_multipart_uploads()
+                    .bucket(&self.config.bucket)
+                    .prefix(format!("{BLOB_PREFIX}/"))
+                    .max_uploads(1000);
+                if let Some(marker) = &key_marker {
+                    request = request.key_marker(marker);
+                }
+                if let Some(marker) = &upload_marker {
+                    request = request.upload_id_marker(marker);
+                }
+                let page = request
+                    .send()
+                    .await
+                    .map_err(|error| Self::unavailable("list the direct uploads", error))?;
+                for upload in page.uploads() {
+                    let (Some(key), Some(upload_id)) = (upload.key(), upload.upload_id()) else {
+                        continue;
+                    };
+                    // Only keys of this store's blob space: a foreign
+                    // upload under the prefix is not touched.
+                    if Self::digest_of_key(key).is_none() {
+                        continue;
+                    }
+                    let age = match self
+                        .the_age_of_the_upload(key, upload_id, upload.initiated())
+                        .await
+                    {
+                        Ok(age) => age,
+                        Err(error) => {
+                            cleanup.failed.push((key.to_string(), error.to_string()));
+                            continue;
+                        }
+                    };
+                    let Some(age) = age else { continue };
+                    if age < max_age {
+                        cleanup.alive += 1;
+                        continue;
+                    }
+                    match self
+                        .client
+                        .abort_multipart_upload()
+                        .bucket(&self.config.bucket)
+                        .key(key)
+                        .upload_id(upload_id)
+                        .send()
+                        .await
+                    {
+                        Ok(_) => {
+                            cleanup.removed += 1;
+                            self.counters.the_aborted();
+                        }
+                        Err(error) if is_not_found(&error) => {}
+                        Err(error) => cleanup.failed.push((key.to_string(), error.to_string())),
+                    }
+                }
+                if page.is_truncated() != Some(true) {
+                    break;
+                }
+                key_marker = page.next_key_marker.map(|value| value.to_string());
+                upload_marker = page.next_upload_id_marker.map(|value| value.to_string());
+                if key_marker.is_none() {
+                    break;
+                }
             }
         }
         Ok(cleanup)
@@ -637,6 +911,24 @@ fn is_precondition_failed(error: &aws_sdk_s3::error::SdkError<impl ProvideErrorM
         ProvideErrorMetadata::code(error),
         Some("PreconditionFailed") | Some("Conflict")
     )
+}
+
+/// What the refused direct complete found at the destination (HSP-412):
+/// the loser's verdict about the winner, taken with the store's honest
+/// criterion -- stamp or streamed bytes -- and named when nothing can be
+/// settled.
+enum WinnerVerdict {
+    /// The destination holds exactly the declared content: a concurrent
+    /// publisher won, or a retry's ack was lost. Dedupe, never rewrite.
+    IsTheContent,
+    /// The destination holds something else: a corrupt or foreign
+    /// object, with the digest of what was found.
+    IsCorrupt { found: ContentDigest },
+    /// The destination is gone between the refusal and the check.
+    Gone,
+    /// The store could not settle the question: not a content verdict,
+    /// and never treated as one.
+    Unverifiable(String),
 }
 
 /// Whether the key is an in-progress write of this store.
@@ -749,28 +1041,13 @@ impl BlobStore for S3BlobStore {
             },
             None => None,
         };
-        // The in-progress write is born as a multipart upload on a staging
-        // key, outside the blob space: nothing uploaded here
-        // is visible until the commit.
+        // The in-progress write is born LAZY (HSP-412): the multipart
+        // upload materializes when the first part flies, never before. A
+        // write that ends under the small threshold never creates one --
+        // its commit publishes the buffer with ONE conditional PUT -- and
+        // opening a session is a local decision that touches no object
+        // store.
         let staging_key = new_staging_key();
-        let created = self
-            .client
-            .create_multipart_upload()
-            .bucket(&self.config.bucket)
-            .key(&staging_key)
-            .send()
-            .await
-            .map_err(|error| Self::unavailable("open the staging upload", error))?;
-        let upload_id = created
-            .upload_id()
-            .map(|id| id.to_string())
-            .unwrap_or_default();
-        if upload_id.is_empty() {
-            return Err(Self::unavailable(
-                "open the staging upload",
-                "the object store gave no upload id",
-            ));
-        }
         // The part BEING BUILT draws its bytes before a single byte of it
         // exists: the reservation covers the buffer up to `part_size`
         // (HSP-403).
@@ -787,8 +1064,84 @@ impl BlobStore for S3BlobStore {
             config: self.config.clone(),
             capabilities: self.capabilities,
             gate: Arc::clone(&self.gate),
-            staging_key,
-            upload_id,
+            counters: Arc::clone(&self.counters),
+            upload_key: staging_key,
+            upload_id: None,
+            route: WriteRoute::Staging,
+            expected: None,
+            budget,
+            _session_slot: session_slot,
+            buffer_budget,
+            buffer: Vec::new(),
+            pending: VecDeque::new(),
+            completed: Vec::new(),
+            part_number: 0,
+            hasher: Sha256::new(),
+            written: 0,
+            open: true,
+            durable: false,
+            covers_all: true,
+        }))
+    }
+
+    /// The write session of content whose digest is already known
+    /// (HSP-412): the direct multipart route's gate.
+    ///
+    /// The route is decided WITH the declared matrix, and the direct
+    /// route demands ALL its preconditions: the expected digest travels
+    /// here, BEFORE any session exists; the commit proves the complete
+    /// hash before touching the final key; and the publication's atomic
+    /// point is a `CompleteMultipartUpload` with `If-None-Match: *`,
+    /// which only a profile that accredits
+    /// [`S3Operation::ConditionalMultipartComplete`] may believe. Where
+    /// any of that is missing -- an unknown or unsupported profile, a
+    /// deployment that never declared its family -- the session is the
+    /// staging one: same bytes, same commit, and the publication keeps
+    /// its staging + copy. Direct is never guessed: accreditation or
+    /// staging.
+    async fn begin_declared(
+        &self,
+        expected: &ContentDigest,
+    ) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        if !self
+            .capabilities
+            .accredits(S3Operation::ConditionalMultipartComplete)
+        {
+            return self.begin().await;
+        }
+        // The sessions class first, then the buffer reservation (HSP-403):
+        // the direct session draws exactly what a staging one does.
+        let session_slot = match &self.config.budget {
+            Some(budget) => match budget.try_open_session() {
+                Some(slot) => Some(slot),
+                None => return Err(Self::the_budget_saturated("open the direct session")),
+            },
+            None => None,
+        };
+        let budget = self.config.budget.clone();
+        let buffer_budget = match &budget {
+            Some(budget) => match budget.try_reserve_bytes(self.config.part_size) {
+                Some(guard) => Some(guard),
+                None => return Err(Self::the_budget_saturated("reserve the part being built")),
+            },
+            None => None,
+        };
+        // The upload, when it materializes, is created DIRECTLY on the
+        // CAS key the digest names -- still lazily: a declared write that
+        // ends under the small threshold publishes with one conditional
+        // PUT and never creates a multipart at all. The create carries
+        // the digest stamp, because the complete publishes in place and
+        // there is no later copy to stamp the object.
+        Ok(Box::new(S3BlobWriteSession {
+            client: self.client.clone(),
+            config: self.config.clone(),
+            capabilities: self.capabilities,
+            gate: Arc::clone(&self.gate),
+            counters: Arc::clone(&self.counters),
+            upload_key: blob_key(expected),
+            upload_id: None,
+            route: WriteRoute::Direct,
+            expected: Some(expected.clone()),
             budget,
             _session_slot: session_slot,
             buffer_budget,
@@ -839,14 +1192,44 @@ impl BlobStore for S3BlobStore {
         let (key, upload_id) = handle.split_once('\u{0}').ok_or_else(|| {
             BlobError::Unavailable("the session handle is not a multipart".to_owned())
         })?;
-        // Only own staging: a foreign key under the prefix is not an
-        // upload that this store resumes, and touching it is not part of the
-        // contract.
-        if !is_a_staging_key(key) {
-            return Err(BlobError::Unavailable(
-                "the session handle is not a staging upload of this store".to_owned(),
-            ));
-        }
+        // The route the handle names (HSP-412): a staging key is the
+        // classic resume; a BLOB key names a direct upload, which only a
+        // profile that accredits the conditional complete may have
+        // created, and whose resume carries one more verdict -- if the
+        // destination is already published, the race settled without this
+        // replica: the resume refuses, the sweep aborts the stale upload
+        // and the journal reconciles against the published content.
+        let route = if is_a_staging_key(key) {
+            WriteRoute::Staging
+        } else {
+            let Some(digest) = Self::digest_of_key(key) else {
+                return Err(BlobError::Unavailable(
+                    "the session handle is not a staging upload of this store".to_owned(),
+                ));
+            };
+            if !self
+                .capabilities
+                .accredits(S3Operation::ConditionalMultipartComplete)
+            {
+                return Err(BlobError::Unavailable(format!(
+                    "the backend profile '{}' does not accredit `conditional complete` \
+                     (declared state: {}); a direct upload on the blob key cannot be \
+                     resumed because this store never creates one",
+                    self.config.profile.name(),
+                    self.capabilities
+                        .state(S3Operation::ConditionalMultipartComplete)
+                        .as_str(),
+                )));
+            }
+            if self.exists(&digest).await.unwrap_or(true) {
+                return Err(BlobError::Unavailable(
+                    "the direct upload's key is already published: the resume refuses, \
+                     the sweep aborts the stale upload and the journal reconciles"
+                        .to_owned(),
+                ));
+            }
+            WriteRoute::Direct
+        };
         let mut listed: Vec<(i32, u64, String)> = Vec::new();
         let mut marker: Option<String> = None;
         loop {
@@ -929,8 +1312,11 @@ impl BlobStore for S3BlobStore {
             config: self.config.clone(),
             capabilities: self.capabilities,
             gate: Arc::clone(&self.gate),
-            staging_key: key.to_owned(),
-            upload_id: upload_id.to_owned(),
+            counters: Arc::clone(&self.counters),
+            upload_key: key.to_owned(),
+            upload_id: Some(upload_id.to_owned()),
+            route,
+            expected: None,
             budget,
             _session_slot: session_slot,
             buffer_budget,
@@ -1603,6 +1989,23 @@ struct PendingPart {
     _budget: Option<Box<dyn BytesGuard>>,
 }
 
+/// The write route a session was opened for (HSP-412). The route is
+/// decided once, at the session's open -- staging by default, direct
+/// only through `begin_declared` over a profile that accredits the
+/// conditional complete -- and the commit reads it; nothing re-decides
+/// it mid-flight.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WriteRoute {
+    /// The multipart is born on a staging key, outside the blob space,
+    /// and the publication is complete + copy. Every profile can run it;
+    /// the ones that cannot prove a precondition run ONLY it.
+    Staging,
+    /// The multipart is born directly on the CAS key the declared digest
+    /// names, and the publication is ONE conditioned complete. It
+    /// demands the whole precondition set and it is never guessed.
+    Direct,
+}
+
 /// An in-progress write over a multipart upload.
 ///
 /// The bytes accumulate in a buffer up to `part_size`; when it fills, the
@@ -1611,6 +2014,12 @@ struct PendingPart {
 /// end. There cannot be more than `max_inflight_parts` parts in flight: that
 /// is the session's memory budget, and exceeding it means waiting, not
 /// accumulating.
+///
+/// The upload itself is LAZY (HSP-412): it materializes when the first
+/// part flies. A write that ends under the small threshold never
+/// materializes it -- the commit publishes the buffer with one
+/// conditional PUT -- so a small object, an empty one included, creates
+/// no multipart upload at all.
 ///
 /// The commit **completes nothing that does not add up**: it waits for the parts in
 /// flight, checks length and digest against what was declared and, if anything
@@ -1623,8 +2032,21 @@ pub struct S3BlobWriteSession {
     /// preconditions travel and which verdicts are believed.
     capabilities: S3Capabilities,
     gate: Arc<tokio::sync::Mutex<()>>,
-    staging_key: String,
-    upload_id: String,
+    /// The route's counters (HSP-412 AC4), shared with the store: every
+    /// operation the session spends is one increment the snapshot sees.
+    counters: Arc<WriteRouteCounters>,
+    /// The key the upload lives on: a staging key outside the blob
+    /// space, or -- direct route -- the CAS key of the declared digest.
+    upload_key: String,
+    /// The upload id once the upload materializes; `None` while every
+    /// byte is still only in this process.
+    upload_id: Option<String>,
+    /// The route decided at open.
+    route: WriteRoute,
+    /// The digest the direct route declared at open; the create stamps
+    /// the CAS key with it and the commit proves the complete hash
+    /// against it.
+    expected: Option<ContentDigest>,
     /// The budget the session draws from (HSP-403); `None` keeps the
     /// store as it always was.
     budget: Option<std::sync::Arc<dyn TransferBudget>>,
@@ -1652,6 +2074,87 @@ pub struct S3BlobWriteSession {
 }
 
 impl S3BlobWriteSession {
+    /// The store view this session acts through: the same client, the
+    /// same configuration, the same capabilities and the same gate, with
+    /// the route's counters shared. The publication paths call the
+    /// store's own settled logic -- `conditional_put`,
+    /// `settle_a_refused_write` -- instead of a parallel one.
+    fn the_store_view(&self) -> S3BlobStore {
+        S3BlobStore {
+            client: self.client.clone(),
+            config: self.config.clone(),
+            capabilities: self.capabilities,
+            gate: Arc::clone(&self.gate),
+            counters: Arc::clone(&self.counters),
+        }
+    }
+
+    /// Materializes the multipart upload, the first time a part needs it
+    /// (HSP-412). Before that moment there is nothing in the store: no
+    /// object, no upload, nothing to clean. The direct route's create
+    /// carries the digest stamp -- the complete publishes in place and
+    /// no later copy stamps the object.
+    async fn ensure_upload(&mut self) -> Result<(), BlobError> {
+        if self.upload_id.is_some() {
+            return Ok(());
+        }
+        let mut request = self
+            .client
+            .create_multipart_upload()
+            .bucket(&self.config.bucket)
+            .key(&self.upload_key);
+        if self.route == WriteRoute::Direct {
+            let digest = self.expected.as_ref().ok_or_else(|| {
+                S3BlobStore::unavailable(
+                    "open the direct upload",
+                    "the direct session carries no declared digest",
+                )
+            })?;
+            request = request.set_metadata(Some(S3BlobStore::the_stamp_map(digest)));
+        }
+        let created = request
+            .send()
+            .await
+            .map_err(|error| S3BlobStore::unavailable("open the staging upload", error))?;
+        let upload_id = created
+            .upload_id()
+            .map(|id| id.to_string())
+            .unwrap_or_default();
+        if upload_id.is_empty() {
+            return Err(S3BlobStore::unavailable(
+                "open the staging upload",
+                "the object store gave no upload id",
+            ));
+        }
+        self.counters.the_multipart_created();
+        self.upload_id = Some(upload_id);
+        Ok(())
+    }
+
+    /// The upload dies here, whatever route it was born on: the abort is
+    /// best effort -- a failed abort leaves a leftover the reaper
+    /// collects -- but it is always counted (HSP-412 AC4).
+    async fn drop_the_upload(&mut self) {
+        let Some(upload_id) = self.upload_id.take() else {
+            return;
+        };
+        let client = self.client.clone();
+        let bucket = self.config.bucket.clone();
+        let key = self.upload_key.clone();
+        let counters = Arc::clone(&self.counters);
+        let _ = tokio::spawn(async move {
+            counters.the_aborted();
+            let _ = client
+                .abort_multipart_upload()
+                .bucket(&bucket)
+                .key(&key)
+                .upload_id(&upload_id)
+                .send()
+                .await;
+        })
+        .await;
+    }
+
     /// Launches the complete part that fills the buffer, waiting if there are already
     /// too many in flight.
     async fn flush_part(&mut self, last: bool) -> Result<(), BlobError> {
@@ -1677,6 +2180,11 @@ impl S3BlobWriteSession {
             // The part's bytes left this process: its reservation too.
             drop(_budget);
         }
+        // The upload materializes HERE, the first time a part flies --
+        // never at open (HSP-412): a write that ends small never creates
+        // one, and opening a session touches no object store. A failed
+        // materialization leaves the buffer whole, exactly where it was.
+        self.ensure_upload().await?;
         let bytes = std::mem::take(&mut self.buffer);
         // The part being built hands its reservation to the part flying;
         // the NEXT part being built reserves its own bytes BEFORE the
@@ -1709,8 +2217,8 @@ impl S3BlobWriteSession {
         let number = self.part_number;
         let client = self.client.clone();
         let bucket = self.config.bucket.clone();
-        let key = self.staging_key.clone();
-        let upload_id = self.upload_id.clone();
+        let key = self.upload_key.clone();
+        let upload_id = self.upload_id.clone().unwrap_or_default();
         // The same gate as `conditional_put`: the part's integrity
         // condition travels only where the declaration accredits it.
         // Unaccredited, the header is NOT sent -- a backend that would
@@ -1718,6 +2226,10 @@ impl S3BlobWriteSession {
         // the authority on the bytes remains the in-process hasher the
         // commit checks before completing.
         let accredits_checksum = self.capabilities.accredits(S3Operation::PartChecksum);
+        // The part's attempt is counted where it is launched (HSP-412
+        // AC4): a lost or failed part is an operation spent, and the
+        // route's witness does not lose it.
+        self.counters.the_part_uploaded();
         let handle = tokio::spawn(async move {
             let mut request = client
                 .upload_part()
@@ -1768,7 +2280,8 @@ impl S3BlobWriteSession {
         Ok(())
     }
 
-    /// Discards the in-progress write: aborts the upload and publishes nothing.
+    /// Discards the in-progress write: aborts the upload -- if it ever
+    /// materialized -- and publishes nothing.
     async fn discard(&mut self) {
         self.open = false;
         self.buffer.clear();
@@ -1776,20 +2289,7 @@ impl S3BlobWriteSession {
             handle.abort();
             drop(_budget);
         }
-        let client = self.client.clone();
-        let bucket = self.config.bucket.clone();
-        let key = self.staging_key.clone();
-        let upload_id = self.upload_id.clone();
-        let _ = tokio::spawn(async move {
-            client
-                .abort_multipart_upload()
-                .bucket(&bucket)
-                .key(&key)
-                .upload_id(&upload_id)
-                .send()
-                .await
-        })
-        .await;
+        self.drop_the_upload().await;
     }
 
     /// The cold session's verification of the completed staging, **by
@@ -1809,7 +2309,7 @@ impl S3BlobWriteSession {
             .client
             .get_object()
             .bucket(&self.config.bucket)
-            .key(&self.staging_key)
+            .key(&self.upload_key)
             .send()
             .await
             .map_err(|error| S3BlobStore::unavailable("read the staged content", error))?;
@@ -1876,68 +2376,41 @@ impl S3BlobWriteSession {
     /// concurrent sessions of the same content is exactly the case
     /// that the condition resolves, and the loser checks the winner with
     /// the same honest criterion as the `put` path.
+    /// Publishes the validated content under its digest key -- the
+    /// STAGING route (HSP-412): the multipart was born on a staging key,
+    /// so the publication is two atomic server-side steps, the complete
+    /// and the copy. The direct route's publication is
+    /// [`S3BlobWriteSession::publish_direct`]; the small route's is
+    /// [`S3BlobWriteSession::publish_small`].
+    ///
+    /// The copy is server-side: the bytes do not pass through the process
+    /// again. And the staging is deleted right afterwards: what was not
+    /// deleted is expired by the bucket lifecycle, never by the blob
+    /// collector.
+    ///
+    /// The copy goes with the no-overwrite condition that the backend
+    /// offers (measured, HSP-139: `If-None-Match: *` on the destination in
+    /// RustFS and LocalStack; if a backend does not support it, the backend
+    /// degrades to the copy without condition: deduplicating by content remains
+    /// true, not overwriting does not). The 412 is not a failure: two
+    /// concurrent sessions of the same content is exactly the case
+    /// that the condition resolves, and the loser checks the winner with
+    /// the same honest criterion as the `put` path.
     async fn publish(&self, target: &str, digest: &ContentDigest) -> Result<(), BlobError> {
-        if self.completed.is_empty() {
-            // Not a single byte: there is nothing to complete, and S3 does not allow
-            // empty multipart uploads. Empty content is published
-            // with a normal PUT, conditional like the rest -- where the
-            // declaration accredits the condition.
-            let conditional = self.capabilities.accredits(S3Operation::ConditionalPut);
-            let mut request = self
-                .client
-                .put_object()
-                .bucket(&self.config.bucket)
-                .key(target)
-                .set_metadata(Some(S3BlobStore::the_stamp_map(digest)))
-                .body(ByteStream::from_static(&[]));
-            if conditional {
-                request = request.if_none_match("*");
-            }
-            let answer = request.send().await;
-            return match answer {
-                Ok(_) => Ok(()),
-                Err(error) if is_precondition_failed(&error) => {
-                    // Someone published earlier on this key, and here the
-                    // asymmetry with the `put` path has no defense: the
-                    // 412 of an empty body is checked with the same
-                    // honest criterion as any other rejection. With
-                    // the bytes known (empty) the check is the
-                    // cheapest possible, and repairing is repeating the PUT
-                    // without condition.
-                    let store = S3BlobStore {
-                        client: self.client.clone(),
-                        config: self.config.clone(),
-                        capabilities: self.capabilities,
-                        gate: self.gate.clone(),
-                    };
-                    let repair = async {
-                        self.client
-                            .put_object()
-                            .bucket(&self.config.bucket)
-                            .key(target)
-                            .set_metadata(Some(S3BlobStore::the_stamp_map(digest)))
-                            .body(ByteStream::from_static(&[]))
-                            .send()
-                            .await
-                            .map(|_| ())
-                            .map_err(|error| {
-                                S3BlobStore::unavailable("repair the empty content", error)
-                            })
-                    };
-                    store
-                        .settle_a_refused_write(digest, Some(&[]), repair)
-                        .await
-                }
-                Err(error) => Err(S3BlobStore::unavailable("publish the empty content", error)),
-            };
-        }
+        let upload_id = self.upload_id.clone().ok_or_else(|| {
+            S3BlobStore::unavailable(
+                "complete the upload",
+                "the staging upload never materialized and its commit has parts",
+            )
+        })?;
         let mut parts = self.completed.clone();
         parts.sort_by_key(CompletedPart::part_number);
+        self.counters.the_complete_attempted();
         self.client
             .complete_multipart_upload()
             .bucket(&self.config.bucket)
-            .key(&self.staging_key)
-            .upload_id(&self.upload_id)
+            .key(&self.upload_key)
+            .upload_id(&upload_id)
             .multipart_upload(
                 CompletedMultipartUpload::builder()
                     .set_parts(Some(parts))
@@ -1971,7 +2444,7 @@ impl S3BlobWriteSession {
                     .client
                     .delete_object()
                     .bucket(&self.config.bucket)
-                    .key(&self.staging_key)
+                    .key(&self.upload_key)
                     .send()
                     .await;
             }
@@ -2019,12 +2492,13 @@ impl S3BlobWriteSession {
         } else if conditional_copy {
             // The copy is server-side: the bytes do not pass through
             // the process again, and it only goes in if the destination is free.
+            self.counters.the_copied();
             match self
                 .client
                 .copy_object()
                 .bucket(&self.config.bucket)
                 .key(target)
-                .copy_source(format!("{}/{}", self.config.bucket, self.staging_key))
+                .copy_source(format!("{}/{}", self.config.bucket, self.upload_key))
                 .set_metadata(Some(S3BlobStore::the_stamp_map(digest)))
                 .metadata_directive(aws_sdk_s3::types::MetadataDirective::Replace)
                 .if_none_match("*")
@@ -2057,12 +2531,7 @@ impl S3BlobWriteSession {
             // client is an Arc) and shares the barrier: the caller
             // holds the gate since the commit.
             Ok(Publication::Done { destination: false }) | Ok(Publication::Refused) => {
-                let store = S3BlobStore {
-                    client: self.client.clone(),
-                    config: self.config.clone(),
-                    capabilities: self.capabilities,
-                    gate: self.gate.clone(),
-                };
+                let store = self.the_store_view();
                 let repair = self.copy_unconditioned(target, digest);
                 store.settle_a_refused_write(digest, None, repair).await
             }
@@ -2072,12 +2541,315 @@ impl S3BlobWriteSession {
             .client
             .delete_object()
             .bucket(&self.config.bucket)
-            .key(&self.staging_key)
+            .key(&self.upload_key)
             .send()
             .await
             .map_err(|error| S3BlobStore::unavailable("drop the staging object", error));
         copied?;
         staging_cleanup.map(|_| ())
+    }
+
+    /// The SMALL route's publication (HSP-412 AC1): the whole content is
+    /// still in this process -- no part ever flew -- and ONE conditional
+    /// PUT publishes it directly on the CAS key. No multipart upload was
+    /// ever created, the complete and the copy do not exist: one write,
+    /// where the staging route spends four.
+    ///
+    /// The refusal (the 412 family) is resolved by the SAME settled
+    /// logic as the `put` path -- `settle_a_refused_write` --, and here
+    /// it is even cheaper: the bytes are in process, so the pre-existing
+    /// object's check reads them instead of repairing blind. What does
+    /// not add up is repaired, never presented as a dedupe; the healthy
+    /// object of another publisher is reported and not touched.
+    async fn publish_small(&self, digest: &ContentDigest, bytes: &[u8]) -> Result<(), BlobError> {
+        let store = self.the_store_view();
+        match store.conditional_put(digest, bytes, true).await {
+            Ok(()) => Ok(()),
+            Err(ref error) if is_precondition_failed(error) => {
+                let owned = bytes.to_vec();
+                let repair = {
+                    let digest = digest.clone();
+                    let store = &store;
+                    async move {
+                        store
+                            .conditional_put(&digest, &owned, false)
+                            .await
+                            .map_err(|error| S3BlobStore::unavailable("repair the content", error))
+                    }
+                };
+                store
+                    .settle_a_refused_write(digest, Some(bytes), repair)
+                    .await
+            }
+            Err(error) => Err(S3BlobStore::unavailable("store the content", error)),
+        }
+    }
+
+    /// The DIRECT route's publication (HSP-412 AC2): the multipart was
+    /// born on the CAS key the declared digest names, every byte passed
+    /// through this session's hasher, and the publication is ONE
+    /// conditioned complete -- `If-None-Match: *` on the final key, the
+    /// atomic point that proves the destination was free. No copy, no
+    /// staging to delete; the object appears whole or never appears.
+    ///
+    /// The preconditions, each enforced, never assumed:
+    /// - the **full-hash proof**: the local hasher must cover every byte
+    ///   that flew and must equal what was declared. A cold-resumed
+    ///   direct session cannot prove it (its parts are not an object to
+    ///   stream back), and a session without proof does NOT complete the
+    ///   final key -- it aborts and names the redo;
+    /// - the **condition**: only a profile that accredits
+    ///   `ConditionalMultipartComplete` opened this session; the complete
+    ///   always travels conditioned.
+    ///
+    /// The loser's policy, bounded to one repair round: the refusal is
+    /// not a failure but a race, the winner is verified (its stamp where
+    /// accredited, its bytes by stream otherwise), and
+    /// - the winner IS the content (the concurrent publisher, or the
+    ///   lost ack of a retry): dedupe, our upload dies, the digest is
+    ///   returned -- nothing is lost and nothing is rewritten;
+    /// - the winner is NOT the content (a corrupt or foreign object):
+    ///   the corruption is repaired the one way a direct session can --
+    ///   the proved-corrupt object is deleted and the conditioned
+    ///   complete is retried once. The retry is conditioned too, so a
+    ///   healthy publisher that landed meanwhile is never overwritten:
+    ///   it refuses again and the winner is verified again;
+    /// - the winner cannot be verified (the store fails mid-check): our
+    ///   upload dies, the verdict is `Unavailable` -- bounded, honest,
+    ///   never a silent overwrite.
+    async fn publish_direct(&mut self, declared: &ContentDigest) -> Result<(), BlobError> {
+        let upload_id = self.upload_id.clone().ok_or_else(|| {
+            S3BlobStore::unavailable(
+                "complete the direct upload",
+                "the direct upload never materialized and its commit has parts",
+            )
+        })?;
+        let key = self.upload_key.clone();
+        // The full-hash proof. Without it the final key is never
+        // completed: the abort is the redo, and the reason names it.
+        if !self.covers_all {
+            self.abort_the_upload(&key, &upload_id).await;
+            return Err(S3BlobStore::unavailable(
+                "complete the direct upload",
+                "a cold-resumed direct session cannot prove the full digest, \
+                 and without the proof the final key is not completed: the \
+                 upload is redone",
+            ));
+        }
+        let found = ContentDigest::sha256(hex_of(&self.hasher.clone().finalize()));
+        if found != *declared {
+            self.abort_the_upload(&key, &upload_id).await;
+            return Err(BlobError::DigestMismatch {
+                expected: declared.clone(),
+                found,
+            });
+        }
+        // The bounded loser loop: at most one repair round (the corrupt
+        // winner deleted, the conditioned complete retried), at most two
+        // completes, and every refusal is resolved by verifying the
+        // winner -- never by writing over it blind.
+        for attempt in 0..2u8 {
+            match self.complete_the_direct(&key, &upload_id).await? {
+                true => {
+                    // Published in place: the upload is consumed, there
+                    // is nothing to abort and no staging to delete.
+                    let _ = self.upload_id.take();
+                    return Ok(());
+                }
+                false => match self.the_winner_verdict(declared).await {
+                    // The concurrent publisher or the retry's lost ack:
+                    // the content is there, under the key it belongs to.
+                    WinnerVerdict::IsTheContent => {
+                        self.abort_the_upload(&key, &upload_id).await;
+                        return Ok(());
+                    }
+                    // A corrupt or foreign object holds the key. The
+                    // repair is bounded: one delete of the PROVED object
+                    // and one conditioned retry; a healthy publisher
+                    // that landed between them refuses the retry and
+                    // wins the verdict.
+                    WinnerVerdict::IsCorrupt { .. } if attempt == 0 => {
+                        let _ = self
+                            .client
+                            .delete_object()
+                            .bucket(&self.config.bucket)
+                            .key(&key)
+                            .send()
+                            .await;
+                        continue;
+                    }
+                    WinnerVerdict::IsCorrupt { found } => {
+                        self.abort_the_upload(&key, &upload_id).await;
+                        return Err(S3BlobStore::unavailable(
+                            "complete the direct upload",
+                            format!(
+                                "the destination still holds an object that is not the \
+                                 content after one bounded repair round: the key holds \
+                                 {found} where {declared} was declared; the corruption \
+                                 is named, not overwritten"
+                            ),
+                        ));
+                    }
+                    // The destination raced away between the refusal and
+                    // the check: the conditioned retry takes it -- or a
+                    // new publisher refuses it and is verified.
+                    WinnerVerdict::Gone if attempt == 0 => continue,
+                    WinnerVerdict::Gone => {
+                        self.abort_the_upload(&key, &upload_id).await;
+                        return Err(S3BlobStore::unavailable(
+                            "complete the direct upload",
+                            "the destination raced away twice under this session: \
+                             the upload is aborted and the publication is retried \
+                             by whoever owns it",
+                        ));
+                    }
+                    WinnerVerdict::Unverifiable(reason) => {
+                        self.abort_the_upload(&key, &upload_id).await;
+                        return Err(S3BlobStore::unavailable(
+                            "verify the winner of the direct complete",
+                            reason,
+                        ));
+                    }
+                },
+            }
+        }
+        unreachable!("the bounded loop returns on every second-round verdict")
+    }
+
+    /// The conditioned complete of the direct route. `true` is the
+    /// publication; `false` is the 412/409 family -- the destination was
+    /// occupied when the complete landed, the race the loser resolves.
+    /// The store must accredit the conditional complete for this header
+    /// to travel: the direct route is only ever opened over a profile
+    /// that does.
+    async fn complete_the_direct(&self, key: &str, upload_id: &str) -> Result<bool, BlobError> {
+        let mut parts = self.completed.clone();
+        parts.sort_by_key(CompletedPart::part_number);
+        let mut request = self
+            .client
+            .complete_multipart_upload()
+            .bucket(&self.config.bucket)
+            .key(key)
+            .upload_id(upload_id)
+            .multipart_upload(
+                CompletedMultipartUpload::builder()
+                    .set_parts(Some(parts))
+                    .build(),
+            );
+        if self
+            .capabilities
+            .accredits(S3Operation::ConditionalMultipartComplete)
+        {
+            request = request.if_none_match("*");
+        }
+        self.counters.the_complete_attempted();
+        match request.send().await {
+            Ok(_) => Ok(true),
+            Err(error) if is_precondition_failed(&error) => Ok(false),
+            Err(error) => Err(S3BlobStore::unavailable("complete the upload", error)),
+        }
+    }
+
+    /// The raw header of the session's key: the same HEAD the store's
+    /// settle uses, through the same view.
+    async fn head_key(
+        &self,
+        key: &str,
+    ) -> Result<Option<aws_sdk_s3::operation::head_object::HeadObjectOutput>, BlobError> {
+        self.the_store_view().head_key(key).await
+    }
+
+    /// What the destination of a refused direct complete holds: the
+    /// winner is identified with the same honest criterion as
+    /// `settle_a_refused_write` -- its stamp where the declaration
+    /// accredits it, its bytes by stream where it does not. What the
+    /// store cannot settle is named, never guessed.
+    async fn the_winner_verdict(&self, digest: &ContentDigest) -> WinnerVerdict {
+        let head = match self.head_key(&self.upload_key).await {
+            Ok(head) => head,
+            Err(error) => return WinnerVerdict::Unverifiable(error.to_string()),
+        };
+        let Some(head) = head else {
+            return WinnerVerdict::Gone;
+        };
+        if self.capabilities.accredits(S3Operation::DigestStamp) {
+            match the_stamp_of(&head) {
+                Some(stamped) if stamped == *digest => return WinnerVerdict::IsTheContent,
+                Some(stamped) => {
+                    return WinnerVerdict::IsCorrupt { found: stamped };
+                }
+                None => {}
+            }
+        }
+        match self.the_stream_hash(&head).await {
+            Ok(found) if found == *digest => WinnerVerdict::IsTheContent,
+            Ok(found) => WinnerVerdict::IsCorrupt { found },
+            Err(reason) => WinnerVerdict::Unverifiable(reason),
+        }
+    }
+
+    /// The winner's digest, computed over ONE streamed GET of the
+    /// destination -- the transport's own buffers, never the object
+    /// whole (the same shape as HSP-406's verification). A content that
+    /// arrives is hashed and named; a transport that breaks is not a
+    /// verdict about the content and says so.
+    async fn the_stream_hash(
+        &self,
+        head: &aws_sdk_s3::operation::head_object::HeadObjectOutput,
+    ) -> Result<ContentDigest, String> {
+        let declared_length = head.content_length.unwrap_or(0).max(0) as u64;
+        let got = self
+            .client
+            .get_object()
+            .bucket(&self.config.bucket)
+            .key(&self.upload_key)
+            .send()
+            .await
+            .map_err(|error| S3BlobStore::unavailable("read the winner", error).to_string())?;
+        let served_length = got.content_length.map(|length| length.max(0) as u64);
+        if served_length.is_some() && served_length != Some(declared_length) {
+            return Err(format!(
+                "the winner changed between the head and the read: the head said \
+                 {declared_length} bytes and the read served {}",
+                served_length.unwrap_or_default(),
+            ));
+        }
+        let mut hasher = Sha256::new();
+        let mut streamed = 0u64;
+        let mut body = got.body;
+        loop {
+            match body.try_next().await {
+                Ok(Some(chunk)) => {
+                    hasher.update(&chunk);
+                    streamed += chunk.len() as u64;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(S3BlobStore::unavailable("stream the winner", error).to_string());
+                }
+            }
+        }
+        if streamed != declared_length {
+            return Err(format!(
+                "the winner does not hold the length its head declared: \
+                 {declared_length} expected and {streamed} streamed",
+            ));
+        }
+        Ok(ContentDigest::sha256(hex_of(&hasher.finalize())))
+    }
+
+    /// The session's own upload dies: the bounded loser's cleanup, and
+    /// the abort is counted (HSP-412 AC4).
+    async fn abort_the_upload(&self, key: &str, upload_id: &str) {
+        self.counters.the_aborted();
+        let _ = self
+            .client
+            .abort_multipart_upload()
+            .bucket(&self.config.bucket)
+            .key(key)
+            .upload_id(upload_id)
+            .send()
+            .await;
     }
 
     /// The server-side copy without the condition: the repair path
@@ -2093,11 +2865,12 @@ impl S3BlobWriteSession {
                 .await
                 .map(|_| ());
         }
+        self.counters.the_copied();
         self.client
             .copy_object()
             .bucket(&self.config.bucket)
             .key(target)
-            .copy_source(format!("{}/{}", self.config.bucket, self.staging_key))
+            .copy_source(format!("{}/{}", self.config.bucket, self.upload_key))
             .set_metadata(Some(S3BlobStore::the_stamp_map(digest)))
             .metadata_directive(aws_sdk_s3::types::MetadataDirective::Replace)
             .send()
@@ -2141,6 +2914,7 @@ impl S3BlobWriteSession {
             .send()
             .await
             .map_err(|error| S3BlobStore::unavailable("open the copy upload", error))?;
+        self.counters.the_multipart_created();
         let upload_id = created
             .upload_id()
             .map(|id| id.to_string())
@@ -2151,7 +2925,7 @@ impl S3BlobWriteSession {
                 "the object store gave no upload id",
             ));
         }
-        let source = format!("{}/{}", self.config.bucket, self.staging_key);
+        let source = format!("{}/{}", self.config.bucket, self.upload_key);
         let mut parts = Vec::new();
         let mut number = 0i32;
         let mut start = 0u64;
@@ -2162,6 +2936,7 @@ impl S3BlobWriteSession {
                 Some(budget) => match budget.try_reserve_bytes(self.config.part_size) {
                     Some(guard) => Some(guard),
                     None => {
+                        self.counters.the_aborted();
                         let abort = self
                             .client
                             .abort_multipart_upload()
@@ -2176,6 +2951,7 @@ impl S3BlobWriteSession {
                 },
                 None => None,
             };
+            self.counters.the_part_copied();
             let sent = self
                 .client
                 .upload_part_copy()
@@ -2199,6 +2975,7 @@ impl S3BlobWriteSession {
                         .build(),
                 ),
                 Err(error) => {
+                    self.counters.the_aborted();
                     let abort = self
                         .client
                         .abort_multipart_upload()
@@ -2229,6 +3006,7 @@ impl S3BlobWriteSession {
         if only_if_absent {
             request = request.if_none_match("*");
         }
+        self.counters.the_complete_attempted();
         match request.send().await {
             Ok(_) => Ok(true),
             Err(error) if only_if_absent && is_precondition_failed(&error) => {
@@ -2239,6 +3017,7 @@ impl S3BlobWriteSession {
                 // see it). It is aborted here, before yielding the verdict to the
                 // caller; leaving it would trade a harmless race for a
                 // permanent leak of paid-for parts.
+                self.counters.the_aborted();
                 let _ = self
                     .client
                     .abort_multipart_upload()
@@ -2288,14 +3067,41 @@ impl BlobWriteSession for S3BlobWriteSession {
                 expectation.digest.algorithm.to_string(),
             ));
         }
-        // What remains last in the buffer is the final part, and the final
-        // part is the only one that may be shorter than the budget.
-        self.flush_part(true).await?;
-        while let Some(PendingPart { handle, _budget }) = self.pending.pop_front() {
-            self.collect_part(tokio::time::timeout(UPLOAD_TIMEOUT, handle).await)?;
-            // The collected part's bytes left this process: its
-            // reservation too (HSP-403).
-            drop(_budget);
+        // THE ROUTE DECISION (HSP-412), taken once, at the commit, with
+        // the facts settled: how many bytes the content has and whether
+        // any of them ever flew.
+        //
+        // UNDER the small threshold with nothing flown, the content is
+        // the buffer, whole: ONE conditional PUT publishes it and no
+        // multipart upload ever exists -- the small route. (With
+        // `threshold <= part_size` -- the constructor refuses anything
+        // else -- a write under the threshold can never have flown a
+        // part, because the buffer only flushes at `part_size`.)
+        //
+        // ABOVE the threshold with everything still buffered, the route
+        // is the multipart one and the buffer flies NOW, as the parts it
+        // would have flown anyway: an unknown size never grows outside
+        // the budget, because the buffer was always the same
+        // `part_size`-bounded reservation (HSP-403).
+        //
+        // Already-flying sessions -- parts flew, or the journal reopened
+        // a cold one -- keep their route: staging (or the direct
+        // session's own publication).
+        let small_route = self.completed.is_empty()
+            && self.pending.is_empty()
+            && self.covers_all
+            && self.written <= self.config.small_object_threshold as u64;
+        if !small_route {
+            // What remains last in the buffer is the final part, and the
+            // final part is the only one that may be shorter than the
+            // budget.
+            self.flush_part(true).await?;
+            while let Some(PendingPart { handle, _budget }) = self.pending.pop_front() {
+                self.collect_part(tokio::time::timeout(UPLOAD_TIMEOUT, handle).await)?;
+                // The collected part's bytes left this process: its
+                // reservation too (HSP-403).
+                drop(_budget);
+            }
         }
 
         if self.written != expectation.length {
@@ -2327,10 +3133,26 @@ impl BlobWriteSession for S3BlobWriteSession {
             }
         }
 
-        // From here until publication, the collector cannot delete anything.
-        let barrier = self.gate.lock().await;
+        // From here until publication, the collector cannot delete
+        // anything. The gate travels by its Arc so the publication can
+        // still borrow the session mutably (the direct loser mutates its
+        // own upload state).
+        let gate = Arc::clone(&self.gate);
+        let barrier = gate.lock().await;
         let target = blob_key(&declared);
-        let outcome = self.publish(&target, &declared).await;
+        let outcome = if small_route {
+            // The small route: one conditional PUT, the bytes in process.
+            // A journaled session had materialized its upload for the
+            // durable handle; with zero parts it dies here, best effort.
+            let bytes = std::mem::take(&mut self.buffer);
+            let outcome = self.publish_small(&declared, &bytes).await;
+            self.drop_the_upload().await;
+            outcome
+        } else if self.route == WriteRoute::Direct {
+            self.publish_direct(&declared).await
+        } else {
+            self.publish(&target, &declared).await
+        };
         drop(barrier);
         self.open = false;
         // The session's life ends at the commit: the sessions-class slot
@@ -2355,15 +3177,19 @@ impl BlobWriteSession for S3BlobWriteSession {
             handle.abort();
             drop(_budget);
         }
-        if self.completed.is_empty() && self.written == 0 {
-            // Nothing uploaded: there is also nothing to abort in the store.
+        // Nothing ever materialized: there is also nothing to abort in
+        // the store (HSP-412). A materialized upload dies here even with
+        // zero collected parts -- a journaled session's empty staging is
+        // an explicit abort, and the store must hear of it.
+        let Some(upload_id) = self.upload_id.take() else {
             return Ok(());
-        }
+        };
+        self.counters.the_aborted();
         self.client
             .abort_multipart_upload()
             .bucket(&self.config.bucket)
-            .key(&self.staging_key)
-            .upload_id(&self.upload_id)
+            .key(&self.upload_key)
+            .upload_id(&upload_id)
             .send()
             .await
             .map_err(|error| S3BlobStore::unavailable("abort the upload", error))?;
@@ -2389,10 +3215,34 @@ impl BlobWriteSession for S3BlobWriteSession {
         None
     }
 
-    /// The journal handle: the staging key and the `upload_id`, joined
-    /// by a zero that neither of the two can carry.
+    /// The journal handle: the upload's key and its id, joined by a zero
+    /// that neither of the two can carry. `None` while the upload never
+    /// materialized (HSP-412): nothing durable exists, and a journal that
+    /// needs durability asks [`BlobWriteSession::the_durable_handle`],
+    /// which materializes it.
     fn the_staging_handle(&self) -> Option<String> {
-        Some(format!("{}\u{0}{}", self.staging_key, self.upload_id))
+        self.upload_id
+            .as_ref()
+            .map(|id| format!("{}\u{0}{}", self.upload_key, id))
+    }
+
+    /// The handle the journal persists, materializing the upload first
+    /// when it is still lazy (HSP-412).
+    ///
+    /// A journal that takes ownership of a session needs the handle to
+    /// name a REAL upload: another replica resumes by it, and a handle
+    /// without an upload behind it is a resume that redoes the upload
+    /// from zero. A journal that journals forces the materialization
+    /// here -- the create is the only object-store call the durable
+    /// open spends, and it is paid exactly once, when the session
+    /// becomes the authority's. A store that cannot materialize has
+    /// nothing durable to journal: `None`, and the session stays local
+    /// (its Drop aborts whatever exists).
+    async fn the_durable_handle(&mut self) -> Option<String> {
+        if self.upload_id.is_none() {
+            self.ensure_upload().await.ok()?;
+        }
+        self.the_staging_handle()
     }
 
     /// A cold-reopened multipart has not seen its parts again: its
@@ -2472,12 +3322,18 @@ impl Drop for S3BlobWriteSession {
         if self.durable {
             return;
         }
+        // A session whose upload never materialized leaves nothing behind:
+        // there is no upload to abort (HSP-412).
+        let Some(upload_id) = self.upload_id.take() else {
+            return;
+        };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let client = self.client.clone();
             let bucket = self.config.bucket.clone();
-            let key = self.staging_key.clone();
-            let upload_id = self.upload_id.clone();
+            let key = self.upload_key.clone();
+            let counters = Arc::clone(&self.counters);
             handle.spawn(async move {
+                counters.the_aborted();
                 let _ = client
                     .abort_multipart_upload()
                     .bucket(&bucket)
@@ -2710,8 +3566,11 @@ mod hsp403_flush_part_reservation_tests {
             config,
             capabilities: S3Capabilities::for_profile(S3BackendProfile::Unknown),
             gate: Arc::new(tokio::sync::Mutex::new(())),
-            staging_key: "staging/offline".to_owned(),
-            upload_id: "offline-upload".to_owned(),
+            counters: Arc::new(WriteRouteCounters::default()),
+            upload_key: "staging/offline".to_owned(),
+            upload_id: Some("offline-upload".to_owned()),
+            route: WriteRoute::Staging,
+            expected: None,
             budget: Some(Arc::new(counting.clone())),
             _session_slot: None,
             buffer_budget: counting.try_reserve_bytes(100),
@@ -2777,5 +3636,113 @@ mod hsp403_flush_part_reservation_tests {
         assert_eq!(counting.refused(), 2);
         assert_eq!(session.buffer.len(), 100);
         assert!(session.buffer_budget.is_some());
+    }
+}
+
+/// The offline unit coverage of the write strategy itself (HSP-412): the
+/// route decision's invariants that need no network at all -- the
+/// threshold's budget bound and the lazy session's empty durability.
+#[cfg(test)]
+mod hsp412_write_strategy_tests {
+    use super::*;
+
+    /// The small threshold lives UNDER the budget: a threshold above the
+    /// part size would let a "small" write buffer outside the
+    /// reservation every session holds, and the constructor refuses it.
+    #[test]
+    fn a_threshold_above_the_part_size_is_refused_at_construction() {
+        let config = S3BlobConfig::new("offline-bucket")
+            .with_part_size(8 * 1024 * 1024)
+            .with_small_object_threshold(9 * 1024 * 1024);
+        let error = S3BlobStore::new(
+            aws_sdk_s3::Client::from_conf(
+                aws_sdk_s3::config::Builder::new()
+                    .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                    .build(),
+            ),
+            config,
+        )
+        .expect_err("el umbral pequeno no crece fuera del presupuesto");
+        assert_eq!(
+            error,
+            S3BlobConfigError::SmallThresholdAbovePartSize {
+                given: 9 * 1024 * 1024,
+                maximum: 8 * 1024 * 1024,
+            }
+        );
+    }
+
+    /// A lazy session hands NO handle and NO durable offset before its
+    /// first part flies: nothing durable exists, so a journal that needs
+    /// durability asks `the_durable_handle` (which materializes), and a
+    /// local handle that dies loses nothing.
+    #[tokio::test]
+    async fn a_lazy_session_declares_no_durability_before_its_first_part() {
+        let client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .build(),
+        );
+        let store = S3BlobStore::new(
+            client,
+            S3BlobConfig::new("offline-bucket").with_profile(S3BackendProfile::Unknown),
+        )
+        .expect("el almacen abre sin red");
+        let limits = store.the_write_route_limits();
+        assert_eq!(
+            limits.small_object_threshold, SMALL_OBJECT_THRESHOLD,
+            "el umbral por defecto es el declarado"
+        );
+        assert_eq!(
+            limits.the_memory_per_session,
+            8 * 1024 * 1024 * 4,
+            "el techo de memoria por sesion es part_size * max_inflight"
+        );
+        let session = store
+            .begin()
+            .await
+            .expect("abrir la sesion no toca el almacen");
+        assert!(
+            session.the_staging_handle().is_none(),
+            "un upload que nunca materializo no entrega handle"
+        );
+        assert_eq!(
+            session.the_durable_offset(),
+            0,
+            "todo lo escrito esta en el buffer: nada es durable"
+        );
+        // And the snapshot of a store whose sessions never flew: zeros,
+        // the route witness starts honest.
+        let snapshot = store.the_write_route_snapshot();
+        assert_eq!(
+            snapshot,
+            WriteRouteSnapshot::default(),
+            "una tienda sin publicaciones no gasto ninguna operacion"
+        );
+    }
+
+    /// The route's limits report names the memory bounds the decision
+    /// lives under (AC4): the threshold, the part shape and the ceiling.
+    #[test]
+    fn the_route_limits_name_the_memory_bounds_of_the_decision() {
+        let config = S3BlobConfig::new("b")
+            .with_part_size(5 * 1024 * 1024)
+            .with_max_inflight_parts(2)
+            .with_small_object_threshold(1024);
+        let client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .build(),
+        );
+        let store = S3BlobStore::new(client, config).expect("el almacen abre");
+        assert_eq!(
+            store.the_write_route_limits(),
+            WriteRouteLimits {
+                small_object_threshold: 1024,
+                part_size: 5 * 1024 * 1024,
+                max_inflight_parts: 2,
+                the_memory_per_session: 10 * 1024 * 1024,
+            }
+        );
     }
 }

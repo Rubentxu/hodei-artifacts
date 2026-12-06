@@ -39,6 +39,7 @@ async fn a_streaming_session_never_holds_the_whole_blob() {
         max_inflight_parts: 2,
         profile: S3BackendProfile::Localstack,
         budget: None,
+        small_object_threshold: hodei_hub_s3::SMALL_OBJECT_THRESHOLD,
     };
     let budget = config.the_memory_budget();
     let client = common::localstack::a_client().await;

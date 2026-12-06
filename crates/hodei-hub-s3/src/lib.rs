@@ -52,4 +52,7 @@ pub use budget::{BytesGuard, SessionGuard, TransferBudget};
 pub use capabilities::{
     CapabilityState, DECLARATION_DATE, S3BackendProfile, S3Capabilities, S3Operation,
 };
-pub use store::{S3BlobConfig, S3BlobConfigError, S3BlobStore};
+pub use store::{
+    S3BlobConfig, S3BlobConfigError, S3BlobStore, SMALL_OBJECT_THRESHOLD, WriteRouteCounters,
+    WriteRouteLimits, WriteRouteSnapshot,
+};
