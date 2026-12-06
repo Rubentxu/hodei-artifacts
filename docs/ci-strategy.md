@@ -98,7 +98,7 @@ Lecturas con acreditación:
   subárbol escaparía al fence — hoy ni `bld` (sin slice: `exec` tal cual) ni
   `systemd-run --scope` crean grupo nuevo, pero es una dependencia del entorno que hay
   que vigilar; (3) el pid de un grupo muerto puede en teoría reciclarse antes del KILL
-  de gracia (5 s): ventana estrecha, mejora propuesta (pidfd).
+  de gracia (5 s): ventana estrecha, cerrada en HSP-397 (ver abajo).
 
 Límites declarados de la medición: «frío» es frío de target-dir, no absoluto (sccache es
 el `rustc-wrapper` declarado y comparte cache entre worktrees); p95 frío con n≥2, el
@@ -107,3 +107,55 @@ carril propio `hsp392-*` existe y no se levantó: se midió el flujo del día a 
 corre sin Dgraph). El gate raíz falla en esta máquina por una causa externa declarada
 (falta `ansible-galaxy`); por el fail-fast de cargo, los binarios del gate raíz
 posteriores a `hsp217_galaxy_client` no corrieron en ninguna vuelta.
+
+### Aislamiento de corridas y cancelación verificada (HSP-397, 2026-12-06)
+
+> Corrección de la reauditoría externa (gaps F12+F13) sobre el mecanismo de 392. Los huecos
+> se demostraron primero como ROJO deterministas (dos corridas concurrentes que se pisan;
+> un presupuesto que expira tras terminar un paso de la lane paralela y no alcanza al
+> worker vivo) y después se cerraron. La revisión del mecanismo vive en
+> `scripts/test-affected.sh`; los ROJO y su cierre, en `scripts/test_test_affected.py`.
+
+- **Cada corrida vive en su propio directorio** `target/test-affected/run.<pid>/` — plan,
+  schedule, results, phases, output, logs, informe y registro de cancelación. Dos corridas
+  concurrentes en el mismo checkout ya no comparten —ni se borran mutuamente— el estado
+  (el arranque de una ya no hace `rm -rf` de lo que la otra está escribiendo). Los restos
+  de corridas muertas se barren al arranque comprobando la existencia del pid dueño en
+  `/proc` (un pid vivo de otra corrida nunca se toca) y la ruta de la propia corrida se
+  limpia siempre al empezar, porque el pid puede reciclarse. El informe por defecto vive
+  dentro del directorio de la corrida; `--report` sigue teniendo la última palabra.
+- **El registro de cancelación es por ROL** (`<pgid>.worker`, `<pgid>.step`): en la lane
+  paralela el paso comparte el grupo del worker y antes se disputaban UN fichero; el
+  unregister del paso solo borra su fichero y el registro del worker sobrevive, así que un
+  presupuesto que expira después de terminar un paso sigue alcanzando al worker vivo.
+- **Re-verificación de identidad antes de CADA señal**: cada fichero de registro guarda el
+  token del líder del grupo (pid + `lstart` de `ps`, `LC_ALL=C`) y antes de señalar se
+  compara contra la tabla de procesos viva; cualquier diferencia (líder muerto, pid
+  reciclado en otro proceso, grupo distinto) significa «no es nuestro» y no se señala
+  nada. Un pgid reciclado jamás recibe una señal de este script: el hueco (3) de 392 queda
+  cerrado sin pidfd (decisión escrita en HSP-397: pidfd descartado para este script).
+- **La ventana lanzamiento→registro queda acotada por ambos lados**: el pgid del paso se
+  deduce del contexto de lanzamiento (líder propio en el shell principal con `set -m`; el
+  grupo del worker dentro del subshell, que sí es líder) sin leer `ps` antes de quedar
+  registrado; la lectura de `ps` posterior queda como comprobación cruzada que corrige el
+  registro, nunca como fuente. Si el presupuesto ya expiró, el paso se cancela a sí mismo
+  tras registrarse; y el vigilante re-pasa TERM durante toda la gracia, de modo que un
+  registro posterior al agotamiento lo alcanza un pase posterior.
+- **TERM/INT cancelan los descendientes propios registrados**: la señal convierte en exit
+  y el trap de EXIT mata primero al vigilante y luego señala (con re-verificación y gracia
+  breve) todos los grupos registrados de la corrida antes de limpiar su estado.
+- **Límites declarados de esta corrección (demostrados sobre el script real)**: sin
+  presupuesto no hay registro ni grupos propios. Y los gates de ese modo corren como
+  comandos asíncronos de un bash sin job control, así que por semántica de bash
+  **ignoran SIGINT por herencia** — ni un INT dirigido solo al pid del script ni el
+  Ctrl-C del terminal les llega: el script muere y los gates siguen hasta su fin natural
+  (demostrado: INT al pid y al grupo dejan la suite viva). Solo un TERM/KILL dirigido a
+  sus pids o grupos los alcanza. Con presupuesto, en cambio, la cancelación del trap de
+  EXIT usa TERM/KILL sobre los grupos registrados y sí los para. Un descendiente cuyo
+  grupo quedó huérfano (el líder registrado murió antes de la cancelación) queda fuera
+  del fence, igual que los contenedores docker/podman y los `setsid` internos ya
+  declarados en 392: son los mismos escapes de siempre, no nuevos. El staging del
+  historial de coste (`target/reports/inputs`) también es por corrida; los `runs/*.json`
+  que el registrador escribe comparten directorio y un `run_id` colisionable en teoría
+  entre dos corridas del mismo commit en el mismo segundo: el historial es evidencia, no
+  gate, y el veredicto nunca depende de él.

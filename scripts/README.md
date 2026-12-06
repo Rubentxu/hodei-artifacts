@@ -71,11 +71,19 @@ La selección de gates se decide por **causa**, y cada gate dice cuál es:
 
 ### El informe JSON
 
-Cada ejecución escribe `target/test-affected/report.json` (o donde diga
-`--report`). Registra el commit y la base comparados, los crates afectados,
-los gates elegidos **con la razón de cada elección**, la duración y el
-resultado. Es la evidencia de qué se.corrió, y por eso los logs de cada gate
-se quedan en `target/test-affected/logs/`.
+Cada ejecución escribe el informe en su propio directorio de corrida,
+`target/test-affected/run.<pid>/report.json` (o donde diga `--report`). Registra
+el commit y la base comparados, los crates afectados, los gates elegidos **con
+la razón de cada elección**, la duración y el resultado. Es la evidencia de qué
+se corrió, y por eso los logs de cada gate se quedan en
+`target/test-affected/run.<pid>/logs/`.
+
+Cada corrida es dueña de su directorio (HSP-397): dos ejecuciones concurrentes
+de este script en el mismo checkout no se pisan — plan, schedule, results,
+phases, output y logs son propios de cada corrida — y los restos de corridas
+muertas se barren al arranque. El eco del script muestra la ruta de la corrida
+y del informe; por defecto, el último informe vivo es el de la última corrida
+terminada en su `run.<pid>/`.
 
 ### `bounded`
 

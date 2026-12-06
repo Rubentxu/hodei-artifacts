@@ -1,0 +1,311 @@
+HSP-397 - [FIX-05] Aislamiento de corridas y cancelacion segura en test-affected
+================================================================================
+
+Fecha: 2026-12-06 (noche). Trabajador: worker HSP-397 (un solo agente, sin
+subagentes). Base verificada: origin/main = 305dd66 (re-verificada al empezar:
+el arbol del worktree estaba limpio sobre ese commit). Reglas intactas: sin
+push, sin PR, sin merge, sin escribir en el backlog; commits en espanol sin
+acentos, Conventional, cabecera <= 100; codigo y comentarios del script en
+espanol sin acentos (estilo del fichero); docs de producto con acentos.
+Worktree: hodei-artifacts-wt-hsp397, rama feat/hsp-397-fix05-corrida-isolation.
+
+Arbol de la entrega (7 commits sobre 305dd66; el ultimo, 686d1fc, es el que
+atribuye este fichero):
+
+  d79d494  test(hsp397): ROJO F12 dos corridas concurrentes se pisan ...  (NO es entrega)
+  06ee853  test(hsp397): ROJO F13 el presupuesto no alcanza al worker ... (NO es entrega)
+  af5a12c  fix(hsp397): aislamiento de corridas por run-dir y cancelacion con identidad
+  ef7e415  fix(hsp397): resuelve el informe del run-dir en test_test_cost_history
+  ad1eeb5  test(hsp397): acota los patrones pgrep al fixture y refuerza el INT test
+  6a09a0a  test(hsp397): INT entregable en el hijo para el test de senales
+  686d1fc  docs(hsp397): corrige el limite INT sin presupuesto demostrado ...
+
+Premisa verificada sobre el script en 305dd66
+---------------------------------------------
+Leido el script entero antes de tocar nada; los cinco huecos de la tarea
+estaban tal cual los describe el brief:
+
+  - PLAN_DIR="${GIT_ROOT}/target/test-affected" fijo por checkout y el
+    arranque hacia `rm -rf` de schedule/ results.d/ phases.d/ output.d/ y
+    `rm -f` de logs/*.log de ESE directorio compartido: dos corridas
+    concurrentes se borraban y mezclaban plan, logs y resultados.
+  - El vigilante hacia `kill -TERM -- "-<pgid>"` leyendo el nombre del
+    fichero de registro SIN re-verificar la identidad del proceso.
+  - run_step leia el pgid de `ps` DESPUES de lanzar (ventana
+    lanzamiento->registro; el pgid puede reciclarse).
+  - En la lane paralela el paso comparte el grupo del worker (comentario
+    propio del codigo, bash 5.3.15), y el registro era UN fichero por pgid:
+    el unregister del paso borraba el registro que seguia cubriendo al
+    worker.
+  - TERM/INT mataban al vigilante y limpiaban SU estado, pero no cancelaban
+    descendientes propios.
+
+ROJO F12 (dos corridas concurrentes se pisan) -- atribuido a d79d494
+--------------------------------------------------------------------
+El test `ConcurrentRunIsolationTests.test_two_concurrent_runs_each_keep_
+their_own_intact_state` (scripts/test_test_affected.py) levanta el executor
+REAL dos veces sobre el mismo checkout desechable: la corrida A esta dentro
+de su gate lento (sleep 6) cuando la corrida B arranca y su arranque hace el
+rm -rf del estado compartido. Marcadores RUN_MARKER_A/B separan los logs.
+
+Ejecucion en worktree temporal `git worktree add --detach` sobre d79d494
+(donde el script sigue siendo el de la base 305dd66):
+
+  comando: python3 -m unittest scripts.test_test_affected.ConcurrentRunIsolationTests
+  resultado literal:
+    AssertionError: 1 != 2 : expected one intact report per run, found 1:
+    [PosixPath('/tmp/tmphggmzt0a/target/test-affected/report.json')]
+  (ademas los logs de A pierden su marcador: el fichero visible queda con
+  el contenido de B; A escribe contra un inodo borrado)
+
+Tras el fix (af5a12c), el mismo test en verde: dos run-dirs, dos informes
+completos (result PASS, 2 gates PASS), cada log con su propio marcador y
+sin contaminacion cruzada; rc de ambas corridas 0.
+
+ROJO F13 (el presupuesto no alcanza al worker vivo tras su paso) -- atribuido a 06ee853
+----------------------------------------------------------------------------------------
+El mecanismo del hueco: en la lane paralela el paso comparte el grupo del
+worker, el registro era UN fichero `<pgid>` disputado por dos roles, y el
+`unregister_worker` del paso lo borraba. El test estira de forma determinista
+la fase del worker DESPUES de terminar su paso: el gate imprime un log de
+~130 MB que el executor escanea con awk (detect_skip_only_log) tras el exit
+del paso; con presupuesto de 3 s el deadline cae dentro de esa fase y el
+vigilante escanea un WORKERS_DIR VACIO.
+
+Ejecucion en worktree temporal sobre 06ee853:
+
+  comando: python3 -m unittest scripts.test_test_affected.WorkerSurvivesItsStepTests
+  resultado literal:
+    AssertionError: 11.174855372999446 not less than 5.5 : the run took
+    11.2s: the budget expired with the worker alive and did not stop it
+
+Observacion directa del registro durante el fix (calibracion, repo de
+depuracion): con el fix, al terminar el paso el fichero `<pgid>.step`
+desaparece pero `<pgid>.worker` PERSISTE:
+
+  files:[1000250.step 1000250.worker]   (paso en marcha)
+  files:[1000250.worker]                (paso terminado: el worker sigue cubierto)
+  files:[]                              (tras el TERM del vigilante: worker cancelado)
+
+y la corrida real de ese escenario rotula el gate como
+`NOT_RUN  presupuesto agotado (worker cancelado)` con wall ~3 s.
+
+El fix (af5a12c) -- mecanismo
+-----------------------------
+1. Corrida aislada (F12): todo el estado de la corrida vive en
+   `target/test-affected/run.<pid>/`: plan.json/plan.tsv, schedule/ (y
+   compile_status), results.d/, phases.d/, output.d/, logs/, results.tsv,
+   phases.tsv, report.json, workers.d/ y budget.expired. El informe por
+   defecto vive dentro del run-dir; `--report` sigue ganando si se pasa.
+   El arranque hace `rm -rf` de SU run-dir (el pid puede reciclarse) y
+   barre los run-dirs de corridas muertas comprobando el pid dueno en
+   /proc (un pid vivo de otra corrida nunca se toca). El staging del
+   historial de coste (`target/reports/inputs/`) tambien es por corrida.
+2. Registro POR ROL (F13): ficheros `<pgid>.worker` y `<pgid>.step`; el
+   unregister del paso (`unregister_group <pgid> step`) solo borra su
+   fichero; el registro del worker sobrevive y un presupuesto que expira
+   despues de terminar un paso sigue alcanzando al worker vivo.
+3. Identidad antes de CADA senal: cada fichero guarda el token del lider
+   (`pid` + `lstart` de `ps -o pgid=,lstart=`, LC_ALL=C, espacios
+   normalizados). `group_identity_matches` re-verifica contra la tabla de
+   procesos ANTES de cada TERM y de cada KILL; cualquier diferencia (lider
+   muerto, pid reciclado, grupo distinto) = no se senala nada.
+4. pgid deducido sin carrera: en el shell principal con `set -m` el paso es
+   lider de su grupo (pgid == pid); dentro del subshell worker el pgid es
+   el BASHPID del worker (que SI es lider). La lectura de ps posterior
+   queda como comprobacion cruzada (align) que CORRIGE el registro si el
+   grupo observado difiere; nunca es la fuente.
+5. Ventana lanzamiento->registro acotada por ambos lados: si el presupuesto
+   ya expiro cuando el paso se registra, el paso se cancela a si mismo
+   (grupo propio en el shell principal; solo el paso dentro del worker,
+   para que el worker deje la marca NOT_RUN); el worker de la lane tambien
+   se auto-cancela si el presupuesto expiro entre su lanzamiento y su
+   registro; y el vigilante re-pasa TERM cada segundo durante la gracia de
+   5 s (un registro posterior al agotamiento lo alcanza un pase posterior).
+   La granularidad de espera del vigilante pasa de 1 s a 0.25 s.
+6. TERM/INT: las senales convierten en exit y el trap de EXIT mata primero
+   al vigilante y luego senala (re-verificado, gracia breve, KILL a lo que
+   siga) todos los grupos registrados antes de limpiar el estado.
+
+Correcciones de camino (atribucion)
+-----------------------------------
+- ef7e415: `RealScriptTests` de scripts/test_test_cost_history.py conducia
+  el executor real y leia target/test-affected/report.json en la ruta
+  compartida vieja -> FileNotFoundError; resuelven el informe por glob del
+  run-dir. Detectado por la corrida REAL del gate scripts:python, no por la
+  suite focal.
+- ad1eeb5: bajo dos suites del gate en paralelo, un `pgrep -f "cargo test
+  -p slow"` sin la ruta del fixture encuentra los stubs de la OTRA suite
+  (falso positivo por contaminacion cruzada); los tres patrones quedan
+  acotados al root del repo desechable. Ademas el INT test solo senala
+  cuando el registro ya contiene al worker y su margen sube a 60 s.
+- 6a09a0a: la suite corre como comando ASINCRONO dentro del gate (run_step
+  la lanza con `&`), y un bash asincrono sin job control IGNORA SIGINT; la
+  disposicion SIG_IGN se hereda hasta el script del fixture y "las senales
+  ignoradas al entrar no se pueden atrapar": el INT del test no hacia nada
+  y el script terminaba 0. El INT test restablece SIGINT=SIG_DFL en el hijo
+  (preexec_fn) para probar el MECANISMO de cancelacion y no la disposicion
+  heredada del entorno. Verificado en foreground y bajo cadena asincrona.
+- 686d1fc: la demo del limite sobre el script REAL mostro algo mas fuerte
+  de lo declarado (ver abajo) y la documentacion se corrigio en el mismo
+  cambio.
+
+Bateria (arbol 686d1fc, CARGO_TARGET_DIR=$PWD/target dentro del worktree)
+-------------------------------------------------------------------------
+  comando -> resultado literal:
+  cargo fmt --all -- --check                        -> (sin salida) FMT OK
+  cargo clippy --workspace --all-targets -- -D warnings -> CLIPPY OK (Finished dev profile in 3m 34s)
+  cargo test -p hodei-artifacts-api --test test_affected_selection
+                                                    -> test result: ok. 22 passed; 0 failed; 0 ignored
+  cargo test -p hodei-artifacts-api --test hsp243_user_guides
+                                                    -> test result: ok. 7 passed; 0 failed; 0 ignored
+  cargo test -p hodei-artifacts-api --test ci_suites
+                                                    -> test result: ok. 11 passed; 0 failed; 0 ignored
+  python3 -m unittest scripts.test_test_affected    -> Ran 26 tests ... OK
+  python3 -m unittest discover -s scripts -p 'test_*.py'  (el gate completo)
+                                                    -> Ran 53 tests ... OK
+  DOS suites del gate EN PARALELO (2 s de desfase)  -> SUITE_A=0 SUITE_B=0; 53 tests OK / 53 tests OK
+
+Corridas REALES del script sobre el worktree (base origin/main)
+----------------------------------------------------------------
+Nota: la rama `main` LOCAL del repo esta vieja (245b643, anterior a la
+reestructuracion) y su diff contra HEAD arrastra miles de .rs retirados del
+workspace -> el planner falla fail-closed con razon. Las corridas reales se
+lanzan con base `origin/main` (= 305dd66), como marca el brief. Es un hecho
+del estado del repo, no de este fix.
+
+1) Corrida con presupuesto y proceso ajeno setsid:
+   comando: scripts/test-affected.sh --only-gates scripts:python --budget-seconds 10 --no-bounded origin/main
+   (la suite del gate dura ~50 s; el presupuesto vence a mitad)
+   resultados:
+     RC=1 WALL=13s
+     scripts:python               NOT_RUN  presupuesto agotado (worker cancelado)
+     compile_plan:default-profile NOT_RUN  fuera de la seleccion --only-gates
+     ── presupuesto agotado ──
+     reevaluacion seleccionable:
+       scripts/test-affected.sh origin/main --only-gates "compile_plan:default-profile,scripts:python"
+     informe en target/test-affected/run.<pid>/report.json
+     proceso ajeno setsid (sesion y grupo propios, lanzado por el driver):
+       vivo ANTES y DESPUES de la cancelacion ("sleeper ajeno SIGUE vivo: SI");
+       terminado por el driver al acabar la demo.
+   (se observo ademas que la PROPUESTA nombra a compile_plan:default-profile
+   como pendiente del presupuesto cuando su nota de exclusion dice "sin
+   gates en la seleccion --only-gates" en vez de "fuera de la seleccion":
+   quirk preexistente del wording del paso de compilacion en 392, ajeno a
+   F12/F13, NO tocado; queda anotado como observacion para FIX-06 o quien
+   toque el seam.)
+
+2) Corrida CONCURRENTE en el mismo worktree:
+   comando x2 (desfase 2 s): scripts/test-affected.sh --only-gates scripts:python --no-bounded origin/main
+   resultados:
+     RC_A=1 RC_B=1 WALL=56s
+     dos run-dirs separados: run.1501963 y run.1502629
+     cada informe: 49 gates, resultado NOT_RUN (una seleccion parcial nunca
+     es verde), scripts:python = PASS en AMBAS, wall ~54 s en cada una
+     cada corrida con sus propios logs (scripts_python.log propio)
+   => dos informes integros, cero pisadas.
+
+TERM/INT (lo que garantiza el fix y el limite demostrado)
+---------------------------------------------------------
+- CON presupuesto (mecanismo del fix, test determinista
+  `test_sigint_cancels_the_registered_descendants`): INT al pid del script ->
+  exit 130, el trap de EXIT cancela los grupos registrados y el stub del
+  gate muere; el proceso ajeno setsid sobrevive.
+- SIN presupuesto, demostrado sobre el script REAL (driver propio, sesion
+  propia, SIGINT entregable):
+  a) INT dirigido SOLO al pid del script: el script muere (rc -2 = 130 por
+     senal) y el descendiente que corria (la suite del gate,
+     pids 1609791/1609792) queda VIVO, verificado por ps directo despues.
+     => limite: sin registro no hay cancelacion de descendientes.
+  b) INT al GRUPO del script (killpg, equivalente al Ctrl-C de terminal):
+     el script muere y la suite TAMBIEN SOBREVIVE (pids 1612577/1612578
+     vivos tras el INT). Razon: sin `set -m` los pasos son comandos
+     ASINCRONOS de un bash sin job control y por semantica de bash ignoran
+     SIGINT por herencia ("asynchronous commands ignore SIGINT and SIGQUIT";
+     las senales ignoradas al entrar no se pueden atrapar). La documentacion
+     decia que el Ctrl-C si los alcanzaba: CORREGIDO en 686d1fc (docs y
+     comentario del script). En modo sin presupuesto solo un TERM/KILL
+     dirigido a sus pids o grupos alcanza a los pasos.
+  Los cuatro huertfanos de estas demos (procesos de esta prueba) fueron
+  terminados por el propio driver/worker; no se toco ningun proceso ajeno.
+  (Incidente menor de captura: un primer intento de demo uso pgrep -f con un
+  patron presente en la propia linea de comandos del driver y el primero que
+  "mató" fue su propio shell del harness al terminar; sin procesos ajenos
+  afectados, verificado por orden de pids y cmdlines.)
+
+Re-verificacion de identidad (AC#2) -- test determinista
+--------------------------------------------------------
+`test_a_recycled_pgid_registration_is_never_signaled`: con el registro
+presente, se FORJAN dos ficheros contra un sleeper ajeno de esta prueba (en
+sesion propia, pgid == pid):
+  - token ERRADO (pgid real + lstart de una encarnacion muerta): el
+    vigilante NO senala -> el sleeper sobrevive (si alguien quitara la
+    re-verificacion, este test muere: es el guardián del AC).
+  - token CORRECTO (pgid + lstart del vivo): el vigilante SI entrega el TERM
+    -> el sleeper muere.
+Comportamiento fail-closed adicional verificado durante el desarrollo: un
+fichero con formato incorrecto (un campo de mas) tampoco se senala.
+
+Decision pidfd (evaluada y ESCRITA): DESCARTADA para este script
+----------------------------------------------------------------
+Se evaluo /var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/
+hodei-home/scripts/lab-pidfd-signal.py (pidfd_open + verificacion fdinfo/
+starttime ticks/environ/cmdline + pidfd_send_signal, fail-closed, ESRCH
+inofensivo por construccion).
+
+  - Lo que resuelve: senal dirigida a UN proceso sin riesgo de pid
+    reciclado (el pidfd queda ligado a la instancia del task).
+  - Lo que este fence necesita: cancelar GRUPOS de proceso. pidfd_send_signal
+    no senala grupos: para cubrir un grupo habria que enumerar miembros por
+    /proc (reintroduciendo el TOCTOU que pidfd evita) o mantener pidfds de
+    cada miembro desde el registro (imposible: los hijos del paso nacen
+    despues del registro).
+  - Coste/dependencias: invocar un interprete python por senal en el camino
+    caliente (pases del vigilante cada segundo durante la gracia, trap de
+    EXIT) y una dependencia cruzada de hodei-home, que las reglas del
+    workspace prohíben entre repos hermanos (y duplicar el helper dentro de
+    hodei-artifacts duplicaria tooling de laboratorio).
+  - Lo que ya cubre la alternativa bash: el registro por ROL con token de
+    identidad (pid + lstart) re-verificado antes de cada senal da la misma
+    garantia en el nivel que opera el fence (el grupo): un pgid reciclado
+    falla la verificacion y no se senala nada (test dedicado). El token
+    lstart tiene resolucion de segundo: para colisionar habria que reciclar
+    el pid completo en <1 s (~4M pids) - teorico, declarado.
+  DECISION: DESCARTAR pidfd para este script. Queda como propuesta de
+  diseno para un hipotetico runner de procesos daemonizado en un lenguaje
+  con pidfd nativo, donde el pidfd del lider + poll sustituiria al token
+  lstart limpiamente. No se introduce ningun gate administrativo nuevo.
+
+Lo que NO se afirma (limites declarados)
+----------------------------------------
+- Sin presupuesto no hay registro ni cancelacion de descendientes; y los
+  pasos de ese modo ignoran SIGINT por herencia (async commands de un bash
+  sin job control): ni INT al pid ni Ctrl-C de terminal los alcanza (demostrado);
+  solo TERM/KILL dirigido a sus pids/grupos.
+- Con presupuesto, un descendiente cuyo grupo quedo HUERFANO (el lider
+  registrado murio antes de la cancelacion) no se senala: la re-verificacion
+  es fail-closed. Es el mismo hueco de familia que los contenedores
+  docker/podman (hijos del daemon, fuera del grupo cercado; limite ya
+  declarado en 392) y los setsid internos de los comandos.
+- El token lstart tiene resolucion de segundo: la colision exige reciclar el
+  pid completo en <1 s; teorico.
+- El barrido de run-dirs muertos NO borra el run-dir de una corrida viva
+  (comprueba /proc); los run-dirs de corridas terminadas permanecen como
+  evidencia hasta que una corrida posterior los barra. target/ es
+  reproducible y desechable.
+- El staging del historial de coste es por corrida, pero los runs/*.json
+  que el registrador escribe comparten directorio y el run_id podria
+  colisionar en teoria entre dos corridas del mismo commit en el mismo
+  segundo: el historial es evidencia, no gate; el veredicto nunca depende
+  de el.
+- La propuesta de reevaluacion del presupuesto nombra al paso de
+  compilacion excluido por --only-gates con el wording viejo ("sin gates en
+  la seleccion") que el filtro de pendientes no excluye: quirk preexistente
+  de 392, observado y NO tocado (fuera del seam F12/F13).
+- La rama main LOCAL del repo esta vieja (245b643): el flujo por defecto del
+  script (base `main`) falla fail-closed en este checkout hasta que main
+  local apunte a origin/main. Hecho del repo, no del fix; las corridas de
+  esta evidencia usan origin/main.
+- Dgraph: la bateria del encargo (test_affected_selection + hsp243 +
+  ci_suites + fmt + clippy + corridas reales) no levanta ITs de Dgraph; el
+  carril hsp397-* no se llego a necesitar y no se levanto.
