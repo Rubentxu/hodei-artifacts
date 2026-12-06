@@ -511,7 +511,7 @@ responde `404` en ellas cuando el perfil está desactivado.
 
 ### 5.13 `[mcp.mirror]`
 
-El **espejo** del registro oficial de MCP. Es **opcional**: sin esta sección el despliegue no espeja, y la capacidad `mcp_mirror` de `GET /api/v1/capabilities` vale `false` con el motivo `the MCP registry mirror is not configured in this deployment`.
+La sección `mcp.mirror` declara el **espejo** del registro oficial de MCP. Es **opcional**: sin esta sección el despliegue no espeja, y la capacidad `mcp_mirror` de `GET /api/v1/capabilities` vale `false` con el motivo `the MCP registry mirror is not configured in this deployment`.
 
 | Clave | Por defecto | Qué hace |
 | --- | --- | --- |
