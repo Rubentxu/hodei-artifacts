@@ -76,6 +76,7 @@ use axum::{
 };
 use base64::Engine as _;
 use futures_util::StreamExt as _;
+use sha2::Digest as _;
 use hodei_authz::{Credentials, VerifiedContext, verify_principal};
 use hodei_catalog::{
     AssetRecord, CatalogError, PackageCoordinates, RepositoryDescriptor, RepositoryFormat,
@@ -1295,10 +1296,14 @@ async fn the_proxy_archive_of(
             // lease travels inside the body (HSP-395).
             Some((bytes, lease)) => the_leased_body(lease, bytes),
             // A previously validated download — or a verdict just settled
-            // by another consumer — streams the way Hosted serves: CAS
-            // chunks that go out as they arrive, never the whole archive
-            // in memory, and the in-flight chunk sits on the budget under
-            // a lease that dies with the body (HSP-395).
+            // by another consumer — streams in chunks, never the whole
+            // archive in memory, and the in-flight chunk sits on the
+            // budget under a lease that dies with the body (HSP-395). The
+            // stream verifies itself on the way out: a running sha-256
+            // rides with the chunks and the final frame only goes out when
+            // the bytes hash to the digest the verdict carries (HSP-400) —
+            // an object altered after the verdict is a cut transfer, never
+            // a complete archive.
             None => {
                 let store = Arc::clone(the_content_store(state)?);
                 let chunk = (THE_CHUNK as usize).min(length as usize).max(1);
@@ -1810,12 +1815,18 @@ fn the_leased_body(lease: UploadLease, bytes: Bytes) -> Body {
     Body::from_stream(stream)
 }
 
-/// The archive as a streaming body under a live reservation (HSP-395).
+/// The archive as a streaming body under a live reservation (HSP-395),
+/// verified while it streams (HSP-400).
 ///
-/// The same chunks [`the_streamed_body`] serves, with the download's
-/// in-flight chunk reservation travelling inside the stream: a previously
-/// validated download never materializes the whole archive, and the bytes
-/// it does hold in flight sit on the budget until the body dies.
+/// A previously validated download never materializes the whole archive:
+/// the CAS is read in 64 KiB chunks and the in-flight chunk sits on the
+/// budget under a reservation that dies with the body. What it now also
+/// does is **verify itself**: a running sha-256 rides with the chunks, and
+/// the final frame is released only when the running digest matches the
+/// one the verdict carries. An object altered after its validation — the
+/// corruption a length-only range read cannot see — therefore never
+/// arrives as a complete archive: the transfer is cut before its last
+/// frame, and the reservation dies with the cut body all the same.
 fn the_leased_stream(
     store: Arc<dyn BlobStore>,
     digest: ContentDigest,
@@ -1823,8 +1834,8 @@ fn the_leased_stream(
     lease: UploadLease,
 ) -> Body {
     let stream = futures_util::stream::try_unfold(
-        (store, digest, size, 0u64, Some(lease)),
-        |(store, digest, size, offset, lease)| async move {
+        (store, digest, size, 0u64, Some(lease), sha2::Sha256::new()),
+        |(store, digest, size, offset, lease, mut hasher)| async move {
             if offset >= size {
                 return Ok::<
                     Option<(
@@ -1835,6 +1846,7 @@ fn the_leased_stream(
                             u64,
                             u64,
                             Option<UploadLease>,
+                            sha2::Sha256,
                         ),
                     )>,
                     std::io::Error,
@@ -1845,9 +1857,27 @@ fn the_leased_stream(
                 .read_range(&digest, offset, length)
                 .await
                 .map_err(|error| std::io::Error::other(error.to_string()))?;
+            if bytes.len() as u64 != length {
+                return Err(std::io::Error::other(
+                    "the store answered a range shorter than the one asked",
+                ));
+            }
+            hasher.update(&bytes);
+            // The last frame is the verdict's: it only goes out when the
+            // bytes read hash to the digest the validation certified. The
+            // hasher is cloned for the check so the stream state keeps
+            // carrying it whole until the body dies.
+            let final_frame = offset + length >= size;
+            if final_frame
+                && crate::resolution::hex_of(&hasher.clone().finalize()) != digest.value
+            {
+                return Err(std::io::Error::other(
+                    "the stored object no longer matches the digest its verdict carries",
+                ));
+            }
             Ok(Some((
                 Bytes::from(bytes),
-                (store, digest, size, offset + length, lease),
+                (store, digest, size, offset + length, lease, hasher),
             )))
         },
     );
@@ -3123,7 +3153,6 @@ mod hsp400 {
     use super::*;
 
     use axum::Router;
-    use sha2::Digest as _;
     use tower::ServiceExt;
 
     use crate::quota::QuotaLimits;
