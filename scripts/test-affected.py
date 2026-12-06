@@ -76,15 +76,20 @@ SELECTION_OVERLAY_DIRS = {
 def _selection_overlay_paths(plan, root):
     """The input paths every receipt of this plan must answer for.
 
-    Built from the plan's own causes: the exact files that fired each
-    selection cause, plus the canonical directory of the cause class, plus
-    the script/pipeline entries for the causes that select them.
-    Unclassified files (fail-closed escalation) enter verbatim: what could
-    be anything must invalidate everything this run selected.
+    Built from the plan's own causes, ONLY the ones that select guarantees
+    through inputs the per-gate binding cannot see: `code` is already bound
+    per gate (package sources + artifact) and putting its files in the
+    overlay would make any edit a global tripwire; `docs` selects no
+    guarantee at all. Unclassified files (fail-closed escalation) enter
+    verbatim: what could be anything must invalidate everything this run
+    selected.
     """
+    skip = {"code", "docs"}
     rels = []
     for cause in plan.get("causes", []):
         name = cause.get("cause")
+        if name in skip:
+            continue
         rels.extend(cause.get("files") or [])
         rels.extend(SELECTION_OVERLAY_DIRS.get(name, []))
         if name == "scripts":
