@@ -13,14 +13,17 @@
 //!    The `digest` of every version is the sha256 the CAS guarantees when
 //!    serving, and the `size_bytes` the catalog asset declares.
 //! 2. `GET`/`HEAD /v1/packages/{owner}/{repo}/versions/{version}/download`:
-//!    the package ZIP. In the **hosted** path it is **streamed** from the
-//!    CAS in chunks, without a full buffer in memory. The `Digest` header
-//!    (RFC 3230) and the `ETag` carry the same sha256, and the bytes that
-//!    come out are the bytes the digest names: integrity is guaranteed by
-//!    the server's CAS (connection with HSP-105), which does not deliver
-//!    bytes that are not its digest. The client verifies the download
-//!    against the lockfile's `resolved_hash` and fails closed on a
-//!    mismatch.
+//!    the package ZIP. In the **hosted** path it is a **verified read**
+//!    (HSP-400): the reservation for the archive is acquired before one
+//!    byte is materialized, the CAS is read whole within the dialect's own
+//!    50 MiB cap and the deployment's budget, and the store recomputes the
+//!    sha256 while reading — an object altered after its validation never
+//!    goes out as an archive. The verified bytes keep their reservation
+//!    until the body dies (HSP-395). The `Digest` header (RFC 3230) and
+//!    the `ETag` carry the same sha256, and the client verifies the
+//!    download against the lockfile's `resolved_hash` and fails closed on
+//!    a mismatch. HEAD answers existence and length only: it does not
+//!    promise to verify bytes it never reads.
 //! 3. `PUT /v1/packages/{owner}/{repo}/versions/{version}`: the publish,
 //!    **hosted only**, through the shared write gate: Cedar (`upload_asset`)
 //!    decides before the mode, and a proxy or group repository — which
@@ -790,13 +793,22 @@ async fn the_hosted_versions(
 
 /// The package ZIP of a version, served from the CAS.
 ///
-/// The content is **streamed**: the CAS is read in 64 KiB chunks and each
-/// chunk goes out as is, without a full buffer in memory. The declared
-/// length is that of the catalog asset, the same one the
-/// `Content-Length` announces to the client; a chunk that does not arrive
-/// is a transport error, not short content. The `Digest` (RFC 3230) and
-/// the `ETag` carry the archive's sha256 — the one the versions document
-/// names, and the one the client verifies the download against.
+/// The download is a **verified read** (HSP-400): the reservation for the
+/// whole archive is acquired before one byte is materialized, the CAS is
+/// read whole — an archive of this dialect is bounded by the dialect's own
+/// 50 MiB cap and by the deployment's in-flight budget — and the store
+/// recomputes the sha256 the catalog names while reading. An object altered
+/// after its publication, even preserving its length, fails closed here:
+/// it is never delivered as an archive. The very bytes that were verified
+/// go out under a lease that dies with the body (HSP-395), so the
+/// reservation covers exactly the bytes alive, however long the client
+/// takes to read them. The `Digest` (RFC 3230) and the `ETag` carry the
+/// archive's sha256 — the one the versions document names, the one the
+/// verified read just recomputed, and the one the client verifies the
+/// download against.
+///
+/// HEAD keeps a narrower contract: existence and length, without reading
+/// nor decompressing a byte of the archive behind them (HSP-400).
 async fn the_archive(
     state: &AppState,
     context: &VerifiedContext,
@@ -826,11 +838,47 @@ async fn the_archive(
         .map_err(the_admission_error)?;
     let length = asset.size_bytes;
     let body = if head {
+        // The HEAD contract is existence and length: it does not read the
+        // object, so it does not promise to verify bytes it never read.
         Body::empty()
     } else {
+        // The verified read is bounded: the dialect's own archive cap and
+        // the deployment's budget bound what one download may hold. An
+        // archive past either is a `413` with zero reads, the same verdict
+        // the proxy path answers (HSP-388 REV-03).
+        let archive_cap = apm::MAX_ARCHIVE_BYTES
+            .min(state.upload_budget.max_payload_bytes())
+            .min(state.upload_budget.max_in_flight_bytes());
+        if length > archive_cap as u64 {
+            return Err(Failure::Raw(RawApiError::PayloadTooLarge));
+        }
+        // Reserve before materializing: the bytes this read is about to
+        // hold are out on the budget from the first one (HSP-400 AC#2),
+        // in the budget's fixed order, refusing closed (`413`/`503`) when
+        // the deployment has no room for them.
+        let lease = state
+            .upload_budget
+            .acquire(length as usize)
+            .await
+            .map_err(Failure::from)?;
+        // The verifying read: the store recomputes the digest the catalog
+        // names and fails closed (`Corrupted`) when the object is no
+        // longer the one its validation certified (HSP-400 AC#1).
         let store = Arc::clone(the_content_store(state)?);
-        let digest = asset.digest.clone();
-        the_streamed_body(store, digest, length)
+        let bytes = store
+            .get(&asset.digest)
+            .await
+            .map_err(|error| the_blob_error(&error))?;
+        if bytes.len() as u64 != length {
+            return Err(Failure::the_problem(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal",
+                "the stored archive does not match the length the catalog declares",
+            ));
+        }
+        // The verified bytes keep their reservation until the body dies:
+        // there is no window where the bytes are alive unreserved.
+        the_leased_body(lease, Bytes::from(bytes))
     };
     let mut response = (StatusCode::OK, body).into_response();
     response.headers_mut().insert(
@@ -1739,32 +1787,6 @@ fn the_digest_header(hex: &str) -> Option<String> {
         "sha-256={}",
         base64::engine::general_purpose::STANDARD.encode(raw)
     ))
-}
-
-/// The archive bytes as a streaming body: CAS chunks that
-/// go out as they arrive.
-fn the_streamed_body(store: Arc<dyn BlobStore>, digest: ContentDigest, size: u64) -> Body {
-    let stream = futures_util::stream::try_unfold(
-        (store, digest, size, 0u64),
-        |(store, digest, size, offset)| async move {
-            if offset >= size {
-                return Ok::<
-                    Option<(Bytes, (Arc<dyn BlobStore>, ContentDigest, u64, u64))>,
-                    std::io::Error,
-                >(None);
-            }
-            let length = THE_CHUNK.min(size - offset);
-            let bytes = store
-                .read_range(&digest, offset, length)
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            Ok(Some((
-                Bytes::from(bytes),
-                (store, digest, size, offset + length),
-            )))
-        },
-    );
-    Body::from_stream(stream)
 }
 
 /// The validated bytes as a body whose reservation dies with it (HSP-395).
