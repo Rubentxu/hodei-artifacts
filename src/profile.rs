@@ -422,6 +422,9 @@ pub async fn assemble_graph_profile(
         .with_trust_plane(plane)
         .with_policy_studio(lifecycle, config.trust.policy_id.clone())
         .with_content_store(served.clone())
+        .with_verified_spool_dir(
+            std::path::PathBuf::from(&config.content.cas_path).join("verified-spool"),
+        )
         .with_uploads(Arc::new(uploads));
     // GC and scrub open or warn, as in the embedded profile: a
     // deletion surface that cannot check what is alive is a

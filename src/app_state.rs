@@ -149,6 +149,10 @@ pub struct AppState {
     /// Optional for the same reason the catalog is: without it there are no
     /// bytes to serve.
     pub(crate) content_store: Option<Arc<dyn BlobStore>>,
+    /// Where the verified reads (HSP-405) keep their private spool: local
+    /// disk, under the deployment's own content root, wired with the
+    /// store itself.
+    pub(crate) verified_spool_dir: std::path::PathBuf,
     /// The deployment's readiness probe.
     ///
     /// It is a port and not a check: the `/health/ready` handler does not
@@ -409,6 +413,7 @@ impl AppState {
             apt_snapshot_store: None,
             rpm_snapshot_store: None,
             content_store: None,
+            verified_spool_dir: std::env::temp_dir().join("hodei-verified-spool"),
             readiness: Arc::new(crate::readiness::NothingRequired),
             gc: None,
             scrub: None,
@@ -507,6 +512,7 @@ impl AppState {
             apt_snapshot_store: None,
             rpm_snapshot_store: None,
             content_store: None,
+            verified_spool_dir: std::env::temp_dir().join("hodei-verified-spool"),
             readiness: Arc::new(crate::readiness::NothingRequired),
             gc: None,
             scrub: None,
@@ -884,6 +890,15 @@ impl AppState {
     /// Inject the store of content by digest.
     pub fn with_content_store(mut self, store: Arc<dyn BlobStore>) -> Self {
         self.content_store = Some(store);
+        self
+    }
+
+    /// Inject where the verified reads keep their private spool (HSP-405):
+    /// the bootstrap puts it under the content root the deployment
+    /// already owns, so the spool lives where the disk is already
+    /// counted.
+    pub fn with_verified_spool_dir(mut self, spool_dir: std::path::PathBuf) -> Self {
+        self.verified_spool_dir = spool_dir;
         self
     }
 

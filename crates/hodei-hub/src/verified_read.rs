@@ -178,8 +178,9 @@ pub enum SpoolRefusal {
 
 /// The RAII lease of one reservation: it travels with the verified
 /// content and dies with it, on normal exit, error, panic or mid-flight
-/// cancellation.
-pub trait VerifiedLease: Send + fmt::Debug {}
+/// cancellation. `Send + Sync` because the verified content rides in a
+/// response body, whose streams cross the runtime's workers.
+pub trait VerifiedLease: Send + Sync + fmt::Debug {}
 
 /// What a verified read hands out: **only verified content**.
 #[derive(Debug)]
@@ -273,6 +274,11 @@ impl VerifiedSpool {
     pub fn the_reservation(&self) -> &dyn VerifiedLease {
         self.lease.as_ref()
     }
+
+    /// The verified length of the content the spool holds.
+    pub fn the_length(&self) -> u64 {
+        self.length
+    }
 }
 
 impl fmt::Debug for VerifiedSpool {
@@ -292,7 +298,11 @@ impl VerifiedSpool {
     /// the descriptor the verification wrote: same device, same inode,
     /// same size, or the refusal -- never bytes of a file that is not
     /// the one that was hashed.
-    async fn the_interval(&self, offset: u64, length: u64) -> Result<Vec<u8>, VerifiedReadError> {
+    pub async fn the_interval(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, VerifiedReadError> {
         let path = self.path.clone();
         let identity = self.identity;
         tokio::task::spawn_blocking(move || -> Result<Vec<u8>, VerifiedReadError> {

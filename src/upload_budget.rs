@@ -1134,6 +1134,90 @@ impl TransferLease for BudgetLease {
     }
 }
 
+/// The verified reads (HSP-405) draw THIS budget, they do not declare a
+/// new one (HSP-403): the buffer of the small route comes from the joint
+/// RAM pool, the private spool of the large route from the staging disk
+/// gate, and both leases die with the verified content.
+#[derive(Debug)]
+struct VerifiedBufferLease(UploadLease);
+
+impl TransferLease for VerifiedBufferLease {
+    fn the_reserved_bytes(&self) -> usize {
+        self.0.reserved_bytes()
+    }
+
+    fn shrink(&mut self, amount: usize) {
+        self.0.release_bytes(amount);
+    }
+}
+
+impl hodei_hub::verified_read::VerifiedLease for VerifiedBufferLease {}
+
+/// The spool lease of a verified read: the staging disk permit of the
+/// joint plane, held for as long as the verified content lives.
+#[derive(Debug)]
+struct VerifiedSpoolLease(BudgetLease);
+
+impl TransferLease for VerifiedSpoolLease {
+    fn the_reserved_bytes(&self) -> usize {
+        self.0.the_reserved_bytes()
+    }
+
+    fn shrink(&mut self, amount: usize) {
+        self.0.shrink(amount);
+    }
+}
+
+impl hodei_hub::verified_read::VerifiedLease for VerifiedSpoolLease {}
+
+#[async_trait::async_trait]
+impl hodei_hub::verified_read::VerifiedReadGate for UploadBudget {
+    async fn acquire_buffer(
+        &self,
+        bytes: u64,
+    ) -> Result<
+        Box<dyn hodei_hub::verified_read::VerifiedLease>,
+        hodei_hub::verified_read::SpoolRefusal,
+    > {
+        use hodei_hub::verified_read::SpoolRefusal;
+        let bytes = usize::try_from(bytes).map_err(|_| SpoolRefusal::Exceeds)?;
+        match self.acquire(bytes).await {
+            Ok(lease) => Ok(Box::new(VerifiedBufferLease(lease))),
+            Err(UploadBudgetRefusal::ExceedsBudget) => Err(SpoolRefusal::Exceeds),
+            Err(UploadBudgetRefusal::Saturated { retry_after_secs }) => {
+                Err(SpoolRefusal::Saturated {
+                    retry_after_secs: Some(retry_after_secs),
+                })
+            }
+        }
+    }
+
+    async fn acquire_spool(
+        &self,
+        bytes: u64,
+    ) -> Result<
+        Box<dyn hodei_hub::verified_read::VerifiedLease>,
+        hodei_hub::verified_read::SpoolRefusal,
+    > {
+        use hodei_hub::verified_read::SpoolRefusal;
+        let bytes = usize::try_from(bytes).map_err(|_| SpoolRefusal::Exceeds)?;
+        match self.acquire_spool(bytes).await {
+            Ok(lease) => Ok(Box::new(VerifiedSpoolLease(lease))),
+            Err(refusal) => match refusal {
+                DataPlaneRefusal::SpoolExceeds => Err(SpoolRefusal::Exceeds),
+                DataPlaneRefusal::SpoolSaturated { retry_after_secs } => {
+                    Err(SpoolRefusal::Saturated {
+                        retry_after_secs: Some(retry_after_secs),
+                    })
+                }
+                other => Err(SpoolRefusal::Saturated {
+                    retry_after_secs: other.retry_after_secs(),
+                }),
+            },
+        }
+    }
+}
+
 /// Shared process-wide upload memory and concurrency gate.
 #[derive(Debug, Clone)]
 pub struct UploadBudget {
