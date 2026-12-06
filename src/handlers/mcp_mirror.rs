@@ -23,6 +23,7 @@
 //! synchronization is the **configured** upstream, and the addresses of a
 //! descriptor never decide where the service goes.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use axum::{
@@ -947,12 +948,19 @@ pub async fn list_servers(
     the_permission(&state, &context, &repository)?;
     // The page: the servable records that follow the identity, one window
     // of the catalog at a time. The catalog is asked for what the page is
-    // missing, never for the whole mirror.
+    // missing, never for the whole mirror — and the request pays a
+    // **budget of examined rows**: a mirror flooded with rows that are not
+    // servable cannot make one request read the whole mirror. When the
+    // budget is spent before the page is full, the walk cuts at the
+    // frontier the window names and the cursor keeps the rest reachable,
+    // request by request.
     let now = state.identity.now();
+    let budget = crate::handlers::mcp::the_walk_budget(limit);
+    let mut examined = 0usize;
     let mut servers = Vec::new();
     let mut last_served: Option<(String, String)> = None;
+    let mut continuation: Option<(String, String)> = None;
     let mut after = after;
-    let mut follows = false;
     loop {
         let window = the_window(
             &state,
@@ -962,6 +970,7 @@ pub async fn list_servers(
             limit - servers.len(),
         )
         .await?;
+        examined += window.examined;
         let mut consumed = 0usize;
         for record in &window.records {
             consumed += 1;
@@ -972,23 +981,31 @@ pub async fn list_servers(
             }
         }
         if consumed < window.records.len() {
-            follows = true;
+            continuation = last_served.clone();
+            break;
+        }
+        if servers.len() == limit {
+            if window.more {
+                continuation = last_served.clone();
+            }
+            break;
+        }
+        // The budget is spent before the page is full: the walk cuts, and
+        // the cursor it names is the frontier the window leaves — the
+        // identity of the last row it examined, served or not. The page
+        // that follows it starts strictly behind that identity, so the
+        // walk across requests neither repeats nor skips a row.
+        if examined >= budget && window.more {
+            continuation = window.after.clone();
             break;
         }
         after = window.after.clone();
-        if servers.len() == limit && window.more {
-            follows = true;
-            break;
-        }
         if !window.more {
             break;
         }
     }
     let mut metadata = json!({ "count": servers.len() });
-    if follows
-        && servers.len() == limit
-        && let Some((name, version)) = last_served
-    {
+    if let Some((name, version)) = continuation {
         metadata["nextCursor"] = Value::String(mcp::Cursor::of(&name, &version).as_str());
     }
     Ok(Json(json!({
@@ -1229,6 +1246,9 @@ pub(crate) struct TheMirrorWindow {
     pub after: Option<(String, String)>,
     /// Whether the catalog may hold more rows behind this window.
     pub more: bool,
+    /// The rows of the catalog this window examined, whatever it served:
+    /// the number the budget of the request is spent with.
+    pub examined: usize,
 }
 
 /// The walk of the mirror is over the **documents** of the manufacturer,
@@ -1258,6 +1278,11 @@ pub(crate) async fn the_window(
     let mut records: Vec<MirrorRecord> = Vec::new();
     let mut after = after;
     let mut more = false;
+    // The allowance of one window: the rows of the catalog the window may
+    // examine before it hands what it has. A mirror flooded with rows that
+    // are not servable cannot make one window read the whole mirror.
+    let allowance = crate::handlers::mcp::the_walk_budget(take);
+    let mut examined = 0usize;
     while records.len() < take {
         let page = reader
             .assets_page(
@@ -1272,7 +1297,13 @@ pub(crate) async fn the_window(
             .await
             .map_err(|error| the_catalog_error(&error))?;
         let handed = page.items.len();
+        examined += handed;
         more = page.more;
+        // The rows of the page that carry the mark of a document, in the
+        // order the page handed them: the order the records of the window
+        // keep.
+        let mut documents: Vec<(hodei_catalog::AssetRecord, String, String)> = Vec::new();
+        let mut rows_of_name: BTreeMap<String, usize> = BTreeMap::new();
         for asset in page.items {
             after = Some((
                 asset.coordinates.package_name.clone(),
@@ -1286,10 +1317,36 @@ pub(crate) async fn the_window(
             {
                 continue;
             }
-            let parsed = mcp::ServerName::parse(&name).map_err(|_| the_divergent_identity())?;
-            let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &version);
-            let Some(record) = the_record(state, reader.as_ref(), account, &record_path).await?
-            else {
+            *rows_of_name.entry(name.clone()).or_default() += 1;
+            documents.push((asset, name, version));
+        }
+        // The companions of the page, read **grouped**: the documents of
+        // one name that land in one window share their records, and the
+        // records of one name are one read by the canonical key of the
+        // package — not one read of a path per version. A name that holds
+        // a single row in the page keeps the exact read of its one
+        // companion: grouping one row would not reduce the queries. The
+        // cache holds the read itself, not what it found: a name whose
+        // companions are all missing is read once, not once per version.
+        let mut grouped: BTreeMap<String, Option<BTreeMap<String, MirrorRecord>>> = BTreeMap::new();
+        for (asset, name, version) in documents {
+            let record = if rows_of_name.get(&name).copied().unwrap_or(0) > 1 {
+                let cached = grouped.entry(name.clone()).or_insert(None);
+                if cached.is_none() {
+                    *cached = Some(
+                        the_companions_of_the_name(state, reader.as_ref(), account, &name).await?,
+                    );
+                }
+                cached
+                    .as_ref()
+                    .and_then(|companions| companions.get(&version))
+                    .cloned()
+            } else {
+                let parsed = mcp::ServerName::parse(&name).map_err(|_| the_divergent_identity())?;
+                let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &version);
+                the_record(state, reader.as_ref(), account, &record_path).await?
+            };
+            let Some(record) = record else {
                 continue;
             };
             if record.name != name || record.version != version {
@@ -1307,7 +1364,7 @@ pub(crate) async fn the_window(
                 break;
             }
         }
-        if handed == 0 || !more || records.len() == take {
+        if handed == 0 || !more || records.len() == take || examined >= allowance {
             break;
         }
     }
@@ -1315,7 +1372,53 @@ pub(crate) async fn the_window(
         records,
         after,
         more,
+        examined,
     })
+}
+
+/// The companion records of one name, read **grouped**: the rows under the
+/// records prefix whose coordinates name the descriptor with the mark of a
+/// record (`{name}#record`), reached through the canonical key of the
+/// package in one read of the catalog. A record whose bytes cannot be read
+/// as a record is no companion, the same refusal the exact read answers
+/// with.
+///
+/// The grouped read is the read of the **listing**: the integrity checks
+/// the download path makes on one asset (the version row and the blob
+/// reference of the exact path) are not the checks the walk of the listing
+/// needs — the record it serves is the one whose identity adds up with the
+/// document beside it, and the bytes come from the content store by their
+/// own digest.
+async fn the_companions_of_the_name(
+    state: &AppState,
+    reader: &dyn CatalogReader,
+    account: &str,
+    name: &str,
+) -> Result<BTreeMap<String, MirrorRecord>, Failure> {
+    let assets = reader
+        .assets_of_package(
+            account,
+            mirror::MIRROR_REPOSITORY_KEY,
+            mirror::THE_RECORDS_PREFIX,
+            &format!("{name}#record"),
+        )
+        .await
+        .map_err(|error| the_catalog_error(&error))?;
+    let mut by_version = BTreeMap::new();
+    for asset in assets {
+        let Some((_, version)) = mirror::the_record_at(&asset.asset_path) else {
+            continue;
+        };
+        let bytes = the_content(state, &asset.digest).await?;
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<MirrorRecord>(&text) else {
+            continue;
+        };
+        by_version.insert(version, record);
+    }
+    Ok(by_version)
 }
 
 /// The servable records of one name, read by the identity.

@@ -215,6 +215,12 @@ pipeline {
                                     // catalogo que cuenta lo que entrega y fiel al tope del
                                     // almacen real.
                                     "--test hsp387_mcp_pagination",
+                                    // HSP-394: el isLatest de los listados MCP habla de los
+                                    // nombres de la pagina, y la marcha de una peticion se
+                                    // acota por presupuesto de filas examinadas, con el
+                                    // cursor coherente al corte y las lecturas agrupadas
+                                    // del espejo; medida con el catalogo sonda.
+                                    "--test hsp394_mcp_islatest_bounded",
                                 ).joinToString(" "),
                             )
                         )

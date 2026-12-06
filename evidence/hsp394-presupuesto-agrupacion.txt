@@ -1,0 +1,110 @@
+HSP-394 - [FIX-02] Presupuesto de filas por peticion y lecturas agrupadas del espejo
+=====================================================================================
+
+Fecha: 2026-12-06. Worker: HSP-394. Commits: fed316e (presupuesto),
+596900b (agrupacion), a6df70f (docs). Base del trabajo: 8db39f7.
+
+La cota declarada
+-----------------
+- La marcha de UNA peticion examina a lo sumo THE_WALK_FACTOR (50) veces
+  el limite de la pagina, en filas del catalogo (the_walk_budget en
+  src/handlers/mcp.rs). Las ventanas privadas y del espejo acotan su
+  bucle interno con la misma regla por llamada y declaran las filas que
+  examinaron (campo `examined`).
+- El grupo compone a lo sumo ese presupuesto de filas entregadas a la
+  composicion, y corta SIEMPRE en la frontera de una identidad, nunca
+  dentro de una: las colisiones de cada coordenada compuesta quedan
+  registradas antes del corte (las colas de descartados de
+  the_group_page quedan acotadas por el presupuesto).
+- Al agotarse el presupuesto con pagina a medias, el cursor nombra la
+  identidad de la ULTIMA FILA EXAMINADA (la frontera de la ventana en el
+  privado y el espejo; la ultima identidad compuesta en el grupo). La
+  pagina que sigue empieza estrictamente detras: el paseo entre
+  peticiones no repite ni salta una fila.
+- La marca isLatest se paga aparte de la marcha: una lectura exacta por
+  nombre distinto devuelto en la pagina.
+
+Como lo mide el test (catalogo sonda, tests/hsp394_mcp_islatest_bounded.rs)
+---------------------------------------------------------------------------
+El sonda (ListingProbe) cuenta las filas que el catalogo entrega al
+handler, las lecturas de camino exacto (asset) y las lecturas por clave
+canonica (assets_of_package), desde la ultima marca. Los limites
+afirmados son el presupuesto mas la holgura de la friccion de ventanas,
+escritos junto a cada asercion.
+
+ROJO del presupuesto (src de 8db39f7, tests de fed316e, corrida con
+`git stash push src/handlers/mcp.rs src/handlers/mcp_mirror.rs`):
+
+  test the_mirror_listing_stops_at_the_budget_and_names_the_frontier ... FAILED
+  test a_search_that_matches_nothing_stops_at_the_budget_and_names_the_frontier ... FAILED
+  test a_walk_cut_by_the_budget_finds_every_match_exactly_once ... FAILED
+  test the_group_page_stops_at_the_budget_and_keeps_the_walk_coherent ... FAILED
+  test result: FAILED. 3 passed; 4 failed
+
+Los cuatro casos pedian la cota y el cursor de frontera: sobre el codigo
+sin corregir, la busqueda sin resultados recorre el corpus entero y la
+pagina vacia no nombra continuacion.
+
+VERDE sobre fed316e:
+
+  $ cargo test --test hsp394_mcp_islatest_bounded
+  test result: ok. 7 passed; 0 failed
+
+ROJO de la agrupacion (src de fed316e, test de 596900b, corrida con
+`git stash push src/handlers/mcp_mirror.rs crates/hodei-catalog/src/mcp/mirror.rs`):
+
+  test the_companion_records_of_one_name_are_read_grouped ... FAILED
+  assertion `left == right` failed: the companions of each name are one read by the canonical key
+    left: 0
+   right: 2
+  test result: FAILED. 0 passed; 1 failed; 7 filtered out
+
+Verde sobre 596900b:
+
+  test result: ok. 8 passed; 0 failed
+
+La medicion de la agrupacion: dos nombres con tres versiones cada uno
+caen en una ventana; la marcha paga 2 lecturas por clave canonica y 0
+lecturas de camino, donde antes pagaba 6 lecturas de camino (una por
+version). Un nombre con una sola fila en la ventana conserva su lectura
+exacta.
+
+Bateria final atribuida al arbol a6df70f (docs incluidas)
+----------------------------------------------------------
+  hsp387_mcp_pagination      4 passed
+  hsp380_mcp_mirror         23 passed
+  hsp383_mcp_group          15 passed
+  hsp372_mcp_registry       47 passed
+  hsp243_user_guides         7 passed
+  hsp394_mcp_islatest_bounded 8 passed
+  ci_suites                 11 passed
+  cargo fmt --check         sin diferencias
+  cargo clippy --all-targets -- -D warnings   sin avisos
+
+ITs contra Dgraph real del carril hsp394 (alpha healthy, puertos
+19485/86, HODEI_REQUIRE_IT=1, --test-threads=1):
+
+  hsp387_mcp_pagination_it   2 passed; 1 ignored
+  hsp380_mcp_mirror_it       3 passed
+
+Lo que NO se afirma
+-------------------
+- La prueba de escala (corpus > MAX_ASSETS_UNDER) de
+  hsp387_mcp_pagination_it sigue IGNORADA por diseno (se corre aparte con
+  --ignored cuando la escala se certifica); la medicion de p95 de
+  mcp-registry.md es la de HSP-387 y no se ha rehecho aqui: este cambio
+  no toca el camino de una pagina llena sin filtros.
+- El presupuesto NO acota las recargas de ventana del miembro espejo
+  dentro del paseo del grupo mas alla del tope interno de cada llamada:
+  un miembro cuyo catalogo entero es no servible hace que su puesta al
+  dia examine su catalogo repartido en llamadas acotadas. Ese caso
+  degenerado no esta medido aqui; el presupuesto de composicion del
+  grupo si esta testeado.
+- La lectura agrupada de companeros cambia las comprobaciones de
+  integridad que hacia la lectura de camino exacto (fila de version y
+  referencia del activo) por la confianza en las filas del indice mas el
+  digest propio del CAS para la LECTURA del listado. El camino de
+  descarga no cambia. La IT del espejo quedo verde contra Dgraph real.
+- No se afirma que el presupuesto (50 x limite) sea el optimo: es la cota
+  declarada y testeada; cambiarla es cambiar THE_WALK_FACTOR y la
+  constante del test a la vez.
