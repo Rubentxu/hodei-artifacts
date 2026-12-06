@@ -45,6 +45,7 @@ pub mod blob;
 pub mod hub;
 pub mod oci;
 pub mod reclaim;
+pub mod verified_read;
 
 pub use blob::{
     BlobError, BlobReadSession, BlobStore, BlobWriteSession, CommitExpectation,
