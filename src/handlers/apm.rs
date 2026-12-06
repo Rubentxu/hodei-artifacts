@@ -2213,9 +2213,15 @@ mod rev03 {
     /// The CAS decorated with the counter of full reads per digest. Every
     /// materialization of the archive into RAM is counted: the red test
     /// measures exactly what the audit measured by hand.
+    ///
+    /// HSP-411 adds the two counters of the read session: the range reads
+    /// per digest (one per 64 KiB fragment is the per-fragment loop) and
+    /// the native read sessions per digest (one per strict read).
     struct CountingStore {
         inner: FileBlobStore,
         reads: Mutex<HashMap<String, usize>>,
+        ranges: Mutex<HashMap<String, usize>>,
+        sessions: Mutex<HashMap<String, usize>>,
         gate: Option<Arc<ArrivalGate>>,
     }
 
@@ -2224,6 +2230,8 @@ mod rev03 {
             Self {
                 inner,
                 reads: Mutex::new(HashMap::new()),
+                ranges: Mutex::new(HashMap::new()),
+                sessions: Mutex::new(HashMap::new()),
                 gate: None,
             }
         }
@@ -2237,6 +2245,34 @@ mod rev03 {
 
         fn reads_of(&self, digest: &str) -> usize {
             self.reads.lock().unwrap().get(digest).copied().unwrap_or(0)
+        }
+
+        /// The range reads the source received for a digest.
+        fn the_ranges_of(&self, digest: &str) -> usize {
+            self.ranges
+                .lock()
+                .unwrap()
+                .get(digest)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        /// The native read sessions the source opened for a digest.
+        fn the_sessions_of(&self, digest: &str) -> usize {
+            self.sessions
+                .lock()
+                .unwrap()
+                .get(digest)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn the_ranges(&self, digest: &ContentDigest) -> usize {
+            self.the_ranges_of(&digest.value)
+        }
+
+        fn the_sessions(&self, digest: &ContentDigest) -> usize {
+            self.the_sessions_of(&digest.value)
         }
     }
 
@@ -2295,7 +2331,27 @@ mod rev03 {
             offset: u64,
             length: u64,
         ) -> Result<Vec<u8>, BlobError> {
+            *self
+                .ranges
+                .lock()
+                .unwrap()
+                .entry(digest.value.clone())
+                .or_insert(0) += 1;
             self.inner.read_range(digest, offset, length).await
+        }
+
+        async fn open_read(
+            &self,
+            digest: &ContentDigest,
+            request: hodei_hub::blob::ReadRequest,
+        ) -> Result<Box<dyn hodei_hub::blob::BlobReadSession>, BlobError> {
+            *self
+                .sessions
+                .lock()
+                .unwrap()
+                .entry(digest.value.clone())
+                .or_insert(0) += 1;
+            self.inner.open_read(digest, request).await
         }
 
         async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
@@ -2787,6 +2843,56 @@ mod rev03 {
             fixture.state.upload_budget.available_bytes(),
             whole,
             "the budget is whole again once the body is gone"
+        );
+    }
+
+    /// ROJO of HSP-411, the counter: a previously validated download reads
+    /// the object the store holds NOW in ONE native read session -- one
+    /// verifying read on the small route, one session on the spool route.
+    /// Before the adoption the download streams `read_range` fragments of
+    /// 64 KiB: a range used as streaming is one ask to the source per
+    /// fragment, the HEAD+GET loop the common verified reader removes.
+    ///
+    /// The archive carries 2 MiB of payload: past the 64 KiB chunk the
+    /// loop is countable, and past the verified small ceiling (1 MiB) the
+    /// adoption must take the spool's native session.
+    #[tokio::test]
+    async fn the_prior_verdict_download_reads_the_object_in_one_native_session() {
+        let zip = a_package_with_payload(2 * 1024 * 1024);
+        let fixture = the_zip_proxy_fixture(the_roomy_limits(), None, zip.clone()).await;
+        // The verdict exists: the archive was validated once.
+        fixture
+            .state
+            .upload_budget
+            .record_validation(crate::upload_budget::ValidationKey {
+                digest: fixture.entry.digest_hex.clone(),
+                validator: apm::VALIDATOR_VERSION.to_string(),
+                identity: format!("{}@{}", fixture.package.id(), THE_VERSION),
+            });
+
+        let answer = the_proxy_answer(&fixture, false).await;
+        assert_eq!(answer.status(), StatusCode::OK, "the download serves");
+        let body = axum::body::to_bytes(answer.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("the streamed body");
+        assert_eq!(
+            sha256_hex(&body),
+            fixture.entry.digest_hex,
+            "the served bytes are the archive"
+        );
+        assert_eq!(
+            fixture.counting.the_ranges(&fixture.zip_digest),
+            0,
+            "the download carved {} ranges from the source: a range used \
+             as streaming is one ask per 64 KiB fragment",
+            fixture.counting.the_ranges(&fixture.zip_digest)
+        );
+        assert_eq!(
+            fixture.counting.the_sessions(&fixture.zip_digest),
+            1,
+            "the download opened {} native read sessions: one strict read \
+             is one native session",
+            fixture.counting.the_sessions(&fixture.zip_digest)
         );
     }
 
