@@ -793,10 +793,12 @@ detect_test_results() {
             failed += f + 0
             ignored += i + 0
         }
-        /^[[:space:]]*test[[:space:]].*[[:space:]]\.\.\.[[:space:]]ignored[[:space:]]*$/ {
+        /^[[:space:]]*test[[:space:]].*[[:space:]]\.\.\.[[:space:]]ignored([,[:space:]].*)?[[:space:]]*$/ {
             name = $0
             sub(/^[[:space:]]*test[[:space:]]+/, "", name)
-            sub(/[[:space:]]*\.\.\.[[:space:]]ignored[[:space:]]*$/, "", name)
+            # Modern cargo appends the #[ignore] reason inline:
+            # "test name ... ignored, <reason>".
+            sub(/[[:space:]]*\.\.\.[[:space:]]ignored([,[:space:]].*)?[[:space:]]*$/, "", name)
             print "IGNORED\t" name
         }
         /^[[:space:]]*(NOT_RUN:|SKIPPED(:|[[:space:]]|$)|SKIP:)/ {

@@ -1655,7 +1655,8 @@ def cmd_receipts_record(args):
 RESULT_LINE_RE = re.compile(
     r"^test result:\s*(?:ok|FAILED)\.\s*(\d+)\s*passed;\s*(\d+)\s*failed;\s*(\d+)\s*ignored;"
 )
-IGNORED_TEST_RE = re.compile(r"^\s*test\s+(.*?)\s*\.\.\.\s*ignored\s*$")
+# Modern cargo appends the #[ignore] reason inline: "test name ... ignored, <reason>".
+IGNORED_TEST_RE = re.compile(r"^\s*test\s+(.*?)\s*\.\.\.\s*ignored(?:,|\s|$)")
 DOCTEST_NAME_RE = re.compile(r"^(.*?\.(?:rs|md))\s+-\s+.*\(line (\d+)\)$")
 SKIP_MARKER_RE = re.compile(r"^\s*(NOT_RUN:|SKIPPED(:|\s|$)|SKIP:)")
 
@@ -1733,8 +1734,42 @@ def declared_doctest_ignores(root, package):
     return declared
 
 
+def _list_entries(executable, extra_args, problems):
+    """(name, is_ignored) pairs one binary lists; None when it cannot list."""
+    try:
+        completed = subprocess.run(
+            [executable, *extra_args, "--list"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        problems.append(f"{os.path.basename(executable)}: {error}")
+        return None
+    if completed.returncode != 0:
+        problems.append(
+            f"{os.path.basename(executable)}: --list salio con {completed.returncode}"
+        )
+        return None
+    entries = []
+    for line in completed.stdout.splitlines():
+        line = line.rstrip()
+        if line.endswith(": ignored"):
+            entries.append((line[: -len(": ignored")].strip(), True))
+        elif line.endswith(": test"):
+            entries.append((line[: -len(": test")].strip(), False))
+    return entries
+
+
 def declared_lib_ignores(manifest, gate):
-    """Names each compiled test binary of the gate's package declares ignored."""
+    """Names each compiled test binary of the gate's package declares ignored.
+
+    The declaration is produced by the binary itself: `--ignored --list`
+    lists ONLY the tests whose #[ignore] attribute excludes them from the
+    default selection. Older toolchains mark them ': ignored' in the plain
+    --list instead; both declaration routes are accepted, and nothing else
+    is.
+    """
     compile_group = gate.get("compile_group")
     package = gate.get("package")
     if not compile_group or not package:
@@ -1745,23 +1780,18 @@ def declared_lib_ignores(manifest, gate):
     declared = set()
     problems = []
     for _target, executable, _sha in sorted(rows):
-        try:
-            completed = subprocess.run(
-                [executable, "--list"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
-        except (OSError, subprocess.SubprocessError) as error:
-            problems.append(f"{os.path.basename(executable)}: {error}")
+        plain = _list_entries(executable, [], problems)
+        if plain is None:
             continue
-        if completed.returncode != 0:
-            problems.append(f"{os.path.basename(executable)}: --list salio con {completed.returncode}")
+        # Older toolchains mark the ignored ones in the plain listing.
+        declared |= {name for name, is_ignored in plain if is_ignored}
+        # Current toolchains list EVERY test ': test' even under --ignored:
+        # there the LISTING ITSELF is the declaration (it holds only the
+        # tests the #[ignore] attribute excludes), whatever the suffix.
+        ignored_only = _list_entries(executable, ["--ignored"], problems)
+        if ignored_only is None:
             continue
-        for line in completed.stdout.splitlines():
-            line = line.rstrip()
-            if line.endswith(": ignored"):
-                declared.add(line[: -len(": ignored")].strip())
+        declared |= {name for name, _flag in ignored_only}
     return declared, problems
 
 
@@ -1811,6 +1841,13 @@ def cmd_check_omissions(args):
             declared_count += 1
             continue
         undeclared.append(name)
+    # Fail closed on the mismatch class: the summary line counts more
+    # omissions than the log names individually. An omission this parser
+    # could not NAME cannot be matched against any declaration, so it is
+    # undeclared, never silently declared.
+    unnamed = parsed["ignored"] - len(parsed["ignored_names"])
+    for _ in range(max(0, unnamed)):
+        undeclared.append("<omision sin nombre en el log>")
     # A runtime skip marker is a self-declared omission of the guarantee's
     # own execution; the declared-skips machinery only accepts declarations
     # produced by the toolchain (#[ignore] attributes / doctest fences), so
