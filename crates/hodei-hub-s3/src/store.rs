@@ -757,7 +757,12 @@ impl S3BlobStore {
         // last byte is older than `max_age` is aborted. Under a profile
         // that does not accredit the direct route there is nothing to
         // look for -- the store never created one -- and the bucket is
-        // not even listed.
+        // not even listed. The sweep is gated to the profile the store
+        // runs NOW: a deployment that switches `profile` leaves the
+        // direct orphans of the previous profile under `blobs/` that this
+        // instance no longer looks at -- paid parts until the bucket's
+        // lifecycle collects them, never a corruption (an incomplete
+        // multipart's parts are not objects).
         if self
             .capabilities
             .accredits(S3Operation::ConditionalMultipartComplete)
@@ -3106,6 +3111,21 @@ impl BlobWriteSession for S3BlobWriteSession {
                 });
             }
         }
+        // The direct route's key was fixed at OPEN, with the digest the
+        // caller declared THEN (HSP-412): a commit naming another digest
+        // is refused here, because completing the session's upload would
+        // publish content-Y under key-X with the stamp of X -- the exact
+        // corruption the route exists to forbid. The upload dies and the
+        // mismatch is named with both digests; the staging route needs no
+        // such guard, because its target key is computed from the
+        // commit's own digest.
+        if self.route == WriteRoute::Direct && self.expected.as_ref() != Some(&declared) {
+            self.discard().await;
+            return Err(BlobError::DigestMismatch {
+                expected: self.expected.clone().unwrap_or_else(|| declared.clone()),
+                found: declared,
+            });
+        }
 
         // From here until publication, the collector cannot delete
         // anything. The gate travels by its Arc so the publication can
@@ -3692,6 +3712,60 @@ mod hsp412_write_strategy_tests {
             snapshot,
             WriteRouteSnapshot::default(),
             "una tienda sin publicaciones no gasto ninguna operacion"
+        );
+    }
+
+    /// The direct route's key is fixed at OPEN, with the digest the
+    /// caller declared THEN (HSP-412): a commit naming ANOTHER digest is
+    /// refused with `DigestMismatch` -- content-Y under key-X with the
+    /// stamp of X is exactly the corruption the route exists to forbid --
+    /// and the offline witness proves nothing reached the object store.
+    #[tokio::test]
+    async fn a_direct_session_refuses_a_commit_under_another_digest() {
+        let client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .build(),
+        );
+        // A profile that accredits the direct route: the guard must hold
+        // precisely where the route exists.
+        let store = S3BlobStore::new(
+            client,
+            S3BlobConfig::new("offline-bucket").with_profile(S3BackendProfile::Localstack),
+        )
+        .expect("el almacen abre sin red");
+        let opened_for = ContentDigest::sha256("aa".repeat(32));
+        let content = b"content that was opened under another digest".to_vec();
+        let declared = ContentDigest::of_bytes(&content);
+        assert_ne!(declared, opened_for);
+
+        let mut session = store
+            .begin_declared(&opened_for)
+            .await
+            .expect("la sesion directa abre sin tocar el almacen");
+        session.append(&content).await.expect("los bytes entran");
+        let error = session
+            .commit(CommitExpectation {
+                digest: declared.clone(),
+                length: content.len() as u64,
+            })
+            .await
+            .expect_err("la sesion directa no publica contenido bajo otra clave");
+        let hodei_hub::blob::BlobError::DigestMismatch { expected, found } = error else {
+            panic!("el veredicto es DigestMismatch con los dos digests");
+        };
+        assert_eq!(
+            expected, opened_for,
+            "el veredicto nombra la clave de apertura"
+        );
+        assert_eq!(found, declared, "y el digest que el commit quiso publicar");
+
+        // The offline witness: the refusal cost zero operations -- the
+        // guard fires before anything flies, so nothing was published
+        // anywhere.
+        assert_eq!(
+            store.the_write_route_snapshot(),
+            WriteRouteSnapshot::default(),
         );
     }
 
