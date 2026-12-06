@@ -39,7 +39,7 @@ data:
       underlyingReplicated: {{ $binding.underlyingReplicated }}
       doubleReplicationRisk: {{ $binding.doubleReplicationRisk }}
     credentials:
-      mode: {{ $binding.credentialMode }}
+      mode: {{ $binding.credentialMode | quote }}
       secretRef: {{ $binding.secretName | quote }}
       caConfigMap: {{ $binding.caConfigMap | quote }}
     providerCompatibility:

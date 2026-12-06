@@ -79,6 +79,9 @@ external is the customer's own S3. */}}
 {{- $bucket := trim (toString $v.s3.bucket) -}}
 {{- $secretName := trim (toString $v.s3.existingSecret) -}}
 {{- $caConfigMap := trim (toString $v.s3.caConfigMap) -}}
+{{- $tls := $v.s3.tls -}}
+{{- $existingClaim := trim (toString $b.filesystem.existingClaim) -}}
+{{- $casPath := trim (toString $b.filesystem.casPath) -}}
 
 {{- if eq $provider "garage" -}}
 {{- if not $v.garage.enabled -}}
@@ -106,6 +109,11 @@ external is the customer's own S3. */}}
 {{- if ne $storeReplicas (int $v.garage.replicationFactor) -}}
 {{- fail (printf "storageBinding.redundancy.storeReplicas (%d) must match garage.replicationFactor (%d): one declared redundancy for the managed store" $storeReplicas (int $v.garage.replicationFactor)) -}}
 {{- end -}}
+{{- /* lean IS the light topology: a single copy of every byte. Declared
+redundancy belongs to the balanced profile. */}}
+{{- if and (eq $profile "lean") (ne (int $v.garage.replicationFactor) 1) -}}
+{{- fail (printf "storageBinding.profile=lean declares the light topology: garage.replicationFactor must be 1 (got %d); declare profile balanced for a redundant Garage" (int $v.garage.replicationFactor)) -}}
+{{- end -}}
 {{- $endpoint = include "hodei.s3.endpoint" . -}}
 {{- $region = include "hodei.s3.region" . -}}
 {{- else if eq $provider "s3External" -}}
@@ -131,12 +139,26 @@ external is the customer's own S3. */}}
 {{- if $bucket -}}
 {{- fail (printf "two content authorities: storageBinding.provider=filesystem keeps the bytes on a PVC while s3.bucket=%q declares an S3 bucket; declare exactly one authority" $bucket) -}}
 {{- end -}}
+{{- if $endpoint -}}
+{{- fail (printf "two content authorities: storageBinding.provider=filesystem keeps the bytes on a PVC while s3.endpoint=%q declares an external S3; declare exactly one authority" $endpoint) -}}
+{{- end -}}
+{{- if $secretName -}}
+{{- fail (printf "two content authorities: storageBinding.provider=filesystem keeps the bytes on a PVC while s3.existingSecret=%q declares the credentials of an S3 authority; declare exactly one authority" $secretName) -}}
+{{- end -}}
+{{- if $caConfigMap -}}
+{{- fail (printf "storageBinding.provider=filesystem declares s3.caConfigMap=%q: a CA bundle belongs to an S3 endpoint and the filesystem authority has none; remove it" $caConfigMap) -}}
+{{- end -}}
 {{- if and $family (ne $family "") -}}
 {{- fail (printf "storageBinding.contentFamily names an S3 backend family (%q) and has no meaning under provider filesystem; leave it empty" $family) -}}
 {{- end -}}
-{{- $claim := trim (toString $b.filesystem.existingClaim) -}}
-{{- if not $claim -}}
+{{- if not $existingClaim -}}
 {{- fail "storageBinding.provider=filesystem requires storageBinding.filesystem.existingClaim (an existing BYO PVC, RWO); the chart does not create claims" -}}
+{{- end -}}
+{{- if not $casPath -}}
+{{- fail "storageBinding.filesystem.casPath must not be empty: it is the mount path of the declared CAS and the value the product reads as HODEI_CONTENT__CAS_PATH" -}}
+{{- end -}}
+{{- if not (regexMatch "^/" $casPath) -}}
+{{- fail (printf "storageBinding.filesystem.casPath %q must be an absolute path: it is the mount point of the CAS inside the container" $casPath) -}}
 {{- end -}}
 {{- if gt (int $v.replicaCount) 1 -}}
 {{- fail (printf "provider filesystem with replicaCount=%d would run %d writers against one CAS directory; the filesystem authority allows exactly one writer (set replicaCount=1)" (int $v.replicaCount) (int $v.replicaCount)) -}}
@@ -155,10 +177,23 @@ multiplies the writes without multiplying the real durability. */}}
 {{- if eq $provider "filesystem" -}}
 {{- $backend = "filesystem" -}}
 {{- end -}}
-{{- if eq $credentialMode "secretRef" -}}
-{{- $secretName = $secretName -}}
-{{- else -}}
+
+{{- /* The projection declares exactly the validated authority: every field
+of a foreign authority is zeroed, so a leftover in the values (a claim or a
+CAS path under an external S3, credentials or an endpoint under the
+filesystem) is never projected as a second authority. The s3 fields under
+provider filesystem cannot even reach this point: they failed above. */}}
+{{- if eq $provider "filesystem" -}}
+{{- $endpoint = "" -}}
+{{- $region = "" -}}
+{{- $bucket = "" -}}
 {{- $secretName = "" -}}
+{{- $caConfigMap = "" -}}
+{{- $credentialMode = "" -}}
+{{- $tls = false -}}
+{{- else -}}
+{{- $existingClaim = "" -}}
+{{- $casPath = "" -}}
 {{- end -}}
 
 {{- $authorityKind := dict "garage" "inClusterGarage" "s3External" "externalS3" "filesystem" "filesystemPvc" -}}
@@ -171,7 +206,7 @@ multiplies the writes without multiplying the real durability. */}}
   "endpoint" $endpoint
   "region" $region
   "bucket" $bucket
-  "tls" $v.s3.tls
+  "tls" $tls
   "credentialMode" $credentialMode
   "secretName" $secretName
   "caConfigMap" $caConfigMap
@@ -181,8 +216,8 @@ multiplies the writes without multiplying the real durability. */}}
   "storeReplicas" $storeReplicas
   "underlyingReplicated" (eq (toString $underlyingReplicated) "true")
   "doubleReplicationRisk" $doubleReplicationRisk
-  "existingClaim" (trim (toString $b.filesystem.existingClaim))
-  "casPath" (trim (toString $b.filesystem.casPath))
+  "existingClaim" $existingClaim
+  "casPath" $casPath
 -}}
 {{- $out | toJson -}}
 {{- end -}}

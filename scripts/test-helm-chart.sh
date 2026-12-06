@@ -96,6 +96,8 @@ check "fixture nano: one writer, filesystem backend, CAS path, PVC volume" "$([ 
 extern=$(helm template t "$chart" -f "$chart/fixtures/profile-external.yaml")
 check "fixture external: declared family reaches the environment" "$([ "$(envval "$extern" HODEI_CONTENT__S3__PROFILE)" = aws ] && echo ok || echo no)"
 check "fixture external: custom CA mounted and announced as AWS_CA_BUNDLE" "$([ "$(envval "$extern" AWS_CA_BUNDLE)" = /etc/hodei/s3/ca.crt ] && [ -n "$(q "$extern" "$dep | .spec.template.spec.containers[0].volumeMounts[]? | select(.name==\"s3-ca\") | .mountPath")" ] && echo ok || echo no)"
+leftover=$(helm template t "$chart" -f "$chart/fixtures/probe-external-leftover-claim.yaml")
+check "fixture external: a foreign filesystem leftover is never projected (goldfish B)" "$(grep -q 'filesystemClaim: ""' <<<"$(q "$leftover" "$bindcm")" && grep -q 'casPath: ""' <<<"$(q "$leftover" "$bindcm")" && [ -z "$(q "$leftover" "$dep | .spec.template.spec.volumes[]? | select(.persistentVolumeClaim) | .name")" ] && echo ok || echo no)"
 for f in "$chart"/fixtures/rojo-two-authorities.yaml "$chart"/fixtures/invalid-*.yaml; do
   n=$(basename "$f")
   if helm template t "$chart" -f "$f" >/dev/null 2>/tmp/hsp404-err; then

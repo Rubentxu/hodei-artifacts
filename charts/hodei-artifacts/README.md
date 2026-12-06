@@ -66,12 +66,16 @@ combinación que no puede cumplir:
 | `external` | `s3External` | `s3.bucket` y credenciales de una sola fuente (`secretRef` o identidad de workload) |
 
 Se rechaza con el motivo en el mensaje: dos autoridades a la vez (Garage
-instalado y `s3.endpoint` externo, bucket declarado bajo `filesystem`),
+instalado y `s3.endpoint` externo, o bajo `filesystem` cualquier resto de la
+autoridad S3: bucket, endpoint, Secret de credenciales o CA),
 `storageBinding.contentFamily` fuera de la matriz declarada de HSP-402
 (`aws`, `garage`, `rustfs`, `seaweedfs`, `ceph`, `localstack`, `unknown` —la
 misma que `[content.s3].profile` del producto—), retención negativa,
-`storeReplicas` distinto de `garage.replicationFactor` y familia S3
-compatible sin `endpoint`.
+`storeReplicas` distinto de `garage.replicationFactor`, `lean` con
+`garage.replicationFactor` mayor que 1, `casPath` vacía o relativa y familia
+S3 compatible sin `endpoint`. Los campos de una autoridad ajena que queden
+en los valores (un claim bajo `external`, p. ej.) no se proyectan: quedan a
+cero en el ConfigMap.
 
 La familia declarada llega a la API como `HODEI_CONTENT__S3__PROFILE`; sin
 declarar queda ausente, que es el camino conservador del producto. La

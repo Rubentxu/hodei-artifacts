@@ -1,0 +1,21 @@
+# INVALID fixture (goldfish probe A, HSP-404): an S3 endpoint and a CA
+# bundle declared under provider filesystem.
+# This render FAILS with: "two content authorities: storageBinding.provider=
+# filesystem keeps the bytes on a PVC while s3.endpoint=... declares an
+# external S3" (the CA bundle and any s3.existingSecret are rejected too:
+# they belong to an authority the filesystem provider does not declare).
+profile: graph
+replicaCount: 1
+storageBinding:
+  provider: filesystem
+  profile: nano
+  filesystem:
+    existingClaim: hodei-cas
+s3:
+  bucket: ""
+  endpoint: s3.external.example.invalid
+  caConfigMap: hodei-s3-ca
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials

@@ -5,7 +5,9 @@ Metadata authority: the Dgraph Alpha at {{ include "hodei.graph.endpoint" . }}.
 
 Content authority (StorageBinding, HSP-404): {{ $binding.provider }} / profile {{ $binding.profile }},
 family {{ $binding.family | default "unknown" }}{{ if $binding.bucket }}, bucket {{ $binding.bucket }}{{ end }}{{ if $binding.endpoint }} at {{ $binding.endpoint }}{{ end }}{{ if $binding.existingClaim }} on claim {{ $binding.existingClaim }} (single writer){{ end }}.
+{{- if $binding.credentialMode }}
 Credentials: {{ $binding.credentialMode }}{{ if $binding.secretName }} (Secret {{ $binding.secretName }}){{ end }}.
+{{- end }}
 The projection of the contract (no secret values) is the ConfigMap
 {{ include "hodei.fullname" . }}-storage-binding: capacity, retention, redundancy,
 provider compatibility and role owners, consumable by an installation doctor.
