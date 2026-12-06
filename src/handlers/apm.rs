@@ -2695,6 +2695,77 @@ mod rev03 {
         );
     }
 
+    /// HSP-400 (LST-01) AC#1, the prior-verdict branch: a verdict recorded
+    /// for the exact bytes must never serve an object the store no longer
+    /// holds intact. The store object is altered **after** the verdict,
+    /// preserving its length — the corruption `read_range` cannot see, and
+    /// the one the streaming path delivered whole before this task.
+    ///
+    /// The HEAD contract stays as it is: existence and length answered from
+    /// the verdict, without reading nor decompressing a byte (HSP-400).
+    ///
+    /// ROJO at `95faab9`: the GET answers `200` and the whole altered
+    /// archive goes out as if it were the validated one.
+    #[tokio::test]
+    async fn a_prior_verdict_never_serves_a_store_object_altered_after_the_verdict() {
+        let fixture = the_proxy_fixture(the_roomy_limits()).await;
+        // The verdict exists: these exact bytes were validated once, for
+        // this validator and this identity.
+        fixture
+            .state
+            .upload_budget
+            .record_validation(crate::upload_budget::ValidationKey {
+                digest: fixture.entry.digest_hex.clone(),
+                validator: apm::VALIDATOR_VERSION.to_string(),
+                identity: format!("{}@{}", fixture.package.id(), THE_VERSION),
+            });
+
+        // The HEAD answers from the verdict: existence and length, without
+        // reading the archive.
+        let head = the_proxy_answer(&fixture, true).await;
+        assert_eq!(head.status(), StatusCode::OK, "the HEAD answers");
+        assert_eq!(
+            fixture.zip_reads(),
+            0,
+            "the HEAD answers without reading the archive"
+        );
+
+        // The store object is altered after the verdict, preserving its
+        // length: the corruption a length-only range read cannot see.
+        let blob_path = fixture.counting.inner.the_path_of(&fixture.zip_digest);
+        let mut stored = std::fs::read(&blob_path).expect("the cached archive blob");
+        assert_eq!(
+            stored.len() as u64,
+            fixture.entry.size_bytes,
+            "the fixture holds the archive the verdict names"
+        );
+        let mid = stored.len() / 2;
+        stored[mid] ^= 0xff;
+        std::fs::write(&blob_path, &stored).expect("the tamper");
+
+        // The GET starts: the transfer is opened.
+        let answer = the_proxy_answer(&fixture, false).await;
+        assert_eq!(answer.status(), StatusCode::OK, "the transfer starts");
+
+        // The altered bytes never arrive as a complete archive: the
+        // transfer is cut before its last frame.
+        let collected = axum::body::to_bytes(answer.into_body(), 8 * 1024 * 1024).await;
+        assert!(
+            collected.is_err(),
+            "HSP-400 AC#1: the altered object was delivered whole as the \
+             validated archive ({} bytes out)",
+            collected.map(|bytes| bytes.len()).unwrap_or_default()
+        );
+
+        // The HEAD contract is untouched by the corruption behind it.
+        let head_after = the_proxy_answer(&fixture, true).await;
+        assert_eq!(
+            head_after.status(),
+            StatusCode::OK,
+            "the HEAD keeps its existence and length contract"
+        );
+    }
+
     /// REV-03 AC#2, size before materializing: an archive the budget cannot
     /// ever hold is refused before one byte of it is read from the CAS.
     /// The red run of this cell (commit `0cb137b`, over `41304d5`) served a
@@ -3013,5 +3084,190 @@ mod rev03 {
         // `sysconf(_SC_CLK_TCK)` is 100 on every Linux this workspace runs
         // on; the value travels in the evidence line so the reader can tell.
         100
+    }
+}
+
+/// HSP-400 (LST-01): strict integrity of the downloads that were already
+/// validated.
+///
+/// The corruption this cell reproduces is **after** the validation: an
+/// object the store no longer holds intact, altered preserving its length.
+/// The fixture is the real surface over the real harness — the archive is
+/// published through the dialect's `PUT` (validated fail-closed), and the
+/// tamper touches the blob file under the CAS store, the way a disk fault
+/// or an out-of-band write would.
+#[cfg(test)]
+mod hsp400 {
+    use super::*;
+
+    use axum::Router;
+    use sha2::Digest as _;
+    use tower::ServiceExt;
+
+    use crate::quota::QuotaLimits;
+    use crate::upload_budget::test_support::UploadTestHarness;
+    use crate::upload_budget::UploadBudgetLimits;
+
+    /// The identity every case publishes and asks for.
+    const THE_REPO: &str = "hosted";
+    const THE_OWNER: &str = "acme";
+    const THE_NAME: &str = "web-skills";
+    const THE_VERSION: &str = "1.0.0";
+    const THE_DOWNLOAD: &str =
+        "/apm/hosted/v1/packages/acme/web-skills/versions/1.0.0/download";
+    const THE_PUBLISH: &str = "/apm/hosted/v1/packages/acme/web-skills/versions/1.0.0";
+
+    /// Valid `SKILL.md` frontmatter, the same fixture the proxy IT uses.
+    const VALID_SKILL_DOC: &[u8] = b"---\nname: hello\ndescription: says hello\n---\n\n# hello\n";
+
+    fn the_manifest() -> String {
+        format!("name: {THE_OWNER}/{THE_NAME}\nversion: {THE_VERSION}\ndescription: a skill package of the suite\n")
+    }
+
+    fn with_entry(writer: &mut zip::ZipWriter<std::io::Cursor<Vec<u8>>>, path: &str, body: &[u8]) {
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        writer.start_file(path.to_string(), options).expect("entry");
+        std::io::Write::write_all(writer, body).expect("body");
+    }
+
+    /// A valid package: `apm.yml` at the root and one Agent Skill.
+    fn a_package() -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        with_entry(&mut writer, "apm.yml", the_manifest().as_bytes());
+        with_entry(&mut writer, ".apm/skills/hello/SKILL.md", VALID_SKILL_DOC);
+        with_entry(&mut writer, "README.md", b"# web-skills\n");
+        writer.finish().expect("the zip").into_inner()
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        format!("{:x}", sha2::Sha256::digest(bytes))
+    }
+
+    /// A budget the archive fits in comfortably.
+    fn the_roomy_limits() -> UploadBudgetLimits {
+        UploadBudgetLimits {
+            max_metadata_bytes: 256 * 1024,
+            max_payload_bytes: 32 * 1024 * 1024,
+            max_in_flight_bytes: 32 * 1024 * 1024,
+            max_concurrent_uploads: 4,
+            acquire_timeout: std::time::Duration::from_secs(2),
+            retry_after_secs: 1,
+        }
+    }
+
+    fn apm_request(method: Method, uri: &'static str, body: Option<Vec<u8>>) -> axum::http::Request<Body> {
+        let builder = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(
+                header::AUTHORIZATION,
+                HeaderValue::from_static("Bearer hsp400"),
+            );
+        match body {
+            Some(bytes) => {
+                let length = bytes.len().to_string();
+                builder
+                    .header(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"))
+                    .header(header::CONTENT_LENGTH, HeaderValue::from_str(&length).expect("length"))
+                    .body(Body::from(bytes))
+                    .expect("the request builds")
+            }
+            None => builder.body(Body::empty()).expect("the request builds"),
+        }
+    }
+
+    async fn the_answer(
+        router: &Router,
+        method: Method,
+        uri: &'static str,
+        body: Option<Vec<u8>>,
+    ) -> axum::response::Response {
+        router
+            .clone()
+            .oneshot(apm_request(method, uri, body))
+            .await
+            .expect("the surface answers")
+    }
+
+    /// The hosted fixture: the harness's own catalog and CAS, the archive
+    /// published through the surface itself (validated fail-closed by the
+    /// dialect before any byte is committed).
+    async fn the_hosted_fixture() -> (UploadTestHarness, Vec<u8>, String) {
+        let harness = UploadTestHarness::new(
+            hodei_catalog::RepositoryFormat::Apm,
+            THE_REPO,
+            json!({}),
+            the_roomy_limits(),
+            QuotaLimits::default(),
+        );
+        let zip = a_package();
+        let published = the_answer(&harness.router, Method::PUT, THE_PUBLISH, Some(zip.clone())).await;
+        assert_eq!(
+            published.status(),
+            StatusCode::CREATED,
+            "the fixture publishes the valid archive"
+        );
+        let digest_hex = sha256_hex(&zip);
+        (harness, zip, digest_hex)
+    }
+
+    /// HSP-400 (LST-01) AC#1: an object that was validated — the publish
+    /// validated these bytes fail-closed — and is later altered in the
+    /// store, preserving its length, is never delivered as an intact ZIP
+    /// on a later GET.
+    ///
+    /// The HEAD contract stays as it is: existence and length, without
+    /// reading nor decompressing the archive behind it (HSP-400).
+    ///
+    /// ROJO at `95faab9`: the hot path streams `read_range` chunks, which
+    /// only validate length, so the altered bytes go out whole with the
+    /// `Digest` and `ETag` of the archive they are not.
+    #[tokio::test]
+    async fn a_hosted_archive_altered_after_its_validation_is_never_served_as_an_intact_zip() {
+        let (harness, zip, digest_hex) = the_hosted_fixture().await;
+
+        // The first GET serves the bytes the digest names.
+        let first = the_answer(&harness.router, Method::GET, THE_DOWNLOAD, None).await;
+        assert_eq!(first.status(), StatusCode::OK, "the intact archive serves");
+        let served = axum::body::to_bytes(first.into_body(), 1024 * 1024)
+            .await
+            .expect("the intact body");
+        assert_eq!(served.as_ref(), zip.as_slice(), "the bytes are the archive");
+
+        // The store object is altered after the validation, preserving its
+        // length: the corruption a length-only range read cannot see.
+        let digest = ContentDigest::sha256(digest_hex.clone());
+        let blob_path = harness.store.the_path_of(&digest);
+        let mut stored = std::fs::read(&blob_path).expect("the published blob");
+        assert_eq!(stored, zip, "the blob holds the published archive");
+        let mid = stored.len() / 2;
+        stored[mid] ^= 0xff;
+        std::fs::write(&blob_path, &stored).expect("the tamper");
+
+        // A later GET must not deliver the altered object as the archive.
+        let second = the_answer(&harness.router, Method::GET, THE_DOWNLOAD, None).await;
+        assert!(
+            !second.status().is_success(),
+            "HSP-400 AC#1: the altered archive was delivered as an intact \
+             ZIP ({}, with the Digest of bytes it is not)",
+            second.status()
+        );
+
+        // The HEAD keeps its contract: existence and length, without
+        // decompressing a ZIP it did not read.
+        let head = the_answer(&harness.router, Method::HEAD, THE_DOWNLOAD, None).await;
+        assert_eq!(
+            head.status(),
+            StatusCode::OK,
+            "the HEAD keeps its existence and length contract"
+        );
+        let head_body = axum::body::to_bytes(head.into_body(), 64)
+            .await
+            .expect("the head body");
+        assert!(
+            head_body.is_empty(),
+            "the HEAD carries no bytes to verify"
+        );
     }
 }
