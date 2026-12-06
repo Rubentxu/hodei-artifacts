@@ -47,6 +47,7 @@ Propiedad de los ficheros (HSP-293):
     solo si el fichero es `.rs`.
 """
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -54,6 +55,67 @@ import subprocess
 import sys
 
 SCHEMA = "hodei.test-affected/v1"
+RECEIPT_SCHEMA = "hodei.execution-receipt/v2"
+
+# Directories a SELECTION cause binds its guarantees to, beyond the exact
+# changed files: a cause that selected guarantees this run makes every
+# receipt of the run answer for that input class (HSP-398 review: the
+# planner's selection causes are relevant inputs — e.g. a Cedar policy the
+# guarantee reads at runtime never moves the compiled artifact bytes, so
+# without this overlay a policy change would not invalidate anything).
+SELECTION_OVERLAY_DIRS = {
+    "policy": ["config"],
+    "config": ["config"],
+    "openapi": ["docs/openapi"],
+    "frontend": ["frontend"],
+    "chart": ["charts"],
+    "deploy": ["deploy/garage"],
+}
+
+
+def _selection_overlay_paths(plan, root):
+    """The input paths every receipt of this plan must answer for.
+
+    Built from the plan's own causes, ONLY the ones that select guarantees
+    through inputs the per-gate binding cannot see: `code` is already bound
+    per gate (package sources + artifact) and putting its files in the
+    overlay would make any edit a global tripwire; `docs` selects no
+    guarantee at all. Unclassified files (fail-closed escalation) enter
+    verbatim: what could be anything must invalidate everything this run
+    selected.
+    """
+    skip = {"code", "docs"}
+    rels = []
+    for cause in plan.get("causes", []):
+        name = cause.get("cause")
+        if name in skip:
+            continue
+        rels.extend(cause.get("files") or [])
+        rels.extend(SELECTION_OVERLAY_DIRS.get(name, []))
+        if name == "scripts":
+            scripts_dir = os.path.join(root, "scripts")
+            if os.path.isdir(scripts_dir):
+                rels.extend(
+                    os.path.join("scripts", n)
+                    for n in sorted(os.listdir(scripts_dir))
+                    if n.endswith(".py")
+                )
+        elif name == "pipeline":
+            rels.append("pipeline.kts")
+        elif name == "deploy":
+            rels.append("Containerfile")
+            rels.append("compose.env.example")
+            if os.path.isdir(root):
+                rels.extend(
+                    n
+                    for n in sorted(os.listdir(root))
+                    if n.startswith("compose") and n.endswith((".yaml", ".yml"))
+                )
+    return rels
+
+# Paths never hashed as gate inputs: build output, vendored dependencies and
+# VCS metadata are not inputs of any guarantee this planner declares.
+HASH_SKIP_DIRECTORIES = frozenset({"target", "node_modules", "dist", ".git"})
 
 # The policy engine: packages depending on it evaluate Cedar policies.
 POLICY_ENGINE = "cedar-policy"
@@ -715,7 +777,13 @@ def _build_compile_plan(gates):
     if not covered_gates:
         return []
 
-    args = ["cargo", "test", "--no-run"]
+    # --message-format=json: the compile log then carries one
+    # `compiler-artifact` message per built unit -- including FRESH units
+    # -- with the executable path. The executor turns those into the
+    # artifact manifest that binds every execution receipt to the compiled
+    # SHA (HSP-398 F15): a receipt is only reusable while the artifact it
+    # was recorded against is byte-identical to the current build.
+    args = ["cargo", "test", "--no-run", "--message-format=json"]
     for pkg in sorted(packages):
         args.extend(["-p", pkg])
     for pkg, target in sorted(set(narrow_targets)):
@@ -853,6 +921,16 @@ def build_plan(args, files):
                 "package": package,
                 "command": command,
                 "reason": reason,
+                # HSP-398 F14: everything this planner selects because
+                # something relevant changed is a MANDATORY guarantee. A
+                # mandatory guarantee without an executed result forces
+                # NOT_RUN of the report and a non-zero exit; a legitimate
+                # skip is only ever an omission declared optional (the
+                # declared-skips machinery of the executor validates each
+                # omission against the declaration the toolchain itself
+                # produces). The field is the declaration point of the
+                # plan: an external plan may declare `mandatory: false`.
+                "mandatory": True,
                 "compile_group": "default-profile" if command.startswith("cargo test ") else None,
                 **isolation,
             }
@@ -1123,6 +1201,780 @@ def build_plan(args, files):
     }
 
 
+# ───────────────── los recibos de ejecucion (HSP-398 F15) ─────────────────
+#
+# Un recibo acredita una garantia ya pagada: un gate que ejecuto y pasó con
+# UNAS ENTRADAS CONCRETAS. Su identidad sigue el espiritu de FIX-04
+# (que/quièn/con que entradas del manifiesto de conformidad de
+# scripts/package-oci.sh): la identidad del recibo es SOLO el contenido de
+# sus entradas relevantes -- el comando garantizado, las fuentes que cubre,
+# y el artefacto compilado (el SHA de los binarios de test). La identidad del
+# corredor (agente, sesion, tarea, run, host, fecha) queda grabada como
+# procedencia y JAMAS entra en la identidad: una garantia acreditada no se
+# re-ejecuta porque cambie quien pregunta, solo porque cambie lo que la
+# garantia cubre.
+
+
+def _hash_file(path):
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    return digest.hexdigest()
+
+
+def _iter_input_files(root, rel_path):
+    """Yield repo-relative file paths for one input entry (file or directory)."""
+    absolute = os.path.join(root, rel_path)
+    if os.path.isfile(absolute):
+        yield rel_path
+        return
+    if not os.path.isdir(absolute):
+        return
+    for dirpath, dirnames, filenames in os.walk(absolute):
+        dirnames[:] = sorted(d for d in dirnames if d not in HASH_SKIP_DIRECTORIES)
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            rel = os.path.relpath(full, root)
+            if os.path.isfile(full):
+                yield rel
+
+
+def _hash_inputs(root, rel_paths):
+    """SHA256 over the sorted (path, file-sha256) of every input file."""
+    digest = hashlib.sha256()
+    seen = set()
+    files = []
+    for rel in rel_paths:
+        for found in _iter_input_files(root, rel):
+            if found not in seen:
+                seen.add(found)
+                files.append(found)
+    for rel in sorted(files):
+        file_digest = _hash_file(os.path.join(root, rel))
+        digest.update(rel.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update((file_digest or "absent").encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _toolchain_input_paths(root):
+    """Present toolchain/lint configuration files: they shape every cargo gate."""
+    return [
+        name
+        for name in sorted(GLOBAL_TOOLCHAIN_FILES)
+        if os.path.exists(os.path.join(root, name))
+    ]
+
+
+def _package_code_inputs(package, root):
+    """The code inputs of one workspace package (code dirs + manifest + build.rs)."""
+    rels = []
+    manifest_rel = os.path.relpath(package.manifest_path, root)
+    rels.append(manifest_rel)
+    build_rs = os.path.join(package.directory, "build.rs")
+    if os.path.exists(build_rs):
+        rels.append(os.path.relpath(build_rs, root))
+    for directory in sorted(package.code_directories):
+        rels.append(os.path.relpath(directory, root))
+    return rels
+
+
+def _dependency_closure(package_name, by_name):
+    """The workspace-internal dependency closure of one package (itself included)."""
+    seen = set()
+    frontier = [package_name]
+    while frontier:
+        current = frontier.pop()
+        if current in seen:
+            continue
+        seen.add(current)
+        package = by_name.get(current)
+        if package is not None:
+            frontier.extend(sorted(package.depends_on))
+    return sorted(seen)
+
+
+def _load_artifact_manifest(path):
+    """Parse the compiled-artifact manifest written by the executor.
+
+    Rows are group, package, target, executable, sha256. Returns
+    {group: {package: [(target, executable, sha256), ...]}}.
+    """
+    manifest = {}
+    if not path or not os.path.exists(path):
+        return manifest
+    with open(path, encoding="utf-8") as handle:
+        for line in handle:
+            parts = line.rstrip("\n").split("\t")
+            if len(parts) < 5:
+                continue
+            group, package, target, executable, sha = parts[:5]
+            manifest.setdefault(group, {}).setdefault(package, []).append(
+                (target, executable, sha)
+            )
+    return manifest
+
+
+def _artifact_digest_for_gate(gate, manifest):
+    """SHA256 over the compiled test artifacts of the gate's package."""
+    compile_group = gate.get("compile_group")
+    package = gate.get("package")
+    if not compile_group or not package:
+        return "-"
+    rows = manifest.get(compile_group, {}).get(package, [])
+    if not rows:
+        return "-"
+    digest = hashlib.sha256()
+    for target, executable, sha in sorted(rows):
+        digest.update(target.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(executable.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(sha.encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def _gate_input_paths(gate, root, by_name):
+    """The per-gate relevant inputs: what changed invalidates its receipt.
+
+    This mapping covers the gate's OWN inputs (its package code, toolchain,
+    artifact, or the kind-specific paths). The planner's SELECTION causes —
+    policy, config, frontend, scripts, unclassified, and the rest — are
+    covered by the run-wide overlay (_selection_overlay_paths), which every
+    receipt hash includes: those inputs select guarantees but may be read
+    at runtime without ever moving the compiled artifact bytes.
+    """
+    kind = gate.get("kind")
+    gate_name = gate.get("gate", "")
+    package_name = gate.get("package")
+    command = gate.get("command", "")
+    is_cargo_test = command.startswith("cargo test")
+    rels = []
+
+    if is_cargo_test or kind in ("test", "ci_suites"):
+        package = by_name.get(package_name)
+        if package is not None:
+            rels.extend(_package_code_inputs(package, root))
+        rels.append("Cargo.lock")
+        rels.extend(_toolchain_input_paths(root))
+        if gate_name == CI_SUITES_GATE:
+            rels.append("pipeline.kts")
+        return rels
+    if kind == "fmt":
+        package = by_name.get(package_name)
+        if package is not None:
+            rels.extend(_package_code_inputs(package, root))
+        rels.extend(_toolchain_input_paths(root))
+        return rels
+    if kind == "clippy":
+        # Fail-closed conservatively: a dependency change can alter what the
+        # lint engine sees (trait resolution, macro expansion), so a clippy
+        # receipt binds to the code of its whole workspace dependency
+        # closure. It may invalidate more than strictly needed, never less.
+        for name in _dependency_closure(package_name, by_name):
+            package = by_name.get(name)
+            if package is not None:
+                rels.extend(_package_code_inputs(package, root))
+        rels.append("Cargo.lock")
+        rels.extend(_toolchain_input_paths(root))
+        return rels
+    if gate_name == OPENAPI_GATE or kind == "openapi":
+        rels.extend(["docs/openapi", "scripts/check-openapi.sh"])
+        return rels
+    if kind == "scripts" or gate_name == SCRIPTS_GATE:
+        scripts_dir = os.path.join(root, "scripts")
+        if os.path.isdir(scripts_dir):
+            rels.extend(
+                os.path.join("scripts", name)
+                for name in sorted(os.listdir(scripts_dir))
+                if name.endswith(".py")
+            )
+        return rels
+    if kind == "frontend" or gate_name == FRONTEND_GATE:
+        rels.append("frontend")
+        return rels
+    if kind == "compose" or gate_name == COMPOSE_GATE:
+        scripts_dir = os.path.join(root, "scripts")
+        if os.path.isdir(scripts_dir):
+            rels.extend(
+                os.path.join("scripts", name)
+                for name in sorted(os.listdir(scripts_dir))
+                if name.startswith("compose-smoke")
+            )
+        deploy_dir = os.path.join(root, "deploy", "garage")
+        if os.path.isdir(deploy_dir):
+            rels.append(os.path.join("deploy", "garage"))
+        rels.append("Containerfile")
+        rels.append("compose.env.example")
+        for name in sorted(os.listdir(root)):
+            if name.startswith("compose") and name.endswith((".yaml", ".yml")):
+                rels.append(name)
+        return rels
+    if kind == "helm" or gate_name == HELM_GATE:
+        rels.extend(["charts", "scripts/test-helm-chart.sh", "scripts/garage-admin-double.py"])
+        return rels
+    # Unknown kind: fail closed on the package code, or on nothing safer.
+    package = by_name.get(package_name)
+    if package is not None:
+        rels.extend(_package_code_inputs(package, root))
+    return rels
+
+
+def safe_receipt_name(gate_name):
+    return gate_name.replace(":", "_").replace("/", "_")
+
+
+def compute_receipt_id(gate, root, by_name, manifest, overlay_paths=None):
+    """The identity of the receipt: only WHAT the guarantee covers, never WHO.
+
+    WHAT includes the planner's selection causes: every input whose change
+    makes guarantees selected this run is an input of every receipt of the
+    run (see _selection_overlay_paths) — a runtime-read policy or config
+    never moves the artifact bytes, and only its content can invalidate.
+    """
+    inputs = _gate_input_paths(gate, root, by_name)
+    overlay_paths = overlay_paths if overlay_paths is not None else []
+    payload = {
+        "schema": RECEIPT_SCHEMA,
+        "gate": gate.get("gate"),
+        "kind": gate.get("kind"),
+        "command": gate.get("command"),
+        "inputs": {
+            "sources": _hash_inputs(root, inputs),
+            "artifact": _artifact_digest_for_gate(gate, manifest),
+            "selection_overlay": _hash_inputs(root, overlay_paths),
+        },
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _metadata_cache_path(args):
+    return getattr(args, "metadata_cache", "") or ""
+
+
+def _load_metadata_cached(args, root):
+    """cargo metadata once per run, shared by receipts and omission checks."""
+    cache = _metadata_cache_path(args)
+    if cache and os.path.exists(cache):
+        with open(cache, encoding="utf-8") as handle:
+            return json.load(handle)
+    metadata = load_metadata(root)
+    if cache:
+        os.makedirs(os.path.dirname(cache), exist_ok=True)
+        with open(cache, "w", encoding="utf-8") as handle:
+            json.dump(metadata, handle)
+    return metadata
+
+
+def cmd_receipts_check(args):
+    """Decide, per gate, whether a stored receipt covers the current inputs.
+
+    Output TSV: gate, decision (reuse|miss|unvalidated|unavailable),
+    receipt_id, receipt_log, reason. `unvalidated` means the gate is a
+    cargo test gate whose compile group did not produce an artifact
+    manifest this run: freshness cannot be proven, so the receipt may not
+    be credited (fail closed).
+    """
+    with open(args.plan, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    root = os.path.abspath(args.root)
+    manifest = _load_artifact_manifest(args.manifest)
+    overlay_paths = _selection_overlay_paths(plan, root)
+    by_name = {}
+    metadata_ok = True
+    try:
+        metadata = _load_metadata_cached(args, root)
+        by_name = build_packages(metadata)
+        by_name = {package.name: package for package in by_name}
+    except Exception:
+        # Any metadata failure leaves the inputs uncomputable: fail soft
+        # here (decisions "unavailable", the run re-executes) because the
+        # receipt store is evidence, never a gate.
+        metadata_ok = False
+
+    store_dir = os.path.abspath(args.store_dir)
+    rows = []
+    for gate in plan["gates"]:
+        gate_name = gate["gate"]
+        decision = "miss"
+        receipt_id = "-"
+        receipt_log = "-"
+        reason = ""
+        receipt_path = os.path.join(store_dir, f"{safe_receipt_name(gate_name)}.receipt.json")
+        stored = None
+        if os.path.exists(receipt_path):
+            try:
+                with open(receipt_path, encoding="utf-8") as handle:
+                    stored = json.load(handle)
+            except (OSError, json.JSONDecodeError):
+                stored = None
+        if not metadata_ok:
+            decision = "unavailable"
+            reason = "sin metadatos del workspace no se pueden computar las entradas"
+        else:
+            receipt_id = compute_receipt_id(gate, root, by_name, manifest, overlay_paths)
+            if stored is None:
+                decision = "miss"
+                reason = "no hay recibo previo"
+            elif stored.get("receipt_id") != receipt_id:
+                decision = "miss"
+                reason = "las entradas cambiaron: el recibo previo no cubre este estado"
+            elif stored.get("status") != "PASS":
+                decision = "miss"
+                reason = "el recibo previo no acredita PASS"
+            else:
+                is_cargo_test = (gate.get("command") or "").startswith("cargo test")
+                if is_cargo_test:
+                    compiled_here = manifest.get(gate.get("compile_group") or "", {})
+                    if package_gate_has_no_artifacts(gate, compiled_here):
+                        # Fail closed, including gates with NO compile
+                        # group at all: without a manifest of artifacts
+                        # produced THIS run there is no provable artifact
+                        # freshness, so the receipt is never credited.
+                        decision = "unvalidated"
+                        receipt_id = stored.get("receipt_id", receipt_id)
+                        reason = (
+                            "su grupo de compilacion no produjo manifiesto de artefactos "
+                            "en esta corrida: no se puede probar la frescura del artefacto"
+                        )
+                    else:
+                        decision = "reuse"
+                        reason = "recibo valido: mismas entradas y mismo artefacto compilado"
+                else:
+                    decision = "reuse"
+                    reason = "recibo valido: mismas entradas"
+            if stored is not None:
+                receipt_log = str(stored.get("log") or "-")
+                if receipt_id == "-":
+                    receipt_id = str(stored.get("receipt_id") or "-")
+        rows.append("\t".join([gate_name, decision, receipt_id, receipt_log, reason]))
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(row + "\n")
+    for row in rows:
+        print(row)
+
+
+def package_gate_has_no_artifacts(gate, compiled_here):
+    """True when the manifest holds no artifact rows for the gate's package."""
+    package = gate.get("package")
+    rows = compiled_here.get(package or "", [])
+    return not rows
+
+
+def cmd_receipts_record(args):
+    """Record receipts for the guarantees this run executed and passed.
+
+    A receipt is written ONLY for an executed PASS. A reused receipt gets
+    its reuse provenance updated (who reused it, never a new identity). A
+    FAIL over an identical receipt_id DELETES the receipt: identical inputs
+    with a different outcome mean the guarantee is not stable, and a stale
+    PASS must never launder that.
+    """
+    with open(args.plan, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    root = os.path.abspath(args.root)
+    manifest = _load_artifact_manifest(args.manifest)
+    overlay_paths = _selection_overlay_paths(plan, root)
+    decisions = {}
+    if args.decisions and os.path.exists(args.decisions):
+        with open(args.decisions, encoding="utf-8") as handle:
+            for line in handle:
+                parts = line.rstrip("\n").split("\t")
+                if len(parts) >= 3:
+                    decisions[parts[0]] = {"decision": parts[1], "receipt_id": parts[2]}
+
+    metadata = _load_metadata_cached(args, root)
+    by_name = {package.name: package for package in build_packages(metadata)}
+
+    store_dir = os.path.abspath(args.store_dir)
+    os.makedirs(store_dir, exist_ok=True)
+
+    results = []
+    if args.results and os.path.exists(args.results):
+        with open(args.results, encoding="utf-8") as handle:
+            for line in handle:
+                line = line.rstrip("\n")
+                if line:
+                    results.append(line.split("\t"))
+
+    gates_by_name = {gate["gate"]: gate for gate in plan["gates"]}
+    recorded = 0
+    reused = 0
+    for row in results:
+        if len(row) < 5:
+            continue
+        gate_name, status, _duration, _exit_code, note = row[:5]
+        gate = gates_by_name.get(gate_name)
+        if gate is None:
+            continue
+        receipt_path = os.path.join(store_dir, f"{safe_receipt_name(gate_name)}.receipt.json")
+        if status == "PASS":
+            # Fail closed, same rule as the check side: a cargo test gate
+            # has a receipt ONLY with an artifact manifest of its compile
+            # group produced this run. A cargo gate with NO compile group
+            # has no artifact binding at all (legacy path), so it never
+            # leaves a receipt either — a weakly-bound credit would
+            # launder freshness.
+            is_cargo_test = (gate.get("command") or "").startswith("cargo test")
+            if is_cargo_test:
+                compile_group = gate.get("compile_group") or ""
+                rows = manifest.get(compile_group, {}).get(gate.get("package") or "", [])
+                if not rows:
+                    print(
+                        f"recibo no registrado para {gate_name}: sin manifiesto de artefactos "
+                        "de su grupo de compilacion en esta corrida",
+                        file=sys.stderr,
+                    )
+                    continue
+            receipt_id = compute_receipt_id(gate, root, by_name, manifest, overlay_paths)
+            log_path = "-"
+            for prefix in ("log: ", "log original: "):
+                if prefix in note:
+                    log_path = note.split(prefix, 1)[1].split(";", 1)[0].strip()
+                    break
+            log_sha = "-"
+            log_copy = os.path.join(store_dir, f"{safe_receipt_name(gate_name)}.receipt.log")
+            if log_path != "-" and os.path.exists(log_path):
+                log_sha = _hash_file(log_path)
+                try:
+                    with open(log_path, "rb") as src, open(log_copy, "wb") as dst:
+                        dst.write(src.read())
+                except OSError:
+                    log_sha = "-"
+            receipt = {
+                "schema": RECEIPT_SCHEMA,
+                "gate": gate_name,
+                "kind": gate.get("kind"),
+                "command": gate.get("command"),
+                "receipt_id": receipt_id,
+                "status": "PASS",
+                "recorded_at": args.run_id,
+                "commit": args.commit,
+                "runner": {
+                    # Provenance only: NEVER part of receipt_id.
+                    "run_id": args.run_id,
+                    "host": os.uname().nodename,
+                },
+                "inputs": {
+                    "sources": None,  # recomputed on check; id is the binding
+                },
+                "log": log_copy if log_sha != "-" else "-",
+                "log_sha256": log_sha,
+            }
+            with open(receipt_path, "w", encoding="utf-8") as handle:
+                json.dump(receipt, handle, indent=2, ensure_ascii=False)
+                handle.write("\n")
+            recorded += 1
+        elif status == "RECEIPT":
+            decision = decisions.get(gate_name, {})
+            stored = None
+            if os.path.exists(receipt_path):
+                try:
+                    with open(receipt_path, encoding="utf-8") as handle:
+                        stored = json.load(handle)
+                except (OSError, json.JSONDecodeError):
+                    stored = None
+            if stored is not None:
+                runner = stored.setdefault("reuse_provenance", [])
+                runner.append({"run_id": args.run_id, "commit": args.commit})
+                stored["reuses"] = int(stored.get("reuses") or 0) + 1
+                with open(receipt_path, "w", encoding="utf-8") as handle:
+                    json.dump(stored, handle, indent=2, ensure_ascii=False)
+                    handle.write("\n")
+                reused += 1
+        elif status == "FAIL":
+            # Identical inputs must not keep a PASS receipt after a FAIL:
+            # delete it so the next run re-executes instead of laundering
+            # an unstable guarantee. The binding id comes from the check's
+            # decisions; when those are missing (check failed or never
+            # ran), the id is recomputed here — and if even that is
+            # impossible, fail closed and invalidate anyway: an unprovable
+            # receipt must never survive a FAIL.
+            if os.path.exists(receipt_path):
+                stored = None
+                try:
+                    with open(receipt_path, encoding="utf-8") as handle:
+                        stored = json.load(handle)
+                except (OSError, json.JSONDecodeError):
+                    stored = None
+                if stored is not None:
+                    expected_id = decisions.get(gate_name, {}).get("receipt_id")
+                    if not expected_id:
+                        try:
+                            expected_id = compute_receipt_id(
+                                gate, root, by_name, manifest, overlay_paths
+                            )
+                        except Exception:
+                            expected_id = None
+                    if expected_id is None or stored.get("receipt_id") == expected_id:
+                        try:
+                            os.remove(receipt_path)
+                        except OSError:
+                            pass
+                        print(
+                            f"recibo invalidado por FAIL con entradas identicas: {gate_name}",
+                            file=sys.stderr,
+                        )
+
+    print(f"recibos: {recorded} registrados, {reused} reutilizados (tienda: {store_dir})")
+
+
+# ───────────── las omisiones declaradas (HSP-398 F14) ─────────────
+#
+# Los skips legitimos son solo los opcionales DECLARADOS. La declaracion no
+# la inventa el corredor: la produce el propio toolchain de la garantia.
+# Son declaraciones validas:
+#   - un test de lib/integration que su BINARIO declara `ignored` en
+#     `--list` (el atributo #[ignore] del codigo),
+#   - un doctest cuya valla ```ignore esta en las fuentes del paquete: el
+#     nombre del doctest en el log lleva "(line N)" y N es la linea exacta
+#     de la valla.
+# Toda otra omission (marcadores NOT_RUN:/SKIP:, tests ignorados que el
+# binario no declara, corridas vacias) es una garantia obligatoria sin
+# resultado ejecutado: NOT_RUN, nunca PASS.
+
+RESULT_LINE_RE = re.compile(
+    r"^test result:\s*(?:ok|FAILED)\.\s*(\d+)\s*passed;\s*(\d+)\s*failed;\s*(\d+)\s*ignored;"
+)
+# Modern cargo appends the #[ignore] reason inline: "test name ... ignored, <reason>".
+IGNORED_TEST_RE = re.compile(r"^\s*test\s+(.*?)\s*\.\.\.\s*ignored(?:,|\s|$)")
+DOCTEST_NAME_RE = re.compile(r"^(.*?\.(?:rs|md))\s+-\s+.*\(line (\d+)\)$")
+SKIP_MARKER_RE = re.compile(r"^\s*(NOT_RUN:|SKIPPED(:|\s|$)|SKIP:)")
+
+
+def parse_test_log(path):
+    """Counts and omission names from a cargo test log."""
+    passed = failed = ignored = markers = 0
+    ignored_names = []
+    marker_lines = []
+    try:
+        with open(path, encoding="utf-8", errors="replace") as handle:
+            for line in handle:
+                line = line.rstrip("\n")
+                result = RESULT_LINE_RE.match(line)
+                if result:
+                    passed += int(result.group(1))
+                    failed += int(result.group(2))
+                    ignored += int(result.group(3))
+                    continue
+                ignored_test = IGNORED_TEST_RE.match(line)
+                if ignored_test:
+                    ignored_names.append(ignored_test.group(1))
+                    continue
+                if SKIP_MARKER_RE.match(line):
+                    markers += 1
+                    marker_lines.append(line.strip())
+    except OSError:
+        return None
+    return {
+        "passed": passed,
+        "failed": failed,
+        "ignored": ignored,
+        "markers": markers,
+        "ignored_names": ignored_names,
+        "marker_lines": marker_lines,
+    }
+
+
+def declared_doctest_ignores(root, package):
+    """(relpath, line) of every ```ignore fence in the package's doc comments.
+
+    cargo names doctests relative to the PACKAGE ("src/lib.rs - x
+    (line N)"), so the declaration key uses the package-relative path; the
+    repo-relative form is accepted too (a root package or another cargo
+    version may name them from the repo root — both forms name the SAME
+    fence, so accepting both can only declare a fence that really exists).
+    """
+    declared = set()
+    if package is None:
+        return declared
+    directories = set(package.code_directories)
+    directories.add(os.path.join(package.directory, "tests"))
+    for directory in sorted(directories):
+        if not os.path.isdir(directory):
+            continue
+        for dirpath, dirnames, filenames in os.walk(directory):
+            dirnames[:] = [d for d in dirnames if d not in HASH_SKIP_DIRECTORIES]
+            for name in sorted(filenames):
+                if not name.endswith(".rs"):
+                    continue
+                full = os.path.join(dirpath, name)
+                rels = {
+                    os.path.relpath(full, package.directory),
+                    os.path.relpath(full, root),
+                }
+                try:
+                    with open(full, encoding="utf-8", errors="replace") as handle:
+                        for lineno, line in enumerate(handle, start=1):
+                            stripped = line.strip()
+                            doc = None
+                            if stripped.startswith("///"):
+                                doc = stripped[3:]
+                            elif stripped.startswith("//!"):
+                                doc = stripped[3:]
+                            if doc is None:
+                                continue
+                            doc = doc.strip()
+                            if not doc.startswith("```"):
+                                continue
+                            attrs = [a.strip() for a in doc[3:].split(",")]
+                            if "ignore" in attrs:
+                                for rel in rels:
+                                    declared.add((rel, lineno))
+                except OSError:
+                    continue
+    return declared
+
+
+def _list_entries(executable, extra_args, problems):
+    """(name, is_ignored) pairs one binary lists; None when it cannot list."""
+    try:
+        completed = subprocess.run(
+            [executable, *extra_args, "--list"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        problems.append(f"{os.path.basename(executable)}: {error}")
+        return None
+    if completed.returncode != 0:
+        problems.append(
+            f"{os.path.basename(executable)}: --list salio con {completed.returncode}"
+        )
+        return None
+    entries = []
+    for line in completed.stdout.splitlines():
+        line = line.rstrip()
+        if line.endswith(": ignored"):
+            entries.append((line[: -len(": ignored")].strip(), True))
+        elif line.endswith(": test"):
+            entries.append((line[: -len(": test")].strip(), False))
+    return entries
+
+
+def declared_lib_ignores(manifest, gate):
+    """Names each compiled test binary of the gate's package declares ignored.
+
+    The declaration is produced by the binary itself: `--ignored --list`
+    lists ONLY the tests whose #[ignore] attribute excludes them from the
+    default selection. Older toolchains mark them ': ignored' in the plain
+    --list instead; both declaration routes are accepted, and nothing else
+    is.
+    """
+    compile_group = gate.get("compile_group")
+    package = gate.get("package")
+    if not compile_group or not package:
+        return None, ["sin grupo de compilacion no hay binarios que declaren omisiones"]
+    rows = manifest.get(compile_group, {}).get(package, [])
+    if not rows:
+        return None, ["sin manifiesto de artefactos no hay binarios que declaren omisiones"]
+    declared = set()
+    problems = []
+    for _target, executable, _sha in sorted(rows):
+        plain = _list_entries(executable, [], problems)
+        if plain is None:
+            continue
+        # Older toolchains mark the ignored ones in the plain listing.
+        declared |= {name for name, is_ignored in plain if is_ignored}
+        # Current toolchains list EVERY test ': test' even under --ignored:
+        # there the LISTING ITSELF is the declaration (it holds only the
+        # tests the #[ignore] attribute excludes), whatever the suffix.
+        ignored_only = _list_entries(executable, ["--ignored"], problems)
+        if ignored_only is None:
+            continue
+        declared |= {name for name, _flag in ignored_only}
+    return declared, problems
+
+
+def cmd_check_omissions(args):
+    """Verdict: are every omission in this log declared optional?
+
+    Exit codes: 0 every omission is declared (or there are none and tests
+    executed); 1 at least one omission is undeclared; 2 the declaration
+    could not be produced (fail closed: the caller must NOT accredited a
+    PASS it cannot justify).
+    """
+    with open(args.plan, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    root = os.path.abspath(args.root)
+    gate = next((g for g in plan["gates"] if g["gate"] == args.gate), None)
+    if gate is None:
+        print(f"VERDICT\tundeclared")
+        print(f"UNDECLARED\tgate {args.gate} no esta en el plan")
+        return 1
+    parsed = parse_test_log(args.log)
+    if parsed is None:
+        print("VERDICT\tundeclared")
+        print("UNDECLARED\tel log no se puede leer")
+        return 2
+    omissions = parsed["ignored"] + parsed["markers"]
+    if omissions == 0:
+        print("VERDICT\tdeclared")
+        print("DECLARED\t0")
+        return 0
+
+    metadata = _load_metadata_cached(args, root)
+    by_name = {package.name: package for package in build_packages(metadata)}
+    manifest = _load_artifact_manifest(args.manifest)
+    declared_lib, problems = declared_lib_ignores(manifest, gate)
+    doctest_ignores = declared_doctest_ignores(root, by_name.get(gate.get("package")))
+
+    undeclared = []
+    declared_count = 0
+    for name in parsed["ignored_names"]:
+        doctest = DOCTEST_NAME_RE.match(name)
+        if doctest and (doctest.group(1), int(doctest.group(2))) in doctest_ignores:
+            declared_count += 1
+            continue
+        if declared_lib is not None and any(
+            # Exact match, or a libtest-truncated prefix that ends on a
+            # MODULE boundary: "foo" must not be declared by "foobar",
+            # only by "foo::bar" (the truncation of "foo::bar_baz").
+            name == d or d.startswith(name + "::")
+            for d in declared_lib
+        ):
+            declared_count += 1
+            continue
+        undeclared.append(name)
+    # Fail closed on the mismatch class: the summary line counts more
+    # omissions than the log names individually. An omission this parser
+    # could not NAME cannot be matched against any declaration, so it is
+    # undeclared, never silently declared.
+    unnamed = parsed["ignored"] - len(parsed["ignored_names"])
+    for _ in range(max(0, unnamed)):
+        undeclared.append("<omision sin nombre en el log>")
+    # A runtime skip marker is a self-declared omission of the guarantee's
+    # own execution; the declared-skips machinery only accepts declarations
+    # produced by the toolchain (#[ignore] attributes / doctest fences), so
+    # markers stay undeclared and fail closed.
+    for line in parsed["marker_lines"]:
+        undeclared.append(line)
+
+    if problems and declared_lib is None:
+        # The declaration could not be produced at all: fail closed.
+        print("VERDICT\tundeclared")
+        print("UNDECLARED\t" + "; ".join(problems))
+        return 2
+    if undeclared:
+        print("VERDICT\tundeclared")
+        print("UNDECLARED\t" + ", ".join(undeclared))
+        return 1
+    print("VERDICT\tdeclared")
+    print(f"DECLARED\t{declared_count}")
+    return 0
+
+
 def cmd_plan(args):
     files = sorted({line.strip() for line in sys.stdin.read().splitlines() if line.strip()})
     plan = build_plan(args, files)
@@ -1305,6 +2157,21 @@ def cmd_report(args):
             note = result["note"]
         total_duration += duration
         entry = dict(gate)
+        # HSP-398 F15: RECEIPT is a reused execution receipt. The gate is
+        # accredited PASS by its receipt (identical inputs, identical
+        # compiled artifact), but the accreditation is explicit and
+        # separate from an execution of THIS run.
+        accreditation = "executed"
+        if status == "RECEIPT":
+            status = "PASS"
+            accreditation = "receipt"
+        elif status != "PASS":
+            accreditation = "none"
+        if not entry.get("mandatory", True) and status == "NOT_RUN":
+            # A legitimate skip: the plan declared this guarantee optional,
+            # so its omission never blocks the report (F14).
+            entry["skip_legitimate"] = True
+        entry["accreditation"] = accreditation
         entry["status"] = status
         entry["duration_ms"] = duration
         entry["exit_code"] = exit_code
@@ -1320,11 +2187,17 @@ def cmd_report(args):
         cp.get("status") == "FAIL" for cp in compile_plan_entries
     ):
         result = "FAIL"
-    elif any(gate["status"] == "NOT_RUN" for gate in gates) or any(
-        cp.get("status") == "NOT_RUN" for cp in compile_plan_entries
+    elif any(
+        gate.get("mandatory", True) and gate["status"] != "PASS" for gate in gates
     ):
-        # Un gate que no se ha ejecutado NO es un gate que ha pasado: un
-        # NOT_RUN nunca cuenta como PASS.
+        # HSP-398 F14: a MANDATORY guarantee without an executed (or
+        # receipt-accredited) result forces NOT_RUN of the whole report,
+        # whatever its reason: never executed, skip-only, cancelled or
+        # undeclared omissions. A legitimate skip is only ever an OPTIONAL
+        # guarantee declared in the plan, and it does not block here.
+        # A compile_plan NOT_RUN does not block by itself: the gates it
+        # covers carry the verdict, and an unaccredited gate is already
+        # NOT_RUN above.
         result = "NOT_RUN"
     elif gates:
         result = "PASS"
@@ -1414,6 +2287,45 @@ def main():
     report.add_argument("--mode", default="run")
     report.add_argument("--limits", default="none")
     report.set_defaults(handler=cmd_report)
+
+    receipts_check = subparsers.add_parser(
+        "receipts-check",
+        help="decide por gate si un recibo cubre las entradas actuales",
+    )
+    receipts_check.add_argument("--plan", required=True)
+    receipts_check.add_argument("--root", required=True)
+    receipts_check.add_argument("--manifest", default="")
+    receipts_check.add_argument("--store-dir", required=True)
+    receipts_check.add_argument("--metadata-cache", default="")
+    receipts_check.add_argument("--out", required=True)
+    receipts_check.set_defaults(handler=cmd_receipts_check)
+
+    receipts_record = subparsers.add_parser(
+        "receipts-record",
+        help="registra recibos de los PASS ejecutados y anota las reutilizaciones",
+    )
+    receipts_record.add_argument("--plan", required=True)
+    receipts_record.add_argument("--root", required=True)
+    receipts_record.add_argument("--results", required=True)
+    receipts_record.add_argument("--decisions", default="")
+    receipts_record.add_argument("--manifest", default="")
+    receipts_record.add_argument("--store-dir", required=True)
+    receipts_record.add_argument("--metadata-cache", default="")
+    receipts_record.add_argument("--run-id", default="")
+    receipts_record.add_argument("--commit", default="")
+    receipts_record.set_defaults(handler=cmd_receipts_record)
+
+    check_omissions = subparsers.add_parser(
+        "check-omissions",
+        help="verifica que toda omission del log esta declarada opcional",
+    )
+    check_omissions.add_argument("--plan", required=True)
+    check_omissions.add_argument("--root", required=True)
+    check_omissions.add_argument("--gate", required=True)
+    check_omissions.add_argument("--log", required=True)
+    check_omissions.add_argument("--manifest", default="")
+    check_omissions.add_argument("--metadata-cache", default="")
+    check_omissions.set_defaults(handler=cmd_check_omissions)
 
     args = parser.parse_args()
     code = args.handler(args)

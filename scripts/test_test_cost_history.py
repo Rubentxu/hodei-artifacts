@@ -603,10 +603,11 @@ def _run_script(root, bin_dir):
 
 FAKE_CARGO_OK = """\
 case "$1 $*" in
+  metadata*) echo '{"packages": [], "workspace_members": []}' ;;
   *--no-run*) sleep 0.2 ;;
   "check "*) sleep 0.1 ;;
   *) python3 -c "x = bytearray(40 * 1024 * 1024); import time; time.sleep(0.3)"
-     echo 'test result: ok. 3 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out' ;;
+     echo 'test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out' ;;
 esac
 """
 
@@ -634,7 +635,10 @@ class RealScriptTests(unittest.TestCase):
             # The history run holds the same three phases and the real test counts.
             run = json.loads(next((root / "target" / "reports" / "runs").glob("*.json")).read_text(encoding="utf-8"))
             self.assertEqual([p["name"] for p in run["phases"]], ["compile", "link", "execution"])
-            self.assertEqual(run["test_counts"], {"PASSED": 3, "FAILED": 0, "NOT_RUN": 1})
+            # HSP-398 F14: the fixture log now declares only EXECUTED
+            # guarantees (0 ignored) — an ignored count without a
+            # toolchain declaration is no longer an accreditable PASS.
+            self.assertEqual(run["test_counts"], {"PASSED": 3, "FAILED": 0, "NOT_RUN": 0})
             self.assertEqual(run["gate_counts"]["PASSED"], 1)
             self.assertEqual(run["total_duration_ms"], sum(p["duration_ms"] for p in run["phases"]))
 

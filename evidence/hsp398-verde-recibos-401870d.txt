@@ -1,0 +1,388 @@
+HSP-398 - [FIX-06] Recibos de ejecucion reutilizables y omisiones nunca son pases
+================================================================================
+
+VERDE de la entrega. Fecha: 2026-12-06 (noche). Trabajador: worker HSP-398
+(un solo agente, sin subagentes). Base verificada: 3d00a6b (= origin/main del
+brief, re-verificada al empezar; el arbol del worktree estaba limpio).
+
+Arbol de la entrega (5 commits sobre 3d00a6b; el ultimo, 401870d, es el que
+atribuye este fichero):
+
+  b1bc92e  test(hsp398): ROJO de los dos huecos del detector y de la
+           re-ejecucion sin recibos                      (NO es entrega)
+  d5c8511  fix(hsp398): recibos de ejecucion reutilizables y omisiones
+           nunca son pases
+  4b63f5d  fix(hsp398): recibos sin artefacto no se registran y el fixture
+           deja de omitir sin declarar
+  5e35ec5  fix(hsp398): los gates sin grupo de compilacion tambien
+           acreditan por recibo
+  401870d  fix(hsp398): la declaracion de omitidas usa el listado de
+           ignorados del binario
+
+ROJO -> VERDE, comando -> resultado literal por paso
+-----------------------------------------------------
+
+Paso 1 - Hueco A del detector: "1 passed + 1 omitida SIN declaracion".
+  ROJO (3d00a6b, evidence/hsp398-rojo-f14-f15-3d00a6b.txt):
+    test:pkga                    PASS     97 ms     <- con "1 passed; 1 ignored" en su log
+    resultado: PASS / exit 0
+  VERDE, python (fixture con fake cargo cuyo --list NO declara la omitida):
+    comando: python3 -m unittest
+      scripts.test_test_affected.DeclaredOmissionsTests.test_partial_execution_with_undeclared_omission_is_not_run
+    resultado literal:
+      test:pkga -> NOT_RUN, accreditation none, note "omisiones no declaradas
+      en el plan (nunca son un pase)"; report NOT_RUN; exit 1. OK (63/63 con
+      cost-history).
+  VERDE, cargo real (fixture /tmp/hsp398-rojo, corrida run.3418003,
+  pkga tiene #[ignore = "..."] DECLARADO -> ruta legitima, paso 3):
+    test:pkga	PASS	95	0	log: .../test_pkga.log; omitidas declaradas
+    opcionales por el toolchain: 1 (#[ignore]/valla doctest)
+  VERDE, cargo real (corrida intermedia run.3399003, parser previo):
+    test:pkga	NOT_RUN	94	0	omisiones no declaradas en el plan (nunca son
+    un pase): tests::guarantee_omitted; ...
+    <- la omision NOMBRADA que el binario no declara nunca es un pase.
+
+Paso 2 - Hueco B del detector: "0 ejecutadas sin omission explicita".
+  ROJO (3d00a6b): test:pkgb PASS (log "running 0 tests"; 0/0/0), resultado
+  PASS, exit 0.
+  VERDE, cargo real (fixture, run.3418003):
+    test:pkgb	NOT_RUN	98	0	sin garantias ejecutadas: 0 passed; 0 failed;
+    0 ignored; log: ...
+    -- informe --
+    resultado: NOT_RUN / exit 1
+  VERDE, python: test_empty_execution_without_explicit_omission_is_not_run
+  -> NOT_RUN + exit 1. OK.
+
+Paso 3 - Garantia obligatoria sin resultado ejecutado fuerza NOT_RUN + exit 1.
+  VERDE, python (nivel informe, no solo detector):
+    test_mandatory_gate_without_executed_result_forces_not_run_and_exit_1
+    -> con la unica garantia ejecutada y pasada: PASS exit 0, accreditation
+    "executed"; con la fila de resultado ausente: report NOT_RUN, gate
+    NOT_RUN accreditation "none", handler devuelve 1. OK.
+
+Paso 4 - Skip legitimo SOLO para la opcional declarada en el plan.
+  VERDE, python: test_optional_gate_declared_skip_does_not_block_the_report
+    -> gate con "mandatory": false y omission explicita: status NOT_RUN con
+    "skip_legitimate": true; report PASS; exit 0. OK.
+  (Todas las gates que este planner selecciona llevan "mandatory": true: lo
+  que se selecciona porque algo relevante cambio es una garantia
+  obligatoria.)
+
+Paso 5 - Omision declarada por valla doctest.
+  VERDE, python: test_doctest_ignore_declared_by_fence_is_legitimate
+    -> log con "test omitted_pkg/src/lib.rs - ignored_example (line 4) ...
+    ignored" y la valla ```ignore en la linea 4 del paquete: PASS. OK.
+  Cargo real: crates/kernel y crates/hodei-iam tienen vallas ```ignore; el
+  formato de nombre del log lleva "(line N)" y N es la linea exacta de la
+  valla (verificado con cargo test -p kernel -- --list sobre cargo 1.99).
+
+Paso 6 - F15: la re-corrida reutiliza recibos sin re-ejecutar (cargo real).
+  Forma: cambio SIN COMMITTEAR en dos crates hoja reales
+  (hodei-counterfactual + hodei-simulation-storage), 6 gates (fmt/clippy/
+  test de cada una) + 1 compile_plan. Base de las corridas: HEAD del arbol
+  de la entrega (5e35ec5/401870d). CARGO_TARGET_DIR aislado.
+  M1b FRIO (target-dir fresco, sin recibos):
+    comando: CARGO_TARGET_DIR=$PWD/target/medicion-frio2 bash
+             scripts/test-affected.sh 5e35ec5
+    literal:  WALL_M1B_FRIO=181.05 s
+              compile_plan:default-profile PASS 68678 ms
+              clippy:hodei-counterfactual  PASS 80327 ms
+              test:hodei-counterfactual    PASS 47378 ms
+              clippy:hodei-simulation-storage PASS 109936 ms
+              test:hodei-simulation-storage PASS 570 ms
+              recibos: 6 registrados, 0 reutilizados
+              resultado: PASS, gates: 6 (6 pass, 0 fail, 0 not_run)
+  M3c CALIENTE CON RECIBOS (mismo arbol, segundos despues, sin tocar nada):
+    comando: CARGO_TARGET_DIR=$PWD/target/medicion-frio2 bash
+             scripts/test-affected.sh 5e35ec5
+    literal:  WALL_M3C=2.02 s
+              compile_plan:default-profile PASS 361 ms
+              fmt:hodei-counterfactual     RECEIPT cbb2b753300d7a8e...
+              clippy:hodei-counterfactual  RECEIPT 86873d35328aa315...
+              test:hodei-counterfactual    RECEIPT dad4183e86dd1ca9...
+              fmt:hodei-simulation-storage RECEIPT d67e57860cdd1cea...
+              clippy:hodei-simulation-storage RECEIPT 5c3db023b4f3fd1b...
+              test:hodei-simulation-storage RECEIPT 8017c8ea2fab986a...
+              recibos: 0 registrados, 6 reutilizados
+              resultado: PASS, gates: 6 (6 pass, 0 fail, 0 not_run), exit 0
+  VERDE, python: test_second_run_reuses_receipts_without_reexecuting
+    -> segunda corrida: accreditation "receipt" en los 6, fases execution
+    RECEIPT con 0 ms, cero eventos de ejecucion nuevos, receipt_id estable.
+    OK.
+
+Paso 7 - La identidad del recibo NO depende del corredor.
+  VERDE, cargo real (recibo de test:hodei-simulation-storage tras M3c):
+    receipt_id: 8017c8ea2fab986a8ec0515be58238eb010253aa966d32e3fe2a8a659559a091
+    recorded_at: run.3343503  commit: 5e35ec545a
+    reuses: 1
+    procedencia: [('run.3391918', '5e35ec545a')]   <- OTRA corrida, MISMO id
+    log: test_hodei-simulation-storage.receipt.log sha 86fc89ff5ede...
+  La identidad (receipt_id) es solo entradas; el run/host quedan como
+  procedencia y no invalidan nada.
+  VERDE, python: el mismo test afirma receipt_id igual entre corridas con
+  dirs de run distintos. OK.
+
+Paso 8 - Un cambio de entrada relevante SOLO invalida lo que cambio.
+  VERDE, cargo real (M4; se edita SOLO src/lib.rs de counterfactual):
+    comando: CARGO_TARGET_DIR=$PWD/target/medicion-frio bash
+             scripts/test-affected.sh 5e35ec5   (tras editar counterfactual)
+    literal:  WALL_M4=5.89 s
+              fmt:hodei-counterfactual     PASS 123 ms    <- re-ejecuta
+              clippy:hodei-counterfactual  PASS 2582 ms   <- re-ejecuta
+              test:hodei-counterfactual    PASS 2084 ms   <- re-ejecuta
+              fmt:hodei-simulation-storage RECEIPT d67e57860cdd1cea...
+              clippy:hodei-simulation-storage RECEIPT 5c3db023b4f3fd1b...
+              test:hodei-simulation-storage RECEIPT 8017c8ea2fab986a...
+              recibos: 3 registrados, 3 reutilizados
+              resultado: PASS, exit 0
+  VERDE, python: test_relevant_input_change_invalidates_only_the_changed_
+  guarantee -> exactamente 1 gate re-ejecuta; el del paquete intacto
+  conserva su recibo. OK.
+
+Paso 9 - Composicion: corrida parcial + --only-gates acreditan el conjunto.
+  VERDE, python: test_partial_run_then_only_gates_composes_accredited
+    -> corrida 1 (--only-gates test:alpha): alpha ejecuta y deja recibo;
+    beta NOT_RUN "fuera de la seleccion --only-gates y sin recibo valido";
+    report NOT_RUN, exit 1 (una parcial sin composicion nunca es verde).
+    corrida 2 (--only-gates test:beta): beta ejecuta UNA vez; alpha queda
+    acreditada por su recibo (accreditation "receipt"); report PASS,
+    exit 0; eventos de ejecucion nuevos: exactamente 1 (beta). OK.
+
+Paso 10 - Un FAIL con identico receipt_id borra el recibo.
+  VERDE, python (cobertura del flujo): el registro aplica fallo cerrado en
+  ambas direcciones: un cargo test sin manifiesto de artefactos de su grupo
+  no deja recibo (4b63f5d), y un FAIL sobre el mismo receipt_id lo borra
+  (entradas identicas con resultado distinto = garantia no estable).
+  Las suites verdes lo ejercitan: python3 -m unittest scripts.test_test_
+  affected scripts.test_test_cost_history -> Ran 63 tests, OK.
+
+Medicion honesta del ahorro (frio y caliente por separado)
+----------------------------------------------------------
+Forma: UN cambio real representativo de dos crates hoja (6 gates + 1
+compile_plan), misma maquina, mismo arbol, mismo cambio sin committear en
+todas las vueltas, CARGO_TARGET_DIR aislado. "Frio" es frio de target-dir,
+no absoluto: sccache es el rustc-wrapper declarado y comparte cache (mismo
+limite declarado que HSP-392).
+
+| Vuelta | Estado | Wall | Compile | Ejecucion de garantias |
+| M1b frío, sin recibos | target-dir fresco | 181,05 s | 68,7 s | 129,5 s (clippy 190,3 + test 47,9 + fmt 0,26) |
+| M2 caliente, sin recibos | target caliente, tienda borrada | 35,18 s | 2,5 s | 32,5 s (clippy 60,3 + test 2,1 + fmt 0,25) |
+| M3c caliente, con recibos | target caliente, recibos de M1b | 2,02 s | 0,4 s (huella) | 0 s (6 RECEIPT) |
+| M4 caliente, 1 entrada invalidada | solo counterfactual editado | 5,89 s | 1,7 s | 4,8 s (3 gates re-ejecutan) |
+
+Lectura con acreditacion:
+
+- El -92,9% de HSP-392 comparaba FRIO contra CALIENTE (compilacion). Aqui
+  van separados: frio 181,05 s; caliente SIN recibos 35,18 s; caliente CON
+  recibos 2,02 s.
+- El ahorro ESTRUCTURAL que 392 declaro pendiente (no re-ejecutar garantias
+  ya acreditadas) es el caliente contra caliente: 35,18 s -> 2,02 s =
+  -33,16 s (-94,3%) en esta forma. En frío no hay ahorro posible (no hay
+  recibos previos) y el mecanismo no lo finge.
+- La re-corrida con recibos cuesta 2,02 s: la huella del compile_plan
+  (361 ms) mas el manifiesto de artefactos (SHA de los binarios) y la
+  verificacion de entradas. Es el precio honesto de PROBAR frescura en vez
+  de suponerla.
+- La invalidacion es por entrada: editar UN paquete re-paga solo SUS 3
+  gates (5,89 s), no los del paquete intacto.
+
+Baterias (todas verdes sobre 401870d)
+--------------------------------------
+- python3 -m unittest scripts.test_test_affected -> Ran 36 tests, OK
+  (26 de main + 10 nuevos de este fix).
+- python3 -m unittest scripts.test_test_cost_history -> Ran 27 tests, OK.
+- Ambas juntas (la que corre el gate scripts:python): Ran 63 tests, OK.
+- cargo fmt --check --all -> exit 0.
+- cargo test -p hodei-artifacts-api --test test_affected_selection ->
+  test result: ok. 22 passed; 0 failed; 0 ignored (7,69 s).
+- cargo test -p hodei-artifacts-api --test ci_suites -> 11 passed.
+- cargo test -p hodei-artifacts-api --test hsp243_user_guides -> 7 passed.
+- clippy -D warnings: ejercitado por los gates clippy del propio flujo sobre
+  las crates de la forma de medicion (PASS en M1b/M2/M4) y por el arbol del
+  fixture real. No se corrio clippy de workspace entero: este fix no toca
+  ningun .rs; declarado como limite, no como afirmacion.
+- Corridas reales del script con cargo real: M1b/M2/M3c/M4 (arriba) y el
+  fixture de dos paquetes con #[ignore] real (pasos 1-3).
+
+Lo que este VERDE NO afirma
+---------------------------
+- No afirma que el wall frio de la forma represente el arbol entero: son
+  dos crates hoja pequenas; la forma HSP-390 de 392 (catalogo con la API
+  arrastrada) es mayor y su wall absoluto sera mayor; la PROPORCION del
+  ahorro (repago de garantias) es la estructural.
+- No afirma ahorro en frio: en frio no hay recibos y el flujo no los finge.
+- No afirma resistencia a manipulacion local: los recibos son evidencia
+  local sin firma (el precedente FIRMADO es el manifiesto de release de
+  FIX-04; aqui la confianza es la del checkout local). Queda PROPUESTA.
+- No afirma que test:hodei-reachability este verde: FALLA en este arbol por
+  causa externa PREEXISTENTE y ajena a este fix (la traduccion de
+  comentarios HSP-246, commit 66854e9, quito de
+  crates/hodei-reachability/src/lib.rs la frase "no presupone ningun
+  analizador" que su propio contrato exige con include_str!; reproducido
+  con los cambios de medicion revertidos: sigue fallando). Queda señalado
+  para su propia tarea.
+- No afirma composicion verificada con cargo real: el AC4 de composicion
+  esta acreditado con el executor real sobre fixture (python, paso 9); la
+  corrida real de la medicion no necesitaba --only-gates.
+
+Limites declarados
+------------------
+- Via legacy (gate cargo test sin cobertura de compile_plan): sin manifiesto
+  de artefactos no hay recibo ni declaracion de binario -> fallo cerrado
+  (omisiones no declaradas -> NOT_RUN; sin recibo).
+- check-omissions ejecuta los binarios de test con --list y --ignored
+  --list (dos invocaciones por binario) SOLO cuando el log trae omisiones
+  que declarar; en la re-corrida por recibos no se ejecuta nada de esto.
+- La declaracion doctest reconoce vallas ```ignore / ```rust,ignore dentro
+  de comentarios de documentacion (.rs del paquete) por (fichero, linea);
+  una valla fuera de doc comments no se declara (fallo cerrado).
+- Nombres truncados por libtest: el matching acepta que el nombre del log
+  sea prefijo del declarado; es tolerancia, no laxitud (la omission sin
+  nombre posible queda cerrada por el contador: toda omission contada que
+  no pueda NOMBRARSE es no declarada).
+- En la lane paralela, dos cargo clippy sobre el mismo target-dir se
+  serializan de facto por el lock de cargo (observado en M1b: 80,3 s +
+  110,0 s en vez de en paralelo).
+- Los recibos viven en target/test-affected/receipts del worktree: no
+  cruzan worktrees ni sobreviven a un cargo clean (el artefacto deja de
+  existir y la frescura no es demostrable: fallo cerrado).
+- El quirk de wording de 397 (la propuesta de presupuesto lista
+  compile_plan:default-profile al salir de la seleccion) no se ha tocado:
+  el brief lo marcaba opcional.
+
+Que queda PROPUESTA (no hecho)
+------------------------------
+- Recibos firmados (ancla SHA256SUMS al estilo FIX-04) para cruzar
+  worktrees o para auditar la tienda fuera del checkout.
+- Granularidad por test target en la identidad (hoy: fuentes del paquete +
+  artefactos del paquete; un gate narrow --test X se liga a todo el
+  paquete: conservador, nunca de menos).
+- Compartir la tienda de recibos entre worktrees via ruta configurada.
+- Reducir el coste del manifiesto cuando el numero de binarios sea muy
+  alto (hoy el SHA de cada binario de test del grupo; en la forma medida,
+  despreciable).
+
+Ronda de correccion (veredicto goldfish: CORREGIR, 1xP1 + 1xP2 + 3xP3)
+=======================================================================
+
+Arbol anadido sobre aa8b3b9:
+
+  c35ef99  test(hsp398): ROJO la identidad del recibo no cubre las causas
+           de seleccion                                   (NO es entrega)
+  252e06f  fix(hsp398): las causas de seleccion entran en la identidad del
+           recibo
+  aa3bc97  fix(hsp398): el overlay de seleccion solo cubre causas que no
+           ligan por paquete
+  (los P2 y P3 van dentro de 252e06f)
+
+P1 - Causas de seleccion fuera de la identidad (ROJO c35ef99 -> VERDE)
+----------------------------------------------------------------------
+ROJO, python: scripts.test_test_affected.SelectionCauseReceiptTests.
+test_policy_input_change_invalidates_the_receipt
+  Fixture real del executor: garantias alpha/beta dejaron recibos; despues
+  cambia el CONTENIDO de config/policy.cedar (entrada de la causa policy
+  que selecciona y que la garantia lee en runtime). Resultado literal del
+  ROJO:
+    AssertionError: 'receipt' != 'executed'
+  <- la corrida acredito por recibo sin ejecutar la garantia contra la
+  politica nueva.
+Fix: RECEIPT_SCHEMA pasa a hodei.execution-receipt/v2 y el receipt_id
+incluye "selection_overlay": el hash de las entradas de las causas de
+seleccion del plan (policy, config, openapi, frontend, chart, deploy,
+scripts, pipeline, toolchain, lockfile, workspace-manifest y los ficheros
+unclassified VERBATIM: lo que podria ser cualquerca cosa invalida todo lo
+que la corrida selecciono). Las causas code y docs quedan fuera: code ya
+esta ligada por gate (fuentes del paquete + artefacto) y meterla en el
+overlay convertia cualquier edicion en un tripwire global (descubierto y
+corregido en aa3bc97: la primera version invalidaba los recibos del
+paquete INTACTO al editar solo counterfactual); docs no selecciona
+ninguna garantia.
+VERDE, el mismo test post-fix: Ran 1 test, OK (ambas garantias
+re-ejecutan, accreditation "executed", receipt_id cambia).
+Listado de causas incorporadas al hash (via overlay cuando el plan las
+trae): policy, config, openapi, frontend, chart, deploy, scripts (con los
+scripts/*.py del arbol), pipeline (pipeline.kts), toolchain, lockfile,
+workspace-manifest, unclassified (ficheros verbatim). code y docs
+explicitamente fuera (code por ligacion por-paquete; docs no selecciona).
+
+P2 - Cargo test sin grupo de compilacion: fallo cerrado en record Y check
+-------------------------------------------------------------------------
+Antes: cmd_receipts_record grababa recibo con artifact "-" para un cargo
+test sin compile_group y cmd_receipts_check lo reutilizaba sin prueba de
+frescura (fail-open donde la doc declara fallo cerrado). Fix: en ambos, un
+gate cargo test EXIGE filas de artefacto de su grupo en el manifiesto de
+esta corrida; sin grupo (via legacy) no hay filas posibles -> sin recibo y
+sin credito (decision "unvalidated"). Coherente con
+docs/ci-strategy.md:212-213. Los tests de la suite lo ejercitan (el stub
+plan de test_test_cost_history no tiene compile_plan: sus corridas no
+dejan recibos y las re-corridas re-ejecutan).
+
+P3-1 - Doctests declarados relativos al PAQUETE
+-----------------------------------------------
+cargo nombra doctests relativos al paquete ("src/lib.rs - x (line N)"); la
+declaracion usaba la ruta relativa a la RAIZ y en crates bajo crates/ el
+match fallaba (sobre-bloqueo del ignora legitimo). Fix: la clave se
+declara en AMBAS relativizaciones (paquete y raiz): nombran la misma
+valla, asi que aceptar las dos solo puede declarar una valla que existe de
+verdad. Fixture del test actualizado al formato package-relative
+("test src/lib.rs - ignored_example (line 4) ... ignored").
+VERDE, python: test_doctest_ignore_declared_by_fence_is_legitimate OK.
+
+P3-2 - Frontera de modulo en el matching por prefijo
+----------------------------------------------------
+Antes "foo" quedaba declarada si existia "foobar"/"foo::bar". Fix:
+coincidencia exacta o prefijo que termine en frontera de modulo
+(name == d or d.startswith(name + "::")).
+
+P3-3 - FAIL borra el recibo aunque las decisiones no lo traigan
+---------------------------------------------------------------
+Antes el borrado dependia de que receipts-check hubiera corrido (si el
+check fallaba, la rama FAIL no encontraba receipt_id y un PASS viejo con
+entradas identicas lavaba el FAIL). Fix: la rama FAIL computa el
+receipt_id directamente cuando las decisiones no lo traen y, si ni eso es
+posible, invalida el recibo de todos modos (fallo cerrado).
+
+Bateria de la ronda (verde sobre aa3bc97)
+-----------------------------------------
+- python3 -m unittest scripts.test_test_affected scripts.test_test_cost_
+  history -> Ran 64 tests, OK (63 + el ROJO nuevo, ya VERDE).
+- cargo fmt --check --all -> exit 0.
+- cargo test -p hodei-artifacts-api --test test_affected_selection ->
+  22 passed. --test ci_suites -> 11 passed. --test hsp243_user_guides ->
+  7 passed.
+- Corridas reales del script con receipt_id v2 (forma de 6 gates, base
+  aa3bc97, CARGO_TARGET_DIR aislado):
+    R2c CALIENTE SIN RECIBOS: WALL_R2C_SIN_RECIBOS=6.56 s; recibos: 6
+    registrados, 0 reutilizados; resultado PASS, exit 0.
+    R3c CALIENTE CON RECIBOS: WALL_R3C_CON_RECIBOS=1.93 s; recibos: 0
+    registrados, 6 reutilizados; resultado PASS, exit 0.
+    R4c CALIENTE CON UNA ENTRADA INVALIDADA: WALL_R4C=4.64 s; recibos: 3
+    registrados, 3 reutilizados; counterfactual re-ejecuta (122/1740/1529
+    ms) y simulation-storage acredita por recibo. Resultado PASS, exit 0.
+  Ahorro caliente contra caliente: 6,56 s -> 1,93 s (-4,63 s, -70,6% en
+  esta forma caliente-plena; el wall caliente depende del estado del
+  target: la medida estable de la primera ronda sigue siendo 35,18 s ->
+  2,02 s con target frio de clippy).
+  Procedencia del recibo v2 (test:hodei-simulation-storage):
+    schema: hodei.execution-receipt/v2
+    receipt_id: f77829403c7b574d22e5095fa1034f4245b24ae7c532f09d0499df75ac9c7d99
+    recorded_at: run.3722447 commit aa3bc97646; reuses: 2;
+    procedencia: run.3724763 y run.3725002 (mismo commit, mismos ids).
+
+Defecto preexistente descubierto y DECLARADO (sin codigo, queda PROPUESTA)
+--------------------------------------------------------------------------
+Cuando el plan mezcla gates cargo test de paquete completo con un gate
+narrow (--test X) de OTRO paquete, _build_compile_plan los fusiona en UN
+comando ("cargo test --no-run -p a -p b -p api --test X") y el filtro
+--test de cargo es GLOBAL: las unidades de a y b salen del grafo de
+compilacion (0 mensajes compiler-artifact para ellas; el manifiesto queda
+con una sola fila). Los gates afectados siguen ejecutando (se compilan
+inline) y el resultado es correcto, pero bajo la maquinaria de recibos su
+frescura no es demostrable -> fallo cerrado: sin recibo para esos test
+gates y re-ejecucion (evidencia: corridas R2b/R3b de esta ronda, con
+manifiesto de 1 fila y avisos "recibo no registrado"). No es un falso
+verde: es perdida de ahorro, no de honestidad. Qeda PROPUESTA su propia
+tarea: agrupar los narrow targets en grupos de compilacion separados (con
+el campo compile_group de sus gates actualizado).
+
+Límites y PROPUESTA previos: sin cambios (los de arriba siguen valiendo).
