@@ -439,12 +439,33 @@ def _start_affected_sh(
     trace_dir: Path,
     extra_args: list[str] | None = None,
     extra_env: dict[str, str] | None = None,
+    deliverable_sigint: bool = False,
 ) -> subprocess.Popen:
-    """Start the executor script asynchronously (concurrent-run tests)."""
+    """Start the executor script asynchronously (concurrent-run tests).
+
+    With deliverable_sigint the child resets SIGINT to SIG_DFL: a bash
+    started as an asynchronous command (no job control) IGNORES SIGINT,
+    and signals ignored on entry cannot be trapped — so an INT test that
+    runs under the executor's own background step would otherwise be
+    proving nothing about INT delivery.
+    """
     env = _affected_sh_env(root, bin_dir, trace_dir, extra_env)
     cmd = _affected_sh_cmd(root, extra_args)
+    popen_kwargs: dict = {}
+    if deliverable_sigint:
+
+        def _reset_sigint() -> None:
+            signal.signal(signal.SIGINT, signal.SIG_DFL)
+
+        popen_kwargs["preexec_fn"] = _reset_sigint
     return subprocess.Popen(
-        cmd, cwd=root, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+        cmd,
+        cwd=root,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        **popen_kwargs,
     )
 
 
@@ -1973,7 +1994,13 @@ class CancellationIdentityTests(unittest.TestCase):
             )
             unrelated = self._start_sleeper()
 
-            proc = _start_affected_sh(root, bin_dir, trace_dir, extra_args=["--budget-seconds", "600"])
+            proc = _start_affected_sh(
+                root,
+                bin_dir,
+                trace_dir,
+                extra_args=["--budget-seconds", "600"],
+                deliverable_sigint=True,
+            )
             try:
                 deadline = time.monotonic() + 30
                 started = False
