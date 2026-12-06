@@ -2092,6 +2092,7 @@ paths:
         La página de los descriptores que el espejo sincronizó y que están **aprobados**, con la procedencia de cada uno (el upstream del que vinieron, el estado que el upstream declara y el digest del documento del fabricante) y el estado explícito de sus paquetes.
         El listado aplica tres reglas: la **aprobación** (un descriptor pendiente de revisión no está), la **retirada** (un descriptor que el upstream declara `deleted` no está, aunque el upstream lo marque como su última versión) y el **aislamiento** (el espejo de una cuenta no se ve en la de otra).
         Un descriptor sincronizado **no** es un paquete descargado: el estado de cada paquete lo dice (`hosted`, `mirrorable`, `not_vendored` o `not_ready_offline`).
+        La página se recorre con el cursor que el metadata nombra (`nextCursor`): el cursor es la **identidad** del último registro de la página (`nombre:versión`), no un desplazamiento, así que la página que lo sigue empieza donde la anterior paró, en el mismo orden, escribiese lo que se escribiese en medio. Un registro que el lector no tiene permiso de ver no vuelve, ni siquiera por el cursor: el permiso se decide antes de leer, y la cuenta entra en la consulta.
       parameters:
         - name: limit
           in: query
@@ -2102,6 +2103,15 @@ paths:
             minimum: 1
             maximum: 100
             default: 30
+        - name: cursor
+          in: query
+          required: false
+          description: |
+            La identidad que la página empieza detrás, como la nombró el
+            `nextCursor` de la página anterior (`nombre:versión`). Un cursor
+            que no es un cursor de este espejo se refusa con un `400`.
+          schema:
+            type: string
       responses:
         '200':
           description: La página de los descriptores aprobados.
@@ -4644,3 +4654,12 @@ components:
               type: integer
               description: Cuántos descriptores trae la página.
               example: 1
+            nextCursor:
+              type: string
+              description: |
+                La identidad del último registro de la página
+                (`nombre:versión`), presente solo cuando la página sabe que hay
+                más detrás de ella. Pedir la página que sigue con ese valor en
+                el parámetro `cursor` trae los registros que siguen, sin
+                repetir los servidos.
+              example: acme/weather:1.0.0

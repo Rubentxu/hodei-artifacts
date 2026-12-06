@@ -523,6 +523,15 @@ McpMirrorList:
           type: integer
           description: Cuántos descriptores trae la página.
           example: 1
+        nextCursor:
+          type: string
+          description: |
+            La identidad del último registro de la página
+            (`nombre:versión`), presente solo cuando la página sabe que hay
+            más detrás de ella. Pedir la página que sigue con ese valor en
+            el parámetro `cursor` trae los registros que siguen, sin
+            repetir los servidos.
+          example: 'acme/weather:1.0.0'
 McpMirrorRecord:
   type: object
   description: >
