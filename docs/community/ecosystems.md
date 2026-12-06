@@ -96,18 +96,27 @@ quede acreditada — ese veredicto sigue siendo de `verify_cell`. Es la
 lectura que permite a una revisión no re-ejecutar una garantía cuyo recibo
 sigue en pie para una revisión equivalente.
 
-**Límite de lo que el verificador valida (declarado, no prometido):** la
-`route` se exige **presente**, no «compatible» — el registro no lleva un
-vocabulario de rutas esperadas por caso, y validarlo exigiría una segunda
-tabla de verdades que derivaría. Las rutas no las inventa nadie: las
-escribe la suite real que corrió el caso, con la ruta que de verdad
-ejerció contra el despliegue de su build. Un recibo forjado con una ruta
-mentirosa exigiría acceso de build y el commit exacto del despliegue; con
-ese acceso, lo firmado del bundle es la última línea de defensa, no el
-verificador. En la misma frase, la versión del cliente la graba la suite
-desde una sonda del binario que corrió (`npm --version`); si la sonda
-falla, el recibo dice `npm unknown` en vez de callarse — el cliente es
-honesto, la versión no siempre.
+**Límite de lo que el verificador valida (declarado, no prometido):** desde
+HSP-396 (F08), la `client_version` de un caso nativo debe nombrar al cliente
+declarado **y** decir qué versión corrió — una palabra además del nombre del
+cliente con un dígito en ella (`npm 10.8.1` vale; `pnpm 9.1.0` es otro
+cliente; `npm unknown` nombra la herramienta y ninguna versión, y no
+acredita nada). Y la `route` debe ser una ruta **del formato del caso**: el
+wire monta el protocolo de cada formato en su propio prefijo (`/npm/...`,
+`/cargo/...`, `/repository/...` para `raw` y `maven2`, `/v2/` para `oci`), y
+ese vocabulario vive en `route_prefix_of` (`hodei-catalog`), atado al router
+del servicio por una prueba de contrato que rechaza una deriva en silencio.
+No hay —y no hace falta— una segunda tabla de rutas esperadas **por caso**:
+las rutas no las inventa nadie, las escribe la suite real que corrió el caso,
+con la ruta que de verdad ejerció contra el despliegue de su build; el
+verificador solo exige que esa ruta viva en el espacio del formato examinado.
+Un recibo forjado con una ruta mentirosa sigue exigiendo acceso de build y el
+commit exacto del despliegue; con ese acceso, lo firmado del bundle es la
+última línea de defensa, no el verificador. La versión del cliente la graba
+la suite desde una sonda del binario que corrió (`npm --version`); si la
+sonda falla, el recibo sigue diciendo `npm unknown` en vez de callarse — el
+cliente es honesto — pero ese recibo ya no acredita evidencia nativa: queda
+como lo que es, soporte declarado.
 
 Los recibos de ejecución reales no se inventan: los produce la suite de
 cliente real (`tests/hsp111_npm_cli.rs` escribe un `ObservationReport` por

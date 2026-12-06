@@ -167,7 +167,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use hodei_artifacts_api::handlers::capabilities::{
     SIGNED_URLS_UNAVAILABLE_REASON, required_deployment_features,
 };
-use hodei_catalog::conformance::{Accreditation, cell, client_version_is_compatible, verify_case};
+use hodei_catalog::conformance::{
+    Accreditation, cell, client_version_is_compatible, route_is_of_format, verify_case,
+};
 use hodei_catalog::{RepositoryFormat, RepositoryMode};
 
 /// The fixture of the console that mirrors the matrix of capabilities.
@@ -2344,13 +2346,15 @@ fn every_case_the_fixture_names_is_a_case_the_release_declares() {
                 assert!(
                     case.route
                         .as_deref()
-                        .is_some_and(|route| !route.trim().is_empty()),
-                    "the fixture shows the case {}::{} of the cell {} as verified without \
-                     naming the route the run exercised: a native pass with no route is \
-                     declared support, not observed client evidence",
+                        .is_some_and(|route| route_is_of_format(format, route)),
+                    "the fixture shows the case {}::{} of the cell {} as verified with a \
+                     route that is not a route of the format `{}`: the route of another \
+                     format is the route of another case, and the verifier refuses it \
+                     (HSP-396 F08)",
                     case.suite,
                     case.case,
-                    conformance.key
+                    conformance.key,
+                    format.as_str()
                 );
             }
         }
