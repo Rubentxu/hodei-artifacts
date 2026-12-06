@@ -488,6 +488,11 @@ fn the_later_moment(
 // The paths of the mirror
 // ---------------------------------------------------------------------------
 
+/// The prefix of the catalog that holds the documents of the
+/// manufacturers: the rows the walk of the mirror reads, whose coordinates
+/// are the identity of the descriptor.
+pub const THE_DOCUMENTS_PREFIX: &str = "descriptors/";
+
 /// The path of the manufacturer's document of a mirrored descriptor.
 pub fn document_path(namespace: &str, name: &str, version: &str) -> String {
     format!("descriptors/{namespace}/{name}/{version}.json")
@@ -501,6 +506,30 @@ pub fn record_path(namespace: &str, name: &str, version: &str) -> String {
 /// The path of the state of the synchronization.
 pub fn state_path() -> String {
     "state.json".to_string()
+}
+
+/// The name and the version that the path of a mirrored document carries.
+///
+/// The path of the manufacturer's document is
+/// `descriptors/{namespace}/{name}/{version}.json`, and the coordinates of
+/// the asset that holds it are the name of the server and its version.
+/// Both at the same time is the mark of a document the synchronization
+/// wrote: a file another surface put under `descriptors/` is at a path and
+/// carries the coordinates of that path, and the two do not agree.
+pub fn the_document_at(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("descriptors/")?;
+    let mut segments = rest.split('/');
+    let namespace = segments.next()?;
+    let name = segments.next()?;
+    let file = segments.next()?;
+    if segments.next().is_some() {
+        return None;
+    }
+    let version = file.strip_suffix(".json")?;
+    if !version_is_sane(version) {
+        return None;
+    }
+    Some((format!("{namespace}/{name}"), version.to_string()))
 }
 
 /// The name and the version that the path of a record carries.
@@ -963,6 +992,15 @@ mod tests {
         assert_eq!(
             the_record_at("records/acme/weather/1.0.0.json"),
             Some(("acme/weather".to_string(), "1.0.0".to_string()))
+        );
+        assert_eq!(
+            the_document_at("descriptors/acme/weather/1.0.0.json"),
+            Some(("acme/weather".to_string(), "1.0.0".to_string()))
+        );
+        assert_eq!(the_document_at("records/acme/weather/1.0.0.json"), None);
+        assert_eq!(
+            the_document_at("descriptors/acme/weather/1.0.0.json/extra"),
+            None
         );
         assert_eq!(the_record_at("descriptors/acme/weather/1.0.0.json"), None);
         assert_eq!(the_record_at("records/acme/weather/1.0.0.json/extra"), None);

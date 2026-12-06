@@ -1112,58 +1112,44 @@ struct GroupRecord {
     size_bytes: Option<u64>,
 }
 
-impl Pageable for GroupRecord {
-    fn the_name(&self) -> &str {
-        &self.name
-    }
-
-    fn the_version(&self) -> &str {
-        &self.version
-    }
-
-    fn the_published_at(&self) -> chrono::DateTime<chrono::Utc> {
-        self.published_at
-    }
-}
-
-/// The records of the group: one per name and version, with the origin
-/// the precedence serves, and the collisions the composition identified.
-async fn the_group_records(
+/// The composed records of one name, read by the identity of the name.
+///
+/// Every member is asked for **its** rows of the name - through the
+/// canonical key of the package, never through a walk of the catalog - and
+/// the composition decides which of them the group serves, with the
+/// collisions it names. It is the read the versions of one server are
+/// served with in the group view, and the read the rule of the latest
+/// version is asked with: a page of the group never needs the latest of
+/// the whole catalog to say which of its rows is the latest one.
+async fn the_group_records_of_name(
     state: &AppState,
     context: &VerifiedContext,
     group: &TheGroup,
+    name: &str,
 ) -> Result<(Vec<GroupRecord>, Vec<mcp::group::Collision>), Failure> {
     the_catalog(state)?;
-    let now = state.identity.now();
     let mut members: Vec<Vec<mcp::group::CatalogEntry>> = Vec::with_capacity(group.members.len());
-    // The records each member holds, by member and by coordinates: the
-    // composition decides which of them the group serves, and the served
-    // one is found **by the member the entry names**, never by the
-    // coordinates alone. A lookup by coordinates alone would let a map
-    // of another member answer for the entry that won, and the answer
-    // would name one origin while serving another's document: exactly
-    // the confused identity the group exists not to have.
+    // The records each member holds of the name: the composition decides
+    // which of them the group serves, and the served one is found **by the
+    // member the entry names**, never by the coordinates alone. A lookup by
+    // coordinates alone would let a map of another member answer for the
+    // entry that won, and the answer would name one origin while serving
+    // another's document: exactly the confused identity the group exists
+    // not to have.
     let mut private: BTreeMap<(String, String, String), Record> = BTreeMap::new();
     let mut mirrored: BTreeMap<(String, String, String), mcp::mirror::MirrorRecord> =
         BTreeMap::new();
-
     for leaf in &group.members {
         let mut entries = Vec::new();
         if leaf.repo_key == mcp::mirror::MIRROR_REPOSITORY_KEY {
-            // The mirror contributes the records that are **servable**:
-            // approved, not retired by the upstream, and fresh. A record
-            // that waits for its revision is not in the listing of the
-            // mirror, and it is not in the group either.
-            for record in crate::handlers::mcp_mirror::the_records(state, context, leaf).await? {
-                if !record.is_servable(now) {
-                    continue;
-                }
-                let coordinates = (record.name.clone(), record.version.clone());
+            for record in
+                crate::handlers::mcp_mirror::the_records_of_name(state, context, leaf, name).await?
+            {
                 entries.push(mcp::group::CatalogEntry {
                     origin: mcp::group::CatalogOrigin::the_mirror(&record.provenance.upstream_id),
                     member: leaf.repo_key.clone(),
-                    name: coordinates.0.clone(),
-                    version: coordinates.1.clone(),
+                    name: record.name.clone(),
+                    version: record.version.clone(),
                     // The digest the composition compares with is the
                     // **value** of the digest: both catalogs hold their
                     // documents in the same content store, and the value
@@ -1175,28 +1161,30 @@ async fn the_group_records(
                         .unwrap_or(record.provenance.retrieved_at),
                 });
                 mirrored.insert(
-                    (leaf.repo_key.clone(), coordinates.0, coordinates.1),
+                    (
+                        leaf.repo_key.clone(),
+                        record.name.clone(),
+                        record.version.clone(),
+                    ),
                     record,
                 );
             }
         } else {
-            // The other members contribute the descriptors their
-            // catalogs hold at the path of a descriptor **and** with the
-            // coordinates of it: the mark that only a composing surface
-            // sets. A file that another surface wrote cannot carry it,
-            // whatever its bytes say.
-            for record in the_records(state, context, leaf).await? {
-                let coordinates = (record.name.clone(), record.version.clone());
+            for record in the_records_of_name(state, context, leaf, name).await? {
                 entries.push(mcp::group::CatalogEntry {
                     origin: mcp::group::CatalogOrigin::the_private(),
                     member: leaf.repo_key.clone(),
-                    name: coordinates.0.clone(),
-                    version: coordinates.1.clone(),
+                    name: record.name.clone(),
+                    version: record.version.clone(),
                     digest: record.digest.value.clone(),
                     published_at: record.published_at,
                 });
                 private.insert(
-                    (leaf.repo_key.clone(), coordinates.0, coordinates.1),
+                    (
+                        leaf.repo_key.clone(),
+                        record.name.clone(),
+                        record.version.clone(),
+                    ),
                     record,
                 );
             }
@@ -1214,7 +1202,7 @@ async fn the_group_records(
             // from. And the identity is **affirmed**, never assumed: the
             // digest the entry carried is the digest of the record that
             // is served, and a map that says another thing does not get
-            // served half-argued — the reading answers with the same
+            // served half-argued - the reading answers with the same
             // refusal a catalog that cannot be read answers with.
             let coordinates = (
                 entry.member.clone(),
@@ -1266,6 +1254,285 @@ async fn the_group_records(
         })
         .collect::<Result<Vec<GroupRecord>, Failure>>()?;
     Ok((records, composition.collisions))
+}
+
+/// One window of the walk of a member of the group: the records the
+/// member holds that follow an identity, composed for the group.
+struct TheMemberWindow {
+    /// The records of the member, in the order of the identity.
+    records: Vec<GroupRecord>,
+    /// The identity to continue behind: the last row the catalog handed,
+    /// served or not.
+    after: Option<(String, String)>,
+    /// Whether the member may hold more rows behind this window.
+    more: bool,
+}
+
+/// The window of the private registry as a member of the group: the
+/// descriptors that follow an identity, with the origin and the digest
+/// the composition reads.
+async fn the_private_member_window(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    after: Option<(String, String)>,
+    take: usize,
+) -> Result<TheMemberWindow, Failure> {
+    let window = the_private_window(state, context, repository, after, take).await?;
+    Ok(TheMemberWindow {
+        after: window.after,
+        more: window.more,
+        records: window
+            .records
+            .into_iter()
+            .map(|record| GroupRecord {
+                name: record.name,
+                version: record.version,
+                digest: record.digest,
+                published_at: record.published_at,
+                origin: mcp::group::CatalogOrigin::the_private(),
+                mirror: None,
+                size_bytes: Some(record.size_bytes),
+            })
+            .collect(),
+    })
+}
+
+/// The window of the mirror as a member of the group: the servable
+/// records that follow an identity. The digest the composition compares
+/// with is the **value** of the digest: both catalogs hold their documents
+/// in the same content store, and the value is the identity of the bytes.
+async fn the_mirror_member_window(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    after: Option<(String, String)>,
+    take: usize,
+) -> Result<TheMemberWindow, Failure> {
+    let window =
+        crate::handlers::mcp_mirror::the_window(state, context, repository, after, take).await?;
+    Ok(TheMemberWindow {
+        after: window.after,
+        more: window.more,
+        records: window
+            .records
+            .into_iter()
+            .map(|record| GroupRecord {
+                name: record.name.clone(),
+                version: record.version.clone(),
+                digest: ContentDigest::sha256(record.provenance.document_digest.clone()),
+                published_at: record
+                    .provenance
+                    .published_at
+                    .unwrap_or(record.provenance.retrieved_at),
+                origin: mcp::group::CatalogOrigin::the_mirror(&record.provenance.upstream_id),
+                mirror: Some(record),
+                size_bytes: None,
+            })
+            .collect(),
+    })
+}
+
+/// The window of the member the leaf names: the mirror contributes the
+/// records that are servable, the other members the descriptors their
+/// catalogs hold at the path of a descriptor and with the coordinates of
+/// it.
+async fn the_member_window(
+    state: &AppState,
+    context: &VerifiedContext,
+    leaf: &RepositoryDescriptor,
+    after: Option<(String, String)>,
+    take: usize,
+) -> Result<TheMemberWindow, Failure> {
+    if leaf.repo_key == mcp::mirror::MIRROR_REPOSITORY_KEY {
+        the_mirror_member_window(state, context, leaf, after, take).await
+    } else {
+        the_private_member_window(state, context, leaf, after, take).await
+    }
+}
+
+/// The state of a member of the group during a walk.
+struct TheMember {
+    /// The member, as the group names it.
+    leaf: RepositoryDescriptor,
+    /// The window it holds: the records it has not handed yet.
+    window: TheMemberWindow,
+    /// Whether the member has no more rows to give.
+    exhausted: bool,
+}
+
+/// The page of the group the query asks for: the composition of the
+/// members, walked by identity.
+///
+/// The walk asks every member for the records that follow the cursor,
+/// **one window of the catalog at a time**, and composes the
+/// identity-smallest coordinate the members hold: the first member that
+/// holds the coordinates serves them, and a member that holds the same
+/// coordinates with another content is a collision, named. The
+/// composition of a coordinate depends on the coordinate alone, so a walk
+/// that crosses pages neither repeats nor skips one, whatever the
+/// collisions are: the cursor the answer names is the identity of the
+/// last coordinate served, and the page that follows it composes the
+/// coordinates that follow it from the same windows of the same members.
+async fn the_group_page(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &TheGroup,
+    query: &mcp::ListQuery,
+) -> Result<
+    (
+        Vec<GroupRecord>,
+        Vec<mcp::group::Collision>,
+        Option<mcp::Cursor>,
+        BTreeMap<String, String>,
+    ),
+    Failure,
+> {
+    the_catalog(state)?;
+    let mut latest = TheLatest::default();
+    let mut members: Vec<TheMember> = group
+        .members
+        .iter()
+        .map(|leaf| TheMember {
+            leaf: leaf.clone(),
+            window: TheMemberWindow {
+                records: Vec::new(),
+                after: query
+                    .cursor
+                    .as_ref()
+                    .map(|cursor| (cursor.name.clone(), cursor.version.clone())),
+                more: true,
+            },
+            exhausted: false,
+        })
+        .collect();
+    let mut page: Vec<GroupRecord> = Vec::with_capacity(query.limit);
+    let mut collisions: Vec<mcp::group::Collision> = Vec::new();
+    // The members every collision already named as kept out. The dedup is
+    // **by member**, never by origin: two members that hold the same
+    // coordinates with different content are two records, even when their
+    // origin says the same thing. A dedup by origin would silence the
+    // second one, and a collision that nobody can see is a choice made in
+    // silence.
+    let mut named: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
+    let mut follows = false;
+    'walk: loop {
+        // The members whose window ran out ask for the window that
+        // follows, while they may hold more.
+        for member in &mut members {
+            while member.window.records.is_empty() && !member.exhausted {
+                let window = the_member_window(
+                    state,
+                    context,
+                    &member.leaf,
+                    member.window.after.clone(),
+                    query.limit,
+                )
+                .await?;
+                member.exhausted = !window.more;
+                member.window = window;
+            }
+        }
+        // The identity-smallest coordinate the members hold.
+        let identity = members
+            .iter()
+            .filter_map(|member| member.window.records.first())
+            .map(|record| (record.name.clone(), record.version.clone()))
+            .min();
+        let Some(identity) = identity else {
+            break 'walk;
+        };
+        // Every member that holds the coordinate hands its record: the
+        // first serves, the others are named when their content is
+        // another's.
+        let mut served: Option<GroupRecord> = None;
+        for member in &mut members {
+            while let Some(front) = member.window.records.first() {
+                if front.name != identity.0 || front.version != identity.1 {
+                    break;
+                }
+                let record = member.window.records.remove(0);
+                member.window.after = Some(identity.clone());
+                match &served {
+                    None => served = Some(record),
+                    Some(first) => {
+                        if first.digest.value != record.digest.value {
+                            let recorded = named.entry(identity.clone()).or_default();
+                            if !recorded.contains(&member.leaf.repo_key) {
+                                recorded.push(member.leaf.repo_key.clone());
+                                match collisions.iter_mut().find(|collision| {
+                                    collision.name == identity.0 && collision.version == identity.1
+                                }) {
+                                    Some(collision) => {
+                                        collision.kept_out.push(record.origin.clone())
+                                    }
+                                    None => collisions.push(mcp::group::Collision {
+                                        name: identity.0.clone(),
+                                        version: identity.1.clone(),
+                                        served: first.origin.clone(),
+                                        kept_out: vec![record.origin.clone()],
+                                    }),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let record = served.expect("the identity came from the front of a member");
+        if the_group_record_matches(state, context, group, &record, query, &mut latest).await? {
+            page.push(record);
+        }
+        if page.len() == query.limit {
+            follows = members
+                .iter()
+                .any(|member| !member.window.records.is_empty() || !member.exhausted);
+            break 'walk;
+        }
+    }
+    let next = if follows && page.len() == query.limit {
+        page.last()
+            .map(|record| mcp::Cursor::of(&record.name, &record.version))
+    } else {
+        None
+    };
+    Ok((page, collisions, next, latest.the_map()))
+}
+
+/// Whether a record of the group answers what the query asks.
+///
+/// The filters of the query are decided per record, while the walk runs;
+/// the rule of the latest version is asked **by the identity** of the
+/// name, never over the whole catalog.
+async fn the_group_record_matches(
+    state: &AppState,
+    context: &VerifiedContext,
+    group: &TheGroup,
+    record: &GroupRecord,
+    query: &mcp::ListQuery,
+    latest: &mut TheLatest,
+) -> Result<bool, Failure> {
+    if let Some(search) = &query.search
+        && !record.name.to_lowercase().contains(&search.to_lowercase())
+    {
+        return Ok(false);
+    }
+    if let Some(version) = &query.version {
+        if version == "latest" {
+            let latest_version = latest.of_group(state, context, group, &record.name).await?;
+            if latest_version.as_deref() != Some(record.version.as_str()) {
+                return Ok(false);
+            }
+        } else if record.version != *version {
+            return Ok(false);
+        }
+    }
+    if let Some(since) = query.updated_since
+        && record.published_at < since
+    {
+        return Ok(false);
+    }
+    Ok(true)
 }
 
 /// The refusal of a composition whose records do not agree with the
@@ -1394,11 +1661,26 @@ async fn the_group_describe(
     Ok(answer)
 }
 
-/// The descriptors of the account, in the order of the contract.
+/// One window of the walk: the records that follow an identity.
+struct TheWindow<T> {
+    /// The records of the window, in the order of the identity.
+    records: Vec<T>,
+    /// The identity to continue behind: the last row the catalog handed,
+    /// served or not.
+    after: Option<(String, String)>,
+    /// Whether the catalog may hold more rows behind this window.
+    more: bool,
+}
+
+/// The window of the private registry: the descriptors that follow an
+/// identity, **one page of the catalog at a time**.
 ///
-/// The order is by name and then by version, and the versions are
-/// compared **as text**: that is what the contract says, and a client
-/// that sorts them as numbers would disagree with it.
+/// The order is the order of the contract: by name and then by version,
+/// and the versions are compared **as text**: that is what the contract
+/// says, and a client that sorts them as numbers would disagree with it.
+/// The walk asks the catalog for what the window is missing, never for
+/// the whole prefix: a catalog beyond the bounds of one listing stays
+/// listed, because no window is asked to hold it whole.
 ///
 /// The set is **not** the set of the files that are under `servers/`: it
 /// is the set of the files that this registry published as descriptors.
@@ -1406,27 +1688,87 @@ async fn the_group_describe(
 /// carries the coordinates of that descriptor, and that pair is the mark
 /// that only the publication of this registry sets: the raw surface
 /// names an asset after its own path and its own digest, so a file that
-/// another surface wrote cannot carry it, whatever its bytes say.
-async fn the_records(
+/// another surface wrote cannot carry it, whatever its bytes say. A row
+/// that is not one of them is consumed and left behind, and the identity
+/// of every consumed row is the one the next window of the walk starts
+/// behind: the walk cannot lose or repeat a coordinate, and a row that is
+/// not a descriptor never comes back by way of the cursor.
+async fn the_private_window(
     state: &AppState,
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,
+    after: Option<(String, String)>,
+    take: usize,
+) -> Result<TheWindow<Record>, Failure> {
+    let (reader, _) = the_catalog(state)?;
+    let mut records: Vec<Record> = Vec::new();
+    let mut after = after;
+    let mut more = false;
+    while records.len() < take {
+        let page = reader
+            .assets_page(
+                context.account().as_str(),
+                &repository.repo_key,
+                "servers/",
+                after
+                    .as_ref()
+                    .map(|(name, version)| (name.as_str(), version.as_str())),
+                take - records.len(),
+            )
+            .await
+            .map_err(|error| the_catalog_error(&error))?;
+        let handed = page.items.len();
+        more = page.more;
+        for asset in page.items {
+            after = Some((
+                asset.coordinates.package_name.clone(),
+                asset.coordinates.package_version.clone(),
+            ));
+            if is_a_descriptor(&asset) {
+                records.push(Record::of(&asset));
+                if records.len() == take {
+                    break;
+                }
+            }
+        }
+        if handed == 0 || !more || records.len() == take {
+            break;
+        }
+    }
+    Ok(TheWindow {
+        records,
+        after,
+        more,
+    })
+}
+
+/// The descriptors of one name, read by the identity of the name.
+///
+/// It is the exact read the versions of one server are served with: the
+/// rows of the name, reached through the canonical key of the package,
+/// without walking the catalog.
+async fn the_records_of_name(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    name: &str,
 ) -> Result<Vec<Record>, Failure> {
     let (reader, _) = the_catalog(state)?;
     let assets = reader
-        .assets_under(context.account().as_str(), &repository.repo_key, "servers/")
+        .assets_of_package(
+            context.account().as_str(),
+            &repository.repo_key,
+            "servers/",
+            name,
+        )
         .await
         .map_err(|error| the_catalog_error(&error))?;
     let mut records: Vec<Record> = assets
         .iter()
-        .filter(|asset| is_a_descriptor(asset))
+        .filter(|asset| is_a_descriptor(asset) && asset.coordinates.package_name == name)
         .map(Record::of)
         .collect();
-    records.sort_by(|one, other| {
-        one.name
-            .cmp(&other.name)
-            .then_with(|| one.version.cmp(&other.version))
-    });
+    records.sort_by(|one, other| one.version.cmp(&other.version));
     Ok(records)
 }
 
@@ -1453,116 +1795,188 @@ fn the_catalog_error(error: &CatalogError) -> Failure {
     }
 }
 
-/// What a page of the listing needs from a record.
-///
-/// The listing of the private registry and the listing of the **group of
-/// the catalogs** (HSP-383) walk their records with the same cursor, the
-/// same filters and the same rule of the latest version: that is what
-/// makes the group a view of the same dialect. The trait says what the
-/// walk reads, and the two kinds of record say what they are.
-trait Pageable {
-    /// The name of the server: `namespace/name`.
-    fn the_name(&self) -> &str;
-    /// The version of the server.
-    fn the_version(&self) -> &str;
-    /// When it was published, as the catalog of origin records it.
-    fn the_published_at(&self) -> chrono::DateTime<chrono::Utc>;
-}
-
-impl Pageable for Record {
-    fn the_name(&self) -> &str {
-        &self.name
-    }
-
-    fn the_version(&self) -> &str {
-        &self.version
-    }
-
-    fn the_published_at(&self) -> chrono::DateTime<chrono::Utc> {
-        self.published_at
-    }
-}
-
-/// The latest version of every server, by name.
+/// The latest versions the walk has already answered, by name.
 ///
 /// The latest is the one the **rule of the upstream** chooses: two
 /// semantic versions are compared as semantic versions, a semantic
 /// version always beats one that is not, and two versions that are not
-/// semantic are ordered by the moment of their publication.
+/// semantic are ordered by the moment of their publication. It is not the
+/// same thing as the first of the listing: the listing of the versions of
+/// a server is ordered by the moment of the publication, and the latest
+/// version may not be that first one.
 ///
-/// It is not the same thing as the first of the listing: the listing of
-/// the versions of a server is ordered by the moment of the publication,
-/// and the latest version may not be that first one.
-fn the_latest<T: Pageable>(records: &[T]) -> BTreeMap<String, String> {
-    mcp::the_latest_versions(records.iter().map(|record| {
-        (
-            record.the_name(),
-            record.the_version(),
-            record.the_published_at(),
-        )
-    }))
+/// The latest of a name is read **by the identity**: the rows of the
+/// name, reached through the canonical key of the package. A page never
+/// needs the latest of the whole catalog to say which of its rows is the
+/// latest one, and the walk never reads the name twice.
+#[derive(Default)]
+struct TheLatest {
+    by_name: BTreeMap<String, Option<String>>,
 }
 
-/// The page of records the query asks for.
-fn the_page<T: Pageable>(records: Vec<T>, query: &mcp::ListQuery) -> (Vec<T>, Option<mcp::Cursor>) {
-    let latest = the_latest(&records);
-    let mut filtered: Vec<T> = records
-        .into_iter()
-        .filter(|record| {
-            if let Some(search) = &query.search
-                && !record
-                    .the_name()
-                    .to_lowercase()
-                    .contains(&search.to_lowercase())
-            {
-                return false;
-            }
-            if let Some(version) = &query.version {
-                if version == "latest" {
-                    if latest.get(record.the_name()) != Some(&record.the_version().to_string()) {
-                        return false;
-                    }
-                } else if record.the_version() != version {
-                    return false;
-                }
-            }
-            if let Some(since) = query.updated_since
-                && record.the_published_at() < since
-            {
-                return false;
-            }
-            true
-        })
-        .collect();
-
-    // The cursor names the last record of the page before: the page
-    // starts at the record that follows it.
-    if let Some(cursor) = &query.cursor {
-        let position = filtered.iter().position(|record| {
-            record.the_name() == cursor.name && record.the_version() == cursor.version
-        });
-        filtered = match position {
-            Some(position) => filtered.split_off(position + 1),
-            None => filtered
-                .into_iter()
-                .filter(|record| {
-                    (record.the_name(), record.the_version())
-                        > (cursor.name.as_str(), cursor.version.as_str())
-                })
-                .collect(),
-        };
+impl TheLatest {
+    /// The latest version of one name of the private registry.
+    async fn of_private(
+        &mut self,
+        state: &AppState,
+        context: &VerifiedContext,
+        repository: &RepositoryDescriptor,
+        name: &str,
+    ) -> Result<Option<String>, Failure> {
+        if let Some(latest) = self.by_name.get(name) {
+            return Ok(latest.clone());
+        }
+        let (reader, _) = the_catalog(state)?;
+        let assets = reader
+            .assets_of_package(
+                context.account().as_str(),
+                &repository.repo_key,
+                "servers/",
+                name,
+            )
+            .await
+            .map_err(|error| the_catalog_error(&error))?;
+        let latest = mcp::the_latest_versions(assets.iter().map(|asset| {
+            (
+                asset.coordinates.package_name.as_str(),
+                asset.coordinates.package_version.as_str(),
+                asset.updated_at,
+            )
+        }))
+        .remove(name);
+        self.by_name.insert(name.to_string(), latest.clone());
+        Ok(latest)
     }
 
-    let more = filtered.len() > query.limit;
-    let mut page: Vec<T> = filtered.into_iter().take(query.limit).collect();
-    let next = if more {
-        page.last()
-            .map(|record| mcp::Cursor::of(record.the_name(), record.the_version()))
+    /// The latest version of one name of the group.
+    async fn of_group(
+        &mut self,
+        state: &AppState,
+        context: &VerifiedContext,
+        group: &TheGroup,
+        name: &str,
+    ) -> Result<Option<String>, Failure> {
+        if let Some(latest) = self.by_name.get(name) {
+            return Ok(latest.clone());
+        }
+        let (records, _) = the_group_records_of_name(state, context, group, name).await?;
+        let latest = mcp::the_latest_versions(records.iter().map(|record| {
+            (
+                record.name.as_str(),
+                record.version.as_str(),
+                record.published_at,
+            )
+        }))
+        .remove(name);
+        self.by_name.insert(name.to_string(), latest.clone());
+        Ok(latest)
+    }
+
+    /// The map of the names the walk answered, for the answers.
+    fn the_map(&self) -> BTreeMap<String, String> {
+        self.by_name
+            .iter()
+            .filter_map(|(name, latest)| latest.clone().map(|latest| (name.clone(), latest)))
+            .collect()
+    }
+}
+
+/// Whether a record of the private walk answers what the query asks.
+///
+/// The filters of the query are decided per record, while the walk runs;
+/// the rule of the latest version is asked **by the identity** of the
+/// name, never over the whole catalog.
+async fn the_record_matches(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    record: &Record,
+    query: &mcp::ListQuery,
+    latest: &mut TheLatest,
+) -> Result<bool, Failure> {
+    if let Some(search) = &query.search
+        && !record.name.to_lowercase().contains(&search.to_lowercase())
+    {
+        return Ok(false);
+    }
+    if let Some(version) = &query.version {
+        if version == "latest" {
+            let latest_version = latest
+                .of_private(state, context, repository, &record.name)
+                .await?;
+            if latest_version.as_deref() != Some(record.version.as_str()) {
+                return Ok(false);
+            }
+        } else if record.version != *version {
+            return Ok(false);
+        }
+    }
+    if let Some(since) = query.updated_since
+        && record.published_at < since
+    {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The page of records the query asks for, walked from the catalog.
+///
+/// The handler asks the catalog for **one page**, and the catalog hands
+/// one window at a time: the records that follow the cursor of the query,
+/// in the order of the identity, filtered as the query asks. The cursor
+/// the answer names is the identity of the last served record, and it is
+/// named only when the walk knows the catalog holds records behind it: a
+/// walk that exhausted the catalog names no continuation. The cursor
+/// being the identity and not an offset, the page that follows it starts
+/// where the page before stopped, in the same order, whatever was written
+/// in between.
+async fn the_page_of_records(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    query: &mcp::ListQuery,
+) -> Result<(Vec<Record>, Option<mcp::Cursor>, BTreeMap<String, String>), Failure> {
+    let mut latest = TheLatest::default();
+    let mut records: Vec<Record> = Vec::with_capacity(query.limit);
+    let mut after = query
+        .cursor
+        .as_ref()
+        .map(|cursor| (cursor.name.clone(), cursor.version.clone()));
+    let mut follows = false;
+    loop {
+        let window =
+            the_private_window(state, context, repository, after.clone(), query.limit).await?;
+        let mut consumed = 0usize;
+        for record in &window.records {
+            consumed += 1;
+            if the_record_matches(state, context, repository, record, query, &mut latest).await? {
+                records.push(record.clone());
+                if records.len() == query.limit {
+                    break;
+                }
+            }
+        }
+        if consumed < window.records.len() {
+            follows = true;
+            break;
+        }
+        after = window.after.clone();
+        if records.len() == query.limit && window.more {
+            follows = true;
+            break;
+        }
+        if !window.more {
+            break;
+        }
+    }
+    let next = if follows && records.len() == query.limit {
+        records
+            .last()
+            .map(|record| mcp::Cursor::of(&record.name, &record.version))
     } else {
         None
     };
-    page.shrink_to_fit();
-    (page, next)
+    Ok((records, next, latest.the_map()))
 }
 
 /// The answer of a listing: the records and the page they belong to.
@@ -1571,7 +1985,8 @@ fn the_page<T: Pageable>(records: Vec<T>, query: &mcp::ListQuery) -> (Vec<T>, Op
 /// registry by default, or the group of the catalogs the `catalog`
 /// parameter names. The two listings walk their records with the same
 /// cursor and the same filters; the group says, of every record, where
-/// it came from.
+/// it came from. Both ask the catalog for **one page**, and the catalog
+/// hands one window of the world at a time.
 async fn the_listing(
     state: &AppState,
     context: &VerifiedContext,
@@ -1584,36 +1999,36 @@ async fn the_listing(
     match view {
         TheCatalogView::Registry(repository) => {
             the_decision(state, context, &repository)?;
-            let records = the_records(state, context, &repository).await?;
-            let latest = the_latest(&records);
-            let (page, next) = the_page(records, query);
+            let (page, next, latest) =
+                the_page_of_records(state, context, &repository, query).await?;
             let mut servers = Vec::with_capacity(page.len());
             for record in &page {
                 let document = the_document(state, &record.digest).await?;
                 servers.push(the_server_response(record, &document, &latest));
             }
-            let mut metadata = json!({ "count": servers.len() });
-            if let Some(cursor) = next {
-                metadata["nextCursor"] = Value::String(cursor.as_str());
-            }
-            Ok(json!({ "servers": servers, "metadata": metadata }))
+            Ok(the_listing_answer(servers, next))
         }
         TheCatalogView::Group(group) => {
-            let (records, collisions) = the_group_records(state, context, &group).await?;
-            let latest = the_latest(&records);
-            let (page, next) = the_page(records, query);
+            let (page, collisions, next, latest) =
+                the_group_page(state, context, &group, query).await?;
             let mut servers = Vec::with_capacity(page.len());
             for record in &page {
                 let document = the_document(state, &record.digest).await?;
                 servers.push(the_group_item(record, &document, &latest, &collisions));
             }
-            let mut metadata = json!({ "count": servers.len() });
-            if let Some(cursor) = next {
-                metadata["nextCursor"] = Value::String(cursor.as_str());
-            }
-            Ok(json!({ "servers": servers, "metadata": metadata }))
+            Ok(the_listing_answer(servers, next))
         }
     }
+}
+
+/// The document of a listing: the page of servers and the metadata that
+/// names the cursor of continuation, when the walk knows there is more.
+fn the_listing_answer(servers: Vec<Value>, next: Option<mcp::Cursor>) -> Value {
+    let mut metadata = json!({ "count": servers.len() });
+    if let Some(cursor) = next {
+        metadata["nextCursor"] = Value::String(cursor.as_str());
+    }
+    json!({ "servers": servers, "metadata": metadata })
 }
 
 /// The decision of Cedar over the registry of the account.
@@ -1747,15 +2162,22 @@ pub async fn list_versions(
         None => Err(Failure::not_found(SERVER_NOT_FOUND)),
         Some(TheCatalogView::Registry(repository)) => {
             the_decision(&state, &context, &repository)?;
-            let records = the_records(&state, &context, &repository).await?;
-            let latest = the_latest(&records);
-            let mut versions: Vec<&Record> = records
-                .iter()
-                .filter(|record| record.name == name.as_str())
-                .collect();
-            if versions.is_empty() {
+            // The versions of one name are an exact read: the rows of the
+            // name, reached through the canonical key of the package. The
+            // rule of the latest is asked with the same read.
+            let records = the_records_of_name(&state, &context, &repository, name.as_str()).await?;
+            if records.is_empty() {
                 return Err(Failure::not_found(SERVER_NOT_FOUND));
             }
+            let mut latest = TheLatest::default();
+            let latest_version = latest
+                .of_private(&state, &context, &repository, name.as_str())
+                .await?;
+            let latest = match latest_version {
+                Some(version) => BTreeMap::from([(name.as_str().to_string(), version)]),
+                None => BTreeMap::new(),
+            };
+            let mut versions: Vec<&Record> = records.iter().collect();
             // The most recent first, and the version settles the tie: two
             // versions published in the same instant are ordered by their text,
             // so that the answer is the same for every client.
@@ -1774,15 +2196,19 @@ pub async fn list_versions(
             Ok(Json(json!({ "servers": servers, "metadata": metadata })))
         }
         Some(TheCatalogView::Group(group)) => {
-            let (records, collisions) = the_group_records(&state, &context, &group).await?;
-            let latest = the_latest(&records);
-            let mut versions: Vec<&GroupRecord> = records
-                .iter()
-                .filter(|record| record.name == name.as_str())
-                .collect();
-            if versions.is_empty() {
+            let (records, collisions) =
+                the_group_records_of_name(&state, &context, &group, name.as_str()).await?;
+            if records.is_empty() {
                 return Err(Failure::not_found(SERVER_NOT_FOUND));
             }
+            let latest = mcp::the_latest_versions(records.iter().map(|record| {
+                (
+                    record.name.as_str(),
+                    record.version.as_str(),
+                    record.published_at,
+                )
+            }));
+            let mut versions: Vec<&GroupRecord> = records.iter().collect();
             versions.sort_by(|one, other| {
                 other
                     .published_at
@@ -1826,8 +2252,18 @@ pub async fn get_version(
     match view {
         TheCatalogView::Registry(repository) => {
             the_decision(&state, &context, &repository)?;
-            let records = the_records(&state, &context, &repository).await?;
-            let latest = the_latest(&records);
+            // The exact read of the name: the version asked for is found
+            // among the rows of that name, and the rule of the latest is
+            // asked with the same read.
+            let records = the_records_of_name(&state, &context, &repository, name.as_str()).await?;
+            let mut latest = TheLatest::default();
+            let latest_version = latest
+                .of_private(&state, &context, &repository, name.as_str())
+                .await?;
+            let latest = match latest_version {
+                Some(version) => BTreeMap::from([(name.as_str().to_string(), version)]),
+                None => BTreeMap::new(),
+            };
             let wanted = if version == "latest" {
                 latest.get(name.as_str()).cloned()
             } else {
@@ -1844,8 +2280,15 @@ pub async fn get_version(
             Ok(Json(the_server_response(record, &document, &latest)))
         }
         TheCatalogView::Group(group) => {
-            let (records, collisions) = the_group_records(&state, &context, &group).await?;
-            let latest = the_latest(&records);
+            let (records, collisions) =
+                the_group_records_of_name(&state, &context, &group, name.as_str()).await?;
+            let latest = mcp::the_latest_versions(records.iter().map(|record| {
+                (
+                    record.name.as_str(),
+                    record.version.as_str(),
+                    record.published_at,
+                )
+            }));
             let wanted = if version == "latest" {
                 latest.get(name.as_str()).cloned()
             } else {
@@ -1895,8 +2338,18 @@ pub async fn describe(
     match view {
         TheCatalogView::Registry(repository) => {
             the_decision(&state, &context, &repository)?;
-            let records = the_records(&state, &context, &repository).await?;
-            let latest = the_latest(&records);
+            // The exact read of the name: the version asked for is found
+            // among the rows of that name, and the rule of the latest is
+            // asked with the same read.
+            let records = the_records_of_name(&state, &context, &repository, name.as_str()).await?;
+            let mut latest = TheLatest::default();
+            let latest_version = latest
+                .of_private(&state, &context, &repository, name.as_str())
+                .await?;
+            let latest = match latest_version {
+                Some(version) => BTreeMap::from([(name.as_str().to_string(), version)]),
+                None => BTreeMap::new(),
+            };
             let wanted = if version == "latest" {
                 latest.get(name.as_str()).cloned()
             } else {
@@ -1927,8 +2380,15 @@ pub async fn describe(
             // resolved: the decision over the group is the same one
             // question with the same action, and it was answered before
             // any record was read.
-            let (records, collisions) = the_group_records(&state, &context, &group).await?;
-            let latest = the_latest(&records);
+            let (records, collisions) =
+                the_group_records_of_name(&state, &context, &group, name.as_str()).await?;
+            let latest = mcp::the_latest_versions(records.iter().map(|record| {
+                (
+                    record.name.as_str(),
+                    record.version.as_str(),
+                    record.published_at,
+                )
+            }));
             let wanted = if version == "latest" {
                 latest.get(name.as_str()).cloned()
             } else {

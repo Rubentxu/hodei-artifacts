@@ -89,6 +89,11 @@ pub struct SyncParameters {
 pub struct MirrorParameters {
     /// How many descriptors the page brings.
     limit: Option<String>,
+    /// The identity the page starts behind, as the metadata of the page
+    /// before named it (`name:version`). The cursor is the identity and not
+    /// an offset: a page that follows it starts where the page before
+    /// stopped, in the same order, whatever was written in between.
+    cursor: Option<String>,
 }
 
 /// The decision of a revision.
@@ -879,25 +884,70 @@ pub async fn list_servers(
     let Query(parameters) = query.map_err(|rejection| the_malformed("query", rejection))?;
     let context = authenticate(&state, &headers).await?;
     let limit = the_limit(parameters.limit.as_deref())?;
+    // The cursor is read **before** anything is served and the permission
+    // is decided **before** anything is read: a name that is not to be
+    // served does not come back, not even through the cursor of a page.
+    let after = match parameters.cursor.as_deref() {
+        None | Some("") => None,
+        Some(text) => {
+            let cursor = mcp::Cursor::parse(text)
+                .ok_or_else(|| Failure::bad_request("the cursor is not a cursor of this mirror"))?;
+            Some((cursor.name, cursor.version))
+        }
+    };
     let Some(repository) = the_mirror_repository_of(&state, &context).await? else {
         return Ok(Json(json!({ "servers": [], "metadata": { "count": 0 } })));
     };
     the_permission(&state, &context, &repository)?;
-    let records = the_records(&state, &context, &repository).await?;
+    // The page: the servable records that follow the identity, one window
+    // of the catalog at a time. The catalog is asked for what the page is
+    // missing, never for the whole mirror.
     let now = state.identity.now();
     let mut servers = Vec::new();
-    for record in records {
-        if !record.is_servable(now) {
-            continue;
+    let mut last_served: Option<(String, String)> = None;
+    let mut after = after;
+    let mut follows = false;
+    loop {
+        let window = the_window(
+            &state,
+            &context,
+            &repository,
+            after.clone(),
+            limit - servers.len(),
+        )
+        .await?;
+        let mut consumed = 0usize;
+        for record in &window.records {
+            consumed += 1;
+            servers.push(the_record_view(record, now));
+            last_served = Some((record.name.clone(), record.version.clone()));
+            if servers.len() == limit {
+                break;
+            }
         }
-        servers.push(the_record_view(&record, now));
-        if servers.len() >= limit {
+        if consumed < window.records.len() {
+            follows = true;
+            break;
+        }
+        after = window.after.clone();
+        if servers.len() == limit && window.more {
+            follows = true;
+            break;
+        }
+        if !window.more {
             break;
         }
     }
+    let mut metadata = json!({ "count": servers.len() });
+    if follows
+        && servers.len() == limit
+        && let Some((name, version)) = last_served
+    {
+        metadata["nextCursor"] = Value::String(mcp::Cursor::of(&name, &version).as_str());
+    }
     Ok(Json(json!({
         "servers": servers,
-        "metadata": { "count": servers.len() },
+        "metadata": metadata,
     })))
 }
 
@@ -1121,47 +1171,165 @@ fn the_permission(
     }
 }
 
-/// The records of the mirror of the account.
+/// One window of the walk of the mirror: the servable records that follow
+/// an identity.
+pub(crate) struct TheMirrorWindow {
+    /// The records of the window, in the order of the identity: the name,
+    /// then the version as text.
+    pub records: Vec<MirrorRecord>,
+    /// The identity to continue behind: the last row the catalog handed,
+    /// served or not.
+    pub after: Option<(String, String)>,
+    /// Whether the catalog may hold more rows behind this window.
+    pub more: bool,
+}
+
+/// The walk of the mirror is over the **documents** of the manufacturer,
+/// not over the records: the document of a mirrored descriptor carries the
+/// coordinates of the identity (`name` at `version`), while the record
+/// travels under companion coordinates addressed by its content. The
+/// identity the cursor names is the identity the document rows sort by.
+/// For every document row the **record** is read at its exact path: the
+/// record is the one that says whether the descriptor is servable, and a
+/// document whose record is missing is not a descriptor this mirror
+/// promises.
 ///
-/// It is read by the mirror listing and by the **group of the catalogs**
-/// (HSP-383), whose members are read in the order of the group and whose
-/// mirror member contributes the records that are servable.
-pub(crate) async fn the_records(
+/// A row is a document of the mirror when its path **and** its coordinates
+/// carry the same identity, the mark only the synchronization sets, and
+/// the record it names carries the digest of the very document the row
+/// holds: an identity that does not add up is not half-served, it is the
+/// same refusal a composition whose records do not agree answers with.
+pub(crate) async fn the_window(
     state: &AppState,
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,
-) -> Result<Vec<MirrorRecord>, Failure> {
+    after: Option<(String, String)>,
+    take: usize,
+) -> Result<TheMirrorWindow, Failure> {
     let (reader, _) = the_catalog(state)?;
-    let assets = reader
-        .assets_under(context.account().as_str(), &repository.repo_key, "records/")
-        .await
-        .map_err(|error| the_catalog_error(&error))?;
-    let mut records = Vec::with_capacity(assets.len());
-    for asset in assets {
-        if mirror::the_record_at(&asset.asset_path).is_none() {
-            continue;
-        }
-        if let Some(record) = the_record(
-            state,
-            reader.as_ref(),
-            context.account().as_str(),
-            &asset.asset_path,
-        )
-        .await?
-        {
+    let account = context.account().as_str();
+    let mut records: Vec<MirrorRecord> = Vec::new();
+    let mut after = after;
+    let mut more = false;
+    while records.len() < take {
+        let page = reader
+            .assets_page(
+                account,
+                &repository.repo_key,
+                mirror::THE_DOCUMENTS_PREFIX,
+                after
+                    .as_ref()
+                    .map(|(name, version)| (name.as_str(), version.as_str())),
+                take - records.len(),
+            )
+            .await
+            .map_err(|error| the_catalog_error(&error))?;
+        let handed = page.items.len();
+        more = page.more;
+        for asset in page.items {
+            after = Some((
+                asset.coordinates.package_name.clone(),
+                asset.coordinates.package_version.clone(),
+            ));
+            let Some((name, version)) = mirror::the_document_at(&asset.asset_path) else {
+                continue;
+            };
+            if name != asset.coordinates.package_name
+                || version != asset.coordinates.package_version
+            {
+                continue;
+            }
+            let parsed = mcp::ServerName::parse(&name).map_err(|_| the_divergent_identity())?;
+            let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &version);
+            let Some(record) = the_record(state, reader.as_ref(), account, &record_path).await?
+            else {
+                continue;
+            };
+            if record.name != name || record.version != version {
+                continue;
+            }
+            let now = state.identity.now();
+            if !record.is_servable(now) {
+                continue;
+            }
+            if record.provenance.document_digest != asset.digest.value {
+                return Err(the_divergent_identity());
+            }
             records.push(record);
+            if records.len() == take {
+                break;
+            }
+        }
+        if handed == 0 || !more || records.len() == take {
+            break;
         }
     }
-    records.sort_by(|one, other| {
-        one.name
-            .cmp(&other.name)
-            .then_with(|| one.version.cmp(&other.version))
-    });
+    Ok(TheMirrorWindow {
+        records,
+        after,
+        more,
+    })
+}
+
+/// The servable records of one name, read by the identity.
+///
+/// It is the exact read the group composes with: the rows of the name,
+/// reached through the canonical key of the package, without walking the
+/// catalog.
+pub(crate) async fn the_records_of_name(
+    state: &AppState,
+    context: &VerifiedContext,
+    repository: &RepositoryDescriptor,
+    name: &str,
+) -> Result<Vec<MirrorRecord>, Failure> {
+    let (reader, _) = the_catalog(state)?;
+    let account = context.account().as_str();
+    let assets = reader
+        .assets_of_package(
+            account,
+            &repository.repo_key,
+            mirror::THE_DOCUMENTS_PREFIX,
+            name,
+        )
+        .await
+        .map_err(|error| the_catalog_error(&error))?;
+    let now = state.identity.now();
+    let mut records = Vec::with_capacity(assets.len());
+    for asset in assets {
+        let Some((asset_name, version)) = mirror::the_document_at(&asset.asset_path) else {
+            continue;
+        };
+        if asset_name != name || version != asset.coordinates.package_version {
+            continue;
+        }
+        let parsed = mcp::ServerName::parse(&name).map_err(|_| the_divergent_identity())?;
+        let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &version);
+        let Some(record) = the_record(state, reader.as_ref(), account, &record_path).await? else {
+            continue;
+        };
+        if record.name != name || record.version != version {
+            continue;
+        }
+        if !record.is_servable(now) {
+            continue;
+        }
+        if record.provenance.document_digest != asset.digest.value {
+            return Err(the_divergent_identity());
+        }
+        records.push(record);
+    }
+    records.sort_by(|one, other| one.version.cmp(&other.version));
     Ok(records)
 }
 
+/// The refusal of a mirror whose document and record do not agree: the
+/// answer would name one identity and serve the provenance of another.
+fn the_divergent_identity() -> Failure {
+    Failure::unavailable("the mirror of the account does not agree with its records")
+}
+
 /// The record at a path, if there is one.
-async fn the_record(
+pub(crate) async fn the_record(
     state: &AppState,
     reader: &dyn CatalogReader,
     account: &str,
