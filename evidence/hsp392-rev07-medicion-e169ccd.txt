@@ -1,0 +1,162 @@
+HSP-392 - [REV-07] Piloto de presupuesto de entrega: mediciones del flujo
+==========================================================================
+
+Fecha: 2026-12-06. Trabajador: worker HSP-392 (piloto de medicion).
+Arbol medido (vueltas R1-R4): e169ccdb0422c0a5a7b9d8dc81404362f1aab21b
+  rama feat/hsp-392-rev07-delivery-pilot, base origin/main = 24ca1db.
+Mecanismo demostrado (demos de presupuesto): 3e0521a2a8077e2c0c4c5e9a402542c252729827
+  y su fix b009596 (ver hsp392-rev07-presupuesto-3e0521a.txt).
+
+Cambio representativo (declarado)
+---------------------------------
+La forma del cambio de esta ola (HSP-390: catalogo + tests + docs), aplicada
+como cambio real commiteado:
+
+  feat(catalog): cuenta las observaciones que verifican para un build (cambio representativo HSP-392)
+
+  - crates/hodei-catalog/src/conformance.rs: count_verified_observations
+    (funcion pura nueva) + test unitario counted_observations_are_only_the_ones_that_verify.
+  - docs/community/ecosystems.md: parrafo de producto sobre la lectura del conteo.
+
+Plan que el planner genera para ese cambio (target/test-affected/plan.json de
+las vueltas): 6 gates
+
+  test:hodei-artifacts-api        exclusivo  (depende de hodei-catalog)
+  fmt:hodei-catalog               aislado    (directo)
+  clippy:hodei-catalog            aislado    (directo)
+  test:hodei-catalog              aislado    (directo)
+  test:hodei-catalog-storage      aislado    (depende de hodei-catalog)
+  test:hodei-trust-policy-storage exclusivo  (depende de hodei-catalog)
+
+con un compile_plan unico (cargo test --no-run -p hodei-artifacts-api
+-p hodei-catalog -p hodei-catalog-storage -p hodei-trust-policy-storage) y
+dos lanes (parallel_isolated hasta 4, serial_exclusive 1 a la vez).
+
+Protocolo (declarado; igual para todas las vueltas)
+---------------------------------------------------
+- Maquina: 64 cores; sin otros builds: pgrep cargo/rustc = 0 antes de cada
+  vuelta (registrado en R1.meta/R2.meta/R3.meta/R4.meta); carga base 1.9-5.
+- CARGO_TARGET_DIR=$PWD/target aislado.
+- bounded auto: cada paso corre bajo systemd-run --scope con CPUQuota=600%,
+  MemoryMax=32G, TasksMax=4096, nice 10, ionice c2 n7; dentro, bld derivaria
+  a dev-rust.slice, que NO esta configurada en esta maquina (aviso registrado:
+  "se ejecuta sin reparto de recursos"): la cuota la aplican las propiedades
+  del scope, no una slice.
+- sccache es el rustc-wrapper declarado en ~/.cargo/config.toml: el "frio" es
+  frio de target-dir, no absoluto (la cache de compilacion comparte huellas
+  entre vueltas y worktrees). Todas las vueltas comparadas comparten la misma
+  trayectoria de cache, asi que las comparaciones conservan validez; el coste
+  absoluto de un frio sin cache queda NOT_RUN.
+- HODEI_GRAPH_IT_ENDPOINT sin definir: los ITs de Dgraph no ejecutan nada.
+ Precision honesta: sus funciones de test devuelven temprano y cargo los
+  cuenta como pases triviales (p.ej. "test the_suite_is_gated_on_a_real_graph
+  ... ok" en el log del gate raiz); el salto es visible en el LOG por el nombre
+  del test y en el flujo normal lo declara scripts/dgraph-it-gate.sh (que no
+  forma parte del gate selectivo), pero el conteo de cargo no lo separa. Es un
+  limite de visibilidad del mecanismo actual, declarado.
+- Fallo externo constante y declarado: test:hodei-artifacts-api FALLA en
+  hsp217_galaxy_client porque falta el binario ansible-galaxy en esta maquina
+  (la suite fija ansible-core 2.19.x, encontrado ""). No es atribuible al
+  cambio (conformance.rs + docs). cargo para el gate raiz en el primer binario
+  que falla (fail-fast): de los 201 binarios de test del paquete raiz solo
+  corrieron los 39 anteriores a hsp217 en NINGUNA vuelta de mas: identico en
+  las 4 vueltas, la comparacion conserva validez.
+- R2/R3/R4 corren scripts/test-affected.sh origin/main; R1 corre un driver
+  (pilotaje en /tmp, no commiteado) que replica la forma legacy pre-HSP-348
+  con el MISMO wrapper de run_step (bounded + GNU time) y la misma inyeccion
+  --test-threads=1 del carril exclusivo.
+
+Vueltas (mismo cambio, mismas garantias, recursos equivalentes)
+---------------------------------------------------------------
+  R1  forma legacy (compila por gate, secuencial)   target LIMPIO
+  R2  flujo actual (compile-once + lanes)           target LIMPIO
+  R3  re-corrida del mismo cambio                   target tibio (estado tras R1)
+  R4  re-corrida del mismo cambio                   target tibio (estado tras R3)
+
+Tabla por vuelta (fases separadas; fuentes: report.json + phases.tsv para
+R2-R4, R1.phases.tsv para R1; wall = wall_duration_ms; R1 wall = suma de
+fases por ser secuencial):
+
+  vuelta  wall     compilacion                          enlazado   ejecucion  setup(fmt)
+  R1      537.8 s  215.0 s en 5 pasos (1)               293.5 s    28.9 s     0.48 s
+  R2      551.3 s  419.1 s compile_plan (2) + 91.3 s clippy  (incluidos en compile_plan)  147.3 s  0.49 s
+  R3      38.8 s   11.5 s compile_plan + 0.78 s clippy  (incluido)  28.3 s     0.48 s
+  R4      28.1 s   0.99 s compile_plan + 0.76 s clippy  (incluido)  28.1 s     0.51 s
+
+  (1) R1 compila por gate: api 142.6 + catalog 9.8 + catalog-storage 35.3 +
+      trust-policy 10.4 + clippy 16.9. Enlazado por gate: api 266.9 + catalog
+      13.8 + catalog-storage 8.2 + trust-policy 4.6.
+  (2) compile_plan mide `cargo test --no-run` (check + codegen + enlazado
+      agrupados): compilacion y enlazado separados solo existen en la forma
+      legacy (R1); es un limite del mecanismo actual, no de la medicion.
+
+Resultados por vuelta (identicos en garantias):
+  R1/R2/R3/R4: 5 gates PASS + test:hodei-artifacts-api FAIL (causa externa
+  galaxy, ver arriba). Un FAIL externo constante no invalida la medicion de
+  coste y el flujo no lo disimula: informe FAIL, exit 1, sin falso verde.
+
+p95 por fase entre vueltas de la misma forma (n declarado)
+----------------------------------------------------------
+  frio  R1 n=1: wall p95 = 537.8 s
+  frio  R2 n=1: wall p95 = 551.3 s
+        (una vuelta fria por forma: repetir frios no pagaba la evidencia
+        extra; el p95 frio con n>=2 queda NOT_RUN)
+  tibio R3+R4 n=2: wall p95 = 38.8 s; compilacion p95 = 12.3 s;
+        ejecucion p95 = 28.3 s; con n=2 el p95 es el maximo de las vueltas.
+
+Comparaciones medidas (no prometidas)
+-------------------------------------
+A. compile-once del plan (R1 vs R2, ambas con target limpio):
+   trabajo de compilacion+enlazado de los 4 gates de test:
+     R1 por gate: 491.6 s   ->   R2 una vez: 419.1 s   =  72.5 s menos (14.7%)
+   NOTA honesta que la medicion obliga a hacer: el wall TOTAL sale casi igual
+   (R1 537.8 s vs R2 551.3 s) porque la forma secuencial calentaba por
+   accidente el espacio check->clippy: clippy:hodei-catalog costo 16.9 s en R1
+   (tras el check del gate raiz, que rellena el cache de metadata de
+   dependencias que clippy reutiliza) frente a 91.3 s en R2 (clippy frio dentro
+   de su lane, sin compartir espacio de artefactos con compile_plan). El
+   ahorro de compile-once es real en TRABAJO de compilacion; el wall de esta
+   muestra lo enmascara. Mejora propuesta (no implementada): ver informe.
+
+B. re-corrida del mismo cambio (R2 frio vs R3 tibio): 551.3 s -> 38.8 s =
+   512.5 s menos (92.9%).
+   - Lo que se SALTA con procedencia comprobable: la compilacion y el
+     enlazado (fingerprints de cargo sobre arbol y SHA identicos:
+     compile_plan 419.1 s -> 11.5 s de revalidacion sobre el target heredado
+     de la forma legacy; en R4, sobre target de la misma forma, 0.99 s;
+     clippy 91.3 s -> 0.8 s).
+   - Lo que SE RE-EJECUTA siempre: todas las garantias de test (147.3 s de
+     ejecucion en R2; 28.3 s en R3). El mecanismo actual NO tiene recibos de
+     ejecucion reutilizables: un gate que paso para una revision equivalente
+     se vuelve a correr entero. Es el limite central que el piloto deja
+     medido, y el hueco que una propuesta de recibos (V0-V4) tendria que
+     cerrar; NO se implementa aqui sin manda.
+
+C. vuelta tibia estable (R4): 28.1 s, de las cuales 28.1 s son ejecucion:
+   en estado estable el coste del flujo es practicamente solo re-ejecutar
+   garantias.
+
+CPU y memoria por paso (GNU time dentro del scope; muestras)
+------------------------------------------------------------
+  R2 compile_plan: cpu user 744.1 s + sys 160.9 s; max RSS 2.64 GB.
+  R2 clippy:catalog: cpu user 6.5 s + sys 1.8 s; max RSS 551 MB.
+  R2 test:hodei-catalog: cpu user 23.6 s + sys 3.9 s; max RSS 692 MB.
+  (el agregado por vuelta completa no se consolido: NOT_RUN)
+
+Not_run y limites de esta medicion
+----------------------------------
+- Frio absoluto (sin cache sccache): NOT_RUN.
+- p95 frio con n>=2: NOT_RUN (una vuelta fria por forma).
+- ITs de Dgraph del gate raiz: NOT_RUN (auto-skip sin endpoint; el carril
+  propio hsp392-* no se levanto: el piloto mide el flujo del dia a dia).
+- CPU/RSS agregados del workflow completo: NOT_RUN (por paso, si).
+- Binarios de test del gate raiz posteriores a hsp217_galaxy_client: no
+  corrieron en ninguna vuelta (fail-fast de cargo ante el fallo externo).
+
+Artefactos
+----------
+- /tmp preservado durante la sesion: rounds/R1 (R1.phases.tsv, R1.results.tsv,
+  logs), rounds/R2, rounds/R3, rounds/R4 (report.json, phases.tsv, results.tsv,
+  plan.json, logs/, run-record.json de target/reports/runs).
+- El historico de coste de las vueltas R2-R4 quedo registrado por el propio
+  flujo en target/reports/runs/20261206T02*.json con render index.html.
