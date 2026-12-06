@@ -93,6 +93,15 @@ for f in "$chart"/fixtures/profile-{nano,lean,balanced,external}.yaml; do
 done
 nano=$(helm template t "$chart" -f "$chart/fixtures/profile-nano.yaml")
 check "fixture nano: one writer, filesystem backend, CAS path, PVC volume" "$([ "$(q "$nano" "$dep | .spec.replicas")" = 1 ] && [ "$(envval "$nano" HODEI_CONTENT__BACKEND)" = filesystem ] && [ "$(envval "$nano" HODEI_CONTENT__CAS_PATH)" = /var/lib/hodei/cas ] && [ -n "$(q "$nano" "$dep | .spec.template.spec.volumes[]? | select(.persistentVolumeClaim) | .name")" ] && [ -z "$(envof "$nano" HODEI_CONTENT__S3__BUCKET)" ] && echo ok || echo no)"
+# HSP-407: the single writer cannot tolerate an overlapping rollout: the
+# strategy must be Recreate, with no rollingUpdate surge bounds, no HPA and
+# no embedded secret; the contract projection names the resolved strategy.
+check "fixture nano: Recreate strategy, no rollingUpdate surge bounds" "$([ "$(q "$nano" "$dep | .spec.strategy.type")" = Recreate ] && [ "$(q "$nano" "$dep | .spec.strategy.rollingUpdate")" = null ] && echo ok || echo no)"
+check "fixture nano: no HPA is rendered (one writer, no autoscaling)" "$([ -z "$(q "$nano" 'select(.kind=="HorizontalPodAutoscaler") | .kind')" ] && echo ok || echo no)"
+check "fixture nano: no Secret rendered" "$([ -z "$(q "$nano" 'select(.kind=="Secret") | .kind')" ] && echo ok || echo no)"
+check "fixture nano: projection declares rollout.strategy Recreate" "$(grep -q 'strategy: Recreate' <<<"$(q "$nano" "$bindcm")" && echo ok || echo no)"
+check "fixture nano: an explicit RollingUpdate override fails (two writers)" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-nano.yaml" --set deployment.strategy=RollingUpdate)" = no ] && echo ok || echo no)"
+check "fixture nano: an unknown strategy name fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-nano.yaml" --set deployment.strategy=BlueGreen)" = no ] && echo ok || echo no)"
 extern=$(helm template t "$chart" -f "$chart/fixtures/profile-external.yaml")
 check "fixture external: declared family reaches the environment" "$([ "$(envval "$extern" HODEI_CONTENT__S3__PROFILE)" = aws ] && echo ok || echo no)"
 check "fixture external: custom CA mounted and announced as AWS_CA_BUNDLE" "$([ "$(envval "$extern" AWS_CA_BUNDLE)" = /etc/hodei/s3/ca.crt ] && [ -n "$(q "$extern" "$dep | .spec.template.spec.containers[0].volumeMounts[]? | select(.name==\"s3-ca\") | .mountPath")" ] && echo ok || echo no)"
@@ -103,7 +112,7 @@ for f in "$chart"/fixtures/rojo-two-authorities.yaml "$chart"/fixtures/invalid-*
   if helm template t "$chart" -f "$f" >/dev/null 2>/tmp/hsp404-err; then
     check "fixture $n fails" no
   else
-    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|retention.days\|contentFamily\|s3.endpoint is required" /tmp/hsp404-err && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
+    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required" /tmp/hsp404-err && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
   fi
 done
 

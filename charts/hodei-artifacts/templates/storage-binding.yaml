@@ -19,6 +19,10 @@ data:
     provider: {{ $binding.provider }}
     profile: {{ $binding.profile }}
     backend: {{ $binding.backend }}
+    rollout:
+      # The resolved Deployment strategy (HSP-407): Recreate under the
+      # filesystem authority, RollingUpdate elsewhere.
+      strategy: {{ $binding.strategy }}
     contentFamily: {{ $binding.family | default "unknown" | quote }}
     authority:
       kind: {{ $binding.authorityKind }}

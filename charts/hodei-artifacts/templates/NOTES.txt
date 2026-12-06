@@ -8,6 +8,25 @@ family {{ $binding.family | default "unknown" }}{{ if $binding.bucket }}, bucket
 {{- if $binding.credentialMode }}
 Credentials: {{ $binding.credentialMode }}{{ if $binding.secretName }} (Secret {{ $binding.secretName }}){{ end }}.
 {{- end }}
+{{- if eq $binding.backend "filesystem" }}
+
+SINGLE-WRITER FILESYSTEM CONTRACT (HSP-407):
+- The Deployment rolls out with Recreate: the old pod ends before the new one
+  starts, so an upgrade can never run two writers on claim {{ $binding.existingClaim }}.
+  Every upgrade has a short service interruption: that is the price of exactly
+  one writer. No HPA is rendered and none must target this Deployment.
+- The claim is yours (BYO). Prefer ReadWriteOncePod when your CSI driver
+  supports it: ReadWriteOnce does NOT guarantee writer exclusivity, it only
+  pins the volume to one node. With RWO the fencing stays operational: one
+  replica, and on failover terminate the old pod fully before the claim
+  mounts on another node. Failover and upgrade are manual.
+- `helm uninstall` does not delete your claim: the CAS survives the
+  uninstall. What decides the data's fate on release is the reclaimPolicy of
+  its PV (Retain keeps the bytes, Delete removes them with the claim).
+- Staging lives inside the CAS path ({{ $binding.casPath }}/staging): publish
+  renames stay atomic on one filesystem. Do not split CAS and staging across
+  volumes, and do not present this local storage as HA.
+{{- end }}
 The projection of the contract (no secret values) is the ConfigMap
 {{ include "hodei.fullname" . }}-storage-binding: capacity, retention, redundancy,
 provider compatibility and role owners, consumable by an installation doctor.

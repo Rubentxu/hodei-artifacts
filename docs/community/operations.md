@@ -478,7 +478,52 @@ de actualizar:
 Con Compose, el fichero se exige con `:?`: sin `HODEI_SIGNING_KEY_FILE`,
 `compose up` falla en vez de arrancar sin clave.
 
-## 7. Documentos relacionados
+## 7. Perfil Nano en Kubernetes: un único escritor sobre filesystem
+
+El chart de Helm (`charts/hodei-artifacts`, perfil `nano` con
+`storageBinding.provider: filesystem`) declara el CAS sobre un PVC existente
+que aporta el operador (BYO) con **exactamente un escritor**. El detalle del
+render está en el [README del chart](../../charts/hodei-artifacts/README.md);
+aquí queda el contrato operativo que ese perfil impone:
+
+- **Rollout `Recreate`.** El `Deployment` del perfil Nano renderiza
+  `strategy.type: Recreate`: el pod viejo termina antes de que arranque el
+  nuevo, así que una actualización no puede abrir dos escritores sobre el
+  mismo claim. El precio es una interrupción breve de servicio en cada
+  actualización. El chart rechaza declarar `RollingUpdate` bajo este
+  proveedor (falla el render), no renderiza ningún HPA y `replicaCount`
+  mayor que 1 también falla: no conectes un HPA externo a este Deployment.
+- **RWO no garantiza exclusividad; RWOP cuando el CSI lo permita.** El modo
+  de acceso lo declara el claim del operador. `ReadWriteOnce` (RWO) solo fija
+  el volumen a un nodo: no impide dos pods del mismo nodo montándolo. La
+  preferencia del contrato es `ReadWriteOncePod` (RWOP), que sí excluye a
+  nivel de pod, cuando el driver CSI lo soporta. Con RWO la exclusividad es
+  política operativa: una réplica y, en un failover, el pod viejo debe
+  terminar por completo antes de montar el claim en otro nodo.
+- **Failover y upgrade manuales.** No hay ningún mecanismo que mueva el
+  escritor solo: mover el CAS a otro nodo es una operación manual (drenar el
+  pod viejo, esperar su terminación completa y dejar que el claim se monte en
+  el nodo nuevo). La copia previa de la sección 4 sigue siendo la red de
+  seguridad antes de cualquier upgrade o failover.
+- **Retención del CAS ante uninstall.** El chart no crea el claim del CAS:
+  `helm uninstall` no lo borra y el CAS sobrevive a la desinstalación. El
+  destino de los bytes al soltar el release lo decide la `reclaimPolicy` del
+  PV subjacente: `Retain` conserva los bytes, `Delete` los pierde junto con
+  el claim. (Las PVC que el chart sí crea, Garage y Dgraph, hoy no declaran
+  la anotación `helm.sh/resource-policy`.)
+- **CAS y staging en el mismo filesystem.** El producto escribe el staging de
+  las subidas dentro del propio CAS (`<content.cas_path>/staging`,
+  `crates/hodei-hub/src/blob.rs`), así que publicar termina en un renombrado
+  atómico dentro del mismo volumen. El chart solo inyecta
+  `HODEI_CONTENT__CAS_PATH`, la única variable del camino que el producto
+  lee; no hay variables de producto para separar CAS y staging y separarlos
+  rompería el renombrado atómico.
+- **Sin promesa de HA.** Una réplica API, un escritor, `Recreate`: el
+  almacenamiento local del perfil Nano no es alta disponibilidad ni tolera el
+  fallo de un nodo; la disponibilidad la aporta la operación (copias de la
+  sección 4 y failover manual).
+
+## 8. Documentos relacionados
 
 - [`configuration.md`](configuration.md): claves, variables y perfiles.
 - [`release-notes-template.md`](release-notes-template.md): plantilla de notas de versión.

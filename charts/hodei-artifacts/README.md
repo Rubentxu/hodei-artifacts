@@ -14,13 +14,16 @@ Si algo de aquí discrepa del código, manda el código.
   lleva el motor embebido (RocksDB), así que `helm template` falla con un
   mensaje que remite al perfil `graph`.
 - El perfil `graph` (`values.yaml`, por defecto) renderiza una API sin estado
-  (`replicaCount >= 1`, `RollingUpdate`, sin PVC, `PodDisruptionBudget`) que
+  (`replicaCount >= 1`, `RollingUpdate`, sin PVC) que
   llega al Alpha por `graph.endpoint` o, con `dgraph.enabled`, al Alpha del
   propio chart. La contraseña ACL de la cuenta de servicio se referencia desde
   un Secret (`graph.credentials.existingSecret`): el chart nunca la renderiza.
 - **Sin probar en vivo:** el chart solo se renderiza (`scripts/test-helm-chart.sh`);
   no se ha desplegado en un clúster real. Lo que sí está probado con Dgraph y S3
   reales es el binario y la imagen en perfil de grafo (`hsp237`, `hsp308`).
+  El perfil Nano (HSP-407) está en el mismo caso: el render y sus fixtures
+  inválidos están probados; **no se ha ejecutado** una instalación real con
+  restart sobre un claim, ni se declara como instalada.
 - **Superficies cerradas hasta F3 (HSP-314):** la investigación, los hechos de
   riesgo y el reactor de CVE no tienen cableado sobre Dgraph y siguen cerrados
   en este perfil.
@@ -31,11 +34,16 @@ esquema `https`.
 
 ## Qué renderiza
 
-- **API**: sin estado, `RollingUpdate`, sin PVC, `PodDisruptionBudget`. Corre
-  como no-root (UID/GID y `fsGroup` 10001, el de la imagen), con
-  `readOnlyRootFilesystem`, sin capacidades y con `seccomp` `RuntimeDefault`.
-  Las sondas son `/health/live` (arranque y vida) y `/health/ready`
-  (disponibilidad, que depende del Alpha y de S3).
+- **API**: sin estado, sin PVC bajo las autoridades S3; **no** se renderiza
+  `PodDisruptionBudget` (la plantilla `pdb.yaml` está vacía y la clave `pdb`
+  de `values.yaml` no tiene consumo en las plantillas). La estrategia de
+  rollout la decide el contrato de almacenamiento:
+  `RollingUpdate` (con `maxUnavailable` 0 y `maxSurge` 1) para S3, `Recreate`
+  bajo la autoridad filesystem (perfil Nano, HSP-407). Corre como no-root
+  (UID/GID y `fsGroup` 10001, el de la imagen), con `readOnlyRootFilesystem`,
+  sin capacidades y con `seccomp` `RuntimeDefault`. Las sondas son
+  `/health/live` (arranque y vida) y `/health/ready` (disponibilidad, que
+  depende del Alpha y de S3).
 - **Dgraph** (opcional, `dgraph.enabled`): Zero/Alpha como StatefulSets con PVC
   `RWO` y ACL con el secreto HMAC de un Secret existente. Overlay:
   `values-graph.yaml`.
@@ -60,7 +68,7 @@ combinación que no puede cumplir:
 
 | Perfil de instalación | `provider` | Condición que impone |
 | --- | --- | --- |
-| `nano` | `filesystem` | PVC existente (BYO), `replicaCount` 1 (un solo escritor) |
+| `nano` | `filesystem` | PVC existente (BYO), `replicaCount` 1 (un solo escritor), rollout `Recreate` obligado (HSP-407) |
 | `lean` | `garage` | `garage.replicationFactor` 1, capacidad igual a `garage.capacity` |
 | `balanced` | `garage` | Redundancia declarada = `garage.replicationFactor` |
 | `external` | `s3External` | `s3.bucket` y credenciales de una sola fuente (`secretRef` o identidad de workload) |
@@ -90,6 +98,52 @@ workloadIdentity se declaran a la vez, el render falla.
 
 Los fixtures de los cuatro perfiles y de las combinaciones inválidas viven
 en `fixtures/` (excluidos del paquete por `.helmignore`).
+
+## Perfil Nano: filesystem persistente con un único escritor (HSP-407)
+
+El perfil `nano` (`storageBinding.provider: filesystem`) declara el CAS sobre
+un PVC **existente** que tú aportas (BYO): el chart no crea claims y no crea
+ninguna PVC de CAS. El contrato de la ficha se aplica así:
+
+- **Un solo escritor, también en el rollout.** El `Deployment` renderiza
+  `strategy.type: Recreate`: el pod viejo termina por completo antes de que
+  arranque el nuevo, así que una actualización **no puede** abrir dos
+  escritores sobre el mismo claim (la pregunta falsable de la ficha, cerrada
+  en el render). El precio es una interrupción breve de servicio en cada
+  upgrade; declarar `RollingUpdate` bajo este proveedor **falla el render**
+  con el motivo (fixture
+  `fixtures/invalid-filesystem-strategy-override.yaml`). El chart no
+  renderiza ningún HPA y no debe conectársele uno: `replicaCount` mayor que
+  1 ya falla desde el contrato de HSP-404.
+- **Fencing: RWOP cuando el CSI lo permita, RWO exige exclusividad
+  demostrable.** El modo de acceso lo declara tu claim (el chart no lo
+  crea). `ReadWriteOnce` (RWO) **no garantiza** exclusividad de escritor:
+  solo fija el volumen a un nodo. Preferido: `ReadWriteOncePod` (RWOP),
+  cuando el driver CSI lo soporta, que sí excluye a nivel de pod. Con RWO la
+  exclusividad es política operativa: una réplica y, en un failover, el pod
+  viejo debe terminar del todo antes de montar el claim en otro nodo.
+  Failover y upgrade son **manuales**: no hay ningún mecanismo que mueva el
+  escritor solo.
+- **Retención del CAS.** El claim es tuyo: `helm uninstall` no lo borra y el
+  CAS **sobrevive a la desinstalación**. El destino de los bytes al soltar el
+  release lo decide la `reclaimPolicy` del PV subjacente: `Retain` conserva,
+  `Delete` los pierde junto con el claim. La anotación
+  `helm.sh/resource-policy: keep` no aplica aquí (es para recursos que el
+  chart crea y este chart no crea la PVC del CAS).
+- **CAS y staging en el mismo filesystem.** El producto deriva el staging de
+  las subidas dentro del propio CAS (`<content.cas_path>/staging`,
+  `crates/hodei-hub/src/blob.rs`), de modo que publicar termina en un
+  renombrado atómico dentro del mismo volumen; el chart solo renderiza
+  `HODEI_CONTENT__CAS_PATH` (la única variable del camino que el producto
+  lee). No separamos CAS y staging en montajes distintos: no hay variables
+  de producto para hacerlo y un staging fuera del CAS rompería el renombrado
+  atómico. (El spool dedicado es trabajo de HSP-403: no depende de esta
+  lane.)
+- **Sin promesa de HA.** Una réplica API, un escritor, `Recreate`: el
+  almacenamiento local del perfil Nano no es alta disponibilidad ni tolera
+  el fallo de un nodo. El contrato operativo completo está en
+  [`docs/community/operations.md`](../../docs/community/operations.md)
+  (sección 7).
 
 ## Secretos
 
