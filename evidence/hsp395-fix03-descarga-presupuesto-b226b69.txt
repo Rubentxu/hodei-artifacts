@@ -1,0 +1,261 @@
+HSP-395 - [FIX-03] Presupuesto de memoria en descarga APM y singleflight de validacion
+========================================================================================
+
+Fecha: 2026-12-06 (noche). Trabajador: worker HSP-395 (un solo agente, sin
+subagentes). Base verificada: origin/main = e8b525a (PRs #331 y #332
+fusionados; el arbol del worktree estaba limpio sobre ese commit al empezar).
+Worktree: hodei-artifacts-wt-hsp395, rama
+feat/hsp-395-fix03-apm-download-budget.
+
+Arbol de la entrega (7 commits sobre e8b525a; el ultimo, b226b69, es el que
+atribuye este fichero):
+
+  3173a5e  test(hsp395): ROJO N GETs simultaneos del mismo ZIP disparan N ...  (NO es entrega)
+  b6fc92d  test(hsp395): ROJO la descarga con veredicto previo pasa sin ...    (NO es entrega)
+  be61654  test(hsp395): medicion 30 descargas de 50 MiB con rss y cpu ...     (NO es entrega)
+  9cfed52  fix(hsp395): singleflight de validacion por ValidationKey y expulsion acotada
+  2b45863  fix(hsp395): la reserva acompana al cuerpo de la descarga en ambas ramas
+  b226b69  chore(hsp395): fmt y conversion redundante que clippy marca
+
+Premisa verificada sobre e8b525a
+--------------------------------
+Las tres fugas de la reauditoria estaban tal cual las describe el brief:
+
+  1. `src/handlers/apm.rs` (`the_proxy_archive_of`), rama de veredicto
+     previo: sin `the_validation_verdict` negativo no se adquiria lease
+     alguno y el cuerpo hacia `store.get(...)` completo: el ZIP entero
+     materializado sin reserva.
+  2. Misma funcion, rama de validacion: `drop(lease)` tras el worker y
+     `validated_bytes` servido despues: los bytes vivian en memoria sin
+     reserva durante todo el envio al cliente.
+  3. La re-verificacion SHA-256 del contenido recuperado:
+     `BlobStore::get` es `get_with(digest, ReadPolicy::Verify)`
+     (`crates/hodei-hub/src/blob.rs`: «The digest is recomputed and
+     compared with the requested one. It is the default policy»): cada
+     `get` del serve re-hasheaba el archivo entero fuera del presupuesto
+     (en el hilo async, y en la rama de veredicto previo sin lease
+     alguno). La medicion del ROJO la cuantifica (mas abajo).
+
+En `src/upload_budget.rs`, `the_validation_verdict` (contains) y
+`record_validation` (insert) eran operaciones separadas: N consumidores
+simultaneos del mismo ZIP disparaban N validaciones estructurales; y el
+registro se vaciaba wholesale (`verdicts.clear()`) al llegar a
+MAX_VALIDATION_VERDICTS = 4096.
+
+Los ROJO, con resultado literal por paso
+----------------------------------------
+Corridos ANTES del fix, sobre los commits de evidencia (el commit NO es
+entrega).
+
+ROJO 1 (AC#3) - commit 3173a5e. Rafaga determinista de 4 primeros GETs
+simultaneos del mismo ZIP no validado, con puerta de llegada en el CAS de
+conteo del fixture rev03: toda lectura completa del archivo espera a que
+la rafaga entera haya pasado su chequeo de veredicto, asi que cada
+materializacion de la rafaga es una validacion estructural (la lectura
+que valida es la que sirve, y nadie respondia todavia de un veredicto).
+
+  comando: cargo test --lib simultaneous_first_gets_of_the_same_zip
+  resultado literal:
+    test handlers::apm::rev03::simultaneous_first_gets_of_the_same_zip_fire_one_validation_for_all_not_one_each ... FAILED
+    assertion `left == right` failed: the burst put ONE structural validation in flight: N materializations are N validations, one per consumer (the pre-singleflight behavior this red test pins down)
+      left: 4
+     right: 1
+
+  4 materializaciones = 4 validaciones estructurales, una por consumidor,
+  donde el contrato de HSP-395 quiere UNA para toda la rafaga.
+
+ROJO 2 (AC#1, rama de veredicto previo) - commit b6fc92d. Veredicto
+grabado a mano y presupuesto drenado a cero bytes disponibles con un
+lease del propio test: la descarga debia fallar por cota (503) sin leer.
+
+  comando: cargo test --lib the_prior_verdict_download_passes
+  resultado literal:
+    test handlers::apm::rev03::the_prior_verdict_download_passes_with_whole_bytes_where_the_drained_budget_must_refuse ... FAILED
+    assertion `left == right` failed: with the budget drained the download must fail by the quota, never pass with whole bytes held without a reservation
+      left: 200
+     right: 503
+
+  La descarga paso con 200 y una lectura completa del CAS: bytes enteros
+  servidos sin reserva ninguna.
+
+Fuga 3 (SHA-256 fuera de presupuesto) - localizada y demostrada
+---------------------------------------------------------------
+Localizacion: `BlobStore::get` -> `get_with(digest, ReadPolicy::Verify)`
+(`crates/hodei-hub/src/blob.rs`, `ReadPolicy::Verify`: «The digest is
+recomputed and compared with the requested one»). En la descarga proxy
+habia dos `get` por servir: el de la validacion (bajo lease, pero en el
+hilo async del store, no en el worker del presupuesto) y el del serve de
+la rama de veredicto previo (sin lease ninguno).
+
+Demostracion cuantitativa: la medicion del escenario de la reauditoria
+(commit be61654, corrida con --ignored sobre el codigo sin corregir):
+
+  HSP-395-MEASUREMENT serves=30 archive_bytes=52425317 archive_mib=50.00 full_reads=30 rss_before_kib=106168 rss_after_kib=114340 rss_delta_kib=8172 cpu_ticks_delta=2987 (utime+stime, 100 Hz)
+
+  Treinta materializaciones completas (una por descarga, aunque 29 fueran
+  de veredicto previo) y 29,87 s de CPU en el proceso: el re-hash
+  SHA-256 de cada serve read domina el coste y corre fuera del
+  presupuesto.
+
+El fix, y como la acompana la reserva
+-------------------------------------
+`src/handlers/apm.rs`, `the_proxy_archive_of`:
+
+  - Rama de validacion: los bytes validados se sirven DENTRO del cuerpo
+    con el lease que los nombra (`the_leased_body`): la reserva vive
+    mientras el cuerpo HTTP vive (consumo parcial, cliente lento,
+    cancelacion) y el drop del cuerpo la devuelve. La lectura que valida
+    sigue re-hasheando (es la verificacion de ingesta) pero bajo lease,
+    dentro del presupuesto; la validacion estructural sigue en el worker
+    con el lease dentro (`with_lease_on_worker`, recibo de HSP-388
+    intacto).
+  - Rama de veredicto previo (y seguidores del singleflight que cobran
+    veredicto): la descarga reutiliza el streaming de Hosted
+    (`the_leased_stream`): chunks de 64 KiB del CAS que salen segun
+    llegan, el archivo NUNCA entero en memoria, y la reserva del chunk
+    en vuelo (THE_CHUNK acotado a la longitud) viaja dentro del cuerpo y
+    muere con el. Con el presupuesto drenado la descarga rechaza con 503
+    (Retry-After) sin leer: eso convierte el ROJO 2 en verde.
+  - Integridad de la recuperacion (AC#2): la re-verificacion SHA-256 del
+    serve read queda ELIMINADA por streaming con acreditacion de
+    integridad: el veredicto va ligado a la ValidationKey exacta
+    (digest, version del validador, identidad), el digest viaja en la
+    respuesta (Digest RFC 3230 y ETag) y el objeto del CAS es el que la
+    ingesta verifico al publicarlo (el proxy solo publica con el digest
+    que el documento de versiones declara). Demostrado por test:
+    `the_prior_validated_download_streams_under_a_live_reservation_and_keeps_the_digest`
+    hashea el cuerpo servido y comprueba que coincide con el digest del
+    veredicto.
+
+`src/upload_budget.rs`, singleflight por ValidationKey (AC#3):
+
+  - `the_validation_flight(key)` reparte los tres papeles con admission
+    atomica bajo el unico lock del registro: veredicto grabado ->
+    `Recorded`; vuelo vivo -> `Followed(ValidationFollower)`; sin nada
+    -> `Led(ValidationLeader)`. Diez consumidores del mismo ZIP ponen
+    UNA validacion en el aire: el lider corre la validacion y settela
+    (`settle(validated)`); los seguidores esperan y COBRAN el veredicto
+    del lider sin re-validar. Un lider que muere sin settlear (peticion
+    cancelada a mitad de validacion) settela Abandoned en su Drop: los
+    seguidores despiertan, saben que nadie cobro el veredicto, y el
+    siguiente consumer lidera de nuevo. Rechazo: los seguidores de una
+    validacion rechazada responden la negativa del dialecto sin
+    releer (nada se graba para bytes rechazados).
+  - Expulsion acotada (AC#4): el desborde del registro expulsa el octavo
+    mas viejo (`VERDICT_EVICT_SLICE = MAX_VALIDATION_VERDICTS / 8`,
+    orden FIFO de insercion), nunca el registro entero. Una rafaga de
+    veredictos nuevos ya no produce el vaciado wholesale ni la rafaga de
+    revalidacion que detras venia. Test de rafaga:
+    `a_burst_of_fresh_verdicts_evicts_a_bounded_slice_not_the_registry`
+    (capa llena + 1024 veredictos nuevos: el registro sigue <= cap, no
+    baja de la mitad, y un veredicto anterior a la rafaga sobrevive; el
+    wholesale viejo habria dejado el registro con 1024 entradas y sin
+    ningun veredicto anterior).
+
+Bateria, con resultado literal
+------------------------------
+(orbita del radio; sin carril Dgraph, ver Limites mas abajo)
+
+  comando: cargo test --lib rev03
+  -> test result: ok. 9 passed; 0 failed; 2 ignored; 0 measured (los 2
+     ignorados son las mediciones --ignored de HSP-388 y HSP-395)
+
+  comando: cargo test --lib upload_budget
+  -> test result: ok. 15 passed; 0 failed; 0 ignored
+
+  comando: cargo test --lib
+  -> test result: ok. 659 passed; 0 failed; 4 ignored
+
+  comando: cargo fmt
+  -> sin cambios pendientes tras el commit b226b69
+
+  comando: cargo clippy --lib --all-targets -- -D warnings
+  -> Finished (sin errores ni avisos)
+
+  comando: cargo test --test hsp243_user_guides
+  -> test result: ok. 7 passed; 0 failed; 0 ignored
+
+  comando: cargo test --test ci_suites
+  -> test result: ok. 11 passed; 0 failed; 0 ignored
+
+  comando: cargo test --test hsp379_apm_proxy
+  -> exit 0; el binario imprime «running 15 tests» y se salta a nivel de
+     proceso (skip del gating del repo: HODEI_GRAPH_IT_ENDPOINT no esta
+     configurado). Cero tests ejecutados.
+
+  comando: cargo test --test hsp382_apm_group
+  -> exit 0; mismo gating: «running 11 tests» y skip de proceso. Cero
+     tests ejecutados.
+
+  comando: cargo test --test hsp111_npm_cli
+  -> exit 0; el primer caso puro corre («test the_catalog_can_be_seeded
+     ... ok») y el resto se salta con «SKIP: HODEI_GRAPH_IT_ENDPOINT is
+     not set (the suite needs a real Dgraph)».
+
+Escenario de carga 30 x 50 MiB: MEDIDO
+--------------------------------------
+Test --ignored
+`the_measurement_of_thirty_fifty_mib_downloads_reports_rss_and_cpu`
+(archivo justo bajo el cap del dialecto: 52.425.317 bytes = 50,00 MiB;
+presupuesto de 64 MiB; treinta descargas, la primera valida).
+
+Corrida sobre el codigo SIN corregir (be61654):
+
+  HSP-395-MEASUREMENT serves=30 archive_bytes=52425317 archive_mib=50.00 full_reads=30 rss_before_kib=106168 rss_after_kib=114340 rss_delta_kib=8172 cpu_ticks_delta=2987 (utime+stime, 100 Hz)
+
+Corrida sobre el codigo CORREGIDO (b226b69):
+
+  HSP-395-MEASUREMENT serves=30 archive_bytes=52425317 archive_mib=50.00 full_reads=1 rss_before_kib=105520 rss_after_kib=164664 rss_delta_kib=59144 cpu_ticks_delta=1862 (utime+stime, 100 Hz)
+
+Lo que SI afirman estas cifras: las materializaciones completas del
+archivo por el camino de descarga bajan de 30 (una por descarga, aunque
+su veredicto ya estuviera grabado) a 1 (solo la validacion); el CPU del
+proceso baja de 29,87 s a 18,62 s (desaparecen los 29 re-hash de
+50 MiB); el ROJO 2 demuestra que, con el presupuesto drenado, la rama de
+veredicto previo rechaza sin leer, de modo que no existe ventana con el
+ZIP completo sin reserva.
+
+Lo que NO afirman: el delta de RSS (8 MiB en rojo, 59 MiB en verde) NO
+es una medida de fuga ni de ahorro: es el ruido del asignador sobre un
+proceso que construye el archivo de 50 MiB en el propio fixture y sirve
+por bucle local; el escenario teorico de ~1,46 GiB de la reauditoria es
+CHURN de asignaciones (30 materializaciones de 50 MiB), que aqui queda
+medido por el contador determinista de lecturas completas (30 -> 1), no
+por RSS residente. Ni el rojo ni el verde llegan a sostener 1,46 GiB
+residentes: el presuponposto de 64 MiB y el streaming lo impiden.
+
+Limites de lo declarado (lo que NO se afirma)
+---------------------------------------------
+  - Las ITs del repo (hsp379_apm_proxy, hsp382_apm_group y los casos que
+    bootan Deployment, hsp111 incluido) corren SIEMPRE el perfil grafico
+    (`tests/support/mod.rs`: «the embedded engine does not exist
+    (HSP-314 F4)») y exigen HODEI_GRAPH_IT_ENDPOINT (un Dgraph alpha
+    real) para ejecutarse; sin el se auto-saltan a nivel de proceso con
+    exit 0, y con HODEI_REQUIRE_IT=1 fallarian. Estas suites ejercitan
+    la descarga proxy/grupo que este fix cambia y NO corrieron: el brief
+    asigno este carril SIN Dgraph y prohibio levantar lanes. La cobertura
+    determinista del cambio es la celula rev03 en proceso (lecturas,
+    presupuesto, reserva por cuerpo, rafaga, integridad del streaming).
+    Si se quiere una pasada IT real sobre hsp379/hsp382, hace falta
+    carril: el supervisor decide.
+  - No se toco el camino hosted (`the_archive`) ni el wire MCP ni los
+    scripts de release (radios de HSP-394/396/397).
+  - Los recibos de HSP-388 quedan intactos: ValidationKey,
+    `with_lease_on_worker`, lease con el worker, y los tests REV-03 de
+    saturacion y 413 sin lectura siguen verdes sin cambios.
+  - ARCHITECTURE_STATUS.md no describe el presupuesto de subida ni el
+    camino de descarga APM a este nivel; no lo toque (el brief lo pide
+    solo si el cambio lo toca).
+
+Que queda PROPUESTA (fuera del encargo, sin tocar)
+--------------------------------------------------
+  - Que los seguidores de una validacion rechazada por exceso del cap
+    interno del dialecto (zip bomb) respondan 502 mientras el lider
+    respondio 413: la divergencia de codigo de estado esta documentada
+    en el codigo; unificarla exigiria llevar el fallo tipado dentro del
+    outcome del vuelo.
+  - Reserva de chunks tambien en el camino hosted (`the_archive`), que
+    hoy streamea sin interactuar con el presupuesto; fuera del radio de
+    este fix.
+  - Expiracion o invalidacion activa de veredictos (hoy solo hay
+    expulsion por desborde acotada).
