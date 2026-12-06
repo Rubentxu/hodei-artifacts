@@ -1281,9 +1281,11 @@ pub(crate) async fn the_resolved_asset(
 }
 
 // The seam of the verified read is the contract the serving lanes take
-// (HSP-409 OCI, HSP-410 Raw, HSP-411 APM/HF converge on it). The OCI
-// lane adopted it (HSP-409): the compiler sees its caller today. The
-// other lanes adopt the same functions, not variants of them.
+// (HSP-409 OCI, HSP-410 Raw, HSP-411 APM/HF converge on it). The
+// service lanes 409 (OCI) and 410 (Raw) adopted it today: the OCI
+// blobs and the raw GET and Range are served through this reader, and
+// the compiler sees both callers. The remaining lanes adopt the same
+// functions, not variants of them.
 /// The largest content the verified read serves through the reserved
 /// buffer of the small route (HSP-405): at or under it, the LST-01
 /// verdict and the lease of the joint RAM pool; above it, the private

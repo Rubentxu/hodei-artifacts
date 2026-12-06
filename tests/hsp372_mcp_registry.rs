@@ -901,6 +901,7 @@ fn app_with(
     authorizer: Arc<dyn AuthorizerPort>,
     catalog: Arc<MemoryCatalog>,
     store: Arc<FileBlobStore>,
+    spool_dir: std::path::PathBuf,
 ) -> axum::Router {
     let root =
         CompositionRoot::production(Arc::new(StubSchemaStorage), Arc::new(StubPolicyAdapter));
@@ -910,6 +911,12 @@ fn app_with(
         .with_catalog(catalog.clone(), catalog.clone())
         .with_catalog_search(catalog)
         .with_content_store(store)
+        // The raw surface serves through the common verified reader
+        // (HSP-410), whose deployment wires a private spool place; the
+        // test's deployment wires its own, exactly as the graph profile
+        // wires the production one. Without it the strict read refuses
+        // (never falls back to an unverified read).
+        .with_verified_spool_dir(spool_dir)
         .with_public_url(
             hodei_artifacts_api::public_url::PublicUrl::of(Some(PUBLIC_BASE_URL), &[])
                 .expect("the public address of the test"),
@@ -985,7 +992,12 @@ fn the_app_with(
     let store =
         Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store of the test"));
     let catalog = Arc::new(MemoryCatalog::default());
-    (app_with(authorizer, catalog.clone(), store), catalog, dir)
+    let spool = dir.path().join("verified-spool");
+    (
+        app_with(authorizer, catalog.clone(), store, spool),
+        catalog,
+        dir,
+    )
 }
 
 // ---------------------------------------------------------------------------
