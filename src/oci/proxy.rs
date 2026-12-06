@@ -1260,4 +1260,291 @@ mod tests {
         );
         assert_eq!(TheKind::Blob.the_prefix(), BLOBS);
     }
+
+    // ───────────── the verified serving of blobs (HSP-409) ─────────────
+    //
+    // The proxy modality serves its blobs through the strict read: the
+    // GET asks the content once and the HEAD never asks for it.
+
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
+
+    use chrono::Utc;
+    use hodei_catalog::{
+        AssetRecord, DigestScope, PackageCoordinates, RepositoryConfig, RepositoryFormat,
+        RepositoryMode,
+    };
+    use hodei_evidence::ContentDigest;
+    use hodei_hub::blob::{BlobError, BlobStore, BlobReadSession, FileBlobStore, ReadPolicy, ReadRequest};
+
+    use crate::quota::QuotaLimits;
+    use crate::upload_budget::test_support::UploadTestHarness;
+    use crate::upload_budget::UploadBudgetLimits;
+
+    /// The roomy budget: none of these cases is about saturation.
+    fn the_roomy_limits() -> UploadBudgetLimits {
+        UploadBudgetLimits {
+            max_metadata_bytes: 256 * 1024,
+            max_payload_bytes: 32 * 1024 * 1024,
+            max_in_flight_bytes: 32 * 1024 * 1024,
+            max_concurrent_uploads: 4,
+            acquire_timeout: std::time::Duration::from_secs(2),
+            retry_after_secs: 1,
+        }
+    }
+
+    /// The counting double of the serving: it counts how many times the
+    /// content itself was asked. A HEAD of a blob must never ask.
+    struct CountingStore {
+        inner: FileBlobStore,
+        gets: AtomicU64,
+        get_withs: AtomicU64,
+        session_opens: AtomicU64,
+    }
+
+    impl CountingStore {
+        fn over(inner: FileBlobStore) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                inner,
+                gets: AtomicU64::new(0),
+                get_withs: AtomicU64::new(0),
+                session_opens: AtomicU64::new(0),
+            })
+        }
+
+        fn the_content_asks(&self) -> u64 {
+            self.gets.load(Ordering::SeqCst)
+                + self.get_withs.load(Ordering::SeqCst)
+                + self.session_opens.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for CountingStore {
+        async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+            self.inner.put(bytes).await
+        }
+
+        async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+            self.gets.fetch_add(1, Ordering::SeqCst);
+            self.inner.get(digest).await
+        }
+
+        async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+            self.inner.exists(digest).await
+        }
+
+        async fn begin(&self) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, BlobError> {
+            self.inner.begin().await
+        }
+
+        async fn get_with(
+            &self,
+            digest: &ContentDigest,
+            policy: ReadPolicy,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.get_withs.fetch_add(1, Ordering::SeqCst);
+            self.inner.get_with(digest, policy).await
+        }
+
+        async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+            self.inner.length(digest).await
+        }
+
+        async fn read_range(
+            &self,
+            digest: &ContentDigest,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.inner.read_range(digest, offset, length).await
+        }
+
+        async fn open_read(
+            &self,
+            digest: &ContentDigest,
+            request: ReadRequest,
+        ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+            self.session_opens.fetch_add(1, Ordering::SeqCst);
+            self.inner.open_read(digest, request).await
+        }
+
+        async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+            self.inner.verify(digest).await
+        }
+    }
+
+    /// One proxy repository with its blob in the counting CAS.
+    struct ServedFixture {
+        state: crate::app_state::AppState,
+        descriptor: RepositoryDescriptor,
+        asset: AssetRecord,
+        content: Vec<u8>,
+        counting: std::sync::Arc<CountingStore>,
+        _spool: tempfile::TempDir,
+        _cas: tempfile::TempDir,
+    }
+
+    /// Builds the fixture: the serving reads through the counting CAS
+    /// and the strict reader has its private spool wired.
+    async fn the_served_fixture() -> ServedFixture {
+        let spool = tempfile::tempdir().expect("the spool directory");
+        let cas = tempfile::tempdir().expect("the cas directory");
+        let counting = CountingStore::over(
+            FileBlobStore::new(cas.path().join("cas")).expect("the cas store"),
+        );
+        let counting_for_state = std::sync::Arc::clone(&counting) as std::sync::Arc<dyn BlobStore>;
+        let spool_for_state = spool.path().to_path_buf();
+        let harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Oci,
+            "unused",
+            serde_json::json!({}),
+            the_roomy_limits(),
+            QuotaLimits::default(),
+            move |state| {
+                state
+                    .with_content_store(counting_for_state)
+                    .with_verified_spool_dir(spool_for_state)
+            },
+        );
+        // The descriptor is a proxy of the format, the way the surface
+        // builds it; the serving does not consult the upstream here.
+        let now = Utc::now();
+        let descriptor = RepositoryDescriptor {
+            repo_key: "mirror".to_string(),
+            account: "acme".to_string(),
+            hrn: kernel::Hrn::from_string("hrn:hodei:artifacts:eu:acme:repository/mirror")
+                .expect("valid hrn"),
+            format: RepositoryFormat::Oci,
+            mode: RepositoryMode::Proxy,
+            config: RepositoryConfig {
+                version: 1,
+                digest_scope: DigestScope::Global,
+                config_settings: serde_json::json!({}),
+            },
+            created_at: now,
+            updated_at: now,
+        };
+        // The blob, in the CAS, with the row that references it.
+        let content: Vec<u8> = (0u16..4096).map(|value| (value as u8).wrapping_add(11)).collect();
+        let digest = counting.put(&content).await.expect("the blob stored");
+        let asset = AssetRecord {
+            account: "acme".to_string(),
+            repository: "mirror".to_string(),
+            asset_path: format!("blobs/{}", digest.value),
+            coordinates: PackageCoordinates {
+                package_name: format!("blobs/{}", digest.value),
+                package_version: digest.value.clone(),
+            },
+            digest: digest.clone(),
+            size_bytes: content.len() as u64,
+            subject: None,
+            updated_at: now,
+        };
+        ServedFixture {
+            state: harness.state.clone(),
+            descriptor,
+            asset,
+            content,
+            counting,
+            _spool: spool,
+            _cas: cas,
+        }
+    }
+
+    /// The verified context of the test's principal, over the harness's
+    /// authenticator.
+    async fn the_context_of(state: &crate::app_state::AppState) -> VerifiedContext {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer test-token"),
+        );
+        crate::oci::the_context(state, &headers)
+            .await
+            .expect("the verified context")
+    }
+
+    /// The blob serving, measured: the GET asks the content once and
+    /// serves exactly its bytes under its digest; the HEAD asks for the
+    /// content never -- it is metadata, not a read.
+    #[tokio::test]
+    async fn the_proxy_head_of_a_blob_does_not_read_the_body() {
+        let fixture = the_served_fixture().await;
+        let context = the_context_of(&fixture.state).await;
+        let length = fixture.asset.size_bytes;
+        let digest = fixture.asset.digest.value.clone();
+        let headers = HeaderMap::new();
+
+        let get = the_served(
+            &fixture.state,
+            &context,
+            &fixture.descriptor,
+            &fixture.asset,
+            TheKind::Blob,
+            &headers,
+            false,
+        )
+        .await
+        .expect("the GET");
+        assert_eq!(get.status(), StatusCode::OK);
+        assert_eq!(
+            get.headers()
+                .get("Docker-Content-Digest")
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("sha256:{digest}").as_str()),
+            "the served identity is the verified digest"
+        );
+        assert_eq!(
+            get.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(length.to_string().as_str())
+        );
+        let body = axum::body::to_bytes(get.into_body(), 8 * 1024 * 1024)
+            .await
+            .expect("the body");
+        assert_eq!(&body[..], &fixture.content[..], "the body is the blob");
+        assert_eq!(
+            fixture.counting.the_content_asks(),
+            1,
+            "the GET asked the content exactly once"
+        );
+
+        let head = the_served(
+            &fixture.state,
+            &context,
+            &fixture.descriptor,
+            &fixture.asset,
+            TheKind::Blob,
+            &headers,
+            true,
+        )
+        .await
+        .expect("the HEAD");
+        assert_eq!(head.status(), StatusCode::OK);
+        assert_eq!(
+            head.headers()
+                .get("Docker-Content-Digest")
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("sha256:{digest}").as_str()),
+            "the HEAD states the same identity"
+        );
+        assert_eq!(
+            head.headers()
+                .get(header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(length.to_string().as_str()),
+            "the HEAD states the same length"
+        );
+        let body = axum::body::to_bytes(head.into_body(), 1024)
+            .await
+            .expect("the empty body");
+        assert!(body.is_empty(), "the HEAD carries no body");
+        assert_eq!(
+            fixture.counting.the_content_asks(),
+            1,
+            "HEAD opened the body: the metadata answer must not read the content"
+        );
+    }
 }
