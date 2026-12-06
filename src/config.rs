@@ -1177,9 +1177,10 @@ pub struct UploadBudgetConfig {
     #[serde(default)]
     pub max_multipart_sessions: Option<usize>,
     /// Bytes the multipart class holds at once: the parts pending and the
-    /// one being built, across every live session. Must not exceed
-    /// `max_in_flight_bytes`; when the S3 backend is declared it must fit
-    /// at least one full session (`part_size * (max_inflight_parts + 1)`).
+    /// one being built, across every live session. Must stay below
+    /// `max_in_flight_bytes` (equality would let the class draw the whole
+    /// pool); when the S3 backend is declared it must fit at least one
+    /// full session (`part_size * (max_inflight_parts + 1)`).
     ///
     /// Default: the profile's (balanced: half the pool).
     #[serde(default)]
@@ -1192,7 +1193,8 @@ pub struct UploadBudgetConfig {
     pub max_maintenance_transfers: Option<usize>,
     /// Bytes maintenance holds at once: a SHARE of the pool, never the
     /// whole, so a sweep cannot monopolize the interactive traffic. Must
-    /// not exceed `max_in_flight_bytes`.
+    /// stay below `max_in_flight_bytes` (equality would let one sweep
+    /// draw every byte of the replica).
     ///
     /// Default: the profile's (balanced: a quarter of the pool).
     #[serde(default)]
@@ -1280,8 +1282,8 @@ impl UploadBudgetConfig {
     /// Validates upload budget fields and coherence against `server.max_body_size`,
     /// the joint classes included (HSP-403): a profile outside the declared
     /// names is refused with them; zero turns and zero replicas are
-    /// refused; a class cap above the pool or past the semaphore's permit
-    /// range is refused; a DECLARED profile whose minimum memory the pool
+    /// refused; a class cap at or above the pool (the class would draw
+    /// the whole pool) or past the semaphore's permit range is refused; a DECLARED profile whose minimum memory the pool
     /// does not meet is refused with its name. `0` per account and `0`
     /// spool are the declared unlimited, and they are valid.
     pub fn validate(&self, server_max_body_size: usize) -> Result<(), ConfigError> {
@@ -1362,9 +1364,13 @@ impl UploadBudgetConfig {
             ));
         }
         let pool = self.the_pool();
-        for (value, field) in [
-            (self.max_multipart_bytes, "max_multipart_bytes"),
-            (self.max_maintenance_bytes, "max_maintenance_bytes"),
+        for (value, field, class) in [
+            (self.max_multipart_bytes, "max_multipart_bytes", "multipart"),
+            (
+                self.max_maintenance_bytes,
+                "max_maintenance_bytes",
+                "maintenance",
+            ),
         ] {
             if let Some(value) = value {
                 if value == 0 {
@@ -1379,9 +1385,9 @@ impl UploadBudgetConfig {
                         u32::MAX
                     )));
                 }
-                if value > pool {
+                if value >= pool {
                     return Err(ConfigError::Message(format!(
-                        "Invalid upload_budget configuration: {field} ({value}) cannot exceed max_in_flight_bytes ({pool}): a class share above the pool it draws from is incoherent"
+                        "Invalid upload_budget configuration: {field} ({value}) must stay BELOW max_in_flight_bytes ({pool}): the {class} class holds a share of the pool, never the whole -- equality would let one {class} transfer draw every byte of the replica (goldfish P2-B)"
                     )));
                 }
             }
@@ -4108,12 +4114,40 @@ mod hsp403_data_plane_config_tests {
             error.to_string().contains("max_maintenance_bytes"),
             "the refusal names the field: {error}"
         );
-        let above_pool = the_upload_budget_from(&format!(
-            "max_in_flight_bytes = {pool}\nmax_multipart_bytes = {pool}\nmax_maintenance_bytes = {pool}\n"
+        // Equality buys the whole pool too (goldfish P2-B): the class
+        // holds a SHARE, never the whole, and the refusal names the
+        // class.
+        let whole_multipart = the_upload_budget_from(&format!(
+            "max_in_flight_bytes = {pool}\nmax_multipart_bytes = {pool}\n"
         ));
-        above_pool
+        let error = whole_multipart
             .validate(64 * 1024 * 1024)
-            .expect("a cap equal to the pool is the whole-pool class");
+            .expect_err("a multipart cap equal to the pool is the whole pool");
+        assert!(
+            error.to_string().contains("max_multipart_bytes")
+                && error.to_string().contains("multipart"),
+            "the refusal names the field and the class: {error}"
+        );
+        let whole_maintenance = the_upload_budget_from(&format!(
+            "max_in_flight_bytes = {pool}\nmax_maintenance_bytes = {pool}\n"
+        ));
+        let error = whole_maintenance
+            .validate(64 * 1024 * 1024)
+            .expect_err("a maintenance cap equal to the pool is the whole pool");
+        assert!(
+            error.to_string().contains("max_maintenance_bytes")
+                && error.to_string().contains("maintenance"),
+            "the refusal names the field and the class: {error}"
+        );
+        // One byte below the pool stays coherent: a share, not the whole.
+        let a_share = the_upload_budget_from(&format!(
+            "max_in_flight_bytes = {pool}\nmax_multipart_bytes = {}\nmax_maintenance_bytes = {}\n",
+            pool - 1,
+            pool - 1
+        ));
+        a_share
+            .validate(64 * 1024 * 1024)
+            .expect("a share below the pool is the coherent class");
         let past_pool = the_upload_budget_from(&format!(
             "max_in_flight_bytes = {pool}\nmax_multipart_bytes = {}\n",
             pool + 1

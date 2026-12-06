@@ -1688,7 +1688,15 @@ impl S3BlobWriteSession {
                 Some(budget) => match budget.try_reserve_bytes(self.config.part_size) {
                     Some(guard) => self.buffer_budget = Some(guard),
                     None => {
+                        // The refusal puts the session back EXACTLY where
+                        // it was: the buffer bytes come back AND the
+                        // reservation that names them -- dropping
+                        // `flying_budget` here would leave a live buffer
+                        // unreserved, and a retried append would fly a
+                        // part with `_budget: None`, undercounting the
+                        // class for good (HSP-403 goldfish P2-A).
                         self.buffer = bytes;
+                        self.buffer_budget = flying_budget;
                         return Err(S3BlobStore::the_budget_saturated(
                             "reserve the part being built",
                         ));
@@ -2535,4 +2543,184 @@ fn hex_of(bytes: &[u8]) -> String {
         let _ = write!(out, "{byte:02x}");
     }
     out
+}
+
+/// The offline unit coverage of the part reservation under refusal
+/// (HSP-403 goldfish P2-A): the seam lives in the session's own flush,
+/// and the LocalStack suites only see it from afar -- here it is
+/// exercised with deterministic counters and no network at all.
+#[cfg(test)]
+mod hsp403_flush_part_reservation_tests {
+    use super::*;
+    use crate::budget::{BytesGuard, SessionGuard, TransferBudget};
+    use std::sync::{Arc, Mutex};
+
+    /// A counting budget with a hard byte cap: what it admits is counted,
+    /// what it refuses is counted too, and every guard's death gives the
+    /// bytes back. The seam the store speaks, with counters.
+    #[derive(Clone)]
+    struct CountingBudget {
+        state: Arc<Mutex<CountingState>>,
+        cap: usize,
+    }
+
+    #[derive(Default)]
+    struct CountingState {
+        held: usize,
+        refused: usize,
+    }
+
+    impl CountingBudget {
+        fn capped(cap: usize) -> Self {
+            Self {
+                state: Arc::new(Mutex::new(CountingState::default())),
+                cap,
+            }
+        }
+
+        fn held(&self) -> usize {
+            self.state
+                .lock()
+                .expect("the counting lock is not poisoned")
+                .held
+        }
+
+        fn refused(&self) -> usize {
+            self.state
+                .lock()
+                .expect("the counting lock is not poisoned")
+                .refused
+        }
+    }
+
+    struct CountedGuard {
+        budget: CountingBudget,
+        bytes: usize,
+    }
+
+    impl Drop for CountedGuard {
+        fn drop(&mut self) {
+            let mut state = self
+                .budget
+                .state
+                .lock()
+                .expect("the counting lock is not poisoned");
+            state.held -= self.bytes;
+        }
+    }
+
+    impl BytesGuard for CountedGuard {}
+
+    impl TransferBudget for CountingBudget {
+        fn try_open_session(&self) -> Option<Box<dyn SessionGuard>> {
+            struct Noop;
+            impl SessionGuard for Noop {}
+            Some(Box::new(Noop))
+        }
+
+        fn try_reserve_bytes(&self, bytes: usize) -> Option<Box<dyn BytesGuard>> {
+            let mut state = self
+                .state
+                .lock()
+                .expect("the counting lock is not poisoned");
+            if state.held + bytes > self.cap {
+                state.refused += 1;
+                return None;
+            }
+            state.held += bytes;
+            drop(state);
+            Some(Box::new(CountedGuard {
+                budget: self.clone(),
+                bytes,
+            }))
+        }
+    }
+
+    /// A session whose shape is one part of one hundred bytes, over a
+    /// budget whose cap is exactly that one part: the transition from the
+    /// part being built to the part flying cannot fit a second live
+    /// reservation, so the next part's reservation is refused.
+    fn the_session_over_a_one_part_budget(counting: &CountingBudget) -> S3BlobWriteSession {
+        let client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .build(),
+        );
+        let config = S3BlobConfig::new("offline-bucket")
+            .with_part_size(100)
+            .with_max_inflight_parts(1)
+            .with_budget(Arc::new(counting.clone()));
+        S3BlobWriteSession {
+            client,
+            config,
+            capabilities: S3Capabilities::for_profile(S3BackendProfile::Unknown),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            staging_key: "staging/offline".to_owned(),
+            upload_id: "offline-upload".to_owned(),
+            budget: Some(Arc::new(counting.clone())),
+            _session_slot: None,
+            buffer_budget: counting.try_reserve_bytes(100),
+            buffer: Vec::new(),
+            pending: VecDeque::new(),
+            completed: Vec::new(),
+            part_number: 0,
+            hasher: Sha256::new(),
+            written: 0,
+            open: true,
+            // The journal owns the staging: a stray drop never touches a
+            // runtime (and there is no runtime to touch).
+            durable: true,
+            covers_all: true,
+        }
+    }
+
+    /// P2-A: the refusal of the NEXT part's reservation must leave the
+    /// session exactly where it was -- the buffer bytes AND the
+    /// reservation that names them. Dropping the flying part's guard in
+    /// the refusal branch leaves a live buffer unreserved: the counter
+    /// sinks, and a retried append would fly a part with `_budget: None`
+    /// for good.
+    #[tokio::test]
+    async fn a_refused_next_part_reservation_keeps_the_live_buffer_counted() {
+        let counting = CountingBudget::capped(100);
+        let mut session = the_session_over_a_one_part_budget(&counting);
+        assert_eq!(counting.held(), 100, "the part being built is reserved");
+
+        // The append fills the part and flushes: the next part's
+        // reservation is refused because the flying one is still alive.
+        let error = session
+            .append(&[7u8; 100])
+            .await
+            .expect_err("the flush is refused by the budget");
+        let BlobError::Unavailable(reason) = &error else {
+            panic!("the saturation is named, not silent: {error:?}");
+        };
+        assert!(
+            reason.contains("budget"),
+            "the refusal names the budget: {reason}"
+        );
+
+        // The session is whole: the live buffer keeps its reservation.
+        assert_eq!(
+            counting.held(),
+            100,
+            "the live buffer's reservation must survive the refusal"
+        );
+        assert!(
+            session.buffer_budget.is_some(),
+            "the session still holds the part being built"
+        );
+        assert_eq!(session.buffer.len(), 100, "the bytes came back");
+
+        // The retried append hits the same named refusal and the counting
+        // does not drift: no undercount, no leak, no phantom reservation.
+        // (The chunk past the part size is dropped by the error path as it
+        // has always been -- `?` propagates before `self.buffer = rest` --
+        // so the restored buffer keeps the full part it had.)
+        let _ = session.append(&[1u8; 1]).await;
+        assert_eq!(counting.held(), 100);
+        assert_eq!(counting.refused(), 2);
+        assert_eq!(session.buffer.len(), 100);
+        assert!(session.buffer_budget.is_some());
+    }
 }
