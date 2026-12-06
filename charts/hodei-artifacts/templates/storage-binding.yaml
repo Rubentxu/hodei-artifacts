@@ -1,0 +1,84 @@
+{{- $binding := include "hodei.storage.binding" . | fromJson -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hodei.fullname" . }}-storage-binding
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: api
+  annotations:
+    # The declarative contract this projection comes from (HSP-404/LST-11).
+    hodei.io/storage-contract: "HSP-404/LST-11"
+    hodei.io/storage-provider: {{ $binding.provider }}
+    hodei.io/double-replication-risk: {{ ternary "true" "false" $binding.doubleReplicationRisk | quote }}
+data:
+  # The installation's StorageBinding, projected for operators and for a
+  # future installation doctor. References only: no secret value is ever
+  # rendered here.
+  binding.yaml: |
+    provider: {{ $binding.provider }}
+    profile: {{ $binding.profile }}
+    backend: {{ $binding.backend }}
+    contentFamily: {{ $binding.family | default "unknown" | quote }}
+    authority:
+      kind: {{ $binding.authorityKind }}
+      endpoint: {{ $binding.endpoint | quote }}
+      bucket: {{ $binding.bucket | quote }}
+      region: {{ $binding.region | quote }}
+      filesystemClaim: {{ $binding.existingClaim | quote }}
+      casPath: {{ $binding.casPath | quote }}
+    capacity:
+      declared: {{ $binding.capacityDeclared | quote }}
+      {{- if gt (int $binding.capacityBytes) 0 }}
+      bytes: {{ $binding.capacityBytes }}
+      {{- end }}
+    retention:
+      days: {{ $binding.retentionDays }}
+    redundancy:
+      storeReplicas: {{ $binding.storeReplicas }}
+      underlyingReplicated: {{ $binding.underlyingReplicated }}
+      doubleReplicationRisk: {{ $binding.doubleReplicationRisk }}
+    credentials:
+      mode: {{ $binding.credentialMode | quote }}
+      secretRef: {{ $binding.secretName | quote }}
+      caConfigMap: {{ $binding.caConfigMap | quote }}
+    providerCompatibility:
+      # The families the product declares (HSP-402); the one in force is
+      # contentFamily above. unknown (or empty) is the conservative path.
+      declaredFamilies: [{{ include "hodei.storage.families" . }}]
+      capabilitiesExpected:
+        {{- if .Values.storageBinding.capabilities.expected }}
+        {{- toYaml .Values.storageBinding.capabilities.expected | nindent 8 }}
+        {{- else }}
+        []
+        {{- end }}
+    roles:
+      # The single owner of each role's volume wiring in this chart.
+      {{- if eq $binding.provider "garage" }}
+      data:
+        owner: garage.persistence.data
+        storageClass: {{ .Values.garage.persistence.data.storageClass | default "" | quote }}
+        size: {{ .Values.garage.persistence.data.size | quote }}
+      meta:
+        owner: garage.persistence.meta
+        storageClass: {{ .Values.garage.persistence.meta.storageClass | default "" | quote }}
+        size: {{ .Values.garage.persistence.meta.size | quote }}
+      {{- else if eq $binding.provider "s3External" }}
+      data:
+        owner: s3.bucket
+        storageClass: ""
+        size: ""
+      {{- else }}
+      data:
+        owner: storageBinding.filesystem.existingClaim
+        storageClass: ""
+        size: ""
+      {{- end }}
+      metadata:
+        owner: dgraph.alpha.persistence
+        storageClass: {{ .Values.dgraph.alpha.persistence.storageClass | default "" | quote }}
+        size: {{ .Values.dgraph.alpha.persistence.size | quote }}
+    contract:
+      chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
+      declaredBy: "HSP-404/LST-11"
+      consumedBy: "installation doctor (DST2-14, future)"

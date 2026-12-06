@@ -1,0 +1,26 @@
+# StorageBinding fixture (goldfish probe B, HSP-404): a leftover of a
+# foreign authority. The external profile carries a stray
+# storageBinding.filesystem.existingClaim: it RENDERS (it is a sub-block
+# leftover, not a second authority), but the projection must never declare
+# it: filesystemClaim and casPath stay empty and the API mounts no PVC.
+# The test-helm-chart.sh oracle asserts exactly that.
+profile: graph
+replicaCount: 2
+storageBinding:
+  provider: s3External
+  profile: external
+  contentFamily: aws
+  credentialMode: secretRef
+  retention:
+    days: 30
+  filesystem:
+    existingClaim: hodei-cas
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+s3:
+  endpoint: s3.external.example.invalid
+  region: eu-west-1
+  bucket: hodei-content
+  existingSecret: hodei-s3

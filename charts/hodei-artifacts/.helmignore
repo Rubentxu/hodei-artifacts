@@ -1,3 +1,5 @@
 .git
 *.swp
 *.tgz
+# The fixtures are the render oracle of the repo, not chart payload.
+fixtures/

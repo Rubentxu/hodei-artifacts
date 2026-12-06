@@ -1,0 +1,36 @@
+# StorageBinding fixture: profile EXTERNAL (HSP-404/LST-11).
+#
+# An existing external S3-compatible endpoint: bucket, endpoint, region,
+# key pair from an existing Secret (secretRef), custom CA from an existing
+# ConfigMap and the declared family (aws) rendered as
+# HODEI_CONTENT__S3__PROFILE. Retention and store-side redundancy are
+# declared data for the doctor; the chart installs no operator and no
+# provisioner, and renders no secret value.
+profile: graph
+replicaCount: 2
+storageBinding:
+  provider: s3External
+  profile: external
+  contentFamily: aws
+  credentialMode: secretRef
+  capacity:
+    declared: 500G
+  retention:
+    days: 365
+  redundancy:
+    storeReplicas: 3
+    underlyingReplicated: false
+  capabilities:
+    expected: [conditionalDelete, conditionalPut, multipartListParts]
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+s3:
+  endpoint: s3.external.example.invalid
+  region: eu-west-1
+  bucket: hodei-content
+  existingSecret: hodei-s3
+  caConfigMap: hodei-s3-ca
+garage:
+  enabled: false

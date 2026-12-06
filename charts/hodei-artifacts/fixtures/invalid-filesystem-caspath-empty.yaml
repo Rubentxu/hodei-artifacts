@@ -1,0 +1,17 @@
+# INVALID fixture (goldfish probe F, HSP-404): an empty CAS path under the
+# filesystem authority. This render FAILS with: "storageBinding.filesystem.
+# casPath must not be empty: it is the mount path of the declared CAS".
+profile: graph
+replicaCount: 1
+storageBinding:
+  provider: filesystem
+  profile: nano
+  filesystem:
+    existingClaim: hodei-cas
+    casPath: ""
+s3:
+  bucket: ""
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials

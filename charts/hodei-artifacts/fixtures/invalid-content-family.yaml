@@ -1,0 +1,13 @@
+# INVALID fixture: a content family outside the declared matrix of HSP-402.
+# This render FAILS with: "storageBinding.contentFamily \"minio\" is not a
+# declared backend family; use one of aws, garage, rustfs, seaweedfs,
+# ceph, localstack, unknown".
+profile: graph
+storageBinding:
+  provider: s3External
+  profile: external
+  contentFamily: minio
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials

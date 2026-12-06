@@ -6,6 +6,14 @@
 # (key `password`: the ACL password of the service account).
 profile: graph
 replicaCount: 2
+# StorageBinding (HSP-404): an external S3-compatible endpoint keeps the
+# bytes; the family stays undeclared (conservative path of HSP-402) and the
+# key pair comes from an existing Secret.
+storageBinding:
+  provider: s3External
+  profile: external
+  contentFamily: ""
+  credentialMode: secretRef
 graph:
   tls:
     # The in-cluster Alpha is plaintext inside the cluster network.

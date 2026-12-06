@@ -1,0 +1,21 @@
+# INVALID fixture: managed Garage authority plus an external endpoint.
+# Two content authorities at once; this render FAILS with:
+# "two content authorities: storageBinding.provider=garage installs
+# in-cluster Garage while s3.endpoint=... declares an external S3".
+profile: graph
+storageBinding:
+  provider: garage
+  profile: balanced
+  capacity:
+    declared: 50G
+  credentialMode: secretRef
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+s3:
+  endpoint: s3.external.example.invalid
+  existingSecret: hodei-s3
+garage:
+  enabled: true
+  existingSecret: hodei-garage

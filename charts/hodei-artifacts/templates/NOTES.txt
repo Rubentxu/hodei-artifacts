@@ -1,8 +1,34 @@
 hodei-artifacts {{ .Chart.AppVersion }} installed with profile "{{ include "hodei.profile" . }}" (RUN_MODE=dgraph).
 
 Metadata authority: the Dgraph Alpha at {{ include "hodei.graph.endpoint" . }}.
-The API is stateless: the bytes live in S3 and there is no RocksDB or filesystem
-fallback. It fails closed (not ready) while the Alpha or the object store are
+{{- $binding := include "hodei.storage.binding" . | fromJson }}
+
+Content authority (StorageBinding, HSP-404): {{ $binding.provider }} / profile {{ $binding.profile }},
+family {{ $binding.family | default "unknown" }}{{ if $binding.bucket }}, bucket {{ $binding.bucket }}{{ end }}{{ if $binding.endpoint }} at {{ $binding.endpoint }}{{ end }}{{ if $binding.existingClaim }} on claim {{ $binding.existingClaim }} (single writer){{ end }}.
+{{- if $binding.credentialMode }}
+Credentials: {{ $binding.credentialMode }}{{ if $binding.secretName }} (Secret {{ $binding.secretName }}){{ end }}.
+{{- end }}
+The projection of the contract (no secret values) is the ConfigMap
+{{ include "hodei.fullname" . }}-storage-binding: capacity, retention, redundancy,
+provider compatibility and role owners, consumable by an installation doctor.
+{{- if $binding.doubleReplicationRisk }}
+
+WARNING (double replication): garage.replicationFactor={{ $binding.storeReplicas }} keeps
+{{ $binding.storeReplicas }} copies of every byte AND redundancy.underlyingReplicated declares
+that the StorageClass beneath the Garage volumes replicates too. The writes multiply
+without the real durability doing so: verify the topology or correct the declaration.
+{{- end }}
+{{- if and (eq $binding.credentialMode "workloadIdentity") (not .Values.serviceAccount.annotations) }}
+
+NOTE: credentialMode is workloadIdentity but serviceAccount.annotations is empty:
+without the IRSA / Pod Identity annotations the provider chain has no credentials
+and every content call fails closed. Declare the annotations or switch to
+credentialMode=secretRef with s3.existingSecret.
+{{- end }}
+
+The API is stateless{{ if eq $binding.backend "s3" }}: the bytes live in S3 and there is no RocksDB or filesystem
+fallback{{ else }}: the bytes live on the filesystem claim {{ $binding.existingClaim }} with exactly one writer
+(replicaCount 1){{ end }}. It fails closed (not ready) while the Alpha or the object store are
 unreachable.
 
 Not wired yet (HSP-314 F3): the investigation surface, the risk facts and the CVE

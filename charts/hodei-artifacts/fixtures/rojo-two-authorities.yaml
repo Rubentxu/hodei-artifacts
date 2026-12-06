@@ -1,0 +1,23 @@
+# ROJO fixture (HSP-404 / LST-11): two storage authorities at once.
+#
+# At the base commit e2fe1a3 this renders WITHOUT any error: the chart
+# installs an in-cluster Garage (garage.enabled) while s3.endpoint points
+# the API bytes at an external S3. Two content authorities are declared
+# and nothing rejects the render: the Garage that gets installed stays
+# empty and every byte is written to the external endpoint (or the
+# opposite after an override). Silent split-brain content.
+#
+# The StorageBinding contract (storageBinding.*) introduced by HSP-404
+# makes this render FAIL with the two-authorities reason.
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+garage:
+  enabled: true
+  existingSecret: hodei-garage
+s3:
+  endpoint: s3.external.example.invalid
+  region: eu-west-1
+  bucket: hodei-content
+  existingSecret: hodei-s3

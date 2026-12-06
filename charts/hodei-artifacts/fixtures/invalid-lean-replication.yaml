@@ -1,0 +1,27 @@
+# INVALID fixture (goldfish probe C2, HSP-404): the lean profile with a
+# replicated Garage. The light topology is one copy of every byte.
+# This render FAILS with: "storageBinding.profile=lean declares the light
+# topology: garage.replicationFactor must be 1 (got 3); declare profile
+# balanced for a redundant Garage".
+profile: graph
+storageBinding:
+  provider: garage
+  profile: lean
+  contentFamily: ""
+  credentialMode: secretRef
+  capacity:
+    declared: 50G
+  redundancy:
+    storeReplicas: 3
+graph:
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+s3:
+  tls: false
+  existingSecret: hodei-s3
+garage:
+  enabled: true
+  existingSecret: hodei-garage
+  replicas: 3
+  replicationFactor: 3
+  capacity: 50G
