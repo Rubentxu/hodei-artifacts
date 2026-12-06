@@ -506,7 +506,7 @@ curl -sS -H "Authorization: Bearer ${HODEI_TOKEN}" \
   - Límite de carga: `max_body_size` + `256 KiB` (publicación hosted).
 - **Integridad y caché:** el servicio verifica la firma upstream y los checksums de metadata y paquetes antes de publicar el snapshot; offline solo sirve bytes ya almacenados, sin fallback directo.
 - **Credenciales seguras y firma:** configura `gpgcheck=1` y `repo_gpgcheck=1` con `gpgkey=https://artifacts.example.com/yum/doc-rpm/key.asc`; **nunca** uses `gpgcheck=0` ni `sslverify=0` en producción.
-- **Acreditación con el cliente real:** la suite acredita los metadatos con `repo_gpgcheck=1` y ejercita la firma por paquete con `gpgcheck=1` contra la clave que el repositorio sirve (ver garantías más arriba).
+- **Acreditación con el cliente real:** la suite `hsp235_rpm_proxy` acredita los metadatos con `repo_gpgcheck=1` y ejercita la firma por paquete con `gpgcheck=1` contra la clave que el repositorio sirve (ver garantías más arriba); las suites de hosted (`hsp122`) y group (`hsp236`) acreditan solo los metadatos, sin ejercitar la firma individual.
 
 **Ejemplo offline de repositorio hosted (laboratorio local `127.0.0.1`):**
 
