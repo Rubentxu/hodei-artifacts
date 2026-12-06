@@ -320,12 +320,12 @@ impl UploadBudget {
             limits.max_in_flight_bytes > 0 && limits.max_in_flight_bytes <= u32::MAX as usize,
             "max_in_flight_bytes must be between 1 and u32::MAX"
         );
-            Self {
-                slots: Arc::new(Semaphore::new(limits.max_concurrent_uploads)),
-                bytes: Arc::new(Semaphore::new(limits.max_in_flight_bytes)),
-                validations: Arc::new(std::sync::Mutex::new(ValidationRegistry::default())),
-                limits,
-            }
+        Self {
+            slots: Arc::new(Semaphore::new(limits.max_concurrent_uploads)),
+            bytes: Arc::new(Semaphore::new(limits.max_in_flight_bytes)),
+            validations: Arc::new(std::sync::Mutex::new(ValidationRegistry::default())),
+            limits,
+        }
     }
 
     /// Default budget anchored to `max_body_size`.
@@ -981,7 +981,9 @@ mod tests {
     async fn ten_consumers_of_the_same_key_put_one_flight_and_all_collect_the_verdict() {
         let budget = tight_budget(4096, 1);
         let key = the_indexed_key(1);
-        let joins: Vec<_> = (0..10).map(|_| budget.the_validation_flight(&key)).collect();
+        let joins: Vec<_> = (0..10)
+            .map(|_| budget.the_validation_flight(&key))
+            .collect();
         assert!(
             matches!(joins[0], crate::upload_budget::ValidationJoin::Led(_)),
             "the first consumer leads the flight"

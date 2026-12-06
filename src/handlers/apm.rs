@@ -1219,7 +1219,7 @@ async fn the_proxy_archive_of(
                         leader.settle(true);
                         // The bytes stay with the lease that names them:
                         // the reservation dies when the body dies.
-                        validated = Some((Bytes::from(bytes), lease));
+                        validated = Some((bytes, lease));
                     }
                     Err(apm::PackageError::TooLarge) => {
                         leader.settle(false);
@@ -1253,9 +1253,7 @@ async fn the_proxy_archive_of(
             // a lease that dies with the body (HSP-395).
             None => {
                 let store = Arc::clone(the_content_store(state)?);
-                let chunk = (THE_CHUNK as usize)
-                    .min(length as usize)
-                    .max(1);
+                let chunk = (THE_CHUNK as usize).min(length as usize).max(1);
                 let lease = state
                     .upload_budget
                     .acquire(chunk)
@@ -1777,9 +1775,8 @@ fn the_streamed_body(store: Arc<dyn BlobStore>, digest: ContentDigest, size: u64
 /// completion or at cancellation, returns it. There is no window where
 /// the bytes are alive without the budget knowing.
 fn the_leased_body(lease: UploadLease, bytes: Bytes) -> Body {
-    let stream = futures_util::stream::try_unfold(
-        (Some(lease), Some(bytes)),
-        |(lease, bytes)| async move {
+    let stream =
+        futures_util::stream::try_unfold((Some(lease), Some(bytes)), |(lease, bytes)| async move {
             match bytes {
                 Some(bytes) => Ok::<
                     Option<(Bytes, (Option<UploadLease>, Option<Bytes>))>,
@@ -1787,8 +1784,7 @@ fn the_leased_body(lease: UploadLease, bytes: Bytes) -> Body {
                 >(Some((bytes, (lease, None)))),
                 None => Ok(None),
             }
-        },
-    );
+        });
     Body::from_stream(stream)
 }
 
@@ -2651,8 +2647,7 @@ mod rev03 {
     /// recovery holds without materializing (the digest the verdict
     /// carries is the digest the client receives).
     #[tokio::test]
-    async fn the_prior_validated_download_streams_under_a_live_reservation_and_keeps_the_digest()
-     {
+    async fn the_prior_validated_download_streams_under_a_live_reservation_and_keeps_the_digest() {
         let whole = the_roomy_limits().max_in_flight_bytes;
         let fixture = the_proxy_fixture(the_roomy_limits()).await;
         // The verdict exists: the archive was validated once.
@@ -2965,8 +2960,7 @@ mod rev03 {
             acquire_timeout: std::time::Duration::from_secs(5),
             retry_after_secs: 1,
         };
-        let fixture =
-            the_zip_proxy_fixture(wide, None, a_package_with_payload(payload)).await;
+        let fixture = the_zip_proxy_fixture(wide, None, a_package_with_payload(payload)).await;
         let serves = 30;
         let before = self_samples();
         for _ in 0..serves {
