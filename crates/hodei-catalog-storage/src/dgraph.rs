@@ -66,6 +66,7 @@ use sha2::{Digest as _, Sha256};
 mod gc_ledger;
 mod location_journal;
 mod package_key_backfill;
+mod paged_reads;
 
 pub use package_key_backfill::{PACKAGE_KEY_BACKFILL_BATCH_SIZE, PackageKeyBackfillReport};
 
@@ -3308,50 +3309,8 @@ impl CatalogReader for DgraphCatalogStore {
         repository: &str,
         prefix: &str,
     ) -> Result<Vec<AssetRecord>, CatalogError> {
-        self.decide(&AccessRequest::repository(
-            principal_account,
-            CatalogAction::Read,
-            repository,
-        ))
-        .await?;
-        // The prefix range over the path's exact index: everything
-        // that starts with the prefix is greater than or equal to the prefix and
-        // less than the prefix with the last character incremented.
-        let upper = format!("{prefix}\u{10FFFF}");
-        let query = format!(
-            "{{ q(func: eq(hodei.catalog.asset.repository, {}), orderasc: hodei.catalog.asset.asset_path, first: {}) \
-             @filter(eq(hodei.catalog.asset.account, {}) AND ge(hodei.catalog.asset.asset_path, {}) AND le(hodei.catalog.asset.asset_path, {})) \
-             {{ {ASSET_FIELDS} }} }}",
-            dql_string(repository),
-            hodei_catalog::MAX_ASSETS_UNDER + 1,
-            dql_string(principal_account),
-            dql_string(prefix),
-            dql_string(&upper),
-        );
-        let response = self
-            .client
-            .execute_dql(&query)
+        self.the_prefix_assets(principal_account, repository, prefix)
             .await
-            .map_err(|error| CatalogError::unavailable(error.to_string()))?;
-        let nodes = response
-            .json
-            .get("q")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if nodes.len() > hodei_catalog::MAX_ASSETS_UNDER {
-            return Err(CatalogError::invalid(
-                "the prefix holds more assets than the catalog is willing to list",
-            ));
-        }
-        nodes
-            .iter()
-            .map(|node| {
-                let row = AssetRow::from_node(node)?;
-                let path = row.asset_path.clone();
-                row.into_record(principal_account, repository, &path)
-            })
-            .collect()
     }
 
     async fn assets_page(
@@ -3362,125 +3321,8 @@ impl CatalogReader for DgraphCatalogStore {
         after: Option<(&str, &str)>,
         limit: usize,
     ) -> Result<CatalogPage, CatalogError> {
-        self.decide(&AccessRequest::repository(
-            principal_account,
-            CatalogAction::Read,
-            repository,
-        ))
-        .await?;
-        if limit == 0 {
-            return Ok(CatalogPage {
-                items: Vec::new(),
-                more: false,
-            });
-        }
-        // The prefix range over the path's exact index, the same range
-        // `assets_under` reads, and the identity the page starts behind,
-        // over the exact index of the canonical key: the account, the
-        // repository and the prefix bound the walk, and the identity filter
-        // keeps the rows that follow the cursor. One more row than the
-        // limit is what says whether the prefix continues.
-        let upper = format!("{prefix}\u{10FFFF}");
-        let identity_filter = match after {
-            None => String::new(),
-            Some((name, version)) => format!(
-                " AND (gt(hodei.catalog.asset.package_name, {name_q}) OR (eq(hodei.catalog.asset.package_name, {name_q}) AND gt(hodei.catalog.asset.package_version, {version_q})))",
-                name_q = dql_string(name),
-                version_q = dql_string(version),
-            ),
-        };
-        let query = format!(
-            "{{ q(func: eq(hodei.catalog.asset.repository, {repo_q}), orderasc: hodei.catalog.asset.package_key, first: {take}) \
-             @filter(eq(hodei.catalog.asset.account, {account_q}) AND ge(hodei.catalog.asset.asset_path, {prefix_q}) AND le(hodei.catalog.asset.asset_path, {upper_q}){identity_filter}) \
-             {{ {ASSET_FIELDS} }} }}",
-            repo_q = dql_string(repository),
-            take = limit + 1,
-            account_q = dql_string(principal_account),
-            prefix_q = dql_string(prefix),
-            upper_q = dql_string(&upper),
-        );
-        let response = self
-            .client
-            .execute_dql(&query)
+        self.the_asset_page(principal_account, repository, prefix, after, limit)
             .await
-            .map_err(|error| CatalogError::unavailable(error.to_string()))?;
-        let nodes = response
-            .json
-            .get("q")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        // The exact index orders the names; the version settles the rows of
-        // the same name, as text. The order of the identity is finished
-        // here, where it can be made total, and never left to the store's
-        // order of rows that share a key.
-        let mut fetched: Vec<AssetRecord> = nodes
-            .iter()
-            .map(|node| {
-                let row = AssetRow::from_node(node)?;
-                let path = row.asset_path.clone();
-                row.into_record(principal_account, repository, &path)
-            })
-            .collect::<Result<Vec<_>, CatalogError>>()?;
-        fetched.sort_by(|one, other| {
-            one.coordinates
-                .package_name
-                .cmp(&other.coordinates.package_name)
-                .then_with(|| {
-                    one.coordinates
-                        .package_version
-                        .cmp(&other.coordinates.package_version)
-                })
-        });
-        // The window of the graph was cut with `first`, and a cut lands
-        // **inside the last group of one name**, in an order of its own.
-        // A name whose rows the cut split would lose the rows it left
-        // behind: they sort before the cursor this page would name, and no
-        // window that follows it would ever see them again. So the group
-        // the cut touched is read **whole**, by the canonical key of the
-        // name, and the page is cut where the identity can hold it.
-        let cut = fetched.len() > limit;
-        let items: Vec<AssetRecord> = if cut && let Some(boundary) = fetched.last() {
-            let boundary_name = boundary.coordinates.package_name.clone();
-            let mut whole: Vec<AssetRecord> = fetched
-                .iter()
-                .filter(|asset| asset.coordinates.package_name != boundary_name)
-                .cloned()
-                .chain(
-                    self.assets_of_package(principal_account, repository, prefix, &boundary_name)
-                        .await?,
-                )
-                .filter(|asset| match after {
-                    None => true,
-                    Some((name, version)) => {
-                        (
-                            asset.coordinates.package_name.as_str(),
-                            asset.coordinates.package_version.as_str(),
-                        ) > (name, version)
-                    }
-                })
-                .collect();
-            whole.sort_by(|one, other| {
-                one.coordinates
-                    .package_name
-                    .cmp(&other.coordinates.package_name)
-                    .then_with(|| {
-                        one.coordinates
-                            .package_version
-                            .cmp(&other.coordinates.package_version)
-                    })
-            });
-            whole.truncate(limit);
-            whole
-        } else {
-            fetched
-        };
-        // A page that filled to the limit may have more behind it; a short
-        // one walked the prefix to its end. One extra empty page is what a
-        // walk that lands exactly on the last row pays, and the honest
-        // cost of not guessing.
-        let more = items.len() == limit;
-        Ok(CatalogPage { items, more })
     }
 
     async fn assets_of_package(
@@ -3490,59 +3332,8 @@ impl CatalogReader for DgraphCatalogStore {
         prefix: &str,
         package_name: &str,
     ) -> Result<Vec<AssetRecord>, CatalogError> {
-        self.decide(&AccessRequest::repository(
-            principal_account,
-            CatalogAction::Read,
-            repository,
-        ))
-        .await?;
-        // The exact read of the identity: the canonical key of the package
-        // answers without walking the prefix, and the prefix bounds keep the
-        // rows of the view the caller reads. A package with more rows than
-        // the catalog is willing to list fails, as a prefix that big fails:
-        // an exact answer that is quietly truncated would look complete and
-        // not be.
-        let upper = format!("{prefix}\u{10FFFF}");
-        let query = format!(
-            "{{ q(func: eq(hodei.catalog.asset.package_key, {pkg_q}), orderasc: hodei.catalog.asset.asset_path, first: {take}) \
-             @filter(eq(hodei.catalog.asset.account, {account_q}) AND ge(hodei.catalog.asset.asset_path, {prefix_q}) AND le(hodei.catalog.asset.asset_path, {upper_q})) \
-             {{ {ASSET_FIELDS} }} }}",
-            pkg_q = dql_string(&package_key(principal_account, repository, package_name)),
-            take = hodei_catalog::MAX_ASSETS_UNDER + 1,
-            account_q = dql_string(principal_account),
-            prefix_q = dql_string(prefix),
-            upper_q = dql_string(&upper),
-        );
-        let response = self
-            .client
-            .execute_dql(&query)
+        self.the_package_assets(principal_account, repository, prefix, package_name)
             .await
-            .map_err(|error| CatalogError::unavailable(error.to_string()))?;
-        let nodes = response
-            .json
-            .get("q")
-            .and_then(serde_json::Value::as_array)
-            .cloned()
-            .unwrap_or_default();
-        if nodes.len() > hodei_catalog::MAX_ASSETS_UNDER {
-            return Err(CatalogError::invalid(
-                "the package holds more assets than the catalog is willing to list",
-            ));
-        }
-        let mut items: Vec<AssetRecord> = nodes
-            .iter()
-            .map(|node| {
-                let row = AssetRow::from_node(node)?;
-                let path = row.asset_path.clone();
-                row.into_record(principal_account, repository, &path)
-            })
-            .collect::<Result<Vec<_>, CatalogError>>()?;
-        items.sort_by(|one, other| {
-            one.coordinates
-                .package_version
-                .cmp(&other.coordinates.package_version)
-        });
-        Ok(items)
     }
 
     async fn asset(
