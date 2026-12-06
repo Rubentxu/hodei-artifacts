@@ -2421,6 +2421,54 @@ mod rev03 {
         );
     }
 
+    /// HSP-395 ROJO (AC#1, the prior-verdict branch): a download whose
+    /// validation is already recorded acquires NO reservation and serves
+    /// the whole archive materialized in memory: with the budget drained
+    /// to zero available bytes, the download still passes where it must
+    /// fail by the quota.
+    ///
+    /// After the fix the same download must refuse (`503`, its own
+    /// `Retry-After`) without reading: the bytes a previously validated
+    /// download holds in flight sit on the budget like the bytes of any
+    /// other body.
+    #[tokio::test]
+    async fn the_prior_verdict_download_passes_with_whole_bytes_where_the_drained_budget_must_refuse()
+     {
+        let fixture = the_proxy_fixture(the_roomy_limits()).await;
+        // The verdict exists: these exact bytes were validated once, for
+        // this validator and this identity.
+        fixture
+            .state
+            .upload_budget
+            .record_validation(crate::upload_budget::ValidationKey {
+                digest: fixture.entry.digest_hex.clone(),
+                validator: apm::VALIDATOR_VERSION.to_string(),
+                identity: format!("{}@{}", fixture.package.id(), THE_VERSION),
+            });
+        // The budget is drained to zero available bytes: nothing else
+        // fits in the deployment while the drain is held.
+        let drained = fixture
+            .state
+            .upload_budget
+            .acquire(fixture.state.upload_budget.max_in_flight_bytes())
+            .await
+            .expect("the drain holds the whole budget");
+
+        let answer = the_proxy_answer(&fixture, false).await;
+        assert_eq!(
+            answer.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "with the budget drained the download must fail by the quota, \
+             never pass with whole bytes held without a reservation"
+        );
+        assert_eq!(
+            fixture.zip_reads(),
+            0,
+            "the refusal does not materialize the archive"
+        );
+        drop(drained);
+    }
+
     /// REV-03 AC#2, size before materializing: an archive the budget cannot
     /// ever hold is refused before one byte of it is read from the CAS.
     /// The red run of this cell (commit `0cb137b`, over `41304d5`) served a
