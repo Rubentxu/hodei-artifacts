@@ -1,0 +1,1747 @@
+//! The authenticated per-fragment integrity manifest for `Range`
+//! (HSP-417, LST-14): small block hashes, bound to the FULL SHA-256
+//! digest, the length, the order and the version of the artifact, so a
+//! small `Range` verifies ONLY the blocks it serves -- completely --
+//! instead of paying the whole object.
+//!
+//! # The tension this resolves
+//!
+//! The strict promise of the platform (HSP-405) is: no byte of client
+//! content goes out before the SHA-256 and the length of exactly what is
+//! about to be served have been checked. For a `Range`, the strict route
+//! keeps that promise by verifying the WHOLE artifact first -- disk spool
+//! included -- and past the declared spool ceiling it can only refuse.
+//! The package itself declared the tension: strictly verified streaming
+//! may need temporary storage; streaming without disk cost AND prior
+//! verification was never promised at the same time.
+//!
+//! The manifest is the bounded escape, and it is **opt-in**: nothing in
+//! the serving path calls it unless the deployment wires it, and a blob
+//! published without a manifest simply has no evidence -- its reads take
+//! the conservative strict route.
+//!
+//! # What the manifest is
+//!
+//! A small canonical object -- at most [`MAX_MANIFEST_BYTES`] -- holding,
+//! for one artifact: the version, the algorithm tag, the block size, the
+//! total length, the FULL SHA-256 digest of the content, and the ordered
+//! table of the SHA-256 of every block. The Merkle-style root is NOT the
+//! SHA-256 of the blob: **the binding to the full digest is the anchor of
+//! authenticity**. The manifest binds `(digest, length, order, version)`;
+//! the block table is the per-fragment evidence under that anchor.
+//!
+//! It lives in the SAME store as the content -- a sidecar object under
+//! the store's own namespace ([`the_manifest_sidecar_name`], the
+//! `manifests/` prefix of the file root and of the bucket) --, so there
+//! is NO second database: the census never lists sidecars, the digest
+//! never deduplicates them, and the collector's path removes them with
+//! their content.
+//!
+//! # The two routes
+//!
+//! - **Seal (publication, AC#1).** [`seal`] streams the content ONCE
+//!   through a native read session with the expected length fixed at
+//!   open, computes the full SHA-256 and the per-block hashes in the same
+//!   pass, and writes the sidecar **only after** the full hash and the
+//!   length both check. A corrupted, truncated or lying source gets no
+//!   manifest: the verdict comes first, and without a verdict there is no
+//!   evidence.
+//! - **Verify (range read, AC#2).** [`the_verified_range`] fetches the
+//!   evidence, checks the binding against the TRUSTED digest and length
+//!   (the caller's metadata, the same generation and source), then reads
+//!   and hashes COMPLETELY every block the window touches, and serves the
+//!   window only after every one of them checked. A manipulated block,
+//!   order, size, manifest or binding is a refusal BEFORE any byte of the
+//!   affected block is emitted. Absent or obsolete evidence --
+//!   [`IntegrityManifestError::Absent`] / [`IntegrityManifestError::Stale`] --
+//!   is the explicit signal for the conservative strict route:
+//!   [`the_range`] composes it with the strict seam of HSP-405 (consumed,
+//!   never modified), so a range is never served on doubtful evidence and
+//!   a hash-at-the-end never disguises itself as pre-verification.
+//!
+//! # The bound (AC#2) and the savings (AC#3)
+//!
+//! A window `[offset, offset + length)` touches at most
+//! `length / block_size + 2` blocks (the window plus the two edge blocks
+//! it can straddle), so the bytes read from the source are bounded by
+//! [`the_amplification_bound`]: the window plus twice the block size. The
+//! savings are evidence BY COUNTER, not by bench:
+//! [`RangeIntegrityAccounting`] counts the ranges served by manifest, the
+//! strict fallbacks, the blocks read, the bytes the source served and the
+//! bytes served -- blocks read vs object size, per read and in aggregate.
+//!
+//! # What this module refuses to do
+//!
+//! - It does NOT re-verify the full digest on every range read: that is
+//!   the cost the manifest exists to bound. The full-digest anchor is
+//!   checked at SEAL time (the manifest exists only for content whose
+//!   full SHA-256 and length checked), and the binding names it on every
+//!   read. Corruption OUTSIDE the served window is the strict route's or
+//!   the scrub's verdict, not this one's -- declared, not hidden.
+//! - It does NOT serve on manipulated evidence: a tampered manifest, a
+//!   foreign binding, a block that does not check -- all refusals.
+//! - It does NOT touch the CAS: the blob bytes, the digest identity and
+//!   the SHA-256 clients are untouched; the evidence is additive.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hodei_evidence::{ContentDigest, DigestAlgorithm};
+use sha2::{Digest, Sha256};
+
+use crate::blob::{BlobError, BlobStore, ReadRange, ReadRequest};
+use crate::verified_read::{VerifiedContent, VerifiedReadError, VerifiedReadGate, VerifiedReader};
+
+/// The version of the manifest format: version 1 is the only one.
+pub const MANIFEST_VERSION: u8 = 1;
+
+/// The magic that names the format: anything else under the sidecar name
+/// is not an integrity manifest.
+const MANIFEST_MAGIC: [u8; 8] = *b"HODEIIM1";
+
+/// The algorithm tag of version 1: SHA-256, the identity of the platform.
+const ALGORITHM_TAG_SHA256: u8 = 1;
+
+/// The fixed header of a manifest: magic (8) + version (1) + algorithm
+/// (1) + block size (8) + total length (8) + blob digest (32) + block
+/// count (4).
+const MANIFEST_HEADER_BYTES: usize = 62;
+
+/// The bound of a manifest (AC#3): at most 64 KiB. A manifest past the
+/// bound is not evidence -- it is refused, and the reads take the strict
+/// route or refuse, never an unbounded table.
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+
+/// The smallest block a manifest may name: below it, the block table
+/// grows faster than the content and the bound would refuse real
+/// artifacts.
+pub const MIN_BLOCK_BYTES: u64 = 1024;
+
+/// The largest block a manifest may name: above it, one block would hold
+/// more than the manifest can evidence within the bound for big
+/// artifacts.
+pub const MAX_BLOCK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The most blocks a manifest within the bound can name.
+pub const MAX_MANIFEST_BLOCKS: u32 =
+    ((MAX_MANIFEST_BYTES - MANIFEST_HEADER_BYTES) / 32) as u32;
+
+/// The sidecar name of the integrity manifest of a digest: re-exported
+/// from the store's convention, where the collector's path also lives.
+pub use crate::blob::the_manifest_sidecar_name;
+
+/// Why a manifest read does not serve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum IntegrityManifestError {
+    /// There is no evidence for this digest: the conservative strict
+    /// route is the signal, never a degraded read.
+    Absent,
+    /// The evidence is from another version: unsupported. The conservative
+    /// strict route is the signal.
+    Stale {
+        /// The version the evidence declares.
+        found: u8,
+        /// The version this reader supports.
+        supported: u8,
+    },
+    /// The evidence is malformed, truncated, oversized, or declares an
+    /// unknown algorithm: a refusal, never bytes.
+    Corrupted(String),
+    /// The evidence does not bind the trusted digest and length: foreign
+    /// or tampered. A refusal -- the falsable question of the task is
+    /// answered here: a manifest of ANOTHER blob cannot vouch for a
+    /// range, because the binding names the full digest.
+    BindingMismatch {
+        /// The digest the trusted metadata declares.
+        expected_digest: String,
+        /// The digest the evidence binds.
+        found_digest: String,
+        /// The length the trusted metadata declares.
+        expected_length: u64,
+        /// The length the evidence binds.
+        found_length: u64,
+    },
+    /// A block does not match the hash the evidence sealed for it: the
+    /// content is corrupted. The refusal comes BEFORE any byte of the
+    /// affected block is emitted.
+    BlockCorrupted {
+        /// The index of the block that did not check.
+        index: u32,
+    },
+    /// The store answered with its own verdict: `NotFound`,
+    /// `LengthMismatch`, `Corrupted`, `Unavailable`.
+    Store(BlobError),
+}
+
+impl fmt::Display for IntegrityManifestError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Absent => write!(formatter, "the artifact has no integrity manifest"),
+            Self::Stale { found, supported } => write!(
+                formatter,
+                "the integrity manifest is version {found} and this reader supports {supported}"
+            ),
+            Self::Corrupted(reason) => {
+                write!(formatter, "the integrity manifest is corrupted: {reason}")
+            }
+            Self::BindingMismatch {
+                expected_digest,
+                found_digest,
+                expected_length,
+                found_length,
+            } => write!(
+                formatter,
+                "the integrity manifest binds {found_digest} of {found_length} bytes and the \
+                 trusted metadata declares {expected_digest} of {expected_length} bytes"
+            ),
+            Self::BlockCorrupted { index } => write!(
+                formatter,
+                "block {index} does not match the hash the manifest sealed for it"
+            ),
+            Self::Store(error) => write!(formatter, "the store refused the read: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for IntegrityManifestError {}
+
+impl From<BlobError> for IntegrityManifestError {
+    fn from(error: BlobError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// The authenticated manifest of one artifact's fragments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntegrityManifest {
+    /// The version of the format.
+    pub version: u8,
+    /// The algorithm tag (1: SHA-256 in version 1).
+    pub algorithm: u8,
+    /// The size of one block, in bytes.
+    pub block_size: u64,
+    /// The total length of the content, in bytes.
+    pub total_length: u64,
+    /// The FULL SHA-256 digest of the content: the anchor.
+    pub blob_digest: ContentDigest,
+    /// The ordered SHA-256 of every block, in content order.
+    pub block_hashes: Vec<[u8; 32]>,
+}
+
+/// The bytes the block count of a length says, in blocks of a size.
+fn the_block_count(total_length: u64, block_size: u64) -> Result<u32, IntegrityManifestError> {
+    if block_size == 0 {
+        return Err(IntegrityManifestError::Corrupted(
+            "the manifest declares a zero block size".to_owned(),
+        ));
+    }
+    u32::try_from(total_length.div_ceil(block_size)).map_err(|_| {
+        IntegrityManifestError::Corrupted(
+            "the object holds more blocks than a manifest can name".to_owned(),
+        )
+    })
+}
+
+/// The hexadecimal of the bytes.
+fn the_hex_of(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    use std::fmt::Write;
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+impl IntegrityManifest {
+    /// The length of one block, in bytes: the last one may be partial.
+    pub fn the_block_length(&self, index: u32) -> u64 {
+        let start = u64::from(index) * self.block_size;
+        self.block_size.min(self.total_length.saturating_sub(start))
+    }
+
+    /// The canonical bytes of the manifest: deterministic, bounded, and
+    /// the only form the sidecar holds.
+    pub fn the_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(MANIFEST_HEADER_BYTES + self.block_hashes.len() * 32);
+        out.extend_from_slice(&MANIFEST_MAGIC);
+        out.push(self.version);
+        out.push(self.algorithm);
+        out.extend_from_slice(&self.block_size.to_le_bytes());
+        out.extend_from_slice(&self.total_length.to_le_bytes());
+        let raw = hex_to_raw(&self.blob_digest.value).unwrap_or([0u8; 32]);
+        out.extend_from_slice(&raw);
+        out.extend_from_slice(&(self.block_hashes.len() as u32).to_le_bytes());
+        for hash in &self.block_hashes {
+            out.extend_from_slice(hash);
+        }
+        out
+    }
+
+    /// The manifest the canonical bytes declare.
+    ///
+    /// The verdicts, all closed and named: oversized, not a manifest,
+    /// obsolete version, unknown algorithm, truncated or lying block
+    /// table, block size out of bounds. What parses is a manifest that
+    /// is structurally coherent with its own length and block size; the
+    /// BINDING against the trusted digest is checked by the reader, which
+    /// is the one that knows the trusted metadata.
+    pub fn the_bytes_parse(bytes: &[u8]) -> Result<Self, IntegrityManifestError> {
+        if bytes.len() > MAX_MANIFEST_BYTES {
+            return Err(IntegrityManifestError::Corrupted(format!(
+                "the manifest holds {} bytes and the bound is {MAX_MANIFEST_BYTES}",
+                bytes.len()
+            )));
+        }
+        if bytes.len() < MANIFEST_HEADER_BYTES || bytes[..MANIFEST_MAGIC.len()] != MANIFEST_MAGIC {
+            return Err(IntegrityManifestError::Corrupted(
+                "the evidence is not an integrity manifest".to_owned(),
+            ));
+        }
+        let version = bytes[8];
+        if version != MANIFEST_VERSION {
+            return Err(IntegrityManifestError::Stale {
+                found: version,
+                supported: MANIFEST_VERSION,
+            });
+        }
+        let algorithm = bytes[9];
+        if algorithm != ALGORITHM_TAG_SHA256 {
+            return Err(IntegrityManifestError::Corrupted(format!(
+                "the manifest declares the unknown algorithm tag {algorithm}"
+            )));
+        }
+        let block_size = u64::from_le_bytes(bytes[10..18].try_into().expect("the slice is 8"));
+        let total_length = u64::from_le_bytes(bytes[18..26].try_into().expect("the slice is 8"));
+        if block_size < MIN_BLOCK_BYTES || block_size > MAX_BLOCK_BYTES {
+            return Err(IntegrityManifestError::Corrupted(format!(
+                "the manifest declares the block size {block_size}, outside the bounds \
+                 [{MIN_BLOCK_BYTES}, {MAX_BLOCK_BYTES}]"
+            )));
+        }
+        let mut raw = [0u8; 32];
+        raw.copy_from_slice(&bytes[26..58]);
+        let blob_digest = ContentDigest::sha256(the_hex_of(&raw));
+        let block_count = u32::from_le_bytes(bytes[58..62].try_into().expect("the slice is 4"));
+        if block_count > MAX_MANIFEST_BLOCKS {
+            return Err(IntegrityManifestError::Corrupted(
+                "the block table is past the manifest bound".to_owned(),
+            ));
+        }
+        let table = &bytes[MANIFEST_HEADER_BYTES..];
+        if table.len() != block_count as usize * 32 {
+            return Err(IntegrityManifestError::Corrupted(
+                "the block table does not fill the manifest".to_owned(),
+            ));
+        }
+        let block_hashes: Vec<[u8; 32]> = table
+            .chunks_exact(32)
+            .map(|chunk| chunk.try_into().expect("the chunk is 32"))
+            .collect();
+        let expected = the_block_count(total_length, block_size)?;
+        if block_hashes.len() as u32 != expected {
+            return Err(IntegrityManifestError::Corrupted(
+                "the block table does not match the declared length".to_owned(),
+            ));
+        }
+        Ok(Self {
+            version,
+            algorithm,
+            block_size,
+            total_length,
+            blob_digest,
+            block_hashes,
+        })
+    }
+}
+
+/// The raw bytes of a hexadecimal digest, if the hexadecimal is a SHA-256.
+fn hex_to_raw(hex: &str) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut raw = [0u8; 32];
+    for (index, byte) in raw.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[index * 2..index * 2 + 2], 16).ok()?;
+    }
+    Some(raw)
+}
+/// The bounded amplification a range read can cost (AC#2): the window
+/// plus twice the block size. A window touches at most
+/// `length / block_size + 2` blocks -- the window plus the two edge
+/// blocks it can straddle -- and every block is read whole, at most
+/// `block_size` bytes.
+pub fn the_amplification_bound(block_size: u64, length: u64) -> u64 {
+    length + 2 * block_size
+}
+
+/// Seals the integrity manifest of a content at PUBLICATION (AC#1).
+///
+/// The content is streamed ONCE through a native read session with the
+/// expected length fixed at open: the verdicts on existence and length
+/// come before the first byte (HSP-401), the full SHA-256 is computed
+/// incrementally, and the per-block hashes ride in the SAME pass. The
+/// manifest is written to the sidecar **only after** the full hash and
+/// the length both check: a corrupted, truncated or lying source gets no
+/// evidence, and a publication that cannot be proven whole is never
+/// vouched for in fragments.
+///
+/// The digest identity is untouched: the blob was already stored and
+/// verified by the CAS; this seals the fragment evidence UNDER that
+/// identity. The block size is the caller's declaration -- the manifest
+/// records it, and the reader amplifies within it.
+pub async fn seal(
+    store: &dyn BlobStore,
+    digest: &ContentDigest,
+    expected_length: u64,
+    block_size: u64,
+) -> Result<IntegrityManifest, IntegrityManifestError> {
+    if digest.algorithm != DigestAlgorithm::Sha256 {
+        return Err(IntegrityManifestError::Corrupted(
+            "the identity of a manifest is a SHA-256 digest".to_owned(),
+        ));
+    }
+    if block_size < MIN_BLOCK_BYTES || block_size > MAX_BLOCK_BYTES {
+        return Err(IntegrityManifestError::Corrupted(format!(
+            "the block size {block_size} is outside the manifest bounds \
+             [{MIN_BLOCK_BYTES}, {MAX_BLOCK_BYTES}]"
+        )));
+    }
+    // The verdicts on existence and expected length come at open, before
+    // the first byte (HSP-401).
+    let mut session = match store
+        .open_read(
+            digest,
+            ReadRequest {
+                range: None,
+                expected_length: Some(expected_length),
+            },
+        )
+        .await
+    {
+        Ok(session) => session,
+        Err(error) => return Err(IntegrityManifestError::Store(error)),
+    };
+    let mut full = Sha256::new();
+    let mut block = Sha256::new();
+    let mut block_hashes: Vec<[u8; 32]> = Vec::new();
+    let mut filled_in_block: u64 = 0;
+    let mut written: u64 = 0;
+    loop {
+        match session.next_chunk().await {
+            Ok(Some(chunk)) => {
+                full.update(&chunk);
+                // The block hashes ride the SAME pass: every byte feeds
+                // the full digest and its block, across boundaries.
+                let mut start = 0;
+                while start < chunk.len() {
+                    let room = (block_size - filled_in_block).min((chunk.len() - start) as u64);
+                    let take = room as usize;
+                    block.update(&chunk[start..start + take]);
+                    filled_in_block += take as u64;
+                    start += take;
+                    if filled_in_block == block_size {
+                        block_hashes.push(block.finalize().into());
+                        block = Sha256::new();
+                        filled_in_block = 0;
+                    }
+                }
+                written += chunk.len() as u64;
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let _ = session.close().await;
+                return Err(IntegrityManifestError::Store(error));
+            }
+        }
+    }
+    if filled_in_block > 0 {
+        block_hashes.push(block.finalize().into());
+    }
+    // The length verdict: the stream owed what it declared.
+    if written != expected_length {
+        let _ = session.close().await;
+        return Err(IntegrityManifestError::Store(BlobError::LengthMismatch {
+            expected: expected_length,
+            found: written,
+        }));
+    }
+    // The full-digest verdict: the anchor. No manifest exists for
+    // content whose whole SHA-256 does not check.
+    let found = ContentDigest::sha256(the_hex_of(&full.finalize()));
+    if found != *digest {
+        let _ = session.close().await;
+        return Err(IntegrityManifestError::Store(BlobError::Corrupted {
+            expected: digest.clone(),
+            found,
+        }));
+    }
+    let _ = session.close().await;
+    let manifest = IntegrityManifest {
+        version: MANIFEST_VERSION,
+        algorithm: ALGORITHM_TAG_SHA256,
+        block_size,
+        total_length: expected_length,
+        blob_digest: digest.clone(),
+        block_hashes,
+    };
+    let bytes = manifest.the_bytes();
+    store
+        .put_sidecar(&the_manifest_sidecar_name(digest), &bytes)
+        .await?;
+    Ok(manifest)
+}
+
+/// What a verified manifest range hands out: ONLY the window, and the
+/// numbers of what it cost.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedManifestWindow {
+    /// The bytes of the requested window, served from verified blocks.
+    pub bytes: Vec<u8>,
+    /// How many whole blocks were read and verified.
+    pub blocks_read: u32,
+    /// How many blocks the object holds.
+    pub blocks_in_object: u32,
+    /// The total length of the object, as the trusted metadata declares.
+    pub object_length: u64,
+    /// The bytes the source served: whole blocks, the cost of the read.
+    pub source_bytes_read: u64,
+}
+
+/// The verified range read over the manifest (AC#2).
+///
+/// The evidence is fetched by the sidecar name of the digest, checked
+/// structurally, and its BINDING against the trusted digest and length is
+/// checked before any block byte is read: a foreign or tampered manifest
+/// is a refusal. Then every block the window touches is read WHOLE
+/// through a native session -- with the trusted length fixed at open, so
+/// a source that moved is a verdict before the first byte -- and hashed
+/// completely against the sealed table. Only after every one of them
+/// checks, the window is served.
+///
+/// The read is bound to ONE store and ONE digest for its whole life: the
+/// same generation and source, no mixing of origins.
+///
+/// [`IntegrityManifestError::Absent`] and [`IntegrityManifestError::Stale`]
+/// are the explicit signal for the conservative strict route; every other
+/// error is a refusal. [`the_range`] composes the two.
+pub async fn the_verified_range(
+    store: &dyn BlobStore,
+    digest: &ContentDigest,
+    trusted_length: Option<u64>,
+    offset: u64,
+    length: u64,
+) -> Result<VerifiedManifestWindow, IntegrityManifestError> {
+    // The trusted length: the caller's metadata, or the store's -- the
+    // only fact the store may state without opening a body.
+    let trusted_length = match trusted_length {
+        Some(length) => length,
+        None => store.length(digest).await?,
+    };
+    // The interval verdict comes first: a range past the content does not
+    // exist, whatever the disk may hold.
+    if offset
+        .checked_add(length)
+        .map_or(true, |end| end > trusted_length)
+    {
+        return Err(IntegrityManifestError::Store(BlobError::LengthMismatch {
+            expected: length,
+            found: trusted_length.saturating_sub(offset),
+        }));
+    }
+    // The evidence: absent is the conservative strict route's signal.
+    let evidence = match store
+        .get_sidecar(&the_manifest_sidecar_name(digest))
+        .await?
+    {
+        Some(bytes) => IntegrityManifest::the_bytes_parse(&bytes)?,
+        None => return Err(IntegrityManifestError::Absent),
+    };
+    // The binding: the manifest must bind EXACTLY the trusted digest and
+    // length. A manifest of another blob cannot vouch for this range:
+    // the anchor is the full digest, and the binding names it.
+    if evidence.blob_digest != *digest || evidence.total_length != trusted_length {
+        return Err(IntegrityManifestError::BindingMismatch {
+            expected_digest: digest.value.clone(),
+            found_digest: evidence.blob_digest.value.clone(),
+            expected_length: trusted_length,
+            found_length: evidence.total_length,
+        });
+    }
+    let blocks_in_object = the_block_count(trusted_length, evidence.block_size)?;
+    if length == 0 {
+        return Ok(VerifiedManifestWindow {
+            bytes: Vec::new(),
+            blocks_read: 0,
+            blocks_in_object,
+            object_length: trusted_length,
+            source_bytes_read: 0,
+        });
+    }
+    // The blocks the window touches: the first and the last, whole.
+    let first = offset / evidence.block_size;
+    let last = (offset + length - 1) / evidence.block_size;
+    let mut bytes: Vec<u8> = Vec::with_capacity(length as usize);
+    let mut source_bytes_read: u64 = 0;
+    for index in first..=last {
+        let block_start = index * evidence.block_size;
+        let block_len = evidence.the_block_length(index as u32);
+        // The whole block, through a native session with the trusted
+        // length fixed at open: truncation or a moved source is a verdict
+        // before the block's bytes.
+        let mut session = store
+            .open_read(
+                digest,
+                ReadRequest {
+                    range: Some(ReadRange {
+                        offset: block_start,
+                        length: block_len,
+                    }),
+                    expected_length: Some(trusted_length),
+                },
+            )
+            .await?;
+        let mut hasher = Sha256::new();
+        let mut block_bytes: Vec<u8> = Vec::with_capacity(block_len as usize);
+        loop {
+            match session.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    hasher.update(&chunk);
+                    block_bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = session.close().await;
+                    return Err(IntegrityManifestError::Store(error));
+                }
+            }
+        }
+        let _ = session.close().await;
+        if block_bytes.len() as u64 != block_len {
+            return Err(IntegrityManifestError::Store(BlobError::LengthMismatch {
+                expected: block_len,
+                found: block_bytes.len() as u64,
+            }));
+        }
+        // The COMPLETE block checks against the sealed table BEFORE any
+        // of its bytes are emitted: the refusal is of the block, not of
+        // the window.
+        let sealed: [u8; 32] = hasher.finalize().into();
+        if sealed != evidence.block_hashes[index as usize] {
+            return Err(IntegrityManifestError::BlockCorrupted {
+                index: index as u32,
+            });
+        }
+        source_bytes_read += block_len;
+        // The window's part of this verified block.
+        let from = offset.max(block_start) - block_start;
+        let to = (offset + length).min(block_start + block_len) - block_start;
+        bytes.extend_from_slice(&block_bytes[from as usize..to as usize]);
+    }
+    Ok(VerifiedManifestWindow {
+        bytes,
+        blocks_read: (last - first + 1) as u32,
+        blocks_in_object,
+        object_length: trusted_length,
+        source_bytes_read,
+    })
+}
+
+/// The savings evidence BY COUNTER (AC#3): what the manifest route cost,
+/// against what the object holds. No bench: the numbers are the witness.
+#[derive(Debug, Default)]
+pub struct RangeIntegrityAccounting {
+    /// Ranges served through verified blocks.
+    manifest_ranges_served: AtomicU64,
+    /// Ranges that took the conservative strict route (absent or
+    /// obsolete evidence).
+    strict_fallbacks: AtomicU64,
+    /// Whole blocks read and verified.
+    blocks_read: AtomicU64,
+    /// Bytes the source served for the manifest ranges.
+    source_bytes_read: AtomicU64,
+    /// Bytes served to the client (manifest ranges and fallbacks).
+    bytes_served: AtomicU64,
+}
+
+impl RangeIntegrityAccounting {
+    /// The instant of the counters.
+    pub fn the_snapshot(&self) -> RangeIntegritySnapshot {
+        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        RangeIntegritySnapshot {
+            manifest_ranges_served: of(&self.manifest_ranges_served),
+            strict_fallbacks: of(&self.strict_fallbacks),
+            blocks_read: of(&self.blocks_read),
+            source_bytes_read: of(&self.source_bytes_read),
+            bytes_served: of(&self.bytes_served),
+        }
+    }
+
+    fn the_range_served_via_manifest(&self, window: &VerifiedManifestWindow, length: u64) {
+        self.manifest_ranges_served.fetch_add(1, Ordering::Relaxed);
+        self.blocks_read
+            .fetch_add(u64::from(window.blocks_read), Ordering::Relaxed);
+        self.source_bytes_read
+            .fetch_add(window.source_bytes_read, Ordering::Relaxed);
+        self.bytes_served.fetch_add(length, Ordering::Relaxed);
+    }
+
+    fn the_range_fell_back_to_strict(&self, length: u64) {
+        self.strict_fallbacks.fetch_add(1, Ordering::Relaxed);
+        self.bytes_served.fetch_add(length, Ordering::Relaxed);
+    }
+}
+
+/// One instant of [`RangeIntegrityAccounting`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RangeIntegritySnapshot {
+    /// Ranges served through verified blocks.
+    pub manifest_ranges_served: u64,
+    /// Ranges that took the conservative strict route.
+    pub strict_fallbacks: u64,
+    /// Whole blocks read and verified.
+    pub blocks_read: u64,
+    /// Bytes the source served for the manifest ranges.
+    pub source_bytes_read: u64,
+    /// Bytes served to the client.
+    pub bytes_served: u64,
+}
+
+/// What a range read answers: the manifest window, or the strict seam's
+/// verified content (the conservative fallback, carved afterwards).
+#[derive(Debug)]
+pub enum RangeEvidence {
+    /// Served from verified blocks: the window and its numbers.
+    Manifest(VerifiedManifestWindow),
+    /// Served by the strict seam of HSP-405: the verified whole, from
+    /// which the caller carves the window. Absent or obsolete evidence
+    /// is the signal; the strict route verifies the whole before the
+    /// first byte, never a hash-at-the-end.
+    Strict(VerifiedContent),
+}
+
+/// Why a range route does not serve.
+#[derive(Debug)]
+pub enum RangeRouteError {
+    /// The manifest route refused: manipulated evidence, corrupted
+    /// block, or the store's own verdict.
+    Manifest(IntegrityManifestError),
+    /// The strict seam refused: its own verdicts, closed and named.
+    Strict(VerifiedReadError),
+}
+
+impl fmt::Display for RangeRouteError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Manifest(error) => write!(formatter, "the manifest route refused: {error}"),
+            Self::Strict(error) => write!(formatter, "the strict route refused: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for RangeRouteError {}
+
+/// The range read with its conservative fallback (AC#2 and AC#3): the
+/// manifest route when the evidence is authentic, the strict seam of
+/// HSP-405 -- consumed as it is, never modified -- when the evidence is
+/// absent or obsolete.
+///
+/// The strict fallback reserves its buffer or its private spool under the
+/// gate the caller wires (the same ingredients as the transfer seam), and
+/// verifies the whole artifact before the window is carved: a degraded
+/// range does not exist, and a hash-at-the-end never disguises itself as
+/// pre-verification. Manipulated evidence is NOT a fallback signal: it is
+/// a refusal ([`RangeRouteError::Manifest`]), because the evidence says
+/// the content is not what it is named by.
+pub async fn the_range(
+    store: Arc<dyn BlobStore>,
+    gate: Option<Arc<dyn VerifiedReadGate>>,
+    spool_dir: impl AsRef<Path>,
+    small_limit: u64,
+    digest: &ContentDigest,
+    trusted_length: Option<u64>,
+    offset: u64,
+    length: u64,
+    accounting: Option<&RangeIntegrityAccounting>,
+) -> Result<RangeEvidence, RangeRouteError> {
+    match the_verified_range(&*store, digest, trusted_length, offset, length).await {
+        Ok(window) => {
+            if let Some(accounting) = accounting {
+                accounting.the_range_served_via_manifest(&window, length);
+            }
+            Ok(RangeEvidence::Manifest(window))
+        }
+        // Absent or obsolete evidence: the conservative strict route,
+        // explicit and bounded -- never a degraded range.
+        Err(IntegrityManifestError::Absent) | Err(IntegrityManifestError::Stale { .. }) => {
+            if let Some(accounting) = accounting {
+                accounting.the_range_fell_back_to_strict(length);
+            }
+            let reader = VerifiedReader::strict(store, gate, spool_dir, small_limit);
+            reader
+                .the_range(digest, trusted_length, offset, length)
+                .await
+                .map(RangeEvidence::Strict)
+                .map_err(RangeRouteError::Strict)
+        }
+        Err(other) => Err(RangeRouteError::Manifest(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob::{FileBlobStore, InMemoryBlobStore};
+    use crate::reclaim::Reclaimed;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    /// The block size of the laboratory: 10 KiB of content are 3 blocks.
+    const BLOCK: u64 = 4096;
+    /// The content of the laboratory: 10 KiB, a deterministic pattern.
+    const CONTENT_LEN: usize = 10 * 1024;
+
+    fn the_content(len: usize) -> Vec<u8> {
+        (0..len).map(|index| (index % 251) as u8).collect()
+    }
+
+    /// The file store with its content stored and its manifest sealed.
+    async fn a_sealed_store(
+        len: usize,
+        block: u64,
+    ) -> (TempDir, FileBlobStore, ContentDigest, Vec<u8>) {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(len);
+        let digest = store.put(&content).await.expect("the content is stored");
+        seal(&store, &digest, content.len() as u64, block)
+            .await
+            .expect("the manifest is sealed");
+        (directory, store, digest, content)
+    }
+
+    fn the_sidecar_path(store: &FileBlobStore, digest: &ContentDigest) -> std::path::PathBuf {
+        store.the_sidecar_dir().join(&digest.value)
+    }
+
+    fn tamper_the_sidecar(
+        store: &FileBlobStore,
+        digest: &ContentDigest,
+        mutate: impl FnOnce(&mut Vec<u8>),
+    ) {
+        let path = the_sidecar_path(store, digest);
+        let mut bytes = std::fs::read(&path).expect("the sealed manifest");
+        mutate(&mut bytes);
+        std::fs::write(&path, &bytes).expect("the tampered manifest");
+    }
+
+    fn the_same_size_mutation(path: &std::path::Path, at: usize) {
+        let mut bytes = std::fs::read(path).expect("the stored blob");
+        bytes[at] ^= 0xff;
+        std::fs::write(path, &bytes).expect("the tampered blob");
+    }
+
+    // ───────────────────── AC#1: the seal at publication ─────────────────────
+
+    /// AC#1: the manifest exists only after the full hash and the length
+    /// checked, and its table is the content's own block hashes.
+    #[tokio::test]
+    async fn the_seal_writes_the_manifest_only_after_the_full_hash_and_length_check() {
+        let (_directory, store, digest, content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        let evidence = store
+            .get_sidecar(&the_manifest_sidecar_name(&digest))
+            .await
+            .expect("the sidecar reads");
+        let bytes = evidence.expect("the sealed manifest is there");
+        let manifest = IntegrityManifest::the_bytes_parse(&bytes).expect("the manifest parses");
+        assert_eq!(manifest.version, MANIFEST_VERSION);
+        assert_eq!(manifest.block_size, BLOCK);
+        assert_eq!(manifest.total_length, CONTENT_LEN as u64);
+        assert_eq!(manifest.blob_digest, digest);
+        assert_eq!(manifest.block_hashes.len(), 3);
+        // The table is the content's own: the first block whole, the last
+        // partial -- the hashes the seal computed in the same pass.
+        let mut first = Sha256::new();
+        first.update(&content[..BLOCK as usize]);
+        let expected: [u8; 32] = first.finalize().into();
+        assert_eq!(manifest.block_hashes[0], expected);
+        let mut last = Sha256::new();
+        last.update(&content[2 * BLOCK as usize..]);
+        let expected: [u8; 32] = last.finalize().into();
+        assert_eq!(manifest.block_hashes[2], expected);
+        // And the canonical form is deterministic and bounded.
+        assert_eq!(manifest.the_bytes(), bytes);
+        assert!(bytes.len() <= MAX_MANIFEST_BYTES);
+    }
+
+    /// AC#1: a corrupted source gets NO manifest: the full-digest verdict
+    /// comes first, and without a verdict there is no evidence.
+    #[tokio::test]
+    async fn the_seal_refuses_a_corrupted_source_and_writes_no_manifest() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+        // The rot happens between the publication and the seal: the blob
+        // on disk is no longer the content the digest names.
+        the_same_size_mutation(&store.the_path_of(&digest), CONTENT_LEN / 2);
+
+        let answer = seal(&store, &digest, CONTENT_LEN as u64, BLOCK).await;
+        assert!(
+            matches!(answer, Err(IntegrityManifestError::Store(BlobError::Corrupted { .. }))),
+            "the corrupted source must fail the full-digest verdict: {answer:?}"
+        );
+        assert!(
+            store
+                .get_sidecar(&the_manifest_sidecar_name(&digest))
+                .await
+                .expect("the sidecar reads")
+                .is_none(),
+            "a source that does not check whole gets no evidence"
+        );
+    }
+
+    /// AC#1: a truncated source is refused at open (the expected length
+    /// is fixed before the first byte), and no manifest is written.
+    #[tokio::test]
+    async fn the_seal_refuses_a_truncated_source() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+        let path = store.the_path_of(&digest);
+        let bytes = std::fs::read(&path).expect("the stored blob");
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).expect("the truncated blob");
+
+        let answer = seal(&store, &digest, CONTENT_LEN as u64, BLOCK).await;
+        assert!(
+            matches!(
+                answer,
+                Err(IntegrityManifestError::Store(BlobError::LengthMismatch { .. }))
+            ),
+            "the truncation must be a length verdict at open: {answer:?}"
+        );
+        assert!(
+            store
+                .get_sidecar(&the_manifest_sidecar_name(&digest))
+                .await
+                .expect("the sidecar reads")
+                .is_none()
+        );
+    }
+
+    /// AC#1: a lying expected length is refused, and no manifest is
+    /// written for content that is not what it was declared to be.
+    #[tokio::test]
+    async fn the_seal_refuses_a_lying_expected_length() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+        let answer = seal(&store, &digest, CONTENT_LEN as u64 + 1, BLOCK).await;
+        assert!(matches!(
+            answer,
+            Err(IntegrityManifestError::Store(BlobError::LengthMismatch { .. }))
+        ));
+        assert!(
+            store
+                .get_sidecar(&the_manifest_sidecar_name(&digest))
+                .await
+                .expect("the sidecar reads")
+                .is_none()
+        );
+    }
+
+    /// AC#1: content that is not there gets no evidence.
+    #[tokio::test]
+    async fn the_seal_refuses_content_that_is_not_there() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let absent = ContentDigest::sha256("0".repeat(64));
+        let answer = seal(&store, &absent, 1024, BLOCK).await;
+        assert_eq!(answer.err(), Some(IntegrityManifestError::Store(BlobError::NotFound)));
+    }
+
+    /// AC#1: a block size out of the bounds seals nothing.
+    #[tokio::test]
+    async fn the_seal_refuses_a_block_size_out_of_the_bounds() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+        for block in [0u64, MIN_BLOCK_BYTES - 1, MAX_BLOCK_BYTES + 1] {
+            let answer = seal(&store, &digest, CONTENT_LEN as u64, block).await;
+            assert!(
+                matches!(answer, Err(IntegrityManifestError::Corrupted(_))),
+                "the block size {block} must be refused: {answer:?}"
+            );
+        }
+        assert!(
+            store
+                .get_sidecar(&the_manifest_sidecar_name(&digest))
+                .await
+                .expect("the sidecar reads")
+                .is_none()
+        );
+    }
+}
+
+#[cfg(test)]
+mod the_range_tests {
+    use super::*;
+    use crate::blob::{FileBlobStore, InMemoryBlobStore};
+    use crate::reclaim::Reclaimed;
+    use crate::verified_read::VerifiedReadError;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    const BLOCK: u64 = 4096;
+    const CONTENT_LEN: usize = 10 * 1024;
+
+    fn the_content(len: usize) -> Vec<u8> {
+        (0..len).map(|index| (index % 251) as u8).collect()
+    }
+
+    async fn a_sealed_store(
+        len: usize,
+        block: u64,
+    ) -> (TempDir, FileBlobStore, ContentDigest, Vec<u8>) {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(len);
+        let digest = store.put(&content).await.expect("the content is stored");
+        seal(&store, &digest, content.len() as u64, block)
+            .await
+            .expect("the manifest is sealed");
+        (directory, store, digest, content)
+    }
+
+    fn the_sidecar_path(store: &FileBlobStore, digest: &ContentDigest) -> std::path::PathBuf {
+        store.the_sidecar_dir().join(&digest.value)
+    }
+
+    fn tamper_the_sidecar(
+        store: &FileBlobStore,
+        digest: &ContentDigest,
+        mutate: impl FnOnce(&mut Vec<u8>),
+    ) {
+        let path = the_sidecar_path(store, digest);
+        let mut bytes = std::fs::read(&path).expect("the sealed manifest");
+        mutate(&mut bytes);
+        std::fs::write(&path, &bytes).expect("the tampered manifest");
+    }
+
+    // ───────────────────── AC#2: the bounded range read ─────────────────────
+
+    /// AC#2: a small range reads ONLY its block -- whole, verified --
+    /// and the amplification stays inside the bound.
+    #[tokio::test]
+    async fn a_small_range_reads_only_its_block_and_verifies_it_completely() {
+        let (_directory, store, digest, content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        let window = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 4096, 100)
+            .await
+            .expect("the verified range");
+        assert_eq!(window.bytes, content[4096..4196]);
+        assert_eq!(window.blocks_read, 1, "one block carries the window");
+        assert_eq!(window.blocks_in_object, 3);
+        assert_eq!(window.object_length, CONTENT_LEN as u64);
+        assert_eq!(
+            window.source_bytes_read,
+            BLOCK,
+            "the source served exactly the one block"
+        );
+        assert!(window.source_bytes_read <= the_amplification_bound(BLOCK, 100));
+    }
+
+    /// AC#2: a range across blocks reads and verifies EVERY block it
+    /// touches, and the window is exact.
+    #[tokio::test]
+    async fn a_range_across_blocks_verifies_every_block_it_touches() {
+        let (_directory, store, digest, content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        let window = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 3000, 3000)
+            .await
+            .expect("the verified range");
+        assert_eq!(window.bytes, content[3000..6000]);
+        assert_eq!(window.blocks_read, 2, "blocks 0 and 1 carry the window");
+        assert_eq!(window.source_bytes_read, 2 * BLOCK);
+        assert!(window.source_bytes_read <= the_amplification_bound(BLOCK, 3000));
+    }
+
+    /// AC#2: the bound holds for every window of the object, borders
+    /// included: the bytes read are at most the window plus twice the
+    /// block size.
+    #[tokio::test]
+    async fn the_amplification_bound_holds_for_every_window() {
+        let (_directory, store, digest, content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        for (offset, length) in [
+            (0u64, 1u64),
+            (0, 4096),
+            (4095, 2),
+            (4096, 4096),
+            (8191, 100),
+            (10239, 1),
+            (8192, 2048),
+        ] {
+            let window = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), offset, length)
+                .await
+                .expect("the verified range");
+            assert_eq!(
+                window.bytes,
+                content[offset as usize..offset as usize + length as usize],
+                "the window at {offset}+{length} is exact"
+            );
+            assert!(
+                window.source_bytes_read <= the_amplification_bound(BLOCK, length),
+                "the range {offset}+{length} read {} bytes and the bound is {}",
+                window.source_bytes_read,
+                the_amplification_bound(BLOCK, length)
+            );
+        }
+    }
+
+    /// AC#1: a mutated block UNDER the window is refused BEFORE any byte
+    /// of the affected block is emitted: the function answers the
+    /// refusal, and the window never exists.
+    #[tokio::test]
+    async fn a_mutated_block_under_the_window_is_refused_before_any_byte() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        // The mutation lives in block 1 (bytes 4096..8192); the window
+        // touches block 1.
+        let path = store.the_path_of(&digest);
+        let mut bytes = std::fs::read(&path).expect("the stored blob");
+        bytes[5000] ^= 0xff;
+        std::fs::write(&path, &bytes).expect("the tampered blob");
+
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 4096, 100).await;
+        assert_eq!(
+            answer.err(),
+            Some(IntegrityManifestError::BlockCorrupted { index: 1 }),
+            "the mutated block must be named before any byte"
+        );
+    }
+
+    /// The declared limit: corruption OUTSIDE the served window is not
+    /// this route's verdict -- the window's own blocks checked against
+    /// the sealed table, and the full-digest anchor was checked at seal.
+    /// Detecting rot outside the window is the strict route's or the
+    /// scrub's verdict; the manifest route bounds its cost to the blocks
+    /// it serves, and says so here, honestly.
+    #[tokio::test]
+    async fn a_mutated_block_outside_the_window_leaves_the_clean_window_served() {
+        let (_directory, store, digest, content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        // The mutation lives in block 2 (bytes 8192..10240); the window
+        // is inside block 0.
+        let path = store.the_path_of(&digest);
+        let mut bytes = std::fs::read(&path).expect("the stored blob");
+        bytes[9000] ^= 0xff;
+        std::fs::write(&path, &bytes).expect("the tampered blob");
+
+        let window = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 0, 100)
+            .await
+            .expect("the window's own blocks check");
+        assert_eq!(window.bytes, content[..100]);
+        assert_eq!(window.blocks_read, 1);
+    }
+
+    /// AC#1: a source that moved (truncated) is a verdict at open, before
+    /// the block's bytes: the trusted length is fixed in the session.
+    #[tokio::test]
+    async fn a_truncated_source_is_refused_at_open_before_block_bytes() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        let path = store.the_path_of(&digest);
+        let bytes = std::fs::read(&path).expect("the stored blob");
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).expect("the truncated blob");
+
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 0, 100).await;
+        assert!(
+            matches!(
+                answer,
+                Err(IntegrityManifestError::Store(BlobError::LengthMismatch { .. }))
+            ),
+            "the truncation must be a length verdict at open: {answer:?}"
+        );
+    }
+
+    /// The interval verdict comes first: a range past the content does
+    /// not exist, whatever the disk may hold.
+    #[tokio::test]
+    async fn a_range_past_the_content_is_refused() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        let answer =
+            the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 12000, 1000).await;
+        assert!(matches!(
+            answer,
+            Err(IntegrityManifestError::Store(BlobError::LengthMismatch { .. }))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod the_binding_tests {
+    use super::*;
+    use crate::blob::{FileBlobStore, InMemoryBlobStore};
+    use tempfile::TempDir;
+
+    const BLOCK: u64 = 4096;
+    const CONTENT_LEN: usize = 10 * 1024;
+
+    fn the_content(len: usize) -> Vec<u8> {
+        (0..len).map(|index| (index % 251) as u8).collect()
+    }
+
+    async fn a_sealed_store(
+        len: usize,
+        block: u64,
+    ) -> (TempDir, FileBlobStore, ContentDigest, Vec<u8>) {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(len);
+        let digest = store.put(&content).await.expect("the content is stored");
+        seal(&store, &digest, content.len() as u64, block)
+            .await
+            .expect("the manifest is sealed");
+        (directory, store, digest, content)
+    }
+
+    fn the_sidecar_path(store: &FileBlobStore, digest: &ContentDigest) -> std::path::PathBuf {
+        store.the_sidecar_dir().join(&digest.value)
+    }
+
+    fn tamper_the_sidecar(
+        store: &FileBlobStore,
+        digest: &ContentDigest,
+        mutate: impl FnOnce(&mut Vec<u8>),
+    ) {
+        let path = the_sidecar_path(store, digest);
+        let mut bytes = std::fs::read(&path).expect("the sealed manifest");
+        mutate(&mut bytes);
+        std::fs::write(&path, &bytes).expect("the tampered manifest");
+    }
+
+    // ─── The falsable question: can a manifest of ANOTHER blob vouch
+    // ─── for a corrupted range? The binding answers: NO.
+
+    /// A manifest of another blob cannot vouch for a range of this one:
+    /// the binding names the FULL digest, and the anchor is the digest,
+    /// not the block table. Even with the content corrupted underneath,
+    /// the foreign manifest is refused at the binding -- before any
+    /// block byte is read.
+    #[tokio::test]
+    async fn a_manifest_of_another_blob_cannot_vouch_for_a_corrupted_range() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content_a = the_content(CONTENT_LEN);
+        let digest_a = store.put(&content_a).await.expect("content A is stored");
+        seal(&store, &digest_a, CONTENT_LEN as u64, BLOCK)
+            .await
+            .expect("A is sealed");
+        let content_b = the_content(CONTENT_LEN + BLOCK as usize);
+        let digest_b = store.put(&content_b).await.expect("content B is stored");
+        seal(&store, &digest_b, content_b.len() as u64, BLOCK)
+            .await
+            .expect("B is sealed");
+
+        // B's manifest is planted under A's name, and A's content is
+        // corrupted underneath: the attack the question describes.
+        let b_manifest = std::fs::read(the_sidecar_path(&store, &digest_b))
+            .expect("B's sealed manifest");
+        std::fs::write(the_sidecar_path(&store, &digest_a), &b_manifest)
+            .expect("the planted manifest");
+        let path_a = store.the_path_of(&digest_a);
+        let mut bytes_a = std::fs::read(&path_a).expect("the stored blob");
+        bytes_a[100] ^= 0xff;
+        std::fs::write(&path_a, &bytes_a).expect("the corrupted blob");
+
+        let answer = the_verified_range(&store, &digest_a, Some(CONTENT_LEN as u64), 0, 100).await;
+        assert!(
+            matches!(answer, Err(IntegrityManifestError::BindingMismatch { .. })),
+            "the foreign manifest must be refused at the binding: {answer:?}"
+        );
+    }
+
+    /// A tampered binding -- the digest the manifest names is not the
+    /// trusted one -- is a refusal.
+    #[tokio::test]
+    async fn a_tampered_digest_binding_is_refused() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        tamper_the_sidecar(&store, &digest, |bytes| {
+            // The blob digest field (bytes 26..58) names another content.
+            bytes[26] ^= 0xff;
+        });
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 0, 100).await;
+        assert!(matches!(answer, Err(IntegrityManifestError::BindingMismatch { .. })));
+    }
+
+    /// A tampered binding -- the length the manifest names is not the
+    /// trusted one -- is a refusal, even with a coherent table.
+    #[tokio::test]
+    async fn a_tampered_length_binding_is_refused() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        // A forged manifest, structurally coherent (two blocks, two
+        // hashes) but binding another length than the trusted one.
+        let forged = IntegrityManifest {
+            version: MANIFEST_VERSION,
+            algorithm: ALGORITHM_TAG_SHA256,
+            block_size: BLOCK,
+            total_length: 2 * BLOCK,
+            blob_digest: digest.clone(),
+            block_hashes: vec![[0u8; 32], [1u8; 32]],
+        };
+        std::fs::write(the_sidecar_path(&store, &digest), forged.the_bytes())
+            .expect("the forged manifest");
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 0, 100).await;
+        assert!(matches!(answer, Err(IntegrityManifestError::BindingMismatch { .. })));
+    }
+
+    /// A tampered block hash is a refusal: the block does not check
+    /// against the sealed table.
+    #[tokio::test]
+    async fn a_tampered_block_hash_is_refused() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        tamper_the_sidecar(&store, &digest, |bytes| {
+            // The hash of block 1 lives at 62 + 32; flip one of its bytes.
+            bytes[62 + 32 + 16] ^= 0xff;
+        });
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 4096, 100).await;
+        assert_eq!(
+            answer.err(),
+            Some(IntegrityManifestError::BlockCorrupted { index: 1 })
+        );
+    }
+
+    /// A reordered block table is a refusal: the order is part of the
+    /// evidence, and the blocks check in content order.
+    #[tokio::test]
+    async fn a_reordered_block_table_is_refused() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        tamper_the_sidecar(&store, &digest, |bytes| {
+            let first: Vec<u8> = bytes[62..94].to_vec();
+            let second: Vec<u8> = bytes[94..126].to_vec();
+            bytes[62..94].copy_from_slice(&second);
+            bytes[94..126].copy_from_slice(&first);
+        });
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 0, 100).await;
+        assert!(
+            matches!(answer, Err(IntegrityManifestError::BlockCorrupted { index: 0 })),
+            "the swapped table must fail the first block: {answer:?}"
+        );
+    }
+
+    /// Garbage under the sidecar name is a refusal, not a fallback: the
+    /// evidence says the content is not what it is named by.
+    #[tokio::test]
+    async fn corrupted_evidence_is_a_refusal_not_a_fallback() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        tamper_the_sidecar(&store, &digest, |bytes| {
+            bytes[0] = b'X'; // the magic no longer names the format
+        });
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 0, 100).await;
+        assert!(matches!(answer, Err(IntegrityManifestError::Corrupted(_))));
+    }
+
+    /// A manifest past the bound is refused: the evidence is bounded
+    /// (AC#3), never an unbounded table.
+    #[tokio::test]
+    async fn an_oversized_manifest_is_refused() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        // A header that declares a block table past the bound, with the
+        // table that fills it: the size verdict comes first.
+        let mut forged = Vec::new();
+        forged.extend_from_slice(&MANIFEST_MAGIC);
+        forged.push(MANIFEST_VERSION);
+        forged.push(ALGORITHM_TAG_SHA256);
+        forged.extend_from_slice(&BLOCK.to_le_bytes());
+        forged.extend_from_slice(&(CONTENT_LEN as u64).to_le_bytes());
+        forged.extend_from_slice(&hex_to_raw(&digest.value).expect("the digest is a sha256"));
+        let count = MAX_MANIFEST_BLOCKS + 1;
+        forged.extend_from_slice(&count.to_le_bytes());
+        forged.extend(std::iter::repeat(0u8).take(count as usize * 32));
+        std::fs::write(the_sidecar_path(&store, &digest), &forged).expect("the oversized manifest");
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 0, 100).await;
+        assert!(matches!(answer, Err(IntegrityManifestError::Corrupted(_))));
+    }
+
+    /// A truncated table is a refusal: the evidence is whole or nothing.
+    #[tokio::test]
+    async fn a_truncated_manifest_table_is_refused() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        tamper_the_sidecar(&store, &digest, |bytes| {
+            bytes.truncate(bytes.len() - 10);
+        });
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 0, 100).await;
+        assert!(matches!(answer, Err(IntegrityManifestError::Corrupted(_))));
+    }
+
+    /// An obsolete version signals the conservative strict route, and
+    /// never serves on its own.
+    #[tokio::test]
+    async fn an_obsolete_version_signals_the_strict_route() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        tamper_the_sidecar(&store, &digest, |bytes| {
+            bytes[8] = MANIFEST_VERSION + 1;
+        });
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 0, 100).await;
+        assert_eq!(
+            answer.err(),
+            Some(IntegrityManifestError::Stale {
+                found: MANIFEST_VERSION + 1,
+                supported: MANIFEST_VERSION,
+            })
+        );
+    }
+
+    /// Absent evidence signals the conservative strict route.
+    #[tokio::test]
+    async fn absent_evidence_signals_the_strict_route() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+        // No seal: the blob exists, the evidence does not.
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 0, 100).await;
+        assert_eq!(answer.err(), Some(IntegrityManifestError::Absent));
+    }
+}
+
+#[cfg(test)]
+mod the_route_tests {
+    use super::*;
+    use crate::blob::{FileBlobStore, InMemoryBlobStore};
+    use crate::reclaim::Reclaimed;
+    use crate::verified_read::VerifiedReadError;
+    use std::time::Duration;
+    use tempfile::TempDir;
+
+    const BLOCK: u64 = 4096;
+    const CONTENT_LEN: usize = 10 * 1024;
+    /// Above the content: the strict fallback takes its small route.
+    const SMALL_LIMIT: u64 = 1024 * 1024;
+
+    fn the_content(len: usize) -> Vec<u8> {
+        (0..len).map(|index| (index % 251) as u8).collect()
+    }
+
+    async fn a_sealed_store(
+        len: usize,
+        block: u64,
+    ) -> (TempDir, FileBlobStore, ContentDigest, Vec<u8>) {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(len);
+        let digest = store.put(&content).await.expect("the content is stored");
+        seal(&store, &digest, content.len() as u64, block)
+            .await
+            .expect("the manifest is sealed");
+        (directory, store, digest, content)
+    }
+
+    /// The manifest route serves the window, and the accounting carries
+    /// the savings evidence: blocks read vs object size, by counter.
+    #[tokio::test]
+    async fn the_route_serves_by_manifest_and_counts_the_savings() {
+        let (_directory, store, digest, content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        let spool = TempDir::new().expect("the spool directory");
+        let accounting = RangeIntegrityAccounting::default();
+        let evidence = the_range(
+            Arc::new(store),
+            None,
+            spool.path(),
+            SMALL_LIMIT,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            4096,
+            100,
+            Some(&accounting),
+        )
+        .await
+        .expect("the route serves");
+        match evidence {
+            RangeEvidence::Manifest(window) => {
+                assert_eq!(window.bytes, content[4096..4196]);
+                assert_eq!(window.blocks_read, 1);
+            }
+            other => panic!("the sealed artifact must be served by manifest, got {other:?}"),
+        }
+        let snapshot = accounting.the_snapshot();
+        assert_eq!(snapshot.manifest_ranges_served, 1);
+        assert_eq!(snapshot.strict_fallbacks, 0);
+        assert_eq!(snapshot.blocks_read, 1, "one block read for a 3-block object");
+        assert_eq!(snapshot.source_bytes_read, BLOCK);
+        assert_eq!(snapshot.bytes_served, 100);
+        assert!(
+            snapshot.source_bytes_read < CONTENT_LEN as u64,
+            "the savings: {} bytes read of a {}-byte object",
+            snapshot.source_bytes_read,
+            CONTENT_LEN
+        );
+    }
+
+    /// Absent evidence takes the conservative strict route: the whole is
+    /// verified before the window is carved, and the fallback is counted.
+    #[tokio::test]
+    async fn absent_evidence_takes_the_conservative_strict_route() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+        let spool = TempDir::new().expect("the spool directory");
+        let accounting = RangeIntegrityAccounting::default();
+        let evidence = the_range(
+            Arc::new(store),
+            None,
+            spool.path(),
+            SMALL_LIMIT,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            4096,
+            100,
+            Some(&accounting),
+        )
+        .await
+        .expect("the strict route serves the healthy content");
+        match evidence {
+            RangeEvidence::Strict(verified) => {
+                let window = verified.the_interval(4096, 100).await.expect("the window");
+                assert_eq!(window, content[4096..4196]);
+            }
+            other => panic!("absent evidence must fall back to strict, got {other:?}"),
+        }
+        let snapshot = accounting.the_snapshot();
+        assert_eq!(snapshot.strict_fallbacks, 1);
+        assert_eq!(snapshot.manifest_ranges_served, 0);
+        assert_eq!(snapshot.bytes_served, 100);
+    }
+
+    /// The strict fallback over a corrupted source is the strict verdict:
+    /// Corrupted, never bytes. The fallback never degrades the promise.
+    #[tokio::test]
+    async fn the_strict_fallback_over_corruption_refuses() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+        let path = store.the_path_of(&digest);
+        let mut bytes = std::fs::read(&path).expect("the stored blob");
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        std::fs::write(&path, &bytes).expect("the tampered blob");
+
+        let spool = TempDir::new().expect("the spool directory");
+        let answer = the_range(
+            Arc::new(store),
+            None,
+            spool.path(),
+            SMALL_LIMIT,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            0,
+            100,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                answer,
+                Err(RangeRouteError::Strict(VerifiedReadError::Store(
+                    BlobError::Corrupted { .. }
+                )))
+            ),
+            "the strict fallback must refuse the corruption: {answer:?}"
+        );
+    }
+
+    /// Manipulated evidence is NOT a fallback signal: it is a refusal.
+    /// The route never serves on evidence that says the content is not
+    /// what it is named by.
+    #[tokio::test]
+    async fn manipulated_evidence_is_a_refusal_not_a_fallback() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        {
+            let path = store.the_sidecar_dir().join(&digest.value);
+            let mut bytes = std::fs::read(&path).expect("the sealed manifest");
+            bytes[62 + 32 + 16] ^= 0xff; // a block hash tampered
+            std::fs::write(&path, &bytes).expect("the tampered manifest");
+        }
+        let spool = TempDir::new().expect("the spool directory");
+        let answer = the_range(
+            Arc::new(store),
+            None,
+            spool.path(),
+            SMALL_LIMIT,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            4096,
+            100,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                answer,
+                Err(RangeRouteError::Manifest(
+                    IntegrityManifestError::BlockCorrupted { .. }
+                ))
+            ),
+            "manipulated evidence refuses: {answer:?}"
+        );
+    }
+
+    // ───────────────── lifecycle, sidecars and the second backend ─────────────────
+
+    /// The sidecar dies with the blob on the collector's path, and the
+    /// census never sees it: the lifecycle is coherent, and there is no
+    /// second database (AC#3).
+    #[tokio::test]
+    async fn the_sidecar_dies_with_the_blob_and_the_census_never_sees_it() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        // The census lists the blob only: the sidecar is not a blob.
+        let listed = store
+            .reclaimer()
+            .expect("the file store is reclaimable")
+            .list_blobs()
+            .await
+            .expect("the census works");
+        assert_eq!(listed.len(), 1, "the sidecar is not listed as a blob");
+        assert_eq!(listed[0].digest, digest);
+        // The collector's path removes the evidence with the content.
+        let outcome = store
+            .reclaimer()
+            .expect("the file store is reclaimable")
+            .delete_if_older_than(&digest, Duration::ZERO)
+            .await
+            .expect("the reclaim works");
+        assert!(matches!(outcome, Reclaimed::Deleted { .. }));
+        assert!(
+            store
+                .get_sidecar(&the_manifest_sidecar_name(&digest))
+                .await
+                .expect("the sidecar reads")
+                .is_none(),
+            "the evidence dies with its content"
+        );
+    }
+
+    /// The store convention: the sidecar name is the manifests namespace
+    /// under the digest, and names that escape the root are refused.
+    #[tokio::test]
+    async fn the_sidecar_names_are_the_stores_convention() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(64);
+        let digest = store.put(&content).await.expect("the content is stored");
+        assert_eq!(
+            the_manifest_sidecar_name(&digest),
+            format!("manifests/{}", digest.value)
+        );
+        for bad in ["", "/absolute", "../escape", "manifests/..", "a//b"] {
+            assert!(
+                store.put_sidecar(bad, b"x").await.is_err(),
+                "the name {bad:?} escapes the store and must be refused"
+            );
+        }
+        // The round trip of the evidence object.
+        store
+            .put_sidecar("manifests/evidence", b"the bytes")
+            .await
+            .expect("the sidecar is kept");
+        assert_eq!(
+            store.get_sidecar("manifests/evidence").await.expect("it reads"),
+            Some(b"the bytes".to_vec())
+        );
+        store
+            .remove_sidecar("manifests/evidence")
+            .await
+            .expect("the sidecar is removed");
+        assert_eq!(
+            store.get_sidecar("manifests/evidence").await.expect("it reads"),
+            None
+        );
+        // Removing what is not there is not an error.
+        store
+            .remove_sidecar("manifests/evidence")
+            .await
+            .expect("removing twice is not an error");
+    }
+
+    /// The second backend keeps the same promise: the in-memory store
+    /// seals and verifies under the same convention, with the same
+    /// verdicts.
+    #[tokio::test]
+    async fn the_in_memory_store_keeps_the_same_promise() {
+        let store = InMemoryBlobStore::empty();
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+        let manifest = seal(&store, &digest, CONTENT_LEN as u64, BLOCK)
+            .await
+            .expect("the manifest is sealed");
+        assert_eq!(manifest.block_hashes.len(), 3);
+        let window = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 4096, 100)
+            .await
+            .expect("the verified range");
+        assert_eq!(window.bytes, content[4096..4196]);
+        assert_eq!(window.blocks_read, 1);
+        // And the evidence is there under the store's convention.
+        assert!(
+            store
+                .get_sidecar(&the_manifest_sidecar_name(&digest))
+                .await
+                .expect("the sidecar reads")
+                .is_some()
+        );
+    }
+
+    /// A store that keeps no sidecar (the trait's default) has no
+    /// evidence: every read takes the conservative route, never a guess.
+    #[tokio::test]
+    async fn a_store_without_sidecars_has_no_evidence() {
+        /// The store that refuses sidecars: every read says "no evidence".
+        struct NoSidecars;
+        #[async_trait::async_trait]
+        impl BlobStore for NoSidecars {
+            async fn put(&self, _bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+                Err(BlobError::Unavailable("the laboratory store".to_owned()))
+            }
+            async fn get(&self, _digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+                Err(BlobError::NotFound)
+            }
+            async fn exists(&self, _digest: &ContentDigest) -> Result<bool, BlobError> {
+                Ok(false)
+            }
+            async fn begin(&self) -> Result<Box<dyn crate::blob::BlobWriteSession>, BlobError> {
+                Err(BlobError::Unavailable("the laboratory store".to_owned()))
+            }
+            async fn get_with(
+                &self,
+                _digest: &ContentDigest,
+                _policy: crate::blob::ReadPolicy,
+            ) -> Result<Vec<u8>, BlobError> {
+                Err(BlobError::NotFound)
+            }
+            async fn length(&self, _digest: &ContentDigest) -> Result<u64, BlobError> {
+                Err(BlobError::NotFound)
+            }
+            async fn read_range(
+                &self,
+                _digest: &ContentDigest,
+                _offset: u64,
+                _length: u64,
+            ) -> Result<Vec<u8>, BlobError> {
+                Err(BlobError::NotFound)
+            }
+            async fn verify(&self, _digest: &ContentDigest) -> Result<(), BlobError> {
+                Err(BlobError::NotFound)
+            }
+        }
+        // The defaults answer: writing evidence is an explicit refusal,
+        // reading it says "no evidence".
+        let store = NoSidecars;
+        assert!(store.put_sidecar("manifests/x", b"y").await.is_err());
+        assert_eq!(store.get_sidecar("manifests/x").await.expect("it reads"), None);
+        store.remove_sidecar("manifests/x").await.expect("it removes");
+        // And the manifest route signals the strict route, not a guess.
+        let absent = ContentDigest::sha256("0".repeat(64));
+        let answer = the_verified_range(&store, &absent, Some(10), 0, 1).await;
+        assert_eq!(answer.err(), Some(IntegrityManifestError::Absent));
+    }
+}

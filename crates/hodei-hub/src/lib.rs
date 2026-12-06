@@ -43,6 +43,7 @@
 
 pub mod blob;
 pub mod hub;
+pub mod integrity_manifest;
 pub mod oci;
 pub mod reclaim;
 pub mod verified_read;
@@ -55,6 +56,10 @@ pub use blob::{
 };
 pub use hub::{
     ArtifactHub, Availability, HubArtifact, PromotionAudit, PromotionError, TrustVerdict,
+};
+pub use integrity_manifest::{
+    IntegrityManifest, IntegrityManifestError, RangeEvidence, RangeIntegrityAccounting,
+    RangeIntegritySnapshot, RangeRouteError, VerifiedManifestWindow,
 };
 pub use oci::{OciDescriptor, OciError, OciManifest, OciSupport};
 pub use reclaim::{

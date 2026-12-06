@@ -55,6 +55,14 @@ use crate::reclaim::{
 /// live.
 const STAGING_DIR: &str = "staging";
 
+/// The directory, inside the store root, where the sidecar objects of
+/// the store live (HSP-417): the small authenticated evidence that
+/// accompanies the content. It is NOT part of the blob space -- the
+/// census scans the two-character shards, never this directory --, so a
+/// sidecar is never listed, never reclaimed as a blob, and never
+/// collides with a digest-named object.
+const SIDECAR_DIR: &str = "manifests";
+
 /// Why the content store could not do what it was asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BlobError {
@@ -605,6 +613,44 @@ pub trait BlobStore: Send + Sync {
     fn the_write_hash_ledger(&self) -> Option<&WriteHashLedger> {
         None
     }
+
+    /// Keeps a **sidecar** object of the store's own namespace (HSP-417).
+    ///
+    /// A sidecar is small authenticated evidence that accompanies the
+    /// content -- the per-fragment integrity manifest -- under a name the
+    /// store's convention derives. It is NOT a blob: the census does not
+    /// list it, the digest does not deduplicate it, and it dies with its
+    /// content on the collector's path.
+    ///
+    /// The default says this store keeps no sidecar: writing one is an
+    /// explicit refusal, never a silent guess. A store that cannot keep
+    /// the evidence simply does not have it, and its reads take the
+    /// conservative route.
+    async fn put_sidecar(&self, name: &str, bytes: &[u8]) -> Result<(), BlobError> {
+        let _ = (name, bytes);
+        Err(BlobError::Unavailable(
+            "this store does not keep sidecar objects".to_owned(),
+        ))
+    }
+
+    /// The sidecar of a name, if the store keeps one.
+    ///
+    /// `Ok(None)` says there is no evidence for that name: the reads take
+    /// the conservative route, never a guess. The default answers `None`
+    /// because a store that cannot keep sidecars cannot have them either.
+    async fn get_sidecar(&self, name: &str) -> Result<Option<Vec<u8>>, BlobError> {
+        let _ = name;
+        Ok(None)
+    }
+
+    /// Removes the sidecar of a name, on the lifecycle's path.
+    ///
+    /// Removing what is not there is not an error. The default does
+    /// nothing: a store that keeps no sidecars has nothing to remove.
+    async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
+        let _ = name;
+        Ok(())
+    }
 }
 
 /// The content store in a directory.
@@ -652,6 +698,24 @@ impl FileBlobStore {
     /// The directory where the writes in progress live.
     pub fn the_staging_dir(&self) -> PathBuf {
         self.root.join(STAGING_DIR)
+    }
+
+    /// The directory where the sidecar objects live (HSP-417).
+    pub fn the_sidecar_dir(&self) -> PathBuf {
+        self.root.join(SIDECAR_DIR)
+    }
+
+    /// Where a sidecar of a name lives, within the store root.
+    ///
+    /// The name is validated: a sidecar is written under the store root
+    /// and never outside it.
+    fn the_sidecar_path(&self, name: &str) -> Result<PathBuf, BlobError> {
+        if !is_a_sidecar_name(name) {
+            return Err(BlobError::Unavailable(format!(
+                "the sidecar name is not of this store: {name:?}"
+            )));
+        }
+        Ok(self.root.join(name))
     }
 
     /// The writes in progress that exist right now.
@@ -759,6 +823,32 @@ impl FileBlobStore {
         }
         Ok(cleanup)
     }
+}
+
+/// The sidecar name of the integrity manifest of a digest (HSP-417):
+/// the store's convention for the evidence that accompanies the content.
+/// The manifest module seals and reads under this name; the collector's
+/// path removes it with the blob.
+pub fn the_manifest_sidecar_name(digest: &ContentDigest) -> String {
+    format!("{SIDECAR_DIR}/{}", digest.value)
+}
+
+/// Whether the name is a sidecar of this store (HSP-417).
+///
+/// A sidecar name is a relative path of safe characters under the store
+/// root -- the convention of the manifest module is
+/// `manifests/<64 hex>` -- and never escapes it: no leading slash, no
+/// `..` component, no control character. Anything else is not a name of
+/// this store and is refused, not written.
+fn is_a_sidecar_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('/')
+        && !name
+            .split('/')
+            .any(|component| component.is_empty() || component == "..")
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
 }
 
 /// Whether the name is that of a write in progress of this store.
@@ -1576,6 +1666,70 @@ impl BlobStore for FileBlobStore {
         ))
     }
 
+    /// The sidecar of the file store (HSP-417): a file under the
+    /// `manifests/` directory of the store root, written atomically
+    /// (staging name + rename) and private to the owner (0o600).
+    async fn put_sidecar(&self, name: &str, bytes: &[u8]) -> Result<(), BlobError> {
+        let path = self.the_sidecar_path(name)?;
+        if let Some(parent) = path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        }
+        // The write is atomic: a reader sees the whole sidecar or sees
+        // nothing. The name of the write in progress is its own, and the
+        // mode is owner-only: no group or other bit survives.
+        let staging = format!("{}.{}-tmp", path.display(), new_session_id());
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&staging)
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        use std::io::Write;
+        let mut file = file;
+        file.write_all(bytes)
+            .and_then(|_| file.flush())
+            .and_then(|_| file.sync_all())
+            .map_err(|error| {
+                let _ = std::fs::remove_file(&staging);
+                BlobError::Unavailable(error.to_string())
+            })?;
+        drop(file);
+        let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600));
+        tokio::fs::rename(&staging, &path)
+            .await
+            .map_err(|error| {
+                let _ = std::fs::remove_file(&staging);
+                BlobError::Unavailable(error.to_string())
+            })?;
+        Ok(())
+    }
+
+    /// The sidecar of the file store, if it is there. What is not there
+    /// is "no evidence", never a failure: the reads take the
+    /// conservative route.
+    async fn get_sidecar(&self, name: &str) -> Result<Option<Vec<u8>>, BlobError> {
+        let path = self.the_sidecar_path(name)?;
+        match tokio::fs::read(&path).await {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(BlobError::Unavailable(error.to_string())),
+        }
+    }
+
+    /// The sidecar dies with its content: the removal of what is not
+    /// there is not an error.
+    async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
+        let path = self.the_sidecar_path(name)?;
+        match tokio::fs::remove_file(&path).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(BlobError::Unavailable(error.to_string())),
+        }
+    }
+
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         self.get_with(digest, ReadPolicy::Verify).await.map(|_| ())
     }
@@ -1593,6 +1747,9 @@ impl BlobStore for FileBlobStore {
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryBlobStore {
     blobs: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+    /// The sidecar objects (HSP-417): the same promise as the file
+    /// store's `manifests/` directory, in memory.
+    sidecars: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
     /// The write route's hasher ledger (HSP-414 AC4), shared with every
     /// session the store opens.
     hash_ledger: Arc<WriteHashLedger>,
@@ -1896,6 +2053,30 @@ impl BlobStore for InMemoryBlobStore {
         )?))
     }
 
+    /// The sidecar of the memory store (HSP-417): the same convention as
+    /// the file store, over an in-memory map.
+    async fn put_sidecar(&self, name: &str, bytes: &[u8]) -> Result<(), BlobError> {
+        if !is_a_sidecar_name(name) {
+            return Err(BlobError::Unavailable(format!(
+                "the sidecar name is not of this store: {name:?}"
+            )));
+        }
+        let mut sidecars = self.sidecars.lock().expect("el almacén no está envenenado");
+        sidecars.insert(name.to_owned(), bytes.to_vec());
+        Ok(())
+    }
+
+    async fn get_sidecar(&self, name: &str) -> Result<Option<Vec<u8>>, BlobError> {
+        let sidecars = self.sidecars.lock().expect("el almacén no está envenenado");
+        Ok(sidecars.get(name).cloned())
+    }
+
+    async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
+        let mut sidecars = self.sidecars.lock().expect("el almacén no está envenenado");
+        sidecars.remove(name);
+        Ok(())
+    }
+
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         self.get_with(digest, ReadPolicy::Verify).await.map(|_| ())
     }
@@ -2110,6 +2291,16 @@ impl BlobReclaim for FileBlobStore {
                     && let Ok(directory) = tokio::fs::File::open(parent).await
                 {
                     let _ = directory.sync_all().await;
+                }
+                // The sidecar dies with its content (HSP-417): the
+                // collector's path is the lifecycle of the evidence. An
+                // isolated failure is NOT a failure of the reclaim -- the
+                // blob is gone, the verdict stands --: an orphan sidecar
+                // is fail-closed (evidence without content refuses, and
+                // content without evidence takes the strict route), and
+                // `remove_sidecar` stays available for reconciliation.
+                if let Ok(sidecar) = self.the_sidecar_path(&the_manifest_sidecar_name(digest)) {
+                    let _ = tokio::fs::remove_file(sidecar).await;
                 }
                 Ok(Reclaimed::Deleted {
                     length: metadata.len(),
