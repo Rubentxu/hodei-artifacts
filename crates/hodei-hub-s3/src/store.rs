@@ -20,6 +20,7 @@ use hodei_hub::reclaim::{
 };
 use sha2::{Digest, Sha256};
 
+use crate::budget::{BytesGuard, SessionGuard, TransferBudget};
 use crate::capabilities::{S3BackendProfile, S3Capabilities, S3Operation};
 
 /// The prefix under which content lives inside the bucket.
@@ -67,6 +68,13 @@ pub struct S3BlobConfig {
     /// A deployment that declares its family enables exactly what the
     /// declaration accredits, and never more.
     pub profile: S3BackendProfile,
+    /// The budget the write sessions draw their parts and their life from
+    /// (HSP-403), injected by the deployment: one session slot per live
+    /// staging stream, the bytes of the parts pending and of the one
+    /// being built, and the bytes of every copy part. `None` keeps the
+    /// store as it always was: the session bounds itself by waiting over
+    /// `max_inflight_parts` and nothing else.
+    pub budget: Option<std::sync::Arc<dyn TransferBudget>>,
 }
 
 impl S3BlobConfig {
@@ -79,7 +87,30 @@ impl S3BlobConfig {
             part_size: 8 * 1024 * 1024,
             max_inflight_parts: 4,
             profile: S3BackendProfile::Unknown,
+            budget: None,
         }
+    }
+
+    /// The part size of the multipart upload, in bytes. Must respect the
+    /// minimum S3 accepts for every part that is not the last; the
+    /// constructor checks it.
+    pub fn with_part_size(mut self, part_size: usize) -> Self {
+        self.part_size = part_size;
+        self
+    }
+
+    /// How many parts one session allows in flight before waiting.
+    pub fn with_max_inflight_parts(mut self, parts: usize) -> Self {
+        self.max_inflight_parts = parts;
+        self
+    }
+
+    /// The budget the write sessions draw from (HSP-403). Following the
+    /// capabilities pattern: the deployment injects the implementation,
+    /// the store never builds one.
+    pub fn with_budget(mut self, budget: std::sync::Arc<dyn TransferBudget>) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     /// The configuration naming the endpoint's family: what the declared
@@ -198,6 +229,17 @@ impl S3BlobStore {
 
     /// The service error to deal with: what is missing is
     /// `NotFound`; everything else means the store was not available.
+    /// The saturation of the injected budget: finite, named, and it
+    /// answers BEFORE any byte is staged. `Unavailable` is the session's
+    /// vocabulary for "this store cannot proceed", and the reason says
+    /// the budget refused, not the backend.
+    fn the_budget_saturated(operation: &str) -> BlobError {
+        Self::unavailable(
+            operation,
+            "the multipart budget is saturated: the admission is refused              before any byte is staged",
+        )
+    }
+
     fn unavailable(operation: &str, detail: impl std::fmt::Display) -> BlobError {
         BlobError::Unavailable(format!("the object store failed to {operation}: {detail}"))
     }
@@ -697,6 +739,16 @@ impl BlobStore for S3BlobStore {
     }
 
     async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        // The sessions class first (HSP-403): a saturated admission is
+        // named and finite BEFORE any byte is staged -- the object store
+        // is not even touched.
+        let session_slot = match &self.config.budget {
+            Some(budget) => match budget.try_open_session() {
+                Some(slot) => Some(slot),
+                None => return Err(Self::the_budget_saturated("open the staging session")),
+            },
+            None => None,
+        };
         // The in-progress write is born as a multipart upload on a staging
         // key, outside the blob space: nothing uploaded here
         // is visible until the commit.
@@ -719,6 +771,17 @@ impl BlobStore for S3BlobStore {
                 "the object store gave no upload id",
             ));
         }
+        // The part BEING BUILT draws its bytes before a single byte of it
+        // exists: the reservation covers the buffer up to `part_size`
+        // (HSP-403).
+        let budget = self.config.budget.clone();
+        let buffer_budget = match &budget {
+            Some(budget) => match budget.try_reserve_bytes(self.config.part_size) {
+                Some(guard) => Some(guard),
+                None => return Err(Self::the_budget_saturated("reserve the part being built")),
+            },
+            None => None,
+        };
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
@@ -726,6 +789,9 @@ impl BlobStore for S3BlobStore {
             gate: Arc::clone(&self.gate),
             staging_key,
             upload_id,
+            budget,
+            _session_slot: session_slot,
+            buffer_budget,
             buffer: Vec::new(),
             pending: VecDeque::new(),
             completed: Vec::new(),
@@ -841,6 +907,23 @@ impl BlobStore for S3BlobStore {
                 "the staging upload does not hold a prefix of exactly {written} bytes and the journal declared {written}"
             )));
         }
+        // The sessions class first, then the part being built (HSP-403):
+        // the reopened session draws the same budget a fresh one does.
+        let session_slot = match &self.config.budget {
+            Some(budget) => match budget.try_open_session() {
+                Some(slot) => Some(slot),
+                None => return Err(Self::the_budget_saturated("reopen the staging session")),
+            },
+            None => None,
+        };
+        let budget = self.config.budget.clone();
+        let buffer_budget = match &budget {
+            Some(budget) => match budget.try_reserve_bytes(self.config.part_size) {
+                Some(guard) => Some(guard),
+                None => return Err(Self::the_budget_saturated("reserve the part being built")),
+            },
+            None => None,
+        };
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
@@ -848,6 +931,9 @@ impl BlobStore for S3BlobStore {
             gate: Arc::clone(&self.gate),
             staging_key: key.to_owned(),
             upload_id: upload_id.to_owned(),
+            budget,
+            _session_slot: session_slot,
+            buffer_budget,
             buffer: Vec::new(),
             pending: VecDeque::new(),
             completed: parts,
@@ -1509,6 +1595,14 @@ fn new_staging_key() -> String {
 /// store returned, with which the commit claims it.
 type UploadedPart = Result<CompletedPart, BlobError>;
 
+/// A part in flight and the bytes reservation it carries (HSP-403): the
+/// reservation lives exactly as long as the part's bytes do, and dies
+/// when the part is collected -- collected, failed, aborted or dropped.
+struct PendingPart {
+    handle: tokio::task::JoinHandle<UploadedPart>,
+    _budget: Option<Box<dyn BytesGuard>>,
+}
+
 /// An in-progress write over a multipart upload.
 ///
 /// The bytes accumulate in a buffer up to `part_size`; when it fills, the
@@ -1531,8 +1625,17 @@ pub struct S3BlobWriteSession {
     gate: Arc<tokio::sync::Mutex<()>>,
     staging_key: String,
     upload_id: String,
+    /// The budget the session draws from (HSP-403); `None` keeps the
+    /// store as it always was.
+    budget: Option<std::sync::Arc<dyn TransferBudget>>,
+    /// The sessions-class slot the session holds: it dies with the
+    /// session -- commit, abort, or drop -- and the class admits whoever
+    /// follows.
+    _session_slot: Option<Box<dyn SessionGuard>>,
+    /// The bytes reservation of the part BEING BUILT, up to `part_size`.
+    buffer_budget: Option<Box<dyn BytesGuard>>,
     buffer: Vec<u8>,
-    pending: VecDeque<tokio::task::JoinHandle<UploadedPart>>,
+    pending: VecDeque<PendingPart>,
     completed: Vec<CompletedPart>,
     part_number: i32,
     hasher: Sha256,
@@ -1553,20 +1656,47 @@ impl S3BlobWriteSession {
     /// too many in flight.
     async fn flush_part(&mut self, last: bool) -> Result<(), BlobError> {
         if self.buffer.is_empty() {
+            // Nothing is being built: the reservation of the part being
+            // built returns (HSP-403). A part already flew its own
+            // reservation, tied to its PendingPart.
+            drop(self.buffer_budget.take());
             return Ok(());
         }
         if !last && self.buffer.len() < self.config.part_size {
             return Ok(());
         }
-        // The memory budget is enforced by waiting, not by accumulating.
+        // The session's own memory shape is enforced by waiting, not by
+        // accumulating.
         while self.pending.len() >= self.config.max_inflight_parts {
             let oldest = self
                 .pending
                 .pop_front()
                 .expect("habia trozos en vuelo para esperar");
-            self.collect_part(tokio::time::timeout(UPLOAD_TIMEOUT, oldest).await)?;
+            let PendingPart { handle, _budget } = oldest;
+            self.collect_part(tokio::time::timeout(UPLOAD_TIMEOUT, handle).await)?;
+            // The part's bytes left this process: its reservation too.
+            drop(_budget);
         }
         let bytes = std::mem::take(&mut self.buffer);
+        // The part being built hands its reservation to the part flying;
+        // the NEXT part being built reserves its own bytes BEFORE the
+        // part spawns, so a saturated class is a named refusal and the
+        // buffer goes back where it was (HSP-403).
+        let flying_budget = self.buffer_budget.take();
+        if !last {
+            match &self.budget {
+                Some(budget) => match budget.try_reserve_bytes(self.config.part_size) {
+                    Some(guard) => self.buffer_budget = Some(guard),
+                    None => {
+                        self.buffer = bytes;
+                        return Err(S3BlobStore::the_budget_saturated(
+                            "reserve the part being built",
+                        ));
+                    }
+                },
+                None => self.buffer_budget = None,
+            }
+        }
         self.part_number += 1;
         let number = self.part_number;
         let client = self.client.clone();
@@ -1600,7 +1730,12 @@ impl S3BlobWriteSession {
                 .set_e_tag(sent.e_tag().map(|etag| etag.to_string()))
                 .build())
         });
-        self.pending.push_back(handle);
+        // The flying part keeps its bytes reservation until it is
+        // collected (HSP-403).
+        self.pending.push_back(PendingPart {
+            handle,
+            _budget: flying_budget,
+        });
         Ok(())
     }
 
@@ -1629,8 +1764,9 @@ impl S3BlobWriteSession {
     async fn discard(&mut self) {
         self.open = false;
         self.buffer.clear();
-        for handle in self.pending.drain(..) {
+        for PendingPart { handle, _budget } in self.pending.drain(..) {
             handle.abort();
+            drop(_budget);
         }
         let client = self.client.clone();
         let bucket = self.config.bucket.clone();
@@ -1923,6 +2059,16 @@ impl S3BlobWriteSession {
         digest: &ContentDigest,
         only_if_absent: bool,
     ) -> Result<bool, BlobError> {
+        // The copy draws the sessions class first, and every copy part
+        // draws its bytes while it flies (HSP-403): the copies are parts
+        // in preparation like any other.
+        let _session_slot = match &self.config.budget {
+            Some(budget) => match budget.try_open_session() {
+                Some(slot) => Some(slot),
+                None => return Err(S3BlobStore::the_budget_saturated("open the copy upload")),
+            },
+            None => None,
+        };
         let created = self
             .client
             .create_multipart_upload()
@@ -1949,6 +2095,24 @@ impl S3BlobWriteSession {
         while start < self.written {
             number += 1;
             let end = (start + self.config.part_size as u64 - 1).min(self.written - 1);
+            let _part_budget = match &self.config.budget {
+                Some(budget) => match budget.try_reserve_bytes(self.config.part_size) {
+                    Some(guard) => Some(guard),
+                    None => {
+                        let abort = self
+                            .client
+                            .abort_multipart_upload()
+                            .bucket(&self.config.bucket)
+                            .key(target)
+                            .upload_id(&upload_id)
+                            .send()
+                            .await;
+                        drop(abort);
+                        return Err(S3BlobStore::the_budget_saturated("copy a part"));
+                    }
+                },
+                None => None,
+            };
             let sent = self
                 .client
                 .upload_part_copy()
@@ -1984,6 +2148,8 @@ impl S3BlobWriteSession {
                     return Err(S3BlobStore::unavailable("copy a part", error));
                 }
             }
+            // The copy part flew: its reservation dies with the iteration.
+            drop(_part_budget);
             start = end + 1;
         }
         let mut request = self
@@ -2062,8 +2228,11 @@ impl BlobWriteSession for S3BlobWriteSession {
         // What remains last in the buffer is the final part, and the final
         // part is the only one that may be shorter than the budget.
         self.flush_part(true).await?;
-        while let Some(handle) = self.pending.pop_front() {
+        while let Some(PendingPart { handle, _budget }) = self.pending.pop_front() {
             self.collect_part(tokio::time::timeout(UPLOAD_TIMEOUT, handle).await)?;
+            // The collected part's bytes left this process: its
+            // reservation too (HSP-403).
+            drop(_budget);
         }
 
         if self.written != expectation.length {
@@ -2101,6 +2270,10 @@ impl BlobWriteSession for S3BlobWriteSession {
         let outcome = self.publish(&target, &declared).await;
         drop(barrier);
         self.open = false;
+        // The session's life ends at the commit: the sessions-class slot
+        // returns (HSP-403).
+        drop(self._session_slot.take());
+        drop(self.buffer_budget.take());
         outcome?;
         Ok(declared)
     }
@@ -2111,8 +2284,13 @@ impl BlobWriteSession for S3BlobWriteSession {
         }
         self.open = false;
         self.buffer.clear();
-        for handle in self.pending.drain(..) {
+        // The part being built dies with the abort: its reservation
+        // returns, and with it the sessions-class slot (HSP-403).
+        drop(self.buffer_budget.take());
+        drop(self._session_slot.take());
+        for PendingPart { handle, _budget } in self.pending.drain(..) {
             handle.abort();
+            drop(_budget);
         }
         if self.completed.is_empty() && self.written == 0 {
             // Nothing uploaded: there is also nothing to abort in the store.
@@ -2177,8 +2355,9 @@ impl BlobWriteSession for S3BlobWriteSession {
             ));
         }
         self.open = false;
-        for handle in self.pending.drain(..) {
+        for PendingPart { handle, _budget } in self.pending.drain(..) {
             handle.abort();
+            drop(_budget);
         }
         Ok(())
     }
@@ -2202,8 +2381,9 @@ impl BlobWriteSession for S3BlobWriteSession {
     /// buffer does not leave the process, and the client resends it against the
     /// `Range` that the authority declares.
     async fn flush_durable(&mut self) -> Result<u64, BlobError> {
-        while let Some(handle) = self.pending.pop_front() {
+        while let Some(PendingPart { handle, _budget }) = self.pending.pop_front() {
             self.collect_part(tokio::time::timeout(UPLOAD_TIMEOUT, handle).await)?;
+            drop(_budget);
         }
         Ok(self.written - self.buffer.len() as u64)
     }
@@ -2219,8 +2399,9 @@ impl Drop for S3BlobWriteSession {
         // runtime; if there is no runtime, the bucket lifecycle (or the
         // staging lifecycle policy) collects it.
         self.open = false;
-        for handle in self.pending.drain(..) {
+        for PendingPart { handle, _budget } in self.pending.drain(..) {
             handle.abort();
+            drop(_budget);
         }
         // With a journal, the multipart's destination is decided by the authority:
         // a local handle that dies (evicted cache, replica that continues)

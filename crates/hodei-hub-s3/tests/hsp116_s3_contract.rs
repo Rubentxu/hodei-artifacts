@@ -178,6 +178,7 @@ async fn a_part_size_below_the_s3_minimum_is_refused_at_construction() {
         part_size: 1024,
         max_inflight_parts: 2,
         profile: S3BackendProfile::Localstack,
+        budget: None,
     };
     let error = S3BlobStore::new(client, small).expect_err("S3 exige 5 MiB por trozo");
     assert_eq!(

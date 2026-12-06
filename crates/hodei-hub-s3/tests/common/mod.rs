@@ -554,7 +554,7 @@ pub async fn the_suite(store: &dyn BlobStore) {
 
 use std::sync::{Arc, Mutex};
 
-use hodei_hub_s3::{S3BlobConfig, S3BlobStore, TransferBudget};
+use hodei_hub_s3::{S3BlobStore, TransferBudget};
 
 /// The fixture of the suite: the class caps of the budget the store draws
 /// its parts from, and the store's own part shape (the S3 minimum part of
@@ -679,11 +679,11 @@ impl TransferBudget for CountingTransferBudget {
 /// and finite before any byte, the parts pending and the one being built
 /// are reserved, and every reservation returns when the session ends,
 /// aborts, or dies.
-pub async fn the_part_budget_suite<F, Fut, Store>(make: F)
+pub async fn the_part_budget_suite<F, Fut>(make: F)
 where
     F: Fn(PartBudgetFixture) -> Fut,
-    Fut: std::future::Future<Output = (Store, Arc<CountingTransferBudget>)>,
-    Store: AsRef<S3BlobStore>,
+    Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
+
 {
     case_a_saturated_session_slot_never_touches_the_store(&make).await;
     case_the_parts_pending_and_the_one_being_built_are_reserved(&make).await;
@@ -691,23 +691,24 @@ where
     case_a_dropped_session_returns_every_reservation(&make).await;
 }
 
-async fn case_a_saturated_session_slot_never_touches_the_store<F, Fut, Store>(make: F)
+async fn case_a_saturated_session_slot_never_touches_the_store<F, Fut>(make: F)
 where
     F: Fn(PartBudgetFixture) -> Fut,
-    Fut: std::future::Future<Output = (Store, Arc<CountingTransferBudget>)>,
-    Store: AsRef<S3BlobStore>,
+    Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
+
 {
     let (store, budget) = make(PartBudgetFixture {
         session_slots: 1,
         byte_cap: 2 * 5 * 1024 * 1024,
     })
     .await;
-    let store = store.as_ref();
+    let store = store;
     let first = store.begin().await.expect("the first session fits");
-    let second = store.begin().await.expect_err("one live staging stream at a time");
-    let said = match &second {
-        BlobError::Unavailable(reason) => reason.clone(),
-        other => panic!("the saturation is named, not silent: {other:?}"),
+    let second = store.begin().await;
+    let said = match second {
+        Err(BlobError::Unavailable(reason)) => reason,
+        Err(other) => panic!("the saturation is named, not silent: {other:?}"),
+        Ok(_) => panic!("one live staging stream at a time"),
     };
     assert!(
         said.contains("budget"),
@@ -720,23 +721,24 @@ where
     assert_eq!(budget.live_sessions(), 0, "every session guard returned");
 }
 
-async fn case_the_parts_pending_and_the_one_being_built_are_reserved<F, Fut, Store>(make: F)
+async fn case_the_parts_pending_and_the_one_being_built_are_reserved<F, Fut>(make: F)
 where
     F: Fn(PartBudgetFixture) -> Fut,
-    Fut: std::future::Future<Output = (Store, Arc<CountingTransferBudget>)>,
-    Store: AsRef<S3BlobStore>,
+    Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
+
 {
     let (store, budget) = make(PartBudgetFixture {
         session_slots: 4,
         byte_cap: 2 * 5 * 1024 * 1024,
     })
     .await;
-    let store = store.as_ref();
-    // Ten megabytes over a five-megabyte part: two parts, pending and
-    // built, each one of them reserved while alive.
+    let store = store;
+    // Ten megabytes over a five-megabyte part with one part in flight:
+    // the part being built and the part pending are TWO live
+    // reservations of five megabytes each, never more.
     let bytes = vec![7u8; 10 * 1024 * 1024];
-    let digest = store.put(&bytes).await.expect("the parts fly and commit");
-    assert_eq!(digest, ContentDigest::of_bytes(&bytes));
+    let mut session = store.begin().await.expect("the session opens");
+    session.append(&bytes).await.expect("the parts fly");
     assert!(
         budget.byte_reservations() >= 2,
         "the part being built and the parts pending are separate reservations"
@@ -745,26 +747,36 @@ where
         budget.max_held_bytes() <= 2 * 5 * 1024 * 1024,
         "the class cap bounds the sum, never exceeded"
     );
+    let expected = session.the_digest();
+    let length = session.bytes_written();
+    session
+        .commit(CommitExpectation {
+            digest: expected,
+            length,
+        })
+        .await
+        .expect("the parts commit");
     assert_eq!(
         budget.held_bytes(),
         0,
         "after the commit every reservation returned"
     );
+    drop(session);
     assert_eq!(budget.live_sessions(), 0);
 }
 
-async fn case_an_aborted_session_returns_every_reservation<F, Fut, Store>(make: F)
+async fn case_an_aborted_session_returns_every_reservation<F, Fut>(make: F)
 where
     F: Fn(PartBudgetFixture) -> Fut,
-    Fut: std::future::Future<Output = (Store, Arc<CountingTransferBudget>)>,
-    Store: AsRef<S3BlobStore>,
+    Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
+
 {
     let (store, budget) = make(PartBudgetFixture {
         session_slots: 1,
         byte_cap: 2 * 5 * 1024 * 1024,
     })
     .await;
-    let store = store.as_ref();
+    let store = store;
     let mut session = store.begin().await.expect("the session opens");
     session.append(&[1u8; 1024]).await.expect("the part builds");
     assert!(budget.held_bytes() > 0, "the part being built is reserved");
@@ -777,18 +789,18 @@ where
     assert_eq!(budget.live_sessions(), 0);
 }
 
-async fn case_a_dropped_session_returns_every_reservation<F, Fut, Store>(make: F)
+async fn case_a_dropped_session_returns_every_reservation<F, Fut>(make: F)
 where
     F: Fn(PartBudgetFixture) -> Fut,
-    Fut: std::future::Future<Output = (Store, Arc<CountingTransferBudget>)>,
-    Store: AsRef<S3BlobStore>,
+    Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
+
 {
     let (store, budget) = make(PartBudgetFixture {
         session_slots: 1,
         byte_cap: 2 * 5 * 1024 * 1024,
     })
     .await;
-    let store = store.as_ref();
+    let store = store;
     let mut session = store.begin().await.expect("the session opens");
     session.append(&[2u8; 1024]).await.expect("the part builds");
     assert!(budget.held_bytes() > 0);
