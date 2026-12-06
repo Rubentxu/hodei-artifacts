@@ -1,0 +1,52 @@
+# ROJO fixture (HSP-408 / LST-10): a balanced Garage that announces HA with a
+# topology that does not offer it.
+#
+# At the base commit 3b322b4 this renders WITHOUT any error and WITHOUT any
+# topology guard: 3 replicas with replicationFactor 3, yet NO podAntiAffinity,
+# NO topologySpreadConstraints and NO PodDisruptionBudget anywhere in the
+# render (the keys garage.antiAffinity, garage.topologySpread and
+# garage.pdb.enabled below are unknown to the base chart and silently
+# ignored). The falseable question of the ficha, answered red: HA is
+# announced, the render offers a single failure domain.
+#
+# The LST-10 fix makes the chart render the topology for more than one
+# replica and REFUSE this declaration: under the balanced profile, disabling
+# the anti-affinity, the topology spread or the Garage PDB fails the render.
+#
+# Non-delivery note (supervisor): with this fixture green-on-render, LST-10
+# is NOT delivered. The chart must either render the topology it announces
+# or fail the incoherent declaration.
+profile: graph
+replicaCount: 2
+storageBinding:
+  provider: garage
+  profile: balanced
+  contentFamily: ""
+  credentialMode: secretRef
+  capacity:
+    declared: 50G
+  retention:
+    days: 90
+  redundancy:
+    storeReplicas: 3
+    underlyingReplicated: false
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+s3:
+  tls: false
+  existingSecret: hodei-s3
+garage:
+  enabled: true
+  existingSecret: hodei-garage
+  replicas: 3
+  replicationFactor: 3
+  capacity: 50G
+  # Unknown at the base commit: silently ignored, so the render carries no
+  # topology at all. After the LST-10 fix, false under the balanced profile
+  # must FAIL the render (HA announced without a topology that offers it).
+  antiAffinity: false
+  topologySpread: false
+  pdb:
+    enabled: false
