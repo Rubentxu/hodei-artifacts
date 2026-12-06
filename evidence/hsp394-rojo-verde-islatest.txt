@@ -1,0 +1,67 @@
+HSP-394 - [FIX-02] ROJO->VERDE del isLatest del listado MCP
+============================================================
+
+Fecha: 2026-12-06. Worker: HSP-394. Rama
+feat/hsp-394-fix02-islatest-bounded, base origin/main = 2ad4375.
+
+ROJO determinista (commit b998784, evidencia, NO es la entrega)
+---------------------------------------------------------------
+Test: the_ordinary_listing_marks_is_latest_over_the_names_it_serves y
+the_exact_version_filter_keeps_is_latest_honest
+(tests/hsp394_mcp_islatest_bounded.rs). Laboratorio: catalogo en memoria
+del fixture mcp_mirror_lab, blob store en directorio, sin grafo.
+
+Corrida literal sobre el arbol del commit b998784 (codigo sin corregir):
+
+  $ cargo test --test hsp394_mcp_islatest_bounded
+
+  test the_exact_version_filter_keeps_is_latest_honest ... FAILED
+  test the_ordinary_listing_marks_is_latest_over_the_names_it_serves ... FAILED
+  test the_latest_filter_and_the_versions_endpoint_keep_their_dialect ... ok
+
+  thread 'the_exact_version_filter_keeps_is_latest_honest' panicked:
+  assertion `left == right` failed: the exact version filter does not silence the mark
+    left: [("acme/alpha@2.0.0", false)]
+   right: [("acme/alpha@2.0.0", true)]
+
+  thread 'the_ordinary_listing_marks_is_latest_over_the_names_it_serves' panicked:
+  assertion `left == right` failed: isLatest speaks of the names the page serves
+    left: [("acme/alpha@1.0.0", false), ("acme/alpha@2.0.0", false), ("acme/beta@1.0.0", false)]
+   right: [("acme/alpha@1.0.0", false), ("acme/alpha@2.0.0", true), ("acme/beta@1.0.0", true)]
+  test result: FAILED. 1 passed; 2 failed
+
+El listado ordinario /v0.1/servers responde isLatest:false para TODO lo
+que sirve; con version=2.0.0 la fila que es la ultima de su nombre
+tambien responde false. La guarda (version=latest y endpoint de
+versiones) ya estaba verde antes del fix.
+
+VERDE (commit 8db39f7)
+---------------------------------------------------------------
+El fix: la marcha privada y la del grupo llenan el mapa de la ultima
+version de cada nombre DEVUELTO en la pagina, por la identidad
+(assets_of_package, ports.rs), una lectura exacta por nombre distinto y
+sin repetir nombre.
+
+  $ cargo test --test hsp394_mcp_islatest_bounded
+  test result: ok. 3 passed; 0 failed
+
+Baterias del radio sobre 8db39f7: hsp387_mcp_pagination 4 passed;
+hsp383_mcp_group 15 passed; hsp380_mcp_mirror 23 passed;
+hsp372_mcp_registry 47 passed; hsp243_user_guides 7 passed; fmt sin
+diferencias; clippy --all-targets -- -D warnings sin avisos.
+
+Lo que NO se afirma
+-------------------
+- No se afirma nada nuevo sobre el listado del ESPEJO: su is_latest es
+  procedencia copiada del upstream (no se recalcula), y sigue igual que
+  en HSP-380; este fix toca el listado privado y el grupo.
+- No se afirma que la marca sea mas barata que antes en el camino del
+  filtro version=latest: la lectura exacta por nombre devuelto es el
+  mismo coste que ya se pagaba con el filtro activo; lo nuevo es que el
+  listado ordinario y el de version exacta tambien la pagan, acotada por
+  el tamano de la pagina.
+- La prueba del ROJO no corre contra Dgraph real: la regla del isLatest
+  es del handler (TheLatest + the_server_response), y el fixture en
+  memoria la arbitra; el camino real del grafo queda medido por la IT
+  hsp387_mcp_pagination_it, verde sobre el arbol final (ver
+  evidence/hsp394-presupuesto-agrupacion.txt).
