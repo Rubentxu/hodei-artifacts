@@ -1104,6 +1104,108 @@ mod tests {
         );
     }
 
+    /// HSP-400 AC#3, the lifecycle the APM proxy handler now uses: the
+    /// leader travels **into** the `spawn_blocking` worker and settles
+    /// there, so the flight lives until the worker ends, not until the
+    /// request that led it does.
+    ///
+    /// The barriers are deterministic channels, not sleeps: the worker
+    /// announces itself and holds the buffer until the test opens. The
+    /// request is cancelled mid-worker — its awaiting future detaches and
+    /// dies the way a cancelled request does — and while the worker still
+    /// runs, a new consumer finds the flight **live**: it follows, it
+    /// never leads a second concurrent validation of the same key. When
+    /// the worker settles, the followers collect the real verdict, the
+    /// key answers later consumers from the recorded mark, and the lease
+    /// died with the worker.
+    #[tokio::test]
+    async fn a_leader_cancelled_mid_worker_keeps_the_flight_alive_until_the_worker_settles() {
+        use std::sync::mpsc;
+
+        let budget = tight_budget(4096, 1);
+        let key = the_indexed_key(5);
+        let leader = match budget.the_validation_flight(&key) {
+            crate::upload_budget::ValidationJoin::Led(leader) => leader,
+            _ => panic!("the first consumer leads"),
+        };
+        let follower = match budget.the_validation_flight(&key) {
+            crate::upload_budget::ValidationJoin::Followed(follower) => follower,
+            _ => panic!("the second consumer follows"),
+        };
+        let lease = budget.acquire(1024).await.expect("the leader's lease");
+        let (started_tx, started_rx) = mpsc::channel::<()>();
+        let (gate_tx, gate_rx) = mpsc::channel::<()>();
+        // The exact handler pattern: the leader is moved into the worker
+        // and settles there, after the CPU-bound work returns.
+        let task = tokio::spawn(super::with_lease_on_worker(
+            lease,
+            vec![7u8; 64],
+            move |buffer: &Vec<u8>| {
+                started_tx.send(()).expect("the worker announces itself");
+                // The deterministic barrier: the worker is alive and owns
+                // the leader until the test releases it.
+                let _open = gate_rx.recv();
+                let verdict = !buffer.is_empty();
+                leader.settle(verdict);
+                verdict
+            },
+        ));
+        loop {
+            match started_rx.try_recv() {
+                Ok(()) => break,
+                Err(mpsc::TryRecvError::Empty) => tokio::task::yield_now().await,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    panic!("the worker died before starting")
+                }
+            }
+        }
+
+        // The request is cancelled mid-worker: the awaiting future
+        // detaches and dies. The worker — and with it the leader — is not
+        // in it anymore.
+        drop(task);
+
+        // While the worker runs, the flight is still live: a consumer
+        // arriving now follows it, and can never open a second concurrent
+        // validation of the same key.
+        assert!(
+            matches!(
+                budget.the_validation_flight(&key),
+                crate::upload_budget::ValidationJoin::Followed(_)
+            ),
+            "the cancelled request must not abandon a flight whose worker \
+             still runs"
+        );
+
+        // The worker finishes and settles the real verdict, not an
+        // abandonment.
+        drop(gate_tx);
+        assert_eq!(
+            follower.the_verdict().await,
+            crate::upload_budget::ValidationOutcome::Validated,
+            "the follower collects the worker's verdict, never an \
+             abandonment"
+        );
+        assert!(
+            matches!(
+                budget.the_validation_flight(&key),
+                crate::upload_budget::ValidationJoin::Recorded
+            ),
+            "the settled verdict answers later consumers"
+        );
+        assert_eq!(budget.recorded_verdicts(), 1);
+        let mut yields = 0;
+        while budget.available_bytes() != 4096 && yields < 10_000 {
+            tokio::task::yield_now().await;
+            yields += 1;
+        }
+        assert_eq!(
+            budget.available_bytes(),
+            4096,
+            "the lease died with the worker"
+        );
+    }
+
     /// HSP-395 AC#4: overflowing the registry evicts a bounded oldest
     /// slice — a burst of fresh verdicts never empties the registry
     /// wholesale, and a verdict recorded before the burst survives it.

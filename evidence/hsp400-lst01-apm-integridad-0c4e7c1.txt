@@ -1,0 +1,208 @@
+HSP-400 - [LST-01] Restaurar integridad estricta en descargas APM ya validadas
+==============================================================================
+
+Fecha: 2026-12-06. Trabajador: worker HSP-400 (un solo agente, sin
+subagentes). Base verificada: origin/main = 95faab9 (el arbol del worktree
+estaba limpio sobre ese commit al empezar). Worktree:
+hodei-artifacts-wt-hsp400, rama feat/hsp-400-lst01-apm-integrity.
+
+Arbol de la entrega (6 commits sobre 95faab9; el tip del codigo entregado es
+0c4e7c1, y el ultimo commit de la rama es el docs que introduce este
+fichero, ultimado con amend):
+
+  265b339  test(hsp400): rojo AC#1 - el objeto validado alterado conservando   (NO es entrega)
+           longitud se entrega integro
+  af0a07d  fix(hsp400): la descarga hosted es una lectura verificada acotada
+           bajo reserva
+  3d3f1af  fix(hsp400): el streaming del veredicto previo verifica su
+           integridad antes del ultimo frame
+  46f3147  fix(hsp400): el vuelo de validacion vive hasta que termina el
+           worker, no la peticion
+  0c4e7c1  chore(hsp400): formato de los commits anteriores
+  (tip)    docs(hsp400): evidencia por SHA de la integridad estricta en
+           descargas APM
+
+Premisa verificada sobre 95faab9
+--------------------------------
+
+1. El camino caliente hosted (`the_archive`, src/handlers/apm.rs) servia
+   chunks de `read_range` sin ninguna verificacion: `FileBlobStore::read_range`
+   (crates/hodei-hub/src/blob.rs) solo valida longitud; el sha256 del catalogo
+   solo se comprueba en `get` (`ReadPolicy::Verify`). Un objeto publicado
+   (validado fail-closed en el PUT) y alterado despues conservando su longitud
+   salia entero como ZIP con el Digest y el ETag de los bytes que ya no era.
+2. El camino proxy con veredicto grabado (rama `None` de `the_proxy_archive_of`)
+   servia con `the_leased_stream`, tambien sobre `read_range`: mismas bytes
+   alteradas salian completas bajo reserva de chunk, sin verificacion.
+3. El ciclo de vida del vuelo de validacion: el `ValidationLeader` vivia en la
+   peticion que lideraba; cancelada la peticion durante el worker de
+   `spawn_blocking`, el vuelo se abandonaba con el worker aun corriendo y el
+   primer seguidor reabria una segunda validacion concurrente del mismo key.
+
+Los dos primeros puntos son exactamente el ROJO del AC#1; el tercero, el
+ciclo de vida que pide el encargo ("conservar flight hasta que termine el
+worker, no la peticion que lo inicio").
+
+ROJO -> VERDE (comando -> resultado literal)
+--------------------------------------------
+
+Cada comando ejecutado con `cd hodei-artifacts-wt-hsp400 &&` y
+`CARGO_TARGET_DIR=$PWD/target`.
+
+  cargo test --lib hsp400                                  (sobre 265b339, ROJO)
+    -> FAILED: "HSP-400 AC#1: the altered archive was delivered as an
+       intact ZIP (200 OK, with the Digest of bytes it is not)"
+
+  cargo test --lib rev03::a_prior_verdict_never_serves     (sobre 265b339, ROJO)
+    -> FAILED: "HSP-400 AC#1: the altered object was delivered whole as
+       the validated archive (479 bytes out)"
+
+  cargo test --lib hsp400                                  (sobre af0a07d, VERDE)
+    -> "test handlers::apm::hsp400::
+        a_hosted_archive_altered_after_its_validation_is_never_served_as_an_intact_zip ... ok"
+
+  cargo test --lib rev03                                   (sobre 3d3f1af, VERDE)
+    -> "test result: ok. 10 passed; 0 failed; 2 ignored; 0 measured;
+        654 filtered out; finished in 2.05s"
+       (los 2 ignorados son las mediciones de HSP-388/HSP-395, que este
+        encargo no repite: son los 30x50 MiB que la ficha excluye)
+
+  cargo test --lib upload_budget                           (sobre 46f3147, VERDE)
+    -> "test result: ok. 16 passed; 0 failed; 0 ignored" (15 de la base +
+        el nuevo AC#3 con barreras deterministas)
+
+  cargo test --lib rev03 -- --exact  [10] / --lib "handlers::apm::hsp400" [1]
+                                                            (sobre 46f3147)
+    -> "ok" en ambas (los recibos de 388/395 quedan intactos tras el cambio
+        del ciclo de vida del vuelo)
+
+  cargo test --lib                                         (sobre 0c4e7c1)
+    -> "test result: ok. 662 passed; 0 failed; 4 ignored; 0 measured;
+        0 filtered out; finished in 2.06s" (659 de la base + 3 tests nuevos)
+
+  cargo test --test hsp379_apm_proxy -- --test-threads=1   (carril hsp400)
+    -> "test result: ok. 15 passed; 0 failed; 0 ignored; finished in 108.57s"
+
+  cargo test --test hsp382_apm_group -- --test-threads=1   (carril hsp400)
+    -> "test result: ok. 11 passed; 0 failed; 0 ignored; finished in 78.43s"
+
+  cargo test --test hsp111_npm_cli -- --test-threads=1     (carril hsp400)
+    -> "test result: ok. 6 passed; 0 failed; 0 ignored; finished in 35.54s"
+
+  cargo test --test hsp243_user_guides
+    -> "test result: ok. 7 passed; 0 failed; 0 ignored"
+
+  cargo test --test ci_suites
+    -> "test result: ok. 11 passed; 0 failed; 0 ignored"
+
+  cargo fmt --check
+    -> sin diff (salida vacia)
+
+  cargo clippy --lib --tests -- -D warnings
+    -> "Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 58s"
+       (ningun warning)
+
+Las ITs del carril se ejecutaron con HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19501,
+HODEI_GRAPH_IT_ADMIN=127.0.0.1:19500, HODEI_GRAPH_IT_USER=groot,
+HODEI_GRAPH_IT_PASSWORD=password, HODEI_REQUIRE_IT=1 y --test-threads=1,
+contra el carril Dgraph dedicado hsp400 (contenedores hsp400-zero y
+hsp400-alpha, imagen por digest de la receta de la ola, red hsp400-net,
+puertos 127.0.0.1:19500/19501; alpha sano, "Server is ready: OK"). Ningun
+otro contenedor de otras lanes fue tocado.
+
+Que cambia y que garantia nueva demuestra
+-----------------------------------------
+
+1. Hosted GET (`the_archive`, af0a07d): lectura verificada existente,
+   acotada y bajo reserva. La reserva del archivo se adquiere antes de
+   materializar un byte (orden fijo del presupuesto, 413/503 fail-closed);
+   la lectura es la que verifica (`store.get` recalcula el sha256 del
+   catalogo y falla cerrado con `Corrupted`); los bytes verificados salen
+   con su reserva dentro del body (HSP-395), y una inconsistencia de
+   longitud catalogo/store es un 500 fail-closed. El streaming sin
+   verificacion (`the_streamed_body`) desaparece del dialecto. HEAD
+   conserva su contrato: existencia y longitud, sin leer ni descomprimir
+   bytes que no promete verificar.
+2. Proxy con veredicto previo / seguidores (`the_leased_stream`, 3d3f1af):
+   el streaming se verifica a si misma mientras emite. Un sha-256 corrido
+   viaja con los chunks de 64 KiB y el ultimo frame solo sale cuando los
+   bytes leidos hash-ean al digest que el veredicto lleva; una divergencia
+   (o un rango mas corto de lo pedido) corta la transferencia antes del
+   ultimo frame. El objeto alterado nunca llega como archivo completo; la
+   reserva del chunk muere con el body, cortado o completo.
+3. Ciclo de vida del vuelo (`the_proxy_archive_of` rama Led +
+   test upload_budget, 46f3147): el `ValidationLeader` viaja dentro del
+   worker de `spawn_blocking` y settle alli, tras el trabajo de CPU.
+   Garantia nueva: una peticion cancelada a mitad de validacion NO abre una
+   segunda validacion concurrente del mismo key; los seguidores siguen
+   esperando y cobran el veredicto real (Validated/Rejected con su error
+   tipado), nunca un Abandoned fabricado por la cancelacion; un rechazo
+   nunca aterriza en el registro de veredictos (no se cachean fallos); un
+   worker que muere con panic sin settle sigue siendo un abandono genuino
+   y la key se reabre. El test de barreras deterministas
+   (`a_leader_cancelled_mid_worker_keeps_the_flight_alive_until_the_worker_settles`)
+   demuestra: vuelo vivo (Followed) mientras el worker corre, veredicto
+   real para el seguidor, veredicto grabado para los que llegan despues, y
+   la reserva muriendo con el worker.
+
+Compatibilidad con los recibos de HSP-388/HSP-395
+-------------------------------------------------
+
+Los tests REV-03 quedaron intactos (ninguna asercion modificada) y en verde:
+el conteo de lecturas completas (la primera GET valida una vez y sirve los
+mismos bytes; la segunda GET emite en chunks sin materializar: zip_reads
+sigue en 1), la reserva del chunk en streaming, el drenaje del presupuesto
+con veredicto previo (503 sin leer), el burst singleflight (4 GETs, una
+validacion), la reserva viva hasta la muerte del body y los bytes que
+hash-ean al digest del veredicto. Los dos tests nuevos de este encargo
+viven en modulo propio (hsp400) y en el modulo rev03 solo el caso proxy
+marcado como HSP-400 en su doc.
+
+Limites declarados (lo que NO se afirma)
+----------------------------------------
+
+1. En el camino streaming (veredicto previo/seguidores) la corrupcion se
+   detecta al final de la transferencia: el cliente puede haber recibido el
+   prefijo alterado antes del corte. Lo que se garantiza es que el objeto
+   alterado nunca llega como archivo completo; la verificacion previa a la
+   entrega (sin bytes en el cable) existe solo en la lectura verificada
+   acotada (hosted GET, <= tope del dialecto y del presupuesto).
+2. La verificacion del camino proxy se hace contra el digest que el veredicto
+   lleva; la validacion estructural (verify_package) sigue ejecutandose una
+   vez por key (vuelo), no por GET de veredicto previo: la integridad del
+   objeto vivo es del rehash, la estructura sigue siendo la del veredicto.
+   Es el contrato que HSP-405 (LST-03) unificara con la politica unica.
+3. La descarga hosted materializa ahora el archivo completo (<= 50 MiB)
+   bajo reserva: el RSS por descarga pasa de ~64 KiB al tamano del archivo,
+   acotado globalmente por max_in_flight_bytes (503 + Retry-After cuando no
+   hay sitio). Es el intercambio que pide el encargo ("lectura verificada
+   ... segun presupuesto"); sin medicion RSS nueva (fuera del oraculo
+   focal, sin 30x50 MiB).
+4. No se toca maven/pypi/raw/execution_receipts ni hf (sus read_range siguen
+   sin rehash): el ambito de escritura del brief es apm.rs y
+   upload_budget.rs; el resto es materia de HSP-405/LST-04, que reutilizaran
+   la ruta pequena verificada aqui dejada (lectura verificada acotada bajo
+   reserva + streaming auto-verificado). No hay segundo CAS.
+5. La medicion 30x50 MiB y la de RSS a escala no se repiten (oraculo focal
+   de la ficha); los tests #[ignore] de HSP-388/HSP-395 siguen en el arbol
+   para quien los necesite.
+
+Queda PROPUESTA (no cerrado por este encargo)
+---------------------------------------------
+
+1. La unificacion de politica de integridad para todos los formatos y
+   caminos (HSP-405/LST-03): la ruta pequena verificada esta lista para
+   reuso, pero maven/pypi/raw/hf/execution_receipts siguen sirviendo
+   read_range sin rehash.
+2. La ventana de deteccion tardia del camino streaming (prefijo ya
+   entregado antes del corte): una politica que prefiera verificacion
+   previa completa pagaria materializacion; es una decision de producto
+   para HSP-405, no de este hotfix.
+3. La expulsion de veredictos cuando el objeto del CAS desaparece o
+   cambia (el veredicto no se invalida contra el almacen; el rehash del
+   camino caliente es la barrera). La pregunta falsable de la ficha -
+   "puede un veredicto anterior permitir bytes diferentes o liberar
+   capacidad mientras un consumidor aun los posee?" - queda respondida en
+   el codigo: bytes diferentes no (rehash del camino caliente y del
+   streaming); liberar capacidad no (la reserva muere con el ultimo
+   buffer/frame, probado por los recibos de HSP-395 y el test AC#3).
