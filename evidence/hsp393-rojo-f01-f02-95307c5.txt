@@ -1,0 +1,90 @@
+HSP-393 - [FIX-01] ROJO determinista: intercalado F01 y perdida del maximo
+observado F02
+================================================================================
+
+Fecha: 2026-12-06. Worker: HSP-393. Commit del ROJO: 95307c5 (rama
+feat/hsp-393-fix01-mirror-causal-order, base origin/main = 305dd66).
+Este commit es la EVIDENCIA del rojo, NO la entrega: el primer commit de la
+rama deja las dos reproducciones fallando sobre el codigo sin corregir.
+
+El intercalado del informe de reauditoria esta DEDUCIDO; aqui queda
+REPRODUCIDO, determinista (sin sleep, sin suerte): el fixture de la suite
+hsp380 (upstream scripted en proceso + hold one-shot del catalogo en
+memoria) basta para fabricarlo.
+
+F01 - la corrida que escribe la ULTIMA leyo el upstream ANTES
+-------------------------------------------------------------
+Test: the_run_that_wrote_last_but_read_earlier_does_not_mask_the_retirement
+(tests/hsp380_mcp_mirror.rs)
+
+Intercalado montado (tres peticiones al upstream scripted):
+
+  peticion 1 (creacion):  pagina `active`, revision 2026-11-01
+  peticion 2 (retenida):  pagina `deleted`, revision 2026-11-02 -> se
+                          queda parada en la puerta de su escritura del
+                          record (hold del catalogo)
+  peticion 3 (intercalada, entera): pagina `active`, revision 2026-11-01
+                          (la replica rezagada); construye su record
+                          DESPUES en el reloj local y su escritura aterriza
+  la puerta se abre: la retenida reintenta tras PreconditionFailed
+
+Resultado literal sobre 95307c5 (codigo sin corregir):
+
+  test the_run_that_wrote_last_but_read_earlier_does_not_mask_the_retirement ... FAILED
+
+  thread 'the_run_that_wrote_last_but_read_earlier_does_not_mask_the_retirement' panicked at tests/hsp380_mcp_mirror.rs:1397:5:
+  assertion `left == right` failed: the retirement the earlier reader saw is not masked by the stale page: {"name":"io.modelcontextprotocol/filesystem","version":"2.0.0","provenance":{"upstream_id":"official","upstream_base":"http://127.0.0.1:39039/","status":"active","status_message":null,"published_at":"2026-11-01T00:00:00Z","is_latest":true,"retrieved_at":"2026-12-06T07:06:38.335662964Z","document_digest":"59cc0ba9ec9d271443487ed8fa145090ea630db0ee3f86689f808c8077865a5d"},"approval":{"state":"approved","by":"hrn:hodei:iam::acme:User/alice","at":"2026-12-06T07:06:38.300341467Z"},"packages":[],"valid_until":"2026-12-06T07:06:38.336662964Z"}
+    left: String("active")
+   right: "deleted"
+
+El record acaba `active` con aprobacion `approved`: el retiro que la
+corrida retenida vio queda enmascarado. La razon es la que el informe
+deduce: el reintento comparaba fresh.provenance.retrieved_at >
+record.provenance.retrieved_at, es decir, el RELOJ LOCAL de construccion
+de cada record; la corrida que leyo antes construyo despues, su retrieved_at
+es el mayor, y adopta (y reescribe) la pagina vieja.
+
+F02 - el maximo observado de una corrida cortada se pierde al reanudar
+----------------------------------------------------------------------
+Test: a_resumed_run_does_not_lose_the_greatest_moment_it_observed
+(tests/hsp380_mcp_mirror.rs)
+
+Montaje (upstream paginado real del fixture, un record por pagina):
+la PRIMERA pagina lleva el momento mas nuevo de todo el listado
+(2026-11-05); la segunda, uno mas viejo (2026-11-01). La primera corrida
+se corta con max_pages=1 (observa 2026-11-05 y deja cursor); la segunda
+reanuda desde el cursor, termina y NO vuelve a ver la primera pagina.
+
+Resultado literal sobre 95307c5 (codigo sin corregir):
+
+  thread 'a_resumed_run_does_not_lose_the_greatest_moment_it_observed' panicked at tests/hsp380_mcp_mirror.rs:1477:5:
+  assertion `left == right` failed: the greatest moment the cut run observed is not lost: Object {"upstream_id": String("official"), "pages": Number(1), "records": Number(1), "created": Number(1), "unchanged": Number(0), "retired": Number(0), "refused": Number(0), "conflicts": Number(0), "completed": Bool(true), "resumed_from": String("io.modelcontextprotocol/external:1.0.0"), "next_cursor": Null, "updated_since": Null, "watermark": String("2026-11-01T00:00:00Z")}
+    left: "2026-11-01T00:00:00+00:00"
+   right: "2026-11-05T00:00:00+00:00"
+
+La marca de agua confirmada queda en 2026-11-01: el 2026-11-05 que la
+corrida cortada observo se pierde, y la siguiente corrida vuelve a
+preguntar al upstream por lo que otra ya vio. (La corrida cortada de por
+si no pierde su filtro - el confirmado sigue donde estaba - lo que se
+perdia era lo observado, porque el estado solo commitaba la marca de agua
+de la corrida completa.)
+
+Lo que NO se afirma
+-------------------
+- No se afirma que el upstream oficial responda asi: el intercalado usa el
+  upstream EN PROCESO de la suite hsp380 con un guion que simula la
+  replica rezagada (una pagina mas vieja respondida a una peticion
+  posterior). Lo que se afirma es que el codigo del espejo, ante ese
+  intercalado, enmascaraba el retiro por la razon exacta que el informe
+  deduce, y que la perdida del maximo observado existe.
+- No se afirma que la perdida F02 corrompa datos: preguntar con un filtro
+  mas viejo vuelve a leer paginas ya vistas (idempotencia); lo que se
+  pierde es progreso, no correccion.
+- Los tests ROJO no corren contra Dgraph real: el intercalado es de la
+  logica del handler y el fixture en memoria lo arbitration igual que la
+  suite hsp380 (la IT del grafo mide el camino real aparte, y quedo verde
+  tras el fix: evidence/hsp393-verde-50fe7da.txt).
+
+Verde tras la correccion: commits 003307c (F01) y f507672 (F02);
+bateria completa atribuida al arbol final en
+evidence/hsp393-verde-50fe7da.txt.

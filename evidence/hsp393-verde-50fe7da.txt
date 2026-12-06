@@ -1,0 +1,144 @@
+HSP-393 - [FIX-01] VERDE: orden causal upstream y checkpoint de sync
+================================================================================
+
+Fecha: 2026-12-06. Worker: HSP-393. Arbol final: 50fe7da sobre
+origin/main = 305dd66, rama feat/hsp-393-fix01-mirror-causal-order.
+
+Commits de la ronda (sin push, sin PR, sin merge, sin backlog):
+  95307c5  test(hsp393) reproduccion determinista F01+F02 (ROJO, NO entrega)
+  003307c  fix(hsp393)  la frescura la decide la revision del upstream
+  f507672  fix(hsp393)  el checkpoint conserva el maximo observado
+  653cb58  chore(hsp393) formato rustfmt
+  50fe7da  docs(hsp393) tres autoridades y checkpoint en la doc de producto
+
+Que se separo y como decide el dominio la frescura
+--------------------------------------------------
+Tres autoridades, en crates/hodei-catalog/src/mcp/mirror.rs y
+src/handlers/mcp_mirror.rs:
+
+- Approval: decision administrativa local (approve/revoke con quien y
+  cuando). La sincronizacion sigue sin tocarla: el reintento conserva la
+  approval del record fresco, como ya hacia.
+- Revision upstream: `Provenance::upstream_updated_at` (nuevo, con
+  serde default para el estado persistido viejo) conserva el `updatedAt`
+  que el upstream declara en el _meta (el momento de movimiento que sigue
+  la marca de agua). Antes se leia del _meta y se tiraba. La funcion
+  `the_newer_revision` es la autoridad de orden: una lectura es mas nueva
+  que otra si su revision del fabricante lo es; una revision ausente es
+  el principio del tiempo.
+- Reloj local: `retrieved_at` sigue siendo el momento en que la corrida
+  construyo el record (despues de leer la pagina y resolver paquetes) y
+  ya NO decide frescura en ningun punto.
+
+Dos aplicaciones de la regla en `the_entry`:
+1. Guardia previa a la escritura: si el record almacenado conserva una
+   revision MAS NUEVA que la que trae esta lectura (replica rezagada), la
+   lectura no degrada procedencia ni paquetes; solo renueva lectura y
+   validez. La approval queda intacta.
+2. Reintento tras PreconditionFailed: adopta la procedencia y los
+   paquetes del record que aterrizo en medio SOLO si `the_newer_revision`
+   lo dice, aunque el record perdedor se haya construido mas tarde en el
+   reloj local.
+Ademas la sustancia (`the_same_substance`) incluye ahora la revision
+conservada: un toque del upstream sin cambio de contenido deja la revision
+nueva escrita. La vista de procedencia la expone como `updated_at`.
+
+Checkpoint (SyncCheckpoint) en el estado de sincronizacion:
+- `MirrorState::updated_since`: el filtro CONFIRMADO, solo avanza cuando
+  la corrida completa (regla intacta: el filtro implica include_deleted y
+  es lo que hace visible un retiro).
+- `MirrorState::observed_since` (nuevo, serde default): el mayor momento
+  que CUALQUIER corrida observo; se commita se complete o no. La corrida
+  que reanuda lee el RESTO del listado, asi que los momentos que la
+  corrida cortada vio solo sobreviven aqui.
+- La corrida completa confirma max(updated_since, observed), nunca por
+  debajo de nada observado. `SyncReport::observed_watermark` (nuevo,
+  serde default) cuenta en la respuesta lo observado junto a lo
+  confirmado; al perder la carrera del commit, la respuesta dice los del
+  estado que quedo (`the_surviving_state` conserva el mayor checkpoint de
+  los dos).
+- Las precondiciones no se tocaron: siguen protegiendo solo la escritura
+  (Precondition::Present/Absent arbitrado en el catalogo).
+
+Bateria atribuida al arbol final (50fe7da), CARGO_TARGET_DIR aislado
+--------------------------------------------------------------------
+comando -> resultado literal (tail):
+
+  cargo test --test hsp380_mcp_mirror
+    -> test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+       (21 previos + 2 nuevos: F01 y F02; los 2 estaban ROJO en 95307c5)
+  cargo test --test hsp383_mcp_group
+    -> test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  cargo test --test hsp372_mcp_registry
+    -> test result: ok. 47 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  cargo test --test hsp243_user_guides
+    -> test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  cargo test --test hsp387_mcp_pagination        (extra: su fixture seed
+    -> test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+       Provenance toco el nuevo campo)
+  cargo test --test ci_suites
+    -> test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+  cargo fmt --all -- --check                     -> exit 0
+  cargo clippy --workspace --all-targets -- -D warnings
+    -> Finished `dev` profile ... sin diagnosticos
+
+IT sobre Dgraph real (carril propio hsp393: red hsp393-net, zero + alpha
+con ACL por la receta del brief, imagen por digest
+sha256:f7459f39...becb, puertos 127.0.0.1:19470/19471, healthy y sin
+operaciones en curso; alpha arriba al cierre para re-verificacion):
+
+  HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19471 HODEI_GRAPH_IT_ADMIN=127.0.0.1:19470 \
+  HODEI_GRAPH_IT_USER=groot HODEI_GRAPH_IT_PASSWORD=password HODEI_REQUIRE_IT=1 \
+  cargo test --test hsp380_mcp_mirror_it -- --test-threads=1
+    -> test the_mirror_resumes_a_run_that_stops_at_its_page_limit ... ok
+       test the_mirror_synchronizes_the_graph_and_serves_only_the_approved ... ok
+       test two_runs_that_overlap_leave_the_watermark_of_the_newest_one ... ok
+       test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured
+
+Tests de compatibilidad del estado persistido viejo (unitarios, en
+crates/hodei-catalog/src/mcp/mirror.rs):
+  - an_old_provenance_without_the_upstream_revision_still_loads: una
+    procedencia JSON sin `upstream_updated_at` (un record persistido por
+    un despliegue anterior) carga; su revision es el principio del tiempo.
+  - an_old_state_without_the_checkpoint_still_loads: un `state.json` viejo
+    (sin `observed_since`, con `last_report` sin `observed_watermark`)
+    carga entero: cursor, filtro, informe.
+  Consecuencia declarada: en un despliegue actualizado, los records viejos
+  sin revision se comportan como antes hasta su siguiente reescritura
+  (dos lecturas sin revision empatan y ninguna gana; no es peor que la
+  base). La primera corrida posterior al upgrade se comporta igual que la
+  base (checkpoint ausente = principio del tiempo).
+
+Lo que NO se afirma (limites)
+-----------------------------
+- No se afirma que el upstream oficial tenga replicas rezagadas ni que
+  este intercalado ocurra en produccion: el ROJO lo provoca el fixture
+  scripted. Se afirma que el codigo, ante el intercalado deducido por la
+  reauditoria, se comportaba exactamente como el informe dice y que con
+  la correccion deja de hacerlo.
+- La IT cubre el recorrido minimo del grafo real (sync doble, revision,
+  listado, reanudacion por max_pages, carrera de la marca de agua). No
+  existe IT del intercalado F01 sobre Dgraph: la carrera vive en la
+  logica del handler y el fixture en memoria la arbitra igual que el
+  resto de la suite hsp380 (patron de las carreras HSP-386).
+- El camino de la vista MCP-dialect del registro privado
+  (src/handlers/mcp.rs, vista del group) sigue sirviendo el `updatedAt`
+  del wire con `retrieved_at`; exponer ahi la revision conservada del
+  fabricante cambiaria el wire MCP, fuera del encargo.
+- Sin locks distribuidos y sin servicio nuevo: se reutiliza el seam
+  transaccional existente (Precondition) y la autoridad de lectura;
+  radios limitados a src/handlers/mcp_mirror.rs y
+  crates/hodei-catalog/src/mcp/mirror.rs (mas el seed de fixture de
+  tests/hsp387_mcp_pagination.rs por el nuevo campo del struct).
+
+Queda PROPUESTA (sin manda, no implementado)
+--------------------------------------------
+- Que la vista del grupo sirva la revision conservada del fabricante en
+  el `updatedAt` del dialecto MCP en vez del reloj local (requiere
+  decidir el cambio de wire).
+- Que una corrida parcial confirme observed como updated_since al
+  reanudar (rebutado aqui: el filtro mas nuevo entre cursor y filtro
+  podria esconder retiros de las filas entre ambos; el filtro viejo es lo
+  que los hace visibles).
+- Deduplicacion de corridas solapadas completas (hoy ambas recorren el
+  listado; la idempotencia lo hace inofensivo, no gratuito).

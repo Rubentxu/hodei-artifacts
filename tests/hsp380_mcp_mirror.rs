@@ -1311,3 +1311,204 @@ async fn a_review_that_loses_its_race_past_every_attempt_leaves_its_trace() {
         "the trail names the descriptor"
     );
 }
+
+// ---------------------------------------------------------------------------
+// The causal order of the upstream (HSP-393, F01 and F02)
+// ---------------------------------------------------------------------------
+
+/// The interleaving the external audit **deduced** (HSP-393, F01): the run
+/// that writes **last** read the upstream **before** the other one did —
+/// the listing it received is the older one, the answer of a lagging
+/// replica behind the upstream. The local moment cannot decide which
+/// reading is the newer one: `retrieved_at` is the moment each run built
+/// its record, and the run that read **earlier** can still build **later**
+/// — it was just held longer in between. With the freshness of the retry
+/// taken from the local retrieval moment, the stale page wins the retry
+/// and a retirement the newer reader saw is **masked** behind `active`
+/// again: approved and active, the descriptor is served as if the
+/// upstream had never retired it.
+///
+/// The barrier is the hold of the catalog, as in the races above: the run
+/// that saw the retirement stands at the door of its record write, the
+/// run with the stale page lands whole in between, and the retry
+/// continues after it. No sleep, no luck.
+///
+/// **This test is the reproduction of the gap, not the delivery**: on the
+/// code without the fix it is red, and it is the evidence that the
+/// interleaving is real and deterministic.
+#[tokio::test]
+async fn the_run_that_wrote_last_but_read_earlier_does_not_mask_the_retirement() {
+    // The upstream answers from two replicas: the one the held run reads
+    // has the retirement; the one the run in between reads still lags
+    // behind, with the descriptor `active` at an older revision.
+    let lagging =
+        || vec![UpstreamRecord::of(SERVER, "2.0.0", true).with_updated_at("2026-11-01T00:00:00Z")];
+    let retired = || {
+        vec![
+            UpstreamRecord::of(SERVER, "2.0.0", true)
+                .with_status("deleted")
+                .with_updated_at("2026-11-02T00:00:00Z"),
+        ]
+    };
+    // Request 1 creates the record; request 2 (the held run) sees the
+    // retirement; request 3 (the run in between) sees the stale page.
+    let upstream = the_scripted_upstream(vec![lagging(), retired(), lagging()], None).await;
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let catalog = Arc::new(MemoryCatalog::default());
+    the_catalog(&catalog, &dir).await;
+    // A copy that is born stale: the runs rewrite the record, and the
+    // rewrite is the write the race needs on the table.
+    let plane = the_plane_with(&upstream, std::time::Duration::from_millis(1));
+    let app = the_app_with_plane(plane, catalog.clone(), &dir);
+
+    // The record starts its life: the first run writes it (active,
+    // pending) and the revision approves it.
+    the_sync(app.clone(), "{}").await;
+    the_review(app.clone(), SERVER, "2.0.0", "approve").await;
+
+    // The held run: it reads the listing that **retired** the descriptor,
+    // and it stands at the door of its record write.
+    let record_path = "records/io.modelcontextprotocol/filesystem/2.0.0.json";
+    let (arrived, release) = catalog.hold_the_write_of(record_path);
+    let runner = {
+        let app = app.clone();
+        tokio::spawn(async move { the_sync(app, "{}").await })
+    };
+    arrived.notified().await;
+
+    // The run in between reads the **older** page, builds its record
+    // afterwards — on the local clock its retrieval moment is the later
+    // one — and its write lands whole.
+    the_sync(app.clone(), "{}").await;
+
+    // The door opens: the held run retries. The revision of the
+    // manufacturer decides, not the local clock: the retirement it read
+    // is a newer revision of the upstream than the stale page the run in
+    // between wrote, and it stands.
+    release.notify_one();
+    runner.await.expect("the held run answers");
+
+    let store = FileBlobStore::new(dir.path().join("cas")).expect("the store");
+    let assets = catalog.the_assets(ACCOUNT, "mcp-mirror");
+    let asset = assets
+        .iter()
+        .find(|asset| asset.asset_path == record_path)
+        .expect("the record is there");
+    let bytes = store.get(&asset.digest).await.expect("the record bytes");
+    let record: Value = serde_json::from_slice(&bytes).expect("the record is a record");
+    assert_eq!(
+        record["provenance"]["status"],
+        "deleted",
+        "the retirement the earlier reader saw is not masked by the stale page: {}",
+        serde_json::to_string(&record).expect("the record")
+    );
+
+    let detail = app
+        .clone()
+        .oneshot(request(
+            "GET",
+            "/api/v1/mcp/mirror/servers/io.modelcontextprotocol%2Ffilesystem/versions/2.0.0",
+            Some("alice"),
+            None,
+        ))
+        .await
+        .expect("the response");
+    assert_eq!(
+        detail.status(),
+        StatusCode::NOT_FOUND,
+        "the reading denies the retired descriptor"
+    );
+}
+
+/// The checkpoint of the synchronization (HSP-393, F02): a run that stops
+/// at its page limit has already **observed** moments of the upstream, and
+/// the run that resumes reads the **rest** of the listing — the pages the
+/// cut run read are not read again. What the cut run observed is
+/// conserved in the state, so the completed run leaves behind the
+/// **greatest** moment any run saw, and the run that follows does not ask
+/// the upstream for what another run already saw.
+///
+/// The first page of the laboratory is the one that moved **last**: its
+/// moment is the greatest of the listing, and only a checkpoint can keep
+/// it — the resumed run never sees that page again.
+///
+/// **This test is the reproduction of the gap, not the delivery**: on the
+/// code without the fix it is red, and it is the evidence that the
+/// observed maximum is lost on resumption.
+#[tokio::test]
+async fn a_resumed_run_does_not_lose_the_greatest_moment_it_observed() {
+    // The first record of the listing moved **after** the second one.
+    let records = vec![
+        UpstreamRecord::of(EXTERNAL, "1.0.0", false).with_updated_at("2026-11-05T00:00:00Z"),
+        UpstreamRecord::of(SERVER, "2.0.0", true).with_updated_at("2026-11-01T00:00:00Z"),
+    ];
+    let upstream = the_upstream(records).await;
+    let dir = tempfile::tempdir().expect("the directory of the test");
+    let catalog = Arc::new(MemoryCatalog::default());
+    the_catalog(&catalog, &dir).await;
+    let app = the_app_with_plane(
+        the_plane_with_page_limit(&upstream, 1),
+        catalog.clone(),
+        &dir,
+    );
+
+    // The greatest moment, as the answer carries it.
+    let the_moment = |value: &Value| {
+        chrono::DateTime::parse_from_rfc3339(value.as_str().expect("the moment"))
+            .expect("the moment parses")
+            .to_rfc3339()
+    };
+
+    // The cut run: one page — the one that carries the greatest moment —
+    // and it stops at its limit. The filter of the next run stays where
+    // it was (the run did not complete).
+    let cut = the_sync(app.clone(), r#"{"max_pages":1}"#).await;
+    assert_eq!(
+        cut["report"]["completed"], false,
+        "the run stops at its limit"
+    );
+
+    // The resumed run continues from the cursor and reaches the end: it
+    // never sees the first page again. What it leaves behind is the
+    // greatest moment ANY run observed, not just the ones it read.
+    let resumed = the_sync(app.clone(), "{}").await;
+    assert_eq!(
+        resumed["report"]["completed"], true,
+        "the run reaches the end"
+    );
+    assert_eq!(
+        the_moment(&resumed["report"]["watermark"]),
+        "2026-11-05T00:00:00+00:00",
+        "the greatest moment the cut run observed is not lost: {:?}",
+        resumed["report"]
+    );
+
+    // The run that follows asks the upstream with what no run has to read
+    // again: the first page of the listing stays behind it.
+    let next = the_sync(app.clone(), "{}").await;
+    assert_eq!(
+        the_moment(&next["report"]["updated_since"]),
+        "2026-11-05T00:00:00+00:00",
+        "the confirmed filter carries the greatest moment observed: {:?}",
+        next["report"]
+    );
+
+    // And the cut run said what it had observed: the checkpoint is part
+    // of the story its report tells.
+    assert_eq!(
+        the_moment(&cut["report"]["observed_watermark"]),
+        "2026-11-05T00:00:00+00:00",
+        "the cut run leaves its checkpoint behind: {:?}",
+        cut["report"]
+    );
+
+    // The run that follows asks the upstream with what no run has to read
+    // again: the first page of the listing stays behind it.
+    let next = the_sync(app.clone(), "{}").await;
+    assert_eq!(
+        the_moment(&next["report"]["updated_since"]),
+        "2026-11-05T00:00:00+00:00",
+        "the confirmed filter carries the greatest moment observed: {:?}",
+        next["report"]
+    );
+}

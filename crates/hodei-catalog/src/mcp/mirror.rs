@@ -15,9 +15,10 @@
 //!   rewrite it, does not re-sign it and does not compose one of its own.
 //!   The digest that identifies the copy is the digest of the
 //!   manufacturer's document;
-//! - the **record**: the provenance (which upstream, which status, when it
-//!   was read), the **revision** (who approved it, and whether the approval
-//!   was revoked) and the state of its packages.
+//! - the **record**: the provenance (which upstream, which status, which
+//!   revision of the manufacturer it carries, when it was read), the
+//!   **revision** (who approved it, and whether the approval was revoked)
+//!   and the state of its packages.
 //!
 //! # What it is not
 //!
@@ -326,10 +327,46 @@ pub struct Provenance {
     /// would be a second rule of `latest` (see
     /// `docs/community/mcp-registry-upstream.md`).
     pub is_latest: bool,
+    /// When the upstream last **moved** the descriptor, if it says so.
+    ///
+    /// It is the **revision** of the manufacturer: the moment the watermark
+    /// of the synchronization follows, conserved here so that the domain
+    /// decides whether one reading is newer than another with it — and not
+    /// with [`Self::retrieved_at`], which is the local moment a run built
+    /// its record, and says nothing about how fresh the upstream's answer
+    /// was. Two runs that read different listings are ordered by this
+    /// moment, whatever order they built their records in.
+    ///
+    /// An absent revision is the revision of a record persisted before the
+    /// mirror conserved it (or an upstream that does not declare it): the
+    /// comparisons treat it as the beginning of time.
+    #[serde(default)]
+    pub upstream_updated_at: Option<DateTime<Utc>>,
     /// When the mirror read it.
     pub retrieved_at: DateTime<Utc>,
     /// The digest of the manufacturer's document.
     pub document_digest: String,
+}
+
+/// Whether `one` carries a **newer revision** of the manufacturer than
+/// `other`.
+///
+/// The revision is the upstream's own [`Provenance::upstream_updated_at`]:
+/// the moment of the last movement the watermark follows. It is the only
+/// authority over which reading of the upstream is the fresher one — the
+/// local retrieval moment says when a record was built, not how fresh the
+/// answer it came from was, and a run that read **earlier** can still
+/// build its record **later**.
+///
+/// An absent revision is the beginning of time: a reading that carries a
+/// revision is newer than one that does not, and two readings without one
+/// are of the same age — neither wins.
+pub fn the_newer_revision(one: &Provenance, other: &Provenance) -> bool {
+    match (one.upstream_updated_at, other.upstream_updated_at) {
+        (Some(one), Some(other)) => one > other,
+        (Some(_), None) => true,
+        (None, _) => false,
+    }
 }
 
 /// A mirrored descriptor, as the mirror knows it.
@@ -408,6 +445,11 @@ pub struct SyncReport {
     pub updated_since: Option<DateTime<Utc>>,
     /// The watermark the run leaves behind.
     pub watermark: Option<DateTime<Utc>>,
+    /// The greatest moment of the upstream the run observed, whether it
+    /// completed or not: the **checkpoint** it leaves behind. It is the
+    /// observed story; [`Self::watermark`] is the confirmed one.
+    #[serde(default)]
+    pub observed_watermark: Option<DateTime<Utc>>,
 }
 
 /// The state of the synchronization of an upstream.
@@ -415,14 +457,31 @@ pub struct SyncReport {
 /// It is what makes the synchronization **resumable**: the cursor is the
 /// upstream's own, opaque, and the watermark is the moment the next run
 /// filters from.
+///
+/// The state separates two moments, and neither substitutes the other:
+/// the **confirmed** filter ([`Self::updated_since`]) is the moment the
+/// next run asks the upstream with, and it only moves when a run
+/// **completes**; the **checkpoint** ([`Self::observed_since`]) is the
+/// greatest moment any run observed, even one that stopped at its page
+/// limit. A run that is cut short has already seen moments of the
+/// upstream, and the run that resumes reads the **rest** of the listing —
+/// the pages the cut run read are not read again. Without the checkpoint
+/// those observed moments are lost, and the run that follows asks the
+/// upstream for what another run already saw.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MirrorState {
     /// The identifier of the upstream.
     pub upstream_id: String,
     /// The cursor of the next page, as the upstream wrote it.
     pub cursor: Option<String>,
-    /// The moment the next run filters from.
+    /// The moment the next run filters from: the **confirmed** watermark,
+    /// moved only by a run that completed.
     pub updated_since: Option<DateTime<Utc>>,
+    /// The greatest moment any run observed: the **checkpoint**. A run
+    /// that does not complete still commits what it saw, so the moment is
+    /// never lost to the run that resumes.
+    #[serde(default)]
+    pub observed_since: Option<DateTime<Utc>>,
     /// When the last run happened.
     pub last_run_at: Option<DateTime<Utc>>,
     /// What the last run did.
@@ -436,6 +495,7 @@ impl MirrorState {
             upstream_id: upstream_id.to_string(),
             cursor: None,
             updated_since: None,
+            observed_since: None,
             last_run_at: None,
             last_report: None,
         }
@@ -449,9 +509,12 @@ impl MirrorState {
 /// The surviving state is not the stale one and not the fresh one, it is
 /// the one that keeps every promise:
 ///
-/// - the watermark is the **greatest** of the two moments, and it never
-///   moves backwards: a run that asks the upstream with an older moment
-///   asks for less than what another run already saw;
+/// - the confirmed watermark is the **greatest** of the two moments, and
+///   it never moves backwards: a run that asks the upstream with an older
+///   moment asks for less than what another run already saw;
+/// - the checkpoint is the **greatest** of the two observations, and it
+///   never moves backwards either: what any run observed, the state
+///   keeps;
 /// - the cursor is **cleared**: a run that completed read the listing to
 ///   its end, and its pass invalidates any cursor a partial run left
 ///   behind — the next run starts from the beginning, with the greatest
@@ -463,6 +526,7 @@ pub fn the_surviving_state(stored: &MirrorState, mine: &MirrorState) -> MirrorSt
         upstream_id: stored.upstream_id.clone(),
         cursor: None,
         updated_since: the_later_moment(stored.updated_since, mine.updated_since),
+        observed_since: the_later_moment(stored.observed_since, mine.observed_since),
         last_run_at: the_later_moment(stored.last_run_at, mine.last_run_at),
         last_report: if mine.last_run_at >= stored.last_run_at {
             mine.last_report.clone()
@@ -822,6 +886,7 @@ mod tests {
                 status_message: None,
                 published_at: Some(a_moment("2026-01-01T10:30:00Z")),
                 is_latest: true,
+                upstream_updated_at: Some(a_moment("2026-11-01T00:00:00Z")),
                 retrieved_at: a_moment("2026-12-05T10:00:00Z"),
                 document_digest: "sha256:abc".to_string(),
             },
@@ -864,6 +929,7 @@ mod tests {
                 status_message: None,
                 published_at: None,
                 is_latest: true,
+                upstream_updated_at: Some(a_moment("2026-11-02T00:00:00Z")),
                 retrieved_at: a_moment("2026-12-05T10:00:00Z"),
                 document_digest: "sha256:abc".to_string(),
             },
@@ -979,6 +1045,95 @@ mod tests {
         assert_eq!(the_watermark(None, [None].into_iter()), None);
     }
 
+    /// A provenance with the revision that is given: the moment of the
+    /// upstream's last movement, conserved.
+    fn a_provenance(revision: Option<&str>) -> Provenance {
+        Provenance {
+            upstream_id: "official".to_string(),
+            upstream_base: "https://registry.modelcontextprotocol.io/".to_string(),
+            status: UpstreamStatus::Active,
+            status_message: None,
+            published_at: None,
+            is_latest: true,
+            upstream_updated_at: revision.map(a_moment),
+            retrieved_at: a_moment("2026-12-05T10:00:00Z"),
+            document_digest: "sha256:abc".to_string(),
+        }
+    }
+
+    #[test]
+    fn the_revision_of_the_manufacturer_decides_which_reading_is_newer() {
+        // The reading that saw the later movement of the upstream is the
+        // newer one, whichever record was built first on the local clock.
+        assert!(
+            the_newer_revision(
+                &a_provenance(Some("2026-11-02T00:00:00Z")),
+                &a_provenance(Some("2026-11-01T00:00:00Z"))
+            ),
+            "the later movement is the newer revision"
+        );
+        assert!(
+            !the_newer_revision(
+                &a_provenance(Some("2026-11-01T00:00:00Z")),
+                &a_provenance(Some("2026-11-02T00:00:00Z"))
+            ),
+            "the earlier movement is not the newer revision"
+        );
+        assert!(
+            !the_newer_revision(
+                &a_provenance(Some("2026-11-01T00:00:00Z")),
+                &a_provenance(Some("2026-11-01T00:00:00Z"))
+            ),
+            "the same revision is of the same age: neither wins"
+        );
+        assert!(
+            the_newer_revision(
+                &a_provenance(Some("2026-11-01T00:00:00Z")),
+                &a_provenance(None)
+            ),
+            "a reading that carries a revision beats one without it"
+        );
+        assert!(
+            !the_newer_revision(
+                &a_provenance(None),
+                &a_provenance(Some("2026-11-01T00:00:00Z"))
+            ),
+            "a reading without a revision does not beat one with it"
+        );
+        assert!(
+            !the_newer_revision(&a_provenance(None), &a_provenance(None)),
+            "two readings without a revision are of the same age"
+        );
+    }
+
+    #[test]
+    fn an_old_provenance_without_the_upstream_revision_still_loads() {
+        // The provenance a deployment persisted before the mirror
+        // conserved the revision of the manufacturer: no
+        // `upstream_updated_at` there. It loads, and its revision is the
+        // beginning of time.
+        let text = r#"{
+            "upstream_id": "official",
+            "upstream_base": "https://registry.modelcontextprotocol.io/",
+            "status": "active",
+            "status_message": null,
+            "published_at": "2026-01-01T10:30:00Z",
+            "is_latest": true,
+            "retrieved_at": "2026-12-05T10:00:00Z",
+            "document_digest": "sha256:abc"
+        }"#;
+        let provenance: Provenance = serde_json::from_str(text).expect("the old provenance loads");
+        assert_eq!(
+            provenance.upstream_updated_at, None,
+            "the revision of an old provenance is the beginning of time"
+        );
+        assert_eq!(provenance.status, UpstreamStatus::Active);
+        assert_eq!(
+            provenance.published_at,
+            Some(a_moment("2026-01-01T10:30:00Z"))
+        );
+    }
+
     #[test]
     fn the_paths_of_the_mirror_carry_their_name_and_their_version() {
         assert_eq!(
@@ -1025,6 +1180,7 @@ mod state_race_tests {
             upstream_id: "official".to_string(),
             cursor: cursor.map(str::to_string),
             updated_since: watermark.map(a_moment),
+            observed_since: watermark.map(a_moment),
             last_run_at: None,
             last_report: None,
         }
@@ -1067,5 +1223,68 @@ mod state_race_tests {
             Some(a_moment("2026-11-02T00:00:00Z")),
             "a writer that saw no watermark does not erase the one that is there"
         );
+    }
+
+    #[test]
+    fn the_checkpoint_of_the_surviving_state_is_the_greatest_observation() {
+        // The confirmed filter of the runner-up is behind the checkpoint
+        // the stored state observed (a partial run committed what it saw,
+        // and its filter stayed behind): the surviving state keeps the
+        // greatest observation, whichever way the race went.
+        let mut stored = a_state(None, Some("2026-11-02T00:00:00Z"));
+        stored.observed_since = Some(a_moment("2026-11-04T00:00:00Z"));
+        let mine = a_state(None, Some("2026-11-01T00:00:00Z"));
+        let survivor = the_surviving_state(&stored, &mine);
+        assert_eq!(
+            survivor.observed_since,
+            Some(a_moment("2026-11-04T00:00:00Z")),
+            "the checkpoint never moves backwards"
+        );
+        assert_eq!(
+            survivor.updated_since,
+            Some(a_moment("2026-11-02T00:00:00Z")),
+            "the confirmed filter is the greatest of the confirmed ones"
+        );
+    }
+
+    #[test]
+    fn an_old_state_without_the_checkpoint_still_loads() {
+        // The state a deployment persisted before the checkpoint existed:
+        // no `observed_since` in the state, no `observed_watermark` in the
+        // report. It loads, and its checkpoint is the beginning of time.
+        let text = r#"{
+            "upstream_id": "official",
+            "cursor": "acme/weather:2.0.0",
+            "updated_since": "2026-11-02T00:00:00Z",
+            "last_run_at": "2026-11-02T01:00:00Z",
+            "last_report": {
+                "upstream_id": "official",
+                "pages": 2,
+                "records": 3,
+                "created": 3,
+                "unchanged": 0,
+                "retired": 0,
+                "refused": 0,
+                "conflicts": 0,
+                "completed": true,
+                "resumed_from": null,
+                "next_cursor": null,
+                "updated_since": null,
+                "watermark": "2026-11-02T00:00:00Z"
+            }
+        }"#;
+        let state: MirrorState = serde_json::from_str(text).expect("the old state loads");
+        assert_eq!(
+            state.observed_since, None,
+            "the checkpoint of an old state is the beginning of time"
+        );
+        assert_eq!(state.updated_since, Some(a_moment("2026-11-02T00:00:00Z")));
+        assert_eq!(state.cursor.as_deref(), Some("acme/weather:2.0.0"));
+        let report = state.last_report.expect("the old report");
+        assert_eq!(
+            report.observed_watermark, None,
+            "the checkpoint of an old report is the beginning of time"
+        );
+        assert_eq!(report.watermark, Some(a_moment("2026-11-02T00:00:00Z")));
     }
 }
