@@ -1552,14 +1552,12 @@ pub(crate) async fn write_the_stream(
             .await
             .map_err(|error| the_blob_error(&error))?,
     };
-    // The DOUBLE the write-route witness counts (HSP-414, ROJO): this
-    // hasher walks the very bytes the session's own hasher is walking,
-    // for the same identity SHA-256, in the same process. One ordinary
-    // upload worth one hasher, not two.
-    if let Some(ledger) = store.the_write_hash_ledger() {
-        ledger.one_more_hasher();
-    }
-    let mut hasher = Sha256::new();
+    // THE SINGLE OWNER (HSP-414 AC1): the session's own hasher is the
+    // only SHA-256 this upload starts. Every byte this loop hands the
+    // session is hashed exactly once, inside the session, and the
+    // identity is read back from it -- no second walk of the bytes, no
+    // second hasher in this function. `write_content` only ever opens
+    // fresh sessions, so the session's digest covers every byte.
     let mut length: u64 = 0;
     let limit = max_body_size as u64;
 
@@ -1575,17 +1573,18 @@ pub(crate) async fn write_the_stream(
             let _ = session.abort().await;
             return Err(ResolutionError::Quota(refusal));
         }
-        hasher.update(&chunk);
         session
             .append(&chunk)
             .await
             .map_err(|error| the_blob_error(&error))?;
     }
 
-    let found = ContentDigest::sha256(hex_of(&hasher.finalize()));
+    let found = session.the_digest();
     if let Some(declared) = declared
         && declared != found
     {
+        // The mismatch is named BEFORE any publication: the session dies
+        // and no reference to the content is ever visible.
         let _ = session.abort().await;
         return Err(ResolutionError::BadRequest(
             "the content does not match the declared digest",
@@ -2483,18 +2482,22 @@ mod hsp414_write_hash {
     use axum::body::Body;
     use hodei_hub::blob::{BlobStore, FileBlobStore};
 
-    use super::{ContentDigest, write_the_stream};
+    use super::{ContentDigest, ResolutionError, write_the_stream};
     use crate::quota::{QuotaLedger, QuotaLimits};
 
-    #[tokio::test]
-    async fn an_ordinary_upload_starts_more_than_one_hasher_today() {
-        // NOT A DELIVERY (deterministic ROJO, HSP-414): the upload this
-        // test runs walks its bytes through TWO hashers for one identity
-        // -- the write's own and the session's. The ledger is the
-        // double-counting witness; while the single owner is not in,
-        // the count is > 1 and this assertion holds the door open.
+    async fn the_witness_store() -> (tempfile::TempDir, FileBlobStore) {
         let directory = tempfile::TempDir::new().expect("the temporal directory");
         let store = FileBlobStore::new(directory.path()).expect("the store");
+        (directory, store)
+    }
+
+    /// The exact witness (HSP-414 AC1): one ordinary upload -- no
+    /// declared digest -- starts exactly ONE hasher for the identity
+    /// SHA-256, the session's own. The write reads the digest back
+    /// from the session; it never walks the bytes a second time.
+    #[tokio::test]
+    async fn an_ordinary_upload_hashes_exactly_once() {
+        let (_directory, store) = the_witness_store().await;
         let ledger = store
             .the_write_hash_ledger()
             .expect("the file store keeps the write-route ledger");
@@ -2521,10 +2524,122 @@ mod hsp414_write_hash {
         assert_eq!(written.length, bytes.len() as u64);
 
         let started = ledger.the_started() - before;
+        assert_eq!(
+            started, 1,
+            "one ordinary upload, one hasher: the session is the single owner"
+        );
+    }
+
+    /// A declared upload is the same single hasher, and a LIE about the
+    /// digest is named before any publication: the session dies and no
+    /// reference to the content is visible.
+    #[tokio::test]
+    async fn a_declared_lie_publishes_nothing_and_leaves_no_reference() {
+        let (_directory, store) = the_witness_store().await;
+        let ledger = store
+            .the_write_hash_ledger()
+            .expect("the file store keeps the write-route ledger");
+        let before = ledger.the_started();
+
+        let bytes = b"content whose declaration will lie about it".to_vec();
+        let truth = ContentDigest::of_bytes(&bytes);
+        let lie = ContentDigest::of_bytes(b"another content entirely");
+        let quota = QuotaLedger::new(QuotaLimits::default());
+        let verdict = write_the_stream(
+            &store,
+            &quota,
+            "the-witness-account",
+            Body::from(bytes.clone()),
+            Some(lie.clone()),
+            None,
+            1024 * 1024,
+        )
+        .await
+        .expect_err("the lie is named");
         assert!(
-            started > 1,
-            "NOT A DELIVERY: one ordinary upload started {started} hashers \
-             for one identity digest; the second computation is still there"
+            matches!(verdict, ResolutionError::BadRequest(_)),
+            "the declared mismatch is the named refusal: {verdict:?}"
+        );
+        assert!(
+            !store.exists(&truth).await.expect("the store answers"),
+            "the refused content has no visible reference"
+        );
+        assert!(
+            !store.exists(&lie).await.expect("the store answers"),
+            "the lied digest has no visible reference either"
+        );
+
+        let started = ledger.the_started() - before;
+        assert_eq!(started, 1, "the declared upload is the same single hasher");
+    }
+
+    /// A declared upload that tells the truth publishes once, under the
+    /// session's own verdict, and still starts exactly one hasher.
+    #[tokio::test]
+    async fn a_declared_truth_publishes_under_the_single_hasher() {
+        let (_directory, store) = the_witness_store().await;
+        let ledger = store
+            .the_write_hash_ledger()
+            .expect("the file store keeps the write-route ledger");
+        let before = ledger.the_started();
+
+        let bytes = b"content whose declaration is the truth".to_vec();
+        let declared = ContentDigest::of_bytes(&bytes);
+        let quota = QuotaLedger::new(QuotaLimits::default());
+        let written = write_the_stream(
+            &store,
+            &quota,
+            "the-witness-account",
+            Body::from(bytes),
+            Some(declared.clone()),
+            None,
+            1024 * 1024,
+        )
+        .await
+        .expect("the declared upload publishes");
+        assert_eq!(written.digest, declared, "the identity is the declaration");
+        assert!(
+            store.exists(&declared).await.expect("the store answers"),
+            "the published content is there"
+        );
+
+        let started = ledger.the_started() - before;
+        assert_eq!(started, 1, "the declared upload starts one hasher");
+    }
+
+    /// The replacement guard: a write whose content is not what the path
+    /// already holds is refused before any publication.
+    #[tokio::test]
+    async fn a_refused_replacement_publishes_nothing() {
+        let (_directory, store) = the_witness_store().await;
+        let bytes = b"what the path already holds".to_vec();
+        let current = ContentDigest::of_bytes(&bytes);
+        store
+            .put(&bytes)
+            .await
+            .expect("the current content is published");
+
+        let other = b"what the write tries to sneak in".to_vec();
+        let quota = QuotaLedger::new(QuotaLimits::default());
+        let verdict = write_the_stream(
+            &store,
+            &quota,
+            "the-witness-account",
+            Body::from(other.clone()),
+            None,
+            Some(&current),
+            1024 * 1024,
+        )
+        .await
+        .expect_err("the replacement is refused");
+        assert!(
+            matches!(verdict, ResolutionError::Conflict(_)),
+            "the replacement refusal is the named conflict: {verdict:?}"
+        );
+        let sneaked = ContentDigest::of_bytes(&other);
+        assert!(
+            !store.exists(&sneaked).await.expect("the store answers"),
+            "the refused replacement has no visible reference"
         );
     }
 }
