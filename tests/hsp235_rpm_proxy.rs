@@ -2015,6 +2015,61 @@ fn dnf_refusal_holds(output: &std::process::Output, marker: &str) -> Result<(), 
     Ok(())
 }
 
+/// The oracle's own contract, without the lab: the real refusals of dnf5 name
+/// the signature check with the verifier's own vocabulary, while a failure
+/// that only mentions a generic `key` — a keyring the transaction cannot
+/// open, a cache entry, anything else — is NOT a signature refusal and must
+/// not pass as one (HSP-419).
+#[test]
+fn a_refusal_that_only_names_a_generic_key_is_not_a_signature_refusal() {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    /// A finished run (`set -e` did not die) whose stdout is the given text.
+    let finished = |stdout: &str| std::process::Output {
+        status: std::process::ExitStatus::from_raw(0),
+        stdout: stdout.as_bytes().to_vec(),
+        stderr: Vec::new(),
+    };
+
+    // The real refusals of dnf5: the transaction dies at the package's
+    // OpenPGP check and the client names the verifier.
+    let unsigned_refusal = concat!(
+        "Transaction failed: Signature verification failed.\n",
+        "OpenPGP check for package \"hello-hodei-1.0.0-1.x86_64\" ",
+        "(/var/cache/libdnf5/hodei-proxy/packages/hello-hodei-1.0.0-1.x86_64.rpm) ",
+        "from repo \"hodei-proxy\" has failed: The package is not signed.\n",
+        "UNSIGNED_INSTALL_REFUSED\n",
+    );
+    let unauthorized_refusal = concat!(
+        "Transaction failed: Signature verification failed.\n",
+        "OpenPGP check for package \"hello-hodei-1.0.0-1.x86_64\" ",
+        "(/var/cache/libdnf5/hodei-proxy/packages/hello-hodei-1.0.0-1.x86_64.rpm) ",
+        "from repo \"hodei-proxy\" has failed: No corresponding key was found.\n",
+        "UNAUTHORIZED_INSTALL_REFUSED\n",
+    );
+    for (name, refusal) in [
+        ("UNSIGNED", unsigned_refusal),
+        ("UNAUTHORIZED", unauthorized_refusal),
+    ] {
+        assert!(
+            dnf_refusal_holds(&finished(refusal), name).is_ok(),
+            "the oracle rejected the real {name}-package refusal of dnf5:\n{refusal}"
+        );
+    }
+
+    // A failure that only names a generic `key` — here a keyring the
+    // transaction cannot open — is not a signature refusal, and the oracle
+    // must not accept it as one (HSP-419).
+    let generic_key_failure = concat!(
+        "error: cannot open the rpmdb keyring for the transaction: permission denied\n",
+        "UNSIGNED_INSTALL_REFUSED\n",
+    );
+    assert!(
+        dnf_refusal_holds(&finished(generic_key_failure), "UNSIGNED").is_err(),
+        "the oracle accepted a generic-key failure as a signature refusal:\n{generic_key_failure}"
+    );
+}
+
 #[test]
 fn a_real_dnf_client_installs_through_the_direct_proxy_and_again_offline() {
     let Some(rpm) = the_real_rpm() else {
