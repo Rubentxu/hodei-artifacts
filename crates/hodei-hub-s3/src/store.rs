@@ -14,7 +14,7 @@ use bytes::Bytes;
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use hodei_hub::blob::{
     BlobError, BlobReadSession, BlobStore, BlobWriteSession, CommitExpectation, ReadPolicy,
-    ReadRequest, ReadSessionInfo, StagingCleanup,
+    ReadRequest, ReadSessionInfo, StagingCleanup, WriteHashLedger,
 };
 use hodei_hub::reclaim::{
     BlobReclaim, ConditionalBlob, ConditionalOutcome, Reclaimed, StoredBlob, VersionMarker,
@@ -195,6 +195,17 @@ pub struct WriteRouteCounters {
     completes: AtomicU64,
     copies: AtomicU64,
     aborts: AtomicU64,
+    /// The write route's hasher ledger (HSP-414 AC4): the deliberate
+    /// SHA-256 starts of the sessions this store opens, and of the
+    /// staged verifications a cold publication runs. One ordinary
+    /// upload worth exactly ONE start: the session's hasher is the
+    /// single owner of the identity digest (HSP-414 AC1).
+    hash_ledger: WriteHashLedger,
+    /// Gate acquisitions (HSP-414 AC4): every take of the publication
+    /// barrier, committed or collected through it, is counted with the
+    /// time acquiring it cost.
+    gate_waits: AtomicU64,
+    gate_wait_nanos: AtomicU64,
 }
 
 /// One instant of [`WriteRouteCounters`]: the numbers the decision's
@@ -220,6 +231,17 @@ pub struct WriteRouteSnapshot {
     /// `AbortMultipartUpload` calls: the routes that died before or at
     /// the commit, and the reaper's leftovers.
     pub abort_multipart: u64,
+    /// The deliberate SHA-256 starts of the write route (HSP-414 AC4):
+    /// one ordinary upload worth exactly ONE, the session's own.
+    pub hashers_started: u64,
+    /// Barrier acquisitions (HSP-414 AC4): every take of the
+    /// publication barrier, whoever took it.
+    pub gate_lock_waits: u64,
+    /// The total nanoseconds acquiring the barrier cost (HSP-414 AC4):
+    /// the waiting the publications and the collector's passes did, so
+    /// the reduction of the critical section is contrasted without a
+    /// bench.
+    pub gate_lock_wait_nanos: u64,
 }
 
 impl WriteRouteSnapshot {
@@ -285,6 +307,13 @@ impl WriteRouteCounters {
         self.aborts.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// One barrier acquisition more, with the time taking it cost.
+    fn the_gate_waited(&self, waited: std::time::Duration) {
+        self.gate_waits.fetch_add(1, Ordering::Relaxed);
+        self.gate_wait_nanos
+            .fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+    }
+
     /// The instant of the counters.
     pub fn the_snapshot(&self) -> WriteRouteSnapshot {
         let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
@@ -296,6 +325,9 @@ impl WriteRouteCounters {
             complete_multipart: of(&self.completes),
             copy_object: of(&self.copies),
             abort_multipart: of(&self.aborts),
+            hashers_started: self.hash_ledger.the_started(),
+            gate_lock_waits: of(&self.gate_waits),
+            gate_lock_wait_nanos: of(&self.gate_wait_nanos),
         }
     }
 }
@@ -1064,6 +1096,9 @@ impl BlobStore for S3BlobStore {
             },
             None => None,
         };
+        // The session's hasher is the single owner of this upload's
+        // identity digest (HSP-414 AC1): its start is counted, once.
+        self.counters.hash_ledger.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
@@ -1137,6 +1172,9 @@ impl BlobStore for S3BlobStore {
         // PUT and never creates a multipart at all. The create carries
         // the digest stamp, because the complete publishes in place and
         // there is no later copy to stamp the object.
+        // The session's hasher is the single owner of this upload's
+        // identity digest (HSP-414 AC1): its start is counted, once.
+        self.counters.hash_ledger.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
@@ -1318,6 +1356,10 @@ impl BlobStore for S3BlobStore {
             },
             None => None,
         };
+        // The resumed session's PARTIAL hasher is a deliberate start too
+        // (HSP-414 AC4): counted, and the commit will not trust it for
+        // identity -- the cold publication verifies by stream.
+        self.counters.hash_ledger.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
@@ -1588,6 +1630,10 @@ impl BlobStore for S3BlobStore {
 
     fn conditional(&self) -> Option<&dyn hodei_hub::reclaim::ConditionalBlob> {
         Some(self)
+    }
+
+    fn the_write_hash_ledger(&self) -> Option<&WriteHashLedger> {
+        Some(&self.counters.hash_ledger)
     }
 }
 
@@ -2333,6 +2379,9 @@ impl S3BlobWriteSession {
                     "the object store served no content-length",
                 )
             })?;
+        // The cold publication's verification hasher is a deliberate
+        // start (HSP-414 AC4): counted, never hidden.
+        self.counters.hash_ledger.one_more_hasher();
         let mut hasher = Sha256::new();
         let mut streamed = 0u64;
         let mut body = staged.body;
@@ -2408,6 +2457,13 @@ impl S3BlobWriteSession {
     /// that the condition resolves, and the loser checks the winner with
     /// the same honest criterion as the `put` path.
     async fn publish(&self, target: &str, digest: &ContentDigest) -> Result<(), BlobError> {
+        // PHASE ONE, OFF THE BARRIER (HSP-414 AC2): the complete and the
+        // cold verification live on the STAGING key, which the collector
+        // never lists -- the fence only concerns the CAS key. An
+        // independent publication's complete, a concurrent cold
+        // verification, or a GC pass no longer wait behind THIS
+        // session's copy: the whole network phase of the staging route
+        // is no longer one global serialization.
         let upload_id = self.upload_id.clone().ok_or_else(|| {
             S3BlobStore::unavailable(
                 "complete the upload",
@@ -2440,7 +2496,8 @@ impl S3BlobWriteSession {
         // chunk, the digest is computed incrementally inside that pass and
         // the length is settled against the content-length the store
         // declared. The process never holds the staged object whole.
-        // What does not add up is not published.
+        // What does not add up is not published. The pass reads the
+        // staging key: still off the barrier.
         if !self.covers_all
             && let Err(error) = self.verify_the_staged_by_stream(digest).await
         {
@@ -2461,13 +2518,20 @@ impl S3BlobWriteSession {
             }
             return Err(error);
         }
-        // What travels conditioned is what the declaration accredits:
-        // the destination condition of the simple copy and the complete
+        // PHASE TWO, UNDER THE BARRIER (HSP-414 AC2): what travels
+        // conditioned is what the declaration accredits -- the
+        // destination condition of the simple copy and the complete
         // condition of the multipart copy. Unaccredited, the write is
         // unconditional and the destination is **verified** afterwards
         // by the same settle criterion -- the publication is correct
         // without accrediting create-if-absent, and a backend that
         // accepts and ignores a condition finds nothing to ignore.
+        //
+        // The copy AND its settle are the CAS key's mutations -- write,
+        // renew, or repair -- and that is exactly what the collector's
+        // look-and-delete has to be atomic against. The barrier covers
+        // no more than that, and the passage is counted with its wait
+        // (HSP-414 AC4).
         enum Publication {
             /// The write went in. `destination` says whether a
             /// condition the declaration accredits proved the
@@ -2478,6 +2542,10 @@ impl S3BlobWriteSession {
             /// someone published first.
             Refused,
         }
+        let gate = Arc::clone(&self.gate);
+        let wait_started = std::time::Instant::now();
+        let barrier = gate.lock().await;
+        self.counters.the_gate_waited(wait_started.elapsed());
         let conditional_copy = self
             .capabilities
             .accredits(S3Operation::ConditionalCopyDestination);
@@ -2539,8 +2607,7 @@ impl S3BlobWriteSession {
             // the store, under the already completed staging key), so
             // the staging is only dropped AFTER this settles: the
             // repair copies from it. The store view is cheap (the
-            // client is an Arc) and shares the barrier: the caller
-            // holds the gate since the commit.
+            // client is an Arc) and shares the barrier.
             Ok(Publication::Done { destination: false }) | Ok(Publication::Refused) => {
                 let store = self.the_store_view();
                 let repair = self.copy_unconditioned(target, digest);
@@ -2548,6 +2615,10 @@ impl S3BlobWriteSession {
             }
             Err(error) => Err(error),
         };
+        drop(barrier);
+        // PHASE THREE, OFF THE BARRIER: the staging dies. The settle
+        // already copied from it if a repair had to, and the staging
+        // key is the collector's blind spot either way.
         let staging_cleanup = self
             .client
             .delete_object()
@@ -2572,9 +2643,18 @@ impl S3BlobWriteSession {
     /// object's check reads them instead of repairing blind. What does
     /// not add up is repaired, never presented as a dedupe; the healthy
     /// object of another publisher is reported and not touched.
+    ///
+    /// THE BARRIER (HSP-414 AC2): the PUT and its settle ARE the CAS
+    /// key's mutations -- write, renew, or repair --, so the phase takes
+    /// the publication barrier for exactly that, and its passage is
+    /// counted with its wait (HSP-414 AC4).
     async fn publish_small(&self, digest: &ContentDigest, bytes: &[u8]) -> Result<(), BlobError> {
+        let gate = Arc::clone(&self.gate);
+        let wait_started = std::time::Instant::now();
+        let barrier = gate.lock().await;
+        self.counters.the_gate_waited(wait_started.elapsed());
         let store = self.the_store_view();
-        match store.conditional_put(digest, bytes, true).await {
+        let outcome = match store.conditional_put(digest, bytes, true).await {
             Ok(()) => Ok(()),
             Err(ref error) if is_precondition_failed(error) => {
                 let owned = bytes.to_vec();
@@ -2593,7 +2673,9 @@ impl S3BlobWriteSession {
                     .await
             }
             Err(error) => Err(S3BlobStore::unavailable("store the content", error)),
-        }
+        };
+        drop(barrier);
+        outcome
     }
 
     /// The DIRECT route's publication (HSP-412 AC2): the multipart was
@@ -2657,6 +2739,21 @@ impl S3BlobWriteSession {
                 found,
             });
         }
+        // THE BARRIER (HSP-414 AC2), taken after the local
+        // preconditions and held through the resolution: the conditioned
+        // complete IS the CAS key's write -- the one mutation the
+        // collector's look-and-delete has to be atomic against -- and
+        // the loser's verdict settles what that write raced with. The
+        // passage is counted with its wait (HSP-414 AC4). The barrier is
+        // a local guard: whatever way this function leaves, the
+        // publication is over before the collector can act.
+        let gate = Arc::clone(&self.gate);
+        let wait_started = std::time::Instant::now();
+        // The guard rides to the end of the resolution: named with the
+        // underscore because its VALUE is never read -- its existence is
+        // the fence.
+        let _barrier = gate.lock().await;
+        self.counters.the_gate_waited(wait_started.elapsed());
         // ONE conditioned complete: the publication or the race. The
         // loser resolves the refusal by verifying the winner -- never by
         // writing over it blind.
@@ -2799,6 +2896,7 @@ impl S3BlobWriteSession {
                 served_length.unwrap_or_default(),
             ));
         }
+        self.counters.hash_ledger.one_more_hasher();
         let mut hasher = Sha256::new();
         let mut streamed = 0u64;
         let mut body = got.body;
@@ -3133,17 +3231,23 @@ impl BlobWriteSession for S3BlobWriteSession {
             });
         }
 
-        // From here until publication, the collector cannot delete
-        // anything. The gate travels by its Arc so the publication can
-        // still borrow the session mutably (the direct loser mutates its
-        // own upload state).
-        let gate = Arc::clone(&self.gate);
-        let barrier = gate.lock().await;
+        // THE BARRIER IS EACH ROUTE'S OWN (HSP-414 AC2): the fence the
+        // collector needs is "the CAS key's mutations are atomic against
+        // the collector's look-and-delete", and that is exactly what each
+        // publication phase takes the barrier for -- the small PUT, the
+        // direct complete, the staging copy and its settle. Everything
+        // that is NOT a CAS-key mutation -- the staging complete, the
+        // cold verification by stream, the staging's own cleanups -- runs
+        // OFF the barrier, so an independent publication no longer waits
+        // behind this one's whole network phase. The gate travels by its
+        // Arc so the publication can still borrow the session mutably
+        // (the direct loser mutates its own upload state).
         let target = blob_key(&declared);
         let outcome = if small_route {
             // The small route: one conditional PUT, the bytes in process.
             // A journaled session had materialized its upload for the
-            // durable handle; with zero parts it dies here, best effort.
+            // durable handle; with zero parts it dies here, best effort --
+            // off the barrier, staging-key business.
             let bytes = std::mem::take(&mut self.buffer);
             let outcome = self.publish_small(&declared, &bytes).await;
             self.drop_the_upload().await;
@@ -3153,7 +3257,6 @@ impl BlobWriteSession for S3BlobWriteSession {
         } else {
             self.publish(&target, &declared).await
         };
-        drop(barrier);
         self.open = false;
         // The session's life ends at the commit: the sessions-class slot
         // returns (HSP-403).
@@ -3406,7 +3509,11 @@ impl BlobReclaim for S3BlobStore {
             ));
         }
         let key = self.the_key_of(digest);
+        // The collector's own passage through the barrier is counted
+        // with its wait (HSP-414 AC4).
+        let wait_started = std::time::Instant::now();
         let _barrier = self.gate.lock().await;
+        self.counters.the_gate_waited(wait_started.elapsed());
         let head = match self
             .client
             .head_object()
@@ -3711,13 +3818,24 @@ mod hsp412_write_strategy_tests {
             0,
             "todo lo escrito esta en el buffer: nada es durable"
         );
-        // And the snapshot of a store whose sessions never flew: zeros,
-        // the route witness starts honest.
+        // And the snapshot of a store whose sessions never flew: the
+        // OBJECT-STORE operations are zeros -- the route witness starts
+        // honest --, and the hasher ledger (HSP-414 AC4) counts exactly
+        // the session's own hasher, the single owner (HSP-414 AC1).
+        // Nobody crossed the publication barrier: nothing was published.
         let snapshot = store.the_write_route_snapshot();
         assert_eq!(
-            snapshot,
-            WriteRouteSnapshot::default(),
+            snapshot.the_total_operations(),
+            0,
             "una tienda sin publicaciones no gasto ninguna operacion"
+        );
+        assert_eq!(
+            snapshot.hashers_started, 1,
+            "una sesion abierta, un hasher empezado: el unico propietario"
+        );
+        assert_eq!(
+            snapshot.gate_lock_waits, 0,
+            "nadie cruzo la barrera sin publicar"
         );
     }
 
@@ -3768,11 +3886,13 @@ mod hsp412_write_strategy_tests {
 
         // The offline witness: the refusal cost zero operations -- the
         // guard fires before anything flies, so nothing was published
-        // anywhere.
-        assert_eq!(
-            store.the_write_route_snapshot(),
-            WriteRouteSnapshot::default(),
-        );
+        // anywhere. The extended witness (HSP-414 AC4) agrees: the
+        // session's own hasher is the ledger's only count, and the
+        // refusal never reached the publication barrier.
+        let snapshot = store.the_write_route_snapshot();
+        assert_eq!(snapshot.the_total_operations(), 0);
+        assert_eq!(snapshot.hashers_started, 1);
+        assert_eq!(snapshot.gate_lock_waits, 0);
     }
 
     /// The route's limits report names the memory bounds the decision

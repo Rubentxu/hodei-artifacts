@@ -857,6 +857,12 @@ pipeline {
                         // (HSP116_S3_CONTAINER / HSP139_S3_CONTAINER nombran
                         // los contenedores de esta suite en su run).
                         "--test hsp412_write_strategy",
+                        // HSP-414: la ruta de escritura con unico propietario
+                        // del hash y barrera reducida a la mutacion de la
+                        // clave CAS, contra los bancos de esta etapa con su
+                        // lane propia (HSP116_S3_CONTAINER / HSP139_S3_CONTAINER
+                        // nombran los contenedores de esta suite en su run).
+                        "--test hsp414_write_route",
                         // El recorrido del perfil de grafo (HSP-237, HSP-292):
                         // con HSP237_PROFILE_E2E=1 levanta con podman un
                         // Dgraph real y un S3, arranca el binario en perfil

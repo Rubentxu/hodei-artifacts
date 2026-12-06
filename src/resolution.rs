@@ -1505,10 +1505,32 @@ pub(crate) async fn write_content(
     refuse_replacement: Option<&ContentDigest>,
 ) -> Result<WrittenContent, ResolutionError> {
     let store = the_content_store(state)?;
-    let mut ticket = state
-        .quota
-        .begin(account, None)
-        .map_err(ResolutionError::Quota)?;
+    write_the_stream(
+        store.as_ref(),
+        &state.quota,
+        account,
+        body,
+        declared,
+        refuse_replacement,
+        state.max_body_size,
+    )
+    .await
+}
+
+/// The write itself, store against store: the piece [`write_content`]
+/// runs for every upload, with the store and the quota ledger it was
+/// wired with. It is the seam the write-route witnesses read offline
+/// (HSP-414 AC4): a store, a quota ledger, and the body -- no AppState.
+pub(crate) async fn write_the_stream(
+    store: &dyn BlobStore,
+    quota: &crate::quota::QuotaLedger,
+    account: &str,
+    body: Body,
+    declared: Option<ContentDigest>,
+    refuse_replacement: Option<&ContentDigest>,
+    max_body_size: usize,
+) -> Result<WrittenContent, ResolutionError> {
+    let mut ticket = quota.begin(account, None).map_err(ResolutionError::Quota)?;
     // The write strategy's strongest precondition travels here (HSP-412):
     // a DECLARED digest is known before any byte moves, so the store may
     // open its upload straight on the CAS key -- the direct multipart
@@ -1526,9 +1548,14 @@ pub(crate) async fn write_content(
             .await
             .map_err(|error| the_blob_error(&error))?,
     };
-    let mut hasher = Sha256::new();
+    // THE SINGLE OWNER (HSP-414 AC1): the session's own hasher is the
+    // only SHA-256 this upload starts. Every byte this loop hands the
+    // session is hashed exactly once, inside the session, and the
+    // identity is read back from it -- no second walk of the bytes, no
+    // second hasher in this function. `write_content` only ever opens
+    // fresh sessions, so the session's digest covers every byte.
     let mut length: u64 = 0;
-    let limit = state.max_body_size as u64;
+    let limit = max_body_size as u64;
 
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
@@ -1542,17 +1569,18 @@ pub(crate) async fn write_content(
             let _ = session.abort().await;
             return Err(ResolutionError::Quota(refusal));
         }
-        hasher.update(&chunk);
         session
             .append(&chunk)
             .await
             .map_err(|error| the_blob_error(&error))?;
     }
 
-    let found = ContentDigest::sha256(hex_of(&hasher.finalize()));
+    let found = session.the_digest();
     if let Some(declared) = declared
         && declared != found
     {
+        // The mismatch is named BEFORE any publication: the session dies
+        // and no reference to the content is ever visible.
         let _ = session.abort().await;
         return Err(ResolutionError::BadRequest(
             "the content does not match the declared digest",
@@ -2438,5 +2466,176 @@ mod tests {
             let served = to_bytes(body, usize::MAX).await.expect("the body");
             assert_eq!(&served[..], &the_small_content()[..]);
         }
+    }
+}
+
+/// The write-route witness of HSP-414: what the process spends in
+/// SHA-256 starts for ONE ordinary upload, counted on the store's own
+/// ledger. Offline and deterministic: a real file store, the very
+/// write every handler publishes with, no AppState.
+#[cfg(test)]
+mod hsp414_write_hash {
+    use axum::body::Body;
+    use hodei_hub::blob::{BlobStore, FileBlobStore};
+
+    use super::{ContentDigest, ResolutionError, write_the_stream};
+    use crate::quota::{QuotaLedger, QuotaLimits};
+
+    async fn the_witness_store() -> (tempfile::TempDir, FileBlobStore) {
+        let directory = tempfile::TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        (directory, store)
+    }
+
+    /// The exact witness (HSP-414 AC1): one ordinary upload -- no
+    /// declared digest -- starts exactly ONE hasher for the identity
+    /// SHA-256, the session's own. The write reads the digest back
+    /// from the session; it never walks the bytes a second time.
+    #[tokio::test]
+    async fn an_ordinary_upload_hashes_exactly_once() {
+        let (_directory, store) = the_witness_store().await;
+        let ledger = store
+            .the_write_hash_ledger()
+            .expect("the file store keeps the write-route ledger");
+        let before = ledger.the_started();
+
+        let bytes = b"the ordinary upload the witness counts".to_vec();
+        let quota = QuotaLedger::new(QuotaLimits::default());
+        let written = write_the_stream(
+            &store,
+            &quota,
+            "the-witness-account",
+            Body::from(bytes.clone()),
+            None,
+            None,
+            1024 * 1024,
+        )
+        .await
+        .expect("the ordinary upload publishes");
+        assert_eq!(
+            written.digest,
+            ContentDigest::of_bytes(&bytes),
+            "the upload publishes the right identity"
+        );
+        assert_eq!(written.length, bytes.len() as u64);
+
+        let started = ledger.the_started() - before;
+        assert_eq!(
+            started, 1,
+            "one ordinary upload, one hasher: the session is the single owner"
+        );
+    }
+
+    /// A declared upload is the same single hasher, and a LIE about the
+    /// digest is named before any publication: the session dies and no
+    /// reference to the content is visible.
+    #[tokio::test]
+    async fn a_declared_lie_publishes_nothing_and_leaves_no_reference() {
+        let (_directory, store) = the_witness_store().await;
+        let ledger = store
+            .the_write_hash_ledger()
+            .expect("the file store keeps the write-route ledger");
+        let before = ledger.the_started();
+
+        let bytes = b"content whose declaration will lie about it".to_vec();
+        let truth = ContentDigest::of_bytes(&bytes);
+        let lie = ContentDigest::of_bytes(b"another content entirely");
+        let quota = QuotaLedger::new(QuotaLimits::default());
+        let verdict = write_the_stream(
+            &store,
+            &quota,
+            "the-witness-account",
+            Body::from(bytes.clone()),
+            Some(lie.clone()),
+            None,
+            1024 * 1024,
+        )
+        .await
+        .expect_err("the lie is named");
+        assert!(
+            matches!(verdict, ResolutionError::BadRequest(_)),
+            "the declared mismatch is the named refusal: {verdict:?}"
+        );
+        assert!(
+            !store.exists(&truth).await.expect("the store answers"),
+            "the refused content has no visible reference"
+        );
+        assert!(
+            !store.exists(&lie).await.expect("the store answers"),
+            "the lied digest has no visible reference either"
+        );
+
+        let started = ledger.the_started() - before;
+        assert_eq!(started, 1, "the declared upload is the same single hasher");
+    }
+
+    /// A declared upload that tells the truth publishes once, under the
+    /// session's own verdict, and still starts exactly one hasher.
+    #[tokio::test]
+    async fn a_declared_truth_publishes_under_the_single_hasher() {
+        let (_directory, store) = the_witness_store().await;
+        let ledger = store
+            .the_write_hash_ledger()
+            .expect("the file store keeps the write-route ledger");
+        let before = ledger.the_started();
+
+        let bytes = b"content whose declaration is the truth".to_vec();
+        let declared = ContentDigest::of_bytes(&bytes);
+        let quota = QuotaLedger::new(QuotaLimits::default());
+        let written = write_the_stream(
+            &store,
+            &quota,
+            "the-witness-account",
+            Body::from(bytes),
+            Some(declared.clone()),
+            None,
+            1024 * 1024,
+        )
+        .await
+        .expect("the declared upload publishes");
+        assert_eq!(written.digest, declared, "the identity is the declaration");
+        assert!(
+            store.exists(&declared).await.expect("the store answers"),
+            "the published content is there"
+        );
+
+        let started = ledger.the_started() - before;
+        assert_eq!(started, 1, "the declared upload starts one hasher");
+    }
+
+    /// The replacement guard: a write whose content is not what the path
+    /// already holds is refused before any publication.
+    #[tokio::test]
+    async fn a_refused_replacement_publishes_nothing() {
+        let (_directory, store) = the_witness_store().await;
+        let bytes = b"what the path already holds".to_vec();
+        let current = ContentDigest::of_bytes(&bytes);
+        store
+            .put(&bytes)
+            .await
+            .expect("the current content is published");
+
+        let other = b"what the write tries to sneak in".to_vec();
+        let quota = QuotaLedger::new(QuotaLimits::default());
+        let verdict = write_the_stream(
+            &store,
+            &quota,
+            "the-witness-account",
+            Body::from(other.clone()),
+            None,
+            Some(&current),
+            1024 * 1024,
+        )
+        .await
+        .expect_err("the replacement is refused");
+        assert!(
+            matches!(verdict, ResolutionError::Conflict(_)),
+            "the replacement refusal is the named conflict: {verdict:?}"
+        );
+        let sneaked = ContentDigest::of_bytes(&other);
+        assert!(
+            !store.exists(&sneaked).await.expect("the store answers"),
+            "the refused replacement has no visible reference"
+        );
     }
 }
