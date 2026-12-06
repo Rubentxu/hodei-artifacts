@@ -216,6 +216,10 @@ pipeline {
                                     // del objeto actual antes del primer byte, y el dialecto
                                     // Range/ETag y el singleflight de validacion intactos.
                                     "--test hsp411_apm_hf_verified_read",
+                                    // HSP-413: el mantenimiento mueve contenido y no lo retiene
+                                    // (LST-08B): reparacion y migracion sobre stores con contador,
+                                    // en proceso sobre contenido de varios MiB, sin contenedores.
+                                    "--test hsp413_maintenance_bounded_transfer",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",
