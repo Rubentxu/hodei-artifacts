@@ -14,7 +14,7 @@ use bytes::Bytes;
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use hodei_hub::blob::{
     BlobError, BlobReadSession, BlobStore, BlobWriteSession, CommitExpectation, ReadPolicy,
-    ReadRequest, ReadSessionInfo, StagingCleanup,
+    ReadRequest, ReadSessionInfo, StagingCleanup, WriteHashLedger,
 };
 use hodei_hub::reclaim::{
     BlobReclaim, ConditionalBlob, ConditionalOutcome, Reclaimed, StoredBlob, VersionMarker,
@@ -195,6 +195,17 @@ pub struct WriteRouteCounters {
     completes: AtomicU64,
     copies: AtomicU64,
     aborts: AtomicU64,
+    /// The write route's hasher ledger (HSP-414 AC4): the deliberate
+    /// SHA-256 starts of the sessions this store opens, and of the
+    /// staged verifications a cold publication runs. One ordinary
+    /// upload worth exactly ONE start: the session's hasher is the
+    /// single owner of the identity digest (HSP-414 AC1).
+    hash_ledger: WriteHashLedger,
+    /// Gate acquisitions (HSP-414 AC4): every take of the publication
+    /// barrier, committed or collected through it, is counted with the
+    /// time acquiring it cost.
+    gate_waits: AtomicU64,
+    gate_wait_nanos: AtomicU64,
 }
 
 /// One instant of [`WriteRouteCounters`]: the numbers the decision's
@@ -220,6 +231,17 @@ pub struct WriteRouteSnapshot {
     /// `AbortMultipartUpload` calls: the routes that died before or at
     /// the commit, and the reaper's leftovers.
     pub abort_multipart: u64,
+    /// The deliberate SHA-256 starts of the write route (HSP-414 AC4):
+    /// one ordinary upload worth exactly ONE, the session's own.
+    pub hashers_started: u64,
+    /// Barrier acquisitions (HSP-414 AC4): every take of the
+    /// publication barrier, whoever took it.
+    pub gate_lock_waits: u64,
+    /// The total nanoseconds acquiring the barrier cost (HSP-414 AC4):
+    /// the waiting the publications and the collector's passes did, so
+    /// the reduction of the critical section is contrasted without a
+    /// bench.
+    pub gate_lock_wait_nanos: u64,
 }
 
 impl WriteRouteSnapshot {
@@ -285,6 +307,13 @@ impl WriteRouteCounters {
         self.aborts.fetch_add(1, Ordering::Relaxed);
     }
 
+    /// One barrier acquisition more, with the time taking it cost.
+    fn the_gate_waited(&self, waited: std::time::Duration) {
+        self.gate_waits.fetch_add(1, Ordering::Relaxed);
+        self.gate_wait_nanos
+            .fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
+    }
+
     /// The instant of the counters.
     pub fn the_snapshot(&self) -> WriteRouteSnapshot {
         let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
@@ -296,6 +325,9 @@ impl WriteRouteCounters {
             complete_multipart: of(&self.completes),
             copy_object: of(&self.copies),
             abort_multipart: of(&self.aborts),
+            hashers_started: self.hash_ledger.the_started(),
+            gate_lock_waits: of(&self.gate_waits),
+            gate_lock_wait_nanos: of(&self.gate_wait_nanos),
         }
     }
 }
@@ -1064,6 +1096,9 @@ impl BlobStore for S3BlobStore {
             },
             None => None,
         };
+        // The session's hasher is the single owner of this upload's
+        // identity digest (HSP-414 AC1): its start is counted, once.
+        self.counters.hash_ledger.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
@@ -1137,6 +1172,9 @@ impl BlobStore for S3BlobStore {
         // PUT and never creates a multipart at all. The create carries
         // the digest stamp, because the complete publishes in place and
         // there is no later copy to stamp the object.
+        // The session's hasher is the single owner of this upload's
+        // identity digest (HSP-414 AC1): its start is counted, once.
+        self.counters.hash_ledger.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
@@ -1318,6 +1356,10 @@ impl BlobStore for S3BlobStore {
             },
             None => None,
         };
+        // The resumed session's PARTIAL hasher is a deliberate start too
+        // (HSP-414 AC4): counted, and the commit will not trust it for
+        // identity -- the cold publication verifies by stream.
+        self.counters.hash_ledger.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
@@ -1588,6 +1630,10 @@ impl BlobStore for S3BlobStore {
 
     fn conditional(&self) -> Option<&dyn hodei_hub::reclaim::ConditionalBlob> {
         Some(self)
+    }
+
+    fn the_write_hash_ledger(&self) -> Option<&WriteHashLedger> {
+        Some(&self.counters.hash_ledger)
     }
 }
 
@@ -2333,6 +2379,9 @@ impl S3BlobWriteSession {
                     "the object store served no content-length",
                 )
             })?;
+        // The cold publication's verification hasher is a deliberate
+        // start (HSP-414 AC4): counted, never hidden.
+        self.counters.hash_ledger.one_more_hasher();
         let mut hasher = Sha256::new();
         let mut streamed = 0u64;
         let mut body = staged.body;
@@ -2799,6 +2848,7 @@ impl S3BlobWriteSession {
                 served_length.unwrap_or_default(),
             ));
         }
+        self.counters.hash_ledger.one_more_hasher();
         let mut hasher = Sha256::new();
         let mut streamed = 0u64;
         let mut body = got.body;
@@ -3138,7 +3188,12 @@ impl BlobWriteSession for S3BlobWriteSession {
         // still borrow the session mutably (the direct loser mutates its
         // own upload state).
         let gate = Arc::clone(&self.gate);
+        // The publication's own passage through the barrier is counted
+        // with its wait (HSP-414 AC4): the reduction of the critical
+        // section is contrasted, never asserted.
+        let wait_started = std::time::Instant::now();
         let barrier = gate.lock().await;
+        self.counters.the_gate_waited(wait_started.elapsed());
         let target = blob_key(&declared);
         let outcome = if small_route {
             // The small route: one conditional PUT, the bytes in process.
@@ -3406,7 +3461,11 @@ impl BlobReclaim for S3BlobStore {
             ));
         }
         let key = self.the_key_of(digest);
+        // The collector's own passage through the barrier is counted
+        // with its wait (HSP-414 AC4).
+        let wait_started = std::time::Instant::now();
         let _barrier = self.gate.lock().await;
+        self.counters.the_gate_waited(wait_started.elapsed());
         let head = match self
             .client
             .head_object()

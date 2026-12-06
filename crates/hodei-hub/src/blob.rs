@@ -389,6 +389,34 @@ pub trait BlobWriteSession: Send {
     }
 }
 
+/// The write route's hasher ledger (HSP-414 AC4): how many SHA-256
+/// instances the process **started** to settle content identity on a
+/// store's streaming write route -- the session's own hasher at
+/// `begin`/`begin_declared`/`resume`, and the staged verifications a
+/// cold publication runs. One ordinary upload worth exactly ONE start
+/// (HSP-414 AC1): the session's hasher is the single owner of the
+/// identity digest. Deliberate `Sha256::new()` sites count; a
+/// `finalize` over a clone of an existing hasher is a snapshot, not a
+/// new computation, and does not count. `put` and the read routes are
+/// other routes and keep their own accounts.
+#[derive(Debug, Default)]
+pub struct WriteHashLedger {
+    started: std::sync::atomic::AtomicU64,
+}
+
+impl WriteHashLedger {
+    /// One hasher more was started on the write route.
+    pub fn one_more_hasher(&self) {
+        self.started
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The hashers started so far.
+    pub fn the_started(&self) -> u64 {
+        self.started.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// The content store.
 #[async_trait::async_trait]
 pub trait BlobStore: Send + Sync {
@@ -570,6 +598,13 @@ pub trait BlobStore: Send + Sync {
     fn conditional(&self) -> Option<&dyn crate::reclaim::ConditionalBlob> {
         None
     }
+
+    /// The write route's hasher ledger, when the store keeps one
+    /// (HSP-414 AC4). `None` says the store does not count: no witness,
+    /// no claim.
+    fn the_write_hash_ledger(&self) -> Option<&WriteHashLedger> {
+        None
+    }
 }
 
 /// The content store in a directory.
@@ -589,6 +624,9 @@ pub struct FileBlobStore {
     /// The commits that publish or reuse a blob, and the collector's
     /// delete, go through here: neither sees the other's work half done.
     gate: Arc<tokio::sync::Mutex<()>>,
+    /// The write route's hasher ledger (HSP-414 AC4), shared with every
+    /// session the store opens.
+    hash_ledger: Arc<WriteHashLedger>,
 }
 
 impl FileBlobStore {
@@ -602,6 +640,7 @@ impl FileBlobStore {
         Ok(Self {
             root,
             gate: Arc::new(tokio::sync::Mutex::new(())),
+            hash_ledger: Arc::new(WriteHashLedger::default()),
         })
     }
 
@@ -786,6 +825,9 @@ pub struct FileBlobWriteSession {
     /// local digest is partial, and the commit checks the complete
     /// content before publishing.
     covers_all: bool,
+    /// The write route's hasher ledger (HSP-414 AC4) this session reports
+    /// its deliberate hasher starts to.
+    hash_ledger: Arc<WriteHashLedger>,
 }
 
 impl FileBlobWriteSession {
@@ -818,6 +860,7 @@ impl FileBlobWriteSession {
         gate: Arc<tokio::sync::Mutex<()>>,
         staging_path: PathBuf,
         declared: u64,
+        hash_ledger: Arc<WriteHashLedger>,
     ) -> Result<Self, BlobError> {
         let file = std::fs::OpenOptions::new()
             .append(true)
@@ -859,6 +902,10 @@ impl FileBlobWriteSession {
         // staging, which is the same honest verification, only once,
         // on publishing.
         let file = tokio::fs::File::from_std(file);
+        // The resumed session's PARTIAL hasher is a deliberate start too:
+        // it is counted, and the commit will not trust it for identity
+        // (the cold verification by stream is the honest check).
+        hash_ledger.one_more_hasher();
         Ok(Self {
             root,
             gate,
@@ -869,6 +916,7 @@ impl FileBlobWriteSession {
             open: true,
             durable: true,
             covers_all: false,
+            hash_ledger,
         })
     }
 
@@ -1102,6 +1150,9 @@ impl BlobWriteSession for FileBlobWriteSession {
         let found = if self.covers_all {
             ContentDigest::sha256(hex_of(&self.hasher.finalize_reset()))
         } else {
+            // The cold publication's verification hasher is a deliberate
+            // start (HSP-414 AC4): counted, never hidden.
+            self.hash_ledger.one_more_hasher();
             let (digest, streamed) = verify_the_staging_by_stream(&self.staging_path).await?;
             if streamed != self.written {
                 self.discard();
@@ -1304,6 +1355,10 @@ impl BlobStore for FileBlobStore {
         Some(self)
     }
 
+    fn the_write_hash_ledger(&self) -> Option<&WriteHashLedger> {
+        Some(self.hash_ledger.as_ref())
+    }
+
     async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
         match tokio::fs::metadata(self.the_path_of(digest)).await {
             Ok(_) => Ok(true),
@@ -1336,6 +1391,9 @@ impl BlobStore for FileBlobStore {
             .try_lock()
             .map_err(|error| BlobError::Unavailable(error.to_string()))?;
         let file = tokio::fs::File::from_std(std_file);
+        // The session's hasher is the single owner of this upload's
+        // identity digest (HSP-414 AC1): its start is counted, once.
+        self.hash_ledger.one_more_hasher();
         Ok(Box::new(FileBlobWriteSession {
             root: self.root.clone(),
             gate: Arc::clone(&self.gate),
@@ -1346,6 +1404,7 @@ impl BlobStore for FileBlobStore {
             open: true,
             durable: false,
             covers_all: true,
+            hash_ledger: Arc::clone(&self.hash_ledger),
         }))
     }
 
@@ -1383,6 +1442,7 @@ impl BlobStore for FileBlobStore {
             Arc::clone(&self.gate),
             canonical,
             written,
+            Arc::clone(&self.hash_ledger),
         )?;
         Ok(Box::new(session))
     }
@@ -1533,6 +1593,9 @@ impl BlobStore for FileBlobStore {
 #[derive(Debug, Clone, Default)]
 pub struct InMemoryBlobStore {
     blobs: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+    /// The write route's hasher ledger (HSP-414 AC4), shared with every
+    /// session the store opens.
+    hash_ledger: Arc<WriteHashLedger>,
 }
 
 impl InMemoryBlobStore {
@@ -1729,6 +1792,10 @@ impl BlobStore for InMemoryBlobStore {
         Ok(digest)
     }
 
+    fn the_write_hash_ledger(&self) -> Option<&WriteHashLedger> {
+        Some(self.hash_ledger.as_ref())
+    }
+
     async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
         let blobs = self.blobs.lock().expect("el almacén no está envenenado");
         let bytes = blobs
@@ -1751,6 +1818,9 @@ impl BlobStore for InMemoryBlobStore {
     }
 
     async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        // The session's hasher is the single owner of this upload's
+        // identity digest (HSP-414 AC1): its start is counted, once.
+        self.hash_ledger.one_more_hasher();
         Ok(Box::new(InMemoryBlobWriteSession {
             blobs: Arc::clone(&self.blobs),
             bytes: Vec::new(),

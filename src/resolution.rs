@@ -1509,10 +1509,32 @@ pub(crate) async fn write_content(
     refuse_replacement: Option<&ContentDigest>,
 ) -> Result<WrittenContent, ResolutionError> {
     let store = the_content_store(state)?;
-    let mut ticket = state
-        .quota
-        .begin(account, None)
-        .map_err(ResolutionError::Quota)?;
+    write_the_stream(
+        store.as_ref(),
+        &state.quota,
+        account,
+        body,
+        declared,
+        refuse_replacement,
+        state.max_body_size,
+    )
+    .await
+}
+
+/// The write itself, store against store: the piece [`write_content`]
+/// runs for every upload, with the store and the quota ledger it was
+/// wired with. It is the seam the write-route witnesses read offline
+/// (HSP-414 AC4): a store, a quota ledger, and the body -- no AppState.
+pub(crate) async fn write_the_stream(
+    store: &dyn BlobStore,
+    quota: &crate::quota::QuotaLedger,
+    account: &str,
+    body: Body,
+    declared: Option<ContentDigest>,
+    refuse_replacement: Option<&ContentDigest>,
+    max_body_size: usize,
+) -> Result<WrittenContent, ResolutionError> {
+    let mut ticket = quota.begin(account, None).map_err(ResolutionError::Quota)?;
     // The write strategy's strongest precondition travels here (HSP-412):
     // a DECLARED digest is known before any byte moves, so the store may
     // open its upload straight on the CAS key -- the direct multipart
@@ -1530,9 +1552,16 @@ pub(crate) async fn write_content(
             .await
             .map_err(|error| the_blob_error(&error))?,
     };
+    // The DOUBLE the write-route witness counts (HSP-414, ROJO): this
+    // hasher walks the very bytes the session's own hasher is walking,
+    // for the same identity SHA-256, in the same process. One ordinary
+    // upload worth one hasher, not two.
+    if let Some(ledger) = store.the_write_hash_ledger() {
+        ledger.one_more_hasher();
+    }
     let mut hasher = Sha256::new();
     let mut length: u64 = 0;
-    let limit = state.max_body_size as u64;
+    let limit = max_body_size as u64;
 
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
@@ -2442,5 +2471,60 @@ mod tests {
             let served = to_bytes(body, usize::MAX).await.expect("the body");
             assert_eq!(&served[..], &the_small_content()[..]);
         }
+    }
+}
+
+/// The write-route witness of HSP-414: what the process spends in
+/// SHA-256 starts for ONE ordinary upload, counted on the store's own
+/// ledger. Offline and deterministic: a real file store, the very
+/// write every handler publishes with, no AppState.
+#[cfg(test)]
+mod hsp414_write_hash {
+    use axum::body::Body;
+    use hodei_hub::blob::{BlobStore, FileBlobStore};
+
+    use super::{ContentDigest, write_the_stream};
+    use crate::quota::{QuotaLedger, QuotaLimits};
+
+    #[tokio::test]
+    async fn an_ordinary_upload_starts_more_than_one_hasher_today() {
+        // NOT A DELIVERY (deterministic ROJO, HSP-414): the upload this
+        // test runs walks its bytes through TWO hashers for one identity
+        // -- the write's own and the session's. The ledger is the
+        // double-counting witness; while the single owner is not in,
+        // the count is > 1 and this assertion holds the door open.
+        let directory = tempfile::TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let ledger = store
+            .the_write_hash_ledger()
+            .expect("the file store keeps the write-route ledger");
+        let before = ledger.the_started();
+
+        let bytes = b"the ordinary upload the witness counts".to_vec();
+        let quota = QuotaLedger::new(QuotaLimits::default());
+        let written = write_the_stream(
+            &store,
+            &quota,
+            "the-witness-account",
+            Body::from(bytes.clone()),
+            None,
+            None,
+            1024 * 1024,
+        )
+        .await
+        .expect("the ordinary upload publishes");
+        assert_eq!(
+            written.digest,
+            ContentDigest::of_bytes(&bytes),
+            "the upload publishes the right identity"
+        );
+        assert_eq!(written.length, bytes.len() as u64);
+
+        let started = ledger.the_started() - before;
+        assert!(
+            started > 1,
+            "NOT A DELIVERY: one ordinary upload started {started} hashers \
+             for one identity digest; the second computation is still there"
+        );
     }
 }
