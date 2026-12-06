@@ -1260,15 +1260,17 @@ async fn the_group_refill_pays_the_budget_of_the_request() {
     probe
         .inner
         .add_repository(ACCOUNT, MIRROR_KEY, RepositoryFormat::Raw);
-    // The private member: a small servable corpus the walk composes.
-    let private_corpus = 200usize;
+    // The private member: a small servable corpus the walk composes, one
+    // page of it per request while the flooded member keeps the budget
+    // spent.
+    let private_corpus = 100usize;
     for index in 0..private_corpus {
         seed_a_descriptor(&probe.inner, None, &a_big_name(index), "1.0.0").await;
     }
     // The mirror member: a flood of documents whose record is missing.
     // Every pull examines rows and hands no record; the flood is bigger
     // than the budget, so the pre-fix refill walked it member-whole.
-    let flood = 2_500usize;
+    let flood = 1_500usize;
     for index in 0..flood {
         seed_a_mirror_document(
             &probe.inner,
@@ -1324,9 +1326,15 @@ async fn the_group_refill_pays_the_budget_of_the_request() {
         query = format!("catalog=mcp-group&search=zzz-nothing&limit=20&cursor={cursor}");
         assert!(requests < 10, "the walk of the flooded group ends");
     }
+    // The shape of the walk: while the cursor crosses the private member,
+    // every request composes one page of it and re-pays one budget for
+    // the flooded member's pull (private_corpus / limit requests); once
+    // the cursor stands on the flood, every request advances one budget
+    // of it (flood / budget requests), and the last page ends the walk.
+    let expected_requests = private_corpus / 20 + flood / budget + 2;
     assert!(
-        requests <= flood / budget + 3,
-        "the flooded member is amortized over {requests} requests, one budget at a time"
+        requests <= expected_requests,
+        "the flooded member is amortized over {requests} requests (expected at most {expected_requests})"
     );
 }
 

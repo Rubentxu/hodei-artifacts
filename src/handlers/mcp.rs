@@ -1281,6 +1281,9 @@ struct TheMemberWindow {
     after: Option<(String, String)>,
     /// Whether the member may hold more rows behind this window.
     more: bool,
+    /// The rows of the catalog this window examined, whatever it handed:
+    /// the number the budget of the request is spent with.
+    examined: usize,
 }
 
 /// The window of the private registry as a member of the group: the
@@ -1297,6 +1300,7 @@ async fn the_private_member_window(
     Ok(TheMemberWindow {
         after: window.after,
         more: window.more,
+        examined: window.examined,
         records: window
             .records
             .into_iter()
@@ -1329,6 +1333,7 @@ async fn the_mirror_member_window(
     Ok(TheMemberWindow {
         after: window.after,
         more: window.more,
+        examined: window.examined,
         records: window
             .records
             .into_iter()
@@ -1417,6 +1422,7 @@ async fn the_group_page(
                     .as_ref()
                     .map(|cursor| (cursor.name.clone(), cursor.version.clone())),
                 more: true,
+                examined: 0,
             },
             exhausted: false,
         })
@@ -1430,23 +1436,29 @@ async fn the_group_page(
     // second one, and a collision that nobody can see is a choice made in
     // silence.
     let mut named: BTreeMap<(String, String), Vec<String>> = BTreeMap::new();
-    // The budget of the request, in rows handed into the composition: the
-    // walk stops composing when the budget is spent, and it stops **on the
-    // boundary of an identity** — never in the middle of one — so the
-    // collisions of every composed coordinate are recorded before the cut.
-    // A filter that discards everything cannot make one request compose
-    // the whole group: the walk cuts at the identity it examined last, and
-    // the cursor keeps the rest reachable, request by request.
+    // The budget of the request, in rows of the catalog the walk examines:
+    // the pulls of the member windows pay it (each pull discounts the rows
+    // it examined), the composition walks on what the pulls handed, and
+    // both stop **on the boundary of an identity** — never in the middle
+    // of one — so the collisions of every composed coordinate are recorded
+    // before the cut. A member flooded with rows that yield no records
+    // cannot make one request read its whole catalog, pull by pull: a pull
+    // that finds the budget spent is the last one.
     let budget = the_walk_budget(query.limit);
     let mut examined = 0usize;
     let mut last_identity: Option<(String, String)> = None;
-    let mut follows = false;
-    let mut budget_cut = false;
+    let mut next: Option<mcp::Cursor> = None;
     'walk: loop {
         // The members whose window ran out ask for the window that
-        // follows, while they may hold more.
+        // follows, while they may hold more — and while the budget of the
+        // request has allowance for the pull. A member left with an empty
+        // window and its catalog behind is **blocked**: it examined its
+        // rows up to its frontier and handed none.
         for member in &mut members {
             while member.window.records.is_empty() && !member.exhausted {
+                if examined >= budget {
+                    break;
+                }
                 let window = the_member_window(
                     state,
                     context,
@@ -1455,10 +1467,20 @@ async fn the_group_page(
                     query.limit,
                 )
                 .await?;
+                examined += window.examined;
                 member.exhausted = !window.more;
                 member.window = window;
             }
         }
+        // The members blocked without records bound the composition: they
+        // examined every row up to their frontier and handed none, so any
+        // identity up to that frontier is complete without them — and an
+        // identity beyond it may need the rows they hold behind.
+        let blocked_frontier = members
+            .iter()
+            .filter(|member| member.window.records.is_empty() && !member.exhausted)
+            .filter_map(|member| member.window.after.clone())
+            .min();
         // The identity-smallest coordinate the members hold.
         let identity = members
             .iter()
@@ -1466,8 +1488,44 @@ async fn the_group_page(
             .map(|record| (record.name.clone(), record.version.clone()))
             .min();
         let Some(identity) = identity else {
+            // Nothing is held anywhere: every member is exhausted, or
+            // blocked by the budget, or was never pulled. The walk stops
+            // where the members stand. A blocked member leaves its
+            // frontier as the stop — the rows up to there are resolved —
+            // and the frontier names the continuation when it advances
+            // the cursor of this request. When it does not (a member that
+            // was never pulled stands at the cursor), the walk ends
+            // without continuation: bounded, and declared.
+            if blocked_frontier.is_some() {
+                let frontier = members
+                    .iter()
+                    .filter(|member| !member.exhausted)
+                    .filter_map(|member| member.window.after.clone())
+                    .min();
+                if let Some((name, version)) = frontier
+                    && query
+                        .cursor
+                        .as_ref()
+                        .is_none_or(|cursor| (&name, &version) > (&cursor.name, &cursor.version))
+                {
+                    next = Some(mcp::Cursor::of(&name, &version));
+                }
+            }
             break 'walk;
         };
+        if blocked_frontier
+            .as_ref()
+            .is_some_and(|frontier| identity > *frontier)
+        {
+            // The identity cannot be composed without the blocked member:
+            // it may hold rows behind its frontier. The walk stops at the
+            // last identity it composed — the budget of the request is
+            // spent, and the next request starts strictly behind it.
+            next = last_identity
+                .as_ref()
+                .map(|(name, version)| mcp::Cursor::of(name, version));
+            break 'walk;
+        }
         // Every member that holds the coordinate hands its record: the
         // first serves, the others are named when their content is
         // another's.
@@ -1479,7 +1537,6 @@ async fn the_group_page(
                 }
                 let record = member.window.records.remove(0);
                 member.window.after = Some(identity.clone());
-                examined += 1;
                 match &served {
                     None => served = Some(record),
                     Some(first) => {
@@ -1511,23 +1568,22 @@ async fn the_group_page(
         if the_group_record_matches(state, context, group, &record, query, &mut latest).await? {
             page.push(record);
         }
-        let rows_behind = members
-            .iter()
-            .any(|member| !member.window.records.is_empty() || !member.exhausted);
         if page.len() == query.limit {
-            follows = rows_behind;
+            let rows_behind = members
+                .iter()
+                .any(|member| !member.window.records.is_empty() || !member.exhausted);
+            if rows_behind {
+                next = page
+                    .last()
+                    .map(|record| mcp::Cursor::of(&record.name, &record.version));
+            }
             break 'walk;
         }
-        // The budget is spent before the page is full: the walk cuts on
-        // the boundary of the identity it composed last. The cursor it
-        // names is that identity, so the next request starts strictly
-        // behind it, and every coordinate the cut leaves behind was
-        // composed whole — served or discarded, with its collisions.
-        if examined >= budget {
-            follows = rows_behind;
-            budget_cut = rows_behind;
-            break 'walk;
-        }
+        // The budget gates the **pulls**, not the composition: what the
+        // pulls handed is paid work, and the walk composes it whole. When
+        // the windows run dry, the loop goes back to the refills — which
+        // find the budget spent and leave the members blocked, so the
+        // walk stops at the frontier the members stand at.
     }
     // The mark of the latest is a statement about **the names the page
     // serves**, whatever the filter asked: the latest of every returned
@@ -1541,20 +1597,6 @@ async fn the_group_page(
     {
         latest.of_group(state, context, group, &name).await?;
     }
-    let next = if follows && page.len() == query.limit {
-        page.last()
-            .map(|record| mcp::Cursor::of(&record.name, &record.version))
-    } else if budget_cut {
-        // The page is not full and the budget is spent: the cursor is the
-        // identity of the last coordinate the walk composed, served or
-        // not. The page that follows it starts strictly behind that
-        // identity, in the same order, whatever was written in between.
-        last_identity
-            .as_ref()
-            .map(|(name, version)| mcp::Cursor::of(name, version))
-    } else {
-        None
-    };
     Ok((page, collisions, next, latest.the_map()))
 }
 
