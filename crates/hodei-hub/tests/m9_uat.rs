@@ -313,7 +313,7 @@ async fn m9_uat_06_the_oci_subset_is_compatible_and_its_limits_are_explicit() {
         // keeps the UAT from promising more than it demonstrates.
         let source = include_str!("../src/lib.rs");
         assert!(
-            source.contains("no compite como almacen"),
+            source.contains("does not compete as a store"),
             "la conclusion del SPIKE-010 esta escrita"
         );
         Ok(())

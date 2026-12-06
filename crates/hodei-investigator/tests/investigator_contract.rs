@@ -539,11 +539,11 @@ fn the_corpus_has_the_cases_the_spike_names() {
 fn the_conclusion_of_spike_011_is_written_down() {
     let source = include_str!("../src/lib.rs");
     assert!(
-        source.contains("No puede alterar el estado de confianza"),
+        source.contains("It cannot alter the trust state"),
         "the conclusion says where the guarantee is"
     );
     assert!(
-        source.contains("peor que ninguna"),
+        source.contains("worse than none"),
         "and it says what happens with an invalid answer"
     );
 }
