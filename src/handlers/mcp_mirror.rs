@@ -314,7 +314,8 @@ async fn synchronize(
     //   behind a filter below what a previous run already saw, and the
     //   run that follows asks the upstream for what another run read
     //   before it.
-    let observed = mirror::the_watermark(mirror_state.observed_since, std::iter::once(seen_watermark));
+    let observed =
+        mirror::the_watermark(mirror_state.observed_since, std::iter::once(seen_watermark));
     let committed = if report.completed {
         mirror::the_watermark(mirror_state.updated_since, std::iter::once(observed))
     } else {

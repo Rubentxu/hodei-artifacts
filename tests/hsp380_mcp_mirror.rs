@@ -1344,9 +1344,11 @@ async fn the_run_that_wrote_last_but_read_earlier_does_not_mask_the_retirement()
     let lagging =
         || vec![UpstreamRecord::of(SERVER, "2.0.0", true).with_updated_at("2026-11-01T00:00:00Z")];
     let retired = || {
-        vec![UpstreamRecord::of(SERVER, "2.0.0", true)
-            .with_status("deleted")
-            .with_updated_at("2026-11-02T00:00:00Z")]
+        vec![
+            UpstreamRecord::of(SERVER, "2.0.0", true)
+                .with_status("deleted")
+                .with_updated_at("2026-11-02T00:00:00Z"),
+        ]
     };
     // Request 1 creates the record; request 2 (the held run) sees the
     // retirement; request 3 (the run in between) sees the stale page.

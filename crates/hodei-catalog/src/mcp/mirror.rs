@@ -1066,29 +1066,38 @@ mod tests {
         // The reading that saw the later movement of the upstream is the
         // newer one, whichever record was built first on the local clock.
         assert!(
-            the_newer_revision(&a_provenance(Some("2026-11-02T00:00:00Z")), &a_provenance(Some(
-                "2026-11-01T00:00:00Z"
-            ))),
+            the_newer_revision(
+                &a_provenance(Some("2026-11-02T00:00:00Z")),
+                &a_provenance(Some("2026-11-01T00:00:00Z"))
+            ),
             "the later movement is the newer revision"
         );
         assert!(
-            !the_newer_revision(&a_provenance(Some("2026-11-01T00:00:00Z")), &a_provenance(Some(
-                "2026-11-02T00:00:00Z"
-            ))),
+            !the_newer_revision(
+                &a_provenance(Some("2026-11-01T00:00:00Z")),
+                &a_provenance(Some("2026-11-02T00:00:00Z"))
+            ),
             "the earlier movement is not the newer revision"
         );
         assert!(
-            !the_newer_revision(&a_provenance(Some("2026-11-01T00:00:00Z")), &a_provenance(Some(
-                "2026-11-01T00:00:00Z"
-            ))),
+            !the_newer_revision(
+                &a_provenance(Some("2026-11-01T00:00:00Z")),
+                &a_provenance(Some("2026-11-01T00:00:00Z"))
+            ),
             "the same revision is of the same age: neither wins"
         );
         assert!(
-            the_newer_revision(&a_provenance(Some("2026-11-01T00:00:00Z")), &a_provenance(None)),
+            the_newer_revision(
+                &a_provenance(Some("2026-11-01T00:00:00Z")),
+                &a_provenance(None)
+            ),
             "a reading that carries a revision beats one without it"
         );
         assert!(
-            !the_newer_revision(&a_provenance(None), &a_provenance(Some("2026-11-01T00:00:00Z"))),
+            !the_newer_revision(
+                &a_provenance(None),
+                &a_provenance(Some("2026-11-01T00:00:00Z"))
+            ),
             "a reading without a revision does not beat one with it"
         );
         assert!(
@@ -1113,8 +1122,7 @@ mod tests {
             "retrieved_at": "2026-12-05T10:00:00Z",
             "document_digest": "sha256:abc"
         }"#;
-        let provenance: Provenance =
-            serde_json::from_str(text).expect("the old provenance loads");
+        let provenance: Provenance = serde_json::from_str(text).expect("the old provenance loads");
         assert_eq!(
             provenance.upstream_updated_at, None,
             "the revision of an old provenance is the beginning of time"
