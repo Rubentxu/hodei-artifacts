@@ -54,7 +54,8 @@ pub(super) use crate::resolution::{
     ProxyServed, Resolved, apply_cache_headers, apply_common_headers, apply_group_headers, hex_of,
     the_admission_error, the_admitted, the_blob_error, the_catalog, the_content_store, the_context,
     the_current_asset, the_decision, the_proxy_asset, the_proxy_asset_at, the_proxy_asset_verified,
-    the_publication_error, the_repository_in, the_resolved_asset, write_the_content,
+    the_publication_error, the_repository_in, the_resolved_asset, the_verified_body,
+    the_verified_error, the_verified_reader, the_verified_window_body, write_the_content,
 };
 
 /// The requested path, with its rules.
@@ -1075,7 +1076,6 @@ async fn the_content_of(
         conditional::ReadOutcome::Serve => {}
     }
 
-    let store = the_content_store(state)?;
     let length = asset.size_bytes;
     let request = match range::the_range(
         headers
@@ -1089,6 +1089,14 @@ async fn the_content_of(
         }
     };
 
+    // The transfer is the common verified reader (HSP-405): every byte
+    // on the wire comes from **what was verified** -- the verdict's own
+    // buffer on the small route, bounded chunks of the verified spool on
+    // the large one. A handler that read the source again would serve
+    // what nobody verified, and would hold memory proportional to what
+    // the client asked for; neither happens here.
+    let reader = the_verified_reader(state)?;
+
     // `HEAD` brings no body, but it brings **the same headers** that
     // `GET` would bring: the length it states is that of the response, which
     // with a chunk is the chunk's, and not that of the whole content. A
@@ -1099,12 +1107,12 @@ async fn the_content_of(
             if head {
                 (Body::empty(), StatusCode::OK, None, length)
             } else {
-                let bytes = store
-                    .get(&asset.digest)
+                let content = reader
+                    .the_whole(&asset.digest, Some(length))
                     .await
-                    .map_err(|error| the_blob_error(&error))?;
-                let served = bytes.len() as u64;
-                (Body::from(bytes), StatusCode::OK, None, served)
+                    .map_err(|error| the_verified_error(&error))?;
+                let served = content.the_length();
+                (the_verified_body(content), StatusCode::OK, None, served)
             }
         }
         range::RangeRequest::Single { first, last } => {
@@ -1118,13 +1126,12 @@ async fn the_content_of(
                     served,
                 )
             } else {
-                let bytes = store
-                    .read_range(&asset.digest, first, served)
+                let content = reader
+                    .the_range(&asset.digest, Some(length), first, served)
                     .await
-                    .map_err(|error| the_blob_error(&error))?;
-                let served = bytes.len() as u64;
+                    .map_err(|error| the_verified_error(&error))?;
                 (
-                    Body::from(bytes),
+                    the_verified_window_body(content, Some((first, served))),
                     StatusCode::PARTIAL_CONTENT,
                     Some(content_range),
                     served,
@@ -1154,12 +1161,13 @@ async fn the_content_of(
     {
         response.headers_mut().insert(header::CONTENT_RANGE, value);
     }
-    if head {
-        // A HEAD says how much the response brings, and the response brings
-        // nothing: what it states is the length the `GET` would have.
-        if let Ok(value) = HeaderValue::from_str(&response_length.to_string()) {
-            response.headers_mut().insert(header::CONTENT_LENGTH, value);
-        }
+    // The verified length is known before the first byte is served: the
+    // response declares it on the wire as before. A `HEAD` says how much
+    // the response brings, and the response brings nothing; a `GET` of a
+    // streaming body would otherwise be answered chunked, which would be
+    // a change of the contract the clients already read.
+    if let Ok(value) = HeaderValue::from_str(&response_length.to_string()) {
+        response.headers_mut().insert(header::CONTENT_LENGTH, value);
     }
     Ok((response, correlation))
 }

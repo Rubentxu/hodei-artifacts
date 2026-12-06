@@ -206,6 +206,10 @@ pipeline {
                                     // el doble nativo con contadores de bytes y operaciones;
                                     // corrupcion determinista y control de pre-verificacion.
                                     "--test hsp405_verified_read",
+                                    // HSP-410: GET y Range de Raw por el lector comun verificado
+                                    // (LST-04B), en proceso sin grafo; la mayor peticion unica a
+                                    // la fuente es un numero y las condiciones HTTP se conservan.
+                                    "--test hsp410_raw_verified_read",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",
