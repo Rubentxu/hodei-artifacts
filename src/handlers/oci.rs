@@ -35,6 +35,9 @@ use crate::oci::target::{Target, the_digest_of_reference, the_target};
 use crate::oci::token::the_realm;
 use crate::oci::{the_catalog, the_content_store, the_context, the_decision, the_repository};
 use crate::public_url::TheOrigin;
+use crate::resolution::{
+    ResolutionError, the_verified_body, the_verified_error, the_verified_reader,
+};
 use hodei_catalog::RepositoryMode;
 
 /// The manifest media types this registry serves.
@@ -190,17 +193,44 @@ async fn blob(
 
     // A group does not store what was published in it: it resolves it among its
     // members, in the order they are configured, and says which
-    // member what is served came from.
+    // member what is served came from. The resolution wins **one**
+    // member and its row; the bytes -- when there is a body to serve --
+    // come from the strict read bound to that row, never from a second
+    // resolution (HSP-409).
     if repository.mode == RepositoryMode::Group {
         let resolution =
             crate::oci::group::the_blob(state, context, &repository, &digest, headers).await;
         let won = resolution.outcome?;
-        let mut response = oci_bytes_response(
-            won.bytes,
-            "application/octet-stream",
-            &won.digest.value,
-            head,
-        );
+        if head {
+            let store = the_content_store(state)?;
+            match store.exists(&won.asset.digest).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Err(OciFailure::blob_unknown(format!(
+                        "the blob {digest} is not in the store"
+                    )));
+                }
+                Err(_) => {
+                    return Err(OciFailure::unavailable(format!(
+                        "the blob {digest} cannot be looked up in the store"
+                    )));
+                }
+            }
+            let mut response = oci_metadata_response(
+                won.asset.size_bytes,
+                "application/octet-stream",
+                &won.asset.digest.value,
+            );
+            the_group_headers(&mut response, &repository, &won.member.repo_key);
+            return Ok(response);
+        }
+        let reader = the_verified_reader(state).map_err(the_verified_failure)?;
+        let content = reader
+            .the_whole(&won.asset.digest, Some(won.asset.size_bytes))
+            .await
+            .map_err(|error| the_verified_failure(the_verified_error(&error)))?;
+        let mut response =
+            oci_verified_response(content, "application/octet-stream", &won.asset.digest.value);
         the_group_headers(&mut response, &repository, &won.member.repo_key);
         return Ok(response);
     }
@@ -248,22 +278,47 @@ async fn blob(
             &digest,
         )
     })?;
-    let store = the_content_store(state)?;
-    let bytes = store
-        .get(&asset.digest)
-        .await
-        .map_err(|_| OciFailure::blob_unknown(format!("the blob {digest} is not in the store")))?;
-    debug_assert_eq!(
-        bytes.len() as u64,
-        asset.size_bytes,
-        "the catalog and the store disagree about the size of the blob"
-    );
 
-    Ok(oci_bytes_response(
-        bytes,
+    // The HEAD is a question about the reference, not a read: the row
+    // states the identity and the length, and the store confirms the
+    // content is still there -- metadata only, never a body, never a
+    // rehash (HSP-409).
+    if head {
+        let store = the_content_store(state)?;
+        match store.exists(&asset.digest).await {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(OciFailure::blob_unknown(format!(
+                    "the blob {digest} is not in the store"
+                )));
+            }
+            Err(_) => {
+                return Err(OciFailure::unavailable(format!(
+                    "the blob {digest} cannot be looked up in the store"
+                )));
+            }
+        }
+        return Ok(oci_metadata_response(
+            asset.size_bytes,
+            "application/octet-stream",
+            &digest,
+        ));
+    }
+
+    // The GET serves through the strict read of the data plane
+    // (HSP-405): the digest and the length of exactly what is about to
+    // go out are checked before the first byte. A corrupted object is a
+    // refusal, never content. The digest the response names is the one
+    // that was verified -- the row's, which the URL asked for.
+    let reader = the_verified_reader(state).map_err(the_verified_failure)?;
+    let content = reader
+        .the_whole(&asset.digest, Some(asset.size_bytes))
+        .await
+        .map_err(|error| the_verified_failure(the_verified_error(&error)))?;
+    Ok(oci_verified_response(
+        content,
         "application/octet-stream",
         &digest,
-        head,
     ))
 }
 
@@ -509,12 +564,43 @@ fn the_group_headers(
 /// The distribution's bytes response: the OCI headers and, on a
 /// HEAD, no body.
 fn oci_bytes_response(bytes: Vec<u8>, media_type: &str, digest: &str, head: bool) -> Response {
-    let length = bytes.len().to_string();
+    let length = bytes.len() as u64;
     let mut response = if head {
         StatusCode::OK.into_response()
     } else {
         (StatusCode::OK, bytes).into_response()
     };
+    the_oci_headers(&mut response, media_type, digest, length);
+    response
+}
+
+/// The distribution's response over the **verified** content (HSP-409):
+/// every byte of the body comes from what was verified, and the headers
+/// name the digest and the length of that verification. The manifest
+/// path does not use it: a manifest is a bounded read, not a blob.
+pub(crate) fn oci_verified_response(
+    content: hodei_hub::verified_read::VerifiedContent,
+    media_type: &str,
+    digest: &str,
+) -> Response {
+    let length = content.the_length();
+    let mut response = (StatusCode::OK, the_verified_body(content)).into_response();
+    the_oci_headers(&mut response, media_type, digest, length);
+    response
+}
+
+/// The metadata answer of a HEAD (HSP-409): the identity and the length
+/// the reference states, and no body -- nothing was read to build it.
+pub(crate) fn oci_metadata_response(length: u64, media_type: &str, digest: &str) -> Response {
+    let mut response = StatusCode::OK.into_response();
+    the_oci_headers(&mut response, media_type, digest, length);
+    response
+}
+
+/// The headers every content answer carries: the media type, the length,
+/// the digest as ETag and as `Docker-Content-Digest`, and the no-sniff
+/// guard.
+fn the_oci_headers(response: &mut Response, media_type: &str, digest: &str, length: u64) {
     let headers = response.headers_mut();
     headers.insert(
         header::CONTENT_TYPE,
@@ -522,7 +608,7 @@ fn oci_bytes_response(bytes: Vec<u8>, media_type: &str, digest: &str, head: bool
     );
     headers.insert(
         header::CONTENT_LENGTH,
-        HeaderValue::from_str(&length).expect("the length is a header value"),
+        HeaderValue::from_str(&length.to_string()).expect("the length is a header value"),
     );
     headers.insert(
         header::ETAG,
@@ -539,7 +625,45 @@ fn oci_bytes_response(bytes: Vec<u8>, media_type: &str, digest: &str, head: bool
         "X-Content-Type-Options",
         HeaderValue::from_static("nosniff"),
     );
-    response
+}
+
+/// The verified serving's verdicts, in the distribution dialect
+/// (HSP-409). The seam translated them into [`ResolutionError`]; the
+/// surface speaks OCI here, without inventing a verdict: the statuses
+/// are the ones the raw surface answers, the codes the ones the dialect
+/// has. Corruption is `unavailable`, never a 200 and never a
+/// `BLOB_UNKNOWN` that would invite the group to walk to another member.
+pub(crate) fn the_verified_failure(error: ResolutionError) -> OciFailure {
+    match error {
+        ResolutionError::NotFound => OciFailure::blob_unknown("the blob is not in the store"),
+        // The stored object no longer matches the digest it is named by:
+        // the read refused before a byte went out. It is not a miss.
+        ResolutionError::Untrustworthy(reason) => OciFailure::unavailable(reason),
+        ResolutionError::RangeNotSatisfiable(found) => {
+            OciFailure::blob_upload_range_mismatch(format!(
+                "the requested range does not exist; the content holds {found} bytes past its origin"
+            ))
+            .with_range(format!("0-{}", found.saturating_sub(1)))
+        }
+        // The explicit negatives of a strict read: the content does not
+        // fit the declared spool, or the spool budget is saturated -- and
+        // the saturation keeps the budget's retry advice whole.
+        ResolutionError::PayloadTooLarge => OciFailure::storage_over_quota(
+            "the blob does not fit the budget of the verified serving",
+        ),
+        ResolutionError::SpoolSaturated { retry_after_secs } => match retry_after_secs {
+            Some(secs) => OciFailure::too_many_requests(
+                "the verified serving is saturated; the strict read does not degrade",
+                secs,
+            ),
+            None => OciFailure::unavailable(
+                "the verified serving is saturated; the strict read does not degrade",
+            ),
+        },
+        // No private spool place wired: verified serving refuses, it
+        // never falls back to an unverified read.
+        _ => OciFailure::unavailable("the verified serving could not run"),
+    }
 }
 
 /// The negotiation of `Accept`.
@@ -732,15 +856,17 @@ mod tests {
         RepositoryFormat, RepositoryMode,
     };
     use hodei_evidence::ContentDigest;
-    use hodei_hub::blob::{BlobError, BlobStore, BlobReadSession, FileBlobStore, ReadPolicy, ReadRequest};
+    use hodei_hub::blob::{
+        BlobError, BlobReadSession, BlobStore, FileBlobStore, ReadPolicy, ReadRequest,
+    };
     use serde_json::{Value, json};
     use tower::ServiceExt;
 
     use crate::config::AppConfig;
     use crate::quota::QuotaLimits;
     use crate::router::build_router;
-    use crate::upload_budget::test_support::{InMemoryCatalog, UploadTestHarness};
     use crate::upload_budget::UploadBudgetLimits;
+    use crate::upload_budget::test_support::{InMemoryCatalog, UploadTestHarness};
 
     /// The roomy budget of every case here: none of them is about
     /// saturation.
@@ -855,9 +981,8 @@ mod tests {
     async fn the_oci_fixture() -> OciFixture {
         let spool = tempfile::tempdir().expect("the spool directory");
         let cas = tempfile::tempdir().expect("the cas directory");
-        let counting = CountingStore::over(
-            FileBlobStore::new(cas.path().join("cas")).expect("the cas store"),
-        );
+        let counting =
+            CountingStore::over(FileBlobStore::new(cas.path().join("cas")).expect("the cas store"));
         let counting_for_state = std::sync::Arc::clone(&counting) as std::sync::Arc<dyn BlobStore>;
         let spool_for_state = spool.path().to_path_buf();
         let harness = UploadTestHarness::new_wired(
@@ -892,11 +1017,7 @@ mod tests {
 
     /// Publishes a blob of the repository: bytes in the counting CAS and
     /// the row that references them at `blobs/<digest>`.
-    async fn the_published_blob(
-        fixture: &OciFixture,
-        repo: &str,
-        content: &[u8],
-    ) -> String {
+    async fn the_published_blob(fixture: &OciFixture, repo: &str, content: &[u8]) -> String {
         let hex = the_hex(content);
         fixture
             .counting
@@ -983,7 +1104,9 @@ mod tests {
     /// The blob content of the fixtures: a deterministic pattern well
     /// under the small route of the verified read.
     fn a_blob() -> Vec<u8> {
-        (0u16..4096).map(|value| (value as u8).wrapping_add(7)).collect()
+        (0u16..4096)
+            .map(|value| (value as u8).wrapping_add(7))
+            .collect()
     }
 
     /// GET and HEAD of a hosted blob, measured: the body and the digest
@@ -1048,18 +1171,12 @@ mod tests {
     #[tokio::test]
     async fn the_group_blob_names_the_winning_member_and_never_reads_for_a_head() {
         let fixture = the_oci_fixture().await;
-        fixture.catalog.add_repository(
-            "acme",
-            "member-a",
-            RepositoryFormat::Oci,
-            json!({}),
-        );
-        fixture.catalog.add_repository(
-            "acme",
-            "member-b",
-            RepositoryFormat::Oci,
-            json!({}),
-        );
+        fixture
+            .catalog
+            .add_repository("acme", "member-a", RepositoryFormat::Oci, json!({}));
+        fixture
+            .catalog
+            .add_repository("acme", "member-b", RepositoryFormat::Oci, json!({}));
         fixture
             .catalog
             .create_repository(
@@ -1131,6 +1248,319 @@ mod tests {
         );
     }
 
+    /// The strict promise (AC#1): a same-size mutation of the stored
+    /// object -- invisible to the row -- is refused. The answer is not
+    /// a 200 and not the mutated bytes: corruption never becomes
+    /// content.
+    #[tokio::test]
+    async fn a_corrupted_blob_is_refused_and_never_served_as_content() {
+        let fixture = the_oci_fixture().await;
+        let content = a_blob();
+        let hex = the_published_blob(&fixture, "images", &content).await;
+        let uri = format!("/v2/images/blobs/sha256:{hex}");
+
+        // The mutation only the digest sees: same length, one byte.
+        let cas = FileBlobStore::new(fixture._cas.path().join("cas")).expect("the cas store");
+        let path = cas.the_path_of(&ContentDigest::sha256(hex.clone()));
+        let mut stored = std::fs::read(&path).expect("the stored blob");
+        let middle = stored.len() / 2;
+        stored[middle] ^= 0xff;
+        std::fs::write(&path, &stored).expect("the tampered blob");
+
+        let get = fixture
+            .router
+            .clone()
+            .oneshot(the_request(axum::http::Method::GET, &uri))
+            .await
+            .expect("the GET");
+        assert_eq!(
+            get.status(),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            "the corrupted object is a refusal, not content"
+        );
+        let body = the_bytes_of(get).await;
+        assert_ne!(body, content, "the intact bytes were not served");
+        assert_ne!(body, stored, "the mutated bytes were not served either");
+        assert_eq!(
+            fixture.counting.the_content_asks(),
+            1,
+            "the refusal is the verifying read's verdict, not a skipped read"
+        );
+    }
+
+    /// The group over a **proxy** member: the hosted member misses, the
+    /// proxy wins from its upstream, and the answer names the winning
+    /// member, states its digest and asks the content exactly once.
+    /// The member that won serves; nobody is consulted again.
+    #[tokio::test]
+    async fn the_group_through_a_proxy_member_preserves_the_winner() {
+        let content = a_blob();
+        let hex = the_hex(&content);
+        let upstream = the_upstream(&content).await;
+        let fixture = the_proxy_group_fixture(&upstream.base).await;
+        fixture
+            .catalog
+            .add_repository("acme", "member-a", RepositoryFormat::Oci, json!({}));
+        fixture
+            .catalog
+            .create_repository(
+                "acme",
+                the_descriptor(
+                    "member-p",
+                    RepositoryMode::Proxy,
+                    json!({
+                        "proxy": {
+                            "upstream": {
+                                "id": "oci-upstream",
+                                "url": upstream.base,
+                                "scopes": ["v2/"],
+                            },
+                            "cache": {
+                                "ttl": {"metadata_secs": 0, "content_secs": 0},
+                                "stale_if_error_secs": 3600,
+                            },
+                        }
+                    }),
+                ),
+            )
+            .await
+            .expect("the proxy member");
+        fixture
+            .catalog
+            .create_repository(
+                "acme",
+                the_descriptor(
+                    "group",
+                    RepositoryMode::Group,
+                    json!({"group": {"members": ["member-a", "member-p"]}}),
+                ),
+            )
+            .await
+            .expect("the group");
+        let uri = format!("/v2/group/blobs/sha256:{hex}");
+
+        let get = fixture
+            .router
+            .clone()
+            .oneshot(the_request(axum::http::Method::GET, &uri))
+            .await
+            .expect("the GET");
+        assert_eq!(get.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            get.headers()
+                .get("x-hodei-resolved-from")
+                .and_then(|value| value.to_str().ok()),
+            Some("member-p"),
+            "the winner is the proxy member the group resolved"
+        );
+        assert_eq!(
+            get.headers()
+                .get("Docker-Content-Digest")
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("sha256:{hex}").as_str()),
+            "the digest served is the one the winning member references"
+        );
+        assert_eq!(the_bytes_of(get).await, content, "the body is the blob");
+        assert_eq!(
+            fixture.counting.the_content_asks(),
+            1,
+            "the serving asked the content once; the fetch writes are not reads"
+        );
+
+        // And the group keeps the winner on a HEAD: metadata only.
+        let head = fixture
+            .router
+            .clone()
+            .oneshot(the_request(axum::http::Method::HEAD, &uri))
+            .await
+            .expect("the HEAD");
+        assert_eq!(head.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            head.headers()
+                .get("x-hodei-resolved-from")
+                .and_then(|value| value.to_str().ok()),
+            Some("member-p"),
+            "the HEAD resolves the same winner"
+        );
+        assert_eq!(
+            head.headers()
+                .get(axum::http::header::CONTENT_LENGTH)
+                .and_then(|value| value.to_str().ok()),
+            Some(content.len().to_string().as_str())
+        );
+    }
+
+    /// The manifest path is not a blob (HSP-409): a bounded read that
+    /// keeps its media type and its negotiation. This is the guard that
+    /// the adoption did not touch it.
+    #[tokio::test]
+    async fn the_manifest_keeps_its_media_type_and_its_bytes() {
+        let fixture = the_oci_fixture().await;
+        let manifest = br#"{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","config":{},"layers":[]}"#;
+        let hex = the_hex(manifest);
+        fixture
+            .catalog
+            .publish(
+                "acme",
+                Publication {
+                    repository: "images".to_string(),
+                    asset_path: format!("manifests/{hex}"),
+                    coordinates: PackageCoordinates {
+                        package_name: format!("manifests/{hex}"),
+                        package_version: hex.clone(),
+                    },
+                    digest: ContentDigest::sha256(hex.clone()),
+                    size_bytes: manifest.len() as u64,
+                    tags: Vec::new(),
+                    actor: "test".to_string(),
+                    correlation_id: "test".to_string(),
+                    overwrite: true,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("the manifest row");
+        fixture
+            .counting
+            .put(manifest)
+            .await
+            .expect("the manifest stored");
+        let uri = format!("/v2/images/manifests/sha256:{hex}");
+
+        let get = fixture
+            .router
+            .clone()
+            .oneshot(the_request(axum::http::Method::GET, &uri))
+            .await
+            .expect("the GET");
+        assert_eq!(get.status(), axum::http::StatusCode::OK);
+        assert_eq!(
+            get.headers()
+                .get(axum::http::header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/vnd.oci.image.manifest.v1+json"),
+            "the media type is the one the manifest declares"
+        );
+        assert_eq!(the_bytes_of(get).await, manifest.to_vec());
+    }
+
+    /// The lab upstream: a distribution registry on an ephemeral port
+    /// that serves exactly one blob, the way the OCI proxy resolves it.
+    struct UpstreamFixture {
+        base: String,
+        _server: tokio::task::JoinHandle<()>,
+    }
+
+    async fn the_upstream(blob: &[u8]) -> UpstreamFixture {
+        use axum::routing::get;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("the upstream binds");
+        let port = listener.local_addr().expect("local addr").port();
+        let blob = blob.to_vec();
+        let app = axum::Router::new().route(
+            "/v2/member-p/blobs/{digest}",
+            get(move || {
+                let blob = blob.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::OK,
+                        [("content-type", "application/octet-stream")],
+                        blob,
+                    )
+                }
+            }),
+        );
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app)
+                .await
+                .expect("the upstream serves");
+        });
+        UpstreamFixture {
+            base: format!("http://127.0.0.1:{port}"),
+            _server: server,
+        }
+    }
+
+    /// The receipt ledger the lab plane records into: receipts are out
+    /// of scope here, the case measures the serving, not the provenance.
+    struct StubLedger;
+
+    #[async_trait::async_trait]
+    impl hodei_catalog::ProvenanceLedger for StubLedger {
+        async fn record(
+            &self,
+            _receipt: &hodei_catalog::ProvenanceReceipt,
+        ) -> Result<(), hodei_catalog::CatalogError> {
+            Ok(())
+        }
+
+        async fn receipts_of(
+            &self,
+            _account: &str,
+            _repository: &str,
+            _asset_path: &str,
+        ) -> Result<Vec<hodei_catalog::ProvenanceReceipt>, hodei_catalog::CatalogError> {
+            Ok(Vec::new())
+        }
+    }
+
+    /// The fixture of the proxy group: like the hosted one, with the
+    /// egress plane wired so the proxy member can reach the lab
+    /// upstream.
+    async fn the_proxy_group_fixture(base: &str) -> OciFixture {
+        let spool = tempfile::tempdir().expect("the spool directory");
+        let cas = tempfile::tempdir().expect("the cas directory");
+        let counting =
+            CountingStore::over(FileBlobStore::new(cas.path().join("cas")).expect("the cas store"));
+        let counting_for_state = std::sync::Arc::clone(&counting) as std::sync::Arc<dyn BlobStore>;
+        let spool_for_state = spool.path().to_path_buf();
+        let origin = url::Url::parse(base).expect("the upstream origin");
+        let port = origin.port().unwrap_or_else(|| origin.port().unwrap_or(80));
+        let policy =
+            crate::proxy::egress::EgressPolicy::new(vec![crate::proxy::egress::AllowedHost {
+                host: "127.0.0.1".to_string(),
+                port: Some(port),
+                allow_private: true,
+                allow_http: true,
+            }])
+            .expect("the egress policy holds");
+        let fetcher = crate::proxy::fetch::ProxyFetcher::new(
+            policy,
+            crate::proxy::fetch::FetchLimits::default(),
+            4,
+        );
+        let plane = std::sync::Arc::new(crate::proxy::ProxyPlane::new(
+            fetcher,
+            std::sync::Arc::new(StubLedger),
+        ));
+        let harness = UploadTestHarness::new_wired(
+            RepositoryFormat::Oci,
+            "unused",
+            json!({}),
+            the_roomy_limits(),
+            QuotaLimits::default(),
+            move |state| {
+                state
+                    .with_content_store(counting_for_state)
+                    .with_verified_spool_dir(spool_for_state)
+                    .with_proxy_plane(plane)
+            },
+        );
+        let mut config = AppConfig::default();
+        config.security.oci_api_enabled = true;
+        let router = build_router(harness.state.clone(), &config);
+        OciFixture {
+            router,
+            catalog: std::sync::Arc::clone(&harness.catalog),
+            counting,
+            _spool: spool,
+            _cas: cas,
+            _harness: harness,
+        }
+    }
+
     /// The negative: bytes that sit in the CAS but that the repository
     /// does not reference are not the repository's content. Neither GET
     /// nor HEAD discovers them, and neither reads the store for them.
@@ -1156,8 +1586,7 @@ mod tests {
         let envelope = the_bytes_of(get).await;
         let envelope: Value = serde_json::from_slice(&envelope).expect("the envelope");
         assert_eq!(
-            envelope["errors"][0]["code"],
-            "BLOB_UNKNOWN",
+            envelope["errors"][0]["code"], "BLOB_UNKNOWN",
             "the unreferenced digest is unknown, never served"
         );
         assert_eq!(

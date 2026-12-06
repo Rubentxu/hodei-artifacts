@@ -1178,6 +1178,46 @@ async fn the_served(
     // The bytes are read here, and not earlier: the gate has already said this
     // content can be served, and the conditional path has not paid for the
     // read.
+    //
+    // A **blob** does not materialize at all (HSP-409): the HEAD is a
+    // metadata answer over the row -- the gate and the conditions were
+    // already taken, and the store confirms existence without a body --
+    // and the GET serves through the strict read of the data plane, so
+    // what goes out is what was verified, under the digest that was
+    // verified. A manifest is a bounded JSON read and keeps its path:
+    // the media type it declares and the negotiation need the bytes.
+    if kind == TheKind::Blob {
+        if head {
+            let store = the_content_store(state)?;
+            match store.exists(&asset.digest).await {
+                Ok(true) => {}
+                Ok(false) | Err(_) => {
+                    return Err(OciFailure::unavailable("the content is not in the store"));
+                }
+            }
+            return Ok(crate::handlers::oci::oci_metadata_response(
+                asset.size_bytes,
+                "application/octet-stream",
+                &digest,
+            ));
+        }
+        let reader = crate::resolution::the_verified_reader(state)
+            .map_err(crate::handlers::oci::the_verified_failure)?;
+        let content = reader
+            .the_whole(&asset.digest, Some(asset.size_bytes))
+            .await
+            .map_err(|error| {
+                crate::handlers::oci::the_verified_failure(crate::resolution::the_verified_error(
+                    &error,
+                ))
+            })?;
+        return Ok(crate::handlers::oci::oci_verified_response(
+            content,
+            "application/octet-stream",
+            &digest,
+        ));
+    }
+
     let bytes = the_bytes(state, asset).await?;
 
     // The media type is stated by the manifest, not the client: the manifest
@@ -1275,11 +1315,13 @@ mod tests {
         RepositoryMode,
     };
     use hodei_evidence::ContentDigest;
-    use hodei_hub::blob::{BlobError, BlobStore, BlobReadSession, FileBlobStore, ReadPolicy, ReadRequest};
+    use hodei_hub::blob::{
+        BlobError, BlobReadSession, BlobStore, FileBlobStore, ReadPolicy, ReadRequest,
+    };
 
     use crate::quota::QuotaLimits;
-    use crate::upload_budget::test_support::UploadTestHarness;
     use crate::upload_budget::UploadBudgetLimits;
+    use crate::upload_budget::test_support::UploadTestHarness;
 
     /// The roomy budget: none of these cases is about saturation.
     fn the_roomy_limits() -> UploadBudgetLimits {
@@ -1390,9 +1432,8 @@ mod tests {
     async fn the_served_fixture() -> ServedFixture {
         let spool = tempfile::tempdir().expect("the spool directory");
         let cas = tempfile::tempdir().expect("the cas directory");
-        let counting = CountingStore::over(
-            FileBlobStore::new(cas.path().join("cas")).expect("the cas store"),
-        );
+        let counting =
+            CountingStore::over(FileBlobStore::new(cas.path().join("cas")).expect("the cas store"));
         let counting_for_state = std::sync::Arc::clone(&counting) as std::sync::Arc<dyn BlobStore>;
         let spool_for_state = spool.path().to_path_buf();
         let harness = UploadTestHarness::new_wired(
@@ -1426,7 +1467,9 @@ mod tests {
             updated_at: now,
         };
         // The blob, in the CAS, with the row that references it.
-        let content: Vec<u8> = (0u16..4096).map(|value| (value as u8).wrapping_add(11)).collect();
+        let content: Vec<u8> = (0u16..4096)
+            .map(|value| (value as u8).wrapping_add(11))
+            .collect();
         let digest = counting.put(&content).await.expect("the blob stored");
         let asset = AssetRecord {
             account: "acme".to_string(),
