@@ -29,6 +29,11 @@ static GLOBAL: Counting = Counting;
 
 struct Counting;
 
+/// The whole-process witness is ONE counter: the tests of this binary
+/// hold this guard for their whole body, so the windows never overlap,
+/// whatever the runner's thread count.
+static SEQUENTIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 static CURRENT: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 static BASELINE: AtomicUsize = AtomicUsize::new(0);
@@ -131,6 +136,8 @@ fn hex_of(bytes: &[u8]) -> String {
 /// commit is the counter.
 #[tokio::test]
 async fn a_cold_resume_commits_with_constant_memory_no_collect_of_the_staging() {
+    // The counting allocator is process-wide: the windows must not overlap.
+    let _serial = SEQUENTIAL.lock().await;
     let root = tempfile::tempdir().expect("a scratch root");
     let store = FileBlobStore::new(root.path()).expect("the file store");
     let content = the_content();
@@ -203,6 +210,8 @@ async fn a_cold_resume_commits_with_constant_memory_no_collect_of_the_staging() 
 /// leaving the hasher.
 #[tokio::test]
 async fn a_hot_commit_does_not_reread_the_staging() {
+    // The counting allocator is process-wide: the windows must not overlap.
+    let _serial = SEQUENTIAL.lock().await;
     let root = tempfile::tempdir().expect("a scratch root");
     let store = FileBlobStore::new(root.path()).expect("the file store");
     let content = the_content();
@@ -271,8 +280,7 @@ async fn an_altered_staging_aborts_the_cold_commit_without_a_public_reference() 
             .expect("the staging opens for the mutation");
         file.seek(SeekFrom::Start(written / 2))
             .expect("the seek lands");
-        file.write_all(&[0x5a])
-            .expect("the byte is flipped");
+        file.write_all(&[0x5a]).expect("the byte is flipped");
     }
 
     // The cold resume takes the journal's offset as truth and commits:
@@ -296,10 +304,7 @@ async fn an_altered_staging_aborts_the_cold_commit_without_a_public_reference() 
     // No public reference: the blob was never published and the staging
     // is gone.
     assert!(
-        !store
-            .exists(&digest)
-            .await
-            .expect("the store answers"),
+        !store.exists(&digest).await.expect("the store answers"),
         "the altered content was published under the declared digest"
     );
     assert!(
@@ -353,10 +358,7 @@ async fn a_staging_short_of_the_declared_offset_is_not_resumed() {
 
     // Nothing was published over doubtful bytes.
     assert!(
-        !store
-            .exists(&digest)
-            .await
-            .expect("the store answers"),
+        !store.exists(&digest).await.expect("the store answers"),
         "a staging the authority cannot vouch for was published"
     );
     assert!(

@@ -74,4 +74,6 @@ pub fn the_peak_extra() -> usize {
 /// another one's window is open would pollute its peak. Every test of a
 /// binary that carries this module holds this guard for its whole body,
 /// so the windows never overlap, whatever the runner's thread count.
-pub static SEQUENTIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// A tokio mutex because the holder awaits: a std guard across an await
+/// is exactly the interleaving this guard exists to forbid.
+pub static SEQUENTIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());

@@ -26,7 +26,7 @@ mod common;
 #[path = "common/memory_counter.rs"]
 mod memory_counter;
 
-use memory_counter::{begin, the_peak_extra, SEQUENTIAL};
+use memory_counter::{SEQUENTIAL, begin, the_peak_extra};
 
 use aws_sdk_s3::Client;
 use hodei_hub::blob::{BlobStore, CommitExpectation};
@@ -102,7 +102,11 @@ async fn the_cold_resume_verifies_by_stream(store: &S3BlobStore, client: &Client
         !cold.the_digest_covers_all(),
         "a cold resume cannot claim a full local digest"
     );
-    assert_eq!(cold.bytes_written(), declared, "the offset is the journal's");
+    assert_eq!(
+        cold.bytes_written(),
+        declared,
+        "the offset is the journal's"
+    );
     // The tail the buffer owed comes back through the resumed session:
     // its hasher stays partial, and the commit verifies against the
     // store.
@@ -131,10 +135,7 @@ async fn the_cold_resume_verifies_by_stream(store: &S3BlobStore, client: &Client
 
     // The verification was honest and the publication complete.
     assert_eq!(
-        store
-            .length(&digest)
-            .await
-            .expect("the blob is published"),
+        store.length(&digest).await.expect("the blob is published"),
         content.len() as u64,
         "the published blob is not the declared length"
     );
@@ -167,7 +168,7 @@ async fn the_cold_resume_verifies_by_stream(store: &S3BlobStore, client: &Client
 #[tokio::test]
 async fn localstack_cold_resume_verifies_by_stream() {
     // The counting allocator is process-wide: the windows must not overlap.
-    let _serial = SEQUENTIAL.lock().expect("the serial guard is not poisoned");
+    let _serial = SEQUENTIAL.lock().await;
     let bucket = common::localstack::a_unique_bucket("hsp406-stream");
     let client = common::localstack::a_client().await;
     common::localstack::a_bucket(&client, &bucket).await;
@@ -186,7 +187,7 @@ async fn localstack_cold_resume_verifies_by_stream() {
 #[tokio::test]
 async fn rustfs_cold_resume_verifies_by_stream() {
     // The counting allocator is process-wide: the windows must not overlap.
-    let _serial = SEQUENTIAL.lock().expect("the serial guard is not poisoned");
+    let _serial = SEQUENTIAL.lock().await;
     let bucket = common::rustfs::a_unique_bucket("hsp406-stream");
     let client = common::rustfs::a_client().await;
     common::rustfs::a_bucket(&client, &bucket).await;
@@ -220,7 +221,11 @@ fn the_parity_content() -> Vec<u8> {
 /// inside) aborts the cold commit without any public reference: the
 /// streaming verification names the lie, the staging is deleted and no
 /// blob exists.
-async fn an_altered_part_aborts_the_cold_commit(store: &S3BlobStore, client: &Client, bucket: &str) {
+async fn an_altered_part_aborts_the_cold_commit(
+    store: &S3BlobStore,
+    client: &Client,
+    bucket: &str,
+) {
     let content = the_parity_content();
     let digest = the_digest_of(&content);
 
@@ -276,10 +281,7 @@ async fn an_altered_part_aborts_the_cold_commit(store: &S3BlobStore, client: &Cl
 
     // No public reference and no staging left behind.
     assert!(
-        !store
-            .exists(&digest)
-            .await
-            .expect("the store answers"),
+        !store.exists(&digest).await.expect("the store answers"),
         "the altered content was published under the declared digest"
     );
     let leftovers = client
@@ -332,10 +334,7 @@ async fn a_journal_ahead_of_the_parts_is_not_resumed(store: &S3BlobStore) {
     // is aborted, nothing exists under the content's digest.
     let digest = the_digest_of(&content);
     assert!(
-        !store
-            .exists(&digest)
-            .await
-            .expect("the store answers"),
+        !store.exists(&digest).await.expect("the store answers"),
         "bytes the authority did not declare were published"
     );
     // And the session is not left half-open: the failed resume's verdict
@@ -409,10 +408,7 @@ async fn an_ambiguous_ack_settles_without_double_publication(
         "the ambiguous ACK duplicated the publication"
     );
     assert_eq!(
-        store
-            .length(&digest)
-            .await
-            .expect("the blob is there"),
+        store.length(&digest).await.expect("the blob is there"),
         content.len() as u64
     );
     store.verify(&digest).await.expect("the blob verifies");
@@ -422,7 +418,7 @@ async fn an_ambiguous_ack_settles_without_double_publication(
 #[tokio::test]
 async fn localstack_parity_of_the_cold_resume() {
     // The counting allocator is process-wide: the windows must not overlap.
-    let _serial = SEQUENTIAL.lock().expect("the serial guard is not poisoned");
+    let _serial = SEQUENTIAL.lock().await;
     let bucket = common::localstack::a_unique_bucket("hsp406-parity");
     let client = common::localstack::a_client().await;
     common::localstack::a_bucket(&client, &bucket).await;
@@ -443,7 +439,7 @@ async fn localstack_parity_of_the_cold_resume() {
 #[tokio::test]
 async fn rustfs_parity_of_the_cold_resume() {
     // The counting allocator is process-wide: the windows must not overlap.
-    let _serial = SEQUENTIAL.lock().expect("the serial guard is not poisoned");
+    let _serial = SEQUENTIAL.lock().await;
     let bucket = common::rustfs::a_unique_bucket("hsp406-parity");
     let client = common::rustfs::a_client().await;
     common::rustfs::a_bucket(&client, &bucket).await;

@@ -56,9 +56,11 @@ async fn a_lost_ack_is_reconciled_by_the_journal_without_double_publication() {
     let root = tempfile::tempdir().expect("a scratch root");
     let store = Arc::new(FileBlobStore::new(root.path()).expect("the file store"));
     let journal: Arc<dyn SessionJournal> = Arc::new(MemoryJournal::new());
-    let replica_a = UploadRegistry::with_journal(Duration::from_secs(3600), 8, Arc::clone(&journal));
+    let replica_a =
+        UploadRegistry::with_journal(Duration::from_secs(3600), 8, Arc::clone(&journal));
     // The retry lands on "another replica": the same authority, no seat.
-    let replica_b = UploadRegistry::with_journal(Duration::from_secs(3600), 8, Arc::clone(&journal));
+    let replica_b =
+        UploadRegistry::with_journal(Duration::from_secs(3600), 8, Arc::clone(&journal));
 
     let content = the_content(7);
     let digest = the_digest_of(&content);
@@ -137,10 +139,7 @@ async fn a_lost_ack_is_reconciled_by_the_journal_without_double_publication() {
     // content: the retry did not guess from the blob's existence, and it
     // did not duplicate anything.
     assert!(
-        store
-            .exists(&digest)
-            .await
-            .expect("the store answers"),
+        store.exists(&digest).await.expect("the store answers"),
         "the first close's publication vanished"
     );
     store.verify(&digest).await.expect("the blob verifies");
@@ -162,7 +161,10 @@ async fn a_lost_ack_is_reconciled_by_the_journal_without_double_publication() {
     );
     // And the reconciliation added no publication: the blob is still the
     // one, verified.
-    store.verify(&digest).await.expect("the blob still verifies");
+    store
+        .verify(&digest)
+        .await
+        .expect("the blob still verifies");
 }
 
 /// AC3 — cancelling a session cleans ONLY its own resources.
@@ -345,7 +347,10 @@ async fn write_and_advance(
         if !piece.is_empty() {
             writer.append(piece).await.expect("the piece is written");
         }
-        session.flush_durable().await.expect("the bytes are durable")
+        session
+            .flush_durable()
+            .await
+            .expect("the bytes are durable")
     };
     match registry.advance(id, version, durable).await {
         Advance::Admitted(next) => {
