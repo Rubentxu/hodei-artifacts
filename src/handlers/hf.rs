@@ -83,10 +83,8 @@ use hodei_catalog::{
     },
 };
 use hodei_evidence::domain::content::ContentDigest;
-use hodei_hub::BlobStore;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use url::Url;
 
 use super::raw::{
@@ -101,12 +99,10 @@ use crate::publication::{
     AuthorizedWrite, ImmutableAssetPublication, SnapshotSpec, SnapshotTransition, authorize_write,
     publish_immutable_in_state, update_snapshot_in_state,
 };
+use crate::resolution::{
+    the_verified_body, the_verified_error, the_verified_reader, the_verified_window_body,
+};
 use crate::signed_url::{Claims, Scope};
-
-/// The chunk the CAS delivers per read: the same size with which
-/// the spike fixture served its 256 MiB, and the one that keeps the server's
-/// RSS bounded while the client writes to disk.
-const THE_CHUNK: u64 = 64 * 1024;
 
 /// What happens to a request that cannot be served.
 #[derive(Debug)]
@@ -764,16 +760,23 @@ async fn the_blob(
     crate::trust::admit(state, context.account().as_str(), &backing, &asset.digest)
         .await
         .map_err(the_admission_error)?;
-    the_bytes(state, &asset, meta, head, &served, range, correlation)
+    the_bytes(state, &asset, meta, head, &served, range, correlation).await
 }
 
-/// The bytes of a blob, from the CAS.
+/// The bytes of a blob, from the CAS, through the common verified reader.
 ///
 /// The response carries the dialect's metadata (the commit, the etag
 /// that is the sha256 of the content and its length), the `ETag` of the
 /// classic hub and, when the client asks for a span, the `206` and the
-/// `Content-Range` that say which span it is.
-fn the_bytes(
+/// `Content-Range` that say which span it is. Every byte on the wire
+/// comes from **what was verified** (HSP-405): ONE native read session
+/// verifies the object the store holds NOW against the sha256 the
+/// catalog names -- the verdict's own buffer on the small route, the
+/// private spool in bounded chunks on the large one -- and the serving
+/// never touches the source again. A blob altered after its publication
+/// never arrives as the file the `ETag` names: the strict read refuses
+/// before its first byte.
+async fn the_bytes(
     state: &AppState,
     asset: &AssetRecord,
     meta: &BlobMeta,
@@ -803,11 +806,35 @@ fn the_bytes(
     };
     let span = if length == 0 { 0 } else { last - first + 1 };
     let body = if head {
+        // The HEAD contract is metadata: existence and length, without
+        // reading a byte it does not serve.
         Body::empty()
     } else {
-        let store = Arc::clone(the_content_store(state)?);
-        let digest = asset.digest.clone();
-        the_streamed_body(store, digest, span, first)
+        // The strict read: the trust admission above and the
+        // authorization of the surface were taken before this line and
+        // never travel inside the reader. The Range keeps its dialect:
+        // the interval is carved from what was verified, never from the
+        // source again.
+        let reader = the_verified_reader(state).map_err(Failure::Raw)?;
+        let content = match asked {
+            crate::raw::range::RangeRequest::Single { first, last } => {
+                let served_span = last - first + 1;
+                reader
+                    .the_range(&asset.digest, Some(length), first, served_span)
+                    .await
+                    .map_err(|error| Failure::Raw(the_verified_error(&error)))?
+            }
+            crate::raw::range::RangeRequest::Whole => reader
+                .the_whole(&asset.digest, Some(length))
+                .await
+                .map_err(|error| Failure::Raw(the_verified_error(&error)))?,
+        };
+        match asked {
+            crate::raw::range::RangeRequest::Single { first, last } => {
+                the_verified_window_body(content, Some((first, last - first + 1)))
+            }
+            crate::raw::range::RangeRequest::Whole => the_verified_body(content),
+        }
     };
     let mut response = if partial {
         (StatusCode::PARTIAL_CONTENT, body).into_response()
@@ -854,42 +881,6 @@ fn the_bytes(
         response.headers_mut().insert(header::CONTENT_RANGE, value);
     }
     Ok(response)
-}
-
-/// The blob bytes as a streaming body: CAS chunks that
-/// go out as they arrive.
-///
-/// `size` is how many bytes are served and `from` is where they start:
-/// a range that does not start at the beginning reads its own span and
-/// not the one that follows it.
-fn the_streamed_body(
-    store: Arc<dyn BlobStore>,
-    digest: ContentDigest,
-    size: u64,
-    from: u64,
-) -> Body {
-    let end = from.saturating_add(size);
-    let stream = futures_util::stream::try_unfold(
-        (store, digest, end, from),
-        |(store, digest, end, offset)| async move {
-            if offset >= end {
-                return Ok::<
-                    Option<(Bytes, (Arc<dyn BlobStore>, ContentDigest, u64, u64))>,
-                    std::io::Error,
-                >(None);
-            }
-            let length = THE_CHUNK.min(end - offset);
-            let bytes = store
-                .read_range(&digest, offset, length)
-                .await
-                .map_err(|error| std::io::Error::other(error.to_string()))?;
-            Ok(Some((
-                Bytes::from(bytes),
-                (store, digest, end, offset + length),
-            )))
-        },
-    );
-    Body::from_stream(stream)
 }
 
 // ---------------------------------------------------------------------------
@@ -2142,7 +2133,7 @@ async fn the_proxy_blob(
         sha256: digest.to_string(),
         size: asset.size_bytes,
     };
-    the_bytes(state, &asset, &meta, head, &None, range, correlation)
+    the_bytes(state, &asset, &meta, head, &None, range, correlation).await
 }
 
 /// The resolve `302` of a pinned revision.
