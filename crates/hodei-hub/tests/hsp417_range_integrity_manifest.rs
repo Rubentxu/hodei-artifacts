@@ -1,40 +1,44 @@
 //! HSP-417 — [LST-14] The authenticated per-fragment integrity manifest
-//! for `Range`, taken **red first**.
+//! for `Range`.
+//!
+//! # The red first, and what closed it
 //!
 //! The strict promise of the platform (HSP-405) is: no byte of client
 //! content goes out before the SHA-256 and the length of exactly what is
-//! about to be served have been checked. For a `Range` that promise is
-//! kept today by verifying the **whole** artifact first and carving the
-//! window afterwards: correct, but the cost of a 4 KiB range is the
-//! whole object -- disk spool included --, and past the declared spool
-//! ceiling the answer is a refusal.
+//! about to be served have been checked. For a `Range` that promise was
+//! kept by verifying the **whole** artifact first and carving the window
+//! afterwards: correct, but the cost of a 4 KiB range was the whole
+//! object, and past the declared spool ceiling the answer was a refusal.
 //!
-//! LST-14 delivers the escape: a small authenticated manifest of block
-//! hashes, bound to the full SHA-256 digest, the length, the order and
-//! the version of the artifact verified at publication. A small `Range`
-//! then reads ONLY the blocks it needs, verifies each of them COMPLETELY
-//! before serving the requested window, and falls back to the conservative
-//! strict route when the evidence is absent or obsolete.
+//! The RED of this suite -- `a_small_range_today_demands_the_whole_object_
+//! from_the_source`, commit 39cba3e, marked NO ENTREGA -- named that hole
+//! with a number: a 4 KiB window of a 2 MiB object cost 2097152 bytes
+//! served from the source, against the bounded amplification LST-14
+//! promises (135168: the window plus two edge blocks).
 //!
-//! What this suite holds against the routes of the base (`aaacc1b`):
+//! The delivery (commit 060d481, `hodei_hub::integrity_manifest`) closes
+//! the red: a small canonical manifest of block hashes is sealed at
+//! publication -- in ONE streaming pass, only after the verdicts of the
+//! full SHA-256 and the length -- and a small `Range` then reads ONLY the
+//! blocks it needs, verifying each of them COMPLETELY against the sealed
+//! table before serving the window. The red assertion is evolved here
+//! (the HSP-405 precedent): the same bound, now demanded of the route
+//! that carries evidence.
 //!
-//! - `a_small_range_today_demands_the_whole_object_from_the_source` is
-//!   the RED of the task: the only `Range` route today -- the strict
-//!   reader of the transfer seam -- serves a 4 KiB window of a 2 MiB
-//!   object by reading the WHOLE object from the source (2097152 bytes),
-//!   while the bounded amplification LST-14 promises is the window plus
-//!   at most two edge blocks (135168 bytes). The red fails on purpose:
-//!   this commit delivers NO manifest. It is the hole, named, with a
-//!   number.
-//! - The guardrails pin the contract that must survive the delivery: a
-//!   mutated block under a strict `Range` is a refusal without bytes
-//!   (today the seam verifies the whole and refuses), and a healthy
-//!   strict `Range` serves exactly the asked window.
+//! What this suite holds:
 //!
-//! The falsable question of the task -- "can a manifest of ANOTHER blob
-//! vouch for a corrupted range?" -- is answered by the delivery's focus
-//! tests: the manifest binds the full digest and the length, and a
-//! foreign or tampered binding is a refusal before any byte.
+//! - The guardrails that must survive the delivery: a strict `Range` of a
+//!   healthy object serves exactly the asked window, and a mutated block
+//!   under a strict `Range` is a refusal without bytes.
+//! - The closed red: a small range under a sealed manifest stays inside
+//!   the bounded amplification and pays ONE block, not the object.
+//! - The falsable question of the task -- "can a manifest of ANOTHER blob
+//!   vouch for a corrupted range?" -- is answered NO: a foreign manifest
+//!   planted under another blob's name is refused by its binding (digest
+//!   and length) before any byte of the source.
+//! - The route with its counters (AC#3): without evidence the conservative
+//!   strict route takes it (counted as a fallback); with authentic
+//!   evidence the manifest route serves the window from one block.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,14 +47,17 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{
-    BlobError, BlobReadSession, BlobStore, BlobWriteSession, FileBlobStore, ReadPolicy,
-    ReadRequest, ReadSessionInfo,
+    the_manifest_sidecar_name, BlobError, BlobReadSession, BlobStore, BlobWriteSession,
+    FileBlobStore, ReadPolicy, ReadRequest, ReadSessionInfo,
+};
+use hodei_hub::integrity_manifest::{
+    self, IntegrityManifestError, RangeEvidence, RangeIntegrityAccounting,
 };
 use hodei_hub::verified_read::{VerifiedReadError, VerifiedReader};
 use tempfile::TempDir;
 
-/// The block size the laboratory's manifests will use once delivered:
-/// the bound of the amplification is expressed in blocks of this size.
+/// The block size the manifests use: the amplification bound is
+/// expressed in blocks of this size.
 const BLOCK_SIZE: u64 = 64 * 1024;
 
 /// The object under test: 2 MiB, above the small limit of the reader, so
@@ -64,10 +71,14 @@ const RANGE_LEN: u64 = 4 * 1024;
 /// window plus at most two edge blocks (the blocks at both borders).
 const THE_BOUNDED_AMPLIFICATION: u64 = RANGE_LEN + 2 * BLOCK_SIZE;
 
-/// The content under test: a deterministic pattern, so every test knows
-/// exactly which bytes a window must carry.
+/// The content under test: a deterministic pattern with a prime period,
+/// so every block of the object carries a different hash.
+fn the_content_of(length: u64) -> Vec<u8> {
+    (0..length).map(|index| (index % 251) as u8).collect()
+}
+
 fn the_content() -> Vec<u8> {
-    (0u8..=255).cycle().take(OBJECT_LEN as usize).collect()
+    the_content_of(OBJECT_LEN)
 }
 
 /// The counting double of a read session: every chunk it serves is
@@ -102,7 +113,8 @@ impl BlobReadSession for CountingSession {
 
 /// The counting store: every byte a read serves is counted into the
 /// shared counter, and the sessions count their chunks. Writing is not
-/// serving: the counter stays at what the reads take.
+/// serving: the counter stays at what the reads take. The sidecars are
+/// delegated untouched -- they are evidence, not served content.
 struct CountingStore {
     inner: FileBlobStore,
     served: Arc<AtomicU64>,
@@ -200,6 +212,18 @@ impl BlobStore for CountingStore {
     fn the_write_hash_ledger(&self) -> Option<&hodei_hub::blob::WriteHashLedger> {
         self.inner.the_write_hash_ledger()
     }
+
+    async fn put_sidecar(&self, name: &str, bytes: &[u8]) -> Result<(), BlobError> {
+        self.inner.put_sidecar(name, bytes).await
+    }
+
+    async fn get_sidecar(&self, name: &str) -> Result<Option<Vec<u8>>, BlobError> {
+        self.inner.get_sidecar(name).await
+    }
+
+    async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
+        self.inner.remove_sidecar(name).await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -258,22 +282,20 @@ async fn a_mutated_block_under_a_strict_range_is_a_refusal_without_bytes() {
 }
 
 // ---------------------------------------------------------------------------
-// The RED of the task: the small range costs the whole object today
+// The RED of the task, CLOSED by the delivery: the bound now holds
 // ---------------------------------------------------------------------------
 
-/// RED (NO ENTREGA): a 4 KiB range of a 2 MiB object demands the WHOLE
-/// object from the source.
+/// The red of the task, closed: a small range under the sealed manifest
+/// stays inside the bounded amplification and pays ONE block.
 ///
-/// The only `Range` route of the base is the strict reader of the
-/// transfer seam: with no block manifest to trust, it verifies the whole
-/// artifact first -- here, 2097152 bytes streamed from the source -- and
-/// carves the window afterwards. The bounded amplification LST-14
-/// promises for a small range is the window plus at most two edge blocks
-/// (135168 bytes): the assertion below fails on the base on purpose, and
-/// this commit delivers NO manifest. It is the hole, named, with a
-/// number.
+/// On the base this same assertion failed on purpose (2097152 bytes
+/// served for a 4096-byte window): the strict route verified the WHOLE
+/// object. The delivery seals a manifest at publication -- after the
+/// verdicts of the full SHA-256 and the length, in one pass -- and the
+/// range route then reads only the blocks the window touches. The
+/// publication pass is not counted here: the bound is about the RANGE.
 #[tokio::test]
-async fn a_small_range_today_demands_the_whole_object_from_the_source() {
+async fn a_small_range_under_the_sealed_manifest_stays_inside_the_bound() {
     let directory = TempDir::new().expect("the temporal directory");
     let served = Arc::new(AtomicU64::new(0));
     let store = CountingStore {
@@ -283,30 +305,193 @@ async fn a_small_range_today_demands_the_whole_object_from_the_source() {
     let content = the_content();
     let digest = store.inner.put(&content).await.expect("the content is stored");
 
-    let spool = TempDir::new().expect("the spool directory");
-    let reader = VerifiedReader::strict(
-        Arc::new(store),
-        None,
-        spool.path(),
-        BLOCK_SIZE,
-    );
-    let verified = reader
-        .the_range(&digest, Some(OBJECT_LEN), 0, RANGE_LEN)
+    // Publication: the seal is the price paid once, at write time.
+    let manifest = integrity_manifest::seal(&store, &digest, OBJECT_LEN, BLOCK_SIZE)
         .await
-        .expect("the strict range serves a healthy object");
-    // The window is still exactly the asked one: the red is about the
-    // COST, not about the bytes.
-    let window = verified.the_interval(0, RANGE_LEN).await.expect("the window");
-    assert_eq!(window, content[..RANGE_LEN as usize]);
+        .expect("the seal only after the full verdicts");
+    assert_eq!(manifest.total_length, OBJECT_LEN);
+    assert_eq!(manifest.block_hashes.len(), (OBJECT_LEN / BLOCK_SIZE) as usize);
+
+    // The counter measures the RANGE, not the publication.
+    served.store(0, Ordering::SeqCst);
+
+    let window = integrity_manifest::the_verified_range(
+        &store,
+        &digest,
+        Some(OBJECT_LEN),
+        0,
+        RANGE_LEN,
+    )
+    .await
+    .expect("the manifest range of a healthy object");
+    assert_eq!(window.bytes, content[..RANGE_LEN as usize]);
+    assert_eq!(window.object_length, OBJECT_LEN);
+    assert_eq!(window.blocks_in_object, (OBJECT_LEN / BLOCK_SIZE) as u32);
+    // The window [0, 4 KiB) touches exactly one block of 64 KiB.
+    assert_eq!(window.blocks_read, 1);
+    assert_eq!(window.source_bytes_read, BLOCK_SIZE);
 
     let served = served.load(Ordering::SeqCst);
     assert!(
         served <= THE_BOUNDED_AMPLIFICATION,
-        "ROJO (NO ENTREGA, HSP-417): the strict range served {served} bytes \
-         from the source for a {RANGE_LEN}-byte window of a {OBJECT_LEN}-byte \
-         object; the bounded amplification LST-14 promises is at most \
-         {THE_BOUNDED_AMPLIFICATION} (the window plus two edge blocks of \
-         {BLOCK_SIZE}). The base verifies the WHOLE object for any range: \
-         the per-fragment manifest is not delivered yet."
+        "the manifest range served {served} bytes for a {RANGE_LEN}-byte \
+         window; the bound LST-14 promises is {THE_BOUNDED_AMPLIFICATION}"
+    );
+    // The cost the window declares is the cost that was paid: the
+    // counters are the witness (AC#3).
+    assert_eq!(served, window.source_bytes_read);
+}
+
+// ---------------------------------------------------------------------------
+// The falsable question of the task, answered NO
+// ---------------------------------------------------------------------------
+
+/// "Can a manifest of ANOTHER blob vouch for a corrupted range?" NO.
+///
+/// The forger seals blob B, plants B's manifest under blob A's sidecar
+/// name, and corrupts A's bytes behind the store. The route asks for the
+/// evidence by A's name, checks the BINDING -- the full digest and the
+/// length the trusted metadata declares -- and refuses: a foreign
+/// manifest is not a fallback signal, it is a refusal, before any byte of
+/// the source.
+#[tokio::test]
+async fn a_manifest_of_another_blob_cannot_vouch_for_a_corrupted_range() {
+    let directory = TempDir::new().expect("the temporal directory");
+    let served = Arc::new(AtomicU64::new(0));
+    let store = CountingStore {
+        inner: FileBlobStore::new(directory.path()).expect("the file store"),
+        served: Arc::clone(&served),
+    };
+    let content_a = the_content();
+    let digest_a = store.inner.put(&content_a).await.expect("blob A");
+    // Blob B: a different length, so the forgery fails the binding twice
+    // (digest and length), never once.
+    let content_b = the_content_of(OBJECT_LEN / 2);
+    let digest_b = store.inner.put(&content_b).await.expect("blob B");
+    let manifest_b = integrity_manifest::seal(&store, &digest_b, OBJECT_LEN / 2, BLOCK_SIZE)
+        .await
+        .expect("B is sealed");
+
+    // The corruption lives behind the store: a same-size mutation of A.
+    let path = store.inner.the_path_of(&digest_a);
+    let mut bytes = std::fs::read(&path).expect("the stored blob");
+    let mid = bytes.len() / 2;
+    bytes[mid] ^= 0xff;
+    std::fs::write(&path, &bytes).expect("the tampered blob");
+
+    // The forgery: B's manifest under A's name.
+    store
+        .inner
+        .put_sidecar(&the_manifest_sidecar_name(&digest_a), &manifest_b.the_bytes())
+        .await
+        .expect("the planted sidecar");
+    served.store(0, Ordering::SeqCst);
+
+    let answer = integrity_manifest::the_verified_range(
+        &store,
+        &digest_a,
+        Some(OBJECT_LEN),
+        0,
+        RANGE_LEN,
+    )
+    .await;
+    assert!(
+        matches!(answer, Err(IntegrityManifestError::BindingMismatch { .. })),
+        "a foreign manifest must be refused by its binding before any \
+         byte: {answer:?}"
+    );
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        0,
+        "the refusal emits no byte of the source"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The route and its counters: opt-in, conservative, evidenced
+// ---------------------------------------------------------------------------
+
+/// The route pays ONE block with authentic evidence and the WHOLE object
+/// without it -- and the counters say which happened (AC#3).
+///
+/// Opt-in by construction: nothing in the serving path seals or reads a
+/// manifest unless it is wired, and a range without evidence takes the
+/// conservative strict route of HSP-405 -- consumed as it is, never
+/// modified -- counted as a fallback, never a degraded range.
+#[tokio::test]
+async fn the_route_serves_by_manifest_with_evidence_and_falls_back_without_it() {
+    let directory = TempDir::new().expect("the temporal directory");
+    let spool = TempDir::new().expect("the spool directory");
+    let served = Arc::new(AtomicU64::new(0));
+    let the_store = |served: Arc<AtomicU64>| CountingStore {
+        inner: FileBlobStore::new(directory.path()).expect("the file store"),
+        served,
+    };
+    let content = the_content();
+    let store = the_store(Arc::clone(&served));
+    let digest = store.inner.put(&content).await.expect("the content is stored");
+    let accounting = RangeIntegrityAccounting::default();
+
+    // Without evidence: the conservative strict route, counted.
+    let answer = integrity_manifest::the_range(
+        Arc::new(store),
+        None,
+        spool.path(),
+        BLOCK_SIZE,
+        &digest,
+        Some(OBJECT_LEN),
+        1000,
+        RANGE_LEN,
+        Some(&accounting),
+    )
+    .await
+    .expect("the strict fallback serves a healthy object");
+    let RangeEvidence::Strict(verified) = &answer else {
+        panic!("without evidence the route must take the strict fallback");
+    };
+    let window = verified
+        .the_interval(1000, RANGE_LEN)
+        .await
+        .expect("the carved window");
+    assert_eq!(window, content[1000..1000 + RANGE_LEN as usize]);
+    let snapshot = accounting.the_snapshot();
+    assert_eq!(snapshot.strict_fallbacks, 1);
+    assert_eq!(snapshot.manifest_ranges_served, 0);
+    assert_eq!(snapshot.blocks_read, 0);
+
+    // With evidence: the manifest route, one block, counted. The store
+    // is re-opened on the same directory -- the evidence and the blob
+    // live side by side, and the route is bound to one store and one
+    // digest for its whole life.
+    let store = the_store(Arc::clone(&served));
+    integrity_manifest::seal(&store, &digest, OBJECT_LEN, BLOCK_SIZE)
+        .await
+        .expect("the seal");
+    served.store(0, Ordering::SeqCst);
+    let answer = integrity_manifest::the_range(
+        Arc::new(store),
+        None,
+        spool.path(),
+        BLOCK_SIZE,
+        &digest,
+        Some(OBJECT_LEN),
+        1000,
+        RANGE_LEN,
+        Some(&accounting),
+    )
+    .await
+    .expect("the manifest range");
+    let RangeEvidence::Manifest(window) = &answer else {
+        panic!("with authentic evidence the route must serve by manifest");
+    };
+    assert_eq!(window.bytes, content[1000..1000 + RANGE_LEN as usize]);
+    assert_eq!(window.blocks_read, 1);
+    let snapshot = accounting.the_snapshot();
+    assert_eq!(snapshot.manifest_ranges_served, 1);
+    assert_eq!(snapshot.blocks_read, 1);
+    assert_eq!(snapshot.source_bytes_read, BLOCK_SIZE);
+    assert!(
+        served.load(Ordering::SeqCst) <= THE_BOUNDED_AMPLIFICATION,
+        "the manifest range stayed inside the bound"
     );
 }
