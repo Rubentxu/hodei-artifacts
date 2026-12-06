@@ -3818,13 +3818,24 @@ mod hsp412_write_strategy_tests {
             0,
             "todo lo escrito esta en el buffer: nada es durable"
         );
-        // And the snapshot of a store whose sessions never flew: zeros,
-        // the route witness starts honest.
+        // And the snapshot of a store whose sessions never flew: the
+        // OBJECT-STORE operations are zeros -- the route witness starts
+        // honest --, and the hasher ledger (HSP-414 AC4) counts exactly
+        // the session's own hasher, the single owner (HSP-414 AC1).
+        // Nobody crossed the publication barrier: nothing was published.
         let snapshot = store.the_write_route_snapshot();
         assert_eq!(
-            snapshot,
-            WriteRouteSnapshot::default(),
+            snapshot.the_total_operations(),
+            0,
             "una tienda sin publicaciones no gasto ninguna operacion"
+        );
+        assert_eq!(
+            snapshot.hashers_started, 1,
+            "una sesion abierta, un hasher empezado: el unico propietario"
+        );
+        assert_eq!(
+            snapshot.gate_lock_waits, 0,
+            "nadie cruzo la barrera sin publicar"
         );
     }
 
@@ -3875,11 +3886,13 @@ mod hsp412_write_strategy_tests {
 
         // The offline witness: the refusal cost zero operations -- the
         // guard fires before anything flies, so nothing was published
-        // anywhere.
-        assert_eq!(
-            store.the_write_route_snapshot(),
-            WriteRouteSnapshot::default(),
-        );
+        // anywhere. The extended witness (HSP-414 AC4) agrees: the
+        // session's own hasher is the ledger's only count, and the
+        // refusal never reached the publication barrier.
+        let snapshot = store.the_write_route_snapshot();
+        assert_eq!(snapshot.the_total_operations(), 0);
+        assert_eq!(snapshot.hashers_started, 1);
+        assert_eq!(snapshot.gate_lock_waits, 0);
     }
 
     /// The route's limits report names the memory bounds the decision
