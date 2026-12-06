@@ -49,7 +49,7 @@
 //! It does not run a server, does not install a package, does not rewrite
 //! a signature and does not keep a credential. A descriptor is a document.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use axum::{
@@ -1490,6 +1490,18 @@ async fn the_group_page(
             break 'walk;
         }
     }
+    // The mark of the latest is a statement about **the names the page
+    // serves**, whatever the filter asked: the latest of every returned
+    // name is read by the identity, once per name, so the ordinary listing
+    // and the exact version filter answer the same mark the `latest`
+    // filter does.
+    for name in page
+        .iter()
+        .map(|record| record.name.clone())
+        .collect::<BTreeSet<_>>()
+    {
+        latest.of_group(state, context, group, &name).await?;
+    }
     let next = if follows && page.len() == query.limit {
         page.last()
             .map(|record| mcp::Cursor::of(&record.name, &record.version))
@@ -1968,6 +1980,18 @@ async fn the_page_of_records(
         if !window.more {
             break;
         }
+    }
+    // The mark of the latest is a statement about **the names the page
+    // serves**, whatever the filter asked: the latest of every returned
+    // name is read by the identity, once per name, so the ordinary listing
+    // and the exact version filter answer the same mark the `latest`
+    // filter does.
+    for name in records
+        .iter()
+        .map(|record| record.name.clone())
+        .collect::<BTreeSet<_>>()
+    {
+        latest.of_private(state, context, repository, &name).await?;
     }
     let next = if follows && records.len() == query.limit {
         records
