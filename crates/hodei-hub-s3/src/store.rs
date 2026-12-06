@@ -1278,15 +1278,24 @@ impl S3BlobWriteSession {
         let bucket = self.config.bucket.clone();
         let key = self.staging_key.clone();
         let upload_id = self.upload_id.clone();
+        // The same gate as `conditional_put`: the part's integrity
+        // condition travels only where the declaration accredits it.
+        // Unaccredited, the header is NOT sent -- a backend that would
+        // refuse it cannot kill the part with an unnamed error -- and
+        // the authority on the bytes remains the in-process hasher the
+        // commit checks before completing.
+        let accredits_checksum = self.capabilities.accredits(S3Operation::PartChecksum);
         let handle = tokio::spawn(async move {
-            let md5 = S3BlobStore::content_md5(&bytes);
-            let sent = client
+            let mut request = client
                 .upload_part()
                 .bucket(&bucket)
                 .key(&key)
                 .upload_id(&upload_id)
-                .part_number(number)
-                .content_md5(md5)
+                .part_number(number);
+            if accredits_checksum {
+                request = request.content_md5(S3BlobStore::content_md5(&bytes));
+            }
+            let sent = request
                 .body(ByteStream::from(bytes))
                 .send()
                 .await

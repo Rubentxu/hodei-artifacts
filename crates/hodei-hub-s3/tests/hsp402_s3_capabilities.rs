@@ -344,6 +344,14 @@ async fn a_backend_that_refuses_a_duplicate_with_409_conflict_is_not_an_unavaila
         "both publications carried the accredited condition: {acc}",
         acc = double.conditional_requests_seen()
     );
+    // And both carried the accredited part checksum too: the gate
+    // withholds where the declaration withholds, and sends where it
+    // accredits (P2-1).
+    assert!(
+        double.checksum_requests_seen() >= 2,
+        "the accredited profile sends the Content-MD5 it declares: {cs}",
+        cs = double.checksum_requests_seen()
+    );
 }
 
 /// AC1 (the conservative session): the multipart publication of a
@@ -390,6 +398,15 @@ async fn an_unaccredited_publish_verifies_the_destination_and_repairs_it() {
         double.conditional_requests_seen(),
         0,
         "the conservative publication sends no condition"
+    );
+    // The part checksum is gated by the same declaration: unaccredited,
+    // no `Content-MD5` travels either -- a backend that would refuse the
+    // header cannot kill the part with an unnamed error, and the bytes
+    // remain governed by the commit's hasher (P2-1).
+    assert_eq!(
+        double.checksum_requests_seen(),
+        0,
+        "the conservative session sends no Content-MD5 either"
     );
 }
 

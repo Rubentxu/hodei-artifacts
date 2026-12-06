@@ -76,6 +76,10 @@ pub struct ConditionalDouble {
     /// the observable difference between a store that sends what its
     /// declaration accredits and one that sends nothing unaccredited.
     conditional_requests: std::sync::atomic::AtomicU64,
+    /// How many requests arrived carrying a `Content-MD5` integrity
+    /// condition: the same observable difference, for the part
+    /// checksum the declaration accredits or withholds.
+    checksum_requests: std::sync::atomic::AtomicU64,
 }
 
 impl ConditionalDouble {
@@ -86,6 +90,7 @@ impl ConditionalDouble {
             buckets: std::sync::Mutex::new(HashMap::new()),
             etag_counter: std::sync::atomic::AtomicU64::new(1),
             conditional_requests: std::sync::atomic::AtomicU64::new(0),
+            checksum_requests: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -100,13 +105,24 @@ impl ConditionalDouble {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Counts one request when it carries any precondition header.
+    /// How many requests carried a `Content-MD5` so far.
+    pub fn checksum_requests_seen(&self) -> u64 {
+        self.checksum_requests
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts one request when it carries any precondition header, and
+    /// one when it carries the part checksum's integrity condition.
     fn count_conditional(&self, request: &Request) {
         let carries = ["if-none-match", "if-match", "x-amz-copy-source-if-match"]
             .iter()
             .any(|name| request.header(name).is_some());
         if carries {
             self.conditional_requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        if request.header("content-md5").is_some() {
+            self.checksum_requests
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
     }
