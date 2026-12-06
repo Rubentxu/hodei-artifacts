@@ -325,8 +325,14 @@ def verify_arch_manifest(manifest_path):
         if isinstance(declared, int) and declared != len(observations):
             die(f"the manifest declares {declared} conformance observation(s), "
                 f"the report carries {len(observations)}")
+        # The link is BY COMMIT through the signed manifest: the report
+        # carries no digest field of its own, and no check here ties an
+        # observation to an OCI digest — what ties the receipts to the
+        # artifact is that the same signed manifest names the report's
+        # digest next to the artifact digests and that every observation
+        # names the manifest's commit. Say the link that exists.
         print(f"conformance: {len(observations)} observation(s) of build {m['commit'][:12]} "
-              f"linked to artifact {m['oci']['digest']}")
+              f"carried by the signed manifest of {m['arch']}")
     return m
 
 

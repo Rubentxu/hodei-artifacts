@@ -390,6 +390,21 @@ for path in sorted(receipt_paths):
             )
             raise SystemExit(1)
         reference = f"{suite}::{case}"
+        # The rule is per OBSERVATION, not per envelope: a receipt whose
+        # envelope names this build can still carry an observation of
+        # another build (a stale or tampered receipt in a directory that
+        # is not cleaned between builds), and the verifier refuses any
+        # observation whose commit is not the release commit. Filtering
+        # the envelope alone would package a bundle its own verifier
+        # kills, so the same rule is applied here, observation by
+        # observation (P2 of the goldfish review of HSP-396).
+        observation_commit = observation.get("commit")
+        if observation_commit != release_commit:
+            print(
+                f"observation excluded (other build): `{reference}` of "
+                f"{path} claims build {observation_commit}"
+            )
+            continue
         if reference in seen:
             print(
                 f"error: two receipts observe `{reference}`: one case, one "

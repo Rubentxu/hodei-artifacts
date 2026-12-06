@@ -148,9 +148,15 @@ fn write_receipt(case: &str, route: &str) {
 /// receipt path is one file per case, overwritten by the next run: a
 /// failure of this run REPLACES whatever a previous run of the same case
 /// left behind (HSP-396 F09), so a positive receipt of a run that is no
-/// more can never travel with a release while the last run failed. The
+/// more cannot travel with a release while the last run failed. The
 /// identity fields stay the same — who ran, on which build, through
-/// which route — and the outcome says what this run saw.
+/// which route — and the outcome says what this run saw. Declared limit
+/// (goldfish review of HSP-396): this replacement only happens when the
+/// failure unwinds. A death WITHOUT unwind — `SIGKILL`, the OOM killer,
+/// a harness timeout, `panic = "abort"` — reaches no code at all and
+/// leaves whatever the previous run wrote: a possibly stale positive
+/// survives it, and that is a limit of the mechanism, said here and not
+/// fixed.
 fn write_failure_receipt(case: &str, route: &str) {
     write_observation(case, route, hodei_catalog::Outcome::Fail);
 }
@@ -161,7 +167,11 @@ fn write_failure_receipt(case: &str, route: &str) {
 /// positive receipt a previous run may have left with the failure
 /// (HSP-396 F09) and resumes the panic, so the suite still fails — the
 /// failure is visible, and the release never packages a green that the
-/// last run did not produce.
+/// last run did not produce. The replacement catches UNWINDING
+/// panics only (`catch_unwind`): a death without unwind — `SIGKILL`,
+/// the OOM killer, a harness timeout, `panic = "abort"` — runs no
+/// replacement, and a possibly stale positive survives it. Declared
+/// limit of the mechanism, not a promise.
 fn the_run_receives(
     mode: hodei_catalog::RepositoryMode,
     case_name: &str,
