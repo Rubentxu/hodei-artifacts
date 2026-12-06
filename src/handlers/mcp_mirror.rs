@@ -1302,7 +1302,7 @@ pub(crate) async fn the_records_of_name(
         if asset_name != name || version != asset.coordinates.package_version {
             continue;
         }
-        let parsed = mcp::ServerName::parse(&name).map_err(|_| the_divergent_identity())?;
+        let parsed = mcp::ServerName::parse(name).map_err(|_| the_divergent_identity())?;
         let record_path = mirror::record_path(parsed.namespace(), parsed.name(), &version);
         let Some(record) = the_record(state, reader.as_ref(), account, &record_path).await? else {
             continue;
