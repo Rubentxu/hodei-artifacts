@@ -3624,3 +3624,334 @@ mod upload_budget_config_tests {
         assert_eq!(config.upload_budget.retry_after_secs, 3);
     }
 }
+
+/// The joint per-replica data-plane configuration tests (HSP-403).
+///
+/// Estado ROJO deliberado: `profile`, los limites por clase,
+/// `deployment_replicas`, la tabla `[resources.limits]`, el tamaño de
+/// parte S3 y `the_joint_limits` todavia no existen (E0599); este modulo
+/// fija el contrato de configuracion verificable, no la entrega.
+#[cfg(test)]
+mod hsp403_data_plane_config_tests {
+    use super::*;
+
+    fn the_upload_budget_from(toml: &str) -> UploadBudgetConfig {
+        let built = ::config::Config::builder()
+            .add_source(::config::File::from_str(toml, ::config::FileFormat::Toml))
+            .build()
+            .expect("the table is valid TOML");
+        built
+            .get::<UploadBudgetConfig>("upload_budget")
+            .expect("the table deserializes into the upload budget configuration")
+    }
+
+    /// The content table read as the service would read it from a TOML,
+    /// the same way the content tests read it.
+    fn the_content_table_from(toml: &str) -> ContentConfig {
+        let built = ::config::Config::builder()
+            .add_source(::config::File::from_str(toml, ::config::FileFormat::Toml))
+            .build()
+            .expect("the table is valid TOML");
+        built
+            .get::<ContentConfig>("content")
+            .expect("the table deserializes into the content configuration")
+    }
+
+    fn the_config_with_budget(pool: usize) -> UploadBudgetConfig {
+        UploadBudgetConfig {
+            max_in_flight_bytes: pool,
+            ..Default::default()
+        }
+    }
+
+    /// AC#4: the three named profiles are valid and resolve coherent
+    /// joint limits; the absent profile is `balanced` (backward
+    /// compatible: a deployment that says nothing gets what it had plus
+    /// the joint classes).
+    #[test]
+    fn the_three_profiles_resolve_joint_limits_and_absent_is_balanced() {
+        for name in ["lean", "balanced", "throughput"] {
+            let config = the_upload_budget_from(&format!(
+                "max_in_flight_bytes = 33554432\nprofile = \"{name}\"\n"
+            ));
+            config.validate(64 * 1024 * 1024).expect("the profile is valid");
+            let joint = config
+                .the_joint_limits()
+                .expect("a valid config resolves its joint limits");
+            assert_eq!(joint.replicas, 1, "one replica by default");
+            assert!(
+                joint.max_concurrent_validations >= 1
+                    && joint.max_multipart_sessions >= 1
+                    && joint.max_maintenance_transfers >= 1,
+                "every class keeps at least one turn ({name})"
+            );
+            assert!(
+                joint.max_maintenance_bytes <= 33_554_432,
+                "the maintenance share never exceeds the pool ({name})"
+            );
+            assert!(
+                joint.max_multipart_bytes <= 33_554_432,
+                "the multipart cap never exceeds the pool ({name})"
+            );
+        }
+        let absent = the_upload_budget_from("max_in_flight_bytes = 33554432\n");
+        absent
+            .validate(64 * 1024 * 1024)
+            .expect("the absent profile is valid");
+        assert_eq!(
+            absent.the_joint_limits().expect("resolved").profile_name(),
+            "balanced",
+            "the absent profile is balanced"
+        );
+    }
+
+    /// AC#4: a profile outside the declared names is refused with the
+    /// families, the same fail-closed shape the S3 capability profile
+    /// uses (HSP-402): an incompatible profile is never guessed.
+    #[test]
+    fn an_unknown_budget_profile_is_refused_with_the_names() {
+        let config = the_upload_budget_from("profile = \"turbo\"\n");
+        let error = config
+            .validate(64 * 1024 * 1024)
+            .expect_err("a profile outside the names is not a guess");
+        let said = error.to_string();
+        assert!(
+            said.contains("profile")
+                && said.contains("lean")
+                && said.contains("balanced")
+                && said.contains("throughput"),
+            "the refusal names the field and the declared profiles: {said}"
+        );
+    }
+
+    /// AC#4: zero turns or zero replicas are refused; the declared
+    /// unlimited (per-account 0, spool 0) is VALID and documented: 0 is
+    /// a declaration about scope, not a broken ceiling.
+    #[test]
+    fn zero_turns_are_refused_and_declared_unlimited_is_valid() {
+        let pool = 32 * 1024 * 1024;
+        for (toml, field) in [
+            ("max_concurrent_validations = 0", "max_concurrent_validations"),
+            ("max_multipart_sessions = 0", "max_multipart_sessions"),
+            ("max_maintenance_transfers = 0", "max_maintenance_transfers"),
+            ("deployment_replicas = 0", "deployment_replicas"),
+        ] {
+            let config = the_upload_budget_from(&format!("max_in_flight_bytes = {pool}\n{toml}\n"));
+            let error = config
+                .validate(64 * 1024 * 1024)
+                .unwrap_or_else(|_| panic!("{field} = 0 is refused"));
+            let _ = error;
+        }
+        let unlimited = the_upload_budget_from(&format!(
+            "max_in_flight_bytes = {pool}\nmax_concurrent_per_account = 0\nmax_spool_bytes = 0\n"
+        ));
+        unlimited
+            .validate(64 * 1024 * 1024)
+            .expect("0 per-account and 0 spool are the declared unlimited");
+    }
+
+    /// AC#4: overflow and nonsense ceilings fail explicitly: a class cap
+    /// past the semaphore's permit range or past the pool itself cannot
+    /// start silently.
+    #[test]
+    fn overflow_and_caps_above_the_pool_fail_explicitly() {
+        let pool = 16 * 1024 * 1024;
+        let overflow = the_upload_budget_from(&format!(
+            "max_in_flight_bytes = {pool}\nmax_maintenance_bytes = 8589934592\n"
+        ));
+        let error = overflow
+            .validate(64 * 1024 * 1024)
+            .expect_err("past u32::MAX there is no semaphore");
+        assert!(
+            error.to_string().contains("max_maintenance_bytes"),
+            "the refusal names the field: {error}"
+        );
+        let above_pool = the_upload_budget_from(&format!(
+            "max_in_flight_bytes = {pool}\nmax_multipart_bytes = {pool}\nmax_maintenance_bytes = {pool}\n"
+        ));
+        above_pool
+            .validate(64 * 1024 * 1024)
+            .expect("a cap equal to the pool is the whole-pool class");
+        let past_pool = the_upload_budget_from(&format!(
+            "max_in_flight_bytes = {pool}\nmax_multipart_bytes = {}\n",
+            pool + 1
+        ));
+        let error = past_pool
+            .validate(64 * 1024 * 1024)
+            .expect_err("a class cap past the pool is incoherent");
+        assert!(
+            error.to_string().contains("max_in_flight_bytes"),
+            "the refusal names the pool the cap exceeds: {error}"
+        );
+    }
+
+    /// AC#4: every profile has a minimum memory: `balanced` over a 1 MiB
+    /// pool cannot keep its coherent classes and fails with its name.
+    #[test]
+    fn a_profile_with_memory_below_its_minimum_fails_with_its_name() {
+        let tiny = the_upload_budget_from("max_in_flight_bytes = 1048576\nprofile = \"balanced\"\n");
+        let error = tiny
+            .validate(64 * 1024 * 1024)
+            .expect_err("balanced over 1 MiB cannot keep its classes");
+        assert!(
+            error.to_string().contains("balanced"),
+            "the refusal names the profile and its minimum: {error}"
+        );
+        let lean = the_upload_budget_from("max_in_flight_bytes = 1048576\nprofile = \"lean\"\n");
+        lean.validate(64 * 1024 * 1024)
+            .expect("lean is coherent over 1 MiB");
+    }
+
+    /// AC#4 + the S3 multipart limits: the part size keeps the S3
+    /// minimum of five megabytes, there cannot be zero in-flight parts,
+    /// and the multipart class must fit at least one full session (the
+    /// parts pending and the one being built) when the S3 backend is
+    /// declared. Incompatible combinations fail naming both sides.
+    #[test]
+    fn the_s3_part_configuration_is_validated_against_the_multipart_class() {
+        let config = the_content_table_from(
+            r#"
+[content]
+backend = "s3"
+[content.s3]
+bucket = "hodei-content"
+part_size = 4194304
+"#,
+        );
+        let error = config
+            .validate()
+            .expect_err("the S3 part minimum is five megabytes");
+        assert!(
+            error.to_string().contains("part_size"),
+            "the refusal names the field: {error}"
+        );
+
+        let config = the_content_table_from(
+            r#"
+[content]
+backend = "s3"
+[content.s3]
+bucket = "hodei-content"
+max_inflight_parts = 0
+"#,
+        );
+        let error = config
+            .validate()
+            .expect_err("there cannot be zero in-flight parts");
+        assert!(
+            error.to_string().contains("max_inflight_parts"),
+            "the refusal names the field: {error}"
+        );
+
+        // Defaults are valid and coherent: the store's own part budget
+        // (8 MiB x (4 + 1) = 40 MiB) must fit the multipart class of a
+        // pool that declares the S3 backend and a balanced profile.
+        let config = the_content_table_from(
+            r#"
+[content]
+backend = "s3"
+[content.s3]
+bucket = "hodei-content"
+"#,
+        );
+        config.validate().expect("the defaults are valid");
+
+        let mut app = AppConfig::default();
+        app.content = the_content_table_from(
+            r#"
+[content]
+backend = "s3"
+[content.s3]
+bucket = "hodei-content"
+"#,
+        );
+        app.upload_budget = the_upload_budget_from(
+            "max_in_flight_bytes = 104857600\nmax_multipart_bytes = 1048576\n",
+        );
+        let error = app
+            .validate()
+            .expect_err("one session of parts does not fit the multipart class");
+        assert!(
+            error.to_string().contains("max_multipart_bytes")
+                && error.to_string().contains("part"),
+            "the refusal names the class cap and the session it cannot hold: {error}"
+        );
+    }
+
+    /// AC#2 + AC#4: `[resources.limits] memory_bytes` is the deployment's
+    /// real memory: the joint budget plus the DECLARED uncovered margin
+    /// (SDK windows, TLS buffers, allocator overhead) has to fit inside
+    /// it; a budget that eats the whole container is refused with both
+    /// numbers.
+    #[test]
+    fn the_budget_and_its_declared_margin_must_fit_resources_limits() {
+        let mut app = AppConfig::default();
+        app.upload_budget = the_upload_budget_from("max_in_flight_bytes = 134217728\n");
+        app.resources = Some(ResourcesConfig {
+            limits: ResourceLimits {
+                memory_bytes: Some(268435456),
+            },
+        });
+        app.validate()
+            .expect("128 MiB of pool + the declared margin fits 256 MiB");
+
+        app.resources = Some(ResourcesConfig {
+            limits: ResourceLimits {
+                memory_bytes: Some(150994944),
+            },
+        });
+        let error = app
+            .validate()
+            .expect_err("144 MiB of need does not fit 144 MiB of container");
+        let said = error.to_string();
+        assert!(
+            said.contains("memory_bytes") && said.contains("margin"),
+            "the refusal names the limit and the declared margin: {said}"
+        );
+    }
+
+    /// The deployment ceiling is EXPOSED, per replica x replicas, never
+    /// a semaphore: the resolved limits carry the replicas and the
+    /// ceiling is their product.
+    #[test]
+    fn the_deployment_ceiling_is_per_replica_times_replicas() {
+        let config = the_upload_budget_from(
+            "max_in_flight_bytes = 2048\ndeployment_replicas = 3\nmax_concurrent_per_account = 0\nmax_spool_bytes = 0\n",
+        );
+        config
+            .validate(64 * 1024 * 1024)
+            .expect("replicas are a declaration, not a semaphore");
+        let joint = config.the_joint_limits().expect("resolved");
+        assert_eq!(joint.replicas, 3);
+        assert_eq!(joint.the_deployment_ceiling(), 2048 * 3);
+    }
+
+    /// AC#4: the credentials stay outside the TOML: a table that carries
+    /// fake credential keys reads EXACTLY like the table without them,
+    /// because there is no field that could consume them.
+    #[test]
+    fn no_credential_key_of_the_s3_table_is_consumed() {
+        let clean = the_content_table_from(
+            r#"
+[content]
+backend = "s3"
+[content.s3]
+bucket = "hodei-content"
+"#,
+        );
+        let with_fake_credentials = the_content_table_from(
+            r#"
+[content]
+backend = "s3"
+[content.s3]
+bucket = "hodei-content"
+access_key = "AKIAIOSFODNN7EXAMPLE"
+secret_key = "wJalrXUtnFEMI"
+"#,
+        );
+        assert_eq!(
+            clean, with_fake_credentials,
+            "no credential key reaches the configuration"
+        );
+    }
+}

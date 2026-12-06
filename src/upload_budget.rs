@@ -1239,6 +1239,343 @@ mod tests {
     }
 }
 
+/// The joint per-replica budget tests (HSP-403).
+///
+/// Estado ROJO deliberado: `BudgetClass`, `DataPlaneLimits`,
+/// `DataPlaneRefusal`, `BudgetLease` y los métodos de clase
+/// (`the_joint_budget`, `acquire_validation`, `acquire_maintenance`,
+/// `acquire_download`, `acquire_multipart_bytes`, `try_multipart_session`,
+/// `acquire_spool`, `the_deployment_ceiling`) todavia no existen
+/// (E0432/E0599); este modulo fija el contrato verificable del presupuesto
+/// CONJUNTO, no la entrega. La implementacion llega en el siguiente commit.
+#[cfg(test)]
+mod hsp403_joint_budget_tests {
+    use super::*;
+
+    /// Small deterministic joint limits: tiny class counters, zero wait
+    /// (instant fail-closed), a finite `Retry-After`.
+    fn the_joint_limits() -> DataPlaneLimits {
+        DataPlaneLimits {
+            max_concurrent_validations: 1,
+            max_multipart_sessions: 1,
+            max_multipart_bytes: 1024,
+            max_maintenance_transfers: 1,
+            max_maintenance_bytes: 512,
+            max_concurrent_per_account: 2,
+            max_spool_bytes: 4096,
+            replicas: 3,
+        }
+    }
+
+    fn the_joint_budget(pool: usize, upload_slots: usize, joint: DataPlaneLimits) -> UploadBudget {
+        UploadBudget::the_joint_budget(
+            UploadBudgetLimits {
+                max_metadata_bytes: 1024,
+                max_payload_bytes: 4096,
+                max_in_flight_bytes: pool,
+                max_concurrent_uploads: upload_slots,
+                acquire_timeout: Duration::ZERO,
+                retry_after_secs: 2,
+            },
+            joint,
+        )
+    }
+
+    /// The maintenance class holds a SHARE of the pool, never the whole:
+    /// while a sweep holds its entire cap, a publish is still admitted.
+    /// Today there is no maintenance class at all, so any bulk transfer
+    /// can starve every interactive request (ROJO: mantenimiento que
+    /// monopoliza el trafico).
+    #[tokio::test]
+    async fn maintenance_holding_its_whole_share_leaves_interactive_room() {
+        let budget = the_joint_budget(2048, 2, the_joint_limits());
+        let sweep = budget
+            .acquire_maintenance(512)
+            .await
+            .expect("the sweep fits its own share");
+        assert_eq!(sweep.reserved_bytes(), 512);
+        // A single need above the class cap is refused finite and typed,
+        // before any byte is assigned.
+        let err = budget
+            .acquire_maintenance(1024)
+            .await
+            .expect_err("above the maintenance share nothing fits");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::ExceedsBudget {
+                class: BudgetClass::Maintenance
+            },
+            "the refusal names the class and is finite"
+        );
+        assert_eq!(budget.available_bytes(), 2048, "nothing was assigned");
+
+        // Interactive traffic keeps its room while the sweep runs.
+        let publish = budget.acquire(1024).await.expect("publish keeps its room");
+        assert_eq!(budget.available_bytes(), 2048 - 512 - 1024);
+        drop(sweep);
+        drop(publish);
+        assert_eq!(budget.available_bytes(), 2048);
+    }
+
+    /// The validation CPU has its own turns: an upload holding every
+    /// upload slot does not block a validation that has CPU turns free
+    /// and pool room. Today the validation rides the upload turnstile,
+    /// so the same scenario is refused with the upload's saturation
+    /// (ROJO: la CPU de validacion acoplada al turno de subida).
+    #[tokio::test]
+    async fn the_validation_cpu_has_its_own_turns_not_the_upload_turnstile() {
+        let budget = the_joint_budget(2048, 1, the_joint_limits());
+        let publish = budget.acquire(1024).await.expect("the only upload turn");
+        assert_eq!(budget.available_slots(), 0, "the upload turnstile is spent");
+
+        let validation = budget
+            .acquire_validation(1024)
+            .await
+            .expect("validation has its own CPU turns");
+        assert_eq!(budget.available_bytes(), 0, "the joint pool is the sum");
+
+        // A second validation waits for the CPU turn, not for an upload
+        // slot: with zero timeout the saturation is the validation class.
+        let err = budget
+            .acquire_validation(1)
+            .await
+            .expect_err("one CPU turn is taken");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::ClassSaturated {
+                class: BudgetClass::Validation,
+                retry_after_secs: 2
+            }
+        );
+        drop(publish);
+        drop(validation);
+        assert_eq!(budget.available_bytes(), 2048);
+        assert_eq!(budget.available_slots(), 1);
+    }
+
+    /// AC#1: uploads, downloads and validations TOGETHER above the limit
+    /// answer a typed, finite refusal BEFORE assigning bytes: the pool
+    /// counters do not move, and the refusal says which capacity ran out
+    /// and when to come back.
+    #[tokio::test]
+    async fn a_combined_burst_is_refused_typed_and_finite_before_bytes() {
+        let budget = the_joint_budget(2048, 4, the_joint_limits());
+        let publish = budget.acquire(1024).await.expect("publish");
+        let validation = budget
+            .acquire_validation(1024)
+            .await
+            .expect("validation");
+        assert_eq!(budget.available_bytes(), 0);
+
+        // The download draws the same joint pool: saturated, finitely.
+        let err = budget
+            .acquire_download(512, Some("acme"))
+            .await
+            .expect_err("the joint pool is spent");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::PoolSaturated { retry_after_secs: 2 }
+        );
+        assert_eq!(budget.available_bytes(), 0, "no byte was assigned");
+
+        drop(publish);
+        let admitted = budget
+            .acquire_download(512, Some("acme"))
+            .await
+            .expect("admitted once the pool has room");
+        assert_eq!(admitted.reserved_bytes(), 512);
+        drop(admitted);
+        drop(validation);
+        assert_eq!(budget.available_bytes(), 2048);
+    }
+
+    /// AC#1: cancellation leaks nothing and releases nothing early: a
+    /// download waiter cancelled mid-wait leaves the pool whole, and a
+    /// lease that already held permits keeps them until IT dies.
+    #[tokio::test]
+    async fn cancellation_leaks_no_permit_and_releases_nothing_early() {
+        let budget = Arc::new(the_joint_budget(1024, 2, the_joint_limits()));
+        let held = budget.acquire_download(768, Some("acme")).await.expect("held");
+        let waiter_budget = Arc::clone(&budget);
+        let waiter =
+            tokio::spawn(async move { waiter_budget.acquire_download(768, Some("acme")).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        waiter.abort();
+        let _ = waiter.await;
+        assert_eq!(
+            budget.available_bytes(),
+            1024 - 768,
+            "the cancelled waiter leaked nothing"
+        );
+        // The survivor keeps its reservation until it dies: nothing is
+        // released prematurely.
+        assert_eq!(held.reserved_bytes(), 768);
+        assert_eq!(budget.available_bytes(), 256);
+        drop(held);
+        assert_eq!(budget.available_bytes(), 1024);
+    }
+
+    /// AC#3: the per-account fairness saturates the SAME WAY for every
+    /// account, it never says whether a blob exists, and it is not an
+    /// IAM bypass: the refusal is the budget's, the authorization stays
+    /// per request.
+    #[tokio::test]
+    async fn per_account_fairness_saturates_indistinctly_without_telling_blobs() {
+        let budget = the_joint_budget(4096, 8, the_joint_limits());
+        let first = budget
+            .acquire_download(16, Some("acme"))
+            .await
+            .expect("first of acme");
+        let second = budget
+            .acquire_download(16, Some("acme"))
+            .await
+            .expect("second of acme");
+        let err = budget
+            .acquire_download(16, Some("acme"))
+            .await
+            .expect_err("acme spent its share");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::AccountSaturated { retry_after_secs: 2 }
+        );
+        // Another account is not punished for acme's share.
+        let other = budget
+            .acquire_download(16, Some("galematiques"))
+            .await
+            .expect("another account keeps its own share");
+        // The refusal is a capacity answer, not an existence oracle.
+        let said = err.to_string();
+        assert!(
+            !said.contains("blob") && !said.contains("digest") && !said.contains("asset"),
+            "the fairness refusal never speaks about content: {said}"
+        );
+        drop(first);
+        let again = budget
+            .acquire_download(16, Some("acme"))
+            .await
+            .expect("released share is reusable");
+        drop(second);
+        drop(other);
+        drop(again);
+    }
+
+    /// AC#2: the staging disk (spool) is its own budget, not the RAM
+    /// pool: filling the spool leaves the memory pool whole, and an
+    /// oversized spool need is refused finite before anything is staged.
+    #[tokio::test]
+    async fn the_spool_gate_is_disk_and_not_the_ram_pool() {
+        let budget = the_joint_budget(2048, 2, the_joint_limits());
+        let staged = budget.acquire_spool(4096).await.expect("the whole spool");
+        assert_eq!(budget.available_bytes(), 2048, "spool is not RAM");
+        let err = budget
+            .acquire_spool(1)
+            .await
+            .expect_err("the spool is full");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::SpoolSaturated { retry_after_secs: 2 }
+        );
+        // RAM traffic does not care about a full disk gate.
+        let publish = budget.acquire(512).await.expect("RAM keeps its own pool");
+        drop(staged);
+        drop(publish);
+    }
+
+    /// An oversized staging need is refused as `SpoolExceeds` before any
+    /// byte: retrying cannot fit a single write past the ceiling.
+    #[tokio::test]
+    async fn an_oversized_spool_need_is_refused_before_bytes() {
+        let budget = the_joint_budget(4096, 2, the_joint_limits());
+        let err = budget
+            .acquire_spool(8192)
+            .await
+            .expect_err("past the spool ceiling nothing fits");
+        assert_eq!(err, DataPlaneRefusal::SpoolExceeds);
+    }
+
+    /// The multipart class: the parts pending and the one being built
+    /// draw the class cap; the session slot is one per live staging
+    /// stream; everything returns on drop.
+    #[tokio::test]
+    async fn multipart_parts_pending_and_the_one_being_built_draw_the_class() {
+        let budget = the_joint_budget(4096, 2, the_joint_limits());
+        let session = budget.try_multipart_session().expect("one session slot");
+        let err = budget
+            .try_multipart_session()
+            .expect_err("one live staging stream at a time");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::ClassSaturated {
+                class: BudgetClass::Multipart,
+                retry_after_secs: 2
+            }
+        );
+        let building = budget
+            .acquire_multipart_bytes(512)
+            .await
+            .expect("the part being built");
+        let flying = budget
+            .acquire_multipart_bytes(512)
+            .await
+            .expect("the part pending in flight");
+        let err = budget
+            .acquire_multipart_bytes(1)
+            .await
+            .expect_err("the class cap is 1024");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::ClassSaturated {
+                class: BudgetClass::Multipart,
+                retry_after_secs: 2
+            }
+        );
+        drop(building);
+        drop(flying);
+        drop(session);
+        let retry = budget
+            .acquire_multipart_bytes(512)
+            .await
+            .expect("everything returned");
+        drop(retry);
+    }
+
+    /// The deployment ceiling is per replica TIMES replicas, EXPOSED for
+    /// operators, and never deduced from the local semaphore: the budget
+    /// keeps enforcing the per-replica pool.
+    #[test]
+    fn the_deployment_ceiling_is_exposed_and_never_a_semaphore() {
+        let joint = the_joint_limits();
+        let budget = the_joint_budget(2048, 2, joint);
+        let ceiling = budget
+            .the_deployment_ceiling()
+            .expect("a joint budget exposes the deployment ceiling");
+        assert_eq!(ceiling.per_replica_bytes, 2048);
+        assert_eq!(ceiling.replicas, 3);
+        assert_eq!(ceiling.total_bytes(), 6144);
+        // The enforcement stays local: the pool is 2048, not 6144.
+        assert_eq!(budget.max_in_flight_bytes(), 2048);
+        // A standalone budget does not pretend to know the deployment.
+        let standalone = UploadBudget::for_body_limit(1024);
+        assert!(standalone.the_deployment_ceiling().is_none());
+    }
+
+    /// The joint budget keeps every living contract of HSP-388/395/400:
+    /// the upload admission, the flight registry and the worker pattern
+    /// answer the same over the joint pool.
+    #[tokio::test]
+    async fn the_joint_budget_keeps_the_upload_contracts() {
+        let budget = the_joint_budget(1024, 1, the_joint_limits());
+        let lease = budget.acquire(1024).await.expect("the whole pool");
+        let err = budget.acquire(1).await.expect_err("saturated");
+        assert_eq!(
+            err,
+            UploadBudgetRefusal::Saturated { retry_after_secs: 2 }
+        );
+        drop(lease);
+        assert_eq!(budget.available_bytes(), 1024);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::collections::HashMap;
