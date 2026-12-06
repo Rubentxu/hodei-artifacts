@@ -319,6 +319,16 @@ pub struct S3ContentConfig {
     /// Default: absent (the store's own 4).
     #[serde(default)]
     pub max_inflight_parts: Option<u32>,
+    /// The small-object threshold, in bytes (HSP-412): content of up to
+    /// this size is published with ONE conditional PUT to the CAS key,
+    /// and no multipart upload is ever created for it -- an empty content
+    /// included. It lives UNDER the write budget: the small session
+    /// buffers inside the same reservation every session holds
+    /// (`part_size`), so a threshold above `part_size` is refused.
+    ///
+    /// Default: absent (the store's own 1 MiB).
+    #[serde(default)]
+    pub small_object_threshold: Option<u64>,
 }
 
 fn the_default_s3_tls() -> bool {
@@ -460,6 +470,20 @@ impl ContentConfig {
                     return Err(ConfigError::Message(
                         "Invalid content configuration: [content.s3].max_inflight_parts cannot be zero: a session that may hold no part cannot ever write. Set HODEI_CONTENT__S3__MAX_INFLIGHT_PARTS to at least 1".to_string(),
                     ));
+                }
+                // The small-object threshold (HSP-412) lives UNDER the
+                // budget: the small session buffers inside the same
+                // reservation every session holds (`part_size`), so a
+                // threshold above it would let a "small" write grow
+                // outside the write budget. Absent keeps the store's own
+                // 1 MiB.
+                if let Some(threshold) = table.small_object_threshold {
+                    let part_size = table.part_size.unwrap_or(8 * 1024 * 1024);
+                    if threshold > part_size {
+                        return Err(ConfigError::Message(format!(
+                            "Invalid content configuration: [content.s3].small_object_threshold ({threshold}) is above part_size ({part_size}): the small path buffers inside the same reservation every write session holds, and a threshold above it grows outside the budget. Set HODEI_CONTENT__S3__SMALL_OBJECT_THRESHOLD at or below part_size"
+                        )));
+                    }
                 }
                 match &table.profile {
                     None => Ok(()),

@@ -847,6 +847,12 @@ pipeline {
                         // los bancos de esta etapa con su lane propia
                         // (HSP116_S3_CONTAINER / HSP139_S3_CONTAINER).
                         "--test hsp406_resume_stream",
+                        // HSP-412: la estrategia de escritura (PUT pequeno,
+                        // multipart directo, staging seguro) y sus carreras,
+                        // contra los bancos de esta etapa con su lane propia
+                        // (HSP116_S3_CONTAINER / HSP139_S3_CONTAINER nombran
+                        // los contenedores de esta suite en su run).
+                        "--test hsp412_write_strategy",
                         // El recorrido del perfil de grafo (HSP-237, HSP-292):
                         // con HSP237_PROFILE_E2E=1 levanta con podman un
                         // Dgraph real y un S3, arranca el binario en perfil

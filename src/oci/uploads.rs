@@ -332,8 +332,19 @@ impl UploadRegistry {
         ticket: crate::quota::QuotaTicket,
     ) -> Result<Arc<tokio::sync::Mutex<UploadSession>>, OciFailure> {
         let id = uuid::Uuid::new_v4().hyphenated().to_string();
-        let handle = writer.the_staging_handle().unwrap_or_default();
+        // The handle the journal persists (HSP-412): a durable session
+        // must name a REAL upload -- another replica resumes by it --, so
+        // a store whose staging is lazy materializes it here, exactly
+        // once, when the session becomes the authority's. Without a
+        // journal there is nothing durable to force: the handle is
+        // whatever already exists, and `None` stays `None`.
         let journaled = self.journal.is_some();
+        let mut writer = writer;
+        let handle = if journaled {
+            writer.the_durable_handle().await.unwrap_or_default()
+        } else {
+            writer.the_staging_handle().unwrap_or_default()
+        };
         let record = SessionRecord {
             id: id.clone(),
             account: account.to_string(),
