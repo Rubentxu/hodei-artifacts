@@ -1948,12 +1948,49 @@ mod rev03 {
         format!("{:x}", sha2::Sha256::digest(bytes))
     }
 
+    /// The arrival gate of a simultaneous burst (HSP-395): every full read
+    /// of the archive parks while the gate is closed, until the whole
+    /// burst has arrived or until the gate's bounded patience runs out.
+    /// The patience exists for the singleflight, which has **one** reader
+    /// only: a gate that waited forever for arrivals that will never come
+    /// would hang the green run.
+    struct ArrivalGate {
+        parked: std::sync::atomic::AtomicUsize,
+        needed: usize,
+    }
+
+    impl ArrivalGate {
+        fn for_burst(needed: usize) -> Arc<Self> {
+            Arc::new(Self {
+                parked: std::sync::atomic::AtomicUsize::new(0),
+                needed,
+            })
+        }
+
+        /// One full read arriving at the gate. With the whole burst here,
+        /// nobody parks: every reader is already past its verdict check,
+        /// which is exactly the interleaving the burst test claims.
+        async fn the_arrival(&self) {
+            use std::sync::atomic::Ordering;
+            let arrived = self.parked.fetch_add(1, Ordering::SeqCst) + 1;
+            if arrived >= self.needed {
+                return;
+            }
+            let mut yields = 0;
+            while self.parked.load(Ordering::SeqCst) < self.needed && yields < 8_000 {
+                tokio::task::yield_now().await;
+                yields += 1;
+            }
+        }
+    }
+
     /// The CAS decorated with the counter of full reads per digest. Every
     /// materialization of the archive into RAM is counted: the red test
     /// measures exactly what the audit measured by hand.
     struct CountingStore {
         inner: FileBlobStore,
         reads: Mutex<HashMap<String, usize>>,
+        gate: Option<Arc<ArrivalGate>>,
     }
 
     impl CountingStore {
@@ -1961,6 +1998,14 @@ mod rev03 {
             Self {
                 inner,
                 reads: Mutex::new(HashMap::new()),
+                gate: None,
+            }
+        }
+
+        fn gated(inner: FileBlobStore, gate: Arc<ArrivalGate>) -> Self {
+            Self {
+                gate: Some(gate),
+                ..Self::new(inner)
             }
         }
 
@@ -1986,6 +2031,9 @@ mod rev03 {
                 .unwrap()
                 .entry(digest.value.clone())
                 .or_insert(0) += 1;
+            if let Some(gate) = &self.gate {
+                gate.the_arrival().await;
+            }
             self.inner.get(digest).await
         }
 
@@ -2168,6 +2216,15 @@ mod rev03 {
     }
 
     async fn the_proxy_fixture(limits: UploadBudgetLimits) -> ProxyFixture {
+        the_gated_proxy_fixture(limits, None).await
+    }
+
+    /// The fixture with an arrival gate on the CAS full reads, for the
+    /// bursts of simultaneous first GETs (HSP-395).
+    async fn the_gated_proxy_fixture(
+        limits: UploadBudgetLimits,
+        gate: Option<Arc<ArrivalGate>>,
+    ) -> ProxyFixture {
         let zip = a_package();
         let zip_hex = sha256_hex(&zip);
         let zip_len = zip.len() as u64;
@@ -2187,9 +2244,15 @@ mod rev03 {
         // store stays wired but unused, the state serves and fetches
         // through the counting decorator only.
         let cas_dir = tempfile::tempdir().expect("the counting cas dir");
-        let counting = Arc::new(CountingStore::new(
-            FileBlobStore::new(cas_dir.path().join("cas")).expect("the cas store"),
-        ));
+        let counting = Arc::new(match gate {
+            Some(gate) => CountingStore::gated(
+                FileBlobStore::new(cas_dir.path().join("cas")).expect("the cas store"),
+                gate,
+            ),
+            None => CountingStore::new(
+                FileBlobStore::new(cas_dir.path().join("cas")).expect("the cas store"),
+            ),
+        });
         let plane = {
             let policy = EgressPolicy::new(vec![AllowedHost {
                 host: "127.0.0.1".to_string(),
@@ -2313,6 +2376,48 @@ mod rev03 {
             total, 2,
             "the second GET reads the archive once, to serve it (it paid \
              two reads plus a full re-validation before REV-03)"
+        );
+    }
+
+    /// HSP-395 ROJO (AC#3): N simultaneous first GETs of the same
+    /// unvalidated ZIP fire N structural validations — one per consumer —
+    /// where the budget's contract wants ONE for the whole burst.
+    ///
+    /// The interleaving is deterministic, no luck involved: the CAS full
+    /// reads park on an arrival gate until the whole burst has arrived,
+    /// so every consumer is already past its verdict check when the
+    /// first one reads. Under that gate every full materialization of
+    /// the archive in the burst is a structural validation — the read
+    /// that validates is the one that serves, and nobody answered from a
+    /// recorded verdict yet.
+    ///
+    /// After the singleflight by `ValidationKey` the same burst must
+    /// materialize the archive exactly once: one consumer leads the
+    /// validation, the rest follow its settled verdict and stream the
+    /// body without a full read.
+    #[tokio::test]
+    async fn simultaneous_first_gets_of_the_same_zip_fire_one_validation_for_all_not_one_each() {
+        let burst = 4; // the roomy budget's own concurrency
+        let gate = ArrivalGate::for_burst(burst);
+        let fixture = the_gated_proxy_fixture(the_roomy_limits(), Some(gate)).await;
+
+        let futures: Vec<_> = (0..burst)
+            .map(|_| the_proxy_answer(&fixture, false))
+            .collect();
+        let answers = futures_util::future::join_all(futures).await;
+        for answer in &answers {
+            assert_eq!(
+                answer.status(),
+                StatusCode::OK,
+                "every consumer of the burst is served"
+            );
+        }
+        assert_eq!(
+            fixture.zip_reads(),
+            1,
+            "the burst put ONE structural validation in flight: N \
+             materializations are N validations, one per consumer (the \
+             pre-singleflight behavior this red test pins down)"
         );
     }
 
