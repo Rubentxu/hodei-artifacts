@@ -81,6 +81,280 @@ pub struct UploadBudgetLimits {
     pub retry_after_secs: u64,
 }
 
+/// The classes of the joint per-replica data plane (HSP-403).
+///
+/// The memory is ONE joint pool: every class draws the same replica's RAM
+/// semaphore, so uploads, downloads, validations and maintenance together
+/// can never exceed the limit the deployment declared. What the classes
+/// bound on top is WHO may take how much of that pool, so no single class
+/// starves the traffic of another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BudgetClass {
+    /// npm/PyPI publishes: the wire buffers and the decoded payloads.
+    Upload,
+    /// Streaming downloads: the chunk in flight and the frames delivered.
+    Download,
+    /// Structural validation: the CPU turns of the workers and their buffers.
+    Validation,
+    /// Multipart writes: the parts pending and the one being built.
+    Multipart,
+    /// Maintenance transfers: collection sweeps, verification, repairs.
+    Maintenance,
+}
+
+impl BudgetClass {
+    /// The name the refusals and the boot report use.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Upload => "upload",
+            Self::Download => "download",
+            Self::Validation => "validation",
+            Self::Multipart => "multipart",
+            Self::Maintenance => "maintenance",
+        }
+    }
+}
+
+/// The named bundle of joint limits the configuration resolves (HSP-403 AC#4).
+///
+/// The three profiles are coherent bundles over a pool: `lean` keeps the
+/// classes tight so a small replica serves traffic without thrashing,
+/// `throughput` opens them so a big replica does not strangle its own
+/// maintenance. The absent profile is `balanced`: a deployment that says
+/// nothing gets what it had plus the joint classes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BudgetProfile {
+    /// Tight classes over a small pool.
+    Lean,
+    /// The coherent middle; the default.
+    #[default]
+    Balanced,
+    /// Wide classes over a large pool.
+    Throughput,
+}
+
+impl BudgetProfile {
+    /// The declared names, in the order the refusal lists them.
+    pub const THE_NAMES: [&'static str; 3] = ["lean", "balanced", "throughput"];
+
+    /// The profile of a declared name, `None` outside the declaration.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "lean" => Some(Self::Lean),
+            "balanced" => Some(Self::Balanced),
+            "throughput" => Some(Self::Throughput),
+            _ => None,
+        }
+    }
+
+    /// The declared name of this profile.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Lean => "lean",
+            Self::Balanced => "balanced",
+            Self::Throughput => "throughput",
+        }
+    }
+
+    /// The minimum pool, in bytes, this profile stays coherent over: below
+    /// it the class shares would be nonsense (`0`-ish) or would starve one
+    /// class to nothing. Explicit configuration below the minimum fails.
+    pub fn the_minimum_pool(&self) -> usize {
+        match self {
+            Self::Lean => 1024 * 1024,
+            Self::Balanced => 4 * 1024 * 1024,
+            Self::Throughput => 16 * 1024 * 1024,
+        }
+    }
+
+    /// The class defaults the profile resolves over `pool`:
+    /// `(validations, sessions, multipart_bytes, transfers, maintenance_bytes)`.
+    pub fn the_class_defaults(&self, pool: usize) -> (usize, usize, usize, usize, usize) {
+        match self {
+            Self::Lean => (2, 2, pool / 2, 1, (pool / 8).max(64 * 1024)),
+            Self::Balanced => (4, 4, pool / 2, 1, (pool / 4).max(256 * 1024)),
+            Self::Throughput => (8, 8, pool / 2, 2, (pool / 2).max(1024 * 1024)),
+        }
+    }
+}
+
+/// The joint per-replica limits, resolved from the configuration (HSP-403).
+///
+/// `0` in `max_concurrent_per_account` and `max_spool_bytes` is **not** a
+/// broken ceiling but the DECLARED unlimited: those two scopes say what the
+/// budget does not bound, and the declaration is the honest answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataPlaneLimits {
+    /// The profile the resolution came from.
+    pub profile: BudgetProfile,
+    /// Concurrent validation workers (the validation CPU turns).
+    pub max_concurrent_validations: usize,
+    /// Concurrent live staging streams (multipart sessions).
+    pub max_multipart_sessions: usize,
+    /// Bytes the multipart class holds at once: the parts pending and the
+    /// one being built, across every live session.
+    pub max_multipart_bytes: usize,
+    /// Concurrent maintenance transfers.
+    pub max_maintenance_transfers: usize,
+    /// Bytes maintenance holds at once: a SHARE of the pool, never the whole.
+    pub max_maintenance_bytes: usize,
+    /// Live leases per account; `0` is the declared unlimited.
+    pub max_concurrent_per_account: usize,
+    /// Staging disk ceiling in bytes; `0` is the declared unlimited.
+    pub max_spool_bytes: usize,
+    /// How many replicas the deployment runs: the ceiling of the deployment
+    /// is per replica TIMES replicas, EXPOSED and never a semaphore.
+    pub replicas: u32,
+    /// The pool this resolution was computed against, per replica.
+    pub per_replica_bytes: usize,
+}
+
+impl DataPlaneLimits {
+    /// The declared name of the profile this resolution came from.
+    pub fn profile_name(&self) -> &'static str {
+        self.profile.as_str()
+    }
+
+    /// The deployment ceiling: per replica TIMES replicas. Exposed for
+    /// operators and observability; the enforcement stays local per
+    /// replica, because a semaphore of one process does not know about the
+    /// replicas it does not live in.
+    pub fn the_deployment_ceiling(&self) -> usize {
+        self.per_replica_bytes
+            .saturating_mul(self.replicas.max(1) as usize)
+    }
+}
+
+/// The deployment ceiling a joint budget exposes (HSP-403).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeploymentCeiling {
+    /// The per-replica pool the replica enforces.
+    pub per_replica_bytes: usize,
+    /// The replicas the deployment declares.
+    pub replicas: u32,
+}
+
+impl DeploymentCeiling {
+    /// The whole deployment's in-flight ceiling: per replica TIMES replicas.
+    pub fn total_bytes(&self) -> usize {
+        self.per_replica_bytes
+            .saturating_mul(self.replicas.max(1) as usize)
+    }
+}
+
+/// The RAM the budget does NOT count, DECLARED outside the limit (HSP-403 AC#2).
+///
+/// The enforced pool bounds the buffers, workers, streams, parts and queues
+/// the data plane owns. What no reservation can name stays outside, and the
+/// deployment leaves room for it in `resources.limits`:
+///
+/// - the SDK's and the TLS layer's own read windows per connection,
+/// - hyper's per-connection framing buffers,
+/// - the allocator's overhead and fragmentation,
+/// - the verdict registry (`MAX_VALIDATION_VERDICTS` keys),
+/// - the tokio runtime's own task stacks.
+pub const THE_DECLARED_UNBUDGETED_MARGIN_BYTES: usize = 64 * 1024 * 1024;
+
+/// Why the joint data-plane budget refused admission (HSP-403).
+///
+/// Every variant is FINITE and TYPED, and every one of them answers BEFORE
+/// any byte is assigned: `Exceeds*` means retrying cannot make it fit
+/// (`413`), the saturations mean the capacity is busy and says when to come
+/// back (`503` + `Retry-After`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DataPlaneRefusal {
+    /// A single need is above the class cap or the pool: no wait fits it.
+    ExceedsBudget { class: BudgetClass },
+    /// The class stayed saturated past the backpressure wait window.
+    ClassSaturated {
+        class: BudgetClass,
+        retry_after_secs: u64,
+    },
+    /// The joint pool stayed saturated past the backpressure wait window.
+    PoolSaturated { retry_after_secs: u64 },
+    /// The account holds its share of live leases. The same answer for
+    /// every account, it says nothing about whether any blob exists, and
+    /// the authorization was and stays a per-request judgment.
+    AccountSaturated { retry_after_secs: u64 },
+    /// A single staging need is above the declared spool ceiling.
+    SpoolExceeds,
+    /// The staging disk stayed saturated past the backpressure wait window.
+    SpoolSaturated { retry_after_secs: u64 },
+}
+
+impl DataPlaneRefusal {
+    /// Whether the need itself cannot fit (`413`), no matter the wait.
+    pub fn is_too_large(&self) -> bool {
+        matches!(self, Self::ExceedsBudget { .. } | Self::SpoolExceeds)
+    }
+
+    /// The `Retry-After` the saturations advertise; `None` for the
+    /// too-large family.
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::ExceedsBudget { .. } | Self::SpoolExceeds => None,
+            Self::ClassSaturated {
+                retry_after_secs, ..
+            }
+            | Self::PoolSaturated { retry_after_secs }
+            | Self::AccountSaturated { retry_after_secs }
+            | Self::SpoolSaturated { retry_after_secs } => Some(*retry_after_secs),
+        }
+    }
+
+    /// The refusal an upload-class [`UploadBudgetRefusal`] maps to: the
+    /// standalone budgets speak the upload vocabulary and the joint
+    /// handlers translate.
+    fn of_upload_refusal(error: UploadBudgetRefusal) -> Self {
+        match error {
+            UploadBudgetRefusal::ExceedsBudget => Self::ExceedsBudget {
+                class: BudgetClass::Upload,
+            },
+            UploadBudgetRefusal::Saturated { retry_after_secs } => {
+                Self::PoolSaturated { retry_after_secs }
+            }
+        }
+    }
+}
+
+impl std::fmt::Display for DataPlaneRefusal {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ExceedsBudget { class } => write!(
+                formatter,
+                "the request needs more {} capacity than the {} class of the \
+                 server's in-flight budget holds",
+                class.as_str(),
+                class.as_str()
+            ),
+            Self::ClassSaturated { class, .. } => write!(
+                formatter,
+                "the {} class of the server's in-flight budget is temporarily \
+                 saturated; retry later",
+                class.as_str()
+            ),
+            Self::PoolSaturated { .. } => formatter.write_str(
+                "the server's in-flight memory budget is temporarily \
+                 saturated; retry later",
+            ),
+            Self::AccountSaturated { .. } => formatter.write_str(
+                "this account's share of the server's capacity is \
+                 temporarily saturated; retry later",
+            ),
+            Self::SpoolExceeds => formatter.write_str(
+                "the staging need exceeds the server's declared staging disk \
+                 budget",
+            ),
+            Self::SpoolSaturated { .. } => formatter.write_str(
+                "the server's staging disk budget is temporarily saturated; \
+                 retry later",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DataPlaneRefusal {}
+
 impl UploadBudgetLimits {
     /// Default limits for a given server `max_body_size`.
     pub fn for_body_limit(max_body_size: usize) -> Self {
@@ -293,6 +567,573 @@ impl ValidationFollower {
     }
 }
 
+/// The release of one account's lease: the counter goes back when the
+/// lease dies, whatever way it dies.
+#[derive(Debug)]
+struct AccountReleaser {
+    accounts: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    key: String,
+}
+
+impl Drop for AccountReleaser {
+    fn drop(&mut self) {
+        let mut accounts = self
+            .accounts
+            .lock()
+            .expect("the account registry is never poisoned past a panic-free lock");
+        if let Some(count) = accounts.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                accounts.remove(&self.key);
+            }
+        }
+    }
+}
+
+/// The joint classes of the per-replica data plane (HSP-403).
+///
+/// ONE pool —the very semaphore the upload admission draws— serves every
+/// class; each class is gated on top of it by its own turns and, where the
+/// class has a share, by its own byte cap. The acquisition order is fixed
+/// (class turns, class bytes, pool), the same single-phase shape the
+/// upload admission already uses, so no class can hold a permit while
+/// waiting for a class another holder waits on: there is no cycle.
+#[derive(Debug)]
+struct JointPlane {
+    limits: DataPlaneLimits,
+    /// The joint pool: the SAME semaphore the upload admission draws.
+    pool: Arc<Semaphore>,
+    acquire_timeout: Duration,
+    retry_after_secs: u64,
+    /// The validation CPU turns.
+    validation_slots: Arc<Semaphore>,
+    /// The live staging streams.
+    multipart_sessions: Arc<Semaphore>,
+    /// The multipart class's byte share (parts pending + the one being built).
+    multipart_bytes: Arc<Semaphore>,
+    /// The maintenance turns.
+    maintenance_transfers: Arc<Semaphore>,
+    /// The maintenance class's byte share: a share of the pool, never the whole.
+    maintenance_bytes: Arc<Semaphore>,
+    /// The staging disk ceiling; `None` is the declared unlimited.
+    spool: Option<Arc<Semaphore>>,
+    /// The live leases per account, behind one lock: admission and release
+    /// are one atomic fact.
+    accounts: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+    /// Live leases per account; `0` is the declared unlimited.
+    max_concurrent_per_account: usize,
+}
+
+impl JointPlane {
+    fn new(
+        limits: DataPlaneLimits,
+        pool: Arc<Semaphore>,
+        acquire_timeout: Duration,
+        retry_after_secs: u64,
+    ) -> Self {
+        assert!(
+            limits.max_concurrent_validations > 0
+                && limits.max_multipart_sessions > 0
+                && limits.max_maintenance_transfers > 0,
+            "the joint classes keep at least one turn each; the configuration \
+             validation refuses zeros"
+        );
+        assert!(
+            limits.max_multipart_bytes > 0
+                && limits.max_multipart_bytes <= u32::MAX as usize
+                && limits.max_maintenance_bytes > 0
+                && limits.max_maintenance_bytes <= u32::MAX as usize,
+            "the class byte caps hold at least one permit and fit the \
+             semaphore's range; the configuration validation refuses the rest"
+        );
+        let (validations, sessions, multipart, transfers, maintenance) = (
+            limits.max_concurrent_validations,
+            limits.max_multipart_sessions,
+            limits.max_multipart_bytes,
+            limits.max_maintenance_transfers,
+            limits.max_maintenance_bytes,
+        );
+        Self {
+            validation_slots: Arc::new(Semaphore::new(validations)),
+            multipart_sessions: Arc::new(Semaphore::new(sessions)),
+            multipart_bytes: Arc::new(Semaphore::new(multipart)),
+            maintenance_transfers: Arc::new(Semaphore::new(transfers)),
+            maintenance_bytes: Arc::new(Semaphore::new(maintenance)),
+            spool: (limits.max_spool_bytes > 0)
+                .then(|| Arc::new(Semaphore::new(limits.max_spool_bytes))),
+            accounts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            max_concurrent_per_account: limits.max_concurrent_per_account,
+            limits,
+            pool,
+            acquire_timeout,
+            retry_after_secs,
+        }
+    }
+
+    /// The deadline every stage of one acquisition shares.
+    fn the_deadline(&self) -> Instant {
+        Instant::now() + self.acquire_timeout
+    }
+
+    /// The account's admission, or its typed saturation: one atomic fact
+    /// behind one lock. The unlimited declaration does not even count.
+    fn the_account_admission(&self, account: &str) -> Result<AccountReleaser, DataPlaneRefusal> {
+        if self.max_concurrent_per_account == 0 {
+            return Ok(AccountReleaser {
+                accounts: Arc::clone(&self.accounts),
+                key: String::new(),
+            });
+        }
+        let mut accounts = self
+            .accounts
+            .lock()
+            .expect("the account registry is never poisoned past a panic-free lock");
+        let count = accounts.entry(account.to_string()).or_insert(0);
+        if *count >= self.max_concurrent_per_account {
+            return Err(DataPlaneRefusal::AccountSaturated {
+                retry_after_secs: self.retry_after_secs,
+            });
+        }
+        *count += 1;
+        drop(accounts);
+        Ok(AccountReleaser {
+            accounts: Arc::clone(&self.accounts),
+            key: account.to_string(),
+        })
+    }
+
+    /// One class-stage acquisition — one turn, or `permits` bytes of the
+    /// class's share — under the shared deadline.
+    async fn the_class_permit(
+        &self,
+        semaphore: &Arc<Semaphore>,
+        permits: u32,
+        class: BudgetClass,
+        deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit, DataPlaneRefusal> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return semaphore
+                .clone()
+                .try_acquire_many_owned(permits)
+                .map_err(|_| DataPlaneRefusal::ClassSaturated {
+                    class,
+                    retry_after_secs: self.retry_after_secs,
+                });
+        }
+        if permits == 1 {
+            match tokio::time::timeout(remaining, semaphore.clone().acquire_owned()).await {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(_)) | Err(_) => Err(DataPlaneRefusal::ClassSaturated {
+                    class,
+                    retry_after_secs: self.retry_after_secs,
+                }),
+            }
+        } else {
+            match tokio::time::timeout(remaining, semaphore.clone().acquire_many_owned(permits))
+                .await
+            {
+                Ok(Ok(permit)) => Ok(permit),
+                Ok(Err(_)) | Err(_) => Err(DataPlaneRefusal::ClassSaturated {
+                    class,
+                    retry_after_secs: self.retry_after_secs,
+                }),
+            }
+        }
+    }
+
+    /// One pool-stage acquisition under the shared deadline.
+    async fn the_pool_permit(
+        &self,
+        permits: u32,
+        deadline: Instant,
+    ) -> Result<OwnedSemaphorePermit, DataPlaneRefusal> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return self
+                .pool
+                .clone()
+                .try_acquire_many_owned(permits)
+                .map_err(|_| DataPlaneRefusal::PoolSaturated {
+                    retry_after_secs: self.retry_after_secs,
+                });
+        }
+        match tokio::time::timeout(remaining, self.pool.clone().acquire_many_owned(permits)).await {
+            Ok(Ok(permit)) => Ok(permit),
+            Ok(Err(_)) | Err(_) => Err(DataPlaneRefusal::PoolSaturated {
+                retry_after_secs: self.retry_after_secs,
+            }),
+        }
+    }
+
+    /// The validation CPU turn and its buffer bytes, in the fixed order.
+    async fn acquire_validation(
+        &self,
+        bytes_needed: usize,
+    ) -> Result<BudgetLease, DataPlaneRefusal> {
+        let permits = u32::try_from(bytes_needed).map_err(|_| DataPlaneRefusal::ExceedsBudget {
+            class: BudgetClass::Validation,
+        })?;
+        if permits as usize > self.limits.per_replica_bytes {
+            return Err(DataPlaneRefusal::ExceedsBudget {
+                class: BudgetClass::Validation,
+            });
+        }
+        let deadline = self.the_deadline();
+        let class_slot = self
+            .the_class_permit(&self.validation_slots, 1, BudgetClass::Validation, deadline)
+            .await?;
+        let pool = match self.the_pool_permit(permits, deadline).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                drop(class_slot);
+                return Err(error);
+            }
+        };
+        Ok(BudgetLease {
+            _slot: None,
+            pool: Some(pool),
+            _class_slot: Some(class_slot),
+            class_bytes: None,
+            _spool: None,
+            _account: None,
+            reserved: permits as usize,
+        })
+    }
+
+    /// The maintenance turns and its byte share, in the fixed order: a
+    /// sweep past the share is refused before any byte, and the share is
+    /// never the whole pool, so interactive traffic keeps its room.
+    async fn acquire_maintenance(
+        &self,
+        bytes_needed: usize,
+    ) -> Result<BudgetLease, DataPlaneRefusal> {
+        let permits = u32::try_from(bytes_needed).map_err(|_| DataPlaneRefusal::ExceedsBudget {
+            class: BudgetClass::Maintenance,
+        })?;
+        if permits as usize > self.limits.max_maintenance_bytes {
+            return Err(DataPlaneRefusal::ExceedsBudget {
+                class: BudgetClass::Maintenance,
+            });
+        }
+        let deadline = self.the_deadline();
+        let class_slot = self
+            .the_class_permit(
+                &self.maintenance_transfers,
+                1,
+                BudgetClass::Maintenance,
+                deadline,
+            )
+            .await?;
+        let class_bytes = match self
+            .the_class_permit(
+                &self.maintenance_bytes,
+                permits,
+                BudgetClass::Maintenance,
+                deadline,
+            )
+            .await
+        {
+            Ok(permit) => permit,
+            Err(error) => {
+                drop(class_slot);
+                return Err(error);
+            }
+        };
+        let pool = match self.the_pool_permit(permits, deadline).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                drop(class_bytes);
+                drop(class_slot);
+                return Err(error);
+            }
+        };
+        Ok(BudgetLease {
+            _slot: None,
+            pool: Some(pool),
+            _class_slot: Some(class_slot),
+            class_bytes: Some(class_bytes),
+            _spool: None,
+            _account: None,
+            reserved: permits as usize,
+        })
+    }
+
+    /// The download's chunk lease: the joint pool with the account's
+    /// fairness, no upload turn involved. Streaming never over-reserves
+    /// the logical size: the lease names the chunk in flight.
+    async fn acquire_download(
+        &self,
+        bytes_needed: usize,
+        account: Option<&str>,
+    ) -> Result<BudgetLease, DataPlaneRefusal> {
+        let permits = u32::try_from(bytes_needed).map_err(|_| DataPlaneRefusal::ExceedsBudget {
+            class: BudgetClass::Download,
+        })?;
+        if permits as usize > self.limits.per_replica_bytes {
+            return Err(DataPlaneRefusal::ExceedsBudget {
+                class: BudgetClass::Download,
+            });
+        }
+        let account_releaser = match account {
+            Some(account) => Some(self.the_account_admission(account)?),
+            None => None,
+        };
+        let deadline = self.the_deadline();
+        let pool = match self.the_pool_permit(permits, deadline).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                drop(account_releaser);
+                return Err(error);
+            }
+        };
+        Ok(BudgetLease {
+            _slot: None,
+            pool: Some(pool),
+            _class_slot: None,
+            class_bytes: None,
+            _spool: None,
+            _account: account_releaser,
+            reserved: permits as usize,
+        })
+    }
+
+    /// One live staging stream, or the typed saturation: sync, because the
+    /// store's session opens on its own path and the refusal must be
+    /// finite and named before the store is touched.
+    fn try_multipart_session(&self) -> Result<BudgetLease, DataPlaneRefusal> {
+        let class_slot = self
+            .multipart_sessions
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| DataPlaneRefusal::ClassSaturated {
+                class: BudgetClass::Multipart,
+                retry_after_secs: self.retry_after_secs,
+            })?;
+        Ok(BudgetLease {
+            _slot: None,
+            pool: None,
+            _class_slot: Some(class_slot),
+            class_bytes: None,
+            _spool: None,
+            _account: None,
+            reserved: 0,
+        })
+    }
+
+    /// The bytes of one part — the one being built, or the one flying —
+    /// under the multipart class's share: sync for the store's seam.
+    fn try_multipart_bytes(&self, bytes_needed: usize) -> Option<BudgetLease> {
+        let permits = u32::try_from(bytes_needed).ok()?;
+        if permits as usize > self.limits.max_multipart_bytes {
+            return None;
+        }
+        let class_bytes = self
+            .multipart_bytes
+            .clone()
+            .try_acquire_many_owned(permits)
+            .ok()?;
+        let pool = self.pool.clone().try_acquire_many_owned(permits).ok()?;
+        Some(BudgetLease {
+            _slot: None,
+            pool: Some(pool),
+            _class_slot: None,
+            class_bytes: Some(class_bytes),
+            _spool: None,
+            _account: None,
+            reserved: permits as usize,
+        })
+    }
+
+    /// The multipart class's bytes, with the budget's bounded wait: the
+    /// async shape for callers that can await.
+    async fn acquire_multipart_bytes(
+        &self,
+        bytes_needed: usize,
+    ) -> Result<BudgetLease, DataPlaneRefusal> {
+        let permits = u32::try_from(bytes_needed).map_err(|_| DataPlaneRefusal::ExceedsBudget {
+            class: BudgetClass::Multipart,
+        })?;
+        if permits as usize > self.limits.max_multipart_bytes {
+            return Err(DataPlaneRefusal::ExceedsBudget {
+                class: BudgetClass::Multipart,
+            });
+        }
+        let deadline = self.the_deadline();
+        let class_bytes = self
+            .the_class_permit(
+                &self.multipart_bytes,
+                permits,
+                BudgetClass::Multipart,
+                deadline,
+            )
+            .await?;
+        let pool = match self.the_pool_permit(permits, deadline).await {
+            Ok(permit) => permit,
+            Err(error) => {
+                drop(class_bytes);
+                return Err(error);
+            }
+        };
+        Ok(BudgetLease {
+            _slot: None,
+            pool: Some(pool),
+            _class_slot: None,
+            class_bytes: Some(class_bytes),
+            _spool: None,
+            _account: None,
+            reserved: permits as usize,
+        })
+    }
+
+    /// The staging disk gate: its OWN budget, not the RAM pool. `None` is
+    /// the declared unlimited.
+    async fn acquire_spool(&self, bytes_needed: usize) -> Result<BudgetLease, DataPlaneRefusal> {
+        let Some(spool) = &self.spool else {
+            return Ok(BudgetLease {
+                _slot: None,
+                pool: None,
+                _class_slot: None,
+                class_bytes: None,
+                _spool: None,
+                _account: None,
+                reserved: 0,
+            });
+        };
+        let permits = u32::try_from(bytes_needed).map_err(|_| DataPlaneRefusal::SpoolExceeds)?;
+        if permits as usize > self.limits.max_spool_bytes {
+            return Err(DataPlaneRefusal::SpoolExceeds);
+        }
+        let remaining = self.acquire_timeout;
+        let permit = if remaining.is_zero() {
+            spool.clone().try_acquire_many_owned(permits).map_err(|_| {
+                DataPlaneRefusal::SpoolSaturated {
+                    retry_after_secs: self.retry_after_secs,
+                }
+            })?
+        } else {
+            match tokio::time::timeout(remaining, spool.clone().acquire_many_owned(permits)).await {
+                Ok(Ok(permit)) => permit,
+                Ok(Err(_)) | Err(_) => {
+                    return Err(DataPlaneRefusal::SpoolSaturated {
+                        retry_after_secs: self.retry_after_secs,
+                    });
+                }
+            }
+        };
+        Ok(BudgetLease {
+            _slot: None,
+            pool: None,
+            _class_slot: None,
+            class_bytes: None,
+            _spool: Some(permit),
+            _account: None,
+            reserved: permits as usize,
+        })
+    }
+}
+
+/// RAII reservation across the joint classes: the upload slot of the
+/// standalone fallback, the joint pool's bytes, the class's turns and
+/// share, the staging disk permit, and the account's fairness slot — all
+/// of them return when the lease dies, on normal exit, error, panic or
+/// mid-flight cancellation, and none of them releases early.
+#[derive(Debug)]
+pub struct BudgetLease {
+    /// Held for its RAII: the upload slot of the standalone fallback.
+    _slot: Option<OwnedSemaphorePermit>,
+    pool: Option<OwnedSemaphorePermit>,
+    /// Held for its RAII: the class's own turn.
+    _class_slot: Option<OwnedSemaphorePermit>,
+    class_bytes: Option<OwnedSemaphorePermit>,
+    /// Held for its RAII: the staging disk permit.
+    _spool: Option<OwnedSemaphorePermit>,
+    /// Held for its RAII: the account's fairness slot.
+    _account: Option<AccountReleaser>,
+    reserved: usize,
+}
+
+impl BudgetLease {
+    /// The bytes this lease names.
+    pub fn reserved_bytes(&self) -> usize {
+        self.reserved
+    }
+
+    /// Releases `amount` bytes back to the joint pool early, waking
+    /// waiters as soon as an intermediate buffer dies. The class's turns
+    /// and the account's slot stay held: the lease is still alive.
+    pub fn release_bytes(&mut self, amount: usize) {
+        if amount == 0 {
+            return;
+        }
+        let amount = amount.min(self.reserved);
+        let Some(pool) = self.pool.as_mut() else {
+            return;
+        };
+        let held = pool.num_permits();
+        if amount >= held {
+            self.pool = None;
+        } else if let Some(released) = pool.split(amount) {
+            drop(released);
+        }
+        if let Some(class_bytes) = self.class_bytes.as_mut() {
+            let held = class_bytes.num_permits();
+            if amount >= held {
+                self.class_bytes = None;
+            } else if let Some(released) = class_bytes.split(amount) {
+                drop(released);
+            }
+        }
+        self.reserved -= amount;
+    }
+
+    /// The lease of a standalone admission: the upload slot and the pool
+    /// bytes of the plain `acquire`.
+    fn of_upload(lease: UploadLease) -> Self {
+        let reserved = lease.reserved_bytes();
+        Self {
+            _slot: Some(lease._slot),
+            pool: lease.bytes,
+            _class_slot: None,
+            class_bytes: None,
+            _spool: None,
+            _account: None,
+            reserved,
+        }
+    }
+}
+
+/// A reservation that can travel into a blocking worker (HSP-388 REV-03,
+/// extended by HSP-403 to every class lease): the lease and the buffer it
+/// names die together, inside the worker, never in the cancelled future.
+pub trait TransferLease: Send + 'static {
+    /// The bytes currently reserved by this lease.
+    fn the_reserved_bytes(&self) -> usize;
+
+    /// Releases `amount` bytes back early as intermediate buffers die.
+    fn shrink(&mut self, amount: usize);
+}
+
+impl TransferLease for UploadLease {
+    fn the_reserved_bytes(&self) -> usize {
+        self.reserved_bytes()
+    }
+
+    fn shrink(&mut self, amount: usize) {
+        self.release_bytes(amount);
+    }
+}
+
+impl TransferLease for BudgetLease {
+    fn the_reserved_bytes(&self) -> usize {
+        self.reserved_bytes()
+    }
+
+    fn shrink(&mut self, amount: usize) {
+        self.release_bytes(amount);
+    }
+}
+
 /// Shared process-wide upload memory and concurrency gate.
 #[derive(Debug, Clone)]
 pub struct UploadBudget {
@@ -300,6 +1141,9 @@ pub struct UploadBudget {
     slots: Arc<Semaphore>,
     bytes: Arc<Semaphore>,
     validations: Arc<std::sync::Mutex<ValidationRegistry>>,
+    /// The joint classes (HSP-403); `None` keeps the standalone budget
+    /// every existing consumer and contract knows.
+    joint: Option<Arc<JointPlane>>,
 }
 
 impl UploadBudget {
@@ -324,7 +1168,198 @@ impl UploadBudget {
             slots: Arc::new(Semaphore::new(limits.max_concurrent_uploads)),
             bytes: Arc::new(Semaphore::new(limits.max_in_flight_bytes)),
             validations: Arc::new(std::sync::Mutex::new(ValidationRegistry::default())),
+            joint: None,
             limits,
+        }
+    }
+
+    /// Builds the JOINT per-replica budget (HSP-403): the same upload gate
+    /// the npm and PyPI contracts know —its `acquire`, its slots and its
+    /// pool— plus the joint classes of the rest of the data plane drawn
+    /// over the very same pool. The pool semaphore of the upload admission
+    /// IS the joint pool: uploads, downloads, validations, multipart parts
+    /// and maintenance together can never exceed `max_in_flight_bytes`.
+    ///
+    /// # Panics
+    ///
+    /// Panics with the same invariants [`UploadBudget::new`] upholds, and
+    /// with the joint invariants the configuration validation guarantees
+    /// (every class keeps at least one turn; the class byte caps hold at
+    /// least one permit and fit the semaphore's range).
+    pub fn the_joint_budget(limits: UploadBudgetLimits, data_plane: DataPlaneLimits) -> Self {
+        let mut budget = Self::new(limits.clone());
+        let pool = Arc::clone(&budget.bytes);
+        let mut data_plane = data_plane;
+        if data_plane.per_replica_bytes == 0 {
+            // A resolution that names no pool: the budget's own in-flight
+            // ceiling IS the per-replica pool.
+            data_plane.per_replica_bytes = limits.max_in_flight_bytes;
+        }
+        budget.joint = Some(Arc::new(JointPlane::new(
+            data_plane,
+            pool,
+            limits.acquire_timeout,
+            limits.retry_after_secs,
+        )));
+        budget
+    }
+
+    /// Whether the joint classes are active.
+    pub fn is_joint(&self) -> bool {
+        self.joint.is_some()
+    }
+
+    /// The resolved joint limits, when the budget is joint.
+    pub fn the_data_plane_limits(&self) -> Option<&DataPlaneLimits> {
+        self.joint.as_ref().map(|joint| &joint.limits)
+    }
+
+    /// The deployment ceiling: per replica TIMES replicas, EXPOSED for
+    /// operators, NEVER a semaphore. A standalone budget does not pretend
+    /// to know the deployment it does not live in.
+    pub fn the_deployment_ceiling(&self) -> Option<DeploymentCeiling> {
+        self.joint.as_ref().map(|joint| DeploymentCeiling {
+            per_replica_bytes: self.limits.max_in_flight_bytes,
+            replicas: joint.limits.replicas,
+        })
+    }
+
+    /// The validation CPU turn and its buffer bytes (HSP-403): the
+    /// validation has its OWN turns, decoupled from the upload turnstile
+    /// it used to share; its bytes still come from the joint pool. A
+    /// standalone budget falls back to the plain upload admission, the
+    /// exact behavior the HSP-388/395/400 contracts pin.
+    pub async fn acquire_validation(
+        &self,
+        bytes_needed: usize,
+    ) -> Result<BudgetLease, DataPlaneRefusal> {
+        match &self.joint {
+            None => self
+                .acquire(bytes_needed)
+                .await
+                .map(BudgetLease::of_upload)
+                .map_err(DataPlaneRefusal::of_upload_refusal),
+            Some(joint) => joint.acquire_validation(bytes_needed).await,
+        }
+    }
+
+    /// A maintenance transfer (HSP-403): the maintenance class's turns
+    /// and byte SHARE. A share is never the whole pool, so a sweep, a
+    /// verification or a repair cannot monopolize the interactive
+    /// traffic. A standalone budget falls back to the plain admission.
+    pub async fn acquire_maintenance(
+        &self,
+        bytes_needed: usize,
+    ) -> Result<BudgetLease, DataPlaneRefusal> {
+        match &self.joint {
+            None => self
+                .acquire(bytes_needed)
+                .await
+                .map(BudgetLease::of_upload)
+                .map_err(DataPlaneRefusal::of_upload_refusal),
+            Some(joint) => joint.acquire_maintenance(bytes_needed).await,
+        }
+    }
+
+    /// A download's chunk lease (HSP-403): the joint pool under the
+    /// account's fairness, never an upload turn. Streaming never
+    /// over-reserves the logical size: the lease names the chunk in
+    /// flight, exactly the HSP-395 shape. A standalone budget falls back
+    /// to the plain admission and does not count accounts: the harness
+    /// contracts keep their behavior.
+    pub async fn acquire_download(
+        &self,
+        bytes_needed: usize,
+        account: Option<&str>,
+    ) -> Result<BudgetLease, DataPlaneRefusal> {
+        match &self.joint {
+            None => self
+                .acquire(bytes_needed)
+                .await
+                .map(BudgetLease::of_upload)
+                .map_err(DataPlaneRefusal::of_upload_refusal),
+            Some(joint) => joint.acquire_download(bytes_needed, account).await,
+        }
+    }
+
+    /// One live staging stream (HSP-403), or the typed saturation. Sync:
+    /// the store's session opens on its own path and the refusal must be
+    /// finite and named before the store is touched. A standalone budget
+    /// keeps as many sessions as its callers open: the sessions class is
+    /// declared unlimited there.
+    pub fn try_multipart_session(&self) -> Result<BudgetLease, DataPlaneRefusal> {
+        match &self.joint {
+            None => Ok(BudgetLease {
+                _slot: None,
+                pool: None,
+                _class_slot: None,
+                class_bytes: None,
+                _spool: None,
+                _account: None,
+                reserved: 0,
+            }),
+            Some(joint) => joint.try_multipart_session(),
+        }
+    }
+
+    /// The bytes of one multipart part — the one being built, or the one
+    /// flying (HSP-403) — under the class's share: sync for the store's
+    /// seam, `None` is the typed saturation. A standalone budget draws the
+    /// plain pool: the part buffers ARE RAM the budget bounds.
+    pub fn try_multipart_bytes(&self, bytes_needed: usize) -> Option<BudgetLease> {
+        match &self.joint {
+            None => {
+                let permits = u32::try_from(bytes_needed).ok()?;
+                let pool = self.bytes.clone().try_acquire_many_owned(permits).ok()?;
+                Some(BudgetLease {
+                    _slot: None,
+                    pool: Some(pool),
+                    _class_slot: None,
+                    class_bytes: None,
+                    _spool: None,
+                    _account: None,
+                    reserved: permits as usize,
+                })
+            }
+            Some(joint) => joint.try_multipart_bytes(bytes_needed),
+        }
+    }
+
+    /// The multipart class's bytes with the budget's bounded wait: the
+    /// async shape for callers that can await.
+    pub async fn acquire_multipart_bytes(
+        &self,
+        bytes_needed: usize,
+    ) -> Result<BudgetLease, DataPlaneRefusal> {
+        match &self.joint {
+            None => self
+                .acquire(bytes_needed)
+                .await
+                .map(BudgetLease::of_upload)
+                .map_err(DataPlaneRefusal::of_upload_refusal),
+            Some(joint) => joint.acquire_multipart_bytes(bytes_needed).await,
+        }
+    }
+
+    /// The staging disk gate (HSP-403): its OWN budget, not the RAM pool.
+    /// `0` in the joint limits is the declared unlimited, and a standalone
+    /// budget declares the same: the local staging of the file store is
+    /// counted where it is wired, and declared where it is not.
+    pub async fn acquire_spool(
+        &self,
+        bytes_needed: usize,
+    ) -> Result<BudgetLease, DataPlaneRefusal> {
+        match &self.joint {
+            None => Ok(BudgetLease {
+                _slot: None,
+                pool: None,
+                _class_slot: None,
+                class_bytes: None,
+                _spool: None,
+                _account: None,
+                reserved: 0,
+            }),
+            Some(joint) => joint.acquire_spool(bytes_needed).await,
         }
     }
 
@@ -605,12 +1640,13 @@ async fn acquire_with_deadline(
 /// On a worker panic the lease and the buffer die inside the panicking
 /// worker, the budget is whole again, and the panic surfaces as the
 /// [`tokio::task::JoinError`] of the await.
-pub async fn with_lease_on_worker<T, B>(
-    lease: UploadLease,
+pub async fn with_lease_on_worker<L, T, B>(
+    lease: L,
     buffer: B,
     work: impl FnOnce(&B) -> T + Send + 'static,
-) -> Result<(T, B, UploadLease), tokio::task::JoinError>
+) -> Result<(T, B, L), tokio::task::JoinError>
 where
+    L: TransferLease,
     B: Send + 'static,
     T: Send + 'static,
 {
@@ -1239,6 +2275,369 @@ mod tests {
     }
 }
 
+/// The joint per-replica budget tests (HSP-403).
+///
+/// Estado ROJO deliberado: `BudgetClass`, `DataPlaneLimits`,
+/// `DataPlaneRefusal`, `BudgetLease` y los métodos de clase
+/// (`the_joint_budget`, `acquire_validation`, `acquire_maintenance`,
+/// `acquire_download`, `acquire_multipart_bytes`, `try_multipart_session`,
+/// `acquire_spool`, `the_deployment_ceiling`) todavia no existen
+/// (E0432/E0599); este modulo fija el contrato verificable del presupuesto
+/// CONJUNTO, no la entrega. La implementacion llega en el siguiente commit.
+#[cfg(test)]
+mod hsp403_joint_budget_tests {
+    use super::*;
+
+    /// Small deterministic joint limits: tiny class counters, zero wait
+    /// (instant fail-closed), a finite `Retry-After`.
+    fn the_joint_limits() -> DataPlaneLimits {
+        DataPlaneLimits {
+            profile: BudgetProfile::Balanced,
+            max_concurrent_validations: 1,
+            max_multipart_sessions: 1,
+            max_multipart_bytes: 1024,
+            max_maintenance_transfers: 1,
+            max_maintenance_bytes: 512,
+            max_concurrent_per_account: 2,
+            max_spool_bytes: 4096,
+            replicas: 3,
+            per_replica_bytes: 0,
+        }
+    }
+
+    fn the_joint_budget(pool: usize, upload_slots: usize, joint: DataPlaneLimits) -> UploadBudget {
+        UploadBudget::the_joint_budget(
+            UploadBudgetLimits {
+                max_metadata_bytes: 1024,
+                max_payload_bytes: 4096,
+                max_in_flight_bytes: pool,
+                max_concurrent_uploads: upload_slots,
+                acquire_timeout: Duration::ZERO,
+                retry_after_secs: 2,
+            },
+            joint,
+        )
+    }
+
+    /// The maintenance class holds a SHARE of the pool, never the whole:
+    /// while a sweep holds its entire cap, a publish is still admitted.
+    /// Today there is no maintenance class at all, so any bulk transfer
+    /// can starve every interactive request (ROJO: mantenimiento que
+    /// monopoliza el trafico).
+    #[tokio::test]
+    async fn maintenance_holding_its_whole_share_leaves_interactive_room() {
+        let budget = the_joint_budget(2048, 2, the_joint_limits());
+        let sweep = budget
+            .acquire_maintenance(512)
+            .await
+            .expect("the sweep fits its own share");
+        assert_eq!(sweep.reserved_bytes(), 512);
+        // A single need above the class cap is refused finite and typed,
+        // before any byte is assigned.
+        let err = budget
+            .acquire_maintenance(1024)
+            .await
+            .expect_err("above the maintenance share nothing fits");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::ExceedsBudget {
+                class: BudgetClass::Maintenance
+            },
+            "the refusal names the class and is finite"
+        );
+        assert_eq!(
+            budget.available_bytes(),
+            2048 - 512,
+            "only the sweep's share is assigned: the oversize need took nothing"
+        );
+
+        // Interactive traffic keeps its room while the sweep runs.
+        let publish = budget.acquire(1024).await.expect("publish keeps its room");
+        assert_eq!(budget.available_bytes(), 2048 - 512 - 1024);
+        drop(sweep);
+        drop(publish);
+        assert_eq!(budget.available_bytes(), 2048);
+    }
+
+    /// The validation CPU has its own turns: an upload holding every
+    /// upload slot does not block a validation that has CPU turns free
+    /// and pool room. Today the validation rides the upload turnstile,
+    /// so the same scenario is refused with the upload's saturation
+    /// (ROJO: la CPU de validacion acoplada al turno de subida).
+    #[tokio::test]
+    async fn the_validation_cpu_has_its_own_turns_not_the_upload_turnstile() {
+        let budget = the_joint_budget(2048, 1, the_joint_limits());
+        let publish = budget.acquire(1024).await.expect("the only upload turn");
+        assert_eq!(budget.available_slots(), 0, "the upload turnstile is spent");
+
+        let validation = budget
+            .acquire_validation(1024)
+            .await
+            .expect("validation has its own CPU turns");
+        assert_eq!(budget.available_bytes(), 0, "the joint pool is the sum");
+
+        // A second validation waits for the CPU turn, not for an upload
+        // slot: with zero timeout the saturation is the validation class.
+        let err = budget
+            .acquire_validation(1)
+            .await
+            .expect_err("one CPU turn is taken");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::ClassSaturated {
+                class: BudgetClass::Validation,
+                retry_after_secs: 2
+            }
+        );
+        drop(publish);
+        drop(validation);
+        assert_eq!(budget.available_bytes(), 2048);
+        assert_eq!(budget.available_slots(), 1);
+    }
+
+    /// AC#1: uploads, downloads and validations TOGETHER above the limit
+    /// answer a typed, finite refusal BEFORE assigning bytes: the pool
+    /// counters do not move, and the refusal says which capacity ran out
+    /// and when to come back.
+    #[tokio::test]
+    async fn a_combined_burst_is_refused_typed_and_finite_before_bytes() {
+        let budget = the_joint_budget(2048, 4, the_joint_limits());
+        let publish = budget.acquire(1024).await.expect("publish");
+        let validation = budget.acquire_validation(1024).await.expect("validation");
+        assert_eq!(budget.available_bytes(), 0);
+
+        // The download draws the same joint pool: saturated, finitely.
+        let err = budget
+            .acquire_download(512, Some("acme"))
+            .await
+            .expect_err("the joint pool is spent");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::PoolSaturated {
+                retry_after_secs: 2
+            }
+        );
+        assert_eq!(budget.available_bytes(), 0, "no byte was assigned");
+
+        drop(publish);
+        let admitted = budget
+            .acquire_download(512, Some("acme"))
+            .await
+            .expect("admitted once the pool has room");
+        assert_eq!(admitted.reserved_bytes(), 512);
+        drop(admitted);
+        drop(validation);
+        assert_eq!(budget.available_bytes(), 2048);
+    }
+
+    /// AC#1: cancellation leaks nothing and releases nothing early: a
+    /// download waiter cancelled MID-WAIT (the wait is real: two seconds
+    /// of window, held capacity, the waiter parked on the pool) leaves
+    /// the pool whole, and a lease that already held permits keeps them
+    /// until IT dies.
+    #[tokio::test]
+    async fn cancellation_leaks_no_permit_and_releases_nothing_early() {
+        let budget = Arc::new(UploadBudget::the_joint_budget(
+            UploadBudgetLimits {
+                max_metadata_bytes: 1024,
+                max_payload_bytes: 4096,
+                max_in_flight_bytes: 1024,
+                max_concurrent_uploads: 2,
+                acquire_timeout: Duration::from_secs(2),
+                retry_after_secs: 2,
+            },
+            the_joint_limits(),
+        ));
+        let held = budget
+            .acquire_download(768, Some("acme"))
+            .await
+            .expect("held");
+        let waiter_budget = Arc::clone(&budget);
+        let waiter =
+            tokio::spawn(async move { waiter_budget.acquire_download(768, Some("acme")).await });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        waiter.abort();
+        let _ = waiter.await;
+        assert_eq!(
+            budget.available_bytes(),
+            1024 - 768,
+            "the cancelled waiter leaked nothing"
+        );
+        // The survivor keeps its reservation until it dies: nothing is
+        // released prematurely.
+        assert_eq!(held.reserved_bytes(), 768);
+        assert_eq!(budget.available_bytes(), 256);
+        drop(held);
+        assert_eq!(budget.available_bytes(), 1024);
+    }
+
+    /// AC#3: the per-account fairness saturates the SAME WAY for every
+    /// account, it never says whether a blob exists, and it is not an
+    /// IAM bypass: the refusal is the budget's, the authorization stays
+    /// per request.
+    #[tokio::test]
+    async fn per_account_fairness_saturates_indistinctly_without_telling_blobs() {
+        let budget = the_joint_budget(4096, 8, the_joint_limits());
+        let first = budget
+            .acquire_download(16, Some("acme"))
+            .await
+            .expect("first of acme");
+        let second = budget
+            .acquire_download(16, Some("acme"))
+            .await
+            .expect("second of acme");
+        let err = budget
+            .acquire_download(16, Some("acme"))
+            .await
+            .expect_err("acme spent its share");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::AccountSaturated {
+                retry_after_secs: 2
+            }
+        );
+        // Another account is not punished for acme's share.
+        let other = budget
+            .acquire_download(16, Some("galematiques"))
+            .await
+            .expect("another account keeps its own share");
+        // The refusal is a capacity answer, not an existence oracle.
+        let said = err.to_string();
+        assert!(
+            !said.contains("blob") && !said.contains("digest") && !said.contains("asset"),
+            "the fairness refusal never speaks about content: {said}"
+        );
+        drop(first);
+        let again = budget
+            .acquire_download(16, Some("acme"))
+            .await
+            .expect("released share is reusable");
+        drop(second);
+        drop(other);
+        drop(again);
+    }
+
+    /// AC#2: the staging disk (spool) is its own budget, not the RAM
+    /// pool: filling the spool leaves the memory pool whole, and an
+    /// oversized spool need is refused finite before anything is staged.
+    #[tokio::test]
+    async fn the_spool_gate_is_disk_and_not_the_ram_pool() {
+        let budget = the_joint_budget(2048, 2, the_joint_limits());
+        let staged = budget.acquire_spool(4096).await.expect("the whole spool");
+        assert_eq!(budget.available_bytes(), 2048, "spool is not RAM");
+        let err = budget
+            .acquire_spool(1)
+            .await
+            .expect_err("the spool is full");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::SpoolSaturated {
+                retry_after_secs: 2
+            }
+        );
+        // RAM traffic does not care about a full disk gate.
+        let publish = budget.acquire(512).await.expect("RAM keeps its own pool");
+        drop(staged);
+        drop(publish);
+    }
+
+    /// An oversized staging need is refused as `SpoolExceeds` before any
+    /// byte: retrying cannot fit a single write past the ceiling.
+    #[tokio::test]
+    async fn an_oversized_spool_need_is_refused_before_bytes() {
+        let budget = the_joint_budget(4096, 2, the_joint_limits());
+        let err = budget
+            .acquire_spool(8192)
+            .await
+            .expect_err("past the spool ceiling nothing fits");
+        assert_eq!(err, DataPlaneRefusal::SpoolExceeds);
+    }
+
+    /// The multipart class: the parts pending and the one being built
+    /// draw the class cap; the session slot is one per live staging
+    /// stream; everything returns on drop.
+    #[tokio::test]
+    async fn multipart_parts_pending_and_the_one_being_built_draw_the_class() {
+        let budget = the_joint_budget(4096, 2, the_joint_limits());
+        let session = budget.try_multipart_session().expect("one session slot");
+        let err = budget
+            .try_multipart_session()
+            .expect_err("one live staging stream at a time");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::ClassSaturated {
+                class: BudgetClass::Multipart,
+                retry_after_secs: 2
+            }
+        );
+        let building = budget
+            .acquire_multipart_bytes(512)
+            .await
+            .expect("the part being built");
+        let flying = budget
+            .acquire_multipart_bytes(512)
+            .await
+            .expect("the part pending in flight");
+        let err = budget
+            .acquire_multipart_bytes(1)
+            .await
+            .expect_err("the class cap is 1024");
+        assert_eq!(
+            err,
+            DataPlaneRefusal::ClassSaturated {
+                class: BudgetClass::Multipart,
+                retry_after_secs: 2
+            }
+        );
+        drop(building);
+        drop(flying);
+        drop(session);
+        let retry = budget
+            .acquire_multipart_bytes(512)
+            .await
+            .expect("everything returned");
+        drop(retry);
+    }
+
+    /// The deployment ceiling is per replica TIMES replicas, EXPOSED for
+    /// operators, and never deduced from the local semaphore: the budget
+    /// keeps enforcing the per-replica pool.
+    #[test]
+    fn the_deployment_ceiling_is_exposed_and_never_a_semaphore() {
+        let joint = the_joint_limits();
+        let budget = the_joint_budget(2048, 2, joint);
+        let ceiling = budget
+            .the_deployment_ceiling()
+            .expect("a joint budget exposes the deployment ceiling");
+        assert_eq!(ceiling.per_replica_bytes, 2048);
+        assert_eq!(ceiling.replicas, 3);
+        assert_eq!(ceiling.total_bytes(), 6144);
+        // The enforcement stays local: the pool is 2048, not 6144.
+        assert_eq!(budget.max_in_flight_bytes(), 2048);
+        // A standalone budget does not pretend to know the deployment.
+        let standalone = UploadBudget::for_body_limit(1024);
+        assert!(standalone.the_deployment_ceiling().is_none());
+    }
+
+    /// The joint budget keeps every living contract of HSP-388/395/400:
+    /// the upload admission, the flight registry and the worker pattern
+    /// answer the same over the joint pool.
+    #[tokio::test]
+    async fn the_joint_budget_keeps_the_upload_contracts() {
+        let budget = the_joint_budget(1024, 1, the_joint_limits());
+        let lease = budget.acquire(1024).await.expect("the whole pool");
+        let err = budget.acquire(1).await.expect_err("saturated");
+        assert_eq!(
+            err,
+            UploadBudgetRefusal::Saturated {
+                retry_after_secs: 2
+            }
+        );
+        drop(lease);
+        assert_eq!(budget.available_bytes(), 1024);
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod test_support {
     use std::collections::HashMap;
@@ -1823,5 +3222,48 @@ pub(crate) mod test_support {
                 _dir: dir,
             }
         }
+    }
+}
+
+/// The injection of the joint budget into the S3 write sessions (HSP-403),
+/// the same pattern the capability matrix uses: the deployment injects the
+/// implementation, the store never builds one. The adapter speaks the
+/// store's sync seam and the joint budget's multipart class answers: the
+/// session slot of the sessions class, and the bytes of the parts pending
+/// and of the one being built under the class's share.
+#[derive(Debug, Clone)]
+pub struct MultipartBudgetAdapter {
+    budget: UploadBudget,
+}
+
+impl MultipartBudgetAdapter {
+    /// The adapter over a (joint or standalone) budget.
+    pub fn new(budget: UploadBudget) -> Self {
+        Self { budget }
+    }
+}
+
+/// The lease wearing the sessions-class guard hat: held for its RAII.
+#[allow(dead_code)]
+struct LeaseSessionGuard(BudgetLease);
+impl hodei_hub_s3::SessionGuard for LeaseSessionGuard {}
+
+/// The lease wearing the bytes-guard hat: held for its RAII.
+#[allow(dead_code)]
+struct LeaseBytesGuard(BudgetLease);
+impl hodei_hub_s3::BytesGuard for LeaseBytesGuard {}
+
+impl hodei_hub_s3::TransferBudget for MultipartBudgetAdapter {
+    fn try_open_session(&self) -> Option<Box<dyn hodei_hub_s3::SessionGuard>> {
+        self.budget
+            .try_multipart_session()
+            .ok()
+            .map(|lease| Box::new(LeaseSessionGuard(lease)) as Box<dyn hodei_hub_s3::SessionGuard>)
+    }
+
+    fn try_reserve_bytes(&self, bytes: usize) -> Option<Box<dyn hodei_hub_s3::BytesGuard>> {
+        self.budget
+            .try_multipart_bytes(bytes)
+            .map(|lease| Box::new(LeaseBytesGuard(lease)) as Box<dyn hodei_hub_s3::BytesGuard>)
     }
 }

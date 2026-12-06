@@ -38,6 +38,7 @@ async fn a_streaming_session_never_holds_the_whole_blob() {
         part_size: 8 * 1024 * 1024,
         max_inflight_parts: 2,
         profile: S3BackendProfile::Localstack,
+        budget: None,
     };
     let budget = config.the_memory_budget();
     let client = common::localstack::a_client().await;

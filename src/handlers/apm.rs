@@ -118,6 +118,9 @@ pub enum Failure {
     Raw(RawApiError),
     /// Refusal from the global upload memory/concurrency budget.
     Budget(UploadBudgetRefusal),
+    /// Refusal from the joint per-replica data-plane budget (HSP-403):
+    /// typed, finite, and it answered before any byte was assigned.
+    JointBudget(crate::upload_budget::DataPlaneRefusal),
     /// A status, a problem `title` and a `detail`.
     Problem(StatusCode, &'static str, String),
     /// A publish the fail-closed validation refused: `422` with the
@@ -134,6 +137,12 @@ impl From<RawApiError> for Failure {
 impl From<UploadBudgetRefusal> for Failure {
     fn from(error: UploadBudgetRefusal) -> Self {
         Self::Budget(error)
+    }
+}
+
+impl From<crate::upload_budget::DataPlaneRefusal> for Failure {
+    fn from(error: crate::upload_budget::DataPlaneRefusal) -> Self {
+        Self::JointBudget(error)
     }
 }
 
@@ -172,6 +181,23 @@ impl IntoResponse for Failure {
                     StatusCode::SERVICE_UNAVAILABLE,
                     "unavailable",
                     UploadBudgetRefusal::Saturated { retry_after_secs }.to_string(),
+                    Vec::new(),
+                )
+            }
+            // The joint budget's too-large family: no wait fits the need
+            // (`413`); the saturations say when to come back (`503`).
+            Self::JointBudget(refusal) if refusal.is_too_large() => (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "payload too large",
+                refusal.to_string(),
+                Vec::new(),
+            ),
+            Self::JointBudget(refusal) => {
+                retry_after = refusal.retry_after_secs();
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "unavailable",
+                    refusal.to_string(),
                     Vec::new(),
                 )
             }
@@ -856,10 +882,11 @@ async fn the_archive(
         // Reserve before materializing: the bytes this read is about to
         // hold are out on the budget from the first one (HSP-400 AC#2),
         // in the budget's fixed order, refusing closed (`413`/`503`) when
-        // the deployment has no room for them.
+        // the deployment has no room for them. Over the joint budget the
+        // read draws the pool under the account's fairness (HSP-403).
         let lease = state
             .upload_budget
-            .acquire(length as usize)
+            .acquire_download(length as usize, Some(context.account().as_str()))
             .await
             .map_err(Failure::from)?;
         // The verifying read: the store recomputes the digest the catalog
@@ -1199,7 +1226,7 @@ async fn the_proxy_archive_of(
         validator: apm::VALIDATOR_VERSION.to_string(),
         identity: format!("{}@{version}", package.id()),
     };
-    let mut validated: Option<(Bytes, UploadLease)> = None;
+    let mut validated: Option<(Bytes, crate::upload_budget::BudgetLease)> = None;
     // Validate **once** per burst (HSP-395): the validation of a key is a
     // singleflight. The first consumer that finds neither a recorded
     // verdict nor a live flight leads it; the rest wait for its settled
@@ -1235,10 +1262,13 @@ async fn the_proxy_archive_of(
                 // The archive occupies the deployment's budget like an
                 // upload of the same bytes would: one concurrency slot
                 // and its own bytes, acquired in the budget's fixed order
-                // before the read.
+                // before the read. Over the joint budget the validation
+                // has its OWN CPU turns, decoupled from the upload
+                // turnstile it used to share (HSP-403); the bytes still
+                // come from the joint pool.
                 let lease = state
                     .upload_budget
-                    .acquire(length as usize)
+                    .acquire_validation(length as usize)
                     .await
                     .map_err(Failure::from)?;
                 let bytes = the_content_store(state)?
@@ -1318,9 +1348,13 @@ async fn the_proxy_archive_of(
             None => {
                 let store = Arc::clone(the_content_store(state)?);
                 let chunk = (THE_CHUNK as usize).min(length as usize).max(1);
+                // Streaming never over-reserves the logical size: the
+                // lease names the chunk in flight, and over the joint
+                // budget it draws the pool under the account's fairness
+                // (HSP-403).
                 let lease = state
                     .upload_budget
-                    .acquire(chunk)
+                    .acquire_download(chunk, Some(context.account().as_str()))
                     .await
                     .map_err(Failure::from)?;
                 the_leased_stream(store, served.asset.digest.clone(), length, lease)
@@ -1812,14 +1846,13 @@ fn the_digest_header(hex: &str) -> Option<String> {
 /// their reservation is out on the budget, and dropping the body, at
 /// completion or at cancellation, returns it. There is no window where
 /// the bytes are alive without the budget knowing.
-fn the_leased_body(lease: UploadLease, bytes: Bytes) -> Body {
+fn the_leased_body<L: crate::upload_budget::TransferLease>(lease: L, bytes: Bytes) -> Body {
     let stream =
         futures_util::stream::try_unfold((Some(lease), Some(bytes)), |(lease, bytes)| async move {
             match bytes {
-                Some(bytes) => Ok::<
-                    Option<(Bytes, (Option<UploadLease>, Option<Bytes>))>,
-                    std::io::Error,
-                >(Some((bytes, (lease, None)))),
+                Some(bytes) => Ok::<Option<(Bytes, (Option<L>, Option<Bytes>))>, std::io::Error>(
+                    Some((bytes, (lease, None))),
+                ),
                 None => Ok(None),
             }
         });
@@ -1838,11 +1871,11 @@ fn the_leased_body(lease: UploadLease, bytes: Bytes) -> Body {
 /// corruption a length-only range read cannot see — therefore never
 /// arrives as a complete archive: the transfer is cut before its last
 /// frame, and the reservation dies with the cut body all the same.
-fn the_leased_stream(
+fn the_leased_stream<L: crate::upload_budget::TransferLease>(
     store: Arc<dyn BlobStore>,
     digest: ContentDigest,
     size: u64,
-    lease: UploadLease,
+    lease: L,
 ) -> Body {
     let stream = futures_util::stream::try_unfold(
         (store, digest, size, 0u64, Some(lease), sha2::Sha256::new()),
@@ -1856,7 +1889,7 @@ fn the_leased_stream(
                             ContentDigest,
                             u64,
                             u64,
-                            Option<UploadLease>,
+                            Option<L>,
                             sha2::Sha256,
                         ),
                     )>,

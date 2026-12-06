@@ -7,6 +7,7 @@
 
 mod common;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use aws_credential_types::Credentials;
@@ -177,6 +178,7 @@ async fn a_part_size_below_the_s3_minimum_is_refused_at_construction() {
         part_size: 1024,
         max_inflight_parts: 2,
         profile: S3BackendProfile::Localstack,
+        budget: None,
     };
     let error = S3BlobStore::new(client, small).expect_err("S3 exige 5 MiB por trozo");
     assert_eq!(
@@ -186,4 +188,32 @@ async fn a_part_size_below_the_s3_minimum_is_refused_at_construction() {
             minimum: 5 * 1024 * 1024
         }
     );
+}
+
+/// HSP-403: the injected part budget, the same contract the session
+/// answers in production: a saturated admission is named and finite
+/// before any byte, the parts pending and the one being built are
+/// reserved, and every reservation returns when the session ends,
+/// aborts, or dies.
+///
+/// Estado ROJO deliberado: el seam `TransferBudget` y los constructores
+/// `with_part_size`/`with_max_inflight_parts`/`with_budget` todavia no
+/// existen (E0432/E0599); este test fija el contrato verificable, no la
+/// entrega.
+#[tokio::test]
+async fn the_s3_store_draws_its_parts_from_the_injected_budget() {
+    common::the_part_budget_suite(|fixture| async move {
+        let bucket = common::localstack::a_unique_bucket("partbudget");
+        let client = common::localstack::a_client().await;
+        common::localstack::a_bucket(&client, &bucket).await;
+        let counting = Arc::new(common::CountingTransferBudget::capped(fixture));
+        let config = S3BlobConfig::new(&bucket)
+            .with_profile(S3BackendProfile::Localstack)
+            .with_part_size(5 * 1024 * 1024)
+            .with_max_inflight_parts(1)
+            .with_budget(counting.clone());
+        let store = S3BlobStore::new(client, config).expect("el almacen abre");
+        (store, counting)
+    })
+    .await;
 }

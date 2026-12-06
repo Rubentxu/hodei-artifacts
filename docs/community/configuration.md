@@ -118,6 +118,8 @@ sección 3:
 | `content.s3.region` | `"eu-west-1"` | `HODEI_CONTENT__S3__REGION` | Región del *bucket*. Por defecto la resuelve el SDK. |
 | `content.s3.tls` | `false` | `HODEI_CONTENT__S3__TLS` | Habla TLS con el endpoint. Por defecto `true`. |
 | `content.s3.profile` | — | `HODEI_CONTENT__S3__PROFILE` | Familia del backend (`aws`, `garage`, `rustfs`, `seaweedfs`, `ceph`, `localstack`, `unknown`). Selecciona la matriz declarada de capacidades; ausente o `unknown` = camino conservador (nada no acreditado se envía). Un nombre fuera del conjunto se rechaza. |
+| `content.s3.part_size` | ausente (8 MiB del almacén) | `HODEI_CONTENT__S3__PART_SIZE` | Tamaño de la parte de la subida multipart, en bytes. La memoria en vuelo de una sesión queda acotada por `part_size * max_inflight_parts`, y las partes pendientes más la que se está construyendo dibujan la clase `multipart` del presupuesto conjunto. No puede bajar del mínimo que S3 acepta para toda parte que no sea la última: 5 MiB (5242880). |
+| `content.s3.max_inflight_parts` | ausente (4 del almacén) | `HODEI_CONTENT__S3__MAX_INFLIGHT_PARTS` | Partes que una sesión de escritura permite en vuelo antes de esperar. `0` se rechaza: una sesión que no puede sostener ninguna parte no puede escribir nunca. |
 
 ### Estado: el único perfil es el de grafo
 
@@ -410,6 +412,15 @@ en `server.max_body_size` (sección 3).
 | `max_concurrent_uploads` | `16` | `HODEI_UPLOAD_BUDGET__MAX_CONCURRENT_UPLOADS` | Subidas npm y PyPI en vuelo a la vez en todo el despliegue. `0` se rechaza. |
 | `acquire_timeout_ms` | `5000` (5 s) | `HODEI_UPLOAD_BUDGET__ACQUIRE_TIMEOUT_MS` | Tiempo, en milisegundos, que una subida espera por capacidad del presupuesto global antes de fallar cerrado. `0` desactiva la espera: la subida se rechaza de inmediato si el presupuesto está saturado. |
 | `retry_after_secs` | `1` | `HODEI_UPLOAD_BUDGET__RETRY_AFTER_SECS` | Segundos que anuncia la cabecera `Retry-After` cuando el presupuesto global está saturado. Mínimo 1. |
+| `profile` | ausente (`balanced`) | `HODEI_UPLOAD_BUDGET__PROFILE` | El paquete con nombre de los límites conjuntos (HSP-403): `lean`, `balanced` o `throughput`. Ausente = `balanced`: lo de siempre más las clases conjuntas. Un nombre fuera del conjunto se rechaza enumerando los declarados; un perfil declarado exige una memoria mínima (`lean` ≥ 1 MiB, `balanced` ≥ 4 MiB, `throughput` ≥ 16 MiB). Los valores explícitos de las claves siguientes ganan al perfil. |
+| `max_concurrent_validations` | del perfil (`balanced`: 4) | `HODEI_UPLOAD_BUDGET__MAX_CONCURRENT_VALIDATIONS` | Turnos propios de la CPU de validación estructural, desacoplados del torno de subidas. `0` se rechaza. |
+| `max_multipart_sessions` | del perfil (`balanced`: 4) | `HODEI_UPLOAD_BUDGET__MAX_MULTIPART_SESSIONS` | Sesiones de staging en vivo (subidas multipart) a la vez. `0` se rechaza. |
+| `max_multipart_bytes` | del perfil (`balanced`: media del presupuesto) | `HODEI_UPLOAD_BUDGET__MAX_MULTIPART_BYTES` | Bytes que la clase `multipart` sostiene a la vez: las partes pendientes y la que se está construyendo, entre todas las sesiones. No puede ser `0`, ni pasar de `u32::MAX`, y debe quedarse **por debajo** de `max_in_flight_bytes` (la igualdad dejaría a la clase dibujar el presupuesto entero); con backend S3 declarado debe caber una sesión completa (`part_size * (max_inflight_parts + 1)`), y si no, el arranque falla nombrando los dos lados. |
+| `max_maintenance_transfers` | del perfil (`balanced`: 1) | `HODEI_UPLOAD_BUDGET__MAX_MAINTENANCE_TRANSFERS` | Transferencias de mantenimiento (barridos de recolección, verificación, reparaciones) a la vez. `0` se rechaza. |
+| `max_maintenance_bytes` | del perfil (`balanced`: un cuarto del presupuesto) | `HODEI_UPLOAD_BUDGET__MAX_MAINTENANCE_BYTES` | Bytes que el mantenimiento sostiene a la vez: una **participación** del presupuesto, nunca el todo, para que un barrido no monopolice el tráfico interactivo. No puede ser `0`, ni pasar de `u32::MAX`, y debe quedarse **por debajo** de `max_in_flight_bytes`: la igualdad dejaría a un solo barrido dibujar cada byte de la réplica. |
+| `max_concurrent_per_account` | `0` (ilimitado declarado) | `HODEI_UPLOAD_BUDGET__MAX_CONCURRENT_PER_ACCOUNT` | Reservas en vivo por cuenta: la equidad del presupuesto, que satura igual para todas, no dice si un blob existe y jamás sustituye a la autorización por petición. `0` es el ilimitado **declarado** y es válido. |
+| `max_spool_bytes` | `0` (ilimitado declarado) | `HODEI_UPLOAD_BUDGET__MAX_SPOOL_BYTES` | Techo del disco de staging, en bytes: el *spool* es su propio presupuesto, no el de RAM. `0` es el ilimitado **declarado** y es válido: el staging local del almacén de ficheros queda fuera del límite y el margen se declara. |
+| `deployment_replicas` | `1` | `HODEI_UPLOAD_BUDGET__DEPLOYMENT_REPLICAS` | Réplicas que ejecuta el despliegue. El techo del despliegue es por réplica × réplicas, **expuesto** para operación y observabilidad y jamás un semáforo: cada réplica sigue aplicando su propio presupuesto, porque el semáforo de un proceso no conoce las réplicas en las que no vive. `0` se rechaza. |
 
 Dos rechazos que no se confunden: una subida que **por sí sola** necesita más
 de lo que concede el presupuesto global entero se rechaza al instante con
@@ -550,6 +561,25 @@ scopes = ["v0.1/servers"]
 ```
 
 El espejo se documenta en [`mcp-registry.md`](mcp-registry.md) y el contrato del upstream, medido, en [`mcp-registry-upstream.md`](mcp-registry-upstream.md).
+
+### 5.13 `[resources]`
+
+La clave `resources` declara los **recursos reales** en los que vive la
+réplica (HSP-403): la afirmación del contenedor contra la que se comprueba el
+presupuesto conjunto. Sin esta tabla no hay nada que comprobar: el
+despliegue no hizo ninguna afirmación sobre su contenedor, y el arranque no
+la inventa.
+
+Lo que el presupuesto **no cuenta** queda **declarado fuera del límite** (el
+margen descubierto): las ventanas de lectura del SDK y de la capa TLS por
+conexión, los búferes de enmarcado de hyper por conexión, la sobrecarga y
+fragmentación del asignador, el registro de veredictos de validación y las
+pilas de tareas del runtime. Ese margen declarado son 64 MiB
+(`THE_DECLARED_UNBUDGETED_MARGIN_BYTES`) y el arranque lo nombra.
+
+| Clave | Por defecto | Variable de entorno | Qué hace |
+| --- | --- | --- | --- |
+| `resources.limits.memory_bytes` | ausente | `HODEI_RESOURCES__LIMITS__MEMORY_BYTES` | La memoria que el contenedor da a esta réplica, en bytes. Si se declara, el presupuesto conjunto (`max_in_flight_bytes`) más el margen descubierto declarado (64 MiB) tiene que caber dentro; un presupuesto que se come el contenedor entero pasa hambre a todo lo que el presupuesto no puede nombrar, y el rechazo dice los dos números. |
 
 ## 6. Perfiles: laboratorio frente a producción
 

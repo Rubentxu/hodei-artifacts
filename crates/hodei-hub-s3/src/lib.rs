@@ -44,9 +44,11 @@
 //! LocalStack container— and leaves comparative numbers against the file
 //! store.
 
+mod budget;
 mod capabilities;
 mod store;
 
+pub use budget::{BytesGuard, SessionGuard, TransferBudget};
 pub use capabilities::{
     CapabilityState, DECLARATION_DATE, S3BackendProfile, S3Capabilities, S3Operation,
 };

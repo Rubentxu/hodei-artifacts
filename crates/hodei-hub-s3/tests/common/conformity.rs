@@ -34,6 +34,7 @@ pub async fn a_store_with_parts(client: &Client, bucket: &str, part_size: usize)
             part_size,
             max_inflight_parts: 2,
             profile: S3BackendProfile::Localstack,
+            budget: None,
         },
     )
     .expect("el almacen abre")
@@ -308,6 +309,7 @@ pub async fn ac3_multipart_and_abort(client: &Client, bucket: &str) {
         part_size: part,
         max_inflight_parts: 2,
         profile: S3BackendProfile::Localstack,
+        budget: None,
     };
     assert_eq!(config.the_memory_budget(), 2 * part);
     assert!(

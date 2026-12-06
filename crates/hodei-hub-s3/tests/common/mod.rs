@@ -542,3 +542,290 @@ pub async fn the_suite(store: &dyn BlobStore) {
     case_range_reads(store).await;
     case_empty_content(store).await;
 }
+
+// ---------------------------------------------------------------------------
+// HSP-403: the injected part budget of the multipart write session.
+//
+// Estado ROJO deliberado: el seam `TransferBudget`, los constructores
+// `with_part_size`/`with_max_inflight_parts`/`with_budget` de
+// `S3BlobConfig` todavia no existen (E0432/E0599); este modulo fija el
+// contrato verificable de la inyeccion de presupuesto, no la entrega.
+// ---------------------------------------------------------------------------
+
+use std::sync::{Arc, Mutex};
+
+use hodei_hub_s3::{S3BlobStore, TransferBudget};
+
+/// The fixture of the suite: the class caps of the budget the store draws
+/// its parts from, and the store's own part shape (the S3 minimum part of
+/// five megabytes and one part in flight keep every flight deterministic).
+#[derive(Debug, Clone, Copy)]
+pub struct PartBudgetFixture {
+    /// Live staging streams the sessions class admits.
+    pub session_slots: usize,
+    /// Bytes the multipart class holds at once: the parts pending and the
+    /// one being built.
+    pub byte_cap: usize,
+}
+
+/// A counting budget the suite drives: it implements the declared seam
+/// with the fixture's caps and records what the store reserved, so the
+/// contract is measured with deterministic counters, never with RSS.
+#[derive(Debug, Clone)]
+pub struct CountingTransferBudget {
+    caps: PartBudgetFixture,
+    state: Arc<Mutex<CountingState>>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct CountingState {
+    live_sessions: usize,
+    held_bytes: usize,
+    max_held_bytes: usize,
+    byte_reservations: usize,
+    saturated_refusals: usize,
+}
+
+impl CountingTransferBudget {
+    /// The counting budget with the fixture's caps enforced.
+    pub fn capped(caps: PartBudgetFixture) -> Self {
+        Self {
+            caps,
+            state: Arc::new(Mutex::new(CountingState::default())),
+        }
+    }
+
+    /// Sessions open right now.
+    pub fn live_sessions(&self) -> usize {
+        self.state
+            .lock()
+            .expect("the counting lock is not poisoned")
+            .live_sessions
+    }
+
+    /// Bytes reserved right now: the parts pending and the one being built.
+    pub fn held_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .expect("the counting lock is not poisoned")
+            .held_bytes
+    }
+
+    /// The high-water mark of the reserved bytes.
+    pub fn max_held_bytes(&self) -> usize {
+        self.state
+            .lock()
+            .expect("the counting lock is not poisoned")
+            .max_held_bytes
+    }
+
+    /// How many byte reservations the store asked for.
+    pub fn byte_reservations(&self) -> usize {
+        self.state
+            .lock()
+            .expect("the counting lock is not poisoned")
+            .byte_reservations
+    }
+
+    /// How many times the budget answered saturated.
+    pub fn saturated_refusals(&self) -> usize {
+        self.state
+            .lock()
+            .expect("the counting lock is not poisoned")
+            .saturated_refusals
+    }
+
+    fn record(&self, sessions_delta: isize, bytes_delta: isize, refusal: bool) {
+        let mut state = self
+            .state
+            .lock()
+            .expect("the counting lock is not poisoned");
+        state.live_sessions = (state.live_sessions as isize + sessions_delta) as usize;
+        state.held_bytes = (state.held_bytes as isize + bytes_delta) as usize;
+        state.max_held_bytes = state.max_held_bytes.max(state.held_bytes);
+        if bytes_delta > 0 {
+            state.byte_reservations += 1;
+        }
+        if refusal {
+            state.saturated_refusals += 1;
+        }
+    }
+}
+
+impl TransferBudget for CountingTransferBudget {
+    fn try_open_session(&self) -> Option<Box<dyn hodei_hub_s3::SessionGuard>> {
+        if self.live_sessions() >= self.caps.session_slots {
+            self.record(0, 0, true);
+            return None;
+        }
+        self.record(1, 0, false);
+        struct CountedSession(Arc<CountingTransferBudget>);
+        impl Drop for CountedSession {
+            fn drop(&mut self) {
+                self.0.record(-1, 0, false);
+            }
+        }
+        impl hodei_hub_s3::SessionGuard for CountedSession {}
+        Some(Box::new(CountedSession(Arc::new(self.clone()))))
+    }
+
+    fn try_reserve_bytes(&self, bytes: usize) -> Option<Box<dyn hodei_hub_s3::BytesGuard>> {
+        if self.held_bytes() + bytes > self.caps.byte_cap {
+            self.record(0, 0, true);
+            return None;
+        }
+        self.record(0, bytes as isize, false);
+        struct CountedBytes {
+            budget: Arc<CountingTransferBudget>,
+            bytes: usize,
+        }
+        impl Drop for CountedBytes {
+            fn drop(&mut self) {
+                self.budget.record(0, -(self.bytes as isize), false);
+            }
+        }
+        impl hodei_hub_s3::BytesGuard for CountedBytes {}
+        Some(Box::new(CountedBytes {
+            budget: Arc::new(self.clone()),
+            bytes,
+        }))
+    }
+}
+
+/// The part budget contract, driven over a factory that builds one FRESH
+/// store per case with the fixture's caps: a saturated admission is named
+/// and finite before any byte, the parts pending and the one being built
+/// are reserved, and every reservation returns when the session ends,
+/// aborts, or dies.
+pub async fn the_part_budget_suite<F, Fut>(make: F)
+where
+    F: Fn(PartBudgetFixture) -> Fut,
+    Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
+{
+    case_a_saturated_session_slot_never_touches_the_store(&make).await;
+    case_the_parts_pending_and_the_one_being_built_are_reserved(&make).await;
+    case_an_aborted_session_returns_every_reservation(&make).await;
+    case_a_dropped_session_returns_every_reservation(&make).await;
+}
+
+async fn case_a_saturated_session_slot_never_touches_the_store<F, Fut>(make: F)
+where
+    F: Fn(PartBudgetFixture) -> Fut,
+    Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
+{
+    let (store, budget) = make(PartBudgetFixture {
+        session_slots: 1,
+        byte_cap: 2 * 5 * 1024 * 1024,
+    })
+    .await;
+    let store = store;
+    let first = store.begin().await.expect("the first session fits");
+    let second = store.begin().await;
+    let said = match second {
+        Err(BlobError::Unavailable(reason)) => reason,
+        Err(other) => panic!("the saturation is named, not silent: {other:?}"),
+        Ok(_) => panic!("one live staging stream at a time"),
+    };
+    assert!(
+        said.contains("budget"),
+        "the refusal names the budget: {said}"
+    );
+    assert_eq!(
+        budget.saturated_refusals(),
+        1,
+        "the refusal is the budget's"
+    );
+    drop(first);
+    let retried = store.begin().await.expect("the freed slot is reusable");
+    drop(retried);
+    assert_eq!(budget.live_sessions(), 0, "every session guard returned");
+}
+
+async fn case_the_parts_pending_and_the_one_being_built_are_reserved<F, Fut>(make: F)
+where
+    F: Fn(PartBudgetFixture) -> Fut,
+    Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
+{
+    let (store, budget) = make(PartBudgetFixture {
+        session_slots: 4,
+        byte_cap: 2 * 5 * 1024 * 1024,
+    })
+    .await;
+    let store = store;
+    // Ten megabytes over a five-megabyte part with one part in flight:
+    // the part being built and the part pending are TWO live
+    // reservations of five megabytes each, never more.
+    let bytes = vec![7u8; 10 * 1024 * 1024];
+    let mut session = store.begin().await.expect("the session opens");
+    session.append(&bytes).await.expect("the parts fly");
+    assert!(
+        budget.byte_reservations() >= 2,
+        "the part being built and the parts pending are separate reservations"
+    );
+    assert!(
+        budget.max_held_bytes() <= 2 * 5 * 1024 * 1024,
+        "the class cap bounds the sum, never exceeded"
+    );
+    let expected = session.the_digest();
+    let length = session.bytes_written();
+    session
+        .commit(CommitExpectation {
+            digest: expected,
+            length,
+        })
+        .await
+        .expect("the parts commit");
+    assert_eq!(
+        budget.held_bytes(),
+        0,
+        "after the commit every reservation returned"
+    );
+    drop(session);
+    assert_eq!(budget.live_sessions(), 0);
+}
+
+async fn case_an_aborted_session_returns_every_reservation<F, Fut>(make: F)
+where
+    F: Fn(PartBudgetFixture) -> Fut,
+    Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
+{
+    let (store, budget) = make(PartBudgetFixture {
+        session_slots: 1,
+        byte_cap: 2 * 5 * 1024 * 1024,
+    })
+    .await;
+    let store = store;
+    let mut session = store.begin().await.expect("the session opens");
+    session.append(&[1u8; 1024]).await.expect("the part builds");
+    assert!(budget.held_bytes() > 0, "the part being built is reserved");
+    session.abort().await.expect("the staging dies");
+    assert_eq!(
+        budget.held_bytes(),
+        0,
+        "the abort returns every reservation"
+    );
+    assert_eq!(budget.live_sessions(), 0);
+}
+
+async fn case_a_dropped_session_returns_every_reservation<F, Fut>(make: F)
+where
+    F: Fn(PartBudgetFixture) -> Fut,
+    Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
+{
+    let (store, budget) = make(PartBudgetFixture {
+        session_slots: 1,
+        byte_cap: 2 * 5 * 1024 * 1024,
+    })
+    .await;
+    let store = store;
+    let mut session = store.begin().await.expect("the session opens");
+    session.append(&[2u8; 1024]).await.expect("the part builds");
+    assert!(budget.held_bytes() > 0);
+    drop(session);
+    assert_eq!(
+        budget.held_bytes(),
+        0,
+        "a session that dies without an abort still returns its reservation"
+    );
+    assert_eq!(budget.live_sessions(), 0);
+}
