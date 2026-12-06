@@ -1241,10 +1241,12 @@ if [ "${BUDGET_SECONDS}" -gt 0 ]; then
     # las senales convierten en exit, el trap de EXIT mata primero al
     # vigilante y luego senala, con re-verificacion de identidad, todos los
     # grupos registrados (gracia breve y KILL a lo que siga). Sin
-    # presupuesto no hay registro ni grupos propios: un TERM/INT dirigido
-    # SOLO al pid del script no alcanza a los pasos (limite declarado); el
-    # Ctrl-C de terminal si los alcanza, porque sin `set -m` todos comparten
-    # el grupo de primer plano del script.
+    # presupuesto no hay registro ni grupos propios y los pasos corren como
+    # comandos asincronos de un bash sin job control: por semantica de bash
+    # IGNORAN SIGINT por herencia (ni un INT solo al pid ni el Ctrl-C de
+    # terminal les llega; demostrado en la evidencia de HSP-397), y solo un
+    # TERM/KILL dirigido a sus pids o grupos los alcanzaria. Limite
+    # declarado en docs/ci-strategy.md.
     trap 'trap - TERM INT; kill "${WATCHDOG_PID}" 2>/dev/null || true; signal_registered_groups "-TERM"; sleep 2; signal_registered_groups "-KILL"; rm -rf "${WORKERS_DIR}"; rm -f "${EXPIRED_FLAG}"' EXIT
     trap 'exit 143' TERM
     trap 'exit 130' INT

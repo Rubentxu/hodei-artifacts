@@ -144,13 +144,18 @@ posteriores a `hsp217_galaxy_client` no corrieron en ninguna vuelta.
 - **TERM/INT cancelan los descendientes propios registrados**: la señal convierte en exit
   y el trap de EXIT mata primero al vigilante y luego señala (con re-verificación y gracia
   breve) todos los grupos registrados de la corrida antes de limpiar su estado.
-- **Límites declarados de esta corrección**: sin presupuesto no hay registro ni grupos
-  propios — un TERM/INT dirigido SOLO al pid del script no alcanza a los pasos que corre
-  (el Ctrl-C de terminal sí los alcanza, porque sin `set -m` todos comparten el grupo de
-  primer plano del script). Un descendiente cuyo grupo quedó huérfano (el líder registrado
-  murió antes de la cancelación) queda fuera del fence, igual que los contenedores
-  docker/podman y los `setsid` internos ya declarados en 392: son los mismos escapes de
-  siempre, no nuevos. El staging del historial de coste (`target/reports/inputs`) también
-  es por corrida; los `runs/*.json` que el registrador escribe comparten directorio y un
-  `run_id` colisionable en teoría entre dos corridas del mismo commit en el mismo segundo:
-  el historial es evidencia, no gate, y el veredicto nunca depende de él.
+- **Límites declarados de esta corrección (demostrados sobre el script real)**: sin
+  presupuesto no hay registro ni grupos propios. Y los gates de ese modo corren como
+  comandos asíncronos de un bash sin job control, así que por semántica de bash
+  **ignoran SIGINT por herencia** — ni un INT dirigido solo al pid del script ni el
+  Ctrl-C del terminal les llega: el script muere y los gates siguen hasta su fin natural
+  (demostrado: INT al pid y al grupo dejan la suite viva). Solo un TERM/KILL dirigido a
+  sus pids o grupos los alcanza. Con presupuesto, en cambio, la cancelación del trap de
+  EXIT usa TERM/KILL sobre los grupos registrados y sí los para. Un descendiente cuyo
+  grupo quedó huérfano (el líder registrado murió antes de la cancelación) queda fuera
+  del fence, igual que los contenedores docker/podman y los `setsid` internos ya
+  declarados en 392: son los mismos escapes de siempre, no nuevos. El staging del
+  historial de coste (`target/reports/inputs`) también es por corrida; los `runs/*.json`
+  que el registrador escribe comparten directorio y un `run_id` colisionable en teoría
+  entre dos corridas del mismo commit en el mismo segundo: el historial es evidencia, no
+  gate, y el veredicto nunca depende de él.
