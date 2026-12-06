@@ -21,6 +21,25 @@
 # motivo. Un gate que no se ha ejecutado es NOT_RUN, y un NOT_RUN nunca
 # cuenta como PASS.
 #
+# Las garantias del plan son OBLIGATORIAS (HSP-398 F14): una garantia
+# obligatoria sin resultado ejecutado -- nunca corrio, solo omitidas,
+# cancelada u omisiones no declaradas -- fuerza NOT_RUN del informe y
+# salida 1. Las omisiones legitimas son solo las DECLARADAS por el
+# toolchain de la propia garantia: un #[ignore] que el binario lista en
+# --list, o una valla doctest ```ignore cuya linea coincide con el nombre
+# del doctest en el log. Toda otra omission nunca es un pase.
+#
+# Las garantias que ejecutaron y pasaron dejan RECIBO (HSP-398 F15) en
+# target/test-affected/receipts/: la identidad del recibo es SOLO sus
+# entradas relevantes (fuentes que cubre + SHA del artefacto compilado);
+# la del corredor (agente, sesion, tarea) queda como procedencia y nunca
+# invalida nada. Una re-corrida con las mismas entradas reutiliza el
+# recibo sin re-ejecutar; solo cambia una entrada relevante para
+# invalidarlo. Y una corrida parcial mas una reevaluacion --only-gates
+# acreditan el conjunto: lo fuera de la seleccion se acredita con su
+# recibo cuando esta corrida puede probar su frescura; sin recibo valido,
+# NOT_RUN.
+#
 # El uso:
 #
 #   scripts/test-affected.sh [rama-base]
@@ -38,8 +57,10 @@
 #                 evidencia se guardan y se propone la reevaluacion
 #                 seleccionable (--only-gates)
 #   --only-gates A,B    corre solo esos gates; el resto queda NOT_RUN con
-#                 motivo (reevaluacion seleccionable: una corrida parcial
-#                 nunca cuenta como verde entero)
+#                 motivo, salvo que su recibo de ejecucion sea valido para
+#                 esta corrida (composicion: la union queda acreditada;
+#                 una corrida parcial sin composicion nunca cuenta como
+#                 verde entero)
 #   --report RUTA   donde escribe el informe JSON
 #
 # Cada corrida vive en su propio directorio target/test-affected/run.<pid>/
@@ -507,6 +528,52 @@ write_result_file() {
     printf '%s\t%s\t%s\t%s\t%s\n' "${gate}" "${status}" "${duration}" "${exit_code}" "${note}" > "${file}"
 }
 
+# ───────── recibos de ejecucion reutilizables (HSP-398 F15) ─────────
+#
+# Un recibo acredita una garantia ya pagada: un gate que ejecuto y paso con
+# unas ENTRADAS concretas (fuentes que cubre + SHA del artefacto compilado).
+# Su identidad nunca incluye quien corre: una garantia acreditada no se
+# re-ejecuta porque cambie el agente, la sesion o la tarea; se invalida
+# SOLO cuando cambia una entrada relevante. La tienda vive fuera de los
+# run.* (target/test-affected/receipts): es lo reutilizable entre corridas.
+declare -A RECEIPT_DECISION=()
+declare -A RECEIPT_ID=()
+declare -A RECEIPT_LOG=()
+RECEIPTS_STORE="${PLAN_DIR}/receipts"
+
+write_receipt_result() {
+    # Credit a gate from its execution receipt: results.tsv carries the
+    # RECEIPT status (the report maps it to PASS with accreditation
+    # "receipt": never a silent PASS, always traceable to the receipt).
+    local res_file="$1" phase_file="$2" gate="$3"
+    local rid rlog
+    rid="${RECEIPT_ID[${gate}]:--}"
+    rlog="${RECEIPT_LOG[${gate}]:--}"
+    write_result_file "${res_file}" "${gate}" "RECEIPT" 0 0 \
+        "recibo ${rid} reutilizado (entradas identicas); log original: ${rlog}"
+    append_phase_file "${phase_file}" "${gate}" execution RECEIPT 0 UNKNOWN UNKNOWN UNKNOWN
+    printf '  %-28s %-8s %s\n' "${gate}" "RECEIPT" "${rid}"
+}
+
+# Whether a gate outside the --only-gates selection may be credited from
+# its receipt: a cargo test gate needs its compile group to have PASSED
+# this run (freshness of the artifact is proven per run); a gate without a
+# compile group binds to file inputs and needs no build.
+receipt_credit_ok() {
+    local gate="$1" compile_group="$2"
+    [ "${RECEIPT_DECISION[${gate}]:-}" = "reuse" ] || return 1
+    if [ "${compile_group}" = "-" ] || [ -z "${compile_group}" ]; then
+        return 0
+    fi
+    local safe_group status_file cp_status
+    safe_group="$(sanitize_key "${compile_group}")"
+    status_file="${COMPILE_STATUS_DIR}/${safe_group}.tsv"
+    [ -f "${status_file}" ] || return 1
+    # The status file is US-separated (\x1f): field 1 is the group status.
+    IFS=$'\x1f' read -r cp_status _ < "${status_file}"
+    [ "${cp_status}" = "PASS" ]
+}
+
 append_phase_file() {
     # file, gate, phase, status, duration, user, sys, rss
     printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$2" "$3" "$4" "$5" "$6" "$7" "$8" >> "$1"
@@ -703,9 +770,15 @@ run_step() {
     rm -f "${usage}"
 }
 
-# Detect skip-only cargo test output (exit 0 with 0 passed, 0 failed, and
-# >0 ignored or explicit NOT_RUN/SKIP marker) so skipped tests never report PASS.
-detect_skip_only_log() {
+# Parse the cargo test log into structured counts (HSP-398 F14). The old
+# predicate only fired with passed == 0, so "1 passed + 1 ignored" was
+# accredited PASS with a guarantee never executed, and so was an empty run
+# ("0 passed; 0 failed; 0 ignored"). Now the executor decides from the
+# counts: only executed guarantees (with every omission declared optional
+# by the toolchain) may be accredited PASS.
+# Output lines: "COUNTS<TAB>passed<TAB>failed<TAB>ignored<TAB>markers" and
+# one "IGNORED<TAB><test name>" per individually named ignored test.
+detect_test_results() {
     local log="$1"
     awk '
         /test result:[[:space:]]+(ok|FAILED)\.[[:space:]]+[0-9]+[[:space:]]+passed;[[:space:]]+[0-9]+[[:space:]]+failed;[[:space:]]+[0-9]+[[:space:]]+ignored;/ {
@@ -720,24 +793,79 @@ detect_skip_only_log() {
             failed += f + 0
             ignored += i + 0
         }
+        /^[[:space:]]*test[[:space:]].*[[:space:]]\.\.\.[[:space:]]ignored[[:space:]]*$/ {
+            name = $0
+            sub(/^[[:space:]]*test[[:space:]]+/, "", name)
+            sub(/[[:space:]]*\.\.\.[[:space:]]ignored[[:space:]]*$/, "", name)
+            print "IGNORED\t" name
+        }
         /^[[:space:]]*(NOT_RUN:|SKIPPED(:|[[:space:]]|$)|SKIP:)/ {
-            skips += 1
-            if (skip_line == "") {
-                skip_line = $0
+            markers += 1
+            if (marker_line == "") {
+                marker_line = $0
             }
         }
         END {
-            if (passed == 0 && failed == 0 && (ignored > 0 || skips > 0)) {
-                if (skip_line != "") {
-                    print skip_line
-                } else {
-                    printf "NOT_RUN: 0 passed; 0 failed; %d ignored\n", ignored
-                }
-                exit 0
-            }
-            exit 1
+            printf "COUNTS\t%d\t%d\t%d\t%d\n", passed + 0, failed + 0, ignored + 0, markers + 0
         }
     ' "${log}" 2>/dev/null
+}
+
+# Classify the outcome of a cargo test gate from its log (HSP-398 F14).
+# Sets CLASS_STATUS and CLASS_NOTE. The guarantee of a mandatory gate is
+# PASS only when tests executed AND every omission is declared optional by
+# the toolchain (#[ignore] via the binary's --list, or a ```ignore doctest
+# fence whose (file, line) matches the doctest name in the log). Anything
+# else is NOT_RUN: an omission is never a pass.
+classify_cargo_outcome() {
+    local log="$1" gate="$2"
+    local parsed line passed failed ignored markers
+    CLASS_STATUS=""
+    CLASS_NOTE=""
+    parsed="$(detect_test_results "${log}")"
+    passed=0; failed=0; ignored=0; markers=0
+    line="$(printf '%s\n' "${parsed}" | awk -F'\t' '$1 == "COUNTS" {print $2"\t"$3"\t"$4"\t"$5}')"
+    if [ -n "${line}" ]; then
+        IFS=$'\t' read -r passed failed ignored markers <<< "${line}"
+    fi
+    if [ "${passed}" -gt 0 ] && [ "${failed}" -gt 0 ]; then
+        # A log claiming failures with exit code 0 is a contradiction:
+        # fail closed, never accredited.
+        CLASS_STATUS="FAIL"
+        CLASS_NOTE="el log declara ${failed} fallos con salida 0; log: ${log}"
+        return 0
+    fi
+    if [ "${passed}" -eq 0 ] && [ "${failed}" -eq 0 ]; then
+        if [ "${ignored}" -gt 0 ] || [ "${markers}" -gt 0 ]; then
+            CLASS_STATUS="NOT_RUN"
+            CLASS_NOTE="solo omitidas: ${ignored} ignoradas y ${markers} marcadores sin ningun test ejecutado; log: ${log}"
+        else
+            CLASS_STATUS="NOT_RUN"
+            CLASS_NOTE="sin garantias ejecutadas: 0 passed; 0 failed; 0 ignored; log: ${log}"
+        fi
+        return 0
+    fi
+    if [ "${ignored}" -gt 0 ] || [ "${markers}" -gt 0 ]; then
+        local verdict undeclared declared_count
+        if verdict="$(python3 "${PLANNER}" check-omissions \
+                --plan "${RUN_DIR}/plan.json" \
+                --root "${GIT_ROOT}" \
+                --gate "${gate}" \
+                --log "${log}" \
+                --manifest "${SCHEDULE_DIR}/artifacts.tsv" \
+                --metadata-cache "${RUN_DIR}/metadata.json")"; then
+            declared_count="$(printf '%s\n' "${verdict}" | awk -F'\t' '$1 == "DECLARED" {print $2}')"
+            CLASS_STATUS="PASS"
+            CLASS_NOTE="log: ${log}; omitidas declaradas opcionales por el toolchain: ${declared_count:-0} (#[ignore]/valla doctest)"
+        else
+            undeclared="$(printf '%s\n' "${verdict}" | awk -F'\t' '$1 == "UNDECLARED" {print $2}' | paste -sd ';' -)"
+            CLASS_STATUS="NOT_RUN"
+            CLASS_NOTE="omisiones no declaradas en el plan (nunca son un pase): ${undeclared:-sin detalle}; log: ${log}"
+        fi
+        return 0
+    fi
+    CLASS_STATUS="PASS"
+    CLASS_NOTE="log: ${log}"
 }
 
 # Phase 1: execute grouped compile_plan steps once before any test lane runs.
@@ -889,6 +1017,15 @@ run_gate() {
             duration=0
             note="fallo en compile_plan:${compile_group} (codigo de salida ${exit_code}); log: ${log}"
         else
+            # Receipt reuse (HSP-398): the guarantee was accredited with the
+            # same inputs and the same compiled artifact; do not pay it
+            # again. The decision was computed AFTER this run's compile, so
+            # the artifact freshness is proven for THIS run.
+            if [ "${RECEIPT_DECISION[${gate}]:-}" = "reuse" ]; then
+                echo "  recibo valido: la garantia ya esta acreditada con las mismas entradas"
+                write_receipt_result "${result_file}" "${phase_file}" "${gate}"
+                return 0
+            fi
             exec_command="${command}"
             if [ "${lane}" = "serial_exclusive" ] && [ "${test_threads}" = "1" ] \
                 && [ "${exec_command#cargo test }" != "${exec_command}" ] \
@@ -905,17 +1042,11 @@ run_gate() {
             duration="${STEP_MS}"
 
             if [ "${exit_code}" -eq 0 ]; then
-                if skip_reason="$(detect_skip_only_log "${log}")"; then
-                    status="NOT_RUN"
-                    note="${skip_reason}; log: ${log}"
-                    append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
-                        "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
-                else
-                    status="PASS"
-                    note="log: ${log}"
-                    append_phase_file "${phase_file}" "${gate}" execution PASS \
-                        "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
-                fi
+                classify_cargo_outcome "${log}" "${gate}"
+                status="${CLASS_STATUS}"
+                note="${CLASS_NOTE}"
+                append_phase_file "${phase_file}" "${gate}" execution "${status}" \
+                    "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
             elif [ "${exit_code}" -eq 77 ]; then
                 status="NOT_RUN"
                 note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
@@ -964,17 +1095,11 @@ run_gate() {
                 duration=$(( duration + STEP_MS ))
                 exit_code="${STEP_EXIT}"
                 if [ "${exit_code}" -eq 0 ]; then
-                    if skip_reason="$(detect_skip_only_log "${log}")"; then
-                        status="NOT_RUN"
-                        note="${skip_reason}; log: ${log}"
-                        append_phase_file "${phase_file}" "${gate}" execution NOT_RUN \
-                            "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
-                    else
-                        status="PASS"
-                        note="log: ${log}"
-                        append_phase_file "${phase_file}" "${gate}" execution PASS \
-                            "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
-                    fi
+                    classify_cargo_outcome "${log}" "${gate}"
+                    status="${CLASS_STATUS}"
+                    note="${CLASS_NOTE}"
+                    append_phase_file "${phase_file}" "${gate}" execution "${status}" \
+                        "${STEP_MS}" "${STEP_USER}" "${STEP_SYS}" "${STEP_RSS}"
                 elif [ "${exit_code}" -eq 77 ]; then
                     status="NOT_RUN"
                     note="$(grep -m1 '^NOT_RUN:' "${log}" || echo "NOT_RUN: el gate salio con 77")"
@@ -1087,8 +1212,15 @@ run_parallel_lane() {
         res_file="${RESULTS_DIR}/${idx}_${safe_gate}.tsv"
 
         if [ -n "${ONLY_GATES}" ] && [ -z "${ONLY_GATES_SET[${gate}]:-}" ]; then
+            # Composicion (HSP-398): lo fuera de la seleccion se acredita
+            # con su recibo si este run puede probar su frescura; si no,
+            # queda NOT_RUN: una corrida parcial nunca es verde entera.
+            if receipt_credit_ok "${gate}" "${compile_group}"; then
+                write_receipt_result "${res_file}" "${PHASES_DIR}/${idx}_${safe_gate}.tsv" "${gate}"
+                continue
+            fi
             write_result_file "${res_file}" "${gate}" "NOT_RUN" 0 0 \
-                "fuera de la seleccion --only-gates (reevaluacion seleccionable)"
+                "fuera de la seleccion --only-gates y sin recibo valido (reevaluacion incompleta)"
             append_phase_file "${PHASES_DIR}/${idx}_${safe_gate}.tsv" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
             printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "fuera de la seleccion --only-gates"
             continue
@@ -1200,8 +1332,14 @@ run_serial_lane() {
         IFS=$'\x1f' read -r idx gate kind package compile_group test_threads command reason <<< "${row}"
         safe_gate="$(printf '%s' "${gate}" | tr ':' '_')"
         if [ -n "${ONLY_GATES}" ] && [ -z "${ONLY_GATES_SET[${gate}]:-}" ]; then
+            # Composicion (HSP-398): igual que en la lane paralela, el
+            # credito por recibo exige frescura probada en ESTA corrida.
+            if receipt_credit_ok "${gate}" "${compile_group}"; then
+                write_receipt_result "${RESULTS_DIR}/${idx}_${safe_gate}.tsv" "${PHASES_DIR}/${idx}_${safe_gate}.tsv" "${gate}"
+                continue
+            fi
             write_result_file "${RESULTS_DIR}/${idx}_${safe_gate}.tsv" "${gate}" "NOT_RUN" 0 0 \
-                "fuera de la seleccion --only-gates (reevaluacion seleccionable)"
+                "fuera de la seleccion --only-gates y sin recibo valido (reevaluacion incompleta)"
             append_phase_file "${PHASES_DIR}/${idx}_${safe_gate}.tsv" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
             printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "fuera de la seleccion --only-gates"
             continue
@@ -1261,6 +1399,99 @@ if [ "${BUDGET_SECONDS}" -gt 0 ]; then
     echo "  presupuesto: ${BUDGET_SECONDS} s de pared; al agotarse se paran solo los grupos propios (fencing)"
 fi
 run_compile_plan
+
+# ───────── manifiesto de artefactos y decisiones de recibo (HSP-398) ─────────
+#
+# El paso de compilacion ahora corre con --message-format=json: su log trae
+# un mensaje `compiler-artifact` por unidad, TAMBIEN para unidades fresh,
+# con la ruta del ejecutable. Este manifiesto ata cada recibo al SHA del
+# artefacto compilado de ESTA corrida: es lo que prueba (o refuta) la
+# frescura del artefacto contra el que el recibo se grabo. Solo se
+# manifiestan grupos cuya compilacion paso en esta corrida.
+if ! python3 - "${SCHEDULE_DIR}" "${COMPILE_STATUS_DIR}" <<'PYMANIFEST'
+import hashlib
+import json
+import os
+import sys
+
+schedule_dir, status_dir = sys.argv[1], sys.argv[2]
+out_path = os.path.join(schedule_dir, "artifacts.tsv")
+
+
+def sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 16), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+rows = []
+for name in sorted(os.listdir(status_dir)):
+    if not name.endswith(".tsv"):
+        continue
+    status_file = os.path.join(status_dir, name)
+    with open(status_file, encoding="utf-8") as handle:
+        fields = handle.read().rstrip("\n").split("\x1f")
+    if not fields or fields[0] != "PASS":
+        continue
+    group = name[:-len(".tsv")]
+    log_path = fields[3] if len(fields) > 3 else ""
+    if not log_path or not os.path.exists(log_path):
+        continue
+    seen = set()
+    with open(log_path, encoding="utf-8", errors="replace") as handle:
+        for line in handle:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                message = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if message.get("reason") != "compiler-artifact":
+                continue
+            executable = message.get("executable")
+            profile = message.get("profile") or {}
+            if not executable or not profile.get("test"):
+                continue
+            package_id = str(message.get("package_id") or "")
+            package = package_id.split("#")[0].rsplit("/", 1)[-1]
+            key = (package, executable)
+            if key in seen or not os.path.isfile(executable):
+                continue
+            seen.add(key)
+            target = str((message.get("target") or {}).get("name") or "-")
+            rows.append("\t".join([group, package, target, executable, sha256_file(executable)]))
+
+with open(out_path, "w", encoding="utf-8") as out:
+    for row in rows:
+        out.write(row + "\n")
+PYMANIFEST
+then
+    echo "aviso: no se pudo construir el manifiesto de artefactos; los recibos quedan sin validar en esta corrida (el veredicto no cambia)" >&2
+    : > "${SCHEDULE_DIR}/artifacts.tsv"
+fi
+
+# Las decisiones de recibo se computan DESPUES de compilar y ANTES de las
+# lanes: un recibo solo se reutiliza cuando el manifiesto de ESTA corrida
+# prueba que el artefacto es el mismo contra el que el recibo se grabo.
+if python3 "${PLANNER}" receipts-check \
+    --plan "${RUN_DIR}/plan.json" \
+    --root "${GIT_ROOT}" \
+    --manifest "${SCHEDULE_DIR}/artifacts.tsv" \
+    --store-dir "${RECEIPTS_STORE}" \
+    --metadata-cache "${RUN_DIR}/metadata.json" \
+    --out "${RUN_DIR}/receipts_decision.tsv"; then
+    while IFS=$'\t' read -r rc_gate rc_decision rc_id rc_log _; do
+        RECEIPT_DECISION["${rc_gate}"]="${rc_decision}"
+        RECEIPT_ID["${rc_gate}"]="${rc_id}"
+        RECEIPT_LOG["${rc_gate}"]="${rc_log}"
+    done < "${RUN_DIR}/receipts_decision.tsv"
+else
+    echo "aviso: no se pudieron computar decisiones de recibo; esta corrida re-ejecuta las garantias (el veredicto no cambia)" >&2
+fi
+
 run_parallel_lane
 run_serial_lane
 if [ "${BUDGET_ACTIVE}" = "1" ] && [ -n "${WATCHDOG_PID}" ]; then
@@ -1272,6 +1503,25 @@ WALL_DURATION_MS=$(( RUN_END_MS - RUN_START_MS ))
 
 consolidate_tsv_dir "${RESULTS_DIR}" "${RESULTS}"
 consolidate_tsv_dir "${PHASES_DIR}" "${PHASES}"
+
+# Registrar los recibos de esta corrida (HSP-398): PASS ejecutados graban
+# recibo (con copia del log); RECEIPT anota la reutilizacion como
+# procedencia; un FAIL con el mismo receipt_id BORRA el recibo (entradas
+# identicas con resultado distinto: la garantia no es estable y un PASS
+# viejo no puede lavarlo). Es evidencia, no gate: un fallo de registro
+# nunca cambia el veredicto.
+if ! python3 "${PLANNER}" receipts-record \
+    --plan "${RUN_DIR}/plan.json" \
+    --root "${GIT_ROOT}" \
+    --results "${RESULTS}" \
+    --decisions "${RUN_DIR}/receipts_decision.tsv" \
+    --manifest "${SCHEDULE_DIR}/artifacts.tsv" \
+    --store-dir "${RECEIPTS_STORE}" \
+    --metadata-cache "${RUN_DIR}/metadata.json" \
+    --run-id "${RUN_ID}" \
+    --commit "${HEAD_COMMIT}"; then
+    echo "aviso: no se pudieron registrar los recibos de ejecucion (el veredicto no cambia)" >&2
+fi
 
 report_rc=0
 python3 "${PLANNER}" report \

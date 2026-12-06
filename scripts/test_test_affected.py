@@ -375,8 +375,42 @@ def _make_executor_repo(
     bin_dir = root / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
     cargo_path = bin_dir / "cargo"
+    # The executor's receipt machinery (HSP-398) asks cargo for workspace
+    # metadata. Fixture fakes answer it with a VALID payload synthesized
+    # from the fixture plan (one package per gate package, with real code
+    # directories under the fixture root, so per-package input digests are
+    # meaningful) and never trace it: metadata is not a guarantee
+    # execution, and a traced metadata call would pollute every
+    # event-count assertion.
+    metadata_prelude = (
+        "import json as _json, os as _os, sys as _sys\n"
+        "_argv = _sys.argv[1:]\n"
+        "if _argv and _argv[0] == 'metadata':\n"
+        "    _root = _os.path.dirname(_argv[_argv.index('--manifest-path') + 1])\n"
+        "    _plan = _json.load(open(_os.path.join(_root, 'plan-fixture.json'), encoding='utf-8'))\n"
+        "    _names = []\n"
+        "    for _g in _plan.get('gates', []):\n"
+        "        _p = _g.get('package')\n"
+        "        if _p and _p not in _names:\n"
+        "            _names.append(_p)\n"
+        "    _packages = [\n"
+        "        {\n"
+        "            'name': _n,\n"
+        "            'manifest_path': _os.path.join(_root, _n, 'Cargo.toml'),\n"
+        "            'targets': [{\n"
+        "                'name': _n.replace('-', '_'),\n"
+        "                'kind': ['lib'],\n"
+        "                'src_path': _os.path.join(_root, _n, 'src', 'lib.rs'),\n"
+        "            }],\n"
+        "            'dependencies': [],\n"
+        "        }\n"
+        "        for _n in _names\n"
+        "    ]\n"
+        "    _sys.stdout.write(_json.dumps({'packages': _packages, 'workspace_members': _names}))\n"
+        "    _sys.exit(0)\n"
+    )
     cargo_path.write_text(
-        f"#!{sys.executable}\n" + cargo_py_body,
+        f"#!{sys.executable}\n" + metadata_prelude + cargo_py_body,
         encoding="utf-8",
     )
     cargo_path.chmod(0o755)
@@ -1218,6 +1252,10 @@ class BudgetCancellationTests(unittest.TestCase):
             "pkg = args[args.index('-p') + 1] if '-p' in args else 'unknown'\n"
             "with open(trace, 'a', encoding='utf-8') as h:\n"
             "    h.write(json.dumps({'kind': 'run', 'pkg': pkg}) + '\\n')\n"
+            # A completed gate must show executed guarantees in its log
+            # (HSP-398 F14); the slow gate is cancelled before finishing.
+            "print('running 1 test')\n"
+            "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
             "if pkg == 'slow':\n"
             "    time.sleep(45)\n"
             "sys.exit(0)\n"
@@ -1232,6 +1270,11 @@ class BudgetCancellationTests(unittest.TestCase):
         "pkg = args[args.index('-p') + 1] if '-p' in args else 'unknown'\n"
         "with open(trace, 'a', encoding='utf-8') as h:\n"
         "    h.write(json.dumps({'kind': 'run', 'pkg': pkg}) + '\\n')\n"
+        # A gate accredited PASS must SHOW executed guarantees in its log
+        # (HSP-398 F14): an empty log is the empty PASS the detector now
+        # refuses.
+        "print('running 1 test')\n"
+        "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
         "sys.exit(0)\n"
     )
 
@@ -1461,6 +1504,10 @@ class BudgetCancellationTests(unittest.TestCase):
             "pkg = args[args.index('-p') + 1] if '-p' in args else 'unknown'\n"
             "with open(trace, 'a', encoding='utf-8') as h:\n"
             "    h.write(json.dumps({'kind': 'run', 'pkg': pkg}) + '\\n')\n"
+            # A completed gate must show executed guarantees in its log
+            # (HSP-398 F14); slowpar is cancelled before finishing.
+            "print('running 1 test')\n"
+            "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
             "if pkg == 'slowpar':\n"
             "    time.sleep(45)\n"
             "sys.exit(0)\n"
@@ -1889,6 +1936,10 @@ class CancellationIdentityTests(unittest.TestCase):
             "pkg = args[args.index('-p') + 1] if '-p' in args else 'unknown'\n"
             "with open(trace, 'a', encoding='utf-8') as h:\n"
             "    h.write(json.dumps({'kind': 'run', 'pkg': pkg}) + '\\n')\n"
+            # The printed guarantee makes the log honest if the sleep ever
+            # completes; cancellation keeps the gate NOT_RUN regardless.
+            "print('running 1 test')\n"
+            "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
             "time.sleep(45)\n"
             "sys.exit(0)\n"
         )
@@ -2042,6 +2093,562 @@ class CancellationIdentityTests(unittest.TestCase):
             self.assertEqual(leftover.stdout.strip(), "", "INT left the gate's processes alive")
             # Fencing: the unrelated sleeper is still alive.
             self.assertIsNone(unrelated.poll(), "the unrelated process was killed by INT")
+
+
+class DeclaredOmissionsTests(unittest.TestCase):
+    """HSP-398 F14: omissions are never passes; only declared ones are legit."""
+
+    @staticmethod
+    def _omission_plan(extra_gate_fields: dict | None = None) -> dict:
+        gate = {
+            "gate": "test:omitted_pkg",
+            "kind": "test",
+            "package": "omitted_pkg",
+            "command": "cargo test -p omitted_pkg",
+            "reason": "omitted_pkg changed",
+            "compile_group": "default-profile",
+            "isolation": "isolated",
+            "parallelizable": True,
+            "shared_resources": [],
+            "test_threads": None,
+        }
+        gate.update(extra_gate_fields or {})
+        return {
+            "affected_crates": [{"name": "omitted_pkg"}],
+            "gates": [gate],
+            "compile_plan": [
+                {
+                    "group": "default-profile",
+                    "features": "default",
+                    "profile": "test",
+                    "command": "cargo test --no-run -p omitted_pkg",
+                    "gates": ["test:omitted_pkg"],
+                }
+            ],
+            "lanes": {"parallel_isolated": ["test:omitted_pkg"], "serial_exclusive": []},
+        }
+
+    @staticmethod
+    def _omission_cargo_body(
+        execution_lines: list[str],
+        list_lines: list[str],
+    ) -> str:
+        """A fake cargo whose --no-run emits a real artifact JSON pointing at a
+        stub binary whose --list output the fixture controls."""
+        return (
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if '--no-run' in args:\n"
+            "    stub = os.environ['OMISSION_STUB']\n"
+            "    print(json.dumps({\n"
+            "        'reason': 'compiler-artifact',\n"
+            "        'package_id': 'path+file:///fixture/omitted_pkg#0.1.0',\n"
+            "        'target': {'name': 'omitted_pkg'},\n"
+            "        'profile': {'test': True},\n"
+            "        'executable': stub,\n"
+            "        'fresh': False,\n"
+            "    }))\n"
+            "    sys.exit(0)\n"
+            + "".join(f"print({line!r})\n" for line in execution_lines)
+            + "sys.exit(0)\n"
+        )
+
+    @staticmethod
+    def _write_stub(root: Path, list_lines: list[str]) -> None:
+        stub = root / "bin" / "omission_stub"
+        stub.write_text(
+            "#!/usr/bin/env bash\n"
+            + "".join(f"echo {line!r}\n".replace("'", '"') for line in list_lines),
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+
+    def _run_omission_case(
+        self,
+        execution_lines: list[str],
+        list_lines: list[str],
+        extra_gate_fields: dict | None = None,
+    ):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = _make_executor_repo(
+                root,
+                self._omission_plan(extra_gate_fields),
+                self._omission_cargo_body(execution_lines, list_lines),
+            )
+            self._write_stub(root, list_lines)
+            env = _affected_sh_env(root, bin_dir, trace_dir)
+            env["OMISSION_STUB"] = str(root / "bin" / "omission_stub")
+            proc = subprocess.run(
+                _affected_sh_cmd(root), capture_output=True, text=True, cwd=root, env=env
+            )
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            return proc, report
+
+    def test_partial_execution_with_undeclared_omission_is_not_run(self):
+        # The auditor's gap A: "1 passed + 1 ignored" accredited PASS with a
+        # guarantee never executed. The binary declares NO ignored test, so
+        # the omission is undeclared: NOT_RUN and exit 1, never a pass.
+        proc, report = self._run_omission_case(
+            execution_lines=[
+                "running 2 tests",
+                "test guarantee_executed ... ok",
+                "test undeclared_omission ... ignored",
+                "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out",
+            ],
+            list_lines=["guarantee_executed: test"],
+        )
+        gate = report["gates"][0]
+        self.assertEqual(gate["status"], "NOT_RUN", proc.stdout + proc.stderr)
+        self.assertEqual(gate["accreditation"], "none")
+        self.assertIn("no declaradas", gate.get("note", ""))
+        self.assertEqual(report["result"], "NOT_RUN")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+    def test_empty_execution_without_explicit_omission_is_not_run(self):
+        # The auditor's gap B: "0 executed with no declared omission" was an
+        # empty PASS. Now: NOT_RUN and exit 1.
+        proc, report = self._run_omission_case(
+            execution_lines=[
+                "running 0 tests",
+                "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+            ],
+            list_lines=[],
+        )
+        gate = report["gates"][0]
+        self.assertEqual(gate["status"], "NOT_RUN", proc.stdout + proc.stderr)
+        self.assertIn("sin garantias ejecutadas", gate.get("note", ""))
+        self.assertEqual(report["result"], "NOT_RUN")
+        self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
+
+    def test_declared_ignore_is_a_legitimate_partial_pass(self):
+        # The legitimate route: the #[ignore] declaration the binary itself
+        # produces via --list. The omission stays visible in the note.
+        proc, report = self._run_omission_case(
+            execution_lines=[
+                "running 2 tests",
+                "test guarantee_executed ... ok",
+                "test declared_omission ... ignored",
+                "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out",
+            ],
+            list_lines=["guarantee_executed: test", "declared_omission: ignored"],
+        )
+        gate = report["gates"][0]
+        self.assertEqual(gate["status"], "PASS", proc.stdout + proc.stderr)
+        self.assertEqual(gate["accreditation"], "executed")
+        self.assertIn("declaradas opcionales", gate.get("note", ""))
+        self.assertEqual(report["result"], "PASS")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    def test_doctest_ignore_declared_by_fence_is_legitimate(self):
+        # A doctest whose ```ignore fence is in the package sources: the
+        # doctest name carries "(line N)" and N is the fence line.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src_dir = root / "omitted_pkg" / "src"
+            src_dir.mkdir(parents=True, exist_ok=True)
+            (src_dir / "lib.rs").write_text(
+                "pub fn x() {}\n"
+                "\n"
+                "/// Example:\n"
+                "/// ```ignore\n"
+                "/// not executed by the default selection\n"
+                "/// ```\n"
+                "pub fn documented() {}\n",
+                encoding="utf-8",
+            )
+            bin_dir, trace_dir = _make_executor_repo(
+                root,
+                self._omission_plan(),
+                self._omission_cargo_body(
+                    execution_lines=[
+                        "running 1 test",
+                        "test unit_guarantee ... ok",
+                        "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+                        "Doc-tests omitted_pkg",
+                        "running 2 tests",
+                        "test omitted_pkg/src/lib.rs - documented (line 4) ... ok",
+                        "test omitted_pkg/src/lib.rs - ignored_example (line 4) ... ignored",
+                        "test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out",
+                    ],
+                    list_lines=["unit_guarantee: test"],
+                ),
+            )
+            self._write_stub(root, ["unit_guarantee: test"])
+            proc = _run_affected_sh(
+                root, bin_dir, trace_dir,
+                extra_env={"OMISSION_STUB": str(root / "bin" / "omission_stub")},
+            )
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            gate = report["gates"][0]
+            self.assertEqual(gate["status"], "PASS", proc.stdout + proc.stderr)
+            self.assertEqual(report["result"], "PASS")
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+    @staticmethod
+    def _reportable_plan(base_plan: dict) -> dict:
+        """A plan fixture with the metadata cmd_report always reads."""
+        plan = dict(base_plan)
+        plan.setdefault(
+            "repository",
+            {
+                "commit": "a" * 40,
+                "branch": "feat/test",
+                "base": {"requested": "main", "commit": "b" * 40, "merge_base": "b" * 40},
+            },
+        )
+        plan.setdefault("causes", [])
+        plan.setdefault("affected_crates", [])
+        plan.setdefault("execution_mode", "selective")
+        plan.setdefault("escalation_reasons", [])
+        return plan
+
+    def test_mandatory_gate_without_executed_result_forces_not_run_and_exit_1(self):
+        # A mandatory guarantee of the plan with NO executed result (the
+        # row never reached results.tsv) forces NOT_RUN of the report and a
+        # non-zero exit: report level, not just detector level.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(_rmtree, root)
+        plan = self._reportable_plan(self._omission_plan())
+        (root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        results = root / "results.tsv"
+        executed_row = "\t".join(
+            [
+                "test:omitted_pkg",
+                "PASS",
+                "120",
+                "0",
+                "log: /tmp/whatever.log",
+            ]
+        )
+        (root / "results.tsv").write_text(executed_row + "\n", encoding="utf-8")
+        out = root / "report.json"
+        args = argparse.Namespace(
+            plan=str(root / "plan.json"),
+            results=str(results),
+            phases="",
+            wall_duration_ms=None,
+            out=str(out),
+            mode="run",
+            limits="none",
+        )
+        code = planner.cmd_report(args)
+        report = json.loads(out.read_text(encoding="utf-8"))
+        # Sanity: with the only gate executed and passed, the verdict is
+        # PASS with executed accreditation...
+        self.assertEqual(report["result"], "PASS")
+        self.assertEqual(report["gates"][0]["accreditation"], "executed")
+        self.assertEqual(code, 0)
+        # ...and with a MANDATORY gate whose result is missing, NOT_RUN + 1.
+        (results).write_text("", encoding="utf-8")
+        code = planner.cmd_report(args)
+        report = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(report["result"], "NOT_RUN")
+        self.assertEqual(report["gates"][0]["status"], "NOT_RUN")
+        self.assertEqual(report["gates"][0]["accreditation"], "none")
+        self.assertEqual(code, 1)
+
+    def test_optional_gate_declared_skip_does_not_block_the_report(self):
+        # The other half of the F14 semantics: a gate the plan declared
+        # OPTIONAL (mandatory: false) whose omission is explicit stays a
+        # legitimate skip: the report can be green, and the skip is visible.
+        root = Path(tempfile.mkdtemp())
+        self.addCleanup(_rmtree, root)
+        plan = self._reportable_plan(self._omission_plan(extra_gate_fields={"mandatory": False}))
+        (root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        skipped_row = "\t".join(
+            [
+                "test:omitted_pkg",
+                "NOT_RUN",
+                "0",
+                "77",
+                "NOT_RUN: la garantia declaro que no pudo verificar nada",
+            ]
+        )
+        (root / "results.tsv").write_text(skipped_row + "\n", encoding="utf-8")
+        out = root / "report.json"
+        args = argparse.Namespace(
+            plan=str(root / "plan.json"),
+            results=str(root / "results.tsv"),
+            phases="",
+            wall_duration_ms=None,
+            out=str(out),
+            mode="run",
+            limits="none",
+        )
+        code = planner.cmd_report(args)
+        report = json.loads(out.read_text(encoding="utf-8"))
+        gate = report["gates"][0]
+        self.assertEqual(gate["status"], "NOT_RUN")
+        self.assertTrue(gate.get("skip_legitimate"))
+        self.assertEqual(report["result"], "PASS")
+        self.assertEqual(code, 0)
+
+
+class ExecutionReceiptTests(unittest.TestCase):
+    """HSP-398 F15: reusable execution receipts bound to inputs, never to a runner."""
+
+    @staticmethod
+    def _receipt_plan() -> dict:
+        gates = []
+        for name in ("alpha", "beta"):
+            gates.append(
+                {
+                    "gate": f"test:{name}",
+                    "kind": "test",
+                    "package": name,
+                    "command": f"cargo test -p {name}",
+                    "reason": f"{name} changed",
+                    "compile_group": "default-profile",
+                    "isolation": "isolated",
+                    "parallelizable": True,
+                    "shared_resources": [],
+                    "test_threads": None,
+                }
+            )
+        return {
+            "affected_crates": [{"name": "alpha"}, {"name": "beta"}],
+            "gates": gates,
+            "compile_plan": [
+                {
+                    "group": "default-profile",
+                    "features": "default",
+                    "profile": "test",
+                    "command": "cargo test --no-run --message-format=json -p alpha -p beta",
+                    "gates": ["test:alpha", "test:beta"],
+                }
+            ],
+            "lanes": {"parallel_isolated": ["test:alpha", "test:beta"], "serial_exclusive": []},
+        }
+
+    @staticmethod
+    def _receipt_cargo_body(execution_lines: list[str]) -> str:
+        return (
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "_trace = os.environ.get('TRACE_DIR')\n"
+            "if _trace and '-p' in args and '--no-run' not in args:\n"
+            "    _pkg = args[args.index('-p') + 1]\n"
+            "    with open(os.path.join(_trace, 'events.jsonl'), 'a', encoding='utf-8') as _h:\n"
+            "        _h.write(json.dumps({'kind': 'run', 'pkg': _pkg}) + '\\n')\n"
+            "if '--no-run' in args:\n"
+            "    stub_base = os.environ['RECEIPT_STUB']\n"
+            "    for pkg in ('alpha', 'beta'):\n"
+            "        print(json.dumps({\n"
+            "            'reason': 'compiler-artifact',\n"
+            "            'package_id': f'path+file:///fixture/{pkg}#0.1.0',\n"
+            "            'target': {'name': pkg},\n"
+            "            'profile': {'test': True},\n"
+            "            'executable': f'{stub_base}_{pkg}',\n"
+            "            'fresh': False,\n"
+            "        }))\n"
+            "    sys.exit(0)\n"
+            + "".join(f"print({line!r})\n" for line in execution_lines)
+            + "sys.exit(0)\n"
+        )
+
+    def _make_receipt_repo(self, root: Path):
+        bin_dir, trace_dir = _make_executor_repo(
+            root, self._receipt_plan(), self._receipt_cargo_body(
+                [
+                    "running 1 test",
+                    "test guarantee ... ok",
+                    "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out",
+                ]
+            )
+        )
+        for name in ("alpha", "beta"):
+            src = root / name / "src"
+            src.mkdir(parents=True, exist_ok=True)
+            (src / "lib.rs").write_text(f"pub fn {name}() {{}}\n", encoding="utf-8")
+            # One DISTINCT compiled artifact per package: the manifest must
+            # carry a row per package, like real cargo does.
+            stub = root / "bin" / f"receipt_stub_{name}"
+            stub.write_text("#!/usr/bin/env bash\necho 'guarantee: test'\n", encoding="utf-8")
+            stub.chmod(0o755)
+        return bin_dir, trace_dir
+
+    @staticmethod
+    def _receipt_store(root: Path) -> Path:
+        return root / "target" / "test-affected" / "receipts"
+
+    def test_second_run_reuses_receipts_without_reexecuting(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = self._make_receipt_repo(root)
+            env_extra = {"RECEIPT_STUB": str(root / "bin" / "receipt_stub")}
+
+            first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            first_report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            self.assertEqual(first_report["result"], "PASS")
+            executed_first = [g for g in first_report["gates"] if g["accreditation"] == "executed"]
+            self.assertEqual(len(executed_first), 2)
+            store = self._receipt_store(root)
+            receipts = sorted(store.glob("*.receipt.json"))
+            self.assertEqual(len(receipts), 2, "both executed guarantees left a receipt")
+            first_ids = {
+                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
+            }
+
+            events_after_first = [
+                e for e in _read_trace_events(trace_dir) if e.get("kind") == "run"
+            ]
+            self.assertEqual(
+                sorted(e["pkg"] for e in events_after_first),
+                ["alpha", "beta"],
+                "run 1 must execute both guarantees",
+            )
+            second = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            second_report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            self.assertEqual(second_report["result"], "PASS", second.stdout)
+            for gate in second_report["gates"]:
+                self.assertEqual(gate["status"], "PASS", gate.get("note", ""))
+                self.assertEqual(gate["accreditation"], "receipt", gate.get("note", ""))
+                self.assertIn("recibo", gate.get("note", ""))
+                execution_phases = [
+                    p for p in gate.get("phases", []) if p["phase"] == "execution"
+                ]
+                self.assertTrue(
+                    execution_phases
+                    and all(p["status"] == "RECEIPT" for p in execution_phases),
+                    gate.get("note", ""),
+                )
+            events_after_second = [
+                e for e in _read_trace_events(trace_dir) if e.get("kind") == "run"
+            ]
+            self.assertEqual(
+                len(events_after_second),
+                len(events_after_first),
+                "the second run re-executed guarantees: receipts were not reused",
+            )
+            # Identity is stable across runs while the provenance grows:
+            # the receipt never changes identity with the runner.
+            second_ids = {
+                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
+            }
+            self.assertEqual(first_ids, second_ids)
+            for path in receipts:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(receipt["reuses"], 1, receipt)
+                self.assertTrue(receipt.get("reuse_provenance"))
+                self.assertTrue(receipt.get("log_sha256"))
+
+    def test_relevant_input_change_invalidates_only_the_changed_guarantee(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = self._make_receipt_repo(root)
+            env_extra = {"RECEIPT_STUB": str(root / "bin" / "receipt_stub")}
+            first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            events_after_first = [
+                e for e in _read_trace_events(trace_dir) if e.get("kind") == "run"
+            ]
+
+            # A relevant input of alpha changes (its sources): alpha's
+            # receipt is invalidated and alpha re-executes; beta keeps its
+            # receipt (its inputs did not change). Invalidation is by
+            # inputs, never by agent/session/task.
+            alpha_lib = root / "alpha" / "src" / "lib.rs"
+            alpha_lib.write_text("pub fn alpha_changed() {}\n", encoding="utf-8")
+
+            second = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            by_gate = {g["gate"]: g for g in report["gates"]}
+            self.assertEqual(by_gate["test:alpha"]["accreditation"], "executed")
+            self.assertEqual(by_gate["test:beta"]["accreditation"], "receipt")
+            events_after_second = [
+                e for e in _read_trace_events(trace_dir) if e.get("kind") == "run"
+            ]
+            self.assertEqual(
+                len(events_after_second),
+                len(events_after_first) + 1,
+                "exactly the guarantee whose input changed must re-execute",
+            )
+
+    def test_runner_identity_never_enters_the_receipt_identity(self):
+        # The receipt records runner provenance (run id, host) but its
+        # identity (receipt_id) is computed ONLY from what the guarantee
+        # covers. Two runs on identical inputs from different run dirs
+        # yield the same receipt_id.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = self._make_receipt_repo(root)
+            env_extra = {"RECEIPT_STUB": str(root / "bin" / "receipt_stub")}
+            _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            receipts = sorted(self._receipt_store(root).glob("*.receipt.json"))
+            ids = []
+            hosts = []
+            for path in receipts:
+                receipt = json.loads(path.read_text(encoding="utf-8"))
+                ids.append(receipt["receipt_id"])
+                hosts.append(receipt["runner"]["host"])
+            self.assertTrue(ids and all(ids))
+            self.assertTrue(hosts and all(hosts))
+            # Determinism: recomputing the identity over the same inputs
+            # yields the same id (same store state, same tree).
+            receipt_a = json.loads(receipts[0].read_text(encoding="utf-8"))
+            self.assertNotIn("run.", receipt_a["receipt_id"])
+            self.assertNotIn(str(root), receipt_a["receipt_id"])
+
+
+class ReceiptCompositionTests(unittest.TestCase):
+    """HSP-398 AC4: partial run + --only-gates re-evaluation accredit the set."""
+
+    def test_partial_run_then_only_gates_composes_accredited(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt_tests = ExecutionReceiptTests()
+            bin_dir, trace_dir = receipt_tests._make_receipt_repo(root)
+            env_extra = {"RECEIPT_STUB": str(root / "bin" / "receipt_stub")}
+
+            # Run 1: only alpha is selected. beta is NOT_RUN with no valid
+            # receipt yet: a partial run is never green.
+            first = _run_affected_sh(
+                root, bin_dir, trace_dir,
+                extra_args=["--only-gates", "test:alpha"], extra_env=env_extra,
+            )
+            self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
+            first_report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            by_gate = {g["gate"]: g for g in first_report["gates"]}
+            self.assertEqual(by_gate["test:alpha"]["status"], "PASS")
+            self.assertEqual(by_gate["test:alpha"]["accreditation"], "executed")
+            self.assertEqual(by_gate["test:beta"]["status"], "NOT_RUN")
+            self.assertIn("sin recibo valido", by_gate["test:beta"].get("note", ""))
+            events_after_first = [
+                e for e in _read_trace_events(trace_dir) if e.get("kind") == "run"
+            ]
+
+            # Run 2: only beta is selected. beta executes once; alpha is
+            # accredited from its receipt without re-execution: the union
+            # is green, and the composition is explicit in the report.
+            second = _run_affected_sh(
+                root, bin_dir, trace_dir,
+                extra_args=["--only-gates", "test:beta"], extra_env=env_extra,
+            )
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            second_report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            by_gate = {g["gate"]: g for g in second_report["gates"]}
+            self.assertEqual(by_gate["test:beta"]["accreditation"], "executed")
+            self.assertEqual(by_gate["test:alpha"]["status"], "PASS")
+            self.assertEqual(by_gate["test:alpha"]["accreditation"], "receipt")
+            self.assertEqual(second_report["result"], "PASS")
+            events_after_second = [
+                e for e in _read_trace_events(trace_dir) if e.get("kind") == "run"
+            ]
+            self.assertEqual(
+                len(events_after_second),
+                len(events_after_first) + 1,
+                "composition must not re-execute the already-accredited guarantee",
+            )
+
+
+def _rmtree(path: Path) -> None:
+    import shutil
+
+    shutil.rmtree(path, ignore_errors=True)
 
 
 if __name__ == "__main__":
