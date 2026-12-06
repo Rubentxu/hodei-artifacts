@@ -77,10 +77,12 @@ fn the_contract_carries_its_coverage_and_its_limits() {
     assert_eq!(evidence.analyzer.name, "hodei-local");
     assert_eq!(evidence.analyzer.version, "1.0.0");
 
-    // And the contract text says so, where the code is.
+    // And the contract text says so, where the code is. The guarded
+    // sentence is the module heading: the English rendering of the
+    // original contract phrase "no presupone ningun analizador".
     let source = include_str!("../src/lib.rs");
     assert!(
-        source.contains("no presupone ningun analizador"),
+        source.contains("The contract presupposes no analyser"),
         "the contract says that it does not presuppose an analyser"
     );
 }
