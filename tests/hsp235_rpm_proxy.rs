@@ -21,7 +21,14 @@
 //!   installs it again with an empty client cache and a blocked upstream (served
 //!   from the committed snapshot), and fails closed on tampered package content.
 //!   The client is the `dnf5` of a Fedora container and the package is built with
-//!   `rpmbuild` inside it; the upstream stays a local, controlled fixture (HSP-360).
+//!   `rpmbuild` inside it; the upstream stays a local, controlled fixture (HSP-360);
+//! - an RPM the client cannot trust is **not installed** when the client's policy
+//!   demands the individual package signature (`gpgcheck=1`): the unsigned package
+//!   and the package signed by an unauthorized key are both refused (REV-05/HSP-390).
+//!   That enforcement is the **client's**, not the proxy's: the fixture's other
+//!   cases run `gpgcheck=0` precisely because the individual signature is not a
+//!   Hodei guarantee — the proxy's own parts are serving the bytes faithfully and
+//!   keeping the metadata checksum, so the client's check is meaningful.
 //!
 //! The upstream is a local server that this file controls: the
 //! `repomd` it signs, the primary it declares and the corrupt metadata that
@@ -121,6 +128,14 @@ const TITLE_DNF_OFFLINE: &str =
 const CASE_DNF_TAMPER: &str = "ac2-tampered-package-content-fails-closed-for-a-real-dnf-client";
 const TITLE_DNF_TAMPER: &str =
     "contenido de paquete manipulado: dnf falla cerrado y no instala nada";
+const CASE_DNF_UNSIGNED: &str =
+    "ac2-an-unsigned-package-is-refused-under-gpgcheck-for-a-real-dnf-client";
+const TITLE_DNF_UNSIGNED: &str =
+    "un rpm sin firma no se instala cuando la politica del cliente exige firma";
+const CASE_DNF_UNAUTHORIZED: &str =
+    "ac2-a-package-signed-by-an-unauthorized-key-is-refused-for-a-real-dnf-client";
+const TITLE_DNF_UNAUTHORIZED: &str =
+    "un rpm firmado por una clave no autorizada no se instala con gpgcheck=1";
 
 /// The cases a complete run has to execute.
 ///
@@ -150,6 +165,8 @@ const THE_CASES: &[(&str, &str)] = &[
     (CASE_DNF_INSTALL, TITLE_DNF_INSTALL),
     (CASE_DNF_OFFLINE, TITLE_DNF_OFFLINE),
     (CASE_DNF_TAMPER, TITLE_DNF_TAMPER),
+    (CASE_DNF_UNSIGNED, TITLE_DNF_UNSIGNED),
+    (CASE_DNF_UNAUTHORIZED, TITLE_DNF_UNAUTHORIZED),
 ];
 
 /// Runs a lab case.
@@ -166,6 +183,7 @@ fn a_case(
             "- **Un upstream, no una red.** El upstream de distribucion es el servidor local del laboratorio: lo que se mide es el camino del proxy rpm con su checksum y su generacion, no la red de una distribucion real. Ni siquiera los casos con cliente real alcanzan un upstream publico.",
             "- **El paquete base es sintetico.** En los casos sin cliente, los bytes del `.rpm` no son un paquete instalable: lo que se mide es el camino HTTP, el checksum y la coherencia de la generacion.",
             "- **El cliente real `dnf` acredita el camino directo.** Los casos `dnf` ejecutan el `dnf5` real de un contenedor Fedora con un rpm real construido con `rpmbuild` dentro de el: instala por el proxy directo, reinstala offline desde el snapshot comprometido y falla cerrado ante contenido manipulado. Su limite: la familia Fedora completa y un upstream publico no estan acreditados aqui.",
+            "- **Tres garantias, y cada caso nombra la suya.** La firma de los metadatos (repomd) la verifica el cliente real con `repo_gpgcheck=1` contra la clave que el proxy sirve; el checksum del paquete lo verifica el proxy contra el snapshot comprometido (el contenido manipulado no se sirve); la firma individual del rpm **no es una garantia de Hodei**: el fixture corre `gpgcheck=0` y los paquetes del laboratorio no van firmados, y los casos con `gpgcheck=1` miden que el rechazo de un rpm sin firma o firmado por una clave no autorizada es la exigencia del **cliente**, no del proxy.",
         ],
     );
     run_registry_lab_case(THE_CASES, id, title, scope, expectation, body);
@@ -1565,6 +1583,141 @@ fn build_the_real_rpm() -> Result<RealRpm, String> {
     })
 }
 
+/// The real package, **signed by a key the client never trusts**: the
+/// signature rides the RPM header, so the bytes change and the NEVRA does
+/// not. What the unauthorized-signature case needs: a package that is
+/// whole and installable, and that only the signature check refuses.
+static SIGNED_RPM: OnceLock<Option<RealRpm>> = OnceLock::new();
+
+/// Signs the real package with the attacker's key, inside the container.
+///
+/// Without a signature that lands, there is **no signed package**: the
+/// unauthorized-signature case stays `NOT_RUN` in the report and nothing is
+/// accredited from it. An unsigned package still carries the unsigned
+/// negative case of its own.
+fn the_signed_real_rpm(unsigned: &'static RealRpm) -> Option<&'static RealRpm> {
+    SIGNED_RPM
+        .get_or_init(|| match build_the_signed_real_rpm(unsigned) {
+            Ok(rpm) => Some(rpm),
+            Err(error) => {
+                eprintln!("NOT_RUN: no unauthorized-signed rpm: {error}");
+                None
+            }
+        })
+        .as_ref()
+}
+
+/// Signs the built package inside one Fedora container: installs
+/// `rpm-sign`, generates an attacker GPG key (no passphrase) and signs with
+/// `rpmsign`. Everything the script proves on the wire, Rust re-checks on
+/// the **bytes**: the identity survives the signing (the refusal, when it
+/// comes, has to come at the signature, never at a broken package) and the
+/// signature header now carries an OpenPGP signature tag the unsigned
+/// package cannot have.
+fn build_the_signed_real_rpm(unsigned: &RealRpm) -> Result<RealRpm, String> {
+    let work = tempfile::tempdir().map_err(|error| format!("a temp dir: {error}"))?;
+    std::fs::write(
+        work.path().join(format!("{DNF_NEVRA}.rpm")),
+        &unsigned.bytes,
+    )
+    .map_err(|error| format!("the unsigned rpm: {error}"))?;
+    let output = dnf_container_run(
+        work.path(),
+        &format!(
+            concat!(
+                "set -euo pipefail\n",
+                "rpm -q rpm-sign >/dev/null 2>&1 || dnf -y -q install rpm-sign\n",
+                "cat > /work/attacker-keygen.txt <<'KEYEOF'\n",
+                "Key-Type: RSA\n",
+                "Key-Length: 2048\n",
+                "Name-Real: Unauthorized Signer\n",
+                "Name-Email: attacker@example.local\n",
+                "Expire-Date: 0\n",
+                "%no-protection\n",
+                "%commit\n",
+                "KEYEOF\n",
+                "gpg --batch --gen-key /work/attacker-keygen.txt\n",
+                "cp /work/{nevra}.rpm /work/to-sign.rpm\n",
+                "rpmsign --addsign \\\n",
+                "  --define '_gpg_name Unauthorized Signer' \\\n",
+                "  /work/to-sign.rpm >/work/rpmsign.log 2>&1 || {{ cat /work/rpmsign.log; exit 20; }}\n",
+                "rpm -qp /work/to-sign.rpm --qf 'SIGNED %{{NAME}}-%{{VERSION}}-%{{RELEASE}}.%{{ARCH}}\\n'\n",
+                "cp /work/to-sign.rpm /work/{nevra}-signed.rpm\n",
+            ),
+            nevra = DNF_NEVRA,
+        ),
+    );
+    if !output.status.success() {
+        return Err(format!(
+            "the rpm signing failed:\n{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !stdout.contains(&format!("SIGNED {DNF_NEVRA}")) {
+        return Err(format!(
+            "the signed rpm does not carry the declared identity: {}",
+            stdout.trim()
+        ));
+    }
+    let bytes = std::fs::read(work.path().join(format!("{DNF_NEVRA}-signed.rpm")))
+        .map_err(|error| format!("the signed rpm: {error}"))?;
+    // The signature header: the container of the per-package signatures.
+    // The unsigned build carries only digest tags there (SHA256, MD5, size);
+    // after `rpmsign --addsign` an OpenPGP signature tag has to be among
+    // them (DSA 267, RSA 268, PGP 1002, GPG 1003).
+    if !has_openpgp_signature_tag(&bytes) {
+        return Err(
+            "the signed rpm carries no OpenPGP signature tag in its signature header".to_string(),
+        );
+    }
+    // The identity survives the signing: the NEVRA is the one the metadata
+    // will declare, so a client refusal can only come from the signature.
+    let metadata = yum::parse_rpm(&bytes)
+        .map_err(|error| format!("the signed rpm does not parse: {error}"))?;
+    let nevra = format!(
+        "{}-{}-{}.{}",
+        metadata.name, metadata.version, metadata.release, metadata.architecture
+    );
+    if nevra != DNF_NEVRA {
+        return Err(format!(
+            "the signed rpm changed identity: {nevra} is not {DNF_NEVRA}"
+        ));
+    }
+    Ok(RealRpm {
+        bytes,
+        path: unsigned.path.clone(),
+        dnf_version: unsigned.dnf_version.clone(),
+    })
+}
+
+/// Whether the RPM's signature header holds an OpenPGP signature tag.
+///
+/// The grammar is the one `yum::parse_rpm` reads: the 96-byte lead, then the
+/// signature header (magic `8e ad e8`, a count of 16-byte index entries and
+/// a store). Only the tags matter here, not the store.
+fn has_openpgp_signature_tag(bytes: &[u8]) -> bool {
+    const OPENPGP_SIGNATURE_TAGS: [i32; 4] = [267, 268, 1002, 1003];
+    let at = 96;
+    if bytes.len() < at + 16 || bytes[at] != 0x8e || bytes[at + 1] != 0xad || bytes[at + 2] != 0xe8
+    {
+        return false;
+    }
+    let count = u32::from_be_bytes(bytes[at + 8..at + 12].try_into().expect("four bytes")) as usize;
+    let index_end = at
+        .saturating_add(16)
+        .saturating_add(count.saturating_mul(16));
+    if index_end > bytes.len() {
+        return false;
+    }
+    (0..count).any(|i| {
+        let p = at + 16 + i * 16;
+        let tag = i32::from_be_bytes(bytes[p..p + 4].try_into().expect("four bytes"));
+        OPENPGP_SIGNATURE_TAGS.contains(&tag)
+    })
+}
+
 /// The spec of the real package: `rpmbuild` requires it well formed.
 fn build_real_rpm_spec(name: &str, version: &str, release: &str, greeting: &str) -> String {
     format!(
@@ -1705,7 +1858,29 @@ fn restart_dnf(lab: &DnfLab, port: u16, extra: &[(&str, &str)]) -> support::Serv
 
 /// The `.repo` the client uses: the **direct** proxy, with the upstream's
 /// signature checked against the key the proxy itself serves (`key.asc`).
+///
+/// `gpgcheck=0` is deliberate (REV-05): the repository **metadata** signature
+/// is on (`repo_gpgcheck=1`), the individual **package** signature is not a
+/// guarantee this suite claims for the server, and the fixture packages are
+/// unsigned — with `gpgcheck=1` every install of these labs would refuse.
+/// The cases that put the package check on use
+/// [`dnf_repo_file_checking_packages`].
 fn dnf_repo_file(port: u16) -> String {
+    dnf_repo_file_shaped(port, "gpgcheck=0\n")
+}
+
+/// The `.repo` for a client whose **policy** demands the individual package
+/// signature: `gpgcheck=1`. The metadata check stays exactly as before
+/// (`repo_gpgcheck=1` against the key the proxy serves): what turns on is
+/// the package check, and it is the **client's** enforcement that the
+/// negative cases measure.
+fn dnf_repo_file_checking_packages(port: u16) -> String {
+    dnf_repo_file_shaped(port, "gpgcheck=1\n")
+}
+
+/// The one shape of the lab's `.repo`: the direct proxy, and the package
+/// check the caller's policy asks for.
+fn dnf_repo_file_shaped(port: u16, gpgcheck: &str) -> String {
     let token = support::token(FIRST_ACCOUNT, "alice");
     format!(
         concat!(
@@ -1713,13 +1888,14 @@ fn dnf_repo_file(port: u16) -> String {
             "name=Hodei rpm proxy lab\n",
             "baseurl=http://alice:{token}@127.0.0.1:{port}/yum/{repository}/\n",
             "enabled=1\n",
-            "gpgcheck=0\n",
+            "{gpgcheck}",
             "repo_gpgcheck=1\n",
             "gpgkey=http://alice:{token}@127.0.0.1:{port}/yum/{repository}/key.asc\n",
         ),
         token = token,
         port = port,
         repository = DNF_LAB,
+        gpgcheck = gpgcheck,
     )
 }
 
@@ -1782,6 +1958,57 @@ fn dnf_install_holds(output: &std::process::Output) -> Result<(), String> {
     if !stdout.contains(DNF_GREETING) {
         return Err(format!(
             "the installed package does not carry its content: {}",
+            stdout.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// One refusal pass of the real client: the metadata check runs first
+/// (`makecache` under `repo_gpgcheck=1`, which has to pass), and the
+/// install that follows has to die at the package's gpg check. The marker
+/// names the guarantee shape that the pass measures.
+fn dnf_refusal_script(repo: &str, marker: &str) -> String {
+    format!(
+        concat!(
+            "set -euo pipefail\n",
+            "cat > /etc/yum.repos.d/hodei-proxy.repo <<'REPOEOF'\n",
+            "{repo}",
+            "REPOEOF\n",
+            "dnf -y --disablerepo='*' --enablerepo='hodei-proxy' makecache\n",
+            "if dnf -y --disablerepo='*' --enablerepo='hodei-proxy' install hello-hodei ",
+            ">/tmp/dnf-install.log 2>&1; then echo {marker}_INSTALL_ACCEPTED; exit 42; fi\n",
+            "cat /tmp/dnf-install.log\n",
+            "if rpm -q hello-hodei >/dev/null 2>&1; then echo {marker}_INSTALLED_ANYWAY; exit 43; fi\n",
+            "echo {marker}_INSTALL_REFUSED\n",
+        ),
+        repo = repo,
+        marker = marker,
+    )
+}
+
+/// Whether one refusal pass did what it had to do: the script finished (the
+/// metadata check passed, or `set -e` would have died earlier), the install
+/// was refused, nothing was installed, and the refusal **names the
+/// signature check** instead of a broken download or a broken package.
+fn dnf_refusal_holds(output: &std::process::Output, marker: &str) -> Result<(), String> {
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if !output.status.success() {
+        return Err(format!(
+            "the container did not finish the refusal script:\n{stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    if !stdout.contains(&format!("{marker}_INSTALL_REFUSED")) {
+        return Err(format!("the client did not fail closed: {}", stdout.trim()));
+    }
+    let lowered = stdout.to_lowercase();
+    let names_the_signature_check = ["gpg", "signature", "nokey", "not signed", "key"]
+        .iter()
+        .any(|needle| lowered.contains(needle));
+    if !names_the_signature_check {
+        return Err(format!(
+            "the refusal does not name the signature check: {}",
             stdout.trim()
         ));
     }
@@ -1953,4 +2180,129 @@ fn tampered_package_content_fails_closed_for_a_real_dnf_client() {
     );
 
     support::stop(&mut service);
+}
+
+/// REV-05 (HSP-390): the **individual package signature** is not a Hodei
+/// guarantee — the proxy neither signs nor verifies packages — and when a
+/// deployment policy demands it, the enforcement belongs to the **real
+/// client**. These negative cases hold that line with the real `dnf5`:
+///
+/// - an **unsigned** package (the state of the fixture packages) under
+///   `gpgcheck=1` is not installed;
+/// - a package **signed by an unauthorized key** under `gpgcheck=1` is not
+///   installed either, although its bytes are whole and its checksum is
+///   exactly the one the signed metadata declares — the checksum guarantee
+///   passes and only the signature check refuses.
+///
+/// In both passes the metadata check runs first (`makecache` under
+/// `repo_gpgcheck=1` against the key the proxy serves) and has to pass: the
+/// refusal is measured **at the package**, on content the proxy served
+/// faithfully, never on a broken download.
+#[test]
+fn untrusted_package_signatures_fail_closed_for_a_real_dnf_client() {
+    let Some(rpm) = the_real_rpm() else {
+        return;
+    };
+
+    // The unsigned package: the metadata declares it and the upstream
+    // serves it; the only thing between it and an install is the client's
+    // gpg check.
+    let unsigned_lab = the_dnf_lab(rpm, &rpm.bytes);
+    let mut unsigned_service = start_dnf(&unsigned_lab, &[]);
+    let unsigned_port = unsigned_service.port;
+
+    a_case(
+        CASE_DNF_UNSIGNED,
+        TITLE_DNF_UNSIGNED,
+        Scope::Product,
+        Expectation::Refused,
+        || {
+            let script =
+                dnf_refusal_script(&dnf_repo_file_checking_packages(unsigned_port), "UNSIGNED");
+            let output =
+                dnf_container_run(tempfile::tempdir().expect("a scratch dir").path(), &script);
+            let evidence = |result: LabCase| {
+                result
+                    .command(&format!(
+                        "bash -c 'dnf -y --disablerepo=* --enablerepo=hodei-proxy makecache; \
+                         dnf -y --disablerepo=* --enablerepo=hodei-proxy install hello-hodei' \
+                         (gpgcheck=1, {} in {})",
+                        rpm.dnf_version, FEDORA_IMAGE
+                    ))
+                    .origin(&format!("http://127.0.0.1:{unsigned_port}/yum/{DNF_LAB}/"))
+                    .sha256(&unsigned_lab.package_sha)
+            };
+            if let Err(cause) = dnf_refusal_holds(&output, "UNSIGNED") {
+                return evidence(LabCase::new(CASE_DNF_UNSIGNED, TITLE_DNF_UNSIGNED).failed(cause));
+            }
+            if unsigned_lab.upstream.hits(&rpm.path) == 0 {
+                return evidence(
+                    LabCase::new(CASE_DNF_UNSIGNED, TITLE_DNF_UNSIGNED).failed(
+                        "the unsigned package was never fetched, so no refusal was measured",
+                    ),
+                );
+            }
+            evidence(LabCase::new(CASE_DNF_UNSIGNED, TITLE_DNF_UNSIGNED).refused(
+                "the unsigned package was refused by the real client and nothing was installed",
+            ))
+        },
+    );
+
+    support::stop(&mut unsigned_service);
+
+    // The unauthorized-signed package: the bytes carry a signature made by
+    // a key the client never imports. The metadata and its checksum declare
+    // exactly these bytes, so every other guarantee passes and only the
+    // signature check stands between the package and the install.
+    let Some(signed) = the_signed_real_rpm(rpm) else {
+        return;
+    };
+    let signed_lab = the_dnf_lab(signed, &signed.bytes);
+    let mut signed_service = start_dnf(&signed_lab, &[]);
+    let signed_port = signed_service.port;
+
+    a_case(
+        CASE_DNF_UNAUTHORIZED,
+        TITLE_DNF_UNAUTHORIZED,
+        Scope::Product,
+        Expectation::Refused,
+        || {
+            let script = dnf_refusal_script(
+                &dnf_repo_file_checking_packages(signed_port),
+                "UNAUTHORIZED",
+            );
+            let output =
+                dnf_container_run(tempfile::tempdir().expect("a scratch dir").path(), &script);
+            let evidence = |result: LabCase| {
+                result
+                    .command(&format!(
+                        "bash -c 'dnf -y --disablerepo=* --enablerepo=hodei-proxy makecache; \
+                         dnf -y --disablerepo=* --enablerepo=hodei-proxy install hello-hodei' \
+                         (gpgcheck=1, {} in {})",
+                        signed.dnf_version, FEDORA_IMAGE
+                    ))
+                    .origin(&format!("http://127.0.0.1:{signed_port}/yum/{DNF_LAB}/"))
+                    .sha256(&signed_lab.package_sha)
+            };
+            if let Err(cause) = dnf_refusal_holds(&output, "UNAUTHORIZED") {
+                return evidence(
+                    LabCase::new(CASE_DNF_UNAUTHORIZED, TITLE_DNF_UNAUTHORIZED).failed(cause),
+                );
+            }
+            if signed_lab.upstream.hits(&signed.path) == 0 {
+                return evidence(
+                    LabCase::new(CASE_DNF_UNAUTHORIZED, TITLE_DNF_UNAUTHORIZED).failed(
+                        "the unauthorized-signed package was never fetched, so no refusal was measured",
+                    ),
+                );
+            }
+            evidence(
+                LabCase::new(CASE_DNF_UNAUTHORIZED, TITLE_DNF_UNAUTHORIZED).refused(
+                    "the unauthorized-signed package was refused by the real client and nothing was installed",
+                ),
+            )
+        },
+    );
+
+    support::stop(&mut signed_service);
 }
