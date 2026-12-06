@@ -18,7 +18,7 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use hodei_hub::blob::{BlobStore, CommitExpectation, FileBlobStore};
+use hodei_hub::blob::{BlobError, BlobStore, CommitExpectation, FileBlobStore};
 use sha2::{Digest, Sha256};
 
 /// The counting allocator: what the process holds at any instant, and
@@ -99,9 +99,13 @@ const STAGING_BYTES: usize = 16 * 1024 * 1024;
 const STREAM_BOUND: usize = 4 * 1024 * 1024;
 
 fn the_content() -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(STAGING_BYTES);
+    the_pattern(STAGING_BYTES)
+}
+
+fn the_pattern(size: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(size);
     let mut seed = 0x5eed_u32;
-    for _ in 0..STAGING_BYTES {
+    for _ in 0..size {
         seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
         bytes.push((seed >> 24) as u8);
     }
@@ -228,5 +232,135 @@ async fn a_hot_commit_does_not_reread_the_staging() {
         committed.expect("the hot commit"),
         digest,
         "the hot commit published the declared digest"
+    );
+}
+
+/// AC2 — a staging whose bytes were ALTERED after the parts went in
+/// (same size, one byte of the middle changed) aborts the cold commit
+/// without any public reference: the streaming verification catches it,
+/// the staging is removed and no blob exists.
+#[tokio::test]
+async fn an_altered_staging_aborts_the_cold_commit_without_a_public_reference() {
+    let root = tempfile::tempdir().expect("a scratch root");
+    let store = FileBlobStore::new(root.path()).expect("the file store");
+    let content = the_pattern(512 * 1024);
+    let digest = the_digest_of(&content);
+
+    let mut session = store.begin().await.expect("the session opens");
+    for chunk in content.chunks(64 * 1024) {
+        session.append(chunk).await.expect("the chunk is written");
+    }
+    let handle = session
+        .the_staging_handle()
+        .expect("the file store hands a handle")
+        .to_owned();
+    let written = session.bytes_written();
+    session.mark_durable();
+    drop(session);
+
+    // The mutation: same size, one byte of the middle flipped. This is
+    // what a torn page, a foreign hand in the staging directory or a
+    // bit rot looks like: no offset change, no length change, only
+    // different bytes.
+    let staging_path = std::path::Path::new(&handle);
+    {
+        use std::io::{Seek, SeekFrom, Write};
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(staging_path)
+            .expect("the staging opens for the mutation");
+        file.seek(SeekFrom::Start(written / 2))
+            .expect("the seek lands");
+        file.write_all(&[0x5a])
+            .expect("the byte is flipped");
+    }
+
+    // The cold resume takes the journal's offset as truth and commits:
+    // the streaming verification is what names the lie.
+    let mut cold = store.resume(&handle, written).await.expect("the resume");
+    let committed = cold
+        .commit(CommitExpectation {
+            digest: digest.clone(),
+            length: written,
+        })
+        .await;
+
+    let (expected, found) = match committed {
+        Ok(_) => panic!("an altered staging cannot pass the verification"),
+        Err(BlobError::DigestMismatch { expected, found }) => (expected, found),
+        Err(error) => panic!("the verdict must be a digest mismatch: {error:?}"),
+    };
+    assert_eq!(expected, digest, "the declared digest is named");
+    assert_ne!(found, digest, "the found digest is the altered content's");
+
+    // No public reference: the blob was never published and the staging
+    // is gone.
+    assert!(
+        !store
+            .exists(&digest)
+            .await
+            .expect("the store answers"),
+        "the altered content was published under the declared digest"
+    );
+    assert!(
+        !staging_path.exists(),
+        "the altered staging was not removed"
+    );
+}
+
+/// AC2 — an offset discrepancy is named at resume: a staging that holds
+/// FEWER bytes than the journal declared is not reopened, and nothing
+/// is published over doubtful bytes.
+#[tokio::test]
+async fn a_staging_short_of_the_declared_offset_is_not_resumed() {
+    let root = tempfile::tempdir().expect("a scratch root");
+    let store = FileBlobStore::new(root.path()).expect("the file store");
+    let content = the_pattern(512 * 1024);
+    let digest = the_digest_of(&content);
+
+    let mut session = store.begin().await.expect("the session opens");
+    for chunk in content.chunks(64 * 1024) {
+        session.append(chunk).await.expect("the chunk is written");
+    }
+    let handle = session
+        .the_staging_handle()
+        .expect("the file store hands a handle")
+        .to_owned();
+    let written = session.bytes_written();
+    session.mark_durable();
+    drop(session);
+
+    // The disk lost the tail: the staging is shorter than the journal's
+    // truth. The authority cannot owe bytes to the disk.
+    let staging_path = std::path::Path::new(&handle);
+    let truncated = written - 4096;
+    std::fs::File::options()
+        .write(true)
+        .open(staging_path)
+        .expect("the staging opens")
+        .set_len(truncated)
+        .expect("the staging is truncated");
+
+    let reason = match store.resume(&handle, written).await {
+        Err(BlobError::Unavailable(reason)) => reason,
+        Err(error) => panic!("the offset discrepancy is named: {error:?}"),
+        Ok(_) => panic!("a short staging is not reopened"),
+    };
+    assert!(
+        reason.contains(&format!("{truncated}")) && reason.contains(&format!("{written}")),
+        "the reason says what is there and what was declared: {reason}"
+    );
+
+    // Nothing was published over doubtful bytes.
+    assert!(
+        !store
+            .exists(&digest)
+            .await
+            .expect("the store answers"),
+        "a staging the authority cannot vouch for was published"
+    );
+    assert!(
+        staging_path.exists(),
+        "the doubtful staging was deleted behind the journal's back"
     );
 }
