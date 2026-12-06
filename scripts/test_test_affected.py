@@ -1296,6 +1296,28 @@ class BudgetCancellationTests(unittest.TestCase):
             self.assertEqual(proc.returncode, 0)
             self.assertFalse((root / "target/test-affected/budget.expired").exists())
 
+    def test_a_stale_expired_flag_does_not_poison_a_budgetless_run(self):
+        # Found by the real-repo demonstration (HSP-392): a budget.expired
+        # left behind by a previous run cancelled the next budget-less run,
+        # because the flag was only cleaned inside the budget activation.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            plan = self._budget_plan()
+            bin_dir, trace_dir = _make_executor_repo(root, plan, self._PASS_THROUGH_CARGO)
+            stale = root / "target/test-affected"
+            stale.mkdir(parents=True, exist_ok=True)
+            (stale / "budget.expired").write_text("", encoding="utf-8")
+
+            proc = _run_affected_sh(root, bin_dir, trace_dir)
+
+            report = json.loads(
+                (root / "target/test-affected/report.json").read_text(encoding="utf-8")
+            )
+            statuses = {g["gate"]: g["status"] for g in report["gates"]}
+            self.assertEqual(report["result"], "PASS", statuses)
+            self.assertEqual(proc.returncode, 0)
+            self.assertNotIn("presupuesto", proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1037,12 +1037,14 @@ consolidate_tsv_dir() {
 
 echo "── ejecucion ──"
 RUN_START_MS="$(now_ms)"
+# El estado de una corrida anterior no puede envenenar esta: sin este
+# borrado, un budget.expired viejo cancelaria una corrida sin presupuesto.
+rm -f "${EXPIRED_FLAG}"
+rm -rf "${WORKERS_DIR}"
 if [ "${BUDGET_SECONDS}" -gt 0 ]; then
     BUDGET_ACTIVE=1
     set -m
-    rm -rf "${WORKERS_DIR}"
     mkdir -p "${WORKERS_DIR}"
-    rm -f "${EXPIRED_FLAG}"
     budget_watchdog "$(( RUN_START_MS + BUDGET_SECONDS * 1000 ))" &
     WATCHDOG_PID=$!
     echo "  presupuesto: ${BUDGET_SECONDS} s de pared; al agotarse se paran solo los grupos propios (fencing)"
