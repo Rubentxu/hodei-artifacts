@@ -109,13 +109,13 @@ fn receipt_path(case: &str) -> PathBuf {
         .join(format!("{case}.json"))
 }
 
-/// Writes the receipt of a case that just ran and held: the outcome, the
-/// build it ran on, the version of the client that ran it and the route
-/// it exercised. This is the receipt a native case has to carry for a
-/// pass to be observed client evidence — a pass that does not say who
-/// ran and where stays declared support, so the suite records exactly
-/// what it did and lets the verifier judge it.
-fn write_receipt(case: &str, route: &str) {
+/// Writes the receipt of a case that just ran: the outcome, the build it
+/// ran on, the version of the client that ran it and the route it
+/// exercised. This is the receipt a native case has to carry for a pass
+/// to be observed client evidence — a pass that does not say who ran and
+/// where stays declared support, so the suite records exactly what it
+/// did and lets the verifier judge it.
+fn write_observation(case: &str, route: &str, outcome: hodei_catalog::Outcome) {
     let build = the_build();
     let version = npm_version().unwrap_or_else(|_| String::from("unknown"));
     let receipt = hodei_catalog::ObservationReport {
@@ -123,7 +123,7 @@ fn write_receipt(case: &str, route: &str) {
         observations: vec![hodei_catalog::CaseObservation {
             suite: "hsp111_npm_cli".to_string(),
             case: case.to_string(),
-            outcome: hodei_catalog::Outcome::Pass,
+            outcome,
             commit: build,
             client_version: Some(format!("npm {version}")),
             route: Some(route.to_string()),
@@ -137,6 +137,127 @@ fn write_receipt(case: &str, route: &str) {
         serde_json::to_string_pretty(&receipt).expect("the receipt serializes"),
     )
     .expect("the receipt is written");
+}
+
+/// Writes the receipt of a case that just ran and held.
+fn write_receipt(case: &str, route: &str) {
+    write_observation(case, route, hodei_catalog::Outcome::Pass);
+}
+
+/// Writes the receipt of a case that just ran and did NOT hold. The
+/// receipt path is one file per case, overwritten by the next run: a
+/// failure of this run REPLACES whatever a previous run of the same case
+/// left behind (HSP-396 F09), so a positive receipt of a run that is no
+/// more cannot travel with a release while the last run failed. The
+/// identity fields stay the same — who ran, on which build, through
+/// which route — and the outcome says what this run saw. Declared limit
+/// (goldfish review of HSP-396): this replacement only happens when the
+/// failure unwinds. A death WITHOUT unwind — `SIGKILL`, the OOM killer,
+/// a harness timeout, `panic = "abort"` — reaches no code at all and
+/// leaves whatever the previous run wrote: a possibly stale positive
+/// survives it, and that is a limit of the mechanism, said here and not
+/// fixed.
+fn write_failure_receipt(case: &str, route: &str) {
+    write_observation(case, route, hodei_catalog::Outcome::Fail);
+}
+
+/// Runs the body of one receipt-carrying case and leaves behind the
+/// receipt of what THIS run saw: a body that held writes its pass and
+/// accredits the declared case with it; a body that failed REPLACES the
+/// positive receipt a previous run may have left with the failure
+/// (HSP-396 F09) and resumes the panic, so the suite still fails — the
+/// failure is visible, and the release never packages a green that the
+/// last run did not produce. The replacement catches UNWINDING
+/// panics only (`catch_unwind`): a death without unwind — `SIGKILL`,
+/// the OOM killer, a harness timeout, `panic = "abort"` — runs no
+/// replacement, and a possibly stale positive survives it. Declared
+/// limit of the mechanism, not a promise.
+fn the_run_receives(
+    mode: hodei_catalog::RepositoryMode,
+    case_name: &str,
+    route: &'static str,
+    body: impl FnOnce(),
+) {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body));
+    match outcome {
+        Ok(()) => {
+            write_receipt(case_name, route);
+            let cell = hodei_catalog::conformance_cell(hodei_catalog::RepositoryFormat::Npm, mode);
+            let case = cell.cases.first().expect("npm declares its case");
+            accredit_its_own_receipt(case, cell.format, route);
+        }
+        Err(payload) => {
+            write_failure_receipt(case_name, route);
+            eprintln!(
+                "the receipt of {case_name} now records the failure of this run: a positive \
+                 receipt of an earlier run is replaced, never kept"
+            );
+            std::panic::resume_unwind(payload);
+        }
+    }
+}
+
+/// The invalidation of a positive receipt by a later failure of the same
+/// case (HSP-396 F09): the receipt file is one per case and the next run
+/// overwrites it, so a case whose last run failed carries the failure,
+/// and a verifier that reads it verifies nothing with it — however green
+/// an earlier run of the same case was.
+#[test]
+fn a_later_failure_of_the_same_case_replaces_the_positive_receipt() {
+    let probe = "receipt_invalidation_probe_of_hsp111";
+
+    // The positive receipt a previous run of the same case left behind.
+    write_receipt(probe, "/npm/npm-probe/left-pad");
+    let text = std::fs::read_to_string(receipt_path(probe)).expect("the positive receipt");
+    let report = hodei_catalog::parse_observation_report(&text).expect("the receipt parses");
+    assert!(
+        matches!(report.observations[0].outcome, hodei_catalog::Outcome::Pass),
+        "the earlier run wrote its pass"
+    );
+
+    // The same case runs again and does NOT hold: the panic the wrapper
+    // catches is what this run saw, and the wrapper replaces the receipt
+    // with the failure before resuming it.
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        panic!("this run of the case did not hold");
+    }));
+    assert!(outcome.is_err(), "the failed run stays a failure");
+    write_failure_receipt(probe, "/npm/npm-probe/left-pad");
+
+    // The receipt on disk now records the failure of THIS run, and the
+    // verifier it feeds verifies nothing with it.
+    let text = std::fs::read_to_string(receipt_path(probe)).expect("the replaced receipt");
+    let report = hodei_catalog::parse_observation_report(&text).expect("the receipt parses");
+    assert!(
+        matches!(report.observations[0].outcome, hodei_catalog::Outcome::Fail),
+        "the positive receipt of the earlier run is gone: the failure replaced it"
+    );
+    let synthetic = hodei_catalog::ConformanceCase {
+        suite: "hsp111_npm_cli",
+        case: probe,
+        client: "npm",
+        modality: "hosted",
+    };
+    let verdict = hodei_catalog::verify_observation(
+        &synthetic,
+        &report.observations,
+        &the_build(),
+        hodei_catalog::RepositoryFormat::Npm,
+    );
+    assert!(
+        !verdict.is_verified(),
+        "a failure of this build verifies nothing, whatever earlier runs saw: {verdict:?}"
+    );
+    assert!(
+        verdict
+            .reason()
+            .is_some_and(|reason| reason.contains("failed when it ran")),
+        "the verdict says the case failed on this build: {verdict:?}"
+    );
+
+    // The probe cleans after itself: when the suite ends, the receipts
+    // directory carries only the receipts of the declared cases.
+    std::fs::remove_file(receipt_path(probe)).expect("the probe receipt is removed");
 }
 
 /// Accredits the case with its own receipt, the way a deployment of this
@@ -351,6 +472,19 @@ fn pack_tarball(root: &Path, source: &Path) -> Vec<u8> {
 
 #[test]
 fn npm_publishes_installs_tags_deprecates_and_cannot_unpublish() {
+    the_run_receives(
+        hodei_catalog::RepositoryMode::Hosted,
+        "npm_publishes_installs_tags_deprecates_and_cannot_unpublish",
+        "/npm/npm-hosted/@acme/widget",
+        the_hosted_run,
+    );
+}
+
+/// The body of the hosted case, run through `the_run_receives` so the
+/// receipt it leaves behind always says what THIS run saw (HSP-396 F09):
+/// a body that holds writes its pass; a body that fails replaces whatever
+/// an earlier run left with the failure.
+fn the_hosted_run() {
     require_npm();
     let deployment = Deployment::new();
     deployment.seed_npm(&[("npm-hosted", serde_json::Value::Null)]);
@@ -507,18 +641,11 @@ fn npm_publishes_installs_tags_deprecates_and_cannot_unpublish() {
     // And a service that restarts keeps serving the same thing.
     support::stop(&mut service);
 
-    // The run just held end to end with the real client: the receipt it
-    // writes names the client, its version and the route it exercised,
-    // and that receipt verifies the declared case of the cell — the
-    // positive accreditation of HSP-389, produced here and not asserted.
-    let cell = hodei_catalog::conformance_cell(
-        hodei_catalog::RepositoryFormat::Npm,
-        hodei_catalog::RepositoryMode::Hosted,
-    );
-    let case = cell.cases.first().expect("npm hosted declares its case");
-    let route = "/npm/npm-hosted/@acme/widget";
-    write_receipt(case.case, route);
-    accredit_its_own_receipt(case, cell.format, route);
+    // The run just held end to end with the real client: its receipt,
+    // written by `the_run_receives`, names the client, its version and
+    // the route it exercised, and `accredit_its_own_receipt` verified the
+    // declared case of the cell with it — the positive accreditation of
+    // HSP-389, produced here and not asserted.
 }
 
 /// A laboratory registry: serves what it is given, counts requests and can be blocked.
@@ -619,6 +746,17 @@ fn serve(
 
 #[test]
 fn npm_installs_through_a_group_and_again_offline_from_the_cache() {
+    the_run_receives(
+        hodei_catalog::RepositoryMode::Group,
+        "npm_installs_through_a_group_and_again_offline_from_the_cache",
+        "/npm/npm-all/left-pad",
+        the_group_run,
+    );
+}
+
+/// The body of the group case, run through `the_run_receives` so the
+/// receipt it leaves behind always says what THIS run saw (HSP-396 F09).
+fn the_group_run() {
     require_npm();
     let deployment = Deployment::new();
     let root = deployment.directory.path();
@@ -732,18 +870,11 @@ fn npm_installs_through_a_group_and_again_offline_from_the_cache() {
     assert_eq!(registry.total(), before, "offline touched the network");
     support::stop(&mut offline);
 
-    // The group just held with the real client, online and offline: the
-    // receipt names the client, its version and the route through the
-    // group, and that receipt verifies the declared case — the evidence
-    // a deployment of this build would carry, produced by this run.
-    let cell = hodei_catalog::conformance_cell(
-        hodei_catalog::RepositoryFormat::Npm,
-        hodei_catalog::RepositoryMode::Group,
-    );
-    let case = cell.cases.first().expect("npm group declares its case");
-    let route = "/npm/npm-all/left-pad";
-    write_receipt(case.case, route);
-    accredit_its_own_receipt(case, cell.format, route);
+    // The group just held with the real client, online and offline: its
+    // receipt, written by `the_run_receives`, names the client, its
+    // version and the route through the group, and that receipt verified
+    // the declared case — the evidence a deployment of this build would
+    // carry, produced by this run.
 }
 
 /// Starts the laboratory registry on an already chosen port.

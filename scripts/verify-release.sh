@@ -268,6 +268,71 @@ def verify_arch_manifest(manifest_path):
     plat = m["oci"].get("platform")
     if plat is not None and plat != {"x86_64": "linux/amd64", "aarch64": "linux/arm64"}.get(m["arch"]):
         die(f"oci platform {plat!r} does not match architecture {m['arch']!r}")
+
+    # The conformance report, when the manifest records one, is the report
+    # of THIS release's own execution (HSP-396 F09): the signed manifest
+    # names its digest next to the artifact digests, and the verifier
+    # checks the link. Every observation must belong to the build the
+    # manifest declares — the build whose artifact digests travel in the
+    # same signed document — so a report of another build is not the
+    # evidence of this artifact, and a report that contradicts its own
+    # envelope or observes one case twice verifies nothing. A release that
+    # carries no report is an explicitly not-verified release, never a
+    # broken one: the absence is said, not punished.
+    conf = m.get("conformance")
+    report_ref = conf.get("report") if isinstance(conf, dict) else None
+    if not report_ref:
+        print(f"NOT_RUN: conformance report not recorded for {m['arch']}: "
+              "the release ships without a report of its own execution")
+    else:
+        if not isinstance(report_ref, dict):
+            die("manifest conformance.report is not a file reference")
+        report_path = verify_ref(report_ref, "conformance report")
+        with open(os.path.join(clean_dir, "SHA256SUMS"), encoding="utf-8") as handle:
+            listed_names = {line.split(None, 1)[1].strip() for line in handle if line.strip()}
+        if report_ref["filename"] not in listed_names:
+            die(f"conformance report not covered by SHA256SUMS: {report_ref['filename']}")
+        report = load(report_path)
+        envelope = report.get("commit")
+        if not isinstance(envelope, str) or not envelope.strip():
+            die("the conformance report carries no build commit in its envelope")
+        observations = report.get("observations")
+        if not isinstance(observations, list):
+            die("the conformance report carries no observations list")
+        seen = set()
+        for observation in observations:
+            if not isinstance(observation, dict):
+                die("the conformance report carries an observation that is not an object")
+            for key in ("suite", "case", "outcome", "commit"):
+                value = observation.get(key)
+                if not isinstance(value, str) or not value.strip():
+                    die(f"conformance observation is missing {key}: {observation}")
+            if observation["outcome"] not in ("pass", "fail", "not_run"):
+                die(f"conformance observation outcome unknown: {observation['outcome']!r}")
+            reference = f"{observation['suite']}::{observation['case']}"
+            if reference in seen:
+                die(f"the conformance report observes `{reference}` twice: one case, one run")
+            seen.add(reference)
+            if observation["commit"] != envelope:
+                die(f"conformance observation `{reference}` belongs to build "
+                    f"{observation['commit']}, but the report envelope names build "
+                    f"{envelope}: a report that contradicts itself verifies nothing")
+            if envelope != m["commit"]:
+                die(f"the conformance report belongs to build {envelope}, not to the "
+                    f"release build {m['commit']}: the receipt of another build is not "
+                    "the evidence of this artifact")
+        declared = conf.get("observations")
+        if isinstance(declared, int) and declared != len(observations):
+            die(f"the manifest declares {declared} conformance observation(s), "
+                f"the report carries {len(observations)}")
+        # The link is BY COMMIT through the signed manifest: the report
+        # carries no digest field of its own, and no check here ties an
+        # observation to an OCI digest — what ties the receipts to the
+        # artifact is that the same signed manifest names the report's
+        # digest next to the artifact digests and that every observation
+        # names the manifest's commit. Say the link that exists.
+        print(f"conformance: {len(observations)} observation(s) of build {m['commit'][:12]} "
+              f"carried by the signed manifest of {m['arch']}")
     return m
 
 

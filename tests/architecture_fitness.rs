@@ -18,6 +18,7 @@
 //! 4. There is no filler success: neither a `todo!()`, nor a test file that
 //!    declares itself a placeholder with no tests inside.
 
+use hodei_catalog::{RepositoryFormat, route_prefix_of};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -795,4 +796,66 @@ fn retired_engine_rules_flag_offences_and_spare_marked_docs() {
     assert!(retired_engine_offences(&dir, &good).is_empty());
 
     fs::remove_dir_all(&dir).ok();
+}
+
+/// The route vocabulary the conformance receipts are judged against
+/// (`hodei_catalog::route_prefix_of`, HSP-396 F08) is the vocabulary the
+/// router of the service actually mounts. A per-format surface that
+/// moves on the wire without the vocabulary moving with it would judge
+/// honest receipts against a wire that no longer exists, and a new
+/// surface would receive receipts the verifier refuses. The two sets
+/// must be exactly one set: every prefix the vocabulary declares has to
+/// be mounted in `src/router.rs`, and every per-format mount the router
+/// declares has to be some prefix of the vocabulary.
+#[test]
+fn the_receipt_route_vocabulary_is_the_vocabulary_the_router_mounts() {
+    let router = fs::read_to_string(repository_root().join("src/router.rs"))
+        .expect("src/router.rs is readable");
+    let declared: Vec<&'static str> = RepositoryFormat::declared()
+        .iter()
+        .map(|format| route_prefix_of(*format))
+        .collect();
+
+    // Every prefix the vocabulary declares is mounted by the router.
+    for format in RepositoryFormat::declared() {
+        let mount = format!("\"{}{{*target}}\"", route_prefix_of(*format));
+        assert!(
+            router.contains(&mount),
+            "the router does not mount {} (expected `{mount}` in src/router.rs): \
+             the receipt route vocabulary and the wire have drifted",
+            format.as_str()
+        );
+    }
+
+    // And every per-format mount of the router is some prefix of the
+    // vocabulary: a new surface cannot receive receipts the verifier
+    // would refuse. The vocabulary has one name per format, and two
+    // formats (raw and maven2) share one surface, so the distinct
+    // prefixes are what the mounts are counted against.
+    let mounted: Vec<&str> = router
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            trimmed
+                .strip_prefix('"')
+                .and_then(|rest| rest.strip_suffix("/{*target}\","))
+        })
+        .collect();
+    let mut distinct_prefixes = declared.clone();
+    distinct_prefixes.sort_unstable();
+    distinct_prefixes.dedup();
+    assert!(
+        mounted.len() >= distinct_prefixes.len(),
+        "the router declares fewer per-format mounts ({mounted:?}) than the vocabulary \
+         declares distinct prefixes ({distinct_prefixes:?})"
+    );
+    for mount in &mounted {
+        let with_slash = format!("{mount}/");
+        assert!(
+            distinct_prefixes.contains(&with_slash.as_str()),
+            "the router mounts `{mount}` and no format declares that prefix: \
+             name it in `route_prefix_of` or the receipts of its cases are \
+             refused for a route the wire legitimately serves"
+        );
+    }
 }

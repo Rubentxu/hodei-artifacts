@@ -2382,24 +2382,94 @@ impl Verification {
     }
 }
 
-/// Whether a recorded client version names the client the case declares.
+/// Whether a recorded client version names the client the case declares,
+/// and says WHICH version of it ran.
 ///
 /// The words of the version are matched whole and without case, the way
 /// [`accredits`] matches the words of a suite: `npm 10.8.1` names `npm`,
 /// `Apache Maven 3.9.9` names `mvn`, and `pnpm 9.1.0` names neither. A
 /// client that answers to two spellings is named by either; a tool that
-/// only resembles the declared one is named by neither. A version that
-/// names nothing, or names another tool, is not the receipt of the
-/// declared client.
+/// only resembles the declared one is named by neither. Naming the tool
+/// is not enough: the version has to say which version ran, so some word
+/// other than the client's name has to carry a digit — the `10`, the `8`
+/// and the `1` of `npm 10.8.1`. `npm unknown` — what the suite records
+/// when its probe could not read a version — names the tool and no
+/// version, and a receipt of no readable version is the receipt of no
+/// run one can vouch for (HSP-396 F08). A version that names nothing,
+/// names another tool, or names the tool without a version, is not the
+/// receipt of the declared client.
 pub fn client_version_is_compatible(client: &str, client_version: &str) -> bool {
     let words = words_of(client_version);
-    let spellings: &[&str] = match client {
-        "mvn" => &["mvn", "maven"],
-        "hf" => &["hf", "huggingface"],
-        "dnf" => &["dnf", "yum"],
-        other => return words.contains(other),
-    };
+    match client {
+        "mvn" => names_a_version(&words, &["mvn", "maven"]),
+        "hf" => names_a_version(&words, &["hf", "huggingface"]),
+        "dnf" => names_a_version(&words, &["dnf", "yum"]),
+        other => names_a_version(&words, &[other]),
+    }
+}
+
+/// Whether the words name one of the client's spellings AND carry a
+/// version of it: a word other than any spelling, with a digit in it.
+/// `unknown` is not a version: a run that cannot say what ran proves
+/// nothing about what ran.
+fn names_a_version(words: &BTreeSet<String>, spellings: &[&str]) -> bool {
+    spellings.iter().any(|spelling| {
+        words.contains(*spelling)
+            && words.iter().any(|word| {
+                word.chars().any(|character| character.is_ascii_digit())
+                    && !spellings.contains(&word.as_str())
+            })
+    })
+}
+
+/// Whether the words name one of the client's spellings, with or without
+/// a version: the name test of [`client_version_is_compatible`], without
+/// the version demand. It is what tells `npm unknown` (the client is
+/// named, the version is not) apart from `pnpm 9.1.0` (another client
+/// altogether).
+fn the_words_name_the_client(words: &BTreeSet<String>, spellings: &[&str]) -> bool {
     spellings.iter().any(|spelling| words.contains(*spelling))
+}
+
+/// The path prefix at which the wire mounts each format's protocol.
+///
+/// Every format speaks at its own address on the wire (`/npm/...`,
+/// `/cargo/...`), and the route a receipt records has to live in the
+/// namespace of the format the case examines: the route of a cargo run
+/// never starts with `/npm/`. The prefixes here are the mounts the
+/// router of the service declares (`src/router.rs`), and a contract test
+/// in the root crate refuses a router that stops mounting a served
+/// format at its prefix, so this vocabulary cannot drift from the wire
+/// in silence. Raw and Maven2 share the `/repository/` surface — the
+/// Maven dialect is served by the same handler — and OCI speaks the
+/// distribution protocol at `/v2/`.
+pub fn route_prefix_of(format: RepositoryFormat) -> &'static str {
+    match format {
+        RepositoryFormat::Raw | RepositoryFormat::Maven2 => "/repository/",
+        RepositoryFormat::Oci => "/v2/",
+        RepositoryFormat::Npm => "/npm/",
+        RepositoryFormat::PyPi => "/pypi/",
+        RepositoryFormat::Cargo => "/cargo/",
+        RepositoryFormat::NuGet => "/nuget/",
+        RepositoryFormat::Go => "/go/",
+        RepositoryFormat::Helm => "/helm/",
+        RepositoryFormat::Apt => "/apt/",
+        RepositoryFormat::Rpm => "/yum/",
+        RepositoryFormat::Terraform => "/terraform/",
+        RepositoryFormat::Conan => "/conan/",
+        RepositoryFormat::Galaxy => "/galaxy/",
+        RepositoryFormat::Hf => "/hf/",
+        RepositoryFormat::Apm => "/apm/",
+    }
+}
+
+/// Whether the recorded route is a route of the case's format: it lives
+/// in the namespace the wire mounts that format at
+/// ([`route_prefix_of`]). A route of another format is the route of
+/// another case — the receipt of a run that went somewhere else — and it
+/// does not say where THIS case ran.
+pub fn route_is_of_format(format: RepositoryFormat, route: &str) -> bool {
+    route.trim().starts_with(route_prefix_of(format))
 }
 
 /// Whether the declared case is verified by the observations for the
@@ -2412,9 +2482,11 @@ pub fn client_version_is_compatible(client: &str, client_version: &str) -> bool 
 /// deployment runs, and carried exactly once, is a verification — and
 /// for a **native** case (one that drives a real client binary of
 /// `format`) the pass must also say **who** ran and **where**: a
-/// compatible `client_version` (one that names the declared client) and
-/// a `route` actually exercised. A pass without that identity is the
-/// declaration wearing a green coat: it stays what the registry declares
+/// compatible `client_version` (one that names the declared client and
+/// says which version ran) and a `route` of the format the case
+/// examines — the route of another format is the route of another case
+/// (HSP-396 F08). A pass without that identity is the declaration
+/// wearing a green coat: it stays what the registry declares
 /// (support), and the reason says so. A protocol case examines the wire,
 /// not a client, and its pass verifies without an identity no client
 /// binary exists to give it.
@@ -2474,7 +2546,9 @@ pub fn verify_observation(
         Outcome::Pass => {
             // The guarantee the case examines is the declared client: the
             // receipt has to name that client, carry the version it ran
-            // with, and say the route it actually exercised.
+            // with, and say the route it actually exercised — a route of
+            // the format the case examines, not the route of some other
+            // case (HSP-396 F08).
             let version = observation
                 .client_version
                 .as_deref()
@@ -2487,45 +2561,70 @@ pub fn verify_observation(
                 .filter(|route| !route.is_empty());
             let version_ok =
                 version.is_some_and(|version| client_version_is_compatible(case.client, version));
-            if version_ok && route.is_some() {
-                Verification::Verified {
+            let route_ok = route.is_some_and(|route| route_is_of_format(format, route));
+            if version_ok && route_ok {
+                return Verification::Verified {
                     commit: observation.commit.clone(),
                     case: reference,
                     client_version: observation.client_version.clone(),
                     route: observation.route.clone(),
-                }
-            } else if !version_ok {
-                let what = match version {
-                    None if route.is_none() => "no client version and no route",
-                    None => "no client version",
-                    Some(version) => {
-                        return Verification::Unverified {
-                            reason: format!(
-                                "`{reference}` passed on build {}, but the run recorded \
-                                 `{version}` for the client `{}`: a pass of another client is \
-                                 declared support, not observed client evidence",
-                                observation.commit, case.client
-                            ),
-                        };
-                    }
                 };
-                Verification::Unverified {
+            }
+            // The version of ANOTHER client is not the receipt of the
+            // declared client; a version that names the client but no
+            // version of it (`npm unknown`) is the receipt of no run one
+            // can vouch for.
+            if let Some(version) = version
+                && !version_ok
+            {
+                let words = words_of(version);
+                let spellings: &[&str] = match case.client {
+                    "mvn" => &["mvn", "maven"],
+                    "hf" => &["hf", "huggingface"],
+                    "dnf" => &["dnf", "yum"],
+                    other => &[other],
+                };
+                let what = if the_words_name_the_client(&words, spellings) {
+                    "a client whose version could not be read is declared support"
+                } else {
+                    "a pass of another client is declared support"
+                };
+                return Verification::Unverified {
                     reason: format!(
-                        "`{reference}` passed on build {}, but the run recorded {what}: a native \
-                         pass without the identity of the client that ran it is declared \
-                         support, not observed client evidence",
-                        observation.commit
+                        "`{reference}` passed on build {}, but the run recorded \
+                         `{version}` for the client `{}`: {what}, not observed client \
+                         evidence",
+                        observation.commit, case.client
                     ),
+                };
+            }
+            // The route: absent, or the route of another format — the
+            // receipt of a run that went somewhere else.
+            let what = match route {
+                None if version.is_none() => "no client version and no route",
+                None => "no route",
+                Some(route) => {
+                    return Verification::Unverified {
+                        reason: format!(
+                            "`{reference}` passed on build {}, but the run recorded the route \
+                             `{route}`, which is not a route of `{}`: the wire mounts that \
+                             format at `{}`..., and a route of another format is the receipt \
+                             of a run that went somewhere else — declared support, not \
+                             observed client evidence",
+                            observation.commit,
+                            format.as_str(),
+                            route_prefix_of(format)
+                        ),
+                    };
                 }
-            } else {
-                Verification::Unverified {
-                    reason: format!(
-                        "`{reference}` passed on build {}, but the run recorded no route: a \
-                         native pass without the identity of the client that ran it is declared \
-                         support, not observed client evidence",
-                        observation.commit
-                    ),
-                }
+            };
+            Verification::Unverified {
+                reason: format!(
+                    "`{reference}` passed on build {}, but the run recorded {what}: a native \
+                     pass without the identity of the client that ran it is declared \
+                     support, not observed client evidence",
+                    observation.commit
+                ),
             }
         }
         Outcome::Fail => Verification::Unverified {
@@ -3329,5 +3428,169 @@ mod tests {
             1,
             "the same set answers for the build the question names"
         );
+    }
+
+    /// The identity a native pass carries got stricter in HSP-396 (F08):
+    /// `npm unknown` — what the suite records when its version probe
+    /// fails — names the client but no version, and it is declared
+    /// support; a route of another format is the route of another case.
+    /// The honest run still verifies: the rule refuses the anonymous and
+    /// the misplaced, not the run.
+    #[test]
+    fn an_unknown_version_or_a_foreign_route_is_not_the_evidence_of_the_case() {
+        let npm_hosted = cell(RepositoryFormat::Npm, RepositoryMode::Hosted);
+        let case = *npm_hosted
+            .cases
+            .first()
+            .expect("npm hosted declares its case");
+        let the_run = |client_version: Option<&str>, route: Option<&str>| CaseObservation {
+            suite: case.suite.to_string(),
+            case: case.case.to_string(),
+            outcome: Outcome::Pass,
+            commit: "b1".to_string(),
+            client_version: client_version.map(str::to_string),
+            route: route.map(str::to_string),
+        };
+
+        // `npm unknown` names the tool and no version: the receipt of a
+        // probe that failed is not the receipt of a run one can vouch
+        // for, even with the route of the case in it.
+        let unknown = the_run(Some("npm unknown"), Some("/npm/npm-hosted/@acme/widget"));
+        let verdict = verify_observation(
+            &case,
+            std::slice::from_ref(&unknown),
+            "b1",
+            RepositoryFormat::Npm,
+        );
+        assert!(
+            !verdict.is_verified(),
+            "`npm unknown` is not the receipt of a vouchable run: {verdict:?}"
+        );
+        println!(
+            "F08 VERDE (1/2): `npm unknown` + the case's own route -> {} ({})",
+            verdict.as_str(),
+            verdict.reason().unwrap_or_default()
+        );
+        assert!(
+            verdict
+                .reason()
+                .is_some_and(|reason| reason.contains("npm unknown")),
+            "the verdict names the versionless receipt: {verdict:?}"
+        );
+
+        // A route of another format is the route of another case: the
+        // cargo namespace is not where an npm case ran.
+        let foreign = the_run(Some("npm 10.8.1"), Some("/cargo/cargo-proxy/reg"));
+        let verdict = verify_observation(
+            &case,
+            std::slice::from_ref(&foreign),
+            "b1",
+            RepositoryFormat::Npm,
+        );
+        assert!(
+            !verdict.is_verified(),
+            "a route of another format is not this case's route: {verdict:?}"
+        );
+        println!(
+            "F08 VERDE (2/2): foreign route `/cargo/cargo-proxy/reg` on an npm case -> {} ({})",
+            verdict.as_str(),
+            verdict.reason().unwrap_or_default()
+        );
+        assert!(
+            verdict
+                .reason()
+                .is_some_and(|reason| reason.contains("/cargo/cargo-proxy/reg")),
+            "the verdict names the foreign route: {verdict:?}"
+        );
+
+        // The honest run still verifies.
+        let honest = the_run(Some("npm 10.8.1"), Some("/npm/npm-hosted/@acme/widget"));
+        assert!(
+            verify_observation(
+                &case,
+                std::slice::from_ref(&honest),
+                "b1",
+                RepositoryFormat::Npm
+            )
+            .is_verified(),
+            "the honest receipt of this build still verifies"
+        );
+
+        // The word-level rule of the client version, directly: the
+        // version has to name the client AND say which version ran.
+        println!(
+            "F08 table: client_version_is_compatible(\"npm\", \"npm 10.8.1\") -> {}",
+            client_version_is_compatible("npm", "npm 10.8.1")
+        );
+        println!(
+            "F08 table: client_version_is_compatible(\"mvn\", \"Apache Maven 3.9.9\") -> {}",
+            client_version_is_compatible("mvn", "Apache Maven 3.9.9")
+        );
+        println!(
+            "F08 table: client_version_is_compatible(\"npm\", \"npm unknown\") -> {}",
+            client_version_is_compatible("npm", "npm unknown")
+        );
+        println!(
+            "F08 table: client_version_is_compatible(\"npm\", \"npm\") -> {}",
+            client_version_is_compatible("npm", "npm")
+        );
+        println!(
+            "F08 table: client_version_is_compatible(\"npm\", \"pnpm 9.1.0\") -> {}",
+            client_version_is_compatible("npm", "pnpm 9.1.0")
+        );
+        println!(
+            "F08 table: route_is_of_format(Npm, \"/npm/npm-all/left-pad\") -> {}",
+            route_is_of_format(RepositoryFormat::Npm, "/npm/npm-all/left-pad")
+        );
+        println!(
+            "F08 table: route_is_of_format(Npm, \"/cargo/cargo-proxy/reg\") -> {}",
+            route_is_of_format(RepositoryFormat::Npm, "/cargo/cargo-proxy/reg")
+        );
+        println!(
+            "F08 table: route_is_of_format(Maven2, \"/repository/mvn-release/com/hodei/uat/lib\") -> {}",
+            route_is_of_format(
+                RepositoryFormat::Maven2,
+                "/repository/mvn-release/com/hodei/uat/lib"
+            )
+        );
+        assert!(client_version_is_compatible("npm", "npm 10.8.1"));
+        assert!(client_version_is_compatible("mvn", "Apache Maven 3.9.9"));
+        assert!(client_version_is_compatible("hf", "huggingface 0.24.6"));
+        assert!(!client_version_is_compatible("npm", "npm unknown"));
+        assert!(!client_version_is_compatible("npm", "npm"));
+        assert!(!client_version_is_compatible("mvn", "maven"));
+        assert!(!client_version_is_compatible("npm", "pnpm 9.1.0"));
+
+        // And the route vocabulary is the one the wire mounts: per
+        // format, with the shared surfaces the router actually mounts.
+        assert!(route_is_of_format(
+            RepositoryFormat::Npm,
+            "/npm/npm-all/left-pad"
+        ));
+        assert!(route_is_of_format(
+            RepositoryFormat::Maven2,
+            "/repository/mvn-release/com/hodei/uat/lib"
+        ));
+        assert!(route_is_of_format(
+            RepositoryFormat::Raw,
+            "/repository/releases/file.bin"
+        ));
+        assert!(route_is_of_format(
+            RepositoryFormat::Oci,
+            "/v2/hodei/api/manifests/1.0"
+        ));
+        assert!(route_is_of_format(
+            RepositoryFormat::Rpm,
+            "/yum/rpm-repo/repodata/repomd.xml"
+        ));
+        assert!(!route_is_of_format(
+            RepositoryFormat::Cargo,
+            "/npm/npm-all/left-pad"
+        ));
+        assert!(!route_is_of_format(RepositoryFormat::Npm, ""));
+        assert!(!route_is_of_format(
+            RepositoryFormat::Npm,
+            "/cargo/cargo-proxy/reg"
+        ));
     }
 }

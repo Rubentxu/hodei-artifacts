@@ -96,29 +96,58 @@ quede acreditada — ese veredicto sigue siendo de `verify_cell`. Es la
 lectura que permite a una revisión no re-ejecutar una garantía cuyo recibo
 sigue en pie para una revisión equivalente.
 
-**Límite de lo que el verificador valida (declarado, no prometido):** la
-`route` se exige **presente**, no «compatible» — el registro no lleva un
-vocabulario de rutas esperadas por caso, y validarlo exigiría una segunda
-tabla de verdades que derivaría. Las rutas no las inventa nadie: las
-escribe la suite real que corrió el caso, con la ruta que de verdad
-ejerció contra el despliegue de su build. Un recibo forjado con una ruta
-mentirosa exigiría acceso de build y el commit exacto del despliegue; con
-ese acceso, lo firmado del bundle es la última línea de defensa, no el
-verificador. En la misma frase, la versión del cliente la graba la suite
-desde una sonda del binario que corrió (`npm --version`); si la sonda
-falla, el recibo dice `npm unknown` en vez de callarse — el cliente es
-honesto, la versión no siempre.
+**Límite de lo que el verificador valida (declarado, no prometido):** desde
+HSP-396 (F08), la `client_version` de un caso nativo debe nombrar al cliente
+declarado **y** decir qué versión corrió — una palabra además del nombre del
+cliente con un dígito en ella (`npm 10.8.1` vale; `pnpm 9.1.0` es otro
+cliente; `npm unknown` nombra la herramienta y ninguna versión, y no
+acredita nada). Y la `route` debe ser una ruta **del formato del caso**: el
+wire monta el protocolo de cada formato en su propio prefijo (`/npm/...`,
+`/cargo/...`, `/repository/...` para `raw` y `maven2`, `/v2/` para `oci`), y
+ese vocabulario vive en `route_prefix_of` (`hodei-catalog`), atado al router
+del servicio por una prueba de contrato que rechaza una deriva en silencio.
+No hay —y no hace falta— una segunda tabla de rutas esperadas **por caso**:
+las rutas no las inventa nadie, las escribe la suite real que corrió el caso,
+con la ruta que de verdad ejerció contra el despliegue de su build; el
+verificador solo exige que esa ruta viva en el espacio del formato examinado.
+Un recibo forjado con una ruta mentirosa sigue exigiendo acceso de build y el
+commit exacto del despliegue; con ese acceso, lo firmado del bundle es la
+última línea de defensa, no el verificador. La versión del cliente la graba
+la suite desde una sonda del binario que corrió (`npm --version`); si la
+sonda falla, el recibo sigue diciendo `npm unknown` en vez de callarse — el
+cliente es honesto — pero ese recibo ya no acredita evidencia nativa: queda
+como lo que es, soporte declarado.
 
 Los recibos de ejecución reales no se inventan: los produce la suite de
 cliente real (`tests/hsp111_npm_cli.rs` escribe un `ObservationReport` por
 caso en `target/uat/hsp111-npm-receipts/`, con la versión del `npm` que de
-verdad corrió y la ruta que ejerció) y el empaquetado de la imagen los
-distribuye como sidecars (`conformance-receipts/*.json`) hasheados y firmados
-con el resto del bundle. La imagen publica además su revisión completa como
-label OCI `org.opencontainers.image.revision` y como valor por defecto de
-`HODEI_DEPLOYMENT_COMMIT` (misma origen, un solo `ARG`). Un recibo de otro
-build viaja con su propio commit y no verifica nada para un despliegue de
-otro build, por construcción.
+verdad corrió y la ruta que ejerció) y el empaquetado de la imagen los funde
+en **un solo informe en la raíz del bundle**
+(`hodei-artifacts-api-<versión>-<arquitectura>.conformance.json`), hasheado
+y firmado con el resto del bundle. La raíz no es un capricho: el verificador
+rechaza cualquier ruta de `SHA256SUMS` que lleve `/`, de modo que unos
+sidecars en un subdirectorio no sobrevivirían a su propio verificador (hueco
+F07 de la reauditoría del 06-12; el informe único es la propuesta preferente
+del auditor y la guarda de rutas queda intacta). El manifiesto firmado de la
+release nombra el informe junto a los digests del artefacto (sha256 del
+tarball y del archive OCI, digest de la imagen) y declara cuántas
+observaciones lleva: ese nombre firmado **es** el vínculo entre lo que corrió
+y lo que se distribuye (hueco F09, el mínimo verificable de la cadena), y
+`verify-release.sh` lo comprueba: toda observación del informe debe
+pertenecer al build que el manifiesto declara, un informe de otro build no es
+la evidencia de este artefacto, un caso observado dos veces no verifica nada
+y un manifiesto que cuente observaciones que el informe no lleva se rechaza.
+El informe lleva solo las observaciones de **este** build: un recibo de otro
+commit se queda fuera y el log del empaquetado lo dice. Si el árbol no grabó
+recibos de este build, el manifiesto lo declara (`"report": null`) y la
+verificación lo imprime como `NOT_RUN`: una release sin informe es una
+release explícitamente no verificada, nunca una rota. Lo que queda **fuera**
+de esta cadena se declara, no se finge: el consumo acreditado desde el
+despliegue real —que lo que corre en el clúster es exactamente este digest—
+pertenece al evolutivo Distribution & Deployment. La imagen publica además
+su revisión completa como label OCI `org.opencontainers.image.revision` y
+como valor por defecto de `HODEI_DEPLOYMENT_COMMIT` (misma origen, un solo
+`ARG`).
 
 ---
 

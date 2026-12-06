@@ -19,10 +19,12 @@
 #   release-signing-key.asc
 #   SHA256SUMS
 #   SHA256SUMS.asc
-#   conformance-receipts/*.json   (only when the tree recorded receipts:
-#     ObservationReport sidecars naming the build, the client version and
-#     the route of the conformance runs this tree executed; their absence
-#     is an explicitly not-verified report, never a build failure)
+#   hodei-artifacts-api-<version>-<arch>.conformance.json
+#                                 (only when the tree recorded receipts of
+#     THIS build: the ObservationReport of the conformance runs this tree
+#     executed, one document at the root of the bundle, linked from the
+#     signed manifest; the absence is an explicitly not-verified report,
+#     never a build failure)
 #
 # Cross-architecture (HSP-287): `HODEI_OCI_ARCH=aarch64` builds the arm64
 # binary with cargo-zigbuild, the arm64 tarball and the `linux/arm64` image
@@ -327,6 +329,127 @@ with open(sys.argv[1], "w", encoding="utf-8") as f:
 PY
 PROVENANCE_SHA256="$(sha256sum "$PROVENANCE_FILE" | cut -d' ' -f1)"
 
+# The conformance receipts the tree recorded, when it recorded any: each
+# receipt is an ObservationReport naming the build it ran on, the client
+# version that ran it and the route it exercised. They travel with the
+# release as ONE report at the root of the bundle, hashed and signed like
+# everything else, so a published build can carry the report of its own
+# execution. The root is not a whim: the verifier refuses any SHA256SUMS
+# path that carries a `/`, so sidecar files in a subdirectory could never
+# survive their own verifier (HSP-396 F07). The report carries only the
+# observations of THIS build: a receipt stamped with another commit stays
+# out of the report, and the build log says so. No receipts of this build
+# is NOT an error and NOT a silent lie: the manifest records the absence
+# explicitly (`"report": null`), the verifier says the release ships
+# without a report, and the absence is never turned into a blocker. Two
+# receipts that observe the same case contradict each other: the merge
+# refuses, and a contradictory report packages nothing.
+RECEIPTS_SOURCE="$TARGET_DIR/uat/hsp111-npm-receipts"
+CONFORMANCE_REPORT_NAME="${PREFIX}.conformance.json"
+CONFORMANCE_REPORT_FILE="$OUT_DIR/$CONFORMANCE_REPORT_NAME"
+rm -f "$CONFORMANCE_REPORT_FILE"
+CONFORMANCE_REPORT_SHA256=""
+CONFORMANCE_REPORT_COUNT=0
+if compgen -G "$RECEIPTS_SOURCE/*.json" > /dev/null; then
+  echo "==> merging the conformance receipts of this build into $CONFORMANCE_REPORT_NAME"
+  MERGE_STATUS=0
+  python3 -I - "$CONFORMANCE_REPORT_FILE" "$COMMIT" "$RECEIPTS_SOURCE"/*.json <<'PY' || MERGE_STATUS=$?
+import json
+import sys
+
+out_path, release_commit, *receipt_paths = sys.argv[1:]
+observations = []
+seen = set()
+for path in sorted(receipt_paths):
+    with open(path, encoding="utf-8") as handle:
+        try:
+            report = json.load(handle)
+        except json.JSONDecodeError as error:
+            print(f"error: receipt {path} does not parse: {error}", file=sys.stderr)
+            raise SystemExit(1)
+    commit = report.get("commit")
+    if not isinstance(commit, str) or not commit.strip():
+        print(
+            f"error: receipt {path} carries no build commit: it says nothing "
+            "about whose run it is",
+            file=sys.stderr,
+        )
+        raise SystemExit(1)
+    if commit != release_commit:
+        print(f"receipt excluded (other build): {path} claims build {commit}")
+        continue
+    for observation in report.get("observations", []):
+        suite = observation.get("suite")
+        case = observation.get("case")
+        outcome = observation.get("outcome")
+        if not suite or not case or outcome not in ("pass", "fail", "not_run"):
+            print(
+                f"error: receipt {path} carries an observation the grammar "
+                f"cannot read: {observation}",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        reference = f"{suite}::{case}"
+        # The rule is per OBSERVATION, not per envelope: a receipt whose
+        # envelope names this build can still carry an observation of
+        # another build (a stale or tampered receipt in a directory that
+        # is not cleaned between builds), and the verifier refuses any
+        # observation whose commit is not the release commit. Filtering
+        # the envelope alone would package a bundle its own verifier
+        # kills, so the same rule is applied here, observation by
+        # observation (P2 of the goldfish review of HSP-396).
+        observation_commit = observation.get("commit")
+        if observation_commit != release_commit:
+            print(
+                f"observation excluded (other build): `{reference}` of "
+                f"{path} claims build {observation_commit}"
+            )
+            continue
+        if reference in seen:
+            print(
+                f"error: two receipts observe `{reference}`: one case, one "
+                "run; a contradictory report packages nothing",
+                file=sys.stderr,
+            )
+            raise SystemExit(1)
+        seen.add(reference)
+        observations.append(observation)
+
+if not observations:
+    raise SystemExit(3)
+
+with open(out_path, "w", encoding="utf-8") as handle:
+    json.dump(
+        {"commit": release_commit, "observations": observations},
+        handle,
+        indent=2,
+        sort_keys=True,
+    )
+    handle.write("\n")
+PY
+  if [ "$MERGE_STATUS" -eq 0 ]; then
+    CONFORMANCE_REPORT_SHA256="$(sha256sum "$CONFORMANCE_REPORT_FILE" | cut -d' ' -f1)"
+    CONFORMANCE_REPORT_COUNT="$(python3 -I -c 'import json,sys; print(len(json.load(open(sys.argv[1]))["observations"]))' "$CONFORMANCE_REPORT_FILE")"
+    echo "conformance report: $CONFORMANCE_REPORT_FILE ($CONFORMANCE_REPORT_COUNT observation(s) of build ${COMMIT:0:12})"
+  elif [ "$MERGE_STATUS" -eq 3 ]; then
+    echo "==> every receipt belongs to another build: the release ships without a report, and says so"
+  else
+    exit 1
+  fi
+else
+  echo "==> no conformance receipts recorded in this tree: the release ships without a report, and says so"
+fi
+
+if [ -n "$CONFORMANCE_REPORT_SHA256" ]; then
+  CONFORMANCE_MANIFEST_JSON="\"report\": {
+    \"filename\": \"${CONFORMANCE_REPORT_NAME}\",
+    \"sha256\": \"${CONFORMANCE_REPORT_SHA256}\"
+  },
+  \"observations\": ${CONFORMANCE_REPORT_COUNT}"
+else
+  CONFORMANCE_MANIFEST_JSON="\"report\": null"
+fi
+
 # --- OpenPGP Signing (zero static CI secrets) -------------------------------
 EPHEMERAL_GPG_DIR=""
 cleanup_gpg() {
@@ -418,6 +541,9 @@ cat > "$MANIFEST_FILE" <<EOF
     "filename": "${PROVENANCE_NAME}",
     "sha256": "${PROVENANCE_SHA256}"
   },
+  "conformance": {
+    ${CONFORMANCE_MANIFEST_JSON}
+  },
   "signing": {
     "mechanism": "openpgp-detached",
     "key_mode": "${SIGNING_KEY_MODE}",
@@ -449,28 +575,11 @@ EOF
     > SHA256SUMS
 )
 
-# The conformance receipts the tree recorded, when it recorded any: each
-# receipt is an ObservationReport naming the build it ran on, the client
-# version that ran it and the route it exercised. They travel with the
-# release as sidecars, hashed and signed like everything else in the
-# bundle, so a published build can carry the report of its own execution.
-# No receipts is NOT an error and NOT a silent lie: a deployment without a
-# report is explicitly not verified, and it says so on the wire — the
-# absence of a report is never turned into a universal blocker here. A
-# stale receipt of another build travels with its own commit and verifies
-# nothing for a deployment of another build, by construction.
-RECEIPTS_SOURCE="$TARGET_DIR/uat/hsp111-npm-receipts"
-if compgen -G "$RECEIPTS_SOURCE/*.json" > /dev/null; then
-  echo "==> packaging conformance receipts"
-  mkdir -p "$OUT_DIR/conformance-receipts"
-  cp "$RECEIPTS_SOURCE"/*.json "$OUT_DIR/conformance-receipts/"
+if [ -n "$CONFORMANCE_REPORT_SHA256" ]; then
   (
     cd "$OUT_DIR"
-    sha256sum conformance-receipts/*.json >> SHA256SUMS
+    sha256sum "$CONFORMANCE_REPORT_NAME" >> SHA256SUMS
   )
-  echo "conformance-receipts: $OUT_DIR/conformance-receipts"
-else
-  echo "==> no conformance receipts recorded in this tree: the release ships without a report, and says so"
 fi
 
 echo "==> signing SHA256SUMS and $MANIFEST_NAME with OpenPGP ($SIGNING_KEY_MODE)"
@@ -485,6 +594,11 @@ echo "sbom-oci-cdx:   $OCI_CDX_FILE"
 echo "sbom-cargo:     $CARGO_SPDX_FILE"
 echo "license-matrix: $LICENSE_MATRIX_FILE"
 echo "provenance:     $PROVENANCE_FILE"
+if [ -n "$CONFORMANCE_REPORT_SHA256" ]; then
+  echo "conformance:    $CONFORMANCE_REPORT_FILE"
+else
+  echo "conformance:    (no report of this build recorded: the release ships explicitly not verified)"
+fi
 echo "manifest:       $MANIFEST_FILE"
 echo "checksums:      $OUT_DIR/SHA256SUMS"
 echo "signatures:     $OUT_DIR/SHA256SUMS.asc, ${MANIFEST_FILE}.asc"

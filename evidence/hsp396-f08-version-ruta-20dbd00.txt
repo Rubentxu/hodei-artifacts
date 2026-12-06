@@ -1,0 +1,68 @@
+# HSP-396 F08: el verificador exigia version real del cliente y ruta del caso (ROJO y VERDE)
+#
+# arboles ejecutados:
+#   ROJO : 305dd6656fb8a0497c35d9ba4e773a202c9f4b27 (el codigo de conformance.rs de este
+#          arbol corre identico en 863efda, commit que solo toca scripts y docs; la
+#          corrida ROJO se ejecuto con el arbol de trabajo en 863efda SIN los cambios
+#          de F08, mediante un test desechable NO commiteado que se borro despues de
+#          capturar la salida)
+#   VERDE: 20dbd00 (fix(hsp396): el verificador exige version real del cliente y ruta
+#          del caso en los recibos nativos)
+# fecha real de las corridas: 2026-12-06 (tarde, CET)
+# rama: feat/hsp-396-fix04-release-evidence-chain
+#
+# Lo que esta evidencia certifica y lo que no. Certifica, con salida literal, que el
+# verificador del arbol base ACEPTABA como evidencia nativa un recibo `npm unknown`
+# (version ilegible) y una ruta de OTRO formato (`/cargo/...` sobre un caso npm) - el
+# hueco F08 de la reauditoria; y que el mismo verificador tras el fix (20dbd00)
+# RECHAZA ambos y mantiene los pases honestos. No certifica nada sobre F07/F09 (sus
+# evidencias viven en sus propios ficheros por SHA).
+#
+# comandos:
+#   ROJO : CARGO_TARGET_DIR=$PWD/target cargo test --test hsp396_f08_red_repro -- --nocapture
+#          (fichero tests/hsp396_f08_red_repro.rs, desechable, borrado tras la captura;
+#          contra el conformance.rs SIN el fix)
+#   VERDE: CARGO_TARGET_DIR=$PWD/target cargo test -p hodei-catalog --lib \
+#            an_unknown_version_or_a_foreign_route_is_not_the_evidence_of_the_case -- --nocapture
+#
+# salida literal del ROJO (el verificador de 305dd66 aceptando lo que no prueba nada):
+#
+#     F08 RED (1/2): `npm unknown` with the case's own route -> "verified"
+#     F08 RED (2/2): foreign route `/cargo/cargo-proxy/reg` on an npm case -> "verified"
+#     test the_base_verifier_accepts_an_unknown_version_and_a_foreign_route ... ok
+#
+# salida literal del VERDE (mismo verificador con el fix de 20dbd00):
+#
+#     F08 VERDE (1/2): `npm unknown` + the case's own route -> unverified (`hsp111_npm_cli::npm_publishes_installs_tags_deprecates_and_cannot_unpublish` passed on build b1, but the run recorded `npm unknown` for the client `npm`: a client whose version could not be read is declared support, not observed client evidence)
+#     F08 VERDE (2/2): foreign route `/cargo/cargo-proxy/reg` on an npm case -> unverified (`hsp111_npm_cli::npm_publishes_installs_tags_deprecates_and_cannot_unpublish` passed on build b1, but the run recorded the route `/cargo/cargo-proxy/reg`, which is not a route of `npm`: the wire mounts that format at `/npm/`..., and a route of another format is the receipt of a run that went somewhere else — declared support, not observed client evidence)
+#     F08 table: client_version_is_compatible("npm", "npm 10.8.1") -> true
+#     F08 table: client_version_is_compatible("mvn", "Apache Maven 3.9.9") -> true
+#     F08 table: client_version_is_compatible("npm", "npm unknown") -> false
+#     F08 table: client_version_is_compatible("npm", "npm") -> false
+#     F08 table: client_version_is_compatible("npm", "pnpm 9.1.0") -> false
+#     F08 table: route_is_of_format(Npm, "/npm/npm-all/left-pad") -> true
+#     F08 table: route_is_of_format(Npm, "/cargo/cargo-proxy/reg") -> false
+#     F08 table: route_is_of_format(Maven2, "/repository/mvn-release/com/hodei/uat/lib") -> true
+#     test conformance::tests::an_unknown_version_or_a_foreign_route_is_not_the_evidence_of_the_case ... ok
+#
+# Tabla comando -> resultado (casos negativos reales, AC#2):
+#   verify_observation(recibo npm unknown + ruta propia del caso)  -> unverified (version ilegible)
+#   verify_observation(recibo npm 10.8.1 + ruta /cargo/...)        -> unverified (ruta de otro formato)
+#   client_version_is_compatible("npm", "npm unknown")             -> false
+#   client_version_is_compatible("npm", "pnpm 9.1.0")              -> false
+#   route_is_of_format(Npm, "/cargo/cargo-proxy/reg")              -> false
+#
+# Diseno de la guarda contra la deriva: el vocabulario de prefijos vive en UNA funcion
+# (route_prefix_of, hodei-catalog), refleja los montajes reales de src/router.rs
+# (/repository/ compartido por raw y maven2, /v2/ para oci, /npm/, /pypi/, /cargo/,
+# /apt/, /yum/, /terraform/, /conan/, /galaxy/, /go/, /hf/, /apm/, /nuget/, /helm/), y
+# la prueba de contrato the_receipt_route_vocabulary_is_the_vocabulary_the_router_mounts
+# (tests/architecture_fitness.rs) rechaza en ambas direcciones un router que deje de
+# montar un prefijo declarado o un montaje sin prefijo declarado. No hay segunda tabla
+# de rutas esperadas POR CASO: las rutas las escribe la suite real; el verificador solo
+# exige que vivan en el espacio del formato.
+#
+# Lo que NO se afirma: que las rutas registradas por FUTUROS productores (maven, cargo,
+# ...) vayan a llevar el prefijo correcto - la regla los obligara a escribir la ruta
+# real del caso, y la suite de npm ya lo hace; ni que la guarda de hsp385 cubra rutas
+# de casos que el fixture del mock no muestra (solo cubre lo que el mock declara).
