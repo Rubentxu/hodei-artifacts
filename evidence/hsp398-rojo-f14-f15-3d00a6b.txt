@@ -1,0 +1,131 @@
+HSP-398 - [FIX-06] Recibos de ejecucion reutilizables y omisiones nunca son pases
+================================================================================
+
+ROJO determinista de los dos huecos del detector (F14) y de la re-corrida que
+hoy re-ejecuta garantias ya acreditadas (F15). Fecha: 2026-12-06 (noche).
+Trabajador: worker HSP-398 (un solo agente, sin subagentes).
+
+ATENCION: este commit NO es la entrega. Es la evidencia de los huecos sobre la
+base, capturada antes de tocar nada del mecanismo. La entrega llega con los
+commits de fix posteriores de esta misma rama.
+
+Base verificada: HEAD = 3d00a6b (merge de #333; el arbol del worktree
+hodei-artifacts-wt-hsp398 estaba limpio sobre ese commit al empezar). Reglas
+intactas: sin push, sin PR, sin merge, sin escribir en el backlog.
+
+Premisa verificada sobre el script en 3d00a6b
+---------------------------------------------
+Leido el script entero antes de tocar nada; los dos huecos del detector estaban
+tal cual los describe el brief y la reauditoria:
+
+  - F14, hueco A: `detect_skip_only_log` (scripts/test-affected.sh:708,
+    predicado en :730) solo declara NOT_RUN con
+    `passed == 0 && failed == 0 && (ignored > 0 || skips > 0)`.
+    Con "1 passed + 1 ignored" el predicado NO dispara y el gate queda PASS
+    con una garantia nunca ejecutada.
+  - F14, hueco B: "0 ejecutadas sin omission explicita"
+    (0 passed, 0 failed, 0 ignored, sin marcadores NOT_RUN:/SKIP:) tambien
+    deja el predicado sin disparar: PASS vacio.
+  - F15: no hay recibos de ejecucion: toda re-corrida re-ejecuta las garantias
+    de test aunque sus entradas no hayan cambiado (lo declaro HSP-392 y sigue
+    abierto en 3d00a6b).
+
+Como se reproducen (fixture real, cargo real)
+---------------------------------------------
+Fixture desechable en /tmp/hsp398-rojo: workspace con dos paquetes minimos.
+
+  pkga: 1 test que corre (guarantee_executed) + 1 test #[ignore = "..."]
+        (guarantee_omitted)  -> "1 passed; 1 ignored"  (hueco A)
+  pkgb: lib sin tests + tests/empty.rs SIN ningun #[test]
+        -> "running 0 tests; 0 passed; 0 failed; 0 ignored" (hueco B)
+
+Los scripts reales del repo (test-affected.sh y test-affected.py) se copian
+dentro del fixture y se commitean en su arbol base, para que la corrida vea
+SOLO los cambios de pkga/pkgb como diff. El cambio que selecciona los gates es
+una modificacion SIN COMMITTEAR de pkga/src/lib.rs y pkgb/src/lib.rs (los dos
+runs de abajo ven EXACTAMENTE el mismo cambio: es la re-corrida del mismo
+arbol que mide el ahorro estructural de F15).
+
+Comando de ambas corridas (desde el raiz del fixture):
+
+  CARGO_TARGET_DIR=$PWD/target bash scripts/test-affected.sh main \
+      --no-clippy --no-bounded
+
+ROJO F14 hueco A ("1 pass + 1 omitida" se acredita PASS)
+--------------------------------------------------------
+Corrida 1, salida literal (recortada a los gates):
+
+  -- test:pkga [parallel_isolated] --
+    porque el codigo de pkga cambio (pkga/src/lib.rs): sus pruebas pueden cambiar de resultado
+    cargo test -p pkga
+    test:pkga                    PASS     97 ms
+  -- test:pkgb [parallel_isolated] --
+    porque el codigo de pkgb cambio (pkgb/src/lib.rs): sus pruebas pueden cambiar de resultado
+    cargo test -p pkgb
+    test:pkgb                    PASS     96 ms
+  -- informe --
+    resultado: PASS
+    gates: 2 (2 pass, 0 fail, 0 not_run)
+
+El log del gate deja visto que una garantia NUNCA se ejecuto
+(target/test-affected/run.2726870/logs/test_pkga.log):
+
+    running 2 tests
+    test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+El informe acredita PASS con exit 0: una garantia omitida bajo un abrigo verde.
+El plan de hoy no declara ninguna omission como opcional: no hay mecanismo para
+declararla, ni distincion entre garantia obligatoria y opcional.
+
+ROJO F14 hueco B ("0 ejecutadas sin omission explicita" se acredita PASS)
+-------------------------------------------------------------------------
+Misma corrida 1, log de test:pkgb
+(target/test-affected/run.2726870/logs/test_pkgb.log):
+
+    running 0 tests
+    test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+El gate no ejecuto NINGUNA garantia, no hay marcador de omission declarada, y
+el informe lo acredita PASS (ver bloque anterior: 2 pass, resultado PASS,
+exit 0).
+
+ROJO F15 (la re-corrida re-ejecuta garantias ya acreditadas)
+------------------------------------------------------------
+Corrida 2, MISMO arbol, MISMO cambio sin committear, segundos despues, sin
+tocar nada entre corridas. Salida literal:
+
+    test:pkga                    PASS     94 ms
+    test:pkgb                    PASS     97 ms
+    -- informe --
+    resultado: PASS
+    gates: 2 (2 pass, 0 fail, 0 not_run)
+
+Re-ejecucion probada por dos vias. Los logs de la corrida 2 vuelven a contener
+la ejecucion real (target/test-affected/run.2735528/logs/test_pkga.log):
+
+    running 2 tests
+    test result: ok. 1 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+Y las fases medidas de la corrida 2 (run.2735528/phases.tsv) vuelven a tener
+fases de ejecucion con duracion y recursos:
+
+    compile_plan:default-profile	compile	PASS	66	20	30	20304
+    test:pkga	execution	PASS	94	30	40	56120
+    test:pkgb	execution	PASS	97	40	40	55460
+
+No hay ningun recibo: la segunda corrida no puede saber que la primera ya
+acredito esas garantias con las mismas entradas, y vuelve a pagar la ejecucion
+(hueco medido y declarado por HSP-392: en el arbol real ~28 s estables de
+ejecucion en cada re-corrida).
+
+Lo que este ROJO NO afirma
+--------------------------
+- No afirma que el fix este hecho: es la fotografia del hueco en 3d00a6b.
+- No mide el ahorro estructural del fix (esa medicion, con frio y caliente
+  separados, llega con la evidencia VERDE de la entrega).
+- La corrida usa --no-clippy para dejar el radio en los gates de test: los
+  huecos del detector y la re-ejecucion son de los gates de test, y el plan
+  del fixture con clippy anade ruido de compilacion que no aporta al hueco.
+- El fixture es desechable (/tmp/hsp398-rojo); lo reproducible y permanente
+  son los tests de scripts/test_test_affected.py que la entrega anade sobre
+  estos mismos escenarios.
