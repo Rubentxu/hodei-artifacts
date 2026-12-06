@@ -1426,7 +1426,10 @@ def cmd_receipts_check(args):
         metadata = _load_metadata_cached(args, root)
         by_name = build_packages(metadata)
         by_name = {package.name: package for package in by_name}
-    except SystemExit:
+    except Exception:
+        # Any metadata failure leaves the inputs uncomputable: fail soft
+        # here (decisions "unavailable", the run re-executes) because the
+        # receipt store is evidence, never a gate.
         metadata_ok = False
 
     store_dir = os.path.abspath(args.store_dir)
@@ -1544,6 +1547,20 @@ def cmd_receipts_record(args):
             continue
         receipt_path = os.path.join(store_dir, f"{safe_receipt_name(gate_name)}.receipt.json")
         if status == "PASS":
+            # Fail closed, same rule as the check side: a cargo test gate
+            # whose compile group produced no artifact manifest this run
+            # has no provable artifact binding, so it never leaves a
+            # receipt (weakly-bound credit would launder freshness).
+            is_cargo_test = (gate.get("command") or "").startswith("cargo test")
+            if is_cargo_test and gate.get("compile_group"):
+                rows = manifest.get(gate["compile_group"], {}).get(gate.get("package") or "", [])
+                if not rows:
+                    print(
+                        f"recibo no registrado para {gate_name}: sin manifiesto de artefactos "
+                        "de su grupo de compilacion en esta corrida",
+                        file=sys.stderr,
+                    )
+                    continue
             receipt_id = compute_receipt_id(gate, root, by_name, manifest)
             log_path = "-"
             for prefix in ("log: ", "log original: "):
