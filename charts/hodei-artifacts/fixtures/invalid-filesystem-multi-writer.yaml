@@ -1,0 +1,18 @@
+# INVALID fixture: filesystem authority with more than one writer.
+# This render FAILS with: "provider filesystem with replicaCount=2 would run
+# 2 writers against one CAS directory".
+profile: graph
+replicaCount: 2
+storageBinding:
+  provider: filesystem
+  profile: nano
+  filesystem:
+    existingClaim: hodei-cas
+# No bucket either: the point of this fixture is the writer count, so the
+# second-authority check must not fire first.
+s3:
+  bucket: ""
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials

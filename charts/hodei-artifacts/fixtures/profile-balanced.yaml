@@ -1,0 +1,33 @@
+# StorageBinding fixture: profile BALANCED (HSP-404/LST-11).
+#
+# The managed Garage with declared redundancy 2. The StorageClass beneath
+# the Garage volumes is declared as replicating too, so the render carries
+# the double-replication WARNING (annotation hodei.io/double-replication-risk
+# and a NOTES warning): declared data, never a topology change.
+profile: graph
+replicaCount: 2
+storageBinding:
+  provider: garage
+  profile: balanced
+  contentFamily: ""
+  credentialMode: secretRef
+  capacity:
+    declared: 50G
+  retention:
+    days: 90
+  redundancy:
+    storeReplicas: 2
+    underlyingReplicated: true
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+s3:
+  tls: false
+  existingSecret: hodei-s3
+garage:
+  enabled: true
+  existingSecret: hodei-garage
+  replicas: 2
+  replicationFactor: 2
+  capacity: 50G

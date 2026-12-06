@@ -28,7 +28,13 @@ helm lint "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080
 
 base=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080)
 ext=$(helm template t "$chart" -f "$chart/values-graph.yaml")
-rg=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080 --set garage.enabled=true --set garage.existingSecret=hodei-s3 --set s3.existingSecret=hodei-s3)
+# HSP-404: the managed-Garage case declares its StorageBinding: one authority,
+# secretRef credentials, declared capacity and redundancy matching garage.
+rg=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080 \
+  --set storageBinding.provider=garage --set storageBinding.profile=balanced \
+  --set storageBinding.capacity.declared=50G --set storageBinding.credentialMode=secretRef \
+  --set garage.enabled=true --set garage.existingSecret=hodei-s3 --set s3.existingSecret=hodei-s3 \
+  --set s3.tls=false)
 std=$base
 
 q() { yq -r "$2" <<<"$1" | { grep -vE '^(---)?$' || true; }; }
@@ -68,7 +74,36 @@ check "removed profile rocksdb-garage fails" "$([ "$(yes helm template t "$chart
 check "invalid profile fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=bogus)" = no ] && echo ok || echo no)"
 check "no credentials Secret fails (the ACL password is never rendered)" "$([ "$(yes helm template t "$chart" --set graph.endpoint=a:1)" = no ] && echo ok || echo no)"
 check "no Alpha endpoint fails without the in-cluster Dgraph" "$([ "$(yes helm template t "$chart" "${creds[@]}")" = no ] && echo ok || echo no)"
-check "garage without Secret name fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set garage.enabled=true --set s3.existingSecret=x)" = no ] && echo ok || echo no)"
+check "garage without Secret name fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set storageBinding.provider=garage --set storageBinding.profile=balanced --set storageBinding.capacity.declared=50G --set storageBinding.credentialMode=secretRef --set garage.enabled=true)" = no ] && echo ok || echo no)"
+
+# --- StorageBinding: the one declarative content-storage contract (HSP-404) ---
+bindcm='select(.kind=="ConfigMap" and .metadata.name=="t-hodei-artifacts-storage-binding") | .data."binding.yaml"'
+check "binding: the projection ConfigMap is always rendered" "$([ -n "$(q "$base" "$bindcm")" ] && echo ok || echo no)"
+check "binding: no Secret kind anywhere in the projection render" "$([ -z "$(q "$base" 'select(.kind=="Secret") | .kind')" ] && echo ok || echo no)"
+check "binding: undeclared family stays absent from the environment" "$([ -z "$(envof "$base" HODEI_CONTENT__S3__PROFILE)" ] && echo ok || echo no)"
+check "binding: garage family rendered as HODEI_CONTENT__S3__PROFILE" "$([ "$(envval "$rg" HODEI_CONTENT__S3__PROFILE)" = garage ] && echo ok || echo no)"
+check "binding: in-cluster endpoint derived for the garage authority" "$([ "$(envval "$rg" HODEI_CONTENT__S3__ENDPOINT)" = t-hodei-artifacts-garage.default.svc:3900 ] && echo ok || echo no)"
+check "binding: projection declares provider, family and credential ref, names only" "$(grep -q 'provider: garage' <<<"$(q "$rg" "$bindcm")" && grep -q 'contentFamily: "garage"' <<<"$(q "$rg" "$bindcm")" && grep -q 'secretRef: "hodei-s3"' <<<"$(q "$rg" "$bindcm")" && echo ok || echo no)"
+balanced=$(helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml")
+check "binding: balanced with an underlying replicated class warns about double replication" "$([ "$(q "$balanced" 'select(.kind=="ConfigMap" and .metadata.name=="t-hodei-artifacts-storage-binding") | .metadata.annotations."hodei.io/double-replication-risk"')" = true ] && echo ok || echo no)"
+
+for f in "$chart"/fixtures/profile-{nano,lean,balanced,external}.yaml; do
+  n=$(basename "$f")
+  helm template t "$chart" -f "$f" >/dev/null 2>&1 && helm lint "$chart" -f "$f" >/dev/null 2>&1 && check "fixture $n renders and lints" ok || check "fixture $n renders and lints" no
+done
+nano=$(helm template t "$chart" -f "$chart/fixtures/profile-nano.yaml")
+check "fixture nano: one writer, filesystem backend, CAS path, PVC volume" "$([ "$(q "$nano" "$dep | .spec.replicas")" = 1 ] && [ "$(envval "$nano" HODEI_CONTENT__BACKEND)" = filesystem ] && [ "$(envval "$nano" HODEI_CONTENT__CAS_PATH)" = /var/lib/hodei/cas ] && [ -n "$(q "$nano" "$dep | .spec.template.spec.volumes[]? | select(.persistentVolumeClaim) | .name")" ] && [ -z "$(envof "$nano" HODEI_CONTENT__S3__BUCKET)" ] && echo ok || echo no)"
+extern=$(helm template t "$chart" -f "$chart/fixtures/profile-external.yaml")
+check "fixture external: declared family reaches the environment" "$([ "$(envval "$extern" HODEI_CONTENT__S3__PROFILE)" = aws ] && echo ok || echo no)"
+check "fixture external: custom CA mounted and announced as AWS_CA_BUNDLE" "$([ "$(envval "$extern" AWS_CA_BUNDLE)" = /etc/hodei/s3/ca.crt ] && [ -n "$(q "$extern" "$dep | .spec.template.spec.containers[0].volumeMounts[]? | select(.name==\"s3-ca\") | .mountPath")" ] && echo ok || echo no)"
+for f in "$chart"/fixtures/rojo-two-authorities.yaml "$chart"/fixtures/invalid-*.yaml; do
+  n=$(basename "$f")
+  if helm template t "$chart" -f "$f" >/dev/null 2>/tmp/hsp404-err; then
+    check "fixture $n fails" no
+  else
+    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|retention.days\|contentFamily\|s3.endpoint is required" /tmp/hsp404-err && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
+  fi
+done
 
 if command -v kubeconform >/dev/null 2>&1; then
   for m in "$base" "$rg" "$ext"; do

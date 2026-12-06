@@ -1,0 +1,34 @@
+# StorageBinding fixture: profile LEAN (HSP-404/LST-11).
+#
+# One managed Garage authority with replicationFactor 1: the declared
+# redundancy (storeReplicas) must equal garage.replicationFactor and the
+# declared capacity must equal garage.capacity. The endpoint stays empty:
+# the API talks to the in-cluster Garage service, over plain HTTP inside
+# the cluster network (s3.tls false). The family is derived (garage).
+profile: graph
+replicaCount: 2
+storageBinding:
+  provider: garage
+  profile: lean
+  contentFamily: ""
+  credentialMode: secretRef
+  capacity:
+    declared: 50G
+  retention:
+    days: 0
+  redundancy:
+    storeReplicas: 1
+    underlyingReplicated: false
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+s3:
+  tls: false
+  existingSecret: hodei-s3
+garage:
+  enabled: true
+  existingSecret: hodei-garage
+  replicas: 1
+  replicationFactor: 1
+  capacity: 50G

@@ -1,0 +1,11 @@
+# INVALID fixture: profile nano with provider s3External.
+# The profile and the authority must agree; this render FAILS with:
+# "storageBinding.profile \"nano\" requires storageBinding.provider \"filesystem\"".
+profile: graph
+storageBinding:
+  provider: s3External
+  profile: nano
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials

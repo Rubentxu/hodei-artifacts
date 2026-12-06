@@ -1,0 +1,12 @@
+# INVALID fixture: an S3-compatible family that needs an explicit endpoint,
+# declared without one. This render FAILS with: "s3.endpoint is required
+# when storageBinding.contentFamily is \"ceph\"".
+profile: graph
+storageBinding:
+  provider: s3External
+  profile: external
+  contentFamily: ceph
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials

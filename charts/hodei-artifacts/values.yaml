@@ -55,7 +55,67 @@ graph:
     existingSecret: ""
     passwordKey: password
 
-# S3 content backend.
+# StorageBinding (HSP-404 / LST-11): the one declarative contract of the
+# content storage. It declares WHICH single authority keeps the bytes and
+# under what declared capacity, retention and redundancy. The sections
+# below (`s3`, `garage`, `dgraph`) stay the single owners of the low-level
+# wiring; this section is validated fail-closed at render time and any
+# combination the contract cannot honour is rejected by `fail` in the
+# template. There is no silent local fallback.
+# The rendered projection lands in the `<release>-storage-binding`
+# ConfigMap: no secret values, references by name only (consumable by a
+# future installation doctor, DST2-14).
+storageBinding:
+  # The single content authority:
+  #   garage     the in-cluster Garage this chart installs
+  #   s3External an existing S3-compatible endpoint (or AWS itself)
+  #   filesystem an existing BYO PVC holding the CAS (single writer)
+  provider: s3External
+  # Installation I/O profile. It must agree with the provider:
+  #   nano     -> filesystem (exactly one writer: replicaCount 1)
+  #   lean     -> garage (replicationFactor 1)
+  #   balanced -> garage (any declared redundancy)
+  #   external -> s3External
+  profile: external
+  # Backend family of the endpoint, from the declared matrix of HSP-402
+  # (hodei_hub_s3::S3BackendProfile): aws, garage, rustfs, seaweedfs,
+  # ceph, localstack, unknown. Empty (or unknown) is the conservative
+  # path: nothing unaccredited is sent. Rendered as
+  # HODEI_CONTENT__S3__PROFILE when declared.
+  contentFamily: ""
+  # Where the S3 credentials come from:
+  #   secretRef         the existing Secret named by s3.existingSecret
+  #   workloadIdentity  the AWS SDK provider chain (IRSA / Pod Identity);
+  #                     nothing is rendered, s3.existingSecret must be empty
+  credentialMode: workloadIdentity
+  # Declared capacity of the binding, e.g. 100G (K/M/G/T suffix, as the
+  # Garage layout uses). Under provider garage it must match garage.capacity.
+  capacity:
+    declared: ""
+  # Declared retention in days. 0 declares no lifecycle policy.
+  retention:
+    days: 0
+  # Declared redundancy. Under provider garage storeReplicas must match
+  # garage.replicationFactor. underlyingReplicated declares whether the
+  # StorageClass beneath the in-cluster PVCs replicates data itself: with
+  # a Garage replicationFactor > 1 the render warns about double
+  # replication (it never changes the declared topology).
+  redundancy:
+    storeReplicas: 1
+    underlyingReplicated: false
+  # Capability names the deployment expects from the declared family
+  # (the HSP-402 matrix, e.g. conditionalDelete). Declared for the doctor;
+  # the product still honours its own matrix fail-closed.
+  capabilities:
+    expected: []
+  # Filesystem provider: the existing BYO PVC (RWO) that holds the CAS
+  # and the path where it is mounted. The chart does not create the claim.
+  filesystem:
+    existingClaim: ""
+    casPath: /var/lib/hodei/cas
+
+# S3 content backend (the low-level wiring of the s3External or garage
+# authority declared by storageBinding above).
 s3:
   bucket: hodei-content
   # Empty means: in-cluster Garage when garage.enabled, else the AWS default.
@@ -63,9 +123,14 @@ s3:
   region: ""
   tls: true
   # Existing Secret with the S3 credentials (keys below). Never inline.
+  # Required when storageBinding.credentialMode is secretRef; must stay
+  # empty under workloadIdentity.
   existingSecret: ""
   accessKeyIdKey: access-key-id
   secretAccessKeyKey: secret-access-key
+  # Existing ConfigMap with a CA bundle (key `ca.crt`) to trust for the
+  # S3 endpoint; mounted read-only and announced as AWS_CA_BUNDLE.
+  caConfigMap: ""
 
 # Existing Secret with optional runtime secrets. Each key is optional.
 secrets:

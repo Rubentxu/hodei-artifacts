@@ -1,0 +1,14 @@
+# INVALID fixture: a negative declared retention.
+# This render FAILS with: "storageBinding.retention.days must be an
+# integer >= 0".
+profile: graph
+storageBinding:
+  provider: s3External
+  profile: external
+  contentFamily: aws
+  retention:
+    days: -3
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials

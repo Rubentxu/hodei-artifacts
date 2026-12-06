@@ -1,0 +1,18 @@
+# INVALID fixture: declared capacity that does not match the managed store.
+# This render FAILS with: "storageBinding.capacity.declared (10G) must
+# match garage.capacity (50G)".
+profile: graph
+storageBinding:
+  provider: garage
+  profile: balanced
+  capacity:
+    declared: 10G
+  credentialMode: secretRef
+graph:
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+s3:
+  existingSecret: hodei-s3
+garage:
+  enabled: true
+  existingSecret: hodei-garage

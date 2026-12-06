@@ -1,0 +1,31 @@
+# StorageBinding fixture: profile NANO (HSP-404/LST-11).
+#
+# One filesystem authority on an existing BYO PVC with exactly one writer
+# (replicaCount 1). Renders: HODEI_CONTENT__BACKEND=filesystem, the CAS
+# path, a PVC volume, and NO S3 environment at all. There is no in-cluster
+# Garage and no bucket: any second authority would fail the render.
+profile: graph
+replicaCount: 1
+storageBinding:
+  provider: filesystem
+  profile: nano
+  contentFamily: ""
+  credentialMode: workloadIdentity
+  retention:
+    days: 30
+  redundancy:
+    storeReplicas: 1
+    underlyingReplicated: false
+  filesystem:
+    existingClaim: hodei-cas
+    casPath: /var/lib/hodei/cas
+# No bucket: under provider filesystem an s3.bucket would be a second
+# authority and the render fails.
+s3:
+  bucket: ""
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+garage:
+  enabled: false

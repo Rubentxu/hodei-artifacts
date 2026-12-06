@@ -1,4 +1,5 @@
 {{- $profile := include "hodei.profile" . -}}
+{{- $binding := include "hodei.storage.binding" . | fromJson -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +8,7 @@ metadata:
     {{- include "hodei.labels" . | nindent 4 }}
     app.kubernetes.io/component: api
     hodei.io/profile: {{ $profile }}
+    hodei.io/storage-provider: {{ $binding.provider }}
 spec:
   replicas: {{ include "hodei.replicas" . }}
   strategy:
@@ -22,6 +24,7 @@ spec:
       labels:
         {{- include "hodei.selectorLabels" . | nindent 8 }}
         hodei.io/profile: {{ $profile }}
+        hodei.io/storage-provider: {{ $binding.provider }}
       {{- with .Values.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
@@ -72,33 +75,53 @@ spec:
               value: {{ .Values.config.logging.level | quote }}
             - name: HODEI_LOGGING__FORMAT
               value: {{ .Values.config.logging.format | quote }}
-            {{- /* The bytes live in S3: there is no filesystem fallback. */}}
+            {{- /* The StorageBinding declares ONE authority: s3 (external or
+            in-cluster Garage) or the filesystem PVC. No silent fallback. */}}
+            {{- if eq $binding.backend "filesystem" }}
+            - name: HODEI_CONTENT__BACKEND
+              value: filesystem
+            - name: HODEI_CONTENT__CAS_PATH
+              value: {{ $binding.casPath | quote }}
+            {{- else }}
             - name: HODEI_CONTENT__BACKEND
               value: s3
             - name: HODEI_CONTENT__S3__BUCKET
-              value: {{ .Values.s3.bucket | quote }}
-            {{- with include "hodei.s3.endpoint" . }}
+              value: {{ $binding.bucket | quote }}
+            {{- with $binding.endpoint }}
             - name: HODEI_CONTENT__S3__ENDPOINT
               value: {{ . | quote }}
             {{- end }}
-            {{- with include "hodei.s3.region" . }}
+            {{- with $binding.region }}
             - name: HODEI_CONTENT__S3__REGION
               value: {{ . | quote }}
             {{- end }}
             - name: HODEI_CONTENT__S3__TLS
-              value: {{ .Values.s3.tls | quote }}
-            {{- if .Values.s3.existingSecret }}
-            # Credentials come from the AWS SDK provider chain.
+              value: {{ $binding.tls | quote }}
+            {{- with $binding.family }}
+            # The declared backend family (HSP-402); empty stays absent,
+            # which is the product's conservative path.
+            - name: HODEI_CONTENT__S3__PROFILE
+              value: {{ . | quote }}
+            {{- end }}
+            {{- if eq $binding.credentialMode "secretRef" }}
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.s3.existingSecret }}
+                  name: {{ $binding.secretName }}
                   key: {{ .Values.s3.accessKeyIdKey }}
             - name: AWS_SECRET_ACCESS_KEY
               valueFrom:
                 secretKeyRef:
-                  name: {{ .Values.s3.existingSecret }}
+                  name: {{ $binding.secretName }}
                   key: {{ .Values.s3.secretAccessKeyKey }}
+            {{- else }}
+            # workloadIdentity: the AWS SDK provider chain supplies the
+            # credentials (IRSA / Pod Identity); nothing is rendered.
+            {{- end }}
+            {{- with $binding.caConfigMap }}
+            - name: AWS_CA_BUNDLE
+              value: /etc/hodei/s3/ca.crt
+            {{- end }}
             {{- end }}
             {{- with .Values.config.publicBaseUrl }}
             - name: HODEI_PUBLIC_URL__PUBLIC_BASE_URL
@@ -163,12 +186,34 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+            {{- if eq $binding.backend "filesystem" }}
+            # The declared CAS: the single content authority, one writer.
+            - name: content
+              mountPath: {{ $binding.casPath }}
+            {{- end }}
+            {{- with $binding.caConfigMap }}
+            - name: s3-ca
+              mountPath: /etc/hodei/s3
+              readOnly: true
+            {{- end }}
             {{- with .Values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if eq $binding.backend "filesystem" }}
+        - name: content
+          persistentVolumeClaim:
+            claimName: {{ $binding.existingClaim }}
+        {{- end }}
+        {{- with $binding.caConfigMap }}
+        - name: s3-ca
+          configMap:
+            name: {{ . }}
+            items:
+              - {key: ca.crt, path: ca.crt}
+        {{- end }}
         {{- with .Values.extraVolumes }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
