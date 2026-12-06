@@ -618,7 +618,7 @@ class RealScriptTests(unittest.TestCase):
             bin_dir = _make_repo(root, cargo_script=FAKE_CARGO_OK)
             proc = _run_script(root, bin_dir)
             self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            report = json.loads(sorted((root / "target" / "test-affected").glob("run.*/report.json"))[0].read_text(encoding="utf-8"))
             phases = {p["phase"]: p for p in report["gates"][0]["phases"]}
             self.assertEqual(set(phases), {"compile", "link", "execution"})
             self.assertGreaterEqual(phases["link"]["duration_ms"], 150)
@@ -644,7 +644,7 @@ class RealScriptTests(unittest.TestCase):
             bin_dir = _make_repo(root, cargo_script='case "$1" in check) echo "error: boom"; exit 101 ;; esac\n')
             proc = _run_script(root, bin_dir)
             self.assertEqual(proc.returncode, 1)
-            report = json.loads((root / "target" / "test-affected" / "report.json").read_text(encoding="utf-8"))
+            report = json.loads(sorted((root / "target" / "test-affected").glob("run.*/report.json"))[0].read_text(encoding="utf-8"))
             statuses = {p["phase"]: p["status"] for p in report["gates"][0]["phases"]}
             self.assertEqual(statuses, {"compile": "FAIL", "link": "NOT_RUN", "execution": "NOT_RUN"})
 
