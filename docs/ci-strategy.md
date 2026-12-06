@@ -159,3 +159,62 @@ posteriores a `hsp217_galaxy_client` no corrieron en ninguna vuelta.
   que el registrador escribe comparten directorio y un `run_id` colisionable en teoría
   entre dos corridas del mismo commit en el mismo segundo: el historial es evidencia, no
   gate, y el veredicto nunca depende de él.
+
+### Garantías obligatorias y recibos de ejecución (HSP-398, 2026-12-06)
+
+> Corrección de la reauditoría externa (gaps F14+F15). Los huecos se demostraron primero
+> como ROJO deterministas con cargo real (`evidence/hsp398-rojo-f14-f15-3d00a6b.txt`) y
+> después se cerraron; el VERDE con la medición vive en
+> `evidence/hsp398-verde-recibos-401870d.txt`.
+
+- **El plan declara garantías obligatorias.** Todo gate que el plan selecciona porque
+  algo relevante cambió lleva `mandatory: true`: una garantía obligatoria **sin resultado
+  ejecutado** — nunca corrió, «solo omitidas», cancelada, u omisiones que el plan no
+  declaró — fuerza NOT_RUN del informe y salida 1. El detector dejó de mirar solo el
+  caso `passed == 0`: cuenta garantías ejecutadas y omisiones por nombre, así que
+  «1 passed + 1 omitida» y «0 ejecutadas sin omisión explícita» ya no acreditan PASS.
+- **Los skips legítimos son solo los opcionales declarados.** La declaración no la
+  inventa el corredor: la produce el toolchain de la propia garantía. Son válidas dos
+  rutas: el `#[ignore]` que el binario lista en `--ignored --list` (el `--list` estable
+  marca TODOS los tests `: test`, incluso los ignorados — por eso el listado de
+  ignorados es la declaración), y la valla doctest ```ignore reconocida por
+  (fichero, línea), que es exactamente como el log nombra al doctest. Toda otra omisión
+  — marcadores `NOT_RUN:`/`SKIP:` con salida 0, omisiones contadas que el parser no
+  puede nombrar, corridas vacías — queda NOT_RUN (fallo cerrado). Un gate que el plan
+  declare opcional (`mandatory: false`) puede quedarse en skip legítimo sin bloquear el
+  informe, y el informe lo marca `skip_legitimate`.
+- **Recibos de ejecución reutilizables (F15).** Un gate que ejecuta y pasa deja recibo
+  en `target/test-affected/receipts/` con copia del log y su SHA. La identidad del
+  recibo (`receipt_id`) es **solo sus entradas relevantes**: las fuentes que cubre (por
+  paquete: directorios de código, manifiesto y `build.rs`; `Cargo.lock` y toolchain para
+  gates cargo; el cierre de dependencias del workspace para clippy, conservador), el
+  comando, y el **SHA del artefacto compilado** — el paso de compilación corre con
+  `--message-format=json`, cuyos mensajes `compiler-artifact` (también para unidades
+  fresh) dan los ejecutables que el manifiesto hashea por corrida. La identidad del
+  corredor (agente, sesión, tarea, run, host) queda grabada como procedencia y **nunca**
+  invalida nada. Una re-corrida con las mismas entradas acredita por recibo — status
+  `RECEIPT` en results/phases, y PASS con `accreditation: "receipt"` en el informe,
+  trazable al recibo — sin re-ejecutar; un cambio de entrada relevante invalida solo lo
+  que cambió; un FAIL con idéntico `receipt_id` **borra** el recibo (entradas idénticas
+  con resultado distinto = garantía no estable, y un PASS viejo no puede lavarlo).
+- **Composición parcial + re-evaluación.** En una re-evaluación `--only-gates`, lo que
+  queda fuera de la selección se acredita con su recibo cuando **esta corrida** puede
+  probar su frescura (un gate cargo exige que su grupo de compilación haya pasado en
+  esta corrida; un gate sin grupo se liga a ficheros y no necesita build). Sin recibo
+  válido sigue NOT_RUN: una corrida parcial sin composición nunca es verde entera.
+- **Medición (frío y caliente por separado, forma de 2 crates hoja, 6 gates + 1
+  compile_plan):** frío (target-dir fresco, sin recibos) 181,05 s; caliente sin recibos
+  35,18 s; caliente con recibos **2,02 s** (huella de compilación + verificación de
+  entradas); caliente con UNA entrada invalidada 5,89 s (solo los 3 gates del paquete
+  editado re-pagan). El ahorro estructural pendiente de 392 (no re-ejecutar garantías
+  ya acreditadas) es el caliente contra caliente: −33,16 s (−94,3 %) en esta forma. En
+  frío no hay ahorro y el mecanismo no lo finge.
+- **Límites declarados de esta corrección**: la vía legacy (gate `cargo test` sin
+  cobertura de `compile_plan`) no deja recibo ni declara omisiones de binario — fallo
+  cerrado; los recibos son evidencia local sin firma (el precedente firmado es el
+  manifiesto de release de FIX-04) y viven por worktree en `target/` (no cruzan
+  worktrees ni sobreviven a un `cargo clean`: sin artefacto no hay frescura demostrable);
+  `check-omissions` ejecuta los binarios con `--list`/`--ignored --list` solo cuando el
+  log trae omisiones que declarar; dos `cargo clippy` sobre el mismo target-dir se
+  serializan de facto por el lock de cargo. Recibos firmados y granularidad por test
+  target quedan como propuesta, no como afirmación.
