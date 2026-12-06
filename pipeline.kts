@@ -220,6 +220,12 @@ pipeline {
                                     // (LST-08B): reparacion y migracion sobre stores con contador,
                                     // en proceso sobre contenido de varios MiB, sin contenedores.
                                     "--test hsp413_maintenance_bounded_transfer",
+                                    // HSP-417: el manifiesto autenticado de integridad por
+                                    // fragmentos para Range (LST-14), en proceso sobre el doble
+                                    // contable de la fuente; la amplificacion acotada de un Range
+                                    // pequeno es un numero y las corrupciones se rechazan antes
+                                    // de emitir bytes.
+                                    "--test hsp417_range_integrity_manifest",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",
