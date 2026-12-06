@@ -133,6 +133,12 @@ impl CapabilityState {
     }
 }
 
+impl fmt::Display for CapabilityState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
 /// The backend family an endpoint belongs to: the key that selects the
 /// declared matrix. The config names it as a string; a name outside
 /// the set is a configuration error, not a guess.
