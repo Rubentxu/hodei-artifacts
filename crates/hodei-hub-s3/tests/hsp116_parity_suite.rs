@@ -26,6 +26,19 @@ async fn the_in_memory_store_passes_the_suite_too() {
     the_suite(&hodei_hub::blob::InMemoryBlobStore::empty()).await;
 }
 
+/// HSP-401: the native read session, the same contract for the file
+/// backend and for the memory fixture.
+#[tokio::test]
+async fn the_file_store_opens_read_sessions_under_the_contract() {
+    let (_directory, store) = a_file_store();
+    common::the_read_session_suite(&store).await;
+}
+
+#[tokio::test]
+async fn the_in_memory_store_opens_read_sessions_under_the_contract() {
+    common::the_read_session_suite(&hodei_hub::blob::InMemoryBlobStore::empty()).await;
+}
+
 /// Restart: what one process wrote is served by the next, because the
 /// directory is the state.
 #[tokio::test]

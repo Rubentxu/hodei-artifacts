@@ -27,6 +27,15 @@ async fn the_s3_store_passes_the_suite() {
     assert!(session.the_staging_path().is_none());
 }
 
+/// HSP-401: the native read session over the object store, the same
+/// contract the file backend and the memory fixture answer.
+#[tokio::test]
+async fn the_s3_store_opens_read_sessions_under_the_contract() {
+    let bucket = common::localstack::a_unique_bucket("readsession");
+    let store = common::localstack::a_store(&bucket).await;
+    common::the_read_session_suite(&store).await;
+}
+
 #[tokio::test]
 async fn the_s3_store_survives_a_restart() {
     let bucket = common::localstack::a_unique_bucket("restart");
