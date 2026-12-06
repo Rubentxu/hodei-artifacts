@@ -6,11 +6,14 @@ use std::time::Duration;
 
 use aws_sdk_s3::Client;
 use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_s3::operation::get_object::GetObjectOutput;
 use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::{CompletedMultipartUpload, CompletedPart};
+use bytes::Bytes;
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use hodei_hub::blob::{
-    BlobError, BlobStore, BlobWriteSession, CommitExpectation, ReadPolicy, StagingCleanup,
+    BlobError, BlobReadSession, BlobStore, BlobWriteSession, CommitExpectation, ReadPolicy,
+    ReadRequest, ReadSessionInfo, StagingCleanup,
 };
 use hodei_hub::reclaim::{
     BlobReclaim, ConditionalBlob, ConditionalOutcome, Reclaimed, StoredBlob, VersionMarker,
@@ -851,6 +854,165 @@ impl BlobStore for S3BlobStore {
         Ok(bytes)
     }
 
+    /// The native read session of the object store: **one** continuous GET
+    /// of the whole object, or **one** Range GET for an interval, and the
+    /// transport's own body consumed in parts (HSP-401). No HEAD precedes
+    /// it: the verdicts are taken from the response headers of the same
+    /// GET, before the first byte is served. The only exception is the
+    /// empty interval, for which the GET is not necessary: one HEAD, the
+    /// only one the session may spend, settles existence and total.
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        match request.range {
+            None => {
+                // The whole content: the response's content-length is the
+                // total, and the expected length is settled against it
+                // before the first byte.
+                let got = self.get_the_object(digest, None, None).await?;
+                let total = got
+                    .content_length
+                    .map(|length| length.max(0) as u64)
+                    .ok_or_else(|| {
+                        Self::unavailable(
+                            "read the content",
+                            "the object store served no content-length",
+                        )
+                    })?;
+                if let Some(expected) = request.expected_length
+                    && expected != total
+                {
+                    return Err(BlobError::LengthMismatch {
+                        expected,
+                        found: total,
+                    });
+                }
+                Ok(Box::new(S3BlobReadSession {
+                    info: ReadSessionInfo {
+                        digest: digest.clone(),
+                        total_length: total,
+                        offset: 0,
+                        length: total,
+                    },
+                    stream: Some(got.body),
+                    read: 0,
+                    open: true,
+                }))
+            }
+            Some(the_range) if the_range.length == 0 => {
+                // An empty interval: the GET would be a protocol oddity for
+                // nothing. One HEAD settles existence, total and the offset
+                // bound, and the session is born exhausted.
+                let total = self
+                    .head(digest)
+                    .await?
+                    .ok_or_else(|| {
+                        Self::unavailable(
+                            "look up the content",
+                            "the object store served no content-length",
+                        )
+                    })?;
+                if let Some(expected) = request.expected_length
+                    && expected != total
+                {
+                    return Err(BlobError::LengthMismatch {
+                        expected,
+                        found: total,
+                    });
+                }
+                if the_range.offset > total {
+                    return Err(BlobError::LengthMismatch {
+                        expected: the_range.length,
+                        found: total.saturating_sub(the_range.offset),
+                    });
+                }
+                Ok(Box::new(S3BlobReadSession {
+                    info: ReadSessionInfo {
+                        digest: digest.clone(),
+                        total_length: total,
+                        offset: the_range.offset,
+                        length: 0,
+                    },
+                    stream: None,
+                    read: 0,
+                    open: true,
+                }))
+            }
+            Some(the_range) => {
+                let asked_end = the_range
+                    .offset
+                    .saturating_add(the_range.length.saturating_sub(1));
+                let asked = format!("bytes={}-{}", the_range.offset, asked_end);
+                let got = self
+                    .get_the_object(digest, Some(&asked), Some(the_range.length))
+                    .await?;
+                let (served_start, served_end, total) = got
+                    .content_range
+                    .as_deref()
+                    .and_then(the_content_range_of)
+                    .ok_or_else(|| {
+                        // A ranged read without a content-range is a response
+                        // that does not declare its range: it cannot be told
+                        // apart from the whole object, and it is not served.
+                        Self::unavailable(
+                            "read the range",
+                            format!(
+                                "the object store served no content-range for the asked {asked}"
+                            ),
+                        )
+                    })?;
+                if served_start != the_range.offset {
+                    return Err(Self::unavailable(
+                        "read the range",
+                        format!(
+                            "the object store served the range {served_start}-{served_end} for the asked {asked}"
+                        ),
+                    ));
+                }
+                // The range that goes past the end: the verdict
+                // `read_range` gives, the same numbers.
+                let available = total.saturating_sub(served_start);
+                if the_range.length > available {
+                    return Err(BlobError::LengthMismatch {
+                        expected: the_range.length,
+                        found: available,
+                    });
+                }
+                if served_end != asked_end {
+                    return Err(Self::unavailable(
+                        "read the range",
+                        format!(
+                            "the object store served the range {served_start}-{served_end} for the asked {asked}"
+                        ),
+                    ));
+                }
+                // The expected length is settled against the total the
+                // content-range declares, still before the first byte.
+                if let Some(expected) = request.expected_length
+                    && expected != total
+                {
+                    return Err(BlobError::LengthMismatch {
+                        expected,
+                        found: total,
+                    });
+                }
+                Ok(Box::new(S3BlobReadSession {
+                    info: ReadSessionInfo {
+                        digest: digest.clone(),
+                        total_length: total,
+                        offset: the_range.offset,
+                        length: the_range.length,
+                    },
+                    stream: Some(got.body),
+                    read: 0,
+                    open: true,
+                }))
+            }
+        }
+    }
+
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         self.get_with(digest, ReadPolicy::Verify).await.map(|_| ())
     }
@@ -1049,6 +1211,142 @@ impl S3BlobStore {
             .await
             .map_err(|error| Self::unavailable("stream the content", error))?;
         Ok(body.into_bytes().to_vec())
+    }
+
+    /// The one GET of a read session, whole or ranged. The body is NOT
+    /// collected: it goes to the session as the transport's own stream,
+    /// and the session consumes it in parts. A range the server cannot
+    /// satisfy at all (an offset past the end) comes back as the
+    /// unsatisfiable-range failure, with the length that was asked.
+    async fn get_the_object(
+        &self,
+        digest: &ContentDigest,
+        range: Option<&str>,
+        asked_length: Option<u64>,
+    ) -> Result<GetObjectOutput, BlobError> {
+        let mut request = self
+            .client
+            .get_object()
+            .bucket(&self.config.bucket)
+            .key(self.the_key_of(digest));
+        if let Some(range) = range {
+            request = request.range(range);
+        }
+        match request.send().await {
+            Ok(got) => Ok(got),
+            Err(error) if is_not_found(&error) => Err(BlobError::NotFound),
+            Err(error)
+                if ProvideErrorMetadata::code(&error) == Some("InvalidRange")
+                    || ProvideErrorMetadata::code(&error) == Some("InvalidArgument") =>
+            {
+                Err(BlobError::LengthMismatch {
+                    expected: asked_length.unwrap_or(0),
+                    found: 0,
+                })
+            }
+            Err(error) => Err(Self::unavailable("read the content", error)),
+        }
+    }
+}
+
+/// The range a response declares -- `bytes=start-end/total`, and the
+/// shape real S3 serves, `bytes start-end/total` -- as the three numbers.
+/// Anything else --the `*` forms, a shape the server invented-- does not
+/// parse, and what does not declare itself is not served.
+fn the_content_range_of(header: &str) -> Option<(u64, u64, u64)> {
+    let rest = header
+        .trim()
+        .strip_prefix("bytes")?
+        .trim_start_matches(['=', ' ']);
+    let (inclusive, total) = rest.split_once('/')?;
+    let (start, end) = inclusive.split_once('-')?;
+    let start = start.trim().parse().ok()?;
+    let end = end.trim().parse().ok()?;
+    let total = total.trim().parse().ok()?;
+    Some((start, end, total))
+}
+
+/// A native read in progress over the object store (HSP-401).
+///
+/// The session owns the body of the **one** GET its store spent at open:
+/// the transport's own stream, consumed part by part, so the process
+/// never holds the blob whole. Every verdict about lengths and ranges was
+/// taken from the response headers, before the first byte; what the
+/// session does afterwards is serve what it declared or fail closed.
+pub struct S3BlobReadSession {
+    info: ReadSessionInfo,
+    stream: Option<ByteStream>,
+    read: u64,
+    open: bool,
+}
+
+#[async_trait::async_trait]
+impl BlobReadSession for S3BlobReadSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        &self.info
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError> {
+        if !self.open {
+            return Err(BlobError::SessionClosed);
+        }
+        if self.read == self.info.length {
+            return Ok(None);
+        }
+        let stream = match self.stream.as_mut() {
+            Some(stream) => stream,
+            // An open session with bytes still owed and no body is a half
+            // state that must not exist: if it does, it is closed.
+            None => {
+                self.open = false;
+                return Err(BlobError::SessionClosed);
+            }
+        };
+        match stream.try_next().await {
+            Ok(Some(chunk)) => {
+                self.read = self.read.saturating_add(chunk.len() as u64);
+                if self.read > self.info.length {
+                    // The transport served more than the interval it
+                    // declared: a length lie. It is not served.
+                    let error = BlobError::LengthMismatch {
+                        expected: self.info.length,
+                        found: self.read,
+                    };
+                    self.open = false;
+                    return Err(error);
+                }
+                if self.read == self.info.length {
+                    // The interval is served whole: the body is released
+                    // and the session stays open, answering `None`.
+                    self.stream = None;
+                }
+                Ok(Some(chunk))
+            }
+            // The transport closed cleanly before the promised length: a
+            // short response is a length lie, and it is named as such.
+            Ok(None) => {
+                let error = BlobError::LengthMismatch {
+                    expected: self.info.length,
+                    found: self.read,
+                };
+                self.open = false;
+                Err(error)
+            }
+            Err(error) => {
+                self.open = false;
+                Err(S3BlobStore::unavailable("stream the content", error))
+            }
+        }
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.read
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.open = false;
+        self.stream = None;
+        Ok(())
     }
 }
 

@@ -47,8 +47,10 @@ pub mod oci;
 pub mod reclaim;
 
 pub use blob::{
-    BlobError, BlobStore, BlobWriteSession, CommitExpectation, FileBlobStore, FileBlobWriteSession,
-    InMemoryBlobStore, InMemoryBlobWriteSession, ReadPolicy, StagingEntry,
+    BlobError, BlobReadSession, BlobStore, BlobWriteSession, CommitExpectation,
+    FileBlobReadSession, FileBlobStore, FileBlobWriteSession, InMemoryBlobStore,
+    InMemoryBlobReadSession, InMemoryBlobWriteSession, READ_CHUNK_BYTES, ReadPolicy, ReadRange,
+    ReadRequest, ReadSessionInfo, StagingEntry,
 };
 pub use hub::{
     ArtifactHub, Availability, HubArtifact, PromotionAudit, PromotionError, TrustVerdict,

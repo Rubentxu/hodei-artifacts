@@ -42,6 +42,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use bytes::Bytes;
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncWriteExt;
@@ -131,6 +132,105 @@ pub enum ReadPolicy {
     /// It saves the recomputation, and checks **nothing**: using it on
     /// unverified content is returning a guess.
     Trust,
+}
+
+/// The interval of a content a read session serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadRange {
+    /// Where the interval starts, in bytes from the origin of the content.
+    pub offset: u64,
+    /// How many bytes the interval holds.
+    pub length: u64,
+}
+
+/// What a native read session is asked for (HSP-401).
+///
+/// Opening a session fixes three facts at once: the object (by digest),
+/// the interval to serve, and the length the caller expects the content
+/// to have. The verdict on every claim comes **before the first byte**:
+/// a session that lies is never opened, and once it is opened it serves
+/// exactly what it declared or fails closed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadRequest {
+    /// The interval to serve; `None` serves the whole content.
+    pub range: Option<ReadRange>,
+    /// The total length the caller expects the content to have. A
+    /// disagreement with the source fails closed with `LengthMismatch`
+    /// at open, before any byte is emitted.
+    pub expected_length: Option<u64>,
+}
+
+impl ReadRequest {
+    /// The request for the interval `[offset, offset + length)`.
+    pub fn the_range(offset: u64, length: u64) -> Self {
+        Self {
+            range: Some(ReadRange { offset, length }),
+            expected_length: None,
+        }
+    }
+}
+
+/// The facts fixed when a read session was opened.
+///
+/// Whoever holds the session holds the object: these are the only facts
+/// the session serves, and they were settled once, at open.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadSessionInfo {
+    /// The digest asked for: the only content this session serves.
+    pub digest: ContentDigest,
+    /// The total length of the content, as the source declared it at open.
+    pub total_length: u64,
+    /// Where this session starts, in bytes from the origin of the content.
+    pub offset: u64,
+    /// How many bytes this session emits in total, interval included.
+    pub length: u64,
+}
+
+/// How many bytes one `next_chunk` of a read session carries at most.
+///
+/// The bound is the session's memory budget per ask: a reader that wants
+/// less takes less, and a reader that asks in a loop never holds more
+/// than one chunk at a time. The object store is exempt: its chunks are
+/// the transport's own buffers, which are bounded by the SDK's body.
+pub const READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// A native read in progress (HSP-401).
+///
+/// The session is the reading counterpart of [`BlobWriteSession`]: it is
+/// opened once, it is bound to **one** object of **one** source, and it
+/// serves bytes in parts, so that process memory does not grow with the
+/// size of the artifact.
+///
+/// What the session promises, and what it does not:
+///
+/// - It does **not** promise the SHA-256 of what it serves: it is an
+///   internal transport, and it verifies lengths and ranges, not
+///   digests. The reader that needs the cryptographic verdict computes
+///   the digest itself, or asks the store for a verifying read
+///   (`get`), which stays as it is.
+/// - It serves exactly [`ReadSessionInfo::length`] bytes, starting at
+///   [`ReadSessionInfo::offset`], and then it is exhausted. A source
+///   that runs out early is a length lie: `LengthMismatch`, and the
+///   session closes.
+/// - `next_chunk` answers `Ok(None)` when the interval is exhausted,
+///   and keeps answering `None`; after [`BlobReadSession::close`] it
+///   answers `SessionClosed`. Any error also closes the session: the
+///   next ask says `SessionClosed`, never a half state.
+#[async_trait::async_trait]
+pub trait BlobReadSession: Send {
+    /// The facts fixed at open: the object, its total length, the
+    /// interval served.
+    fn the_info(&self) -> &ReadSessionInfo;
+
+    /// The next part of the interval, or `None` when it is exhausted.
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError>;
+
+    /// How many bytes this session has emitted so far.
+    fn bytes_read(&self) -> u64;
+
+    /// Closes the session: the source is released and no more bytes are
+    /// served. Closing twice is not an error.
+    async fn close(&mut self) -> Result<(), BlobError>;
 }
 
 /// What a commit expects to find.
@@ -359,6 +459,47 @@ pub trait BlobStore: Send + Sync {
         offset: u64,
         length: u64,
     ) -> Result<Vec<u8>, BlobError>;
+
+    /// Opens a **native read session** over a content (HSP-401).
+    ///
+    /// It is the reading counterpart of `begin`: the session fixes the
+    /// object, the interval and the expected length once, at open, and
+    /// then serves bytes in parts through a [`BlobReadSession`]. The
+    /// bytes do not pass through the process whole: the file store reads
+    /// its descriptor incrementally, the object store consumes the
+    /// transport's own stream of one continuous GET (a Range GET for an
+    /// interval).
+    ///
+    /// The verdicts, all closed and named, all **before the first byte**:
+    ///
+    /// - the content is not there: `NotFound`;
+    /// - the interval does not exist (offset past the end, or a range
+    ///   that goes past it): `LengthMismatch`, the same verdict
+    ///   `read_range` gives;
+    /// - the source disagrees with `expected_length`:
+    ///   `LengthMismatch` saying what was expected and what is there;
+    /// - the source breaks or serves a different length than it
+    ///   declared: `Unavailable` or `LengthMismatch` from the session,
+    ///   which closes itself.
+    ///
+    /// The session does **not** promise the SHA-256 of what it serves:
+    /// it is a transport, and the reader that needs the cryptographic
+    /// verdict keeps using `get`, which stays verified as always.
+    ///
+    /// The default says this store does not open sessions, and it says
+    /// so by its name: a store that cannot stream fails closed when
+    /// asked, it does not fall back to reading the whole content into
+    /// memory behind the caller's back.
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        _request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        let _ = digest;
+        Err(BlobError::Unavailable(
+            "this store does not open native read sessions".to_owned(),
+        ))
+    }
 
     /// Checks that the content is still the one its digest says.
     ///
@@ -701,6 +842,168 @@ impl Drop for FileBlobWriteSession {
         if self.open && !self.durable {
             self.discard();
         }
+    }
+}
+
+/// A native read in progress over a file (HSP-401).
+///
+/// The descriptor is opened once, at open, and it is the only source the
+/// session has: it reads incrementally, in bounded parts, and it never
+/// holds the blob whole. A file that ends before the promised length is a
+/// length lie: `LengthMismatch`, and the session closes.
+pub struct FileBlobReadSession {
+    info: ReadSessionInfo,
+    file: Option<tokio::fs::File>,
+    /// How many bytes of the interval have been emitted.
+    read: u64,
+    open: bool,
+}
+
+impl FileBlobReadSession {
+    /// Opens the session over the blob's file, with the verdicts taken
+    /// before the first byte: existence, total length, interval bounds
+    /// and the expected length.
+    async fn open(
+        digest: &ContentDigest,
+        path: PathBuf,
+        request: ReadRequest,
+    ) -> Result<Self, BlobError> {
+        let size = match tokio::fs::metadata(&path).await {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(BlobError::NotFound);
+            }
+            Err(error) => return Err(BlobError::Unavailable(error.to_string())),
+        };
+        if let Some(expected) = request.expected_length
+            && expected != size
+        {
+            return Err(BlobError::LengthMismatch {
+                expected,
+                found: size,
+            });
+        }
+        let (offset, length) = match request.range {
+            Some(range) => {
+                let available = size.saturating_sub(range.offset);
+                if range.offset > size || range.length > available {
+                    return Err(BlobError::LengthMismatch {
+                        expected: range.length,
+                        found: available,
+                    });
+                }
+                (range.offset, range.length)
+            }
+            None => (0, size),
+        };
+        let mut file = match tokio::fs::File::open(&path).await {
+            Ok(file) => file,
+            // The blob left between the metadata and the open: the same
+            // verdict the metadata would have given a moment before.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(BlobError::NotFound);
+            }
+            Err(error) => return Err(BlobError::Unavailable(error.to_string())),
+        };
+        if offset > 0 {
+            use tokio::io::AsyncSeekExt;
+            file.seek(std::io::SeekFrom::Start(offset))
+                .await
+                .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        }
+        Ok(Self {
+            info: ReadSessionInfo {
+                digest: digest.clone(),
+                total_length: size,
+                offset,
+                length,
+            },
+            file: Some(file),
+            read: 0,
+            open: true,
+        })
+    }
+
+    /// Closes the session and releases the descriptor.
+    fn close_the_file(&mut self) {
+        self.open = false;
+        self.file = None;
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobReadSession for FileBlobReadSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        &self.info
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError> {
+        if !self.open {
+            return Err(BlobError::SessionClosed);
+        }
+        let wanted = (self.info.length - self.read).min(READ_CHUNK_BYTES as u64) as usize;
+        if wanted == 0 {
+            // Exhausted: the descriptor is not needed any more, and the
+            // session keeps answering `None`, which is idempotent.
+            self.file = None;
+            return Ok(None);
+        }
+        use tokio::io::AsyncReadExt;
+        let mut file = match self.file.take() {
+            Some(file) => file,
+            // An open session with bytes still owed and no descriptor is a
+            // half state that must not exist: if it does, it is closed,
+            // not guessed through.
+            None => {
+                self.open = false;
+                return Err(BlobError::SessionClosed);
+            }
+        };
+        let mut buffer = vec![0u8; wanted];
+        let mut filled = 0usize;
+        // A single read may come back short without anything missing: the
+        // part is what the descriptor granted, not what the loop wanted.
+        loop {
+            match file.read(&mut buffer[filled..]).await {
+                Ok(granted) if granted > 0 => filled += granted,
+                // The file ended before the promised length: the range the
+                // session declared does not exist as declared. It says how
+                // much was served, it closes, and it never serves a half
+                // interval.
+                Ok(_) => {
+                    self.open = false;
+                    return Err(BlobError::LengthMismatch {
+                        expected: self.info.length,
+                        found: self.read,
+                    });
+                }
+                Err(error) => {
+                    self.open = false;
+                    return Err(BlobError::Unavailable(error.to_string()));
+                }
+            }
+            if filled == buffer.len() {
+                break;
+            }
+        }
+        buffer.truncate(filled);
+        self.read += filled as u64;
+        if self.read == self.info.length {
+            // The interval is served whole: the descriptor is released and
+            // the session stays open, answering `None`.
+        } else {
+            self.file = Some(file);
+        }
+        Ok(Some(Bytes::from(buffer)))
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.read
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.close_the_file();
+        Ok(())
     }
 }
 
@@ -1150,6 +1453,18 @@ impl BlobStore for FileBlobStore {
         Ok(bytes)
     }
 
+    /// The native read session of the file store: one descriptor, opened
+    /// once, consumed incrementally (HSP-401).
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        Ok(Box::new(
+            FileBlobReadSession::open(digest, self.the_path_of(digest), request).await?,
+        ))
+    }
+
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         self.get_with(digest, ReadPolicy::Verify).await.map(|_| ())
     }
@@ -1252,6 +1567,109 @@ impl BlobWriteSession for InMemoryBlobWriteSession {
     }
 }
 
+/// A native read in progress over the in-memory store (HSP-401).
+///
+/// The bytes already live in memory --that is inherent to what the store
+/// is-- but the session serves them in **bounded** parts: every ask
+/// clones at most [`READ_CHUNK_BYTES`], never the whole blob. It is the
+/// strictly bounded alternative a fixture can honestly give, and it
+/// answers the same verdicts the file store gives, with the same names.
+pub struct InMemoryBlobReadSession {
+    blobs: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+    info: ReadSessionInfo,
+    read: u64,
+    open: bool,
+}
+
+impl InMemoryBlobReadSession {
+    /// Opens the session, with the verdicts taken before the first byte:
+    /// existence, total length, interval bounds and the expected length.
+    fn open(
+        blobs: Arc<std::sync::Mutex<std::collections::BTreeMap<String, Vec<u8>>>>,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Self, BlobError> {
+        let size = {
+            let blobs = blobs.lock().expect("el almacén no está envenenado");
+            blobs
+                .get(&digest.value)
+                .ok_or(BlobError::NotFound)?
+                .len() as u64
+        };
+        if let Some(expected) = request.expected_length
+            && expected != size
+        {
+            return Err(BlobError::LengthMismatch {
+                expected,
+                found: size,
+            });
+        }
+        let (offset, length) = match request.range {
+            Some(range) => {
+                let available = size.saturating_sub(range.offset);
+                if range.offset > size || range.length > available {
+                    return Err(BlobError::LengthMismatch {
+                        expected: range.length,
+                        found: available,
+                    });
+                }
+                (range.offset, range.length)
+            }
+            None => (0, size),
+        };
+        Ok(Self {
+            blobs,
+            info: ReadSessionInfo {
+                digest: digest.clone(),
+                total_length: size,
+                offset,
+                length,
+            },
+            read: 0,
+            open: true,
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobReadSession for InMemoryBlobReadSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        &self.info
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError> {
+        if !self.open {
+            return Err(BlobError::SessionClosed);
+        }
+        if self.read == self.info.length {
+            return Ok(None);
+        }
+        // The part is cloned bounded and owned: the lock never crosses an
+        // await, and the caller never holds the store's own bytes.
+        let chunk = {
+            let blobs = self.blobs.lock().expect("el almacén no está envenenado");
+            let bytes = blobs
+                .get(&self.info.digest.value)
+                .ok_or(BlobError::NotFound)?;
+            let start = self.info.offset + self.read;
+            let end = start
+                .saturating_add((self.info.length - self.read).min(READ_CHUNK_BYTES as u64));
+            bytes[start as usize..end as usize].to_vec()
+        };
+        self.read += chunk.len() as u64;
+        Ok(Some(Bytes::from(chunk)))
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.read
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.open = false;
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl BlobStore for InMemoryBlobStore {
     async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
@@ -1344,6 +1762,20 @@ impl BlobStore for InMemoryBlobStore {
             });
         }
         Ok(bytes[start..end].to_vec())
+    }
+
+    /// The native read session of the memory store: the strictly bounded
+    /// alternative, with the same verdicts and the same names (HSP-401).
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        Ok(Box::new(InMemoryBlobReadSession::open(
+            Arc::clone(&self.blobs),
+            digest,
+            request,
+        )?))
     }
 
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {

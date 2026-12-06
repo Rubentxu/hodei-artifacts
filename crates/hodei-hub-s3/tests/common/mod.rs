@@ -246,6 +246,18 @@ async fn case_empty_content(store: &dyn BlobStore) {
     assert_eq!(store.length(&digest).await.expect("lo vacio mide cero"), 0);
 }
 
+/// The error of an open that must not open. It is `unwrap_err` without
+/// asking the session handle to be printable: what matters is the named
+/// error, not the bytes it did not serve.
+async fn the_open_error(
+    open: impl std::future::Future<Output = Result<Box<dyn BlobReadSession>, BlobError>>,
+) -> BlobError {
+    match open.await {
+        Err(error) => error,
+        Ok(_) => panic!("la sesion no debia abrir: el fallo se llama por su nombre"),
+    }
+}
+
 /// A read session opened whole: what it fixed at open is the truth of the
 /// source, and the bytes come out in order until the session says `None`.
 async fn case_read_session_serves_the_whole_content(store: &dyn BlobStore) {
@@ -329,16 +341,14 @@ async fn case_read_session_rejects_a_range_that_does_not_exist(store: &dyn BlobS
 
     // A range that goes past the end is not a short range: it is refused,
     // saying how much there was.
-    let error = store
-        .open_read(
-            &digest,
-            ReadRequest {
-                range: Some(ReadRange { offset: 4995, length: 10 }),
-                ..ReadRequest::default()
-            },
-        )
-        .await
-        .unwrap_err();
+    let error = the_open_error(store.open_read(
+        &digest,
+        ReadRequest {
+            range: Some(ReadRange { offset: 4995, length: 10 }),
+            ..ReadRequest::default()
+        },
+    ))
+    .await;
     assert_eq!(
         error,
         BlobError::LengthMismatch {
@@ -349,16 +359,14 @@ async fn case_read_session_rejects_a_range_that_does_not_exist(store: &dyn BlobS
     );
 
     // An offset past the end has nothing to serve.
-    let error = store
-        .open_read(
-            &digest,
-            ReadRequest {
-                range: Some(ReadRange { offset: 10_000, length: 1 }),
-                ..ReadRequest::default()
-            },
-        )
-        .await
-        .unwrap_err();
+    let error = the_open_error(store.open_read(
+        &digest,
+        ReadRequest {
+            range: Some(ReadRange { offset: 10_000, length: 1 }),
+            ..ReadRequest::default()
+        },
+    ))
+    .await;
     assert!(
         matches!(error, BlobError::LengthMismatch { .. }),
         "el offset pasado del final tampoco abre sesion: {error}"
@@ -373,16 +381,14 @@ async fn case_read_session_rejects_a_range_that_does_not_exist(store: &dyn BlobS
 async fn case_read_session_rejects_a_lying_expected_length(store: &dyn BlobStore) {
     let bytes = the_bytes();
     let digest = store.put(&bytes).await.expect("el contenido se guarda");
-    let error = store
-        .open_read(
-            &digest,
-            ReadRequest {
-                expected_length: Some(bytes.len() as u64 + 1),
-                ..ReadRequest::default()
-            },
-        )
-        .await
-        .unwrap_err();
+    let error = the_open_error(store.open_read(
+        &digest,
+        ReadRequest {
+            expected_length: Some(bytes.len() as u64 + 1),
+            ..ReadRequest::default()
+        },
+    ))
+    .await;
     assert_eq!(
         error,
         BlobError::LengthMismatch {
@@ -393,16 +399,14 @@ async fn case_read_session_rejects_a_lying_expected_length(store: &dyn BlobStore
     );
 
     // And the same lie about the total, told through a range request.
-    let error = store
-        .open_read(
-            &digest,
-            ReadRequest {
-                range: Some(ReadRange { offset: 0, length: 5 }),
-                expected_length: Some(1),
-            },
-        )
-        .await
-        .unwrap_err();
+    let error = the_open_error(store.open_read(
+        &digest,
+        ReadRequest {
+            range: Some(ReadRange { offset: 0, length: 5 }),
+            expected_length: Some(1),
+        },
+    ))
+    .await;
     assert_eq!(
         error,
         BlobError::LengthMismatch {
@@ -438,10 +442,7 @@ async fn case_read_session_accepts_a_true_expected_length(store: &dyn BlobStore)
 /// the same verdict a `get` would give.
 async fn case_read_session_of_a_content_that_is_not_there(store: &dyn BlobStore) {
     let absent = ContentDigest::of_bytes(b"never stored for the read session");
-    let error = store
-        .open_read(&absent, ReadRequest::default())
-        .await
-        .unwrap_err();
+    let error = the_open_error(store.open_read(&absent, ReadRequest::default())).await;
     assert_eq!(error, BlobError::NotFound);
 }
 

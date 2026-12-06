@@ -23,7 +23,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use hodei_catalog::{CatalogError, LocationEntry, LocationJournal, LocationLease, Phase};
 use hodei_evidence::ContentDigest;
-use hodei_hub::blob::{BlobWriteSession, ReadPolicy};
+use hodei_hub::blob::{BlobReadSession, BlobWriteSession, ReadPolicy, ReadRequest};
 use hodei_hub::reclaim::{BlobReclaim, ConditionalBlob};
 use hodei_hub::{BlobError, BlobStore};
 
@@ -295,6 +295,25 @@ impl BlobStore for LocatedStore {
             .read_range(digest, offset, length))
     }
 
+    /// The native read session, resolved like every other read: the journal
+    /// is consulted **once**, at open, and the first store that opens the
+    /// session is the only source it has (HSP-401, AC3).
+    ///
+    /// The fallback happens only here, while nothing has been emitted: an
+    /// open that failed is an open that emitted nothing. Once the session
+    /// comes back, its source is fixed --the session object belongs to one
+    /// store-- and no read of it consults the journal again, mixes origins
+    /// or concatenates sources. A session whose source dies mid-transfer
+    /// fails with the source's own error; it never silently continues from
+    /// the other store.
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        first_that_answers!(self, digest, |store| store.open_read(digest, request))
+    }
+
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         first_that_answers!(self, digest, |store| store.verify(digest))
     }
@@ -305,5 +324,351 @@ impl BlobStore for LocatedStore {
 
     fn conditional(&self) -> Option<&dyn ConditionalBlob> {
         self.origin.conditional()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use hodei_hub::blob::{InMemoryBlobStore, ReadRange, ReadSessionInfo};
+
+    /// The journal that answers reads from a fixed row and **counts** how
+    /// many times it was asked: a read session resolved per frame would
+    /// show here.
+    struct CountingJournal {
+        row: Mutex<Option<LocationEntry>>,
+        asked: AtomicUsize,
+    }
+
+    impl CountingJournal {
+        fn saying(digest: &ContentDigest, phase: Phase) -> Self {
+            Self {
+                row: Mutex::new(Some(LocationEntry {
+                    digest: digest.clone(),
+                    phase,
+                    fence: 1,
+                    lease_until: chrono::Utc::now() + chrono::Duration::hours(1),
+                })),
+                asked: AtomicUsize::new(0),
+            }
+        }
+
+    fn the_asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+/// A store whose native read session dies after the first part when the
+/// transfer is marked broken: the mid-transfer death of a source, spoken
+/// of by AC3, made observable.
+struct FragileSessionStore {
+    inner: InMemoryBlobStore,
+    broken: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl FragileSessionStore {
+    /// The store with its content already in, and its transfers healthy
+    /// until someone marks one broken.
+    async fn holding(bytes: &[u8]) -> Self {
+        let inner = InMemoryBlobStore::empty();
+        inner.put(bytes).await.expect("el contenido se guarda");
+        Self {
+            inner,
+            broken: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    fn break_the_transfer(&self) {
+        self.broken
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// The session that dies after the first part of a broken transfer, with
+/// its source's own error: `NotFound`. It never serves bytes of anyone
+/// else.
+struct FragileReadSession {
+    inner: Box<dyn BlobReadSession>,
+    broken: Arc<std::sync::atomic::AtomicBool>,
+    served_chunks: usize,
+}
+
+#[async_trait]
+impl BlobReadSession for FragileReadSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        self.inner.the_info()
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+        if self.broken.load(std::sync::atomic::Ordering::SeqCst) && self.served_chunks >= 1 {
+            // The source died under the session's feet.
+            return Err(BlobError::NotFound);
+        }
+        let chunk = self.inner.next_chunk().await?;
+        if chunk.is_some() {
+            self.served_chunks += 1;
+        }
+        Ok(chunk)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.inner.bytes_read()
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.inner.close().await
+    }
+}
+
+#[async_trait]
+impl BlobStore for FragileSessionStore {
+    async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+        self.inner.put(bytes).await
+    }
+
+    async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        self.inner.get(digest).await
+    }
+
+    async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+        self.inner.exists(digest).await
+    }
+
+    async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.begin().await
+    }
+
+    async fn get_with(
+        &self,
+        digest: &ContentDigest,
+        policy: ReadPolicy,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_with(digest, policy).await
+    }
+
+    async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+        self.inner.length(digest).await
+    }
+
+    async fn read_range(
+        &self,
+        digest: &ContentDigest,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.read_range(digest, offset, length).await
+    }
+
+    async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+        self.inner.verify(digest).await
+    }
+
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        let inner = self.inner.open_read(digest, request).await?;
+        Ok(Box::new(FragileReadSession {
+            inner,
+            broken: Arc::clone(&self.broken),
+            served_chunks: 0,
+        }))
+    }
+}
+
+    #[async_trait]
+    impl LocationJournal for CountingJournal {
+        async fn location_of(
+            &self,
+            digest: &ContentDigest,
+        ) -> Result<Option<LocationEntry>, CatalogError> {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            let row = self.row.lock().expect("la fila no esta envenenada");
+            Ok(row
+                .as_ref()
+                .filter(|entry| entry.digest == *digest)
+                .cloned())
+        }
+
+        async fn acquire_location(
+            &self,
+            _digest: &ContentDigest,
+            _owner: &str,
+            _lease_for: Duration,
+            _now: chrono::DateTime<chrono::Utc>,
+        ) -> Result<LocationLease, CatalogError> {
+            Err(CatalogError::unavailable("the reads test holds no lease"))
+        }
+
+        async fn advance_location(
+            &self,
+            _lease: &LocationLease,
+            _from: Phase,
+            _to: Phase,
+        ) -> Result<LocationEntry, CatalogError> {
+            Err(CatalogError::unavailable("the reads test moves no row"))
+        }
+
+        async fn release_location(&self, _lease: &LocationLease) -> Result<(), CatalogError> {
+            Err(CatalogError::unavailable("the reads test releases nothing"))
+        }
+
+        async fn digest_owners(
+            &self,
+            _digest: &ContentDigest,
+        ) -> Result<Vec<(String, String)>, CatalogError> {
+            Err(CatalogError::unavailable("the reads test names no owner"))
+        }
+    }
+
+    fn the_bytes() -> Vec<u8> {
+        b"a read session is served by one source, and only by one".to_vec()
+    }
+
+    async fn a_store_with(bytes: &[u8]) -> Arc<InMemoryBlobStore> {
+        let store = Arc::new(InMemoryBlobStore::empty());
+        store.put(bytes).await.expect("el contenido se guarda");
+        store
+    }
+
+    async fn drain(session: &mut Box<dyn BlobReadSession>) -> Vec<u8> {
+        let mut drained = Vec::new();
+        while let Some(chunk) = session.next_chunk().await.expect("el trozo sale") {
+            drained.extend_from_slice(&chunk);
+        }
+        drained
+    }
+
+    /// HSP-401, AC3: the session is resolved once, at open, and one source
+    /// serves it whole. The journal is not asked per frame, and the origin
+    /// --which does not hold the content at all-- is never consulted: if
+    /// the reads had followed the journal per frame or mixed sources, the
+    /// drain would have failed or the counter would have grown.
+    #[tokio::test]
+    async fn a_read_session_is_resolved_once_and_served_by_one_source() {
+        let bytes = the_bytes();
+        let digest = ContentDigest::of_bytes(&bytes);
+        let origin = Arc::new(InMemoryBlobStore::empty());
+        let destination = a_store_with(&bytes).await;
+        let journal = Arc::new(CountingJournal::saying(&digest, Phase::Switched));
+        let store = LocatedStore::new(
+            origin as Arc<dyn BlobStore>,
+            destination as Arc<dyn BlobStore>,
+            journal.clone() as Arc<dyn LocationJournal>,
+        );
+
+        let mut session = store
+            .open_read(&digest, ReadRequest::default())
+            .await
+            .expect("la sesion abre donde el journal dice");
+        let served = drain(&mut session).await;
+        assert_eq!(served, bytes, "la sesion entera sale del destino");
+        assert_eq!(
+            journal.the_asked(),
+            1,
+            "el journal se consulta una vez, al abrir, no por frame"
+        );
+    }
+
+    /// HSP-401, AC3: the fallback belongs to the open, while nothing has
+    /// been emitted, and it is only the fallback the journal authorizes:
+    /// the row says `switched`, the destination holds nothing, the origin
+    /// holds the content -- the open falls back to the origin and the
+    /// session is born whole from there.
+    #[tokio::test]
+    async fn an_open_falls_back_before_the_first_byte_and_is_born_whole() {
+        let bytes = the_bytes();
+        let digest = ContentDigest::of_bytes(&bytes);
+        let origin = a_store_with(&bytes).await;
+        let destination = Arc::new(InMemoryBlobStore::empty());
+        let journal = Arc::new(CountingJournal::saying(&digest, Phase::Switched));
+        let store = LocatedStore::new(
+            origin as Arc<dyn BlobStore>,
+            destination as Arc<dyn BlobStore>,
+            journal.clone() as Arc<dyn LocationJournal>,
+        );
+
+        let mut session = store
+            .open_read(&digest, ReadRequest::default())
+            .await
+            .expect("la apertura recae en el origen");
+        let served = drain(&mut session).await;
+        assert_eq!(served, bytes, "el recaido sirve el contenido entero");
+        assert_eq!(journal.the_asked(), 1, "una apertura, una consulta");
+    }
+
+    /// HSP-401, AC3: once the session lives, its source is fixed. The
+    /// destination's transfer dies **mid-stream**: the session aborts with
+    /// the source's own error, and it never continues from the origin nor
+    /// concatenates the two -- even though the origin holds the very same
+    /// content, healthy, one ask away.
+    #[tokio::test]
+    async fn a_failing_transfer_is_not_silently_switched_to_the_other_source() {
+        let bytes = the_bytes();
+        let digest = ContentDigest::of_bytes(&bytes);
+        let origin = a_store_with(&bytes).await;
+        let destination = Arc::new(FragileSessionStore::holding(&bytes).await);
+        let journal = Arc::new(CountingJournal::saying(&digest, Phase::Switched));
+        let store = LocatedStore::new(
+            origin as Arc<dyn BlobStore>,
+            destination.clone() as Arc<dyn BlobStore>,
+            journal as Arc<dyn LocationJournal>,
+        );
+
+        let mut session = store
+            .open_read(&digest, ReadRequest::default())
+            .await
+            .expect("la sesion abre en el destino");
+        session
+            .next_chunk()
+            .await
+            .expect("el primer trozo sale del destino");
+
+        // The destination's transfer dies under the session's feet.
+        destination.break_the_transfer();
+
+        let error = session.next_chunk().await.expect_err("la fuente murio");
+        assert!(
+            matches!(error, BlobError::NotFound),
+            "la sesion aborta con el error de su fuente, no cambia de origen: {error}"
+        );
+    }
+
+    /// HSP-401: the range of a session is the store's own range verdict,
+    /// delivered through the pinned source.
+    #[tokio::test]
+    async fn a_read_session_by_interval_serves_exactly_the_interval() {
+        let bytes = the_bytes();
+        let digest = ContentDigest::of_bytes(&bytes);
+        let origin = Arc::new(InMemoryBlobStore::empty());
+        let destination = a_store_with(&bytes).await;
+        let journal = Arc::new(CountingJournal::saying(&digest, Phase::Switched));
+        let store = LocatedStore::new(
+            origin as Arc<dyn BlobStore>,
+            destination as Arc<dyn BlobStore>,
+            Arc::clone(&journal) as Arc<dyn LocationJournal>,
+        );
+
+        let mut session = store
+            .open_read(
+                &digest,
+                ReadRequest {
+                    range: Some(ReadRange {
+                        offset: 2,
+                        length: 9,
+                    }),
+                    expected_length: Some(bytes.len() as u64),
+                },
+            )
+            .await
+            .expect("la sesion de tramo abre");
+        let served = drain(&mut session).await;
+        assert_eq!(served, bytes[2..11], "el tramo pedido, nada mas");
+        assert_eq!(session.the_info().total_length, bytes.len() as u64);
+        assert_eq!(journal.the_asked(), 1);
     }
 }
