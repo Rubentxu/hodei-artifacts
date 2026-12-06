@@ -1850,10 +1850,9 @@ fn the_leased_body<L: crate::upload_budget::TransferLease>(lease: L, bytes: Byte
     let stream =
         futures_util::stream::try_unfold((Some(lease), Some(bytes)), |(lease, bytes)| async move {
             match bytes {
-                Some(bytes) => Ok::<
-                    Option<(Bytes, (Option<L>, Option<Bytes>))>,
-                    std::io::Error,
-                >(Some((bytes, (lease, None)))),
+                Some(bytes) => Ok::<Option<(Bytes, (Option<L>, Option<Bytes>))>, std::io::Error>(
+                    Some((bytes, (lease, None))),
+                ),
                 None => Ok(None),
             }
         });

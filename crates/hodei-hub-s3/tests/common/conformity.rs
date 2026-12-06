@@ -34,7 +34,7 @@ pub async fn a_store_with_parts(client: &Client, bucket: &str, part_size: usize)
             part_size,
             max_inflight_parts: 2,
             profile: S3BackendProfile::Localstack,
-        budget: None,
+            budget: None,
         },
     )
     .expect("el almacen abre")

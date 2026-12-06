@@ -554,8 +554,8 @@ async fn the_content_store(
             // multipart class: one slot per live staging stream, the
             // parts pending and the one being built under the class's
             // share.
-            let mut s3_config = hodei_hub_s3::S3BlobConfig::new(table.bucket.clone())
-                .with_profile(profile);
+            let mut s3_config =
+                hodei_hub_s3::S3BlobConfig::new(table.bucket.clone()).with_profile(profile);
             if let Some(part_size) = table.part_size {
                 s3_config = s3_config.with_part_size(part_size as usize);
             }

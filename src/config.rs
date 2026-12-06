@@ -1342,7 +1342,10 @@ impl UploadBudgetConfig {
             }
         }
         for (value, field) in [
-            (self.max_concurrent_validations, "max_concurrent_validations"),
+            (
+                self.max_concurrent_validations,
+                "max_concurrent_validations",
+            ),
             (self.max_multipart_sessions, "max_multipart_sessions"),
             (self.max_maintenance_transfers, "max_maintenance_transfers"),
         ] {
@@ -1387,9 +1390,7 @@ impl UploadBudgetConfig {
     }
 
     /// The declared profile, refused with the names when outside them.
-    fn the_profile(
-        &self,
-    ) -> Result<crate::upload_budget::BudgetProfile, ConfigError> {
+    fn the_profile(&self) -> Result<crate::upload_budget::BudgetProfile, ConfigError> {
         match &self.profile {
             None => Ok(crate::upload_budget::BudgetProfile::Balanced),
             Some(name) => crate::upload_budget::BudgetProfile::from_name(name).ok_or_else(|| {
@@ -1407,9 +1408,7 @@ impl UploadBudgetConfig {
     /// coherent bundle over the pool, the explicit overrides winning, and
     /// the declared unlimited (`0`) for per-account and spool when the
     /// deployment says nothing.
-    pub fn the_joint_limits(
-        &self,
-    ) -> Result<crate::upload_budget::DataPlaneLimits, ConfigError> {
+    pub fn the_joint_limits(&self) -> Result<crate::upload_budget::DataPlaneLimits, ConfigError> {
         let profile = self.the_profile()?;
         let pool = self.the_pool();
         let (validations, sessions, multipart, transfers, maintenance) =
@@ -2307,38 +2306,39 @@ impl AppConfig {
     /// container claims in `[resources.limits]`.
     fn validate_data_plane(&self) -> Result<(), ConfigError> {
         let joint = self.upload_budget.the_joint_limits()?;
-        if self.content.backend == ContentBackend::S3 {
-            if let Some(table) = &self.content.s3 {
-                let part_size = table.part_size.unwrap_or(8 * 1024 * 1024);
-                let inflight = table.max_inflight_parts.unwrap_or(4) as u64;
-                // The parts pending and the one being built: inflight + 1
-                // parts of the part size, per session.
-                let one_session = part_size.saturating_mul(inflight.saturating_add(1));
-                let class_bytes = joint.max_multipart_bytes as u64;
-                if class_bytes < one_session {
-                    return Err(ConfigError::Message(format!(
-                        "Invalid upload_budget configuration: max_multipart_bytes ({}) cannot hold one session of parts of the declared S3 backend (part_size {part_size} x {} parts in flight plus the one being built = {one_session} bytes). Raise max_multipart_bytes, lower part_size or max_inflight_parts",
-                        joint.max_multipart_bytes,
-                        inflight
-                    )));
-                }
+        if self.content.backend == ContentBackend::S3
+            && let Some(table) = &self.content.s3
+        {
+            let part_size = table.part_size.unwrap_or(8 * 1024 * 1024);
+            let inflight = table.max_inflight_parts.unwrap_or(4) as u64;
+            // The parts pending and the one being built: inflight + 1
+            // parts of the part size, per session.
+            let one_session = part_size.saturating_mul(inflight.saturating_add(1));
+            let class_bytes = joint.max_multipart_bytes as u64;
+            if class_bytes < one_session {
+                return Err(ConfigError::Message(format!(
+                    "Invalid upload_budget configuration: max_multipart_bytes ({}) cannot hold one session of parts of the declared S3 backend (part_size {part_size} x {} parts in flight plus the one being built = {one_session} bytes). Raise max_multipart_bytes, lower part_size or max_inflight_parts",
+                    joint.max_multipart_bytes, inflight
+                )));
             }
         }
-        if let Some(resources) = &self.resources {
-            if let Some(memory_bytes) = resources.limits.memory_bytes {
-                let need = self
-                    .upload_budget
-                    .max_in_flight_bytes
-                    .saturating_add(crate::upload_budget::THE_DECLARED_UNBUDGETED_MARGIN_BYTES);
-                if need as u64 > memory_bytes {
-                    return Err(ConfigError::Message(format!(
-                        "Invalid upload_budget configuration: the joint budget ({}) plus the declared uncovered margin ({}) needs {} bytes and [resources.limits] memory_bytes declares {}: a budget that eats the whole container starves everything the budget cannot name. Lower max_in_flight_bytes or raise memory_bytes",
-                        self.upload_budget.max_in_flight_bytes,
-                        crate::upload_budget::THE_DECLARED_UNBUDGETED_MARGIN_BYTES,
-                        need,
-                        memory_bytes
-                    )));
-                }
+        if let Some(memory_bytes) = self
+            .resources
+            .as_ref()
+            .and_then(|resources| resources.limits.memory_bytes)
+        {
+            let need = self
+                .upload_budget
+                .max_in_flight_bytes
+                .saturating_add(crate::upload_budget::THE_DECLARED_UNBUDGETED_MARGIN_BYTES);
+            if need as u64 > memory_bytes {
+                return Err(ConfigError::Message(format!(
+                    "Invalid upload_budget configuration: the joint budget ({}) plus the declared uncovered margin ({}) needs {} bytes and [resources.limits] memory_bytes declares {}: a budget that eats the whole container starves everything the budget cannot name. Lower max_in_flight_bytes or raise memory_bytes",
+                    self.upload_budget.max_in_flight_bytes,
+                    crate::upload_budget::THE_DECLARED_UNBUDGETED_MARGIN_BYTES,
+                    need,
+                    memory_bytes
+                )));
             }
         }
         Ok(())
@@ -4008,7 +4008,9 @@ mod hsp403_data_plane_config_tests {
             let config = the_upload_budget_from(&format!(
                 "max_in_flight_bytes = 33554432\nprofile = \"{name}\"\n"
             ));
-            config.validate(64 * 1024 * 1024).expect("the profile is valid");
+            config
+                .validate(64 * 1024 * 1024)
+                .expect("the profile is valid");
             let joint = config
                 .the_joint_limits()
                 .expect("a valid config resolves its joint limits");
@@ -4065,7 +4067,10 @@ mod hsp403_data_plane_config_tests {
     fn zero_turns_are_refused_and_declared_unlimited_is_valid() {
         let pool = 32 * 1024 * 1024;
         for (toml, field) in [
-            ("max_concurrent_validations = 0", "max_concurrent_validations"),
+            (
+                "max_concurrent_validations = 0",
+                "max_concurrent_validations",
+            ),
             ("max_multipart_sessions = 0", "max_multipart_sessions"),
             ("max_maintenance_transfers = 0", "max_maintenance_transfers"),
             ("deployment_replicas = 0", "deployment_replicas"),
@@ -4126,7 +4131,8 @@ mod hsp403_data_plane_config_tests {
     /// pool cannot keep its coherent classes and fails with its name.
     #[test]
     fn a_profile_with_memory_below_its_minimum_fails_with_its_name() {
-        let tiny = the_upload_budget_from("max_in_flight_bytes = 1048576\nprofile = \"balanced\"\n");
+        let tiny =
+            the_upload_budget_from("max_in_flight_bytes = 1048576\nprofile = \"balanced\"\n");
         let error = tiny
             .validate(64 * 1024 * 1024)
             .expect_err("balanced over 1 MiB cannot keep its classes");
@@ -4209,8 +4215,7 @@ bucket = "hodei-content"
             .validate()
             .expect_err("one session of parts does not fit the multipart class");
         assert!(
-            error.to_string().contains("max_multipart_bytes")
-                && error.to_string().contains("part"),
+            error.to_string().contains("max_multipart_bytes") && error.to_string().contains("part"),
             "the refusal names the class cap and the session it cannot hold: {error}"
         );
     }

@@ -597,31 +597,49 @@ impl CountingTransferBudget {
 
     /// Sessions open right now.
     pub fn live_sessions(&self) -> usize {
-        self.state.lock().expect("the counting lock is not poisoned").live_sessions
+        self.state
+            .lock()
+            .expect("the counting lock is not poisoned")
+            .live_sessions
     }
 
     /// Bytes reserved right now: the parts pending and the one being built.
     pub fn held_bytes(&self) -> usize {
-        self.state.lock().expect("the counting lock is not poisoned").held_bytes
+        self.state
+            .lock()
+            .expect("the counting lock is not poisoned")
+            .held_bytes
     }
 
     /// The high-water mark of the reserved bytes.
     pub fn max_held_bytes(&self) -> usize {
-        self.state.lock().expect("the counting lock is not poisoned").max_held_bytes
+        self.state
+            .lock()
+            .expect("the counting lock is not poisoned")
+            .max_held_bytes
     }
 
     /// How many byte reservations the store asked for.
     pub fn byte_reservations(&self) -> usize {
-        self.state.lock().expect("the counting lock is not poisoned").byte_reservations
+        self.state
+            .lock()
+            .expect("the counting lock is not poisoned")
+            .byte_reservations
     }
 
     /// How many times the budget answered saturated.
     pub fn saturated_refusals(&self) -> usize {
-        self.state.lock().expect("the counting lock is not poisoned").saturated_refusals
+        self.state
+            .lock()
+            .expect("the counting lock is not poisoned")
+            .saturated_refusals
     }
 
     fn record(&self, sessions_delta: isize, bytes_delta: isize, refusal: bool) {
-        let mut state = self.state.lock().expect("the counting lock is not poisoned");
+        let mut state = self
+            .state
+            .lock()
+            .expect("the counting lock is not poisoned");
         state.live_sessions = (state.live_sessions as isize + sessions_delta) as usize;
         state.held_bytes = (state.held_bytes as isize + bytes_delta) as usize;
         state.max_held_bytes = state.max_held_bytes.max(state.held_bytes);
@@ -683,7 +701,6 @@ pub async fn the_part_budget_suite<F, Fut>(make: F)
 where
     F: Fn(PartBudgetFixture) -> Fut,
     Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
-
 {
     case_a_saturated_session_slot_never_touches_the_store(&make).await;
     case_the_parts_pending_and_the_one_being_built_are_reserved(&make).await;
@@ -695,7 +712,6 @@ async fn case_a_saturated_session_slot_never_touches_the_store<F, Fut>(make: F)
 where
     F: Fn(PartBudgetFixture) -> Fut,
     Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
-
 {
     let (store, budget) = make(PartBudgetFixture {
         session_slots: 1,
@@ -714,7 +730,11 @@ where
         said.contains("budget"),
         "the refusal names the budget: {said}"
     );
-    assert_eq!(budget.saturated_refusals(), 1, "the refusal is the budget's");
+    assert_eq!(
+        budget.saturated_refusals(),
+        1,
+        "the refusal is the budget's"
+    );
     drop(first);
     let retried = store.begin().await.expect("the freed slot is reusable");
     drop(retried);
@@ -725,7 +745,6 @@ async fn case_the_parts_pending_and_the_one_being_built_are_reserved<F, Fut>(mak
 where
     F: Fn(PartBudgetFixture) -> Fut,
     Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
-
 {
     let (store, budget) = make(PartBudgetFixture {
         session_slots: 4,
@@ -769,7 +788,6 @@ async fn case_an_aborted_session_returns_every_reservation<F, Fut>(make: F)
 where
     F: Fn(PartBudgetFixture) -> Fut,
     Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
-
 {
     let (store, budget) = make(PartBudgetFixture {
         session_slots: 1,
@@ -793,7 +811,6 @@ async fn case_a_dropped_session_returns_every_reservation<F, Fut>(make: F)
 where
     F: Fn(PartBudgetFixture) -> Fut,
     Fut: std::future::Future<Output = (S3BlobStore, Arc<CountingTransferBudget>)>,
-
 {
     let (store, budget) = make(PartBudgetFixture {
         session_slots: 1,
