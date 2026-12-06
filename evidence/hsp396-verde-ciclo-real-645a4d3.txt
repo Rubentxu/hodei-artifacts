@@ -1,0 +1,131 @@
+# HSP-396 F07+F09: el mismo ciclo real que en 305dd66 rechazaba el bundle, ahora lo verifica con el vinculo recibo->digest (VERDE)
+#
+# arbol ejecutado: 645a4d39e771f11f8392d27c7f3f59f103ac60a3
+#   (fix(hsp396): ordena el informe de conformidad antes del manifiesto del release;
+#   los commits del fix son 863efda + 645a4d3 sobre scripts, y 1cd5f67 el productor)
+# rama: feat/hsp-396-fix04-release-evidence-chain (worktree hodei-artifacts-wt-hsp396)
+# fecha real de la corrida: 2026-12-06 (09:11 CET, firma del dist)
+#
+# Lo que esta evidencia certifica y lo que no. Certifica que el ciclo REAL
+# scripts/package-oci.sh -> scripts/verify-release.sh, sobre el arbol 645a4d3 y con
+# recibos REALES producidos por tests/hsp111_npm_cli.rs contra un despliegue con npm
+# real (carril Dgraph hsp396, 6/6 tests en verde), produce un informe de conformidad
+# UNICO en la raiz del bundle, lo lista en SHA256SUMS con una ruta SIN '/', lo nombra
+# desde el manifiesto firmado junto a los digests del artefacto, y que su propio
+# verificador acepta el bundle completo (exit 0) imprimiendo el vinculo. Es el VERDE
+# del AC#1 sobre el mismo ciclo cuyo ROJO vive en hsp396-rojo-ciclo-real-recibos-305dd66.txt.
+# No certifica la cadena hasta el despliegue real (declarada fuera de alcance), ni la
+# firma de los recibos por el productor.
+#
+# comandos:
+#   CARGO_TARGET_DIR=$PWD/target HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19466 \
+#     HODEI_GRAPH_IT_ADMIN=127.0.0.1:19465 HODEI_GRAPH_IT_USER=groot \
+#     HODEI_GRAPH_IT_PASSWORD=password HODEI_REQUIRE_IT=1 \
+#     cargo test --test hsp111_npm_cli -- --test-threads=1
+#   CARGO_TARGET_DIR=$PWD/target scripts/package-oci.sh "$PWD/dist-test-hsp396"
+#   scripts/verify-release.sh dist-test-hsp396
+#
+# salida literal de hsp111 (los recibos SON reales; incluye el test nuevo del productor):
+#
+#     test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 36.42s
+#
+# recibos: commit del sobre = 645a4d39e771f11f8392d27c7f3f59f103ac60a3 (= HEAD empaquetado)
+#
+# salida literal del empaquetado (fragmento):
+#
+#     ==> merging the conformance receipts of this build into hodei-artifacts-api-0.2.0-x86_64.conformance.json
+#     conformance report: /.../dist-test-hsp396/hodei-artifacts-api-0.2.0-x86_64.conformance.json (2 observation(s) of build 645a4d39e771)
+#     conformance:    /.../dist-test-hsp396/hodei-artifacts-api-0.2.0-x86_64.conformance.json
+#
+# linea que el empaquetado anade a SHA256SUMS (raiz del bundle, SIN subdirectorio):
+#
+#     d93063dbe16e92db8c8dee8e6ab6a9f84078723a502b661da52d629a85f8b23f  hodei-artifacts-api-0.2.0-x86_64.conformance.json
+#
+# seccion conformance del manifiesto firmado (el vinculo F09 reutilizando el manifiesto):
+#
+#     {
+#       "report": {
+#         "filename": "hodei-artifacts-api-0.2.0-x86_64.conformance.json",
+#         "sha256": "d93063dbe16e92db8c8dee8e6ab6a9f84078723a502b661da52d629a85f8b23f"
+#       },
+#       "observations": 2
+#     }
+#     manifest commit: 645a4d39e771f11f8392d27c7f3f59f103ac60a3
+#     oci digest: sha256:7386832944c732ea1064592883a2028e3c37835fb61507b10aa142a11a904fa1
+#     oci archive sha256: b2952c0c36a86d376b4fd9441184b405dfefbc0ef7a30af02ebeed9ac842e213
+#     tarball sha256: 79d914effb344489385a3b7d7e621650e4a5e34a6693a513e70391e60d07a31f
+#
+# contenido del informe (ObservationReport del build; version real del cliente y ruta del caso):
+#
+#     {
+#       "commit": "645a4d39e771f11f8392d27c7f3f59f103ac60a3",
+#       "observations": [
+#         { "case": "npm_installs_through_a_group_and_again_offline_from_the_cache",
+#           "client_version": "npm 11.12.1", "commit": "645a4d3...",
+#           "outcome": "pass", "route": "/npm/npm-all/left-pad", "suite": "hsp111_npm_cli" },
+#         { "case": "npm_publishes_installs_tags_deprecates_and_cannot_unpublish",
+#           "client_version": "npm 11.12.1", "commit": "645a4d3...",
+#           "outcome": "pass", "route": "/npm/npm-hosted/@acme/widget", "suite": "hsp111_npm_cli" }
+#       ]
+#     }
+#
+# salida literal del verificador (VERDE del AC#1; exit 0):
+#
+#     hodei-artifacts-api-0.2.0-x86_64.conformance.json: La suma coincide
+#     conformance: 2 observation(s) of build 645a4d39e771 linked to artifact sha256:7386832944c732ea1064592883a2028e3c37835fb61507b10aa142a11a904fa1
+#     OK: verified hodei-artifacts-api v0.2.0 (x86_64) commit=645a4d39e771 oci_digest=sha256:7386832944c732ea1064592883a2028e3c37835fb61507b10aa142a11a904fa1 signing=openpgp-detached/ephemeral-local
+#
+# La guarda de rutas queda INTACTA: sobre un dist re-firmado coherentemente (clave
+# efimera de laboratorio) con una linea `conformance-receipts/injected.json` inyectada
+# en SHA256SUMS, el verificador del arbol fijado sigue denegando:
+#
+#     error: unsafe path in SHA256SUMS: conformance-receipts/injected.json
+#     verify-exit=1
+#
+# Negativos del vinculo (verificador del fix; dists de laboratorio re-firmados de forma
+# coherente; el codigo del verificador es el commiteado en 863efda y no cambia despues):
+#
+#   observacion de otro build dentro del informe:
+#     conformance observation `hsp111_npm_cli::npm_publishes_installs_tags_deprecates_and_cannot_unpublish` belongs to build another-build-deadbeef, but the report envelope names build 305dd66...: a report that contradicts itself verifies nothing
+#     -> exit 1
+#   informe completo de otro build:
+#     the conformance report belongs to build 1111..., not to the release build 305dd66...: the receipt of another build is not the evidence of this artifact
+#     -> exit 1
+#   un caso observado dos veces:
+#     the conformance report observes `hsp111_npm_cli::npm_installs_through_a_group_and_again_offline_from_the_cache` twice: one case, one run
+#     -> exit 1
+#   release sin informe (manifiesto con "report": null):
+#     NOT_RUN: conformance report not recorded for x86_64: the release ships without a report of its own execution
+#     OK: verified ... (exit 0: la ausencia es explicitamente no verificado, nunca un fallo)
+#
+# Invalidacion del positivo previo (productor, 1cd5f67):
+#
+#     test a_later_failure_of_the_same_case_replaces_the_positive_receipt ... ok
+#     test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5 filtered out; finished in 0.36s
+#   (y dentro de la corrida completa: test result: ok. 6 passed; 0 failed)
+#
+# Baterias sobre 645a4d3 (todas en verde):
+#   hodei-catalog --lib        : test result: ok. 459 passed; 0 failed
+#   ci_suites                  : test result: ok. 11 passed; 0 failed
+#   hsp243_user_guides         : test result: ok. 7 passed; 0 failed
+#   architecture_fitness       : test result: ok. 15 passed; 0 failed
+#   hsp142 (con carril Dgraph): test result: ok. 9 passed; 0 failed
+#   hsp385_console_fixture     : test result: ok. 17 passed; 0 failed
+#   hsp111_npm_cli (Dgraph+npm): test result: ok. 6 passed; 0 failed
+#   cargo fmt --all --check    : OK (exit 0)
+#   cargo clippy --workspace --all-targets -- -D warnings : Finished, exit 0
+#
+# Nota de semantica declarada: cada commit invalida los recibos del anterior (los
+# recibos llevan el commit del build que corrio); una release empaqueta solo los
+# recibos de SU build y los demas se quedan fuera con linea en el log. Asi, el cambio
+# de 1cd5f67 a 645a4d3 obligo a re-ejecutar hsp111 antes de empaquetar: el ciclo real
+# se ejercito desde el commit, y el guardabosques de arbol limpio denego la corrida
+# intermedia con el arreglo sin commitear (salida literal:
+# "error: the working tree is dirty (or not a git checkout): a release must be built
+#  from committed sources.").
+#
+# Lo que NO se afirma: que el despliegue real consuma y acredite este informe (fuera
+# de alcance, enlaza con Distribution & Deployment); que los recibos lleven firma del
+# productor (la identidad la da el sobre del informe + el manifiesto firmado); ni que
+# release-bundle.sh declare el informe como componente del bundle (el vinculo vive en
+# el manifiesto por arquitectura, que el bundle ya verifica).
