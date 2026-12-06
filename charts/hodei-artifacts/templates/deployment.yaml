@@ -11,11 +11,19 @@ metadata:
     hodei.io/storage-provider: {{ $binding.provider }}
 spec:
   replicas: {{ include "hodei.replicas" . }}
+  # HSP-407: the strategy comes from the storage contract. Under the
+  # filesystem authority (one writer) it is Recreate: no rollingUpdate block
+  # renders, the old pod ends before the new one starts, so a rollout can
+  # never surge a second writer onto the same CAS claim. The S3 authorities
+  # keep the overlapping rollout with the declared surge bounds.
   strategy:
-    type: RollingUpdate
+    type: {{ $binding.strategy }}
+    {{- if eq $binding.strategy "RollingUpdate" }}
+    {{- with .Values.deployment.rollingUpdate }}
     rollingUpdate:
-      maxUnavailable: 0
-      maxSurge: 1
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- end }}
   selector:
     matchLabels:
       {{- include "hodei.selectorLabels" . | nindent 6 }}

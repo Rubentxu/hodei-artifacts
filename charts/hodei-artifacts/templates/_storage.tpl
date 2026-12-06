@@ -165,6 +165,31 @@ redundancy belongs to the balanced profile. */}}
 {{- end -}}
 {{- end -}}
 
+{{- /* The rollout strategy of the API Deployment (HSP-407). The filesystem
+authority allows exactly one writer: a rolling update surges a second pod
+onto the same CAS claim while the old one still writes it, so under the
+filesystem provider the strategy is Recreate (the old pod ends before the
+new one starts) and an explicit incompatible declaration fails the render.
+Empty (the default) lets the authority decide; the S3 authorities keep the
+overlapping rollout. */}}
+{{- $declaredStrategy := trim (toString (default "" $v.deployment.strategy)) -}}
+{{- if $declaredStrategy -}}
+{{- if not (has $declaredStrategy (list "Recreate" "RollingUpdate")) -}}
+{{- fail (printf "deployment.strategy must be Recreate or RollingUpdate (got %q): it names how the API Deployment rolls out, there is no third option" $declaredStrategy) -}}
+{{- end -}}
+{{- if and (eq $provider "filesystem") (ne $declaredStrategy "Recreate") -}}
+{{- fail (printf "deployment.strategy %q under the filesystem authority would run two writers: a rolling update surges a second pod onto the same CAS claim while the old one still writes it; the single writer requires Recreate" $declaredStrategy) -}}
+{{- end -}}
+{{- end -}}
+{{- $strategy := $declaredStrategy -}}
+{{- if not $strategy -}}
+{{- if eq $provider "filesystem" -}}
+{{- $strategy = "Recreate" -}}
+{{- else -}}
+{{- $strategy = "RollingUpdate" -}}
+{{- end -}}
+{{- end -}}
+
 {{- /* Double replication is a declared-data warning, never a topology
 change: Garage keeping N copies on a StorageClass that also replicates
 multiplies the writes without multiplying the real durability. */}}
@@ -218,6 +243,7 @@ provider filesystem cannot even reach this point: they failed above. */}}
   "doubleReplicationRisk" $doubleReplicationRisk
   "existingClaim" $existingClaim
   "casPath" $casPath
+  "strategy" $strategy
 -}}
 {{- $out | toJson -}}
 {{- end -}}

@@ -26,6 +26,18 @@ imagePullSecrets: []
 
 replicaCount: 2
 
+# Rollout strategy of the API Deployment (HSP-407). Empty lets the storage
+# contract decide: Recreate under the filesystem authority (a rolling update
+# would surge a second pod onto the same CAS claim while the old one still
+# writes it), RollingUpdate for the S3 authorities. An explicit non-Recreate
+# strategy under the filesystem provider fails the render. Under Recreate
+# every upgrade has a short interruption: that is the price of one writer.
+deployment:
+  strategy: ""
+  rollingUpdate:
+    maxUnavailable: 0
+    maxSurge: 1
+
 # Maps to HODEI_<SECTION>__<KEY>; see docs/community/configuration.md.
 config:
   server:
