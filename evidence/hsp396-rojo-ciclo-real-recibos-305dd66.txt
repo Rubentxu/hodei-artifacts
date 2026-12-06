@@ -1,0 +1,68 @@
+# HSP-396 F07: el ciclo real empaquetar->verificar rechaza el bundle que lleva sus propios recibos (ROJO)
+#
+# arbol ejecutado: 305dd6656fb8a0497c35d9ba4e773a202c9f4b27 (origin/main en el momento del brief)
+# rama: feat/hsp-396-fix04-release-evidence-chain (worktree hodei-artifacts-wt-hsp396)
+# fecha real de la corrida: 2026-12-06 (tarde, CET)
+#
+# Lo que esta evidencia certifica y lo que no. Certifica que, sobre el arbol
+# 305dd66 SIN tocar, el ciclo real scripts/package-oci.sh -> scripts/verify-release.sh
+# empaqueta los recibos de conformance reales (producidos por tests/hsp111_npm_cli.rs
+# contra un despliegue real con npm, en el carril Dgraph hsp396) como sidecars en un
+# SUBDIRECTORIO (conformance-receipts/*.json) que entran en SHA256SUMS con rutas que
+# llevan '/', y que su propio verificador rechaza el bundle completo con
+# "error: unsafe path in SHA256SUMS" y exit 1: una release con recibos NO es
+# verificable por su propio verificador. Ese era el hueco F07 de la reauditoria del
+# 06-12. NO certifica el comportamiento corregido: el fix vive en los commits
+# siguientes de esta rama y su evidencia se acreditara alli por SHA.
+# Este commit es EVIDENCIA DEL ROJO, no la entrega (el mensaje del commit lo dice).
+#
+# Clave de firma: efimera local generada por el propio package-oci.sh
+# (SIGNING_KEY_MODE=ephemeral-local, GNUPGHOME temporal, %no-protection), tal y como
+# exige el brief; el dist es de prueba (dist-test-hsp396).
+#
+# comandos (en ese orden, arbol limpio en 305dd66):
+#   cd hodei-artifacts-wt-hsp396
+#   CARGO_TARGET_DIR=$PWD/target cargo build --release --no-default-features \
+#     --features vendored-openssl --bin hodei-artifacts-api
+#   CARGO_TARGET_DIR=$PWD/target HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19466 \
+#     HODEI_GRAPH_IT_ADMIN=127.0.0.1:19465 HODEI_GRAPH_IT_USER=groot \
+#     HODEI_GRAPH_IT_PASSWORD=password HODEI_REQUIRE_IT=1 \
+#     cargo test --test hsp111_npm_cli -- --test-threads=1
+#   CARGO_TARGET_DIR=$PWD/target scripts/package-oci.sh "$PWD/dist-test-hsp396"
+#   scripts/verify-release.sh dist-test-hsp396
+#
+# salida literal de la suite hsp111 (los recibos SON reales, no inventados):
+#
+#     test the_catalog_can_be_seeded ... ok
+#     test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 35.90s
+#
+# recibos producidos (target/uat/hsp111-npm-receipts/, commit del sobre = 305dd66...):
+#   npm_installs_through_a_group_and_again_offline_from_the_cache.json
+#   npm_publishes_installs_tags_deprecates_and_cannot_unpublish.json
+#
+# salida literal del empaquetado (fragmento; package-oci.sh exit 0):
+#
+#     ==> packaging conformance receipts
+#     conformance-receipts: /.../dist-test-hsp396/conformance-receipts
+#     ==> signing SHA256SUMS and hodei-artifacts-api-0.2.0-x86_64.manifest.json with OpenPGP (ephemeral-local)
+#
+# las lineas que el empaquetado anade a SHA256SUMS (rutas con subdirectorio):
+#
+#     7545a9c96b3dae000113b3d884924ce08bfa8276f10ffd2cb566ad6314eb1e63  conformance-receipts/npm_installs_through_a_group_and_again_offline_from_the_cache.json
+#     4518ba0ae95211413c902c434bd61b7dc1692675a0eeec8bfe946ec5dd652012  conformance-receipts/npm_publishes_installs_tags_deprecates_and_cannot_unpublish.json
+#
+# salida literal del verificador (el ROJO de F07, extremo a extremo):
+#
+#     error: unsafe path in SHA256SUMS: conformance-receipts/npm_installs_through_a_group_and_again_offline_from_the_cache.json
+#     verify-exit=1
+#
+# digest del artefacto del dist de prueba (para correlacionar con el fix):
+#   oci-digest: sha256:e1ab78dd6073222e5f124db1e41998178ee0e252c6e58f3df0cf0386ed7bd028
+#   sha256(SHA256SUMS): 3fa363a67edbc212f845a8a5c6a51243bdcdd4af32c3191f3ea63eba1e806f0b
+#   sha256(manifest.json): 13821483cad5e72dad83d1a3590dfa77c757bcc6545db32ddbe0fdcaf63e740c
+#
+# Lo que NO se afirma: que el contenido de los recibos se haya re-verificado aqui con
+# verify_observation (eso lo acredito los propios tests de la suite con
+# accredit_its_own_receipt, verdes en la corrida de arriba); que el bundle sin recibos
+# falle (no se ha probado ese caso en esta corrida: no es el hueco); ni ninguna
+# propiedad del fix posterior.
