@@ -3410,21 +3410,19 @@ impl CatalogReader for DgraphCatalogStore {
             .and_then(serde_json::Value::as_array)
             .cloned()
             .unwrap_or_default();
-        let more = nodes.len() > limit;
         // The exact index orders the names; the version settles the rows of
         // the same name, as text. The order of the identity is finished
         // here, where it can be made total, and never left to the store's
         // order of rows that share a key.
-        let mut items: Vec<AssetRecord> = nodes
-            .into_iter()
-            .take(limit)
+        let mut fetched: Vec<AssetRecord> = nodes
+            .iter()
             .map(|node| {
-                let row = AssetRow::from_node(&node)?;
+                let row = AssetRow::from_node(node)?;
                 let path = row.asset_path.clone();
                 row.into_record(principal_account, repository, &path)
             })
             .collect::<Result<Vec<_>, CatalogError>>()?;
-        items.sort_by(|one, other| {
+        fetched.sort_by(|one, other| {
             one.coordinates
                 .package_name
                 .cmp(&other.coordinates.package_name)
@@ -3434,6 +3432,54 @@ impl CatalogReader for DgraphCatalogStore {
                         .cmp(&other.coordinates.package_version)
                 })
         });
+        // The window of the graph was cut with `first`, and a cut lands
+        // **inside the last group of one name**, in an order of its own.
+        // A name whose rows the cut split would lose the rows it left
+        // behind: they sort before the cursor this page would name, and no
+        // window that follows it would ever see them again. So the group
+        // the cut touched is read **whole**, by the canonical key of the
+        // name, and the page is cut where the identity can hold it.
+        let cut = fetched.len() > limit;
+        let items: Vec<AssetRecord> = if cut && let Some(boundary) = fetched.last() {
+            let boundary_name = boundary.coordinates.package_name.clone();
+            let mut whole: Vec<AssetRecord> = fetched
+                .iter()
+                .filter(|asset| asset.coordinates.package_name != boundary_name)
+                .cloned()
+                .chain(
+                    self.assets_of_package(principal_account, repository, prefix, &boundary_name)
+                        .await?,
+                )
+                .filter(|asset| match after {
+                    None => true,
+                    Some((name, version)) => {
+                        (
+                            asset.coordinates.package_name.as_str(),
+                            asset.coordinates.package_version.as_str(),
+                        ) > (name, version)
+                    }
+                })
+                .collect();
+            whole.sort_by(|one, other| {
+                one.coordinates
+                    .package_name
+                    .cmp(&other.coordinates.package_name)
+                    .then_with(|| {
+                        one.coordinates
+                            .package_version
+                            .cmp(&other.coordinates.package_version)
+                    })
+            });
+            whole.truncate(limit);
+            whole
+        } else {
+            fetched
+        };
+        // A page that filled to the limit may have more behind it; a short
+        // one walked the prefix to its end. One extra empty page is what a
+        // walk that lands exactly on the last row pays, and the honest
+        // cost of not guessing.
+        let more = items.len() == limit;
         Ok(CatalogPage { items, more })
     }
 
