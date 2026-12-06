@@ -494,7 +494,7 @@ fi
 # wrapper INSIDE the bound so the rusage covers the real process tree.
 run_step() {
     local command="$1" log="$2"
-    local usage="${log}.${BASHPID:-$$}.usage" start end step_pid
+    local usage="${log}.${BASHPID:-$$}.usage" start end step_pid step_pgid
     local -a wrapper=()
     : > "${usage}"
     if [ "${HAVE_TIME}" = "1" ]; then
@@ -503,18 +503,28 @@ run_step() {
 
     start="$(now_ms)"
     if [ "${BUDGET_ACTIVE}" = "1" ]; then
-        # Paso cercado (HSP-392): en su propio grupo de procesos y
-        # registrado, para que el presupuesto pueda parar ESTE arbol y
-        # solo este.
+        # Paso cercado (HSP-392): se registra el GRUPO REAL del paso, no su
+        # pid. En el shell principal con `set -m` el paso es lider de su
+        # grupo (pgid == pid), pero dentro del subshell worker de la lane
+        # paralela NO lo es (bash 5.3: hereda el grupo del worker), y un
+        # kill -- -pid ajeno a un grupo falla con ESRCH. El pgid leido de ps
+        # es correcto en ambos carriles; si el paso ya termino, no hay nada
+        # que registrar.
         if [ "${USE_BOUNDED}" = "1" ]; then
             bounded "${wrapper[@]}" bash -c "${command}" > "${log}" 2>&1 &
         else
             "${wrapper[@]}" bash -c "${command}" > "${log}" 2>&1 &
         fi
         step_pid=$!
-        register_worker "${step_pid}"
+        step_pgid="$(ps -o pgid= -p "${step_pid}" 2>/dev/null || true)"
+        step_pgid="$(printf '%s' "${step_pgid}" | tr -d '[:space:]')"
+        if [ -n "${step_pgid}" ]; then
+            register_worker "${step_pgid}"
+        fi
         if wait "${step_pid}" 2>/dev/null; then STEP_EXIT=0; else STEP_EXIT=$?; fi
-        unregister_worker "${step_pid}"
+        if [ -n "${step_pgid}" ]; then
+            unregister_worker "${step_pgid}"
+        fi
     elif [ "${USE_BOUNDED}" = "1" ]; then
         bounded "${wrapper[@]}" bash -c "${command}" > "${log}" 2>&1 && STEP_EXIT=0 || STEP_EXIT=$?
     else
@@ -910,6 +920,7 @@ run_parallel_lane() {
     local -a active_pids=()
     local -a all_pids=()
     local -a worker_gates=()
+    local -a worker_idxs=()
     local -a worker_results=()
     local -a worker_outs=()
     local -a worker_errs=()
@@ -958,28 +969,51 @@ run_parallel_lane() {
                 "${test_threads}" "${command}" "${reason}" "parallel_isolated"
         ) < /dev/null > "${out_file}" 2> "${err_file}" &
         pid=$!
+        # El fencing de esta lane (HSP-392) vive en el GRUPO del worker: con
+        # el `set -m` del presupuesto, este subshell SI es lider de su grupo
+        # (pgid == pid) y contiene al paso y todo su arbol; el paso interior
+        # no es lider, asi que el registro que importa es este. Solo con
+        # presupuesto: sin el no hay vigilante ni registro que mantener.
+        if [ "${BUDGET_ACTIVE}" = "1" ]; then
+            register_worker "${pid}"
+        fi
         active_pids+=("${pid}")
         all_pids+=("${pid}")
         worker_gates+=("${gate}")
+        worker_idxs+=("${idx}")
         worker_results+=("${res_file}")
         worker_outs+=("${out_file}")
         worker_errs+=("${err_file}")
     done
 
-    local i worker_rc
+    local i worker_rc safe_gate
     for i in "${!all_pids[@]}"; do
         worker_rc=0
         wait "${all_pids[$i]}" || worker_rc=$?
+        if [ "${BUDGET_ACTIVE}" = "1" ]; then
+            unregister_worker "${all_pids[$i]}"
+        fi
         if [ -s "${worker_outs[$i]}" ]; then
             cat "${worker_outs[$i]}"
         fi
         if [ -s "${worker_errs[$i]}" ]; then
             cat "${worker_errs[$i]}" >&2
         fi
-        # Fail-closed guard if a background worker died before writing its result.
+        # Fail-closed guard if a background worker died before writing its
+        # result. If the budget did it (fencing of the worker group), the
+        # honest label is NOT_RUN: a cancellation is not a failure.
         if [ ! -s "${worker_results[$i]}" ]; then
-            write_result_file "${worker_results[$i]}" "${worker_gates[$i]}" "FAIL" 0 "${worker_rc:-1}" \
-                "worker paralelo termino inesperadamente (codigo ${worker_rc:-1})"
+            if budget_expired; then
+                safe_gate="$(printf '%s' "${worker_gates[$i]}" | tr ':' '_')"
+                write_result_file "${worker_results[$i]}" "${worker_gates[$i]}" "NOT_RUN" 0 "${worker_rc:-1}" \
+                    "cancelado por presupuesto agotado (fencing del grupo del worker); codigo de salida ${worker_rc:-1}"
+                append_phase_file "${PHASES_DIR}/${worker_idxs[$i]}_${safe_gate}.tsv" \
+                    "${worker_gates[$i]}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+                printf '  %-28s %-8s %s\n' "${worker_gates[$i]}" "NOT_RUN" "presupuesto agotado (worker cancelado)"
+            else
+                write_result_file "${worker_results[$i]}" "${worker_gates[$i]}" "FAIL" 0 "${worker_rc:-1}" \
+                    "worker paralelo termino inesperadamente (codigo ${worker_rc:-1})"
+            fi
         fi
     done
 }
