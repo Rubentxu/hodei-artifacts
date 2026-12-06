@@ -56,6 +56,20 @@ pub struct Won {
     pub bytes: Vec<u8>,
 }
 
+/// What a group resolution won for a **blob** (HSP-409): the leaf
+/// member and the row that serves the digest. The bytes are **not**
+/// read here: the winner is served through the strict read of the data
+/// plane by the caller, after the resolution and its gates are done --
+/// so a HEAD never opens a body, and a GET streams from what was
+/// verified, bound to the member that won and to no other.
+pub struct WonBlob {
+    /// The leaf member that serves the content.
+    pub member: RepositoryDescriptor,
+    /// The row of the winning member: the digest it references and the
+    /// length it declares, what the strict read verifies against.
+    pub asset: hodei_catalog::AssetRecord,
+}
+
 /// How the query to a member ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Step {
@@ -78,15 +92,17 @@ impl Step {
     }
 }
 
-/// The resolution: what won (or the error) and the order of what was queried.
-pub struct Resolution {
+/// The resolution of one query: what won (or the error) and the order
+/// of what was queried. The outcome's type is the winner's: a manifest
+/// wins its bytes, a blob wins the member and its row.
+pub struct Resolution<T> {
     /// The result.
-    pub outcome: Result<Won, OciFailure>,
+    pub outcome: Result<T, OciFailure>,
     /// Each queried member, in order, with its result.
     pub trail: Vec<(String, Step)>,
 }
 
-impl Resolution {
+impl<T> Resolution<T> {
     /// The trail in one line: `first:miss,second:hit`.
     pub fn trail_line(&self) -> String {
         self.trail
@@ -366,7 +382,7 @@ pub async fn the_manifest(
     group: &RepositoryDescriptor,
     reference: &str,
     headers: &HeaderMap,
-) -> Resolution {
+) -> Resolution<Won> {
     let mut trail: Vec<(String, Step)> = Vec::new();
     let outcome = resolve_manifest(state, context, group, reference, headers, &mut trail).await;
     Resolution { outcome, trail }
@@ -520,15 +536,18 @@ async fn resolve_manifest(
 
 /// A blob of the group, by its digest.
 ///
-/// The blob is addressed by digest: it is only served after checking that the
-/// bytes **are** the requested digest.
+/// The blob is addressed by digest: the winner is the first member whose
+/// row references it, after its trust gate. The bytes are **not** read
+/// here (HSP-409): the caller serves the winning row through the strict
+/// read, so the member cannot change mid-stream and a HEAD never opens
+/// a body.
 pub async fn the_blob(
     state: &AppState,
     context: &VerifiedContext,
     group: &RepositoryDescriptor,
     digest: &str,
     headers: &HeaderMap,
-) -> Resolution {
+) -> Resolution<WonBlob> {
     let mut trail: Vec<(String, Step)> = Vec::new();
     let outcome = resolve_blob(state, context, group, digest, headers, &mut trail).await;
     Resolution { outcome, trail }
@@ -541,7 +560,7 @@ async fn resolve_blob(
     digest: &str,
     headers: &HeaderMap,
     trail: &mut Vec<(String, Step)>,
-) -> Result<Won, OciFailure> {
+) -> Result<WonBlob, OciFailure> {
     let reader = state
         .catalog_reader
         .as_ref()
@@ -583,20 +602,13 @@ async fn resolve_blob(
                     }
                 });
             }
-            // The bytes are read **after** the gate: what cannot
-            // be served is not materialized.
-            let bytes = match crate::oci::proxy::the_bytes(state, &resolved.asset).await {
-                Ok(bytes) => bytes,
-                Err(failure) => {
-                    trail.push((key, Step::Error));
-                    return Err(failure);
-                }
-            };
+            // The winner is the member and its row. The bytes are the
+            // caller's strict read of that row: no member is consulted
+            // again, and nothing is materialized here.
             trail.push((key.clone(), Step::Hit));
-            return Ok(Won {
+            return Ok(WonBlob {
                 member,
-                digest: resolved.asset.digest,
-                bytes,
+                asset: resolved.asset,
             });
         }
         let asset =
@@ -623,19 +635,8 @@ async fn resolve_blob(
                 }
             });
         }
-        let bytes = match the_bytes(state, &asset).await {
-            Ok(bytes) => bytes,
-            Err(failure) => {
-                trail.push((key, Step::Error));
-                return Err(failure);
-            }
-        };
         trail.push((key.clone(), Step::Hit));
-        return Ok(Won {
-            member,
-            digest: ContentDigest::sha256(digest),
-            bytes,
-        });
+        return Ok(WonBlob { member, asset });
     }
     Err(OciFailure::blob_unknown(format!(
         "the repository does not reference {digest}"

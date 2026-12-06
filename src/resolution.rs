@@ -1281,11 +1281,9 @@ pub(crate) async fn the_resolved_asset(
 }
 
 // The seam of the verified read is the contract the serving lanes take
-// (HSP-409 OCI, HSP-410 Raw, HSP-411 APM/HF converge on it); until a
-// handler adopts it, the compiler sees no caller. The focal tests hold
-// the contract meanwhile -- that is the declared state of this task,
-// not a forgotten path.
-#[allow(dead_code)]
+// (HSP-409 OCI, HSP-410 Raw, HSP-411 APM/HF converge on it). The OCI
+// lane adopted it (HSP-409): the compiler sees its caller today. The
+// other lanes adopt the same functions, not variants of them.
 /// The largest content the verified read serves through the reserved
 /// buffer of the small route (HSP-405): at or under it, the LST-01
 /// verdict and the lease of the joint RAM pool; above it, the private
@@ -1300,7 +1298,6 @@ pub(crate) const THE_VERIFIED_SMALL_BYTES: u64 = 1024 * 1024;
 /// and no authorization state travels inside -- the trust and the Cedar
 /// verdicts were taken by the caller **before** the first byte is read,
 /// and nothing here caches or extends them.
-#[allow(dead_code)]
 pub(crate) fn the_verified_reader(
     state: &AppState,
 ) -> Result<hodei_hub::verified_read::VerifiedReader, ResolutionError> {
@@ -1336,7 +1333,6 @@ pub(crate) fn the_verified_reader_of(
 /// Translates a verified-read verdict into the seam's error, and no
 /// further: the port keeps its own names, the HTTP adapter speaks in
 /// statuses.
-#[allow(dead_code)]
 pub(crate) fn the_verified_error(
     error: &hodei_hub::verified_read::VerifiedReadError,
 ) -> ResolutionError {
@@ -1375,7 +1371,6 @@ pub(crate) fn the_verified_error(
 /// stream ends in an error and the client sees a cut body, never a
 /// padded one. The budget lease travels inside the body and dies with
 /// it, at completion or at cancellation.
-#[allow(dead_code)]
 pub(crate) fn the_verified_body(content: hodei_hub::verified_read::VerifiedContent) -> Body {
     the_verified_window_body(content, None)
 }
@@ -1383,7 +1378,6 @@ pub(crate) fn the_verified_body(content: hodei_hub::verified_read::VerifiedConte
 /// The window of the verified content as a response body: the interval a
 /// strict range serves, carved from **what was verified** -- never from
 /// the source again. `None` serves the whole.
-#[allow(dead_code)]
 pub(crate) fn the_verified_window_body(
     content: hodei_hub::verified_read::VerifiedContent,
     window: Option<(u64, u64)>,
