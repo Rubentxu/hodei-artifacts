@@ -98,7 +98,9 @@ use crate::publication::{
     publish_immutable_idempotent,
 };
 use crate::resolution::CacheStatus;
-use crate::upload_budget::{UploadBudget, UploadBudgetRefusal, UploadLease};
+use crate::upload_budget::{
+    UploadBudget, UploadBudgetRefusal, UploadLease, ValidationJoin, ValidationOutcome,
+};
 
 /// The chunk the CAS delivers per read: the same size the other
 /// dialects stream with, and the one that keeps the server's RSS
@@ -1148,65 +1150,118 @@ async fn the_proxy_archive_of(
         validator: apm::VALIDATOR_VERSION.to_string(),
         identity: format!("{}@{version}", package.id()),
     };
-    let mut validated_bytes: Option<Bytes> = None;
-    if !state.upload_budget.the_validation_verdict(&verdict_key) {
-        // The archive occupies the deployment's budget like an upload of
-        // the same bytes would: one concurrency slot and its own bytes,
-        // acquired in the budget's fixed order before the read.
-        let lease = state
-            .upload_budget
-            .acquire(length as usize)
-            .await
-            .map_err(Failure::from)?;
-        let bytes = the_content_store(state)?
-            .get(&served.asset.digest)
-            .await
-            .map_err(|error| the_blob_error(&error))?;
-        let package_for_verify = package.clone();
-        let version_for_verify = version.to_string();
-        // The validation is CPU-bound: it never stalls the reactor, and the
-        // lease travels with the worker — a request cancelled mid-validation
-        // leaves the worker holding the reservation until the bytes die
-        // with it. The single read that validates is the one that serves.
-        let (verified, bytes, lease) =
-            crate::upload_budget::with_lease_on_worker(lease, Bytes::from(bytes), move |buffer| {
-                apm::verify_package(buffer, &package_for_verify, &version_for_verify)
-            })
-            .await
-            .map_err(|_| Failure::Raw(RawApiError::Internal))?;
-        drop(lease);
-        match verified {
-            Ok(_) => {
-                state.upload_budget.record_validation(verdict_key);
-                validated_bytes = Some(bytes);
-            }
-            Err(apm::PackageError::TooLarge) => {
-                return Err(Failure::Raw(RawApiError::PayloadTooLarge));
-            }
-            Err(_) => {
-                return Err(Failure::the_problem(
-                    StatusCode::BAD_GATEWAY,
-                    "invalid",
-                    "the upstream did not deliver a package this dialect accepts",
-                ));
+    let mut validated: Option<(Bytes, UploadLease)> = None;
+    // Validate **once** per burst (HSP-395): the validation of a key is a
+    // singleflight. The first consumer that finds neither a recorded
+    // verdict nor a live flight leads it; the rest wait for its settled
+    // verdict — ten consumers of the same ZIP put ONE structural
+    // validation in the air. A trust admission above and the authorization
+    // of the surface are judged **per request** and never travel with the
+    // verdict.
+    loop {
+        match state.upload_budget.the_validation_flight(&verdict_key) {
+            ValidationJoin::Recorded => break,
+            ValidationJoin::Followed(follower) => match follower.the_verdict().await {
+                ValidationOutcome::Validated => break,
+                // The followers answer the leader's refusal without
+                // re-validating: a zip bomb one consumer uncovered is a
+                // refusal for every concurrent consumer of the same bytes.
+                // (The leader that uncovered a size past the dialect's
+                // own cap answered `413`; the follower answers the
+                // generic refusal of the dialect.)
+                ValidationOutcome::Rejected => {
+                    return Err(Failure::the_problem(
+                        StatusCode::BAD_GATEWAY,
+                        "invalid",
+                        "the upstream did not deliver a package this dialect accepts",
+                    ));
+                }
+                // The leader died before settling — its request was
+                // cancelled mid-validation. Nobody owns the verdict, so
+                // this consumer leads the flight again instead of
+                // answering from an outcome nobody settled.
+                ValidationOutcome::Abandoned => continue,
+            },
+            ValidationJoin::Led(leader) => {
+                // The archive occupies the deployment's budget like an
+                // upload of the same bytes would: one concurrency slot
+                // and its own bytes, acquired in the budget's fixed order
+                // before the read.
+                let lease = state
+                    .upload_budget
+                    .acquire(length as usize)
+                    .await
+                    .map_err(Failure::from)?;
+                let bytes = the_content_store(state)?
+                    .get(&served.asset.digest)
+                    .await
+                    .map_err(|error| the_blob_error(&error))?;
+                let package_for_verify = package.clone();
+                let version_for_verify = version.to_string();
+                // The validation is CPU-bound: it never stalls the
+                // reactor, and the lease travels with the worker — a
+                // request cancelled mid-validation leaves the worker
+                // holding the reservation until the bytes die with it.
+                // The single read that validates is the one that serves;
+                // the SHA-256 the read recomputes runs under this lease,
+                // inside the budget (HSP-395).
+                let (verified, bytes, lease) = crate::upload_budget::with_lease_on_worker(
+                    lease,
+                    Bytes::from(bytes),
+                    move |buffer| {
+                        apm::verify_package(buffer, &package_for_verify, &version_for_verify)
+                    },
+                )
+                .await
+                .map_err(|_| Failure::Raw(RawApiError::Internal))?;
+                match verified {
+                    Ok(_) => {
+                        leader.settle(true);
+                        // The bytes stay with the lease that names them:
+                        // the reservation dies when the body dies.
+                        validated = Some((Bytes::from(bytes), lease));
+                    }
+                    Err(apm::PackageError::TooLarge) => {
+                        leader.settle(false);
+                        return Err(Failure::Raw(RawApiError::PayloadTooLarge));
+                    }
+                    Err(_) => {
+                        leader.settle(false);
+                        return Err(Failure::the_problem(
+                            StatusCode::BAD_GATEWAY,
+                            "invalid",
+                            "the upstream did not deliver a package this dialect accepts",
+                        ));
+                    }
+                }
+                break;
             }
         }
     }
     let body = if head {
         Body::empty()
     } else {
-        match validated_bytes {
+        match validated {
             // The very bytes that were validated, served without a second
-            // read of the CAS.
-            Some(bytes) => Body::from(bytes),
-            // A fresh verdict answered the validation: the GET reads the
-            // archive once, to serve it.
+            // read of the CAS, and never without their reservation: the
+            // lease travels inside the body (HSP-395).
+            Some((bytes, lease)) => the_leased_body(lease, bytes),
+            // A previously validated download — or a verdict just settled
+            // by another consumer — streams the way Hosted serves: CAS
+            // chunks that go out as they arrive, never the whole archive
+            // in memory, and the in-flight chunk sits on the budget under
+            // a lease that dies with the body (HSP-395).
             None => {
-                let bytes = the_content_store(state)?
-                    .get(&served.asset.digest)
+                let store = Arc::clone(the_content_store(state)?);
+                let chunk = (THE_CHUNK as usize)
+                    .min(length as usize)
+                    .max(1);
+                let lease = state
+                    .upload_budget
+                    .acquire(chunk)
                     .await
-                    .map_err(|error| the_blob_error(&error))?;
-                Body::from(bytes)
+                    .map_err(Failure::from)?;
+                the_leased_stream(store, served.asset.digest.clone(), length, lease)
             }
         }
     };
@@ -1708,6 +1763,73 @@ fn the_streamed_body(store: Arc<dyn BlobStore>, digest: ContentDigest, size: u64
             Ok(Some((
                 Bytes::from(bytes),
                 (store, digest, size, offset + length),
+            )))
+        },
+    );
+    Body::from_stream(stream)
+}
+
+/// The validated bytes as a body whose reservation dies with it (HSP-395).
+///
+/// The lease travels inside the body stream: while the bytes it names are
+/// in memory — being written to the client, however long that takes —
+/// their reservation is out on the budget, and dropping the body, at
+/// completion or at cancellation, returns it. There is no window where
+/// the bytes are alive without the budget knowing.
+fn the_leased_body(lease: UploadLease, bytes: Bytes) -> Body {
+    let stream = futures_util::stream::try_unfold(
+        (Some(lease), Some(bytes)),
+        |(lease, bytes)| async move {
+            match bytes {
+                Some(bytes) => Ok::<
+                    Option<(Bytes, (Option<UploadLease>, Option<Bytes>))>,
+                    std::io::Error,
+                >(Some((bytes, (lease, None)))),
+                None => Ok(None),
+            }
+        },
+    );
+    Body::from_stream(stream)
+}
+
+/// The archive as a streaming body under a live reservation (HSP-395).
+///
+/// The same chunks [`the_streamed_body`] serves, with the download's
+/// in-flight chunk reservation travelling inside the stream: a previously
+/// validated download never materializes the whole archive, and the bytes
+/// it does hold in flight sit on the budget until the body dies.
+fn the_leased_stream(
+    store: Arc<dyn BlobStore>,
+    digest: ContentDigest,
+    size: u64,
+    lease: UploadLease,
+) -> Body {
+    let stream = futures_util::stream::try_unfold(
+        (store, digest, size, 0u64, Some(lease)),
+        |(store, digest, size, offset, lease)| async move {
+            if offset >= size {
+                return Ok::<
+                    Option<(
+                        Bytes,
+                        (
+                            Arc<dyn BlobStore>,
+                            ContentDigest,
+                            u64,
+                            u64,
+                            Option<UploadLease>,
+                        ),
+                    )>,
+                    std::io::Error,
+                >(None);
+            }
+            let length = THE_CHUNK.min(size - offset);
+            let bytes = store
+                .read_range(&digest, offset, length)
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+            Ok(Some((
+                Bytes::from(bytes),
+                (store, digest, size, offset + length, lease),
             )))
         },
     );
@@ -2357,15 +2479,16 @@ mod rev03 {
         }
     }
 
-    /// REV-03 AC#2/AC#3, read counter: one GET validates once and serves the
-    /// very bytes it validated; a HEAD right after answers from the verdict
-    /// without re-reading nor re-decompressing; a second GET reads the body
-    /// only. The red run of this cell (commit `0cb137b`, over `41304d5`)
-    /// measured five materializations of the archive for what the contract
-    /// fixes at two: two reads per GET (validate + serve), one full
-    /// re-validation per HEAD, and zero reuse between requests.
+    /// REV-03 AC#2/AC#3, read counter, tightened by HSP-395: one GET
+    /// validates once and serves the very bytes it validated; a HEAD right
+    /// after answers from the verdict without re-reading nor
+    /// re-decompressing; a second GET — a previously validated download —
+    /// streams the body in chunks, without materializing the archive at
+    /// all. The red run of this cell (commit `0cb137b`, over `41304d5`)
+    /// measured five materializations of the archive; REV-03 brought the
+    /// first GET to one; HSP-395 brings the second GET to zero full reads.
     #[tokio::test]
-    async fn the_proxy_reads_the_zip_once_a_head_answers_from_the_verdict_and_a_get_reads_the_body_only()
+    async fn the_proxy_reads_the_zip_once_a_head_answers_from_the_verdict_and_a_get_streams_the_body_only()
      {
         let fixture = the_proxy_fixture(the_roomy_limits()).await;
 
@@ -2390,14 +2513,16 @@ mod rev03 {
              re-validated from zero before REV-03)"
         );
 
-        // The second GET: the verdict holds, only the body is read.
+        // The second GET: the verdict holds, the body streams — never the
+        // whole archive in memory (HSP-395).
         let second = the_proxy_answer(&fixture, false).await;
         assert_eq!(second.status(), StatusCode::OK, "the second GET serves");
         let total = fixture.zip_reads();
         assert_eq!(
-            total, 2,
-            "the second GET reads the archive once, to serve it (it paid \
-             two reads plus a full re-validation before REV-03)"
+            total, 1,
+            "the previously validated download streams its body without a \
+             full read (it materialized the archive once more before \
+             HSP-395, without a reservation)"
         );
     }
 
@@ -2489,6 +2614,90 @@ mod rev03 {
             "the refusal does not materialize the archive"
         );
         drop(drained);
+    }
+
+    /// HSP-395 AC#1, the validation branch: the bytes a GET validated stay
+    /// with the lease that names them for the whole life of the body —
+    /// while the response holds the archive un-consumed, the reservation
+    /// is out on the budget; the body's death returns it. Before the fix
+    /// the lease died inside the handler and the bytes were served
+    /// unreserved.
+    #[tokio::test]
+    async fn the_served_validated_bytes_hold_their_reservation_until_the_body_dies() {
+        let whole = the_roomy_limits().max_in_flight_bytes;
+        let fixture = the_proxy_fixture(the_roomy_limits()).await;
+
+        let answer = the_proxy_answer(&fixture, false).await;
+        assert_eq!(answer.status(), StatusCode::OK, "the GET serves");
+        assert_eq!(
+            whole - fixture.state.upload_budget.available_bytes(),
+            fixture.entry.size_bytes as usize,
+            "the reservation lives while the body holds the bytes it names"
+        );
+
+        // The body dies: the lease dies with it, synchronously.
+        drop(answer);
+        assert_eq!(
+            fixture.state.upload_budget.available_bytes(),
+            whole,
+            "the budget is whole again once the body is gone"
+        );
+    }
+
+    /// HSP-395 AC#1+#2, the prior-verdict branch: a previously validated
+    /// download streams in chunks — no full read of the archive — under a
+    /// live chunk reservation that dies with the body, and the streamed
+    /// bytes are exactly the validated archive: the integrity of the
+    /// recovery holds without materializing (the digest the verdict
+    /// carries is the digest the client receives).
+    #[tokio::test]
+    async fn the_prior_validated_download_streams_under_a_live_reservation_and_keeps_the_digest()
+     {
+        let whole = the_roomy_limits().max_in_flight_bytes;
+        let fixture = the_proxy_fixture(the_roomy_limits()).await;
+        // The verdict exists: the archive was validated once.
+        fixture
+            .state
+            .upload_budget
+            .record_validation(crate::upload_budget::ValidationKey {
+                digest: fixture.entry.digest_hex.clone(),
+                validator: apm::VALIDATOR_VERSION.to_string(),
+                identity: format!("{}@{}", fixture.package.id(), THE_VERSION),
+            });
+
+        let answer = the_proxy_answer(&fixture, false).await;
+        assert_eq!(answer.status(), StatusCode::OK, "the download serves");
+        assert_eq!(
+            fixture.zip_reads(),
+            0,
+            "the download streams without materializing the archive"
+        );
+        // The in-flight chunk sits on the budget while the body lives.
+        let chunk = (THE_CHUNK as usize)
+            .min(fixture.entry.size_bytes as usize)
+            .max(1);
+        assert_eq!(
+            whole - fixture.state.upload_budget.available_bytes(),
+            chunk,
+            "the streaming download holds its chunk reservation while the \
+             body lives"
+        );
+
+        // The streamed bytes are the validated archive: the integrity of
+        // the recovery, demonstrated without materializing on the server.
+        let body = axum::body::to_bytes(answer.into_body(), 1024 * 1024)
+            .await
+            .expect("the streamed body");
+        assert_eq!(
+            sha256_hex(&body),
+            fixture.entry.digest_hex,
+            "the streamed bytes hash to the digest the verdict carries"
+        );
+        assert_eq!(
+            fixture.state.upload_budget.available_bytes(),
+            whole,
+            "the budget is whole again once the body is gone"
+        );
     }
 
     /// REV-03 AC#2, size before materializing: an archive the budget cannot
