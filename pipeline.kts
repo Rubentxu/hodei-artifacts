@@ -195,6 +195,13 @@ pipeline {
                                     // transporte con contadores, en proceso sobre el
                                     // localhost, sin contenedores.
                                     "--test hsp401_read_session_transport",
+                                    // HSP-406: el resume frio verifica el staging por
+                                    // stream. La mitad offline (contador de memoria con
+                                    // allocator contable, mutacion y offset en el
+                                    // almacen de ficheros; ACK perdido y cancelacion en
+                                    // el registro) corre aqui, sin contenedores.
+                                    "--test hsp406_staging_resume_stream",
+                                    "--test hsp406_resume_parity",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",
@@ -832,6 +839,10 @@ pipeline {
                         // necesita contenedor; la mitad observada contra
                         // LocalStack comparte el banco de esta etapa.
                         "--test hsp402_s3_capabilities",
+                        // HSP-406: el resume frio del multipart en S3, contra
+                        // los bancos de esta etapa con su lane propia
+                        // (HSP116_S3_CONTAINER / HSP139_S3_CONTAINER).
+                        "--test hsp406_resume_stream",
                         // El recorrido del perfil de grafo (HSP-237, HSP-292):
                         // con HSP237_PROFILE_E2E=1 levanta con podman un
                         // Dgraph real y un S3, arranca el binario en perfil
