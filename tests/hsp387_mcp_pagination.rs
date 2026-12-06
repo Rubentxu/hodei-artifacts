@@ -167,6 +167,37 @@ impl CatalogReader for ListingProbe {
         Ok(assets)
     }
 
+    async fn assets_page(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        prefix: &str,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<hodei_catalog::CatalogPage, CatalogError> {
+        let page = self
+            .inner
+            .assets_page(principal_account, repository, prefix, after, limit)
+            .await?;
+        self.count(page.items.len());
+        Ok(page)
+    }
+
+    async fn assets_of_package(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        prefix: &str,
+        package_name: &str,
+    ) -> Result<Vec<AssetRecord>, CatalogError> {
+        let assets = self
+            .inner
+            .assets_of_package(principal_account, repository, prefix, package_name)
+            .await?;
+        self.count(assets.len());
+        Ok(assets)
+    }
+
     async fn asset(
         &self,
         principal_account: &str,

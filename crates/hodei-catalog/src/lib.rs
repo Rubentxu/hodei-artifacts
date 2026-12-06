@@ -98,9 +98,9 @@ pub use namespaces::{Judgement, MAX_RESERVED, NamespacePolicy, NamespacePolicyEr
 pub use ports::{
     AccessDecision, AccessRequest, AllowAllAuthorizer, AptCasReference, AptGroupSnapshot,
     AptSnapshotKey, AptSnapshotMember, AptSnapshotStore, BlobIntegrityProbe, BlobProbeError,
-    CatalogAction, CatalogAuthorizer, CatalogReader, CatalogResource, CatalogSearch, CatalogWriter,
-    DenyAllAuthorizer, MAX_ASSETS_UNDER, RpmCasReference, RpmRepomdChecksum, RpmRepositorySnapshot,
-    RpmSnapshotComparisonError, RpmSnapshotKey, RpmSnapshotStore,
+    CatalogAction, CatalogAuthorizer, CatalogPage, CatalogReader, CatalogResource, CatalogSearch,
+    CatalogWriter, DenyAllAuthorizer, MAX_ASSETS_UNDER, RpmCasReference, RpmRepomdChecksum,
+    RpmRepositorySnapshot, RpmSnapshotComparisonError, RpmSnapshotKey, RpmSnapshotStore,
 };
 pub use proxy::{
     ChecksumEvidence, CredentialRef, ProvenanceLedger, ProvenanceReceipt, ReceiptOutcome,

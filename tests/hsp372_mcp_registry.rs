@@ -40,9 +40,9 @@ use hodei_authz::{
 };
 use hodei_catalog::search::{SearchHit, SearchPage, SearchQuery};
 use hodei_catalog::{
-    AssetDeletion, AssetDisposition, AssetRecord, BlobReference, CatalogError, CatalogReader,
-    CatalogSearch, CatalogWriter, DigestScope, MutableTag, PackageCoordinates, PackageVersion,
-    Precondition, Publication, PublishOutcome, ReferrerRecord, RepositoryConfig,
+    AssetDeletion, AssetDisposition, AssetRecord, BlobReference, CatalogError, CatalogPage,
+    CatalogReader, CatalogSearch, CatalogWriter, DigestScope, MutableTag, PackageCoordinates,
+    PackageVersion, Precondition, Publication, PublishOutcome, ReferrerRecord, RepositoryConfig,
     RepositoryDescriptor, RepositoryFormat, RepositoryMode, TrustState, mcp,
 };
 use hodei_evidence::domain::content::ContentDigest;
@@ -156,6 +156,81 @@ impl CatalogReader for MemoryCatalog {
             .cloned()
             .collect();
         found.sort_by(|one, other| one.asset_path.cmp(&other.asset_path));
+        Ok(found)
+    }
+
+    async fn assets_page(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        prefix: &str,
+        after: Option<(&str, &str)>,
+        limit: usize,
+    ) -> Result<CatalogPage, CatalogError> {
+        let guard = self.state.lock().expect("the catalog");
+        // The rows of the prefix, in the order of the identity: the name,
+        // then the version as text. The cursor keeps what follows it, and
+        // the page is what the limit bounds.
+        let mut found: Vec<AssetRecord> = guard
+            .assets
+            .values()
+            .filter(|asset| {
+                asset.account == principal_account
+                    && asset.repository == repository
+                    && asset.asset_path.starts_with(prefix)
+            })
+            .filter(|asset| match after {
+                None => true,
+                Some((name, version)) => {
+                    (
+                        asset.coordinates.package_name.as_str(),
+                        asset.coordinates.package_version.as_str(),
+                    ) > (name, version)
+                }
+            })
+            .cloned()
+            .collect();
+        found.sort_by(|one, other| {
+            one.coordinates
+                .package_name
+                .cmp(&other.coordinates.package_name)
+                .then_with(|| {
+                    one.coordinates
+                        .package_version
+                        .cmp(&other.coordinates.package_version)
+                })
+        });
+        let more = found.len() > limit;
+        found.truncate(limit);
+        Ok(CatalogPage { items: found, more })
+    }
+
+    async fn assets_of_package(
+        &self,
+        principal_account: &str,
+        repository: &str,
+        prefix: &str,
+        package_name: &str,
+    ) -> Result<Vec<AssetRecord>, CatalogError> {
+        let guard = self.state.lock().expect("the catalog");
+        // The exact read of one identity: the rows whose name is the one
+        // asked, without walking the prefix.
+        let mut found: Vec<AssetRecord> = guard
+            .assets
+            .values()
+            .filter(|asset| {
+                asset.account == principal_account
+                    && asset.repository == repository
+                    && asset.asset_path.starts_with(prefix)
+                    && asset.coordinates.package_name == package_name
+            })
+            .cloned()
+            .collect();
+        found.sort_by(|one, other| {
+            one.coordinates
+                .package_version
+                .cmp(&other.coordinates.package_version)
+        });
         Ok(found)
     }
 
