@@ -991,6 +991,17 @@ run_gate() {
     exit_code=0
     status=""
 
+    # Receipt reuse for gates WITHOUT a compile group (fmt, clippy,
+    # openapi, scripts, ...): their binding is purely file inputs, there is
+    # no build freshness to prove. Cargo test gates check inside the
+    # compile-PASS branch below, where the compile status of THIS run
+    # guards the credit.
+    if [ "${compile_group}" = "-" ] && [ "${RECEIPT_DECISION[${gate}]:-}" = "reuse" ]; then
+        echo "  recibo valido: la garantia ya esta acreditada con las mismas entradas"
+        write_receipt_result "${result_file}" "${phase_file}" "${gate}"
+        return 0
+    fi
+
     if [ "${compile_group}" != "-" ]; then
         # Precompiled via compile_plan: never re-run `cargo check` or
         # `cargo test --no-run` per gate. Fail closed if the compile_plan failed.
