@@ -1,10 +1,15 @@
-# StorageBinding fixture: profile LEAN (HSP-404/LST-11).
+# StorageBinding fixture: profile LEAN (HSP-404/LST-11, topology LST-10).
 #
 # One managed Garage authority with replicationFactor 1: the declared
 # redundancy (storeReplicas) must equal garage.replicationFactor and the
 # declared capacity must equal garage.capacity. The endpoint stays empty:
 # the API talks to the in-cluster Garage service, over plain HTTP inside
 # the cluster network (s3.tls false). The family is derived (garage).
+# The light topology (LST-10): a single instance, no anti-affinity, no
+# topology spread and no PodDisruptionBudget — the render announces no HA.
+# The durability base is still explicit: the engine ConfigMap carries LMDB
+# with fsync on metadata and data, 1 MiB blocks, zstd level 1 and periodic
+# metadata snapshots.
 profile: graph
 replicaCount: 2
 storageBinding:

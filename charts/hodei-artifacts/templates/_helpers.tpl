@@ -101,7 +101,9 @@ profile is the graph one (RUN_MODE=dgraph). The old names fail with the way out.
 {{- else if .Values.garage.enabled -}}garage{{- end -}}
 {{- end -}}
 
-{{/* Converts 10G / 500M / 2T / 1024 into a byte count (decimal units, as Garage). */}}
+{{/* Converts 10G / 500M / 2T / 1024 into a byte count (decimal units, as
+Garage). Binary Ki / Mi / Gi / Ti are accepted too (HSP-408): block_size is
+declared the way the Garage manual states it, 1MiB = 1048576 bytes. */}}
 {{- define "hodei.bytes" -}}
 {{- $s := toString . -}}
 {{- if regexMatch "^[0-9]+$" $s -}}{{ $s }}
@@ -110,7 +112,13 @@ profile is the graph one (RUN_MODE=dgraph). The old names fail with the way out.
 {{- $u := regexFind "[KMGT]$" $s -}}
 {{- $mul := dict "K" 1000 "M" 1000000 "G" 1000000000 "T" 1000000000000 -}}
 {{- mul $n (int64 (get $mul $u)) -}}
+{{- else if regexMatch "^[0-9]+[KMGT]iB?$" $s -}}
+{{- $n := int64 (regexFind "^[0-9]+" $s) -}}
+{{- $u := regexFind "[KMGT]iB?$" $s -}}
+{{- $u2 := trimSuffix "B" $u -}}
+{{- $mul := dict "Ki" 1024 "Mi" 1048576 "Gi" 1073741824 "Ti" 1099511627776 -}}
+{{- mul $n (int64 (get $mul $u2)) -}}
 {{- else -}}
-{{- fail (printf "invalid capacity %q (use bytes or a K, M, G, T suffix)" $s) -}}
+{{- fail (printf "invalid capacity %q (use bytes or a K, M, G, T suffix, or binary Ki/Mi/Gi/Ti)" $s) -}}
 {{- end -}}
 {{- end -}}

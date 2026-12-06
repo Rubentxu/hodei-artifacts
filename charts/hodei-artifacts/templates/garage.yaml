@@ -7,6 +7,91 @@
 {{- if gt (int $g.replicationFactor) (int $g.replicas) }}
 {{- fail "garage.replicationFactor cannot exceed garage.replicas" }}
 {{- end }}
+{{- /* Topology and engine validation (HSP-408 / LST-10). The balanced
+profile announces redundancy across failure domains: the render must offer
+it (anti-affinity, topology spread, PDB) or the declaration fails here,
+fail-closed, instead of announcing HA a single failure domain provides. */}}
+{{- $binding := include "hodei.storage.binding" . | fromJson }}
+{{- $balanced := eq (toString $binding.profile) "balanced" }}
+{{- range $key := list "antiAffinity" "topologySpread" }}
+{{- $v := get $g $key }}
+{{- if and (ne (toString $v) "true") (ne (toString $v) "false") }}
+{{- fail (printf "garage.%s must be true or false (got %q)" $key (toString $v)) }}
+{{- end }}
+{{- end }}
+{{- if and $balanced (ne (toString $g.antiAffinity) "true") }}
+{{- fail (printf "profile balanced announces redundancy across failure domains but garage.antiAffinity=%v places the replicas on the same node: HA announced with a topology that does not offer it" (toString $g.antiAffinity)) }}
+{{- end }}
+{{- if and $balanced (ne (toString $g.topologySpread) "true") }}
+{{- fail (printf "profile balanced announces redundancy across failure domains but garage.topologySpread=%v renders no spread constraint: HA announced with a topology that does not offer it" (toString $g.topologySpread)) }}
+{{- end }}
+{{- if and $balanced (lt (int $g.replicationFactor) 2) }}
+{{- fail (printf "profile balanced announces a deliberate redundancy level but garage.replicationFactor=%d keeps a single copy of every byte; declare profile lean for a single-copy Garage" (int $g.replicationFactor)) }}
+{{- end }}
+{{- /* The Garage PDB is the only PDB of this chart (the API keeps none,
+HSP-407). With one replica it protects nothing, so it is not rendered. */}}
+{{- if and (ne (toString $g.pdb.enabled) "true") (ne (toString $g.pdb.enabled) "false") }}
+{{- fail (printf "garage.pdb.enabled must be true or false (got %q)" (toString $g.pdb.enabled)) }}
+{{- end }}
+{{- if and $balanced (eq (toString $g.pdb.enabled) "false") }}
+{{- fail "profile balanced announces redundancy but garage.pdb.enabled=false renders no PodDisruptionBudget: a voluntary disruption could take the write quorum down; keep the Garage PDB enabled" }}
+{{- end }}
+{{- $pdbMin := int $g.pdb.minAvailable }}
+{{- if gt $pdbMin 0 }}
+{{- if gt $pdbMin (int $g.replicas) }}
+{{- fail (printf "garage.pdb.minAvailable (%d) cannot exceed garage.replicas (%d): the budget would be unsatisfiable" $pdbMin (int $g.replicas)) }}
+{{- end }}
+{{- else }}
+{{- /* Derive the Garage write quorum: replicationFactor/2 + 1. */}}
+{{- $pdbMin = add (div (int $g.replicationFactor) 2) 1 }}
+{{- end }}
+{{- /* Retention of the claims, declared per role. Kubernetes applies ONE
+claim-retention policy per StatefulSet, so the two roles must agree: a
+divergent declaration (meta Delete, data Retain) fails the render instead
+of silently dropping one of the decisions. */}}
+{{- range $role := list "meta" "data" }}
+{{- $r := get $g.persistence $role }}
+{{- if not (regexMatch "^(Retain|Delete)$" (toString $r.retention)) }}
+{{- fail (printf "garage.persistence.%s.retention must be Retain or Delete (got %q): the fate of the role's claims on delete and scale-down is a declared decision" $role (toString $r.retention)) }}
+{{- end }}
+{{- if ne (toString $g.persistence.meta.retention) (toString $g.persistence.data.retention) }}
+{{- fail (printf "garage.persistence.meta.retention (%s) and garage.persistence.data.retention (%s) must agree: a StatefulSet carries one persistentVolumeClaimRetentionPolicy for all its claims" (toString $g.persistence.meta.retention) (toString $g.persistence.data.retention)) }}
+{{- end }}
+{{- end }}
+{{- /* Engine configuration (LST-10): the durability base is explicit.
+metadata_fsync and data_fsync are false upstream by default; this contract
+renders them true and refuses the incoherent opt-out (no fsync=false to
+flatter a benchmark). block_size only affects NEW uploads and db_engine
+defines the on-disk format: they are never changed automatically on
+volumes that already hold data. */}}
+{{- $cfg := $g.config }}
+{{- if and (ne (toString $cfg.compressionLevel) "none") (not (regexMatch "^-?[0-9]+$" (toString $cfg.compressionLevel))) }}
+{{- fail (printf "garage.config.compressionLevel must be a zstd level (-99..22) or 'none' (got %q): level 1 is the declared base, none is an opt-in for large files over a fast network" (toString $cfg.compressionLevel)) }}
+{{- end }}
+{{- if and (regexMatch "^-?[0-9]+$" (toString $cfg.compressionLevel)) (or (lt (int $cfg.compressionLevel) -99) (gt (int $cfg.compressionLevel) 22)) }}
+{{- fail (printf "garage.config.compressionLevel (%d) is outside the zstd range -99..22" (int $cfg.compressionLevel)) }}
+{{- end }}
+{{- range $key := list "metadataFsync" "dataFsync" }}
+{{- $v := get $cfg $key }}
+{{- if ne (toString $v) "true" }}
+{{- fail (printf "garage.config.%s must be true: the durability base of this contract is explicit fsync (the upstream default is false) and an fsync=false declaration is refused at render" $key) }}
+{{- end }}
+{{- end }}
+{{- range $key := list "lmdbMapSize" "blockRamBufferMax" }}
+{{- $v := trim (toString (get $cfg $key)) }}
+{{- if not (regexMatch "^[0-9]+([KMGT]i?B?)?$" $v) }}
+{{- fail (printf "garage.config.%s must be a size like 1TiB or 256MiB (got %q)" $key $v) }}
+{{- end }}
+{{- end }}
+{{- $snapshotInterval := trim (toString $cfg.snapshotInterval) }}
+{{- if and $snapshotInterval (not (regexMatch "^[0-9]+(ms|s|m|h|d|w|y)$" $snapshotInterval)) }}
+{{- fail (printf "garage.config.snapshotInterval must be a duration like 6h, or empty to disable the automatic snapshots (got %q)" $snapshotInterval) }}
+{{- end }}
+{{- /* One owner per scheduling decision: an explicit garage.affinity and
+the automatic anti-affinity cannot both claim the pod placement. */}}
+{{- if and (eq (toString $g.antiAffinity) "true") $g.affinity }}
+{{- fail "garage.affinity is declared while garage.antiAffinity=true: one owner per scheduling decision; set garage.antiAffinity=false and declare the podAntiAffinity yourself" }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -16,12 +101,26 @@ metadata:
     app.kubernetes.io/component: garage
 data:
   # rpc_secret and the admin token come from GARAGE_RPC_SECRET and
-  # GARAGE_ADMIN_TOKEN (Secret), never from this file.
+  # GARAGE_ADMIN_TOKEN (Secret), never from this file. The engine values
+  # below are the versioned defaults of values.yaml (garage.config): LMDB,
+  # 1 MiB blocks, zstd level 1, explicit fsync and periodic metadata
+  # snapshots (docs/community/operations.md). block_size only affects new
+  # uploads; do not change it or db_engine on volumes that already hold
+  # data.
   garage.toml: |
     metadata_dir = "/var/lib/garage/meta"
     data_dir = "/var/lib/garage/data"
     db_engine = "lmdb"
     replication_factor = {{ $g.replicationFactor }}
+    block_size = {{ include "hodei.bytes" $cfg.blockSize }}
+    compression_level = {{ if eq (toString $cfg.compressionLevel) "none" }}"none"{{ else }}{{ $cfg.compressionLevel }}{{ end }}
+    metadata_fsync = true
+    data_fsync = true
+    lmdb_map_size = "{{ $cfg.lmdbMapSize }}"
+    block_ram_buffer_max = "{{ $cfg.blockRamBufferMax }}"
+    {{- if $snapshotInterval }}
+    metadata_auto_snapshot_interval = "{{ $snapshotInterval }}"
+    {{- end }}
     rpc_bind_addr = "[::]:3901"
     # rpc_public_addr is left unset: Garage advertises the address it sees.
 
@@ -65,6 +164,13 @@ spec:
     matchLabels:
       app.kubernetes.io/instance: {{ .Release.Name }}
       app.kubernetes.io/component: garage
+  # The claims survive the deletion and the scale-down of the StatefulSet
+  # unless the declared retention says Delete. Kubernetes applies one
+  # policy per StatefulSet: the roles declare it and must agree (validated
+  # above).
+  persistentVolumeClaimRetentionPolicy:
+    whenDeleted: {{ $g.persistence.meta.retention }}
+    whenScaled: {{ $g.persistence.meta.retention }}
   template:
     metadata:
       labels:
@@ -76,6 +182,32 @@ spec:
       automountServiceAccountToken: false
       securityContext:
         {{- toYaml $g.podSecurityContext | nindent 8 }}
+      {{- if and (gt (int $g.replicas) 1) (eq (toString $g.antiAffinity) "true") }}
+      # More than one replica on one node is a single failure domain: the
+      # placement is required, not best-effort (fail visibly at scheduling
+      # instead of colocating silently).
+      affinity:
+        podAntiAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/instance: {{ .Release.Name }}
+                  app.kubernetes.io/component: garage
+              topologyKey: kubernetes.io/hostname
+      {{- else if $g.affinity }}
+      affinity:
+        {{- toYaml $g.affinity | nindent 8 }}
+      {{- end }}
+      {{- if and (gt (int $g.replicas) 1) (eq (toString $g.topologySpread) "true") }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: garage
+      {{- end }}
       containers:
         - name: garage
           image: "{{ $g.image.repository }}:{{ $g.image.tag }}"
@@ -121,11 +253,9 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with $g.affinity }}
-      affinity:
-        {{- toYaml . | nindent 8 }}
-      {{- end }}
-  # Two independent RWO volumes per replica: meta (SSD, low latency) and data.
+  # Two independent RWO volumes per replica: meta (SSD, low latency) and
+  # data. The retention per role decides whether the claims survive the
+  # deletion or the scale-down of this StatefulSet (default Retain).
   volumeClaimTemplates:
     - metadata:
         name: meta
@@ -149,4 +279,23 @@ spec:
         resources:
           requests:
             storage: {{ $g.persistence.data.size }}
+{{- if and (gt (int $g.replicas) 1) (eq (toString $g.pdb.enabled) "true") }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "hodei.labels" . | nindent 4 }}
+    app.kubernetes.io/component: garage
+spec:
+  # The Garage write quorum of the declared replicationFactor, so a
+  # voluntary disruption can never take the redundant level below quorum.
+  # The stateless API keeps no PDB (HSP-407); this is the only one.
+  minAvailable: {{ $pdbMin }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: garage
+{{- end }}
 {{- end }}

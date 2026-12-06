@@ -82,6 +82,25 @@ data:
         owner: dgraph.alpha.persistence
         storageClass: {{ .Values.dgraph.alpha.persistence.storageClass | default "" | quote }}
         size: {{ .Values.dgraph.alpha.persistence.size | quote }}
+    {{- if eq $binding.provider "garage" }}
+    garageTopology:
+      # What the installation actually offers (HSP-408/LST-10), not only
+      # what the binding declares: the topology the chart rendered.
+      statefulSetReplicas: {{ .Values.garage.replicas }}
+      replicationFactor: {{ .Values.garage.replicationFactor }}
+      antiAffinity: {{ eq (toString .Values.garage.antiAffinity) "true" }}
+      topologySpread: {{ eq (toString .Values.garage.topologySpread) "true" }}
+      podDisruptionBudget:
+        enabled: {{ and (eq (toString .Values.garage.pdb.enabled) "true") (gt (int .Values.garage.replicas) 1) }}
+      claimRetention: {{ .Values.garage.persistence.data.retention }}
+      engine:
+        dbEngine: lmdb
+        blockSize: {{ .Values.garage.config.blockSize | quote }}
+        compressionLevel: {{ .Values.garage.config.compressionLevel | quote }}
+        metadataFsync: true
+        dataFsync: true
+        snapshotInterval: {{ .Values.garage.config.snapshotInterval | quote }}
+    {{- end }}
     contract:
       chart: {{ printf "%s-%s" .Chart.Name .Chart.Version | quote }}
       declaredBy: "HSP-404/LST-11"

@@ -30,11 +30,14 @@ base=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example
 ext=$(helm template t "$chart" -f "$chart/values-graph.yaml")
 # HSP-404: the managed-Garage case declares its StorageBinding: one authority,
 # secretRef credentials, declared capacity and redundancy matching garage.
+# HSP-408/LST-10: the balanced profile declares a coherent redundancy level
+# (rf 2 with its two replicas), so the render also carries the topology.
 rg=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080 \
   --set storageBinding.provider=garage --set storageBinding.profile=balanced \
   --set storageBinding.capacity.declared=50G --set storageBinding.credentialMode=secretRef \
+  --set storageBinding.redundancy.storeReplicas=2 \
   --set garage.enabled=true --set garage.existingSecret=hodei-s3 --set s3.existingSecret=hodei-s3 \
-  --set s3.tls=false)
+  --set s3.tls=false --set garage.replicas=2 --set garage.replicationFactor=2)
 std=$base
 
 q() { yq -r "$2" <<<"$1" | { grep -vE '^(---)?$' || true; }; }
@@ -87,6 +90,30 @@ check "binding: projection declares provider, family and credential ref, names o
 balanced=$(helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml")
 check "binding: balanced with an underlying replicated class warns about double replication" "$([ "$(q "$balanced" 'select(.kind=="ConfigMap" and .metadata.name=="t-hodei-artifacts-storage-binding") | .metadata.annotations."hodei.io/double-replication-risk"')" = true ] && echo ok || echo no)"
 
+# --- Garage topologies: Lean and Balanced (HSP-408 / LST-10) ---
+lean=$(helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml")
+gstsb='select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-garage")'
+gconf='select(.kind=="ConfigMap" and .metadata.name=="t-hodei-artifacts-garage") | .data."garage.toml"'
+check "lean: one replica, replicationFactor 1" "$([ "$(q "$lean" "$gstsb | .spec.replicas")" = 1 ] && grep -q 'replication_factor = 1' <<<"$(q "$lean" "$gconf")" && echo ok || echo no)"
+check "lean: no anti-affinity, no topology spread, no PDB (no HA announced)" "$([ -z "$(q "$lean" "$gstsb | .spec.template.spec.affinity.podAntiAffinity // \"\"")" ] && [ -z "$(q "$lean" "$gstsb | .spec.template.spec.topologySpreadConstraints // \"\"")" ] && [ -z "$(q "$lean" 'select(.kind=="PodDisruptionBudget") | .kind')" ] && echo ok || echo no)"
+for kv in 'db_engine = "lmdb"' 'block_size = 1048576' 'compression_level = 1' 'metadata_fsync = true' 'data_fsync = true' 'lmdb_map_size = "1TiB"' 'block_ram_buffer_max = "256MiB"' 'metadata_auto_snapshot_interval = "6h"'; do
+  check "lean: engine config $kv" "$(grep -qF "$kv" <<<"$(q "$lean" "$gconf")" && echo ok || echo no)"
+done
+check "lean: claims kept on delete and scale-down (retention Retain)" "$([ "$(q "$lean" "$gstsb | .spec.persistentVolumeClaimRetentionPolicy.whenDeleted")" = Retain ] && [ "$(q "$lean" "$gstsb | .spec.persistentVolumeClaimRetentionPolicy.whenScaled")" = Retain ] && echo ok || echo no)"
+check "lean: CPU/memory limits declared" "$([ -n "$(q "$lean" "$gstsb | .spec.template.spec.containers[0].resources.limits.memory")" ] && [ -n "$(q "$lean" "$gstsb | .spec.template.spec.containers[0].resources.limits.cpu")" ] && echo ok || echo no)"
+check "balanced: three replicas, replicationFactor 3" "$([ "$(q "$balanced" "$gstsb | .spec.replicas")" = 3 ] && grep -q 'replication_factor = 3' <<<"$(q "$balanced" "$gconf")" && echo ok || echo no)"
+check "balanced: required podAntiAffinity on hostname" "$([ "$(q "$balanced" "$gstsb | .spec.template.spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].topologyKey")" = kubernetes.io/hostname ] && echo ok || echo no)"
+check "balanced: topologySpread maxSkew 1, DoNotSchedule, on hostname" "$([ "$(q "$balanced" "$gstsb | .spec.template.spec.topologySpreadConstraints[0].maxSkew")" = 1 ] && [ "$(q "$balanced" "$gstsb | .spec.template.spec.topologySpreadConstraints[0].whenUnsatisfiable")" = DoNotSchedule ] && [ "$(q "$balanced" "$gstsb | .spec.template.spec.topologySpreadConstraints[0].topologyKey")" = kubernetes.io/hostname ] && echo ok || echo no)"
+check "balanced: Garage PDB with the write quorum (minAvailable 2)" "$([ "$(q "$balanced" 'select(.kind=="PodDisruptionBudget" and .metadata.name=="t-hodei-artifacts-garage") | .spec.minAvailable')" = 2 ] && echo ok || echo no)"
+check "balanced: PDB selects the Garage pods only" "$([ "$(q "$balanced" 'select(.kind=="PodDisruptionBudget") | .spec.selector.matchLabels."app.kubernetes.io/component"')" = garage ] && echo ok || echo no)"
+check "balanced: an explicit rf=1 declaration fails (redundancy announced but not offered)" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml" --set garage.replicationFactor=1 --set storageBinding.redundancy.storeReplicas=1)" = no ] && echo ok || echo no)"
+check "balanced: disabling the topology spread fails (HA without topology)" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml" --set garage.topologySpread=false)" = no ] && echo ok || echo no)"
+check "balanced: disabling the Garage PDB fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-balanced.yaml" --set garage.pdb.enabled=false)" = no ] && echo ok || echo no)"
+check "engine config: an fsync=false declaration fails (durability base is explicit)" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml" --set garage.config.metadataFsync=false)" = no ] && echo ok || echo no)"
+check "engine config: an unknown compression level fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml" --set garage.config.compressionLevel=compression)" = no ] && echo ok || echo no)"
+check "engine config: 'none' compression is an accepted opt-in" "$(yes helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml" --set garage.config.compressionLevel=none)"
+check "pins: compose and chart declare the same Garage v2" "$([ "$(grep -o 'docker.io/dxflrs/garage:v[0-9.]*' "$root/compose.external.yaml" | head -n1)" = "docker.io/dxflrs/garage:$(yq -r '.garage.image.tag' "$chart/values.yaml")" ] && [ "$(grep -o 'docker.io/dxflrs/garage:v[0-9.]*' "$root/compose.env.example" | head -n1)" = "docker.io/dxflrs/garage:$(yq -r '.garage.image.tag' "$chart/values.yaml")" ] && echo ok || echo no)"
+
 for f in "$chart"/fixtures/profile-{nano,lean,balanced,external}.yaml; do
   n=$(basename "$f")
   helm template t "$chart" -f "$f" >/dev/null 2>&1 && helm lint "$chart" -f "$f" >/dev/null 2>&1 && check "fixture $n renders and lints" ok || check "fixture $n renders and lints" no
@@ -107,12 +134,12 @@ check "fixture external: declared family reaches the environment" "$([ "$(envval
 check "fixture external: custom CA mounted and announced as AWS_CA_BUNDLE" "$([ "$(envval "$extern" AWS_CA_BUNDLE)" = /etc/hodei/s3/ca.crt ] && [ -n "$(q "$extern" "$dep | .spec.template.spec.containers[0].volumeMounts[]? | select(.name==\"s3-ca\") | .mountPath")" ] && echo ok || echo no)"
 leftover=$(helm template t "$chart" -f "$chart/fixtures/probe-external-leftover-claim.yaml")
 check "fixture external: a foreign filesystem leftover is never projected (goldfish B)" "$(grep -q 'filesystemClaim: ""' <<<"$(q "$leftover" "$bindcm")" && grep -q 'casPath: ""' <<<"$(q "$leftover" "$bindcm")" && [ -z "$(q "$leftover" "$dep | .spec.template.spec.volumes[]? | select(.persistentVolumeClaim) | .name")" ] && echo ok || echo no)"
-for f in "$chart"/fixtures/rojo-two-authorities.yaml "$chart"/fixtures/invalid-*.yaml; do
+for f in "$chart"/fixtures/rojo-*.yaml "$chart"/fixtures/invalid-*.yaml; do
   n=$(basename "$f")
   if helm template t "$chart" -f "$f" >/dev/null 2>/tmp/hsp404-err; then
     check "fixture $n fails" no
   else
-    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required" /tmp/hsp404-err && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
+    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level" /tmp/hsp404-err && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
   fi
 done
 
