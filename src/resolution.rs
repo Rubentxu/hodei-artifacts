@@ -68,6 +68,17 @@ pub enum ResolutionError {
     Conflict(&'static str),
     /// Required catalog, store, or identity provider is unavailable.
     Unavailable,
+    /// The deployment never wired a private spool place for the verified
+    /// reads (HSP-405): verified serving is refused -- never fallen back
+    /// to an unverified read, never moved to a shared temp directory.
+    VerifiedSpoolUnwired,
+    /// The spool budget of the data plane stayed saturated past the
+    /// backpressure window (HSP-405/HSP-403): the explicit negative of a
+    /// strict read, with the `Retry-After` the budget advertised.
+    SpoolSaturated {
+        /// Seconds to wait, when the budget declared them.
+        retry_after_secs: Option<u64>,
+    },
     /// Operation or configuration is not supported in this release.
     NotImplemented(&'static str),
     /// HTTP method is not allowed for this repository or route.
@@ -143,6 +154,16 @@ impl ResolutionError {
                 StatusCode::SERVICE_UNAVAILABLE,
                 "the surface is not available".to_string(),
             ),
+            Self::VerifiedSpoolUnwired => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "verified serving is not available: this deployment did not                  wire a private spool for it"
+                    .to_string(),
+            ),
+            Self::SpoolSaturated { .. } => (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "the spool budget of the data plane is saturated; the strict                  read does not degrade"
+                    .to_string(),
+            ),
             Self::NotImplemented(reason) => (StatusCode::NOT_IMPLEMENTED, reason.to_string()),
             Self::MethodNotAllowed(reason) => (StatusCode::METHOD_NOT_ALLOWED, reason.to_string()),
             Self::BadGateway(reason) => (StatusCode::BAD_GATEWAY, reason.to_string()),
@@ -177,6 +198,9 @@ impl ResolutionError {
             Self::Admission(refusal) if refusal.state == "pending" => {
                 Some(ADMISSION_RETRY_AFTER_SECS)
             }
+            // The spool budget's own hint travels whole: what the budget
+            // advertised is what the client gets (HSP-405 review P3-1).
+            Self::SpoolSaturated { retry_after_secs } => *retry_after_secs,
             _ => None,
         }
     }
@@ -1256,6 +1280,184 @@ pub(crate) async fn the_resolved_asset(
         .map(Resolved::from)
 }
 
+// The seam of the verified read is the contract the serving lanes take
+// (HSP-409 OCI, HSP-410 Raw, HSP-411 APM/HF converge on it); until a
+// handler adopts it, the compiler sees no caller. The focal tests hold
+// the contract meanwhile -- that is the declared state of this task,
+// not a forgotten path.
+#[allow(dead_code)]
+/// The largest content the verified read serves through the reserved
+/// buffer of the small route (HSP-405): at or under it, the LST-01
+/// verdict and the lease of the joint RAM pool; above it, the private
+/// spool under the staging disk gate.
+pub(crate) const THE_VERIFIED_SMALL_BYTES: u64 = 1024 * 1024;
+
+/// The strict reader of the transfer seam (HSP-405).
+///
+/// Built per request over the content store and the data-plane budget:
+/// strict is the only contract it carries, the gate draws the joint
+/// budget (buffer from the RAM pool, spool from the staging disk gate)
+/// and no authorization state travels inside -- the trust and the Cedar
+/// verdicts were taken by the caller **before** the first byte is read,
+/// and nothing here caches or extends them.
+#[allow(dead_code)]
+pub(crate) fn the_verified_reader(
+    state: &AppState,
+) -> Result<hodei_hub::verified_read::VerifiedReader, ResolutionError> {
+    let gate: Arc<dyn hodei_hub::verified_read::VerifiedReadGate> =
+        Arc::clone(&state.upload_budget) as _;
+    the_verified_reader_of(
+        Arc::clone(the_content_store(state)?),
+        Some(gate),
+        state.verified_spool_dir.clone(),
+    )
+}
+
+/// The seam's reader over its ingredients, with the unwired-spool
+/// verdict where it is testable: the strict read spools privately or
+/// does not run -- an unwired spool place is the named refusal, never a
+/// shared temp directory and never an unverified fallback.
+pub(crate) fn the_verified_reader_of(
+    store: Arc<dyn BlobStore>,
+    gate: Option<Arc<dyn hodei_hub::verified_read::VerifiedReadGate>>,
+    spool_dir: Option<std::path::PathBuf>,
+) -> Result<hodei_hub::verified_read::VerifiedReader, ResolutionError> {
+    let Some(spool_dir) = spool_dir else {
+        return Err(ResolutionError::VerifiedSpoolUnwired);
+    };
+    Ok(hodei_hub::verified_read::VerifiedReader::strict(
+        store,
+        gate,
+        spool_dir,
+        THE_VERIFIED_SMALL_BYTES,
+    ))
+}
+
+/// Translates a verified-read verdict into the seam's error, and no
+/// further: the port keeps its own names, the HTTP adapter speaks in
+/// statuses.
+#[allow(dead_code)]
+pub(crate) fn the_verified_error(
+    error: &hodei_hub::verified_read::VerifiedReadError,
+) -> ResolutionError {
+    use hodei_hub::verified_read::VerifiedReadError as TheError;
+    match error {
+        TheError::Store(BlobError::NotFound) => ResolutionError::NotFound,
+        TheError::Store(BlobError::Corrupted { .. })
+        | TheError::Store(BlobError::DigestMismatch { .. }) => ResolutionError::Untrustworthy(
+            "the stored object no longer matches the digest it is named by",
+        ),
+        // A length verdict against a strict read is the range verdict:
+        // what the client asked for does not exist in the content.
+        TheError::Store(BlobError::LengthMismatch { found, .. }) => {
+            ResolutionError::RangeNotSatisfiable(*found)
+        }
+        TheError::Store(_) => ResolutionError::Unavailable,
+        // The explicit negatives: the content does not fit the declared
+        // spool, or the gate is saturated. Never a degraded read; the
+        // saturation keeps the budget's `Retry-After` hint whole.
+        TheError::SpoolExceeds | TheError::BufferExceeds => ResolutionError::PayloadTooLarge,
+        TheError::SpoolSaturated { retry_after_secs } => ResolutionError::SpoolSaturated {
+            retry_after_secs: *retry_after_secs,
+        },
+        TheError::SpoolWrite(_) => ResolutionError::Unavailable,
+        // The other contract is disabled at birth; no handler reaches it.
+        TheError::TrustedStreamingDisabled => ResolutionError::Internal,
+    }
+}
+
+/// The verified content as a response body (HSP-405).
+///
+/// Every byte in the stream comes from **what was verified**: the small
+/// route hands the verdict's own buffer out, the large route reads the
+/// verified spool in bounded chunks. A serving failure after the headers
+/// -- a vanished spool, a short read -- is an **aborted transfer**: the
+/// stream ends in an error and the client sees a cut body, never a
+/// padded one. The budget lease travels inside the body and dies with
+/// it, at completion or at cancellation.
+#[allow(dead_code)]
+pub(crate) fn the_verified_body(content: hodei_hub::verified_read::VerifiedContent) -> Body {
+    the_verified_window_body(content, None)
+}
+
+/// The window of the verified content as a response body: the interval a
+/// strict range serves, carved from **what was verified** -- never from
+/// the source again. `None` serves the whole.
+#[allow(dead_code)]
+pub(crate) fn the_verified_window_body(
+    content: hodei_hub::verified_read::VerifiedContent,
+    window: Option<(u64, u64)>,
+) -> Body {
+    use bytes::Bytes;
+    use hodei_hub::verified_read::{VerifiedContent as TheContent, VerifiedLease, VerifiedSpool};
+    let total = content.the_length();
+    let (offset, length) = match window {
+        None => (0, total),
+        Some((offset, length)) => {
+            debug_assert!(offset + length <= total, "the window was validated");
+            (offset.min(total), length.min(total.saturating_sub(offset)))
+        }
+    };
+    match content {
+        TheContent::InMemory { mut bytes, lease } => {
+            // The window of the verdict's own buffer, one frame. The
+            // lease rides along and dies when the body does.
+            bytes.drain(..offset as usize);
+            bytes.truncate(length as usize);
+            let stream = futures_util::stream::try_unfold(
+                (Some(lease), Some(bytes)),
+                |(lease, bytes): (Option<Box<dyn VerifiedLease>>, Option<Vec<u8>>)| async move {
+                    match bytes {
+                        Some(bytes) => {
+                            Ok::<
+                                Option<(Bytes, (Option<Box<dyn VerifiedLease>>, Option<Vec<u8>>))>,
+                                std::io::Error,
+                            >(Some((Bytes::from(bytes), (lease, None))))
+                        }
+                        None => Ok(None),
+                    }
+                },
+            );
+            Body::from_stream(stream)
+        }
+        TheContent::OnSpool(spool) => {
+            // Bounded identity-checked chunks of the verified spool,
+            // from the window's origin to its end, one in flight.
+            let end = offset + length;
+            let stream = futures_util::stream::try_unfold(
+                Some((spool, offset, end)),
+                |state: Option<(VerifiedSpool, u64, u64)>| async move {
+                    let Some((spool, offset, end)) = state else {
+                        return Ok::<
+                            Option<(Bytes, Option<(VerifiedSpool, u64, u64)>)>,
+                            std::io::Error,
+                        >(None);
+                    };
+                    if offset >= end {
+                        return Ok(None);
+                    }
+                    let wanted = VerifiedSpool::the_chunk_bytes().min(end - offset);
+                    let bytes = spool
+                        .the_interval(offset, wanted)
+                        .await
+                        .map_err(|error| std::io::Error::other(error.to_string()))?;
+                    if bytes.is_empty() {
+                        return Err(std::io::Error::other(
+                            "the verified spool ended before its verified length",
+                        ));
+                    }
+                    let served = bytes.len() as u64;
+                    Ok(Some((
+                        Bytes::from(bytes),
+                        Some((spool, offset + served, end)),
+                    )))
+                },
+            );
+            Body::from_stream(stream)
+        }
+    }
+}
+
 /// Verifies a CAS object without allocating its entire contents.
 pub(crate) async fn verify_sha256_in_chunks(
     store: &dyn BlobStore,
@@ -1792,6 +1994,440 @@ mod tests {
                 matches!(mapped, ResolutionError::Untrustworthy(_)),
                 "authorization/protocol refusal must fail closed as Untrustworthy, got {mapped:?}"
             );
+        }
+    }
+
+    /// The verified read of the transfer seam (HSP-405): the strict
+    /// verdicts, the error translation and the body adapter, on the
+    /// native store, with a counting double for bytes and operations.
+    mod the_verified_read_seam {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        use axum::body::to_bytes;
+        use hodei_hub::blob::{BlobError, BlobStore, FileBlobStore, ReadPolicy, ReadRequest};
+        use hodei_hub::verified_read::{VerifiedReadError, VerifiedReader};
+        use tempfile::TempDir;
+
+        use super::super::{THE_VERIFIED_SMALL_BYTES, the_verified_body, the_verified_error};
+        use crate::upload_budget::{
+            BudgetProfile, DataPlaneLimits, UploadBudget, UploadBudgetLimits,
+        };
+
+        /// A deterministic pattern above the small limit: the spool
+        /// route carries the verdict.
+        fn the_large_content() -> Vec<u8> {
+            (0u8..=255).cycle().take(2 * 1024 * 1024).collect()
+        }
+
+        /// A deterministic pattern under the small limit: the reserved
+        /// buffer carries the verdict.
+        fn the_small_content() -> Vec<u8> {
+            (0u8..=255).cycle().take(4096).collect()
+        }
+
+        /// The joint budget of the tests: a pool that fits the traffic,
+        /// a spool ceiling the tests pick, zero wait (fail closed at
+        /// once), a finite `Retry-After`.
+        fn the_budget(max_spool_bytes: usize, pool: usize) -> UploadBudget {
+            UploadBudget::the_joint_budget(
+                UploadBudgetLimits {
+                    max_metadata_bytes: 1024 * 1024,
+                    max_payload_bytes: 64 * 1024 * 1024,
+                    max_in_flight_bytes: pool,
+                    max_concurrent_uploads: 4,
+                    acquire_timeout: Duration::ZERO,
+                    retry_after_secs: 2,
+                },
+                DataPlaneLimits {
+                    profile: BudgetProfile::Balanced,
+                    max_concurrent_validations: 1,
+                    max_multipart_sessions: 1,
+                    max_multipart_bytes: 1024,
+                    max_maintenance_transfers: 1,
+                    max_maintenance_bytes: 512,
+                    max_concurrent_per_account: 2,
+                    max_spool_bytes,
+                    replicas: 1,
+                    per_replica_bytes: pool,
+                },
+            )
+        }
+
+        /// The counting double: a native file store that counts whole
+        /// reads, range reads and session chunks. The verified body must
+        /// never move it.
+        struct CountingStore {
+            inner: FileBlobStore,
+            get_with_calls: AtomicU64,
+            range_calls: AtomicU64,
+            session_opens: AtomicU64,
+            session_chunks: Arc<AtomicU64>,
+        }
+
+        impl CountingStore {
+            fn over(inner: FileBlobStore) -> Arc<Self> {
+                Arc::new(Self {
+                    inner,
+                    get_with_calls: AtomicU64::new(0),
+                    range_calls: AtomicU64::new(0),
+                    session_opens: AtomicU64::new(0),
+                    session_chunks: Arc::new(AtomicU64::new(0)),
+                })
+            }
+
+            fn the_snapshot(&self) -> (u64, u64, u64, u64) {
+                (
+                    self.get_with_calls.load(Ordering::SeqCst),
+                    self.range_calls.load(Ordering::SeqCst),
+                    self.session_opens.load(Ordering::SeqCst),
+                    self.session_chunks.load(Ordering::SeqCst),
+                )
+            }
+
+            /// How many times the store was asked for content at all:
+            /// verification reads included, serving reads there are none.
+            fn the_content_asks(&self) -> u64 {
+                let (whole, ranges, opens, chunks) = self.the_snapshot();
+                whole + ranges + opens + chunks
+            }
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for CountingStore {
+            async fn put(&self, bytes: &[u8]) -> Result<super::super::ContentDigest, BlobError> {
+                self.inner.put(bytes).await
+            }
+
+            async fn get(
+                &self,
+                digest: &super::super::ContentDigest,
+            ) -> Result<Vec<u8>, BlobError> {
+                self.inner.get(digest).await
+            }
+
+            async fn exists(
+                &self,
+                digest: &super::super::ContentDigest,
+            ) -> Result<bool, BlobError> {
+                self.inner.exists(digest).await
+            }
+
+            async fn begin(&self) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, BlobError> {
+                self.inner.begin().await
+            }
+
+            async fn get_with(
+                &self,
+                digest: &super::super::ContentDigest,
+                policy: ReadPolicy,
+            ) -> Result<Vec<u8>, BlobError> {
+                self.get_with_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.get_with(digest, policy).await
+            }
+
+            async fn length(&self, digest: &super::super::ContentDigest) -> Result<u64, BlobError> {
+                self.inner.length(digest).await
+            }
+
+            async fn read_range(
+                &self,
+                digest: &super::super::ContentDigest,
+                offset: u64,
+                length: u64,
+            ) -> Result<Vec<u8>, BlobError> {
+                self.range_calls.fetch_add(1, Ordering::SeqCst);
+                self.inner.read_range(digest, offset, length).await
+            }
+
+            async fn open_read(
+                &self,
+                digest: &super::super::ContentDigest,
+                request: ReadRequest,
+            ) -> Result<Box<dyn hodei_hub::blob::BlobReadSession>, BlobError> {
+                self.session_opens.fetch_add(1, Ordering::SeqCst);
+                let inner = self.inner.open_read(digest, request).await?;
+                Ok(Box::new(CountingSession {
+                    inner,
+                    chunks: Arc::clone(&self.session_chunks),
+                }))
+            }
+
+            async fn verify(&self, digest: &super::super::ContentDigest) -> Result<(), BlobError> {
+                self.inner.verify(digest).await
+            }
+        }
+
+        /// The counting session: every served chunk is one ask more.
+        struct CountingSession {
+            inner: Box<dyn hodei_hub::blob::BlobReadSession>,
+            chunks: Arc<AtomicU64>,
+        }
+
+        #[async_trait::async_trait]
+        impl hodei_hub::blob::BlobReadSession for CountingSession {
+            fn the_info(&self) -> &hodei_hub::blob::ReadSessionInfo {
+                self.inner.the_info()
+            }
+
+            async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+                let chunk = self.inner.next_chunk().await?;
+                if chunk.is_some() {
+                    self.chunks.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(chunk)
+            }
+
+            fn bytes_read(&self) -> u64 {
+                self.inner.bytes_read()
+            }
+
+            async fn close(&mut self) -> Result<(), BlobError> {
+                self.inner.close().await
+            }
+        }
+
+        /// The strict reader of the tests: counting store, joint budget,
+        /// temporal spool.
+        async fn the_reader(
+            store: Arc<CountingStore>,
+            budget: UploadBudget,
+        ) -> (VerifiedReader, TempDir) {
+            let spool = TempDir::new().expect("the spool directory");
+            let gate: Arc<dyn hodei_hub::verified_read::VerifiedReadGate> = Arc::new(budget);
+            let reader =
+                VerifiedReader::strict(store, Some(gate), spool.path(), THE_VERIFIED_SMALL_BYTES);
+            (reader, spool)
+        }
+
+        /// The store and its temporal directory: the directory stays
+        /// alive while the tuple lives, the blob behind the store with it.
+        async fn a_store_with(
+            content: &[u8],
+        ) -> (Arc<CountingStore>, TempDir, super::super::ContentDigest) {
+            let directory = TempDir::new().expect("the temporal directory");
+            let store = FileBlobStore::new(directory.path()).expect("the store");
+            let digest = store.put(content).await.expect("the content is stored");
+            (CountingStore::over(store), directory, digest)
+        }
+
+        /// A corruption of equal size behind the store's own path.
+        fn the_same_size_mutation(store: &FileBlobStore, digest: &super::super::ContentDigest) {
+            let path = store.the_path_of(digest);
+            let mut bytes = std::fs::read(&path).expect("the stored blob");
+            let mid = bytes.len() / 2;
+            bytes[mid] ^= 0xff;
+            std::fs::write(&path, &bytes).expect("the tampered blob");
+        }
+
+        #[tokio::test]
+        async fn a_corrupted_large_object_is_untrustworthy_with_zero_bytes_served() {
+            let content = the_large_content();
+            let (store, _directory, digest) = a_store_with(&content).await;
+            the_same_size_mutation(&store.inner, &digest);
+
+            let (reader, spool) = the_reader(
+                Arc::clone(&store),
+                the_budget(8 * 1024 * 1024, 4 * 1024 * 1024),
+            )
+            .await;
+            let answer = reader
+                .the_range(&digest, Some(content.len() as u64), 1000, 5000)
+                .await;
+            let error = answer.expect_err("the corruption is a refusal");
+            assert!(
+                matches!(
+                    the_verified_error(&error),
+                    super::super::ResolutionError::Untrustworthy(_)
+                ),
+                "the corruption translates to Untrustworthy, got {:?}",
+                the_verified_error(&error)
+            );
+            // The refusal never built a body: the client sees no bytes,
+            // and the spool of the refused read is gone.
+            drop(reader);
+            let leftovers = std::fs::read_dir(spool.path())
+                .expect("the spool directory")
+                .count();
+            assert_eq!(leftovers, 0, "a refused read leaves no private spool");
+        }
+
+        #[tokio::test]
+        async fn a_healthy_range_serves_the_window_from_the_verified_spool() {
+            let content = the_large_content();
+            let (store, _directory, digest) = a_store_with(&content).await;
+            let (reader, spool) =
+                the_reader(store, the_budget(8 * 1024 * 1024, 4 * 1024 * 1024)).await;
+
+            let content = reader
+                .the_range(&digest, Some(content.len() as u64), 1000, 5000)
+                .await
+                .expect("the verified range");
+            let body = super::super::the_verified_window_body(content, Some((1000, 5000)));
+            let served = to_bytes(body, usize::MAX).await.expect("the body");
+            assert_eq!(&served[..], &the_large_content()[1000..6000]);
+            drop(spool);
+        }
+
+        #[tokio::test]
+        async fn the_store_stays_silent_while_the_verified_body_flows() {
+            let content = the_large_content();
+            let (store, _directory, digest) = a_store_with(&content).await;
+            let (reader, spool) = the_reader(
+                Arc::clone(&store),
+                the_budget(8 * 1024 * 1024, 4 * 1024 * 1024),
+            )
+            .await;
+
+            let content = reader
+                .the_range(&digest, Some(content.len() as u64), 0, 64 * 1024)
+                .await
+                .expect("the verified range");
+            // The verdict is in; the serving must not ask the store
+            // again: the verified spool is the only origin left.
+            let before = store.the_content_asks();
+            let body = super::super::the_verified_window_body(content, Some((0, 64 * 1024)));
+            let served = to_bytes(body, usize::MAX).await.expect("the body");
+            assert_eq!(served.len(), 64 * 1024);
+            let after = store.the_content_asks();
+            assert_eq!(
+                before, after,
+                "the serving read behind the client's back: the origins mixed"
+            );
+            drop(spool);
+        }
+
+        #[tokio::test]
+        async fn a_large_object_past_the_spool_ceiling_is_payload_too_large() {
+            let content = the_large_content();
+            let (store, _directory, digest) = a_store_with(&content).await;
+            // The spool ceiling is far below the content: the explicit
+            // negative, never a degraded read.
+            let (reader, _spool) = the_reader(store, the_budget(4096, 4 * 1024 * 1024)).await;
+            let answer = reader.the_whole(&digest, Some(content.len() as u64)).await;
+            let error = answer.expect_err("the ceiling is the refusal");
+            assert!(
+                matches!(
+                    the_verified_error(&error),
+                    super::super::ResolutionError::PayloadTooLarge
+                ),
+                "the ceiling translates to PayloadTooLarge, got {:?}",
+                the_verified_error(&error)
+            );
+        }
+
+        #[tokio::test]
+        async fn a_saturated_spool_gate_is_the_named_saturation_verdict() {
+            let content = the_large_content();
+            let (store, _directory, digest) = a_store_with(&content).await;
+            let budget = the_budget(64 * 1024 * 1024, 4 * 1024 * 1024);
+            // The gate is taken: the whole ceiling is out on a live lease.
+            let _the_held_lease = budget
+                .acquire_spool(64 * 1024 * 1024)
+                .await
+                .expect("the whole spool");
+            let (reader, _spool) = the_reader(store, budget).await;
+            let answer = reader.the_whole(&digest, Some(content.len() as u64)).await;
+            let error = answer.expect_err("the saturation is the refusal");
+            let translated = the_verified_error(&error);
+            assert!(
+                matches!(
+                    translated,
+                    super::super::ResolutionError::SpoolSaturated {
+                        retry_after_secs: Some(2)
+                    }
+                ),
+                "the saturation is the named verdict with the budget's own \
+                 hint (the test budget advertises 2), got {translated:?}"
+            );
+            assert_eq!(translated.the_retry_after(), Some(2));
+        }
+
+        #[tokio::test]
+        async fn a_small_corrupted_object_is_untrustworthy_through_the_lsto1_route() {
+            let content = the_small_content();
+            let (store, _directory, digest) = a_store_with(&content).await;
+            the_same_size_mutation(&store.inner, &digest);
+
+            let (reader, _spool) =
+                the_reader(store, the_budget(64 * 1024 * 1024, 4 * 1024 * 1024)).await;
+            let answer = reader.the_whole(&digest, Some(content.len() as u64)).await;
+            let error = answer.expect_err("the corruption is a refusal");
+            assert!(
+                matches!(error, VerifiedReadError::Store(BlobError::Corrupted { .. })),
+                "the small route is the LST-01 verdict: {error:?}"
+            );
+            assert!(
+                matches!(
+                    the_verified_error(&error),
+                    super::super::ResolutionError::Untrustworthy(_)
+                ),
+                "the corruption translates to Untrustworthy"
+            );
+        }
+
+        /// The unwired spool place is the named refusal: the seam
+        /// refuses verified serving instead of moving it to a shared
+        /// temp directory or falling back to anything unverified.
+        #[test]
+        fn an_unwired_spool_place_is_a_named_refusal_not_a_fallback() {
+            let directory = TempDir::new().expect("the temporal directory");
+            let store = FileBlobStore::new(directory.path()).expect("the store");
+            let budget = the_budget(1024 * 1024, 1024 * 1024);
+            let gate: Arc<dyn hodei_hub::verified_read::VerifiedReadGate> = Arc::new(budget);
+            let unwired = super::super::the_verified_reader_of(Arc::new(store), Some(gate), None);
+            assert!(
+                matches!(
+                    unwired,
+                    Err(super::super::ResolutionError::VerifiedSpoolUnwired)
+                ),
+                "the unwired spool is VerifiedSpoolUnwired: {unwired:?}"
+            );
+        }
+
+        /// The saturation verdict keeps the budget's `Retry-After` hint
+        /// whole, on the error and on the HTTP adapter (review P3-1).
+        #[test]
+        fn the_saturation_verdict_keeps_the_retry_after_hint() {
+            let error = VerifiedReadError::SpoolSaturated {
+                retry_after_secs: Some(9),
+            };
+            let translated = the_verified_error(&error);
+            assert!(
+                matches!(
+                    translated,
+                    super::super::ResolutionError::SpoolSaturated {
+                        retry_after_secs: Some(9)
+                    }
+                ),
+                "the hint travels in the seam error: {translated:?}"
+            );
+            assert_eq!(
+                translated.the_retry_after(),
+                Some(9),
+                "the hint reaches the Retry-After header"
+            );
+            let silent = the_verified_error(&VerifiedReadError::SpoolSaturated {
+                retry_after_secs: None,
+            });
+            assert_eq!(silent.the_retry_after(), None, "no hint, no header");
+        }
+
+        #[tokio::test]
+        async fn a_small_healthy_object_serves_its_verified_buffer() {
+            let content = the_small_content();
+            let (store, _directory, digest) = a_store_with(&content).await;
+            let (reader, _spool) =
+                the_reader(store, the_budget(64 * 1024 * 1024, 4 * 1024 * 1024)).await;
+
+            let content = reader
+                .the_whole(&digest, Some(content.len() as u64))
+                .await
+                .expect("the verified content");
+            let body = the_verified_body(content);
+            let served = to_bytes(body, usize::MAX).await.expect("the body");
+            assert_eq!(&served[..], &the_small_content()[..]);
         }
     }
 }

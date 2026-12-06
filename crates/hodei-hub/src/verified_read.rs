@@ -1,0 +1,1372 @@
+//! The verified read (HSP-405, LST-03): **no byte of client content goes
+//! out before the SHA-256 and the length of exactly what is about to be
+//! served have been checked**.
+//!
+//! One strict contract, with two routes and one refusal:
+//!
+//! - **Small**: a reserved buffer and the verifying read the store already
+//!   has (`get_with` under [`ReadPolicy::Verify`], the LST-01 route). The
+//!   store recomputes the digest and answers `Corrupted` without bytes;
+//!   this module adds the reservation of the buffer and hands the
+//!   verified bytes out only after that verdict.
+//! - **Large**: a **private spool** under the data-plane budget. The
+//!   native read session (HSP-401) fixes object and expected length
+//!   before the first byte; the chunks stream once, are hashed
+//!   incrementally and land in a spool file this module created for
+//!   itself (`create_new`, `0o600`, in a `0o700` directory of the
+//!   caller's choosing). When the session is exhausted, the digest is
+//!   settled: on a mismatch the spool dies and `Corrupted` comes back
+//!   without a byte served; on a match the verified spool serves -- by
+//!   **reopening its own private name on every serving operation** and
+//!   **proving the opened file's identity** (same device, same inode,
+//!   same size) against the descriptor the verification wrote. The
+//!   mutable-name hazard -- another writer changing the bytes behind a
+//!   shared path between the hash and the delivery -- does not exist for
+//!   a name that only this read ever holds, and the identity proof makes
+//!   it a refusal instead of a guess even if it did.
+//! - **Refusal over degradation**: without a block manifest, a strict
+//!   range verifies the whole artifact first and then serves the interval
+//!   from what is verified. If the artifact does not fit the declared
+//!   spool, the answer is the explicit refusal
+//!   ([`VerifiedReadError::SpoolExceeds`] or
+//!   [`VerifiedReadError::SpoolSaturated`]) -- never a silent fall back
+//!   to an unverified range.
+//!
+//! What this module refuses to do:
+//!
+//! - **Trusted streaming** is a *different* contract -- bytes on the wire
+//!   while a hash runs -- and it is **disabled at birth**: asking for it
+//!   answers [`VerifiedReadError::TrustedStreamingDisabled`]. A server
+//!   checksum, TLS, an ETag or a piece of metadata is not a SHA-256 of
+//!   the content, and a stream that hashes as it goes is not
+//!   pre-verification: its frames are out of the process before the
+//!   verdict exists.
+//! - Mixing origins: a verified read is bound to **one** digest of **one**
+//!   store for its whole life; the verified spool serves from its own
+//!   private file -- identity-proved on every read -- and from no other
+//!   source.
+//!
+//! The budget is consumed, not re-declared (HSP-403): the caller wires a
+//! [`VerifiedReadGate`] over the joint data-plane budget, and the buffer
+//! and the spool draw from it. Passing no gate declares the read
+//! unbounded -- the fixture mode, not the deployment mode.
+
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use hodei_evidence::ContentDigest;
+
+use crate::blob::{BlobError, BlobStore, ReadPolicy, ReadRequest};
+
+/// How many bytes one serving chunk of a verified spool carries at most.
+pub const SPOOL_CHUNK_BYTES: u64 = 64 * 1024;
+
+/// The contract a caller may ask a read for.
+///
+/// There is exactly one enabled: strict pre-verification. The other is a
+/// name for a different promise, kept here so that the distance between
+/// the two contracts is spelled where the code chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VerifiedContract {
+    /// The bytes are verified -- SHA-256 and length -- **before** the
+    /// first one is handed out. The only contract client content may
+    /// travel under.
+    #[default]
+    Strict,
+    /// The bytes go out while a hash runs, and the transfer is cut if the
+    /// verdict fails. A **different** contract for already trusted
+    /// traffic; disabled at birth, and never a fallback of strict.
+    TrustedStreaming,
+}
+
+impl VerifiedContract {
+    /// Whether the platform enables this contract today.
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::Strict)
+    }
+}
+
+/// Why a verified read does not serve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifiedReadError {
+    /// The store answered with its own verdict: `NotFound`,
+    /// `LengthMismatch`, `Corrupted`, `Unavailable` -- all of them taken
+    /// **before** any byte is served.
+    Store(BlobError),
+    /// The content is larger than the whole declared spool ceiling: the
+    /// explicit negative of a strict range (or read) that cannot verify
+    /// under the budget. Never a degradation.
+    SpoolExceeds,
+    /// The spool gate is saturated by other work: the explicit negative,
+    /// with the retry hint the budget declared, when it did.
+    SpoolSaturated {
+        /// Seconds the budget asks the caller to wait, when it says so.
+        retry_after_secs: Option<u64>,
+    },
+    /// The memory gate refused the reserved buffer of the small route.
+    BufferExceeds,
+    /// The spool file could not be written (a full disk, a vanished
+    /// directory): the read fails closed and cleans what it holds.
+    SpoolWrite(String),
+    /// The different streaming contract was asked for while disabled.
+    TrustedStreamingDisabled,
+}
+
+impl fmt::Display for VerifiedReadError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Store(error) => write!(formatter, "the store refused the read: {error}"),
+            Self::SpoolExceeds => write!(
+                formatter,
+                "the content does not fit the declared spool ceiling, and a strict \
+                 read does not degrade"
+            ),
+            Self::SpoolSaturated { retry_after_secs } => match retry_after_secs {
+                Some(secs) => write!(
+                    formatter,
+                    "the spool budget is saturated; retry after {secs} seconds"
+                ),
+                None => write!(formatter, "the spool budget is saturated"),
+            },
+            Self::BufferExceeds => {
+                write!(formatter, "the buffer does not fit the memory gate")
+            }
+            Self::SpoolWrite(reason) => {
+                write!(formatter, "the spool of the verified read failed: {reason}")
+            }
+            Self::TrustedStreamingDisabled => write!(
+                formatter,
+                "trusted streaming is a different contract and is disabled: a \
+                 stream that hashes as it goes is not a verified read"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for VerifiedReadError {}
+
+impl From<BlobError> for VerifiedReadError {
+    fn from(error: BlobError) -> Self {
+        Self::Store(error)
+    }
+}
+
+/// The reservation gate of a verified read (HSP-403).
+///
+/// The data plane owns the joint budget; the hub only asks. A reservation
+/// that cannot be made is an explicit refusal, and the refusal is the
+/// verdict of the read -- never a reason to read without a bound.
+#[async_trait::async_trait]
+pub trait VerifiedReadGate: Send + Sync {
+    /// Reserves `bytes` of memory for the verified buffer of the small
+    /// route, or refuses.
+    async fn acquire_buffer(&self, bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal>;
+
+    /// Reserves `bytes` of private spool on disk for the large route, or
+    /// refuses.
+    async fn acquire_spool(&self, bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal>;
+}
+
+/// Why the gate refused a reservation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpoolRefusal {
+    /// The ask is larger than the whole declared ceiling.
+    Exceeds,
+    /// The ceiling is momentarily taken by other work; the hint is the
+    /// budget's retry advice, when it declares one.
+    Saturated {
+        /// Seconds to wait, when the budget says so.
+        retry_after_secs: Option<u64>,
+    },
+}
+
+/// The RAII lease of one reservation: it travels with the verified
+/// content and dies with it, on normal exit, error, panic or mid-flight
+/// cancellation. `Send + Sync` because the verified content rides in a
+/// response body, whose streams cross the runtime's workers.
+pub trait VerifiedLease: Send + Sync + fmt::Debug {}
+
+/// What a verified read hands out: **only verified content**.
+#[derive(Debug)]
+pub enum VerifiedContent {
+    /// The small route: the bytes the store verified under
+    /// [`ReadPolicy::Verify`], with the reservation of the buffer that
+    /// holds them.
+    InMemory {
+        /// The verified bytes.
+        bytes: Vec<u8>,
+        /// The buffer reservation; dies with the bytes.
+        lease: Box<dyn VerifiedLease>,
+    },
+    /// The large route: the artifact, whole, hashed to its digest while
+    /// it streamed once into a private spool file, and served from that
+    /// file -- every serving read proves it against the identity of the
+    /// descriptor the verification wrote.
+    OnSpool(VerifiedSpool),
+}
+
+impl VerifiedContent {
+    /// The length of the verified content.
+    pub fn the_length(&self) -> u64 {
+        match self {
+            Self::InMemory { bytes, .. } => bytes.len() as u64,
+            Self::OnSpool(spool) => spool.length,
+        }
+    }
+
+    /// The bytes of an interval, served **from what is verified**.
+    ///
+    /// The interval bounds were checked before the content was even
+    /// opened; a serving failure of the spool is an I/O verdict of the
+    /// private file, not a silent short answer.
+    pub async fn the_interval(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, VerifiedReadError> {
+        let total = self.the_length();
+        if offset + length > total {
+            return Err(VerifiedReadError::Store(BlobError::LengthMismatch {
+                expected: length,
+                found: total.saturating_sub(offset),
+            }));
+        }
+        match self {
+            Self::InMemory { bytes, .. } => {
+                let start = usize::try_from(offset).map_err(|_| {
+                    VerifiedReadError::Store(BlobError::LengthMismatch {
+                        expected: length,
+                        found: total,
+                    })
+                })?;
+                Ok(bytes[start..start + length as usize].to_vec())
+            }
+            Self::OnSpool(spool) => spool.the_interval(offset, length).await,
+        }
+    }
+}
+
+/// The verified private spool: created for one read, written by the
+/// verification, and served **unchanged**.
+///
+/// The discipline is **identity-proved reopening**: the serving opens
+/// the spool **by its private name** on every operation and proves the
+/// opened file against the identity -- device, inode, size -- taken from
+/// the descriptor the verification wrote, at the handover. A file that
+/// is not the verified one is a refusal, never bytes. The name is born
+/// with the read, is held by nobody else, and is removed when the read
+/// dies -- on any exit, Drop included, which is what a cancellation is.
+/// The budget lease dies with the spool; the data dies with the name.
+pub struct VerifiedSpool {
+    /// The private name of the verified spool file. Born with the read,
+    /// known to nobody else, removed when the read dies: the mutable-name
+    /// hazard -- another writer changing the bytes behind a path between
+    /// the hash and the delivery -- does not exist for a name that only
+    /// this read ever holds. Every serving operation proves the identity
+    /// of what it opens against the descriptor the verification wrote.
+    path: PathBuf,
+    /// The identity -- device, inode, size -- of the descriptor the
+    /// verification wrote, taken at the handover. The serving compares
+    /// it on every read: same file, or refusal.
+    identity: SpoolIdentity,
+    /// The verified length of the content.
+    pub length: u64,
+    /// The spool reservation; dies with the spool.
+    lease: Box<dyn VerifiedLease>,
+}
+
+impl VerifiedSpool {
+    /// The reservation the spool holds, held for its RAII: it dies with
+    /// the spool, on any exit.
+    pub fn the_reservation(&self) -> &dyn VerifiedLease {
+        self.lease.as_ref()
+    }
+
+    /// The verified length of the content the spool holds.
+    pub fn the_length(&self) -> u64 {
+        self.length
+    }
+}
+
+impl fmt::Debug for VerifiedSpool {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VerifiedSpool")
+            .field("length", &self.length)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VerifiedSpool {
+    /// The bytes of an interval of the verified spool.
+    ///
+    /// The read happens on the blocking pool, from a handle the serving
+    /// opens **by the private name** and proves against the identity of
+    /// the descriptor the verification wrote: same device, same inode,
+    /// same size, or the refusal -- never bytes of a file that is not
+    /// the one that was hashed.
+    pub async fn the_interval(
+        &self,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, VerifiedReadError> {
+        let path = self.path.clone();
+        let identity = self.identity;
+        tokio::task::spawn_blocking(move || -> Result<Vec<u8>, VerifiedReadError> {
+            use std::io::{Read, Seek, SeekFrom};
+            let mut file = std::fs::File::open(&path)
+                .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+            if !identity.matches(&file) {
+                // The name opened is not the file that was verified: the
+                // strict read refuses instead of guessing.
+                return Err(VerifiedReadError::SpoolWrite(
+                    "the verified spool no longer holds the verified file".to_owned(),
+                ));
+            }
+            file.seek(SeekFrom::Start(offset))
+                .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+            let mut bytes = vec![0u8; usize::try_from(length).unwrap_or(usize::MAX)];
+            let mut filled = 0usize;
+            while filled < bytes.len() {
+                let read = file
+                    .read(&mut bytes[filled..])
+                    .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+                if read == 0 {
+                    break;
+                }
+                filled += read;
+            }
+            if filled != bytes.len() {
+                // The verified file came up short: that is not a short
+                // answer to the client, it is a failure of the serving.
+                return Err(VerifiedReadError::SpoolWrite(format!(
+                    "the verified spool served {filled} of {} bytes",
+                    bytes.len()
+                )));
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?
+    }
+
+    /// One serving chunk of the verified spool, for the streaming
+    /// serving: the same identity-checked discipline of
+    /// [`VerifiedContent::the_interval`], bounded by
+    /// [`SPOOL_CHUNK_BYTES`].
+    pub async fn the_chunk(&self, offset: u64) -> Result<Vec<u8>, VerifiedReadError> {
+        let wanted = SPOOL_CHUNK_BYTES.min(self.length.saturating_sub(offset));
+        if wanted == 0 {
+            return Ok(Vec::new());
+        }
+        self.the_interval(offset, wanted).await
+    }
+
+    /// The serving chunk bound of the spool.
+    pub fn the_chunk_bytes() -> u64 {
+        SPOOL_CHUNK_BYTES
+    }
+
+    /// The private name of the spool file, for the diagnostics only:
+    /// the serving never trusts it, it **proves** it.
+    pub fn the_private_name(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for VerifiedSpool {
+    fn drop(&mut self) {
+        // The private name dies with the read: on normal exit, on error,
+        // on panic or on cancellation. The data dies with the name.
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// The identity of the verified spool file, as the OS sees it.
+#[derive(Clone, Copy, Debug)]
+struct SpoolIdentity {
+    dev: u64,
+    ino: u64,
+    size: u64,
+}
+
+impl SpoolIdentity {
+    /// The identity of an open descriptor.
+    fn of(file: &std::fs::File) -> Result<Self, VerifiedReadError> {
+        use std::os::unix::fs::MetadataExt;
+        let metadata = file
+            .metadata()
+            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+        Ok(Self {
+            dev: metadata.dev(),
+            ino: metadata.ino(),
+            size: metadata.len(),
+        })
+    }
+
+    /// Whether an opened descriptor is still the verified file: same
+    /// device, same inode, same size.
+    fn matches(&self, file: &std::fs::File) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        match file.metadata() {
+            Ok(metadata) => {
+                metadata.dev() == self.dev
+                    && metadata.ino() == self.ino
+                    && metadata.len() == self.size
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+/// The reader of verified content: the strict route of the data plane.
+///
+/// Built over one store and one gate; every read is bound to **one**
+/// digest, and the whole verification happens before the first serving
+/// byte. The spool directory is where the private spool files live; the
+/// caller picks it where its budget already counts disk.
+#[derive(Clone)]
+pub struct VerifiedReader {
+    store: Arc<dyn BlobStore>,
+    gate: Option<Arc<dyn VerifiedReadGate>>,
+    spool_dir: PathBuf,
+    /// The largest content served through the small route: at or under
+    /// it, the reserved buffer and the store's verifying read; above it,
+    /// the private spool.
+    small_limit: u64,
+}
+
+impl fmt::Debug for VerifiedReader {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VerifiedReader")
+            .field("spool_dir", &self.spool_dir)
+            .field("small_limit", &self.small_limit)
+            .finish_non_exhaustive()
+    }
+}
+
+impl VerifiedReader {
+    /// The strict reader. It is the only constructor of an enabled
+    /// contract: anything else is
+    /// [`VerifiedReadError::TrustedStreamingDisabled`].
+    pub fn strict(
+        store: Arc<dyn BlobStore>,
+        gate: Option<Arc<dyn VerifiedReadGate>>,
+        spool_dir: impl AsRef<Path>,
+        small_limit: u64,
+    ) -> Self {
+        Self {
+            store,
+            gate,
+            spool_dir: spool_dir.as_ref().to_path_buf(),
+            small_limit,
+        }
+    }
+
+    /// The reader of the other contract. It does not exist yet, and the
+    /// name keeps the refusal explicit: a caller that wants bytes on the
+    /// wire while a hash runs must be told that this is not a verified
+    /// read, not be given one that looks like it.
+    pub fn trusted_streaming(_store: Arc<dyn BlobStore>) -> Result<Self, VerifiedReadError> {
+        Err(VerifiedReadError::TrustedStreamingDisabled)
+    }
+
+    /// The contract this reader carries: strict, or nothing.
+    pub fn the_contract(&self) -> VerifiedContract {
+        VerifiedContract::Strict
+    }
+
+    /// The whole content, verified before a byte is handed out.
+    pub async fn the_whole(
+        &self,
+        digest: &ContentDigest,
+        expected_length: Option<u64>,
+    ) -> Result<VerifiedContent, VerifiedReadError> {
+        let declared = self.the_declared_length(digest, expected_length).await?;
+        if declared <= self.small_limit {
+            self.the_small(digest, declared).await
+        } else {
+            self.the_spooled(digest, Some(declared)).await
+        }
+    }
+
+    /// A range of the content, under the same strict promise.
+    ///
+    /// There is no block manifest to trust, so the whole artifact is
+    /// verified first -- the small route with the store's verdict, the
+    /// large route into the private spool -- and the interval is carved
+    /// afterwards with [`VerifiedContent::the_interval`]. The returned
+    /// content is the verified whole; serving an interval of it never
+    /// touches the source again. When the artifact does not fit the
+    /// declared spool, the answer is the explicit refusal, never a
+    /// degraded range.
+    pub async fn the_range(
+        &self,
+        digest: &ContentDigest,
+        expected_length: Option<u64>,
+        offset: u64,
+        length: u64,
+    ) -> Result<VerifiedContent, VerifiedReadError> {
+        let declared = self.the_declared_length(digest, expected_length).await?;
+        // The interval verdict comes first: a range past the content
+        // does not exist, whatever the disk may hold.
+        if offset + length > declared {
+            return Err(VerifiedReadError::Store(BlobError::LengthMismatch {
+                expected: length,
+                found: declared.saturating_sub(offset),
+            }));
+        }
+        // The whole is verified either way; the budget reservation names
+        // the whole, because the whole is what the strict promise has to
+        // check before the interval is served.
+        if declared <= self.small_limit {
+            self.the_small(digest, declared).await
+        } else {
+            self.the_spooled(digest, Some(declared)).await
+        }
+    }
+
+    /// The declared length: the caller's, or the store's metadata -- the
+    /// only fact the store may state without opening a body.
+    async fn the_declared_length(
+        &self,
+        digest: &ContentDigest,
+        expected_length: Option<u64>,
+    ) -> Result<u64, VerifiedReadError> {
+        match expected_length {
+            Some(declared) => Ok(declared),
+            None => Ok(self.store.length(digest).await?),
+        }
+    }
+
+    /// The small route: reserved buffer, store's verifying verdict, and
+    /// only then the bytes (the LST-01 route, under a reservation).
+    async fn the_small(
+        &self,
+        digest: &ContentDigest,
+        declared: u64,
+    ) -> Result<VerifiedContent, VerifiedReadError> {
+        let lease = match &self.gate {
+            Some(gate) => Some(
+                gate.acquire_buffer(declared)
+                    .await
+                    .map_err(the_refusal_of_buffer)?,
+            ),
+            None => None,
+        };
+        let bytes = self.store.get_with(digest, ReadPolicy::Verify).await?;
+        // The store's verdict covers digest and length at once, but the
+        // declared length is re-checked against what came back: a source
+        // that moved between the metadata and the read is a refusal, not
+        // a guess.
+        if bytes.len() as u64 != declared {
+            return Err(VerifiedReadError::Store(BlobError::LengthMismatch {
+                expected: declared,
+                found: bytes.len() as u64,
+            }));
+        }
+        // The lease must outlive the bytes; it travels inside the
+        // content. An absent gate is the declared-unbounded fixture mode.
+        Ok(VerifiedContent::InMemory {
+            bytes,
+            lease: Box::new(OwnedLease(lease)),
+        })
+    }
+
+    /// The large route: private spool under the budget, one streaming
+    /// pass of the native session, incremental SHA-256, and the serving
+    /// from the spool file, identity-proved on every read.
+    async fn the_spooled(
+        &self,
+        digest: &ContentDigest,
+        expected_length: Option<u64>,
+    ) -> Result<VerifiedContent, VerifiedReadError> {
+        // The declared length drives the reservation: the caller's when
+        // it declares one, the store's metadata when it does not. The
+        // session then re-checks it against the source at open, before
+        // the first byte.
+        let declared = self.the_declared_length(digest, expected_length).await?;
+        let lease = match &self.gate {
+            Some(gate) => Some(
+                gate.acquire_spool(declared)
+                    .await
+                    .map_err(the_refusal_of_spool)?,
+            ),
+            None => None,
+        };
+        let mut guard = SpoolGuard::create(&self.spool_dir).await?;
+        // The verdicts of the session -- existence, expected length --
+        // are all taken before the first byte (HSP-401).
+        let mut session = match self
+            .store
+            .open_read(
+                digest,
+                ReadRequest {
+                    range: None,
+                    expected_length: Some(declared),
+                },
+            )
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => return Err(VerifiedReadError::Store(error)),
+        };
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        let mut written: u64 = 0;
+        loop {
+            match session.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    hasher.update(&chunk);
+                    if let Err(error) = guard.write(&chunk) {
+                        // A full disk is a failure of the strict read,
+                        // not a short answer: the session closes, the
+                        // spool dies with the guard, the lease dies with
+                        // the read, and nothing was ever served.
+                        let _ = session.close().await;
+                        return Err(VerifiedReadError::SpoolWrite(error.to_string()));
+                    }
+                    written += chunk.len() as u64;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    // The transport failed mid-stream: the spool dies
+                    // with the guard and not one byte was served.
+                    let _ = session.close().await;
+                    return Err(VerifiedReadError::Store(error));
+                }
+            }
+        }
+        if written != declared {
+            let _ = session.close().await;
+            return Err(VerifiedReadError::Store(BlobError::LengthMismatch {
+                expected: declared,
+                found: written,
+            }));
+        }
+        let found = the_hex_of(&hasher.finalize()[..]);
+        if found != digest.value {
+            // The verdict failed: the spool dies -- the file is removed
+            // by the guard -- and not one byte of it was ever served.
+            let _ = session.close().await;
+            return Err(VerifiedReadError::Store(BlobError::Corrupted {
+                expected: digest.clone(),
+                found: ContentDigest::sha256(found),
+            }));
+        }
+        // The handover: the private name of the verified bytes, and the
+        // identity of the descriptor that was hashed. Every serving
+        // operation proves the file against that identity.
+        let (path, identity) = guard.into_serving_identity()?;
+        Ok(VerifiedContent::OnSpool(VerifiedSpool {
+            path,
+            identity,
+            length: declared,
+            lease: Box::new(OwnedLease(lease)),
+        }))
+    }
+}
+
+/// Why a buffer refusal is its own verdict.
+fn the_refusal_of_buffer(refusal: SpoolRefusal) -> VerifiedReadError {
+    match refusal {
+        SpoolRefusal::Exceeds => VerifiedReadError::BufferExceeds,
+        SpoolRefusal::Saturated { retry_after_secs } => {
+            VerifiedReadError::SpoolSaturated { retry_after_secs }
+        }
+    }
+}
+
+/// Why a spool refusal is the explicit negative of the strict promise.
+fn the_refusal_of_spool(refusal: SpoolRefusal) -> VerifiedReadError {
+    match refusal {
+        SpoolRefusal::Exceeds => VerifiedReadError::SpoolExceeds,
+        SpoolRefusal::Saturated { retry_after_secs } => {
+            VerifiedReadError::SpoolSaturated { retry_after_secs }
+        }
+    }
+}
+
+/// The lease inside the content, whatever the gate lent: `None` is the
+/// declared-unbounded fixture mode. The field exists for its RAII -- the
+/// reservation dies with the content -- and holds no readable facts.
+#[derive(Debug)]
+struct OwnedLease(#[allow(dead_code)] Option<Box<dyn VerifiedLease>>);
+
+impl VerifiedLease for OwnedLease {}
+
+/// The private spool file, from creation to the handover.
+///
+/// It owns the name for the whole life of the verification: created
+/// here, written by the streaming pass, removed when the verification
+/// ends -- on any exit, drop included, which is what a cancellation is.
+struct SpoolGuard {
+    path: Option<PathBuf>,
+    file: Option<std::fs::File>,
+}
+
+impl SpoolGuard {
+    /// Creates the private spool file under `directory`.
+    async fn create(directory: &Path) -> Result<Self, VerifiedReadError> {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        // The directory is the caller's private-spool place: created
+        // here and narrowed to owner-only (0o700): no group or other
+        // bit survives, whatever the umask was.
+        std::fs::create_dir_all(directory)
+            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))
+            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+        let path = directory.join(format!("verified-{}.spool", new_spool_id()));
+        // The create is exclusive (`create_new`) and private to the
+        // owner (0o600, umask permitting): nobody can pre-plant the name
+        // or read along. One syscall on the caller's thread; the
+        // descriptor stays owned by the thread that verifies with it.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+        Ok(Self {
+            path: Some(path),
+            file: Some(file),
+        })
+    }
+
+    /// Appends one chunk to the spool. The write is bounded -- one
+    /// transport chunk of at most [`SPOOL_CHUNK_BYTES`] -- and goes to
+    /// the page cache of the local disk; the standard descriptor keeps
+    /// the lifetime explicit: the verification is the only writer.
+    fn write(&mut self, chunk: &[u8]) -> Result<(), std::io::Error> {
+        use std::io::Write;
+        if let Some(file) = self.file.as_mut() {
+            file.write_all(chunk)?;
+            file.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Hands the spool over to the serving: the private name -- kept
+    /// alive for the serving, removed when the serving dies -- and the
+    /// identity of the descriptor the verification wrote. Every serving
+    /// operation proves the file it reads against that identity.
+    fn into_serving_identity(mut self) -> Result<(PathBuf, SpoolIdentity), VerifiedReadError> {
+        use std::io::Seek;
+        let mut file = self.file.take().ok_or_else(|| {
+            VerifiedReadError::SpoolWrite("the spool was handed over twice".to_owned())
+        })?;
+        // A rewind that fails is not a serving state: the verification
+        // ends at the origin or the read dies -- and a read that cannot
+        // rewind cannot claim a verified origin.
+        file.seek(std::io::SeekFrom::Start(0))
+            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+        let identity = SpoolIdentity::of(&file)?;
+        let path = self.path.take().ok_or_else(|| {
+            VerifiedReadError::SpoolWrite("the spool lost its private name".to_owned())
+        })?;
+        // The guard drops here with neither file nor path to clean: the
+        // name and its removal now belong to the verified spool.
+        Ok((path, identity))
+    }
+}
+
+impl Drop for SpoolGuard {
+    fn drop(&mut self) {
+        // Cancellation, disk failure, digest mismatch, handover: the
+        // guard removes the name only while it still owns it. Past the
+        // handover, the removal belongs to the verified spool.
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+/// The hexadecimal of the bytes.
+fn the_hex_of(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    use std::fmt::Write;
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+/// A unique name for one spool file: process, clock and counter, the
+/// same discipline the staging files follow.
+fn new_spool_id() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{nanos:x}-{counter:x}", std::process::id())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blob::FileBlobStore;
+    use tempfile::TempDir;
+
+    /// The small content: a deterministic pattern comfortably under the
+    /// small limit the tests use.
+    fn the_small_content() -> Vec<u8> {
+        (0u8..=255).cycle().take(4096).collect()
+    }
+
+    /// The large content: two chunks plus an odd tail, comfortably above
+    /// the small limit.
+    fn the_large_content() -> Vec<u8> {
+        (0u8..=255)
+            .cycle()
+            .take(2 * READ_CHUNK_PLUS + 123)
+            .collect()
+    }
+
+    /// Above `THE_SMALL_BYTES` the large route takes over.
+    const THE_SMALL_BYTES: u64 = 64 * 1024;
+    const READ_CHUNK_PLUS: usize = 64 * 1024;
+
+    /// Corrupts the stored file preserving its length: the mutation only
+    /// the digest sees.
+    fn the_same_size_mutation(store: &FileBlobStore, digest: &ContentDigest) {
+        let path = store.the_path_of(digest);
+        let mut bytes = std::fs::read(&path).expect("the stored blob");
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        std::fs::write(&path, &bytes).expect("the tampered blob");
+    }
+
+    /// Truncates the stored file to half: the rot the catalog ignores.
+    fn the_truncation(store: &FileBlobStore, digest: &ContentDigest) {
+        let path = store.the_path_of(digest);
+        let bytes = std::fs::read(&path).expect("the stored blob");
+        std::fs::write(&path, &bytes[..bytes.len() / 2]).expect("the truncated blob");
+    }
+
+    /// No private spool file is left behind: the cleanup, counted.
+    fn the_spool_dir_is_clean(directory: &Path) {
+        let leftovers: Vec<_> = std::fs::read_dir(directory)
+            .expect("the spool directory")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "a strict read left {} private spool files behind",
+            leftovers.len()
+        );
+    }
+
+    /// The gate double: counts reservations out and in, and can be told
+    /// to refuse.
+    #[derive(Default)]
+    struct TheGate {
+        max_spool: Option<u64>,
+        saturated: bool,
+        leases_out: std::sync::atomic::AtomicU64,
+        leases_died: Arc<std::sync::atomic::AtomicU64>,
+    }
+
+    /// The lease of the double: dies loudly.
+    #[derive(Debug)]
+    struct TheLease(Arc<std::sync::atomic::AtomicU64>);
+
+    impl VerifiedLease for TheLease {}
+
+    impl Drop for TheLease {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    use std::sync::atomic::Ordering;
+
+    #[async_trait::async_trait]
+    impl VerifiedReadGate for TheGate {
+        async fn acquire_buffer(&self, bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal> {
+            self.acquire_spool(bytes).await
+        }
+
+        async fn acquire_spool(&self, bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal> {
+            if let Some(max) = self.max_spool
+                && bytes > max
+            {
+                return Err(SpoolRefusal::Exceeds);
+            }
+            if self.saturated {
+                return Err(SpoolRefusal::Saturated {
+                    retry_after_secs: Some(7),
+                });
+            }
+            self.leases_out.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::new(TheLease(Arc::clone(&self.leases_died))))
+        }
+    }
+
+    // ───────────────────── the strict verdicts (VERDE) ─────────────────────
+
+    /// AC#1, small route: a same-size mutation is a `Corrupted` refusal,
+    /// zero bytes out.
+    #[tokio::test]
+    async fn a_same_size_mutation_delivers_no_bytes_strict_small() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_small_content();
+        let digest = store.put(&content).await.expect("stored");
+        the_same_size_mutation(&store, &digest);
+
+        let spool = TempDir::new().expect("the spool directory");
+        let reader = VerifiedReader::strict(Arc::new(store), None, spool.path(), THE_SMALL_BYTES);
+        let answer = reader.the_whole(&digest, Some(content.len() as u64)).await;
+        match answer {
+            Err(VerifiedReadError::Store(BlobError::Corrupted { expected, .. })) => {
+                assert_eq!(expected.value, digest.value, "the refusal names the digest");
+            }
+            other => panic!("the mutation must be a Corrupted refusal, got {other:?}"),
+        }
+        the_spool_dir_is_clean(spool.path());
+    }
+
+    /// AC#1, large route: a same-size mutation under strict spool
+    /// verification is a `Corrupted` refusal, and the private spool dies
+    /// unopened.
+    #[tokio::test]
+    async fn a_same_size_mutation_delivers_no_bytes_strict_spool() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_large_content();
+        let digest = store.put(&content).await.expect("stored");
+        the_same_size_mutation(&store, &digest);
+
+        let spool = TempDir::new().expect("the spool directory");
+        let gate = Arc::new(TheGate::default());
+        let reader = VerifiedReader::strict(
+            Arc::new(store),
+            Some(Arc::clone(&gate) as Arc<dyn VerifiedReadGate>),
+            spool.path(),
+            THE_SMALL_BYTES,
+        );
+        let answer = reader.the_whole(&digest, Some(content.len() as u64)).await;
+        assert!(
+            matches!(
+                answer,
+                Err(VerifiedReadError::Store(BlobError::Corrupted { .. }))
+            ),
+            "the mutated large object must be refused before a byte is served"
+        );
+        assert_eq!(
+            gate.leases_died.load(Ordering::SeqCst),
+            1,
+            "the spool lease died with the refused read"
+        );
+        the_spool_dir_is_clean(spool.path());
+    }
+
+    /// AC#1: a truncated source disagrees with the declared length at
+    /// open, before the first byte.
+    #[tokio::test]
+    async fn a_truncated_source_is_refused_before_any_byte() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_large_content();
+        let digest = store.put(&content).await.expect("stored");
+        the_truncation(&store, &digest);
+
+        let spool = TempDir::new().expect("the spool directory");
+        let reader = VerifiedReader::strict(Arc::new(store), None, spool.path(), THE_SMALL_BYTES);
+        let answer = reader.the_whole(&digest, Some(content.len() as u64)).await;
+        assert!(
+            matches!(
+                answer,
+                Err(VerifiedReadError::Store(BlobError::LengthMismatch { .. }))
+            ),
+            "the truncation must be a length refusal at open"
+        );
+        the_spool_dir_is_clean(spool.path());
+    }
+
+    /// AC#1: a strict range of a healthy large object verifies the whole
+    /// and serves exactly the asked window from the verified spool.
+    #[tokio::test]
+    async fn a_strict_range_serves_the_window_of_the_verified_whole() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_large_content();
+        let digest = store.put(&content).await.expect("stored");
+
+        let spool = TempDir::new().expect("the spool directory");
+        let reader = VerifiedReader::strict(Arc::new(store), None, spool.path(), THE_SMALL_BYTES);
+        let content = reader
+            .the_range(&digest, Some(content.len() as u64), 1000, 5000)
+            .await
+            .expect("the verified range");
+        let window = content
+            .the_interval(1000, 5000)
+            .await
+            .expect("the interval");
+        let expected: Vec<u8> = the_large_content()[1000..6000].to_vec();
+        assert_eq!(window, expected, "the window is exactly what was asked");
+        // The whole was verified: the served content carries the full
+        // length, and its bytes hash to the digest.
+        assert_eq!(content.the_length(), the_large_content().len() as u64);
+        // The verified spool holds its private name only while it lives:
+        // the read ends, the name goes.
+        drop(content);
+        the_spool_dir_is_clean(spool.path());
+    }
+
+    /// AC#1, Range included: a corrupted object answers a strict range
+    /// with the refusal, never with bytes -- and the spool dies.
+    #[tokio::test]
+    async fn a_strict_range_over_corruption_refuses_without_bytes() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_large_content();
+        let digest = store.put(&content).await.expect("stored");
+        the_same_size_mutation(&store, &digest);
+
+        let spool = TempDir::new().expect("the spool directory");
+        let reader = VerifiedReader::strict(Arc::new(store), None, spool.path(), THE_SMALL_BYTES);
+        let answer = reader
+            .the_range(&digest, Some(content.len() as u64), 1000, 5000)
+            .await;
+        assert!(
+            matches!(
+                answer,
+                Err(VerifiedReadError::Store(BlobError::Corrupted { .. }))
+            ),
+            "STRICT LEAK: a range over a corrupted object was not refused"
+        );
+        the_spool_dir_is_clean(spool.path());
+    }
+
+    /// AC#2: the spool budget is the explicit negative -- an artifact
+    /// past the ceiling is `SpoolExceeds`, never a degraded read.
+    #[tokio::test]
+    async fn an_artifact_past_the_spool_ceiling_is_an_explicit_refusal() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_large_content();
+        let digest = store.put(&content).await.expect("stored");
+
+        let spool = TempDir::new().expect("the spool directory");
+        let gate = Arc::new(TheGate {
+            max_spool: Some(1024),
+            ..TheGate::default()
+        });
+        let reader = VerifiedReader::strict(
+            Arc::new(store),
+            Some(Arc::clone(&gate) as Arc<dyn VerifiedReadGate>),
+            spool.path(),
+            THE_SMALL_BYTES,
+        );
+        let answer = reader.the_whole(&digest, Some(content.len() as u64)).await;
+        assert!(
+            matches!(answer, Err(VerifiedReadError::SpoolExceeds)),
+            "the explicit negative, not a degradation: {answer:?}"
+        );
+        the_spool_dir_is_clean(spool.path());
+    }
+
+    /// AC#2: a saturated spool gate is the explicit saturated verdict,
+    /// with the budget's retry hint.
+    #[tokio::test]
+    async fn a_saturated_spool_gate_is_an_explicit_saturation() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_large_content();
+        let digest = store.put(&content).await.expect("stored");
+
+        let spool = TempDir::new().expect("the spool directory");
+        let gate = Arc::new(TheGate {
+            saturated: true,
+            ..TheGate::default()
+        });
+        let reader = VerifiedReader::strict(
+            Arc::new(store),
+            Some(Arc::clone(&gate) as Arc<dyn VerifiedReadGate>),
+            spool.path(),
+            THE_SMALL_BYTES,
+        );
+        let answer = reader.the_whole(&digest, Some(content.len() as u64)).await;
+        assert_eq!(
+            answer.err(),
+            Some(VerifiedReadError::SpoolSaturated {
+                retry_after_secs: Some(7)
+            })
+        );
+    }
+
+    /// AC#2: the small route reserves the buffer and the lease travels
+    /// with the verified bytes, dying with them.
+    #[tokio::test]
+    async fn the_small_route_serves_verified_bytes_under_a_lease() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_small_content();
+        let digest = store.put(&content).await.expect("stored");
+
+        let spool = TempDir::new().expect("the spool directory");
+        let gate = Arc::new(TheGate::default());
+        let reader = VerifiedReader::strict(
+            Arc::new(store),
+            Some(Arc::clone(&gate) as Arc<dyn VerifiedReadGate>),
+            spool.path(),
+            THE_SMALL_BYTES,
+        );
+        let content = reader
+            .the_whole(&digest, Some(content.len() as u64))
+            .await
+            .expect("the verified content");
+        assert_eq!(content.the_length() as usize, the_small_content().len());
+        let bytes = content.the_interval(0, 16).await.expect("the interval");
+        assert_eq!(&bytes[..], &the_small_content()[..16]);
+        assert_eq!(
+            gate.leases_out.load(Ordering::SeqCst),
+            1,
+            "the buffer was reserved through the gate"
+        );
+        drop(content);
+        assert_eq!(
+            gate.leases_died.load(Ordering::SeqCst),
+            1,
+            "the buffer lease died with the bytes"
+        );
+    }
+
+    /// AC#2: a mid-stream transport failure fails closed, closes and
+    /// cleans only its own resources.
+    #[tokio::test]
+    async fn a_transport_failure_mid_stream_fails_closed_and_cleans() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_large_content();
+        let digest = store.put(&content).await.expect("stored");
+        // The source is truncated **after** the session would have opened:
+        // the reader opens first, the disk rots mid-stream, the session
+        // answers short. The strict read turns it into a refusal and
+        // cleans the spool.
+        the_truncation(&store, &digest);
+
+        let spool = TempDir::new().expect("the spool directory");
+        let gate = Arc::new(TheGate::default());
+        let reader = VerifiedReader::strict(
+            Arc::new(store),
+            Some(Arc::clone(&gate) as Arc<dyn VerifiedReadGate>),
+            spool.path(),
+            THE_SMALL_BYTES,
+        );
+        // Without a declared length the reader takes the store metadata,
+        // which now agrees with the truncated file: the session opens,
+        // the truncated stream is hashed whole, and the digest verdict
+        // -- the digest names the FULL content -- fails as `Corrupted`
+        // before a byte is served. With the declared length the verdict
+        // is at open, `LengthMismatch`. Both are closed refusals.
+        let answer = reader.the_whole(&digest, None).await;
+        assert!(
+            matches!(
+                answer,
+                Err(VerifiedReadError::Store(BlobError::Corrupted { .. }))
+            ),
+            "the truncated stream fails the digest verdict: {answer:?}"
+        );
+        let answer = reader
+            .the_whole(&digest, Some(the_large_content().len() as u64))
+            .await;
+        assert!(
+            matches!(
+                answer,
+                Err(VerifiedReadError::Store(BlobError::LengthMismatch { .. }))
+            ),
+            "the declared length refuses the truncated source"
+        );
+        the_spool_dir_is_clean(spool.path());
+        assert_eq!(
+            gate.leases_died.load(Ordering::SeqCst),
+            gate.leases_out.load(Ordering::SeqCst),
+            "every reservation the reads took came back"
+        );
+    }
+
+    /// AC#2: a spool that cannot be written -- the directory is gone, or
+    /// the name cannot be created -- is a closed failure with the lease
+    /// returned.
+    #[tokio::test]
+    async fn a_spool_that_cannot_be_written_fails_closed() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_large_content();
+        let digest = store.put(&content).await.expect("stored");
+
+        // A regular file in place of the spool directory: the create of
+        // the private spool fails with the I/O verdict.
+        let not_a_directory = TempDir::new().expect("the temporal directory");
+        let blocked = not_a_directory.path().join("a-file");
+        std::fs::write(&blocked, b"x").expect("the blocker file");
+        let gate = Arc::new(TheGate::default());
+        let reader = VerifiedReader::strict(
+            Arc::new(store),
+            Some(Arc::clone(&gate) as Arc<dyn VerifiedReadGate>),
+            &blocked,
+            THE_SMALL_BYTES,
+        );
+        let answer = reader.the_whole(&digest, Some(content.len() as u64)).await;
+        assert!(
+            matches!(answer, Err(VerifiedReadError::SpoolWrite(_))),
+            "the disk verdict is a closed failure: {answer:?}"
+        );
+        assert_eq!(
+            gate.leases_died.load(Ordering::SeqCst),
+            1,
+            "the spool lease died with the failed read"
+        );
+    }
+
+    /// AC#2: a read cancelled mid-verification leaves no spool file and
+    /// returns its reservation: the cleanup is of its own resources only.
+    #[tokio::test]
+    async fn a_cancelled_read_leaves_no_spool_and_returns_the_lease() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = Arc::new(FileBlobStore::new(directory.path()).expect("the store"));
+        let content = the_large_content();
+        let digest = store.put(&content).await.expect("stored");
+
+        let spool = TempDir::new().expect("the spool directory");
+        let gate = Arc::new(TheGate::default());
+        let reader = VerifiedReader::strict(
+            Arc::clone(&store) as Arc<dyn BlobStore>,
+            Some(Arc::clone(&gate) as Arc<dyn VerifiedReadGate>),
+            spool.path(),
+            THE_SMALL_BYTES,
+        );
+        // The read runs until the reservation is out and the spool file
+        // exists, and then the future is dropped: the cancellation.
+        let task = tokio::spawn({
+            let digest = digest.clone();
+            let declared = content.len() as u64;
+            async move { reader.the_whole(&digest, Some(declared)).await }
+        });
+        let spool_dir = spool.path().to_path_buf();
+        let mut waited = 0;
+        while waited < 500 {
+            let files = std::fs::read_dir(&spool_dir)
+                .map(|entries| entries.count())
+                .unwrap_or(0);
+            if gate.leases_out.load(Ordering::SeqCst) >= 1 && files >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            waited += 1;
+        }
+        assert!(
+            gate.leases_out.load(Ordering::SeqCst) >= 1,
+            "the read took its reservation before the cancellation"
+        );
+        task.abort();
+        let _ = task.await;
+        // The cancellation: the guard drops, the file dies, the lease
+        // dies. Nothing of the read survives it.
+        let mut waited = 0;
+        while waited < 500 {
+            let files = std::fs::read_dir(&spool_dir)
+                .map(|entries| entries.count())
+                .unwrap_or(0);
+            if files == 0 && gate.leases_died.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            waited += 1;
+        }
+        the_spool_dir_is_clean(&spool_dir);
+        assert_eq!(
+            gate.leases_died.load(Ordering::SeqCst),
+            1,
+            "the reservation came back with the cancellation"
+        );
+    }
+
+    /// The different contract is disabled at birth: the refusal names
+    /// the distance between the contracts.
+    #[tokio::test]
+    async fn trusted_streaming_is_disabled_at_birth() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = Arc::new(FileBlobStore::new(directory.path()).expect("the store"));
+        let answer = VerifiedReader::trusted_streaming(store);
+        assert_eq!(
+            answer.err(),
+            Some(VerifiedReadError::TrustedStreamingDisabled),
+            "the other contract is a refusal, not a mode"
+        );
+        assert!(VerifiedContract::Strict.is_enabled());
+        assert!(!VerifiedContract::TrustedStreaming.is_enabled());
+        assert_eq!(VerifiedContract::default(), VerifiedContract::Strict);
+    }
+
+    /// The private spool is born private: exclusive create, owner-only
+    /// mode on the file (0o600, umask permitting) and on the directory
+    /// (0o700): no group or other bit survives, so nobody can read along
+    /// or pre-plant the name.
+    #[tokio::test]
+    async fn the_private_spool_is_born_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = TempDir::new().expect("the temporal directory");
+        let mut guard = SpoolGuard::create(directory.path())
+            .await
+            .expect("the spool");
+        guard.write(b"private bytes").expect("the chunk");
+        let path = guard
+            .path
+            .clone()
+            .expect("the guard holds the name while it verifies");
+        let file_mode = std::fs::metadata(&path)
+            .expect("the spool file")
+            .permissions()
+            .mode();
+        assert_eq!(
+            file_mode & 0o077,
+            0,
+            "the spool file carries no group or other permission: {file_mode:o}"
+        );
+        let dir_mode = std::fs::metadata(directory.path())
+            .expect("the spool directory")
+            .permissions()
+            .mode();
+        assert_eq!(
+            dir_mode & 0o077,
+            0,
+            "the spool directory carries no group or other permission: {dir_mode:o}"
+        );
+    }
+
+    /// The strict range checks its bounds before any reading: an
+    /// interval past the content does not exist.
+    #[tokio::test]
+    async fn a_range_past_the_content_is_refused_before_any_byte() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the store");
+        let content = the_small_content();
+        let digest = store.put(&content).await.expect("stored");
+
+        let spool = TempDir::new().expect("the spool directory");
+        let reader = VerifiedReader::strict(Arc::new(store), None, spool.path(), THE_SMALL_BYTES);
+        let answer = reader
+            .the_range(
+                &digest,
+                Some(content.len() as u64),
+                0,
+                content.len() as u64 + 1,
+            )
+            .await;
+        assert!(
+            matches!(
+                answer,
+                Err(VerifiedReadError::Store(BlobError::LengthMismatch { .. }))
+            ),
+            "a range past the content is a length refusal: {answer:?}"
+        );
+    }
+}

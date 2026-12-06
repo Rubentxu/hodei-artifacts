@@ -202,6 +202,10 @@ pipeline {
                                     // el registro) corre aqui, sin contenedores.
                                     "--test hsp406_staging_resume_stream",
                                     "--test hsp406_resume_parity",
+                                    // HSP-405: la lectura verificada (LST-03), en proceso sobre
+                                    // el doble nativo con contadores de bytes y operaciones;
+                                    // corrupcion determinista y control de pre-verificacion.
+                                    "--test hsp405_verified_read",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",
