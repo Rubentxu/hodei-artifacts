@@ -71,6 +71,11 @@ pub struct ConditionalDouble {
     conditions: Conditions,
     buckets: std::sync::Mutex<HashMap<String, Bucket>>,
     etag_counter: std::sync::atomic::AtomicU64,
+    /// How many requests arrived carrying a precondition header
+    /// (`If-None-Match`, `If-Match`, `x-amz-copy-source-if-match`):
+    /// the observable difference between a store that sends what its
+    /// declaration accredits and one that sends nothing unaccredited.
+    conditional_requests: std::sync::atomic::AtomicU64,
 }
 
 impl ConditionalDouble {
@@ -80,12 +85,30 @@ impl ConditionalDouble {
             conditions,
             buckets: std::sync::Mutex::new(HashMap::new()),
             etag_counter: std::sync::atomic::AtomicU64::new(1),
+            conditional_requests: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
     /// A double that accepts and ignores every precondition.
     pub fn ignoring_conditions() -> std::sync::Arc<Self> {
         Self::with_conditions(Conditions::Ignored)
+    }
+
+    /// How many requests carried a precondition so far.
+    pub fn conditional_requests_seen(&self) -> u64 {
+        self.conditional_requests
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Counts one request when it carries any precondition header.
+    fn count_conditional(&self, request: &Request) {
+        let carries = ["if-none-match", "if-match", "x-amz-copy-source-if-match"]
+            .iter()
+            .any(|name| request.header(name).is_some());
+        if carries {
+            self.conditional_requests
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
     }
 
     fn next_etag(&self) -> String {
@@ -171,6 +194,7 @@ impl ConditionalDouble {
         let Ok(request) = read_request(&mut stream).await else {
             return;
         };
+        self.count_conditional(&request);
         let answer = self.route(&request).await;
         let _ = stream.write_all(&answer).await;
         let _ = stream.flush().await;
@@ -300,6 +324,7 @@ impl ConditionalDouble {
     fn copy_object(&self, bucket: &str, key: &str, source: &str, request: &Request) -> Vec<u8> {
         let (source_bucket, source_key) = split_path(source.strip_prefix('/').unwrap_or(source));
         let (Some(source_bucket), Some(source_key)) = (source_bucket, source_key) else {
+            eprintln!("DOUBLE COPY: bad source split");
             return xml_respond(400, "InvalidArgument", "copy source");
         };
         let current = {

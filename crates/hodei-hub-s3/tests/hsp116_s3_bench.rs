@@ -11,7 +11,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use hodei_hub::blob::{BlobStore, CommitExpectation};
-use hodei_hub_s3::{S3BlobConfig, S3BlobStore};
+use hodei_hub_s3::{S3BackendProfile, S3BlobConfig, S3BlobStore};
 
 /// The process resident memory, in bytes (VmRSS from /proc).
 fn the_rss() -> u64 {
@@ -37,6 +37,7 @@ async fn a_streaming_session_never_holds_the_whole_blob() {
         bucket: bucket.clone(),
         part_size: 8 * 1024 * 1024,
         max_inflight_parts: 2,
+        profile: S3BackendProfile::Localstack,
     };
     let budget = config.the_memory_budget();
     let client = common::localstack::a_client().await;

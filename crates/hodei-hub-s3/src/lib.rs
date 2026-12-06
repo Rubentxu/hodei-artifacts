@@ -44,6 +44,10 @@
 //! LocalStack container— and leaves comparative numbers against the file
 //! store.
 
+mod capabilities;
 mod store;
 
+pub use capabilities::{
+    CapabilityState, DECLARATION_DATE, S3BackendProfile, S3Capabilities, S3Operation,
+};
 pub use store::{S3BlobConfig, S3BlobConfigError, S3BlobStore};

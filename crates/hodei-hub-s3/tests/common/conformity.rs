@@ -13,7 +13,7 @@ use aws_sdk_s3::primitives::ByteStream;
 use aws_sdk_s3::types::ChecksumAlgorithm;
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobError, BlobStore, CommitExpectation};
-use hodei_hub_s3::{S3BlobConfig, S3BlobStore};
+use hodei_hub_s3::{S3BackendProfile, S3BlobConfig, S3BlobStore};
 
 /// The body of the boundary tests: deterministic, so that its
 /// digest is the same on any bench.
@@ -33,6 +33,7 @@ pub async fn a_store_with_parts(client: &Client, bucket: &str, part_size: usize)
             bucket: bucket.to_string(),
             part_size,
             max_inflight_parts: 2,
+            profile: S3BackendProfile::Localstack,
         },
     )
     .expect("el almacen abre")
@@ -306,6 +307,7 @@ pub async fn ac3_multipart_and_abort(client: &Client, bucket: &str) {
         bucket: bucket.to_string(),
         part_size: part,
         max_inflight_parts: 2,
+        profile: S3BackendProfile::Localstack,
     };
     assert_eq!(config.the_memory_budget(), 2 * part);
     assert!(
