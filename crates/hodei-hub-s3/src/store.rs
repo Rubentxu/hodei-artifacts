@@ -1792,6 +1792,73 @@ impl S3BlobWriteSession {
         .await;
     }
 
+    /// The cold session's verification of the completed staging, **by
+    /// stream** (HSP-406).
+    ///
+    /// One GET over the staging key, whose own body is consumed chunk by
+    /// chunk -- the transport's buffers, never the object whole --, the
+    /// SHA-256 computed incrementally inside that pass, and the length
+    /// settled twice: the content-length the response declared and the
+    /// bytes actually streamed. A body that ends short is a length lie
+    /// (`LengthMismatch`); a digest that does not match what the journal
+    /// carried is a content lie (`DigestMismatch`). The verdicts are the
+    /// same names the rest of the store speaks, and nothing here grows
+    /// with the size of the artifact.
+    async fn verify_the_staged_by_stream(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+        let staged = self
+            .client
+            .get_object()
+            .bucket(&self.config.bucket)
+            .key(&self.staging_key)
+            .send()
+            .await
+            .map_err(|error| S3BlobStore::unavailable("read the staged content", error))?;
+        let declared_length = staged
+            .content_length
+            .map(|length| length.max(0) as u64)
+            .ok_or_else(|| {
+                S3BlobStore::unavailable(
+                    "read the staged content",
+                    "the object store served no content-length",
+                )
+            })?;
+        let mut hasher = Sha256::new();
+        let mut streamed = 0u64;
+        let mut body = staged.body;
+        loop {
+            match body.try_next().await {
+                Ok(Some(chunk)) => {
+                    hasher.update(&chunk);
+                    streamed += chunk.len() as u64;
+                    if streamed > declared_length {
+                        return Err(BlobError::LengthMismatch {
+                            expected: declared_length,
+                            found: streamed,
+                        });
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(S3BlobStore::unavailable("stream the staged content", error));
+                }
+            }
+        }
+        if streamed != declared_length {
+            return Err(BlobError::LengthMismatch {
+                expected: declared_length,
+                found: streamed,
+            });
+        }
+        let found = ContentDigest::sha256(hex_of(&hasher.finalize()));
+        if found != *digest {
+            return Err(BlobError::DigestMismatch {
+                expected: digest.clone(),
+                found,
+            });
+        }
+        Ok(())
+    }
+
     /// Publishes the validated content under its digest key.
     ///
     /// S3 completes the multipart upload on the key where it was born (the
@@ -1884,31 +1951,22 @@ impl S3BlobWriteSession {
         // parts that another replica uploaded, so the commit could not
         // compare a partial digest against what was declared (it would give a false
         // `DigestMismatch` and abort a good upload). The already completed
-        // staging object is read and checked against what was
-        // declared **before** copying it to the blob key. What
-        // does not add up is not published: the staging is deleted and no
-        // reference remains.
-        if !self.covers_all {
-            let staged = self
-                .client
-                .get_object()
-                .bucket(&self.config.bucket)
-                .key(&self.staging_key)
-                .send()
-                .await
-                .map_err(|error| S3BlobStore::unavailable("read the staged content", error))?;
-            let bytes = staged
-                .body
-                .collect()
-                .await
-                .map_err(|error| S3BlobStore::unavailable("stream the staged content", error))?
-                .into_bytes()
-                .to_vec();
-            let found = ContentDigest::of_bytes(&bytes);
-            if found != *digest {
-                // The content is not the declared one: the staging is deleted
-                // and nothing is copied. A blob with a digest that is not
-                // its own is not a blob.
+        // staging object is verified BY STREAM (HSP-406) **before** it is
+        // copied to the blob key: the GET's own body is consumed chunk by
+        // chunk, the digest is computed incrementally inside that pass and
+        // the length is settled against the content-length the store
+        // declared. The process never holds the staged object whole.
+        // What does not add up is not published.
+        if !self.covers_all
+            && let Err(error) = self.verify_the_staged_by_stream(digest).await
+        {
+            // A transport failure is not a verdict about the content: the
+            // staging stays, and whoever reconciles -- the reaper, the
+            // sweep -- decides its fate. A content verdict -- the object is
+            // not what was declared -- deletes the staging: nothing is
+            // copied and no reference remains. A blob with a digest that is
+            // not its own is not a blob.
+            if !matches!(error, BlobError::Unavailable(_)) {
                 let _ = self
                     .client
                     .delete_object()
@@ -1916,11 +1974,8 @@ impl S3BlobWriteSession {
                     .key(&self.staging_key)
                     .send()
                     .await;
-                return Err(BlobError::DigestMismatch {
-                    expected: digest.clone(),
-                    found,
-                });
             }
+            return Err(error);
         }
         // What travels conditioned is what the declaration accredits:
         // the destination condition of the simple copy and the complete
