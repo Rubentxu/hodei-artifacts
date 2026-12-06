@@ -1676,5 +1676,127 @@ class ConcurrentRunIsolationTests(unittest.TestCase):
                 )
 
 
+class WorkerSurvivesItsStepTests(unittest.TestCase):
+    """HSP-397 F13: in the parallel lane the step shares the worker's process
+    group, so the step's unregister_worker deletes the very registration that
+    was still covering the live worker. A budget that expires AFTER the step
+    finished therefore finds an empty workers dir and never reaches the
+    worker, which is still finishing the gate (log scan, result writes).
+
+    The post-step phase is stretched deterministically: the gate prints a
+    large log and the executor scans it with awk AFTER the step exits, so
+    the worker stays alive well past a budget of 3 s with no registration.
+    """
+
+    @staticmethod
+    def _postwork_plan() -> dict:
+        return {
+            "affected_crates": [{"name": "postwork"}],
+            "gates": [
+                {
+                    "gate": "test:postwork",
+                    "kind": "test",
+                    "package": "postwork",
+                    "command": "cargo test -p postwork",
+                    "reason": "postwork changed",
+                    "compile_group": "default-profile",
+                    "isolation": "isolated",
+                    "parallelizable": True,
+                    "shared_resources": [],
+                    "test_threads": None,
+                },
+            ],
+            "compile_plan": [
+                {
+                    "group": "default-profile",
+                    "features": "default",
+                    "profile": "test",
+                    "command": "cargo test --no-run -p postwork",
+                    "gates": ["test:postwork"],
+                }
+            ],
+            "lanes": {
+                "parallel_isolated": ["test:postwork"],
+                "serial_exclusive": [],
+            },
+        }
+
+    @staticmethod
+    def _big_log_cargo_body() -> str:
+        return (
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "trace = Path(os.environ['TRACE_DIR']) / 'events.jsonl'\n"
+            "trace.parent.mkdir(parents=True, exist_ok=True)\n"
+            "args = sys.argv[1:]\n"
+            "if '--no-run' in args:\n"
+            "    with open(trace, 'a', encoding='utf-8') as h:\n"
+            "        h.write(json.dumps({'kind': 'compile_no_run'}) + '\\n')\n"
+            "    sys.exit(0)\n"
+            "pkg = args[args.index('-p') + 1] if '-p' in args else 'unknown'\n"
+            "with open(trace, 'a', encoding='utf-8') as h:\n"
+            "    h.write(json.dumps({'kind': 'run', 'pkg': pkg}) + '\\n')\n"
+            "# A big step log: the executor scans it with awk after the step\n"
+            "# exits, and THAT is when the worker is alive with no registration.\n"
+            "sys.stdout.write('gate output line for the post-step log scan\\n' * 5000000)\n"
+            "sys.stdout.write('test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\\n')\n"
+            "sys.exit(0)\n"
+        )
+
+    def _start_unrelated_sleeper(self):
+        # A process of nobody else's business: own session, never registered
+        # by the script under test. Cancellation must leave it alone.
+        proc = subprocess.Popen(
+            ["sleep", "120"],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.addCleanup(lambda: (proc.poll() is None and proc.kill(), proc.wait()))
+        return proc
+
+    def test_budget_expiring_after_the_step_reaches_the_live_worker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bin_dir, trace_dir = _make_executor_repo(
+                root, self._postwork_plan(), self._big_log_cargo_body()
+            )
+            unrelated = self._start_unrelated_sleeper()
+
+            started = time.monotonic()
+            proc = _run_affected_sh(root, bin_dir, trace_dir, extra_args=["--budget-seconds", "3"])
+            elapsed = time.monotonic() - started
+
+            # The budget, not the log scan, bounds the run: cancellation
+            # reaches the live worker even though its step already finished.
+            self.assertLess(
+                elapsed,
+                5.5,
+                f"the run took {elapsed:.1f}s: the budget expired with the worker alive and did not stop it",
+            )
+
+            report = json.loads(
+                _read_run_reports(root)[0].read_text(encoding="utf-8")
+            )
+            statuses = {g["gate"]: g["status"] for g in report["gates"]}
+            notes = {g["gate"]: g.get("note", "") for g in report["gates"]}
+
+            # A cancellation is not a failure and never a pass: the gate the
+            # worker was finishing is NOT_RUN with the budget reason spelled out.
+            self.assertEqual(report["result"], "NOT_RUN", statuses)
+            self.assertEqual(statuses["test:postwork"], "NOT_RUN", notes["test:postwork"])
+            self.assertIn("presupuesto", notes["test:postwork"], notes["test:postwork"])
+            self.assertNotEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+
+            # Fencing: the unrelated sleeper is still alive...
+            self.assertIsNone(unrelated.poll(), "the unrelated process was killed by the budget")
+            # ...and nothing of the cancelled gate survives.
+            leftover = subprocess.run(
+                ["pgrep", "-f", "cargo test -p postwork"], capture_output=True, text=True
+            )
+            self.assertEqual(leftover.stdout.strip(), "", "postwork-gate processes survived")
+
+
 if __name__ == "__main__":
     unittest.main()
