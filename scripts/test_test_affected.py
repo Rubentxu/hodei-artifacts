@@ -2645,6 +2645,65 @@ class ReceiptCompositionTests(unittest.TestCase):
             )
 
 
+class SelectionCauseReceiptTests(unittest.TestCase):
+    """HSP-398 review round: the receipt identity must cover the planner's
+    SELECTION causes, not only the package code. A policy/config/frontend/
+    scripts/unclassified input that selects a guarantee is a relevant input:
+    changing it must invalidate the receipt, or a run accredits a guarantee
+    it never executed against the new inputs."""
+
+    def test_policy_input_change_invalidates_the_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt_tests = ExecutionReceiptTests()
+            bin_dir, trace_dir = receipt_tests._make_receipt_repo(root)
+            # The planner selects guarantees from causes; the fixture plan
+            # declares the policy cause over this file (read at runtime by
+            # the guarantee, like the real engine reads its Cedar
+            # policies).
+            config_dir = root / "config"
+            config_dir.mkdir(parents=True, exist_ok=True)
+            policy = config_dir / "policy.cedar"
+            policy.write_text('permit(principal, action == "upload", resource);\n', encoding="utf-8")
+            plan_fixture = json.loads((root / "plan-fixture.json").read_text(encoding="utf-8"))
+            plan_fixture["causes"] = [
+                {
+                    "cause": "policy",
+                    "files": ["config/policy.cedar"],
+                    "reason": "una politica Cedar cambio: los paquetes que la evaluan tienen que volver a probarse",
+                }
+            ]
+            (root / "plan-fixture.json").write_text(json.dumps(plan_fixture), encoding="utf-8")
+            env_extra = {"RECEIPT_STUB": str(root / "bin" / "receipt_stub")}
+
+            first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            receipts = sorted((root / "target" / "test-affected" / "receipts").glob("*.receipt.json"))
+            self.assertEqual(len(receipts), 2, "run 1 leaves one receipt per guarantee")
+            first_ids = {
+                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
+            }
+
+            # A relevant SELECTION-cause input changes (the policy text the
+            # guarantee reads at runtime; the artifact bytes need not move).
+            policy.write_text('forbid(principal, action == "upload", resource);\n', encoding="utf-8")
+
+            second = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            by_gate = {g["gate"]: g for g in report["gates"]}
+            # The receipt identity must cover the selection cause: the old
+            # receipt no longer covers this state, so BOTH guarantees
+            # re-execute against the new inputs instead of being credited
+            # from a receipt that never saw the new policy.
+            self.assertEqual(by_gate["test:alpha"]["accreditation"], "executed", by_gate["test:alpha"].get("note", ""))
+            self.assertEqual(by_gate["test:beta"]["accreditation"], "executed", by_gate["test:beta"].get("note", ""))
+            second_ids = {
+                json.loads(p.read_text(encoding="utf-8"))["receipt_id"] for p in receipts
+            }
+            self.assertNotEqual(first_ids, second_ids, "the receipt identity must change with the policy input")
+
+
 def _rmtree(path: Path) -> None:
     import shutil
 
