@@ -36,6 +36,7 @@ pub async fn a_store_with_parts(client: &Client, bucket: &str, part_size: usize)
             profile: S3BackendProfile::Localstack,
             budget: None,
             small_object_threshold: hodei_hub_s3::SMALL_OBJECT_THRESHOLD,
+            the_part_timeout: hodei_hub_s3::UPLOAD_TIMEOUT,
         },
     )
     .expect("el almacen abre")
@@ -312,6 +313,7 @@ pub async fn ac3_multipart_and_abort(client: &Client, bucket: &str) {
         profile: S3BackendProfile::Localstack,
         budget: None,
         small_object_threshold: hodei_hub_s3::SMALL_OBJECT_THRESHOLD,
+        the_part_timeout: hodei_hub_s3::UPLOAD_TIMEOUT,
     };
     assert_eq!(config.the_memory_budget(), 2 * part);
     assert!(

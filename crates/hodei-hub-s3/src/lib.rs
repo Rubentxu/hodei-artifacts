@@ -59,5 +59,6 @@ pub use observability::{
 };
 pub use store::{
     ReadRouteCounters, ReadRouteSnapshot, S3BlobConfig, S3BlobConfigError, S3BlobStore,
-    SMALL_OBJECT_THRESHOLD, WriteRouteCounters, WriteRouteLimits, WriteRouteSnapshot,
+    SMALL_OBJECT_THRESHOLD, UPLOAD_TIMEOUT, WriteRouteCounters, WriteRouteLimits,
+    WriteRouteSnapshot,
 };

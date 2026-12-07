@@ -27,6 +27,7 @@ use std::time::Duration;
 
 use aws_credential_types::Credentials;
 use aws_sdk_s3::Client;
+use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobError, BlobStore, CommitExpectation};
 use hodei_hub_s3::{S3BlobConfig, S3BlobStore};
 
@@ -244,10 +245,11 @@ fn the_store(client: Client, counting: &CountingTransferBudget) -> S3BlobStore {
     .expect("el almacen abre")
 }
 
-/// The harness speaks the store's own dialect: with nobody hanging, the
-/// parts fly, are collected and the session ends back at the baseline
-/// -- no slot held, no byte reserved. This is the control the two
-/// properties below are read against.
+/// The harness speaks the store's own dialect: with nobody hanging, a
+/// whole multipart flies -- the appended chunks cross the part boundary
+/// mid-chunk --, the parts are collected and the session ends back at
+/// the baseline. This is the control the properties below are read
+/// against.
 #[tokio::test(start_paused = true)]
 async fn the_bench_serves_a_whole_multipart_when_nobody_hangs() {
     let bench = TheHangingBench::serving(false).await;
@@ -258,12 +260,15 @@ async fn the_bench_serves_a_whole_multipart_when_nobody_hangs() {
     let store = the_store(the_client(bench.the_address()).await, &counting);
     let mut session = store.begin().await.expect("la sesion abre");
 
+    let half_more = THE_PART + THE_PART / 2;
     for seed in 1..=3u8 {
-        let part = the_part_bytes(seed);
+        let chunk: Vec<u8> = (0..half_more)
+            .map(|offset| seed.wrapping_add(offset as u8))
+            .collect();
         session
-            .append(&part)
+            .append(&chunk)
             .await
-            .expect("el trozo vuela y el siguiente lo espera");
+            .expect("el trozo entra, parte dentro y la parte vuela");
     }
     // The part in flight and the part being built are both accounted.
     assert_eq!(
@@ -275,6 +280,58 @@ async fn the_bench_serves_a_whole_multipart_when_nobody_hangs() {
     assert_eq!(counting.held_bytes(), 0, "sin bytes reservados al final");
     assert_eq!(counting.live_sessions(), 0, "sin sesiones vivas al final");
     assert_eq!(bench.hung_opened(), 0, "nadie quedo colgado");
+}
+
+/// The small route keeps its own accounting square: a write under the
+/// threshold never materializes a multipart, its commit publishes the
+/// buffer with ONE conditional PUT -- the bytes the reservation named
+/// are the bytes that flew -- and the session ends at the baseline.
+#[tokio::test(start_paused = true)]
+async fn a_small_write_publishes_one_put_and_ends_at_the_baseline() {
+    let bench = TheHangingBench::serving(false).await;
+    let counting = CountingTransferBudget::capped(PartBudgetFixture {
+        session_slots: 2,
+        byte_cap: 2 * THE_PART,
+    });
+    let store = the_store(the_client(bench.the_address()).await, &counting);
+    let mut session = store.begin().await.expect("la sesion abre");
+
+    let mut content = Vec::new();
+    // Odd-sized increments, none of them a part: the route stays small
+    // and the buffer holds exactly what the reservation names.
+    let mut seed = 91u8;
+    while content.len() < 1024 * 1024 {
+        let piece: Vec<u8> = (0..700)
+            .map(|_| {
+                seed = seed.wrapping_mul(31).wrapping_add(17);
+                seed
+            })
+            .collect();
+        content.extend_from_slice(&piece);
+        session.append(&piece).await.expect("el incremento entra");
+    }
+    assert_eq!(
+        counting.held_bytes(),
+        THE_PART,
+        "solo la reserva del trozo en construccion esta viva"
+    );
+
+    let expected = ContentDigest::of_bytes(&content);
+    let published = session
+        .commit(CommitExpectation::of(&content))
+        .await
+        .expect("el PUT condicional publica el contenido");
+    assert_eq!(published, expected, "el digest publicado es el contenido");
+    assert_eq!(
+        counting.held_bytes(),
+        0,
+        "sin bytes reservados tras el commit"
+    );
+    assert_eq!(
+        counting.live_sessions(),
+        0,
+        "sin sesiones vivas tras el commit"
+    );
 }
 
 /// A part whose upload hangs forever is given up for lost by the
@@ -342,6 +399,73 @@ async fn a_timed_out_part_never_keeps_flying_after_its_wait() {
 
     // The worker of the given-up part must have died with its wait: its
     // connection closed, nobody still writing against a dead session.
+    bench.until_hung_parts_closed(1).await;
+}
+
+/// The wait a part may take is the deployment's to set: a store that
+/// declares a short one gives the hung part up within that window, on
+/// the wall clock, and the same ownership holds -- the worker stops
+/// before the verdict, the session ends at the baseline.
+#[tokio::test]
+async fn the_injected_wait_governs_when_the_part_is_given_up() {
+    let bench = TheHangingBench::serving(true).await;
+    let counting = CountingTransferBudget::capped(PartBudgetFixture {
+        session_slots: 2,
+        byte_cap: 4 * THE_PART,
+    });
+    let client = the_client(bench.the_address()).await;
+    let store = S3BlobStore::new(
+        client,
+        S3BlobConfig::new("hung-bucket")
+            .with_part_size(THE_PART)
+            .with_max_inflight_parts(1)
+            .with_small_object_threshold(4 * 1024 * 1024)
+            .with_part_timeout(Duration::from_millis(80))
+            .with_budget(Arc::new(counting.clone())),
+    )
+    .expect("el almacen abre");
+    let mut session = store.begin().await.expect("la sesion abre");
+
+    let first = the_part_bytes(31);
+    session
+        .append(&first)
+        .await
+        .expect("el primer trozo vuela y el banco lo cuelga");
+    bench.until_hung_parts_opened(1).await;
+
+    let started = std::time::Instant::now();
+    let second = the_part_bytes(37);
+    let error = session
+        .append(&second)
+        .await
+        .expect_err("la espera inyectada se rinde en su ventana");
+    let BlobError::Unavailable(reason) = &error else {
+        panic!("la rendicion se llama por su nombre: {error:?}");
+    };
+    assert!(
+        reason.contains("timeout"),
+        "la rendicion nombra su tiempo: {reason}"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "la espera inyectada gobierna la rendicion: {elapsed:?} no son minutos"
+    );
+
+    session
+        .abort()
+        .await
+        .expect("la sesion muere y aborta el upload");
+    assert_eq!(
+        counting.held_bytes(),
+        0,
+        "sin bytes reservados tras el abort"
+    );
+    assert_eq!(
+        counting.live_sessions(),
+        0,
+        "sin sesiones vivas tras el abort"
+    );
     bench.until_hung_parts_closed(1).await;
 }
 
