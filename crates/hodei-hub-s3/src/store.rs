@@ -14,7 +14,8 @@ use bytes::Bytes;
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use hodei_hub::blob::{
     BlobError, BlobReadSession, BlobStore, BlobWriteSession, CommitExpectation, ReadPolicy,
-    ReadRequest, ReadSessionInfo, StagingCleanup, WriteHashLedger,
+    ReadRequest, ReadSessionInfo, StagingCleanup, WriteHashLedger, is_a_sidecar_name,
+    the_manifest_sidecar_name,
 };
 use hodei_hub::reclaim::{
     BlobReclaim, ConditionalBlob, ConditionalOutcome, Reclaimed, StoredBlob, VersionMarker,
@@ -1634,6 +1635,83 @@ impl BlobStore for S3BlobStore {
 
     fn the_write_hash_ledger(&self) -> Option<&WriteHashLedger> {
         Some(&self.counters.hash_ledger)
+    }
+
+    // -- The sidecars of the manifest (HSP-417): the evidence lives in
+    // the SAME bucket, under the convention of the manifest module
+    // (`manifests/<hex>`). No second database: the census lists only
+    // `blobs/`, so the evidence is never offered to the collector, and
+    // the collector's path removes it with its content.
+
+    async fn put_sidecar(&self, name: &str, bytes: &[u8]) -> Result<(), BlobError> {
+        if !is_a_sidecar_name(name) {
+            return Err(Self::unavailable(
+                "keep the sidecar",
+                format!("the name {name:?} is not of this store"),
+            ));
+        }
+        self.client
+            .put_object()
+            .bucket(&self.config.bucket)
+            .key(name)
+            .body(ByteStream::from(bytes.to_vec()))
+            .send()
+            .await
+            .map(|_| ())
+            .map_err(|error| Self::unavailable("keep the sidecar", error))
+    }
+
+    async fn get_sidecar(&self, name: &str) -> Result<Option<Vec<u8>>, BlobError> {
+        if !is_a_sidecar_name(name) {
+            return Err(Self::unavailable(
+                "read the sidecar",
+                format!("the name {name:?} is not of this store"),
+            ));
+        }
+        match self
+            .client
+            .get_object()
+            .bucket(&self.config.bucket)
+            .key(name)
+            .send()
+            .await
+        {
+            Ok(got) => {
+                let body = got
+                    .body
+                    .collect()
+                    .await
+                    .map_err(|error| Self::unavailable("stream the sidecar", error))?;
+                Ok(Some(body.into_bytes().to_vec()))
+            }
+            // Absent evidence is the conservative strict route's signal,
+            // never a failure.
+            Err(error) if is_not_found(&error) => Ok(None),
+            Err(error) => Err(Self::unavailable("read the sidecar", error)),
+        }
+    }
+
+    async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
+        if !is_a_sidecar_name(name) {
+            return Err(Self::unavailable(
+                "remove the sidecar",
+                format!("the name {name:?} is not of this store"),
+            ));
+        }
+        match self
+            .client
+            .delete_object()
+            .bucket(&self.config.bucket)
+            .key(name)
+            .send()
+            .await
+        {
+            Ok(_) => Ok(()),
+            // What is not there is already gone: the lifecycle path does
+            // not care about ghosts.
+            Err(error) if is_not_found(&error) => Ok(()),
+            Err(error) => Err(Self::unavailable("remove the sidecar", error)),
+        }
     }
 }
 
@@ -3546,7 +3624,20 @@ impl BlobReclaim for S3BlobStore {
             .send()
             .await
         {
-            Ok(_) => Ok(Reclaimed::Deleted { length }),
+            Ok(_) => {
+                // The sidecar dies with its content (HSP-417): the
+                // collector's path is the lifecycle of the evidence. An
+                // isolated failure is NOT a failure of the reclaim --
+                // the blob is gone, the verdict stands --: an orphan
+                // sidecar is fail-closed (evidence without content
+                // refuses, and content without evidence takes the
+                // strict route), and `remove_sidecar` stays available
+                // for reconciliation.
+                let _ = self
+                    .remove_sidecar(&the_manifest_sidecar_name(digest))
+                    .await;
+                Ok(Reclaimed::Deleted { length })
+            }
             Err(error) if is_not_found(&error) => Ok(Reclaimed::Gone),
             Err(error) => Err(Self::unavailable("delete the blob", error)),
         }
