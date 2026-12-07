@@ -58,7 +58,9 @@ use hodei_catalog::{
 use hodei_catalog_storage::DgraphCatalogStore;
 use hodei_evidence::ContentDigest;
 use hodei_graph_client::{GraphClient, GraphClientConfig};
-use hodei_hub::blob::{BlobError, BlobStore, FileBlobStore, ReadPolicy};
+use hodei_hub::blob::{
+    BlobError, BlobStore, FileBlobStore, ReadPolicy, ReadRequest, ReadSessionInfo,
+};
 use hodei_hub::reclaim::{BlobReclaim, ConditionalBlob};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -233,10 +235,14 @@ struct Wrapper {
     put_fails: Arc<AtomicBool>,
     /// Every read, length and verify fails.
     down: Arc<AtomicBool>,
-    /// `get` answers other bytes without saying so: a store that lies.
+    /// The store answers other bytes without saying so: a store that lies.
+    /// The lie travels through EVERY content read route -- the whole-object
+    /// `get` AND the native read sessions (`open_read`), which is the route
+    /// the streaming verification of the relocation consumes since HSP-418.
     lies: Arc<AtomicBool>,
-    /// A delay (ms) added to every `get`, to keep an operation in flight.
-    get_delay_ms: Arc<AtomicU64>,
+    /// A delay (ms) added to every content READ -- `get` and the opening of
+    /// a native read session alike -- to keep an operation in flight.
+    read_delay_ms: Arc<AtomicU64>,
     /// How many times the store was asked for anything about content.
     calls: Arc<AtomicU64>,
 }
@@ -257,7 +263,7 @@ impl Wrapper {
             put_fails,
             down,
             lies: Arc::new(AtomicBool::new(false)),
-            get_delay_ms: Arc::new(AtomicU64::new(0)),
+            read_delay_ms: Arc::new(AtomicU64::new(0)),
             calls: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -285,7 +291,7 @@ impl BlobStore for Wrapper {
     }
     async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
         self.touch()?;
-        let delay = self.get_delay_ms.load(Ordering::SeqCst);
+        let delay = self.read_delay_ms.load(Ordering::SeqCst);
         if delay > 0 {
             tokio::time::sleep(Duration::from_millis(delay)).await;
         }
@@ -298,8 +304,27 @@ impl BlobStore for Wrapper {
         self.touch()?;
         self.inner.exists(digest).await
     }
+    /// A store whose puts fail refuses to open a write session too: the
+    /// streaming write route (the pump of HSP-413 into `begin_declared`) is
+    /// the write route of the restore, and a refusal that only covered the
+    /// whole-object `put` would let a "cannot be put back" restore succeed
+    /// behind the fixture's back.
     async fn begin(&self) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, BlobError> {
+        self.touch()?;
+        if self.put_fails.load(Ordering::SeqCst) {
+            return Err(BlobError::Unavailable("the store is full".to_string()));
+        }
         self.inner.begin().await
+    }
+    async fn begin_declared(
+        &self,
+        expected: &ContentDigest,
+    ) -> Result<Box<dyn hodei_hub::blob::BlobWriteSession>, BlobError> {
+        self.touch()?;
+        if self.put_fails.load(Ordering::SeqCst) {
+            return Err(BlobError::Unavailable("the store is full".to_string()));
+        }
+        self.inner.begin_declared(expected).await
     }
     async fn get_with(
         &self,
@@ -326,11 +351,71 @@ impl BlobStore for Wrapper {
         self.touch()?;
         self.inner.verify(digest).await
     }
+    /// The native read session of the wrapper: the route the streaming
+    /// verification of the relocation consumes since HSP-418. It applies the
+    /// same misbehavior the whole-object `get` does -- the delay to keep an
+    /// operation in flight, and the lie (a session that serves other bytes
+    /// without saying so), so a lie is caught by the hash made HERE, over the
+    /// session, exactly as it was caught over the materialized `get`.
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn hodei_hub::blob::BlobReadSession>, BlobError> {
+        self.touch()?;
+        let delay = self.read_delay_ms.load(Ordering::SeqCst);
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        let inner = self.inner.open_read(digest, request).await?;
+        if self.lies.load(Ordering::SeqCst) {
+            Ok(Box::new(LyingSession {
+                inner,
+                lie: Some(bytes::Bytes::from_static(b"bytes that are not the content")),
+            }))
+        } else {
+            Ok(inner)
+        }
+    }
     fn reclaimer(&self) -> Option<&dyn BlobReclaim> {
         self.inner.reclaimer()
     }
     fn conditional(&self) -> Option<&dyn ConditionalBlob> {
         Some(&self.cond)
+    }
+}
+
+/// The read session of a store that lies: the FIRST chunk it serves is other
+/// bytes, without an error -- the same lie the whole-object `get` tells. The
+/// incremental hash of the caller catches it; nothing announces it.
+struct LyingSession {
+    inner: Box<dyn hodei_hub::blob::BlobReadSession>,
+    lie: Option<bytes::Bytes>,
+}
+
+#[async_trait]
+impl hodei_hub::blob::BlobReadSession for LyingSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        self.inner.the_info()
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+        if let Some(lie) = self.lie.take() {
+            return Ok(Some(lie));
+        }
+        Ok(None)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        if self.lie.is_none() {
+            b"bytes that are not the content".len() as u64
+        } else {
+            0
+        }
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.inner.close().await
     }
 }
 
@@ -907,7 +992,7 @@ async fn a_stalled_operation_that_loses_its_lease_does_nothing_when_it_resumes()
             .with_lease(Duration::from_millis(700))
             .with_io_timeout(Duration::from_secs(10)),
     );
-    v.destination.get_delay_ms.store(2000, Ordering::SeqCst);
+    v.destination.read_delay_ms.store(2000, Ordering::SeqCst);
     let task = {
         let slow = slow.clone();
         tokio::spawn(async move {
@@ -930,7 +1015,7 @@ async fn a_stalled_operation_that_loses_its_lease_does_nothing_when_it_resumes()
         Relocated::Fenced,
         "the resumed operation must not advance"
     );
-    v.destination.get_delay_ms.store(0, Ordering::SeqCst);
+    v.destination.read_delay_ms.store(0, Ordering::SeqCst);
     // Nothing moved: the intruder's claim is intact and the origin serves.
     let row = journal.location_of(&dg(v.a)).await.unwrap().expect("a row");
     assert_eq!((row.phase, row.fence), (Phase::Origin, intruder.fence));
@@ -954,7 +1039,7 @@ async fn a_stalled_operation_that_loses_its_lease_does_nothing_when_it_resumes()
     assert_eq!(status, StatusCode::OK);
     let (status, _) = relocate(&v, &alice, "switch", &[v.a]).await;
     assert_eq!(status, StatusCode::OK);
-    v.destination.get_delay_ms.store(2000, Ordering::SeqCst);
+    v.destination.read_delay_ms.store(2000, Ordering::SeqCst);
     let task = {
         let slow = slow.clone();
         let a = v.a;
@@ -971,7 +1056,7 @@ async fn a_stalled_operation_that_loses_its_lease_does_nothing_when_it_resumes()
         .await
         .expect("the take-over of the expired lease");
     let report = task.await.expect("the task finished");
-    v.destination.get_delay_ms.store(0, Ordering::SeqCst);
+    v.destination.read_delay_ms.store(0, Ordering::SeqCst);
     assert_eq!(report.entries[0].result, Relocated::Fenced, "{report:?}");
     assert_eq!(
         in_origin(&v, v.a).as_deref(),
@@ -1487,7 +1572,7 @@ async fn the_request_is_bounded_and_fails_closed() {
 
     // One relocation per account: the second request is refused while the
     // first is in flight, and the place comes back afterwards.
-    v.destination.get_delay_ms.store(1500, Ordering::SeqCst);
+    v.destination.read_delay_ms.store(1500, Ordering::SeqCst);
     let first = {
         let app = v.app.clone();
         let token = alice.clone();
@@ -1505,7 +1590,7 @@ async fn the_request_is_bounded_and_fails_closed() {
     assert_eq!(answer["error"], "E_RELOCATE_BUSY");
     let (status, _) = first.await.unwrap();
     assert_eq!(status, StatusCode::OK);
-    v.destination.get_delay_ms.store(0, Ordering::SeqCst);
+    v.destination.read_delay_ms.store(0, Ordering::SeqCst);
     let (status, _) = relocate(&v, &alice, "switch", &[v.b]).await;
     assert_eq!(status, StatusCode::OK, "the place came back");
 
