@@ -15,6 +15,7 @@
 //! oracle is a number: a bounded read never asks for the whole body and
 //! never consumes more than one chunk past its declared length.
 
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -40,24 +41,41 @@ fn the_spooled_content() -> Vec<u8> {
 /// the shape of a source that moved between the metadata and the read.
 ///
 /// The double counts the reads that matter for ownership: the
-/// whole-body materializations (`get_with`), and the bytes its session
-/// served before the read let go of it.
+/// whole-body materializations (`get_with`), the bytes its session
+/// served before the read let go of it, and -- when it watches a spool
+/// directory -- the largest a spool file on disk had grown by the
+/// moment the read let go of the session: that instant is the
+/// boundary between a read that checks before it writes and one that
+/// writes first and checks after.
 struct TheLyingSource {
     inner: FileBlobStore,
     actual: Vec<u8>,
     declared: u64,
     get_withs: AtomicU64,
     emitted: Arc<AtomicU64>,
+    spool_watch: Option<std::path::PathBuf>,
+    max_spool_size_seen: Arc<AtomicU64>,
 }
 
 impl TheLyingSource {
     fn over(inner: FileBlobStore, declared: u64, actual: Vec<u8>) -> Arc<Self> {
+        Self::watching(inner, declared, actual, None)
+    }
+
+    fn watching(
+        inner: FileBlobStore,
+        declared: u64,
+        actual: Vec<u8>,
+        spool_watch: Option<&Path>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             inner,
             actual,
             declared,
             get_withs: AtomicU64::new(0),
             emitted: Arc::new(AtomicU64::new(0)),
+            spool_watch: spool_watch.map(|path| path.to_path_buf()),
+            max_spool_size_seen: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -67,6 +85,12 @@ impl TheLyingSource {
 
     fn the_emitted(&self) -> u64 {
         self.emitted.load(Ordering::SeqCst)
+    }
+
+    /// The largest a watched spool file had grown by the moment the
+    /// read let go of the session.
+    fn the_max_spool_size_seen(&self) -> u64 {
+        self.max_spool_size_seen.load(Ordering::SeqCst)
     }
 }
 
@@ -132,6 +156,8 @@ impl BlobStore for TheLyingSource {
             body,
             cursor: 0,
             emitted: Arc::clone(&self.emitted),
+            spool_watch: self.spool_watch.clone(),
+            max_spool_size_seen: Arc::clone(&self.max_spool_size_seen),
         }))
     }
 
@@ -143,12 +169,17 @@ impl BlobStore for TheLyingSource {
 /// The session of the lying source: it serves the whole body frame by
 /// frame and counts what it served, so a test can tell a bounded read
 /// (it stops at its declared length) from an unbounded one (it drank
-/// the whole body before refusing).
+/// the whole body before refusing). When it watches a spool directory,
+/// its close takes the measure of the disk: how far a spool file had
+/// grown by the instant the read let go of the session -- after the
+/// verdict, before the private file is removed.
 struct TheLyingSession {
     info: ReadSessionInfo,
     body: Vec<u8>,
     cursor: usize,
     emitted: Arc<AtomicU64>,
+    spool_watch: Option<std::path::PathBuf>,
+    max_spool_size_seen: Arc<AtomicU64>,
 }
 
 #[async_trait::async_trait]
@@ -173,6 +204,21 @@ impl BlobReadSession for TheLyingSession {
     }
 
     async fn close(&mut self) -> Result<(), BlobError> {
+        // The disk's own measure, at the boundary instant: the largest
+        // spool file in the watched place. The append-only file makes
+        // this size the maximum ever written by the read.
+        if let Some(directory) = &self.spool_watch
+            && let Ok(entries) = std::fs::read_dir(directory)
+        {
+            for entry in entries.flatten() {
+                if entry.path().extension().is_some_and(|ext| ext == "spool")
+                    && let Ok(metadata) = entry.metadata()
+                {
+                    self.max_spool_size_seen
+                        .fetch_max(metadata.len(), Ordering::SeqCst);
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -239,19 +285,21 @@ async fn a_small_read_of_a_lying_source_never_materializes_the_whole_body() {
 }
 
 /// The spool route is bounded the same way: a source that serves more
-/// than the declared length is refused before the excess is written,
-/// and the private spool never grows past the length the reservation
-/// named. The refused read leaves no spool behind.
+/// than the declared length is refused, and the private spool never
+/// grows past the length the reservation named -- measured on the DISK
+/// at the instant the read lets the session go, not only in the bytes
+/// the session emitted. The refused read leaves no spool behind.
 #[tokio::test]
 async fn a_spooled_read_of_a_lying_source_never_writes_past_its_reservation() {
     let cas = TempDir::new().expect("the cas directory");
     let spool = TempDir::new().expect("the spool directory");
     let declared = (3 * FRAME) as u64;
     let body: Vec<u8> = (0u8..=255).cycle().take(6 * FRAME).collect();
-    let source = TheLyingSource::over(
+    let source = TheLyingSource::watching(
         FileBlobStore::new(cas.path()).expect("the cas store"),
         declared,
         body.clone(),
+        Some(spool.path()),
     );
     let digest = source.put(&body).await.expect("the blob is stored");
     // The small limit sits below the declared length: the spool route
@@ -286,6 +334,19 @@ async fn a_spooled_read_of_a_lying_source_never_writes_past_its_reservation() {
         "the read must stop writing within one frame past the length it \
          admitted: the session served {} bytes for a declared {}",
         source.the_emitted(),
+        declared
+    );
+    // The disk's own verdict: by the moment the read let the session
+    // go -- after the verdict, before the private file is removed --
+    // the spool on disk held at most the declared length. A read that
+    // wrote first and checked after would have put a full frame past
+    // the reservation on the disk by this instant.
+    assert!(
+        source.the_max_spool_size_seen() <= declared,
+        "the spool on disk never grows past the length the reservation \
+         named: at the close of the session it held {} bytes for a \
+         declared {}",
+        source.the_max_spool_size_seen(),
         declared
     );
     let leftovers = std::fs::read_dir(spool.path())
@@ -349,6 +410,76 @@ async fn a_serving_reads_every_chunk_from_one_descriptor() {
         !name.exists(),
         "the private file died with the serving that held it"
     );
+    assert_eq!(
+        std::fs::read_dir(spool_place.path())
+            .expect("the spool directory")
+            .count(),
+        0,
+        "no spool file is left behind"
+    );
+}
+
+/// The serving is measured by its READS, not only by its opening: once
+/// the descriptor is open and proved, the verified bytes keep flowing
+/// even when the private name disappears under the serving -- a rename
+/// cannot touch an open handle. A serving that reopened its name per
+/// fragment would find the name gone at the very next chunk and answer
+/// a refusal, or bytes nobody verified if another file wore the name.
+#[tokio::test]
+async fn a_serving_keeps_serving_the_verified_bytes_after_its_name_is_gone() {
+    let directory = TempDir::new().expect("the cas directory");
+    let store = FileBlobStore::new(directory.path()).expect("the cas store");
+    let content = the_spooled_content();
+    let digest = store.put(&content).await.expect("the blob is stored");
+
+    let spool_place = TempDir::new().expect("the spool directory");
+    let reader = VerifiedReader::strict(Arc::new(store), None, spool_place.path(), FRAME as u64);
+    let content = reader
+        .the_whole(&digest, Some(the_spooled_content().len() as u64))
+        .await
+        .expect("the verified spool");
+    let VerifiedContent::OnSpool(spool) = content else {
+        panic!("the content is above the small limit: the spool carries it")
+    };
+    let total = spool.the_length();
+    let original_name = spool.the_private_name().to_path_buf();
+    let renamed_away = original_name
+        .parent()
+        .expect("the private name has a parent")
+        .join("renamed-away.spool");
+
+    let mut serving = spool.the_serving().await.expect("the proved serving");
+    // The name disappears under the live serving: the descriptor held
+    // is unaffected, and the reads must come from it.
+    std::fs::rename(&original_name, &renamed_away).expect("the rename is planted");
+
+    let mut collected = Vec::new();
+    let mut offset = 0u64;
+    while offset < total {
+        let wanted = hodei_hub::verified_read::VerifiedSpool::the_chunk_bytes().min(total - offset);
+        let bytes = serving.the_interval(offset, wanted).await.expect(
+            "every chunk is read from the held descriptor, with the \
+                     private name gone",
+        );
+        assert!(
+            !bytes.is_empty(),
+            "the serving never answers a silent short read"
+        );
+        offset += bytes.len() as u64;
+        collected.extend_from_slice(&bytes);
+    }
+    assert_eq!(
+        collected,
+        the_spooled_content(),
+        "the bytes served after the rename are the verified originals: \
+         the reads come from the descriptor the serving proved, never \
+         from the name"
+    );
+
+    // The end of the serving: the name it remembers is gone, the
+    // renamed file is the test's own, and the place ends clean.
+    drop(serving);
+    std::fs::remove_file(&renamed_away).expect("the renamed file is the test's own");
     assert_eq!(
         std::fs::read_dir(spool_place.path())
             .expect("the spool directory")
