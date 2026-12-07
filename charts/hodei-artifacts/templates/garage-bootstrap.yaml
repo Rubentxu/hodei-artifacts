@@ -4,6 +4,14 @@
 {{- if not .Values.s3.existingSecret }}
 {{- fail "garage bootstrap requires s3.existingSecret (access-key-id and secret-access-key to import)" }}
 {{- end }}
+{{- /* This ConfigMap carries THE Garage reconciler of the chart. It does
+not run as a post-install/post-upgrade hook Job: with `helm install --wait`
+Helm waits for the API to be Ready BEFORE running those hooks, while the
+API needs the bucket the reconciler creates to become Ready — a circular
+dependency. The reconciler runs as an init container of the API pod
+(deployment.yaml): the pod structurally cannot become Ready before the
+bucket exists, and Helm --wait converges instead of deadlocking. There is
+deliberately NO Job here. */}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,14 +20,20 @@ metadata:
     {{- include "hodei.labels" . | nindent 4 }}
     app.kubernetes.io/component: garage-bootstrap
 data:
-  # Idempotent: every step checks the current state before acting, so the
-  # Job can be re-run (helm upgrade, retries) without changing the result.
-  # Talks to the Garage admin API v2 with the admin token from the Secret.
+  # Idempotent: every step checks the current state before acting, so a
+  # rollout, a rollback or a retry re-runs the script without changing the
+  # result. Talks to the Garage admin API v2 with the admin token from the
+  # Secret.
   bootstrap.sh: |
     #!/bin/sh
     set -eu
     API_BASE="http://{{ $name }}-0.{{ $name }}.{{ .Release.Namespace }}.svc:3903"
     AUTH="Authorization: Bearer ${GARAGE_ADMIN_TOKEN}"
+    EXPECTED_MEMBERS="${EXPECTED_MEMBERS:-1}"
+    REPLICATION_FACTOR="${REPLICATION_FACTOR:-1}"
+    MEMBER_WAIT_SECS="${MEMBER_WAIT_SECS:-600}"
+    API_WAIT_SECS="${API_WAIT_SECS:-120}"
+    CONVERGE_WAIT_SECS="${CONVERGE_WAIT_SECS:-60}"
     api() { # method path [json-body] -> body on stdout, status in $CODE_FILE
       if [ $# -ge 3 ]; then
         curl -sS -o /tmp/body -w '%{http_code}' -X "$1" -H "$AUTH" -H 'Content-Type: application/json' -d "$3" "${API_BASE}$2" > /tmp/code
@@ -33,28 +47,145 @@ data:
     echo "waiting for the Garage admin API"
     i=0
     until api GET /v2/GetClusterStatus >/dev/null 2>&1 && [ "$(code)" = 200 ]; do
-      i=$((i + 1)); [ "$i" -le 60 ] || { echo "admin API not ready" >&2; exit 1; }
+      i=$((i + 2)); [ "$i" -le "$API_WAIT_SECS" ] || { echo "admin API not ready" >&2; exit 1; }
       sleep 2
     done
 
-    # 1. Layout: assign every node that has no role yet.
-    status=$(api GET /v2/GetClusterStatus)
-    if echo "$status" | grep -q '"role":null'; then
-      roles=""
-      for id in $(echo "$status" | grep -o '"id":"[0-9a-f]\{64\}"' | sed 's/"id":"\(.*\)"/\1/'); do
-        roles="${roles}${roles:+,}{\"id\":\"${id}\",\"zone\":\"${LAYOUT_ZONE}\",\"capacity\":${LAYOUT_CAPACITY_BYTES},\"tags\":[]}"
+    # The admin API emits PRETTY-PRINTED JSON (serde_json to_string_pretty):
+    # "isUp": true, one field per line. The parser walks the nodes array
+    # line by line and recognizes only that shape; any payload it does not
+    # recognize (a compact one-line document, renamed fields, a foreign
+    # server) yields no records at all, so the reconciler fails closed: it
+    # keeps waiting, names the unreadable payload at the deadline, and never
+    # stages or applies anything it did not understand.
+    nodes_of() { # status json -> one "id|isUp|hostname|role" record per node
+      printf '%s\n' "$1" | awk '
+        /^[[:space:]]*"nodes"[[:space:]]*:[[:space:]]*\[/ { in_nodes = 1; next }
+        in_nodes && /^[[:space:]]*\][,]?[[:space:]]*$/     { in_nodes = 0; next }
+        in_nodes && /^[[:space:]]*\{[[:space:]]*,?[[:space:]]*$/ {
+          in_node = 1; id = ""; up = 0; host = "-"; roleless = 0; next
+        }
+        in_node && /^[[:space:]]*\},?[[:space:]]*$/ {
+          if (id != "") printf "%s|%s|%s|%s\n", id, (up ? "up" : "down"), host, (roleless ? "none" : "role")
+          in_node = 0; next
+        }
+        in_node && /"id"[[:space:]]*:/ {
+          line = $0; sub(/^[[:space:]]*"[^"]*"[[:space:]]*:[[:space:]]*"?/, "", line); sub(/"?,?[[:space:]]*$/, "", line); id = line
+        }
+        in_node && /"isUp"[[:space:]]*:/   { up = ($0 ~ /true/) }
+        in_node && /"hostname"[[:space:]]*:[[:space:]]*"/ {
+          line = $0; sub(/^[[:space:]]*"[^"]*"[[:space:]]*:[[:space:]]*"/, "", line); sub(/"?,?[[:space:]]*$/, "", line); host = line
+        }
+        in_node && /"role"[[:space:]]*:/   { roleless = ($0 ~ /null/) }
+      '
+    }
+    i=0
+    recognized=""
+    while :; do
+      # A transport failure (the API still not listening) is a wait
+      # iteration, never an abort: curl then reports code 000.
+      status=$(api GET /v2/GetClusterStatus) || true
+      if [ "$(code)" = 200 ]; then
+        records=$(nodes_of "$status")
+        up=$(printf '%s\n' "$records" | grep -c '|up|' || true)
+        recognized=$([ -n "$records" ] && echo yes || echo no)
+        [ "${up:-0}" -ge "$EXPECTED_MEMBERS" ] && break
+      else
+        up=0
+      fi
+      i=$((i + 2))
+      [ "$i" -le "$MEMBER_WAIT_SECS" ] || {
+        if [ "$recognized" = no ]; then
+          echo "the status payload was not recognized as a cluster status after ${MEMBER_WAIT_SECS}s: refusing to declare a layout over an unreadable cluster" >&2
+        else
+          echo "only ${up:-0} of $EXPECTED_MEMBERS expected members connected after ${MEMBER_WAIT_SECS}s: refusing to declare a layout over a partial cluster" >&2
+        fi
+        exit 1
+      }
+      sleep 2
+    done
+
+    # 2. Layout: incremental and additive. Only connected members WITHOUT a
+    # role are staged; roles already assigned are never rewritten (a
+    # capacity or zone change of an existing role is a declared, manual
+    # decision, not a reconciler side effect — which also makes a rollback
+    # safe: it never fights the layout the cluster converged to). Every
+    # member gets its own zone derived from its pod ordinal: one zone for
+    # the whole cluster cannot offer the redundancy the replication factor
+    # announces.
+    zone_for() { # hostname -> zone: the ordinal of the StatefulSet pod
+      if [ "$EXPECTED_MEMBERS" -gt 1 ]; then
+        ord=$(printf '%s' "$1" | sed -n 's/.*-\([0-9][0-9]*\)$/\1/p')
+        if [ -n "$ord" ]; then
+          printf '%s-%s' "${LAYOUT_ZONE}" "$ord"
+          return
+        fi
+      fi
+      printf '%s' "${LAYOUT_ZONE}"
+    }
+    staged_from_records() { # node records -> roles for the members that still lack one
+      printf '%s\n' "$1" | {
+        out=""
+        while IFS='|' read -r id up host role; do
+          [ "$up" = "up" ] || continue
+          [ "$role" = "none" ] || continue
+          [ -n "$id" ] || continue
+          out="${out}${out:+,}{\"id\":\"${id}\",\"zone\":\"$(zone_for "$host")\",\"capacity\":${LAYOUT_CAPACITY_BYTES},\"tags\":[]}"
+        done
+        printf '%s' "$out"
+      }
+    }
+    staged=$(staged_from_records "$records")
+    if [ -n "$staged" ]; then
+      version=$(printf '%s' "$status" | sed -n 's/.*"layoutVersion":[[:space:]]*\([0-9]*\).*/\1/p')
+      attempt=0
+      while :; do
+        api POST /v2/UpdateClusterLayout "{\"roles\":[${staged}]}" >/dev/null
+        if [ "$(code)" = 200 ]; then
+          api POST /v2/ApplyClusterLayout "{\"version\":$((version + 1))}" >/dev/null
+          if [ "$(code)" = 200 ]; then
+            break
+          fi
+        fi
+        # A sibling init container may have applied version+1 in between:
+        # re-read the status, re-stage only what is still missing, retry
+        # a bounded number of times.
+        attempt=$((attempt + 1))
+        [ "$attempt" -le 5 ] || { echo "UpdateClusterLayout/ApplyClusterLayout failed after $attempt attempts" >&2; exit 1; }
+        status=$(api GET /v2/GetClusterStatus) || true
+        [ "$(code)" = 200 ] || { echo "GetClusterStatus failed during retry: $(code)" >&2; exit 1; }
+        version=$(printf '%s' "$status" | sed -n 's/.*"layoutVersion":[[:space:]]*\([0-9]*\).*/\1/p')
+        staged=$(staged_from_records "$(nodes_of "$status")")
+        [ -n "$staged" ] || break
       done
-      api POST /v2/UpdateClusterLayout "{\"roles\":[${roles}]}" >/dev/null
-      [ "$(code)" = 200 ] || { echo "UpdateClusterLayout failed: $(code)" >&2; exit 1; }
-      version=$(echo "$status" | sed -n 's/.*"layoutVersion":\([0-9]*\).*/\1/p')
-      api POST /v2/ApplyClusterLayout "{\"version\":$((version + 1))}" >/dev/null
-      [ "$(code)" = 200 ] || { echo "ApplyClusterLayout failed: $(code)" >&2; exit 1; }
       echo "layout applied"
     else
       echo "layout already applied"
     fi
 
-    # 2. Bucket: create when the alias does not exist.
+    # 3. Convergence: wait until the cluster reports itself healthy (every
+    # storage member connected, quorum on every partition) before the API
+    # starts writing. Soft on purpose: the data sync continues in the
+    # background, and the S3 calls below fail visibly if the cluster is not
+    # usable yet.
+    if [ "$CONVERGE_WAIT_SECS" -gt 0 ]; then
+      i=0
+      while :; do
+        api GET /v2/GetClusterHealth >/dev/null
+        if [ "$(code)" = 200 ] && grep -q '"status":[[:space:]]*"healthy"' /tmp/body; then
+          echo "cluster healthy"
+          break
+        fi
+        i=$((i + 2))
+        [ "$i" -le "$CONVERGE_WAIT_SECS" ] || {
+          echo "warning: the cluster did not report healthy within ${CONVERGE_WAIT_SECS}s; the data sync continues in background" >&2
+          break
+        }
+        sleep 2
+      done
+    fi
+
+    # 4. Bucket: create when the alias does not exist.
     info=$(api GET "/v2/GetBucketInfo?globalAlias=${BUCKET}")
     if [ "$(code)" = 404 ]; then
       info=$(api POST /v2/CreateBucket "{\"globalAlias\":\"${BUCKET}\"}")
@@ -63,9 +194,9 @@ data:
     elif [ "$(code)" != 200 ]; then
       echo "GetBucketInfo failed: $(code)" >&2; exit 1
     fi
-    bucket_id=$(echo "$info" | sed -n 's/.*"id":"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1)
+    bucket_id=$(echo "$info" | sed -n 's/.*"id":[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1)
 
-    # 3. Key import from the Secret (never generated inside the cluster).
+    # 5. Key import from the Secret (never generated inside the cluster).
     api GET "/v2/GetKeyInfo?id=${ACCESS_KEY_ID}" >/dev/null
     if [ "$(code)" = 404 ]; then
       api POST /v2/ImportKey "{\"accessKeyId\":\"${ACCESS_KEY_ID}\",\"secretAccessKey\":\"${SECRET_ACCESS_KEY}\",\"name\":\"${KEY_NAME}\"}" >/dev/null
@@ -75,70 +206,10 @@ data:
       echo "GetKeyInfo failed: $(code)" >&2; exit 1
     fi
 
-    # 4. Grant the key read/write on the bucket (idempotent).
+    # 6. Grant the key read/write on the bucket. Always re-asserted: the
+    # grant is an absolute permission set, so repeating it is a no-op on an
+    # already converged cluster and repairs a partially granted one.
     api POST /v2/AllowBucketKey "{\"bucketId\":\"${bucket_id}\",\"accessKeyId\":\"${ACCESS_KEY_ID}\",\"permissions\":{\"read\":true,\"write\":true,\"owner\":false}}" >/dev/null
     [ "$(code)" = 200 ] || { echo "AllowBucketKey failed: $(code)" >&2; exit 1; }
     echo "bootstrap complete"
----
-apiVersion: batch/v1
-kind: Job
-metadata:
-  name: {{ $name }}-bootstrap
-  labels:
-    {{- include "hodei.labels" . | nindent 4 }}
-    app.kubernetes.io/component: garage-bootstrap
-  annotations:
-    helm.sh/hook: post-install,post-upgrade
-    helm.sh/hook-delete-policy: before-hook-creation
-spec:
-  backoffLimit: {{ $g.bootstrap.backoffLimit }}
-  ttlSecondsAfterFinished: {{ $g.bootstrap.ttlSecondsAfterFinished }}
-  template:
-    metadata:
-      labels:
-        app.kubernetes.io/instance: {{ .Release.Name }}
-        app.kubernetes.io/component: garage-bootstrap
-    spec:
-      restartPolicy: OnFailure
-      serviceAccountName: {{ include "hodei.serviceAccountName" . }}
-      automountServiceAccountToken: false
-      securityContext:
-        {{- toYaml $g.podSecurityContext | nindent 8 }}
-      containers:
-        - name: bootstrap
-          image: "{{ $g.bootstrap.image.repository }}:{{ $g.bootstrap.image.tag }}"
-          imagePullPolicy: {{ $g.bootstrap.image.pullPolicy }}
-          command: ["/bin/sh", "/scripts/bootstrap.sh"]
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: [ALL]
-          env:
-            - name: BUCKET
-              value: {{ .Values.s3.bucket | quote }}
-            - name: KEY_NAME
-              value: {{ $g.bootstrap.keyName | quote }}
-            - name: LAYOUT_ZONE
-              value: {{ $g.zone | quote }}
-            - name: LAYOUT_CAPACITY_BYTES
-              value: {{ include "hodei.bytes" $g.capacity | quote }}
-            - name: GARAGE_ADMIN_TOKEN
-              valueFrom:
-                secretKeyRef: {name: {{ $g.existingSecret }}, key: {{ $g.adminTokenKey }}}
-            - name: ACCESS_KEY_ID
-              valueFrom:
-                secretKeyRef: {name: {{ .Values.s3.existingSecret }}, key: {{ .Values.s3.accessKeyIdKey }}}
-            - name: SECRET_ACCESS_KEY
-              valueFrom:
-                secretKeyRef: {name: {{ .Values.s3.existingSecret }}, key: {{ .Values.s3.secretAccessKeyKey }}}
-          volumeMounts:
-            - {name: scripts, mountPath: /scripts, readOnly: true}
-            - {name: tmp, mountPath: /tmp}
-      volumes:
-        - name: scripts
-          configMap:
-            name: {{ $name }}-bootstrap
-        - name: tmp
-          emptyDir: {}
 {{- end }}

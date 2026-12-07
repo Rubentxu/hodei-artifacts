@@ -48,6 +48,15 @@ spec:
         {{- include "hodei.selectorLabels" . | nindent 8 }}
         hodei.io/profile: {{ $profile }}
         hodei.io/storage-provider: {{ $binding.provider }}
+      {{- if and .Values.garage.enabled .Values.garage.bootstrap.enabled }}
+      annotations:
+        # The declared Garage topology tuple (members / replication factor /
+        # zone / capacity / bucket). It annotates the pod template so a
+        # Garage scale-up or re-declaration rolls the API and the
+        # garage-bootstrap init container reconciles the new member into the
+        # layout on the next rollout.
+        hodei.io/garage-layout-declared: "{{ .Values.garage.replicas }}/{{ .Values.garage.replicationFactor }}/{{ .Values.garage.zone }}/{{ include "hodei.bytes" .Values.garage.capacity }}/{{ .Values.s3.bucket }}"
+      {{- end }}
       {{- with .Values.podAnnotations }}
       annotations:
         {{- toYaml . | nindent 8 }}
@@ -62,6 +71,59 @@ spec:
       securityContext:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      {{- $gb := .Values.garage.bootstrap }}
+      {{- if and .Values.garage.enabled .Values.garage.bootstrap.enabled }}
+      {{- /* THE Garage reconciler, as an init container. The API pod
+      structurally cannot become Ready before the bucket exists: there is no
+      readiness circular dependency, and `helm install/upgrade --wait` waits
+      for the pod while the init container waits for the Garage members and
+      converges the layout, bucket and key. Idempotent: rollouts, rollbacks
+      and retries re-run it without changing the result. There is no
+      post-install hook anywhere for Garage. */}}
+      initContainers:
+        - name: garage-bootstrap
+          image: {{ ternary (printf "%s:%s@%s" $gb.image.repository $gb.image.tag $gb.image.digest) (printf "%s:%s" $gb.image.repository $gb.image.tag) (ne $gb.image.digest "") | quote }}
+          imagePullPolicy: {{ $gb.image.pullPolicy }}
+          command: ["/bin/sh", "/scripts/bootstrap.sh"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          env:
+            - name: BUCKET
+              value: {{ .Values.s3.bucket | quote }}
+            - name: KEY_NAME
+              value: {{ $gb.keyName | quote }}
+            - name: LAYOUT_ZONE
+              value: {{ .Values.garage.zone | quote }}
+            - name: LAYOUT_CAPACITY_BYTES
+              value: {{ include "hodei.bytes" .Values.garage.capacity | quote }}
+            - name: EXPECTED_MEMBERS
+              value: {{ .Values.garage.replicas | quote }}
+            - name: REPLICATION_FACTOR
+              value: {{ .Values.garage.replicationFactor | quote }}
+            - name: MEMBER_WAIT_SECS
+              value: {{ $gb.memberWaitSeconds | quote }}
+            - name: API_WAIT_SECS
+              value: {{ $gb.apiWaitSeconds | quote }}
+            - name: CONVERGE_WAIT_SECS
+              value: {{ $gb.convergeWaitSeconds | quote }}
+            - name: GARAGE_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.garage.existingSecret }}, key: {{ .Values.garage.adminTokenKey }}}
+            - name: ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.s3.existingSecret }}, key: {{ .Values.s3.accessKeyIdKey }}}
+            - name: SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: {name: {{ .Values.s3.existingSecret }}, key: {{ .Values.s3.secretAccessKeyKey }}}
+          resources:
+            {{- toYaml $gb.resources | nindent 12 }}
+          volumeMounts:
+            - {name: garage-bootstrap-scripts, mountPath: /scripts, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+      {{- end }}
       containers:
         - name: api
           image: {{ include "hodei.image" . | quote }}
@@ -267,6 +329,12 @@ spec:
       volumes:
         - name: tmp
           emptyDir: {}
+        {{- if and .Values.garage.enabled .Values.garage.bootstrap.enabled }}
+        # The reconciler script the garage-bootstrap init container runs.
+        - name: garage-bootstrap-scripts
+          configMap:
+            name: {{ include "hodei.garage.fullname" . }}-bootstrap
+        {{- end }}
         {{- if eq $binding.backend "filesystem" }}
         - name: content
           persistentVolumeClaim:

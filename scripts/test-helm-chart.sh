@@ -69,7 +69,17 @@ job='select(.kind=="ConfigMap" and .metadata.name=="t-hodei-artifacts-garage-boo
 for s in UpdateClusterLayout ApplyClusterLayout CreateBucket ImportKey AllowBucketKey; do
   check "bootstrap script: $s" "$(grep -q "$s" <<<"$(q "$rg" "$job")" && echo ok || echo no)"
 done
-check "bootstrap Job reads key from Secret" "$([ "$(q "$rg" 'select(.kind=="Job") | .spec.template.spec.containers[0].env[] | select(.name=="SECRET_ACCESS_KEY") | .valueFrom.secretKeyRef.name')" = hodei-s3 ] && echo ok || echo no)"
+# --- No circular dependency with helm --wait ---
+# The reconciler runs as an init container of the API pod: the pod cannot
+# become Ready before the bucket exists, so `helm install --wait` converges.
+# A post-install hook would run AFTER the API is Ready, behind the very
+# readiness that needs the bucket it creates: no hook may remain.
+check "bootstrap: no helm.sh hook in the render (the post-install hook deadlocks helm --wait)" "$([ "$(grep -c 'helm.sh/hook:' <<<"$rg")" = 0 ] && echo ok || echo no)"
+check "bootstrap: the API pod declares the garage-bootstrap init container" "$([ -n "$(q "$rg" 'select(.kind=="Deployment") | .spec.template.spec.initContainers // [] | .[] | select(.name=="garage-bootstrap") | .name')" ] && echo ok || echo no)"
+init='select(.kind=="Deployment") | .spec.template.spec.initContainers[] | select(.name=="garage-bootstrap")'
+check "bootstrap: the reconciler reads the S3 key from a Secret, never inline" "$([ "$(q "$rg" "$init | .env[] | select(.name==\"SECRET_ACCESS_KEY\") | .valueFrom.secretKeyRef.name")" = hodei-s3 ] && echo ok || echo no)"
+check "bootstrap: the init container mounts the reconciler script read-only" "$([ "$(q "$rg" "$init | .volumeMounts[] | select(.name==\"garage-bootstrap-scripts\") | .readOnly")" = true ] && echo ok || echo no)"
+check "bootstrap: the declared Garage topology annotates the API pod template" "$([ -n "$(q "$rg" 'select(.kind=="Deployment") | .spec.template.metadata.annotations."hodei.io/garage-layout-declared"')" ] && echo ok || echo no)"
 check "graph+dgraph: Zero/Alpha StatefulSets with PVC templates" "$([ "$(q "$ext" 'select(.kind=="StatefulSet" and (.metadata.name|test("dgraph"))) | .spec.volumeClaimTemplates[0].metadata.name' | sort | tr "\n" ,)" = alpha-data,zero-data, ] && echo ok || echo no)"
 
 check "removed profile standalone fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=standalone)" = no ] && echo ok || echo no)"
@@ -118,6 +128,15 @@ check "engine config: an fsync=false declaration fails (durability base is expli
 check "engine config: an unknown compression level fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml" --set garage.config.compressionLevel=compression)" = no ] && echo ok || echo no)"
 check "engine config: 'none' compression is an accepted opt-in" "$(yes helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml" --set garage.config.compressionLevel=none)"
 check "pins: compose and chart declare the same Garage v2" "$([ "$(grep -o 'docker.io/dxflrs/garage:v[0-9.]*' "$root/compose.external.yaml" | head -n1)" = "docker.io/dxflrs/garage:$(yq -r '.garage.image.tag' "$chart/values.yaml")" ] && [ "$(grep -o 'docker.io/dxflrs/garage:v[0-9.]*' "$root/compose.env.example" | head -n1)" = "docker.io/dxflrs/garage:$(yq -r '.garage.image.tag' "$chart/values.yaml")" ] && echo ok || echo no)"
+# --- Convergence and shared pins ---
+check "lean: digest pin reaches the rendered Garage image" "$(grep -q 'dxflrs/garage:v2.1.0@sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a' <<<"$lean" && echo ok || echo no)"
+check "lean: a single member declares no bootstrap_peers (nothing to discover)" "$([ "$(grep -c 'bootstrap_peers' <<<"$(q "$lean" "$gconf")")" = 0 ] && echo ok || echo no)"
+balinit='select(.kind=="Deployment") | .spec.template.spec.initContainers[] | select(.name=="garage-bootstrap")'
+check "balanced: the reconciler expects the three declared members" "$([ "$(q "$balanced" "$balinit | .env[] | select(.name==\"EXPECTED_MEMBERS\") | .value")" = 3 ] && echo ok || echo no)"
+check "balanced: peer discovery through the headless Service so the members can converge" "$(grep -q 'bootstrap_peers = \["/dns/t-hodei-artifacts-garage.default.svc/tcp/3901"\]' <<<"$(q "$balanced" "$gconf")" && echo ok || echo no)"
+check "balanced: the pod annotation declares 3 members, rf 3, zone base and capacity" "$([ "$(q "$balanced" 'select(.kind=="Deployment") | .spec.template.metadata.annotations."hodei.io/garage-layout-declared"')" = "3/3/dc1/$(q "$balanced" "$balinit | .env[] | select(.name==\"LAYOUT_CAPACITY_BYTES\") | .value")/hodei-content" ] && echo ok || echo no)"
+check "balanced: the init container budget is declared (no unbounded reconciler)" "$([ -n "$(q "$balanced" "$balinit | .resources.limits.memory")" ] && [ -n "$(q "$balanced" "$balinit | .resources.requests.cpu")" ] && echo ok || echo no)"
+check "bootstrap: the init container image carries the curl digest pin" "$(grep -q 'curlimages/curl:8.11.1@sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69' <<<"$balanced" && echo ok || echo no)"
 
 for f in "$chart"/fixtures/profile-{nano,lean,balanced,external}.yaml; do
   n=$(basename "$f")
@@ -218,7 +237,14 @@ run_bootstrap() { # label, double args... -> sets rc and leaves the request log 
 stop_double() { kill "$double_pid" 2>/dev/null || true; wait "$double_pid" 2>/dev/null || true; double_pid=""; }
 boot() { # runs the extracted script once with the Secret values in the environment
   GARAGE_ADMIN_TOKEN=tok BUCKET=hodei KEY_NAME=hodei LAYOUT_ZONE=dc1 LAYOUT_CAPACITY_BYTES=1000 \
+    EXPECTED_MEMBERS=1 REPLICATION_FACTOR=1 MEMBER_WAIT_SECS=2 API_WAIT_SECS=2 CONVERGE_WAIT_SECS=2 \
     ACCESS_KEY_ID=GK0123456789abcdef01234567 SECRET_ACCESS_KEY=s3cret sh "$work/run.sh" >"$work/out" 2>&1 && echo 0 || echo $?
+}
+boot_env() { # the bootstrap environment plus extra K=V words, for the multi-node scenarios
+  env GARAGE_ADMIN_TOKEN=tok BUCKET=hodei KEY_NAME=hodei LAYOUT_ZONE=dc1 LAYOUT_CAPACITY_BYTES=1000 \
+    EXPECTED_MEMBERS=1 REPLICATION_FACTOR=1 MEMBER_WAIT_SECS=2 API_WAIT_SECS=2 CONVERGE_WAIT_SECS=2 \
+    ACCESS_KEY_ID=GK0123456789abcdef01234567 SECRET_ACCESS_KEY=s3cret "$@" \
+    sh "$work/run.sh" >"$work/out" 2>&1 && echo 0 || echo $?
 }
 count() { grep -c "$1" "$work/log" || true; }
 
@@ -239,5 +265,35 @@ for ep in GetBucketInfo GetKeyInfo UpdateClusterLayout CreateBucket ImportKey; d
   check "bootstrap: 5xx on $ep exits non-zero" "$([ "$rc" != 0 ] && grep -q 'failed' "$work/out" && echo ok || echo no)"
   stop_double
 done
+
+# --- The reconciler converges the cluster, never a part of it ---
+# Staging every roleless node the moment the admin API answers 200 (one
+# node of the StatefulSet still booting) leaves the late members without a
+# role and shares one declared zone across every role: a 200 with fewer
+# members than the StatefulSet expects must be REJECTED, and convergence
+# must assign one zone per member.
+run_bootstrap "partial members" --nodes 3 --connected 1
+rc=$(boot_env EXPECTED_MEMBERS=3 MEMBER_WAIT_SECS=2 API_WAIT_SECS=2 CONVERGE_WAIT_SECS=0)
+applied=$(grep -c 'ApplyClusterLayout' "$work/log" || true)
+check "bootstrap: a 200 with fewer members than expected is REJECTED (no layout over a partial cluster)" "$([ "$rc" != 0 ] && [ "$applied" = 0 ] && echo ok || echo no)"
+stop_double
+
+run_bootstrap "full members" --nodes 3 --connected 3
+rc=$(boot_env EXPECTED_MEMBERS=3 MEMBER_WAIT_SECS=2 API_WAIT_SECS=2 CONVERGE_WAIT_SECS=0)
+update=$(grep 'POST /v2/UpdateClusterLayout' "$work/log" | head -n1)
+zones=$(grep -o '"zone":"[^"]*"' <<<"$update" | sort -u | grep -c . || true)
+check "bootstrap: the full cluster converges" "$([ "$rc" = 0 ] && echo ok || echo no)"
+check "bootstrap: one distinct zone per member (a single shared zone announces redundancy it does not offer)" "$([ "$zones" = 3 ] && echo ok || echo no)"
+stop_double
+
+run_bootstrap "incremental members" --nodes 3 --connected 3 --version 5 --roles 2
+rc=$(boot_env EXPECTED_MEMBERS=3 MEMBER_WAIT_SECS=2 API_WAIT_SECS=2 CONVERGE_WAIT_SECS=0)
+update=$(grep 'POST /v2/UpdateClusterLayout' "$work/log" | head -n1)
+check "bootstrap: scale-up converges" "$([ "$rc" = 0 ] && echo ok || echo no)"
+check "bootstrap: only the roleless member is staged (existing roles are never rewritten)" "$([ "$(grep -o '"id":"[0-9a-f]*"' <<<"$update" | sort -u | grep -c . || true)" = 1 ] && grep -q '"id":"0202' <<<"$update" && echo ok || echo no)"
+check "bootstrap: the staged zone continues the per-member sequence (dc1-2)" "$([ "$(grep -o '"zone":"dc1-2"' <<<"$update" | grep -c . || true)" = 1 ] && echo ok || echo no)"
+apply_version=$(grep 'POST /v2/ApplyClusterLayout' "$work/log" | sed -n 's/.*"version":\([0-9]*\).*/\1/p')
+check "bootstrap: the layout is applied at version+1 over the current one (6)" "$([ "$apply_version" = 6 ] && echo ok || echo no)"
+stop_double
 
 exit "$fail"

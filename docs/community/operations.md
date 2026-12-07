@@ -609,30 +609,53 @@ perder escrituras confirmadas ante un apagón:
 ### 8.4 Un solo reconciliador y versiones compatibles
 
 - **El chart es el único reconciliador del cluster de Garage que instala.**
-  El layout lo aplica un Job de arranque idempotente contra la Admin API v2:
-  espera él mismo a que la API responda (no depende de la readiness de los
-  pods ni de `helm --wait`) e importa la clave desde un Secret existente
-  (nunca genera credenciales aleatorias fuera de un Secret).
+  El reconciliador (HSP-426, LSR-07) es un init container del pod de la API
+  (`garage-bootstrap`) que habla con la Admin API v2: el pod no puede estar
+  Ready antes de que exista el bucket, así que no hay dependencia circular
+  de readiness y `helm install/upgrade --wait` converge; no queda ningún
+  hook `post-install`/`post-upgrade` de Garage. El reconciliador espera a
+  que los miembros esperados (`garage.replicas`) estén todos conectados
+  antes de declarar un layout (un 200 de la Admin API con cluster parcial se
+  rechaza), asigna una zona por miembro derivada del ordinal del pod
+  (`dc1-0`, `dc1-1`, …), etapa solo a los miembros sin rol —nunca reescribe
+  un rol existente: cambiar la capacidad o la zona de un rol es una decisión
+  manual declarada— y verifica de forma suave la salud del cluster
+  (`GetClusterHealth`) antes de crear el bucket e importar la clave desde un
+  Secret existente (nunca genera credenciales aleatorias fuera de un
+  Secret). Con `garage.replicas > 1` el chart renderiza `bootstrap_peers`
+  contra el Service headless (`publishNotReadyAddresses: true`) para que los
+  miembros puedan descubrirse y converger. Un cambio de topología declarada
+  (`replicas`/`replicationFactor`/`zone`/`capacity`/bucket) anota la
+  plantilla del pod de la API (`hodei.io/garage-layout-declared`) y provoca
+  el rollout que reconcilia al nuevo miembro; un `kubectl scale` manual del
+  StatefulSet fuera de Helm no dispara reconciliación (lanzar un rollout
+  restart de la API o repetir `helm upgrade`).
 - **Operador y chart directo son excluyentes.** El operador comunitario de
   Garage (matriz 0.9.x, que declara la serie v2) queda como **referencia
   documentada optativa**: este workspace no instala ningún operador ni
   ninguno de sus recursos. Si una instalación adopta el operador, deja de
-  usar el StatefulSet y el Job del chart para ese cluster: dos
+  usar el StatefulSet y el init container del chart para ese cluster: dos
   reconciliadores sobre el mismo layout es el escenario que este contrato
   veta. El perfil operado, cuando exista, se acreditará aparte (DST2-08).
-- **Pin v2 alineado.** `compose.external.yaml`, `compose.env.example` y el
-  chart (`garage.image.tag`) declaran la **misma** etiqueta v2
-  (`docker.io/dxflrs/garage:v2.1.0`); la divergencia Compose v1 / chart v2
-  que motivó la ficha está corregida y el script del chart la vigila. Las
-  etiquetas son versiones, no resúmenes verificados.
+- **Pin v2 alineado y verificado.** `compose.external.yaml`,
+  `compose.env.example` y el chart (`garage.image.tag`) declaran la **misma**
+  etiqueta v2 (`docker.io/dxflrs/garage:v2.1.0`); la divergencia Compose v1 /
+  chart v2 que motivó la ficha está corregida y el script del chart la
+  vigila. El chart declara además el **digest** del manifiesto (multi-arq,
+  verificado contra el registro) para Garage y para la imagen del
+  reconciliador (`garage.image.digest`, `garage.bootstrap.image.digest`);
+  el render produce `repo:tag@digest` y el digest queda como pin compartido
+  con Distribution & Deployment, que vigila la divergencia de etiquetas.
 
 ### 8.5 Estado honesto
 
 Las topologías están probadas **solo en render y lint** (`helm template`,
-`helm lint` y `scripts/test-helm-chart.sh`, con el bootstrap contra un doble
-de la Admin API) y con fixtures válidos e inválidos. **No** se ha desplegado
-ningún cluster de Garage real: ni el quóum, ni la dispersión sobre nodos
-reales, ni los snapshots tienen evidencia en vivo; un smoke de perfil real se
+`helm lint` y `scripts/test-helm-chart.sh`, con el reconciliador contra un
+doble de la Admin API v2: arranque parcial rechazado, segunda pasada
+idempotente, scale-up incremental sin reescribir roles, fallos 5xx) y con
+fixtures válidos e inválidos. **No** se ha desplegado ningún cluster de
+Garage real: ni el quóum, ni la dispersión sobre nodos reales, ni los
+snapshots tienen evidencia en vivo; un smoke `helm install --wait` real se
 compartirá con DST2-15 cuando se anuncie una instalación soportada. No se
 atribuyen cifras de rendimiento externas al producto.
 

@@ -1,33 +1,85 @@
 #!/usr/bin/env python3
-"""A minimal in-memory double of the Garage admin API v2 (HSP-269).
+"""A minimal in-memory double of the Garage admin API v2.
 
-It implements only the endpoints charts/hodei-artifacts/templates/garage-bootstrap.yaml
-calls: GetClusterStatus, UpdateClusterLayout, ApplyClusterLayout, GetBucketInfo,
-CreateBucket, GetKeyInfo, ImportKey and AllowBucketKey. Every request is appended
-to a log file as "METHOD /path" so a test can assert which mutations happened.
+It implements only the endpoints charts/hodei-artifacts templates call against
+the admin API: GetClusterStatus, GetClusterHealth, UpdateClusterLayout,
+ApplyClusterLayout, GetBucketInfo, CreateBucket, GetKeyInfo, ImportKey and
+AllowBucketKey. Every request is appended to a log file as "METHOD /path"
+(POST lines carry the JSON body) so a test can assert which mutations
+happened and what they staged.
 
-Usage: garage-admin-double.py PORT_FILE REQUEST_LOG TOKEN [--fail ENDPOINT=STATUS]...
-It binds 127.0.0.1 on an ephemeral port, writes the port to PORT_FILE and serves
-until it is terminated. No external network is used.
+The double grew a cluster of N nodes (--nodes) of which K are connected
+(--connected) so the bootstrap reconciler can be exercised against a PARTIAL
+cluster: a 200 from the admin API with fewer connected members than the
+StatefulSet expects must be rejected by the reconciler, never declared as a
+layout. --version seeds the current layout version.
+
+Usage: garage-admin-double.py PORT_FILE REQUEST_LOG TOKEN
+       [--fail ENDPOINT=STATUS]... [--nodes N] [--connected K] [--version V]
+       [--roles M]
+It binds 127.0.0.1 on an ephemeral port, writes the port to PORT_FILE and
+serves until it is terminated. No external network is used. --roles M seeds
+the first M nodes with an already assigned role (zone "dc1-<i>", capacity
+9999): an incremental reconciler must never re-stage them.
 """
 import json
 import sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 
-NODE_ID = "ab" * 32
 BUCKET_ID = "cd" * 32
 
-state = {"role": None, "layout_version": 0, "buckets": {}, "keys": set()}
+
+def node_id(index):
+    return ("%02x" % index) * 32
+
+
+state = {"roles": {}, "staged": [], "layout_version": 0, "buckets": {}, "keys": set(), "applied": False}
 port_file, request_log, token = sys.argv[1:4]
 failures = {}
+nodes_total = 1
+connected = None
+seeded_roles = 0
 rest = sys.argv[4:]
 while rest:
-    if rest[0] != "--fail" or len(rest) < 2:
+    flag = rest[0]
+    if flag == "--fail" and len(rest) >= 2:
+        endpoint, status = rest[1].split("=")
+        failures[endpoint] = int(status)
+        rest = rest[2:]
+    elif flag == "--nodes" and len(rest) >= 2:
+        nodes_total = int(rest[1])
+        rest = rest[2:]
+    elif flag == "--connected" and len(rest) >= 2:
+        connected = int(rest[1])
+        rest = rest[2:]
+    elif flag == "--version" and len(rest) >= 2:
+        state["layout_version"] = int(rest[1])
+        rest = rest[2:]
+    elif flag == "--roles" and len(rest) >= 2:
+        seeded_roles = int(rest[1])
+        rest = rest[2:]
+    else:
         sys.exit("bad arguments")
-    endpoint, status = rest[1].split("=")
-    failures[endpoint] = int(status)
-    rest = rest[2:]
+if connected is None:
+    connected = nodes_total
+for i in range(seeded_roles):
+    state["roles"][node_id(i)] = {"zone": "dc1-%d" % i, "capacity": 9999, "tags": []}
+
+
+def cluster_nodes():
+    out = []
+    for i in range(nodes_total):
+        up = i < connected
+        out.append({
+            "id": node_id(i),
+            "isUp": up,
+            "draining": False,
+            "addr": ("10.0.0.%d:3901" % i) if up else None,
+            "hostname": "garage-%d" % i,
+            "role": state["roles"].get(node_id(i)),
+        })
+    return out
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -35,7 +87,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def reply(self, status, body):
-        data = json.dumps(body, separators=(",", ":")).encode()
+        # Real Garage (serde_json::to_string_pretty) emits PRETTY-PRINTED
+        # JSON; the double mirrors that so the reconciler is exercised
+        # against the shape the real server produces. The REQUEST log below
+        # stays compact: it is the harness's own grep surface.
+        data = json.dumps(body, indent=2).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
@@ -49,7 +105,10 @@ class Handler(BaseHTTPRequestHandler):
         query = parse_qs(url.query)
         name = url.path.rsplit("/", 1)[-1]
         with open(request_log, "a") as log:
-            log.write(f"{method} {url.path}\n")
+            if method == "POST":
+                log.write(f"{method} {url.path} {json.dumps(body, separators=(',', ':'))}\n")
+            else:
+                log.write(f"{method} {url.path}\n")
         if self.headers.get("Authorization") != f"Bearer {token}":
             return self.reply(403, {"message": "bad token"})
         if not url.path.startswith("/v2/"):
@@ -57,33 +116,52 @@ class Handler(BaseHTTPRequestHandler):
         if name in failures:
             return self.reply(failures[name], {"message": "injected failure"})
         if name == "GetClusterStatus" and method == "GET":
-            role = state["role"]
-            node = {"id": NODE_ID, "isUp": True, "role": role}
-            return self.reply(200, {"layoutVersion": state["layout_version"], "nodes": [node]})
+            return self.reply(200, {
+                "layoutVersion": state["layout_version"],
+                "nodes": cluster_nodes(),
+            })
+        if name == "GetClusterHealth" and method == "GET":
+            healthy = state["applied"] and connected == nodes_total
+            return self.reply(200, {
+                "status": "healthy" if healthy else "degraded",
+                "knownNodes": nodes_total,
+                "connectedNodes": connected,
+                "storageNodes": len(state["roles"]),
+                "storageNodesUp": len([1 for i in range(nodes_total) if i < connected and node_id(i) in state["roles"]]),
+                "partitions": 256,
+                "partitionsQuorum": 256 if healthy else 0,
+                "partitionsAllOk": 256 if healthy else 0,
+            })
         if name == "UpdateClusterLayout" and method == "POST":
             roles = body.get("roles") or []
-            if not roles or not all(r.get("id") and r.get("zone") and r.get("capacity") for r in roles):
+            if not roles or not all(r.get("id") and (r.get("zone") or r.get("remove")) for r in roles):
                 return self.reply(400, {"message": "bad roles"})
-            state["staged"] = roles[0]
+            state["staged"] = roles
             return self.reply(200, {"version": state["layout_version"] + 1})
         if name == "ApplyClusterLayout" and method == "POST":
-            if body.get("version") != state["layout_version"] + 1 or "staged" not in state:
+            if body.get("version") != state["layout_version"] + 1 or not state["staged"]:
                 return self.reply(400, {"message": "bad version"})
-            staged = state.pop("staged")
-            state["role"] = {"zone": staged["zone"], "capacity": staged["capacity"], "tags": []}
+            for role in state.pop("staged"):
+                if role.get("remove"):
+                    state["roles"].pop(role["id"], None)
+                else:
+                    state["roles"][role["id"]] = {
+                        "zone": role["zone"], "capacity": role.get("capacity"), "tags": role.get("tags", []),
+                    }
             state["layout_version"] += 1
+            state["applied"] = True
             return self.reply(200, {"layout": {"version": state["layout_version"]}})
         if name == "GetBucketInfo" and method == "GET":
             alias = query.get("globalAlias", [""])[0]
             if alias in state["buckets"]:
-                return self.reply(200, {"id": state["buckets"][alias], "globalAliases": [alias]})
+                return self.reply(200, {"id": state["buckets"][alias], "globalAliases": [alias], "keys": []})
             return self.reply(404, {"message": "no such bucket"})
         if name == "CreateBucket" and method == "POST":
             alias = body.get("globalAlias")
             if not alias:
                 return self.reply(400, {"message": "no alias"})
             state["buckets"][alias] = BUCKET_ID
-            return self.reply(200, {"id": BUCKET_ID, "globalAliases": [alias]})
+            return self.reply(200, {"id": BUCKET_ID, "globalAliases": [alias], "keys": []})
         if name == "GetKeyInfo" and method == "GET":
             key = query.get("id", [""])[0]
             if key in state["keys"]:
