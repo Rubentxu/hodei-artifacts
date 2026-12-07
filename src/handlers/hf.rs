@@ -18,9 +18,10 @@
 //!    **relative** `Location` (a path, without scheme or host) to the
 //!    blob. The client only follows relative redirects.
 //! 3. `HEAD`/`GET {Location}`: the metadata is read from the final response and
-//!    the bytes are **streamed**, in CAS chunks, without a full buffer
-//!    in memory: a model's weights are the typical large
-//!    artifact.
+//!    the bytes are served through the verified reader: one native session
+//!    verifies the current object against the catalog digest before the first
+//!    byte, and large artifacts (a model's weights are the typical case) flow
+//!    from its private spool instead of a full in-memory buffer.
 //!
 //! The blob's identity is its sha256: it is the etag the client uses to
 //! name its cache and the digest the CAS guarantees when serving. The
@@ -724,14 +725,15 @@ fn the_redirect_with(location: String, meta: &BlobMeta, correlation: &str) -> Re
     response
 }
 
-/// The blob bytes, served from the CAS.
+/// The blob bytes, served through the verified reader.
 ///
-/// The content is **streamed**: the CAS is read in 64 KiB chunks and
-/// each chunk goes out as is, without a full buffer in memory. The declared
-/// length is that of the catalog asset, the same one the
-/// `Content-Length` announces to the client; a chunk that does not arrive is a
-/// transport error, not short content. A `HEAD` answers the final
-/// redirect metadata (the one the client reads) without the bytes.
+/// One native session verifies the current object against the catalog digest
+/// before the first byte; the whole GET then flows from the private spool in
+/// bounded chunks (never the source), and a range is carved from what was
+/// verified. The declared length is that of the catalog asset, the same one
+/// the `Content-Length` announces to the client; a digest or length mismatch
+/// is rejected before any byte goes out. A `HEAD` answers the final redirect
+/// metadata (the one the client reads) without the bytes.
 #[allow(clippy::too_many_arguments)]
 async fn the_blob(
     state: &AppState,
