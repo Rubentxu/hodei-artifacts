@@ -30,6 +30,7 @@ use crate::gc::plan::{Plan, Verdict};
 use crate::gc::{GcError, GcService};
 
 use super::RecoveryError;
+use super::transfer::{StreamVerdict, verify_the_stream};
 
 /// A catalog row that references a content.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize)]
@@ -364,8 +365,16 @@ impl Scrubber {
 
         let mut checks: BTreeMap<String, Check> = BTreeMap::new();
         for blob in &blobs {
-            let check = match self.store.verify(&blob.digest).await {
-                Ok(()) => Check::Sound,
+            // The check is made by streaming (HSP-413): one continuous read
+            // session per blob, incremental hash, bounded memory -- the
+            // blob is never collected whole to be judged. A store that
+            // cannot open a session is answered by its own verdict.
+            let check = match verify_the_stream(self.store.as_ref(), &blob.digest).await {
+                Ok(StreamVerdict::Sound) => Check::Sound,
+                Ok(StreamVerdict::Corrupt { found }) => Check::Corrupt {
+                    found: found.to_string(),
+                },
+                Ok(StreamVerdict::Absent) => Check::Gone,
                 Err(BlobError::Corrupted { found, .. }) => Check::Corrupt {
                     found: found.to_string(),
                 },

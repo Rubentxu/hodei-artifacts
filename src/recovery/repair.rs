@@ -4,7 +4,10 @@
 //! bytes. The rules are few and none of them is negotiable:
 //!
 //! - the bytes come only from the **repair source** the deployment configured
-//!   (a replica or the blob directory of a backup), never from the request;
+//!   (a replica or the blob directory of a backup), never from the request,
+//!   and they travel in ONE bounded transfer (HSP-413): a continuous read
+//!   session, hashed incrementally into a write session of the store -- the
+//!   temporary destination --, never the whole object collected in process;
 //! - nothing is written until the candidate bytes have been hashed here and
 //!   equal the digest asked for: a source that lies, or that is itself damaged,
 //!   is rejected and the store is left exactly as it was;
@@ -32,9 +35,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hodei_evidence::ContentDigest;
-use hodei_hub::reclaim::ConditionalOutcome;
+use hodei_hub::blob::{BlobReadSession, BlobWriteSession, CommitExpectation, ReadRequest};
+use hodei_hub::reclaim::{ConditionalOutcome, VersionMarker};
 use hodei_hub::{BlobError, BlobStore};
 use serde::Serialize;
+
+use super::transfer::{self, StreamVerdict};
 
 /// The most repairs that run at the same time.
 pub const MAX_CONCURRENT: usize = 4;
@@ -249,18 +255,26 @@ impl Inner {
             _ => None,
         };
 
-        let verdict = if present {
-            self.io(self.store.verify(digest)).await?
+        // The verdict is made by streaming (HSP-413): one continuous read
+        // session over the store's own blob, incremental hash, bounded
+        // memory -- the blob is never collected whole to be judged. The
+        // verdicts keep their names: corrupt, absent, or sound.
+        let was = if !present {
+            Was::Absent
         } else {
-            Err(BlobError::NotFound)
-        };
-        let was = match verdict {
-            Ok(()) => return Ok(RepairOutcome::AlreadySound),
-            Err(BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. }) => Was::Corrupt,
-            Err(BlobError::NotFound) => Was::Absent,
-            Err(error) => {
-                tracing::error!(%error, "the repair could not judge the blob");
-                return Err(RepairError::StoreFailed);
+            match self
+                .io(transfer::verify_the_stream(self.store.as_ref(), digest))
+                .await?
+            {
+                Ok(StreamVerdict::Sound) => return Ok(RepairOutcome::AlreadySound),
+                Ok(StreamVerdict::Corrupt { .. }) => Was::Corrupt,
+                Ok(StreamVerdict::Absent) => Was::Absent,
+                Err(BlobError::NotFound) => Was::Absent,
+                Err(BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. }) => Was::Corrupt,
+                Err(error) => {
+                    tracing::error!(%error, "the repair could not judge the blob");
+                    return Err(RepairError::StoreFailed);
+                }
             }
         };
 
@@ -278,6 +292,179 @@ impl Inner {
                 return Err(RepairError::SourceFailed);
             }
         }
+        // The transfer (HSP-413): the bytes come from the source through
+        // ONE continuous read session, hashed here as they pass, into a
+        // write session of the store -- the temporary destination. Nothing
+        // is published until the commit, and the commit publishes only
+        // what matches the digest; a failure before it leaves the staging
+        // aborted and the store exactly as it was.
+        //
+        // A source that cannot open a read session is answered by the
+        // source itself: its own verified read takes over, exactly as
+        // before. The fallback belongs to the open, while nothing has
+        // been written.
+        match self
+            .io(self.source.open_read(digest, ReadRequest::default()))
+            .await?
+        {
+            Ok(session) => {
+                self.repair_via_bounded_stream(digest, was, marker, session, started)
+                    .await
+            }
+            Err(error) => {
+                tracing::debug!(
+                    %error,
+                    "the repair source does not stream: its verified read takes over"
+                );
+                self.repair_via_the_materialized_read(digest, was, marker, started)
+                    .await
+            }
+        }
+    }
+
+    /// The bounded transfer (HSP-413): the source is read through one
+    /// continuous session into a write session of the store, hashed as it
+    /// passes. The write session is the temporary destination: the commit
+    /// publishes only what matches the digest and the length, and every
+    /// failure before the commit aborts the staging -- no partial reference
+    /// ever remains.
+    async fn repair_via_bounded_stream(
+        &self,
+        digest: &ContentDigest,
+        was: Was,
+        marker: Option<VersionMarker>,
+        mut session: Box<dyn BlobReadSession>,
+        started: Instant,
+    ) -> Result<RepairOutcome, RepairError> {
+        let mut write = match self.io(self.store.begin_declared(digest)).await? {
+            Ok(write) => write,
+            Err(error) => {
+                let _ = session.close().await;
+                tracing::error!(%error, "the verified bytes could not be staged");
+                return Err(RepairError::StoreFailed);
+            }
+        };
+
+        let outcome = self
+            .quarantine_then_publish(digest, was, marker, &mut *session, &mut *write, started)
+            .await;
+        if outcome.is_err() {
+            // Nothing is published on a failure: the staging dies with it.
+            let _ = write.abort().await;
+        }
+        let _ = session.close().await;
+        outcome
+    }
+
+    /// The heart of the bounded transfer: pump the source into the write
+    /// session, quarantine the damaged version if there is one, and publish
+    /// with the commit. Every answer here is a [`RepairError`]; the caller
+    /// aborts the staging on any of them, so a failure never leaves a half
+    /// written blob. One corner stays honest: if the commit itself fails
+    /// after the quarantine already took the damaged version, the digest
+    /// slot is left empty until a later scrub/repair pass restores it —
+    /// never a half-written blob in its place.
+    async fn quarantine_then_publish(
+        &self,
+        digest: &ContentDigest,
+        was: Was,
+        marker: Option<VersionMarker>,
+        session: &mut dyn BlobReadSession,
+        write: &mut dyn BlobWriteSession,
+        started: Instant,
+    ) -> Result<RepairOutcome, RepairError> {
+        let bound = transfer::Bound::PerCall(self.io_timeout);
+        let pumped = match transfer::pump(&bound, session, write, digest, self.max_bytes).await {
+            Ok(pumped) => pumped,
+            Err(transfer::PumpFailure::TooLarge { max }) => {
+                return Err(RepairError::TooLarge { max });
+            }
+            Err(transfer::PumpFailure::Mismatch) => {
+                // The only check that matters, made here and not delegated
+                // to the source: nothing that does not hash to the digest
+                // is ever written.
+                return Err(RepairError::SourceMismatch);
+            }
+            Err(transfer::PumpFailure::SourceTimedOut)
+            | Err(transfer::PumpFailure::DestinationTimedOut) => {
+                return Err(RepairError::TimedOut);
+            }
+            Err(transfer::PumpFailure::Source(error)) => {
+                tracing::error!(%error, "the repair source could not be read");
+                return Err(match error {
+                    BlobError::NotFound => RepairError::SourceUnavailable,
+                    BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. } => {
+                        RepairError::SourceMismatch
+                    }
+                    _ => RepairError::SourceFailed,
+                });
+            }
+            Err(transfer::PumpFailure::Destination(error)) => {
+                tracing::error!(%error, "the verified bytes could not be staged");
+                return Err(RepairError::StoreFailed);
+            }
+        };
+
+        let mut quarantined = false;
+        if was == Was::Corrupt {
+            let (Some(conditional), Some(marker)) = (self.store.conditional(), marker) else {
+                return Err(RepairError::Unsupported);
+            };
+            let key = conditional.quarantine_key_of(digest, &format!("repair-{}", unique_suffix()));
+            match self
+                .io(conditional.quarantine_if_untouched(digest, &marker, &key))
+                .await?
+            {
+                Ok(ConditionalOutcome::Applied { .. }) => quarantined = true,
+                // Gone: someone removed it meanwhile; the key is free anyway.
+                Ok(ConditionalOutcome::Gone) => {}
+                Ok(ConditionalOutcome::NotApplied) => return Err(RepairError::Raced),
+                Err(error) => {
+                    tracing::error!(%error, "the damaged blob could not be quarantined");
+                    return Err(RepairError::StoreFailed);
+                }
+            }
+        }
+
+        // The publication: the commit publishes exactly what matches the
+        // digest and the length, under the store's barrier.
+        match self
+            .io(write.commit(CommitExpectation {
+                digest: digest.clone(),
+                length: pumped.bytes,
+            }))
+            .await?
+        {
+            Ok(stored) if &stored == digest => {}
+            Ok(_) => return Err(RepairError::StoreFailed),
+            Err(error) => {
+                tracing::error!(%error, "the verified bytes could not be written");
+                return Err(RepairError::StoreFailed);
+            }
+        }
+        // A repair that is not read back is a claim, not a fact.
+        if !matches!(self.io(self.store.verify(digest)).await?, Ok(())) {
+            return Err(RepairError::StoreFailed);
+        }
+        Ok(RepairOutcome::Repaired {
+            was,
+            bytes_written: pumped.bytes,
+            quarantined,
+            elapsed_ms: elapsed_ms(started.elapsed()),
+        })
+    }
+
+    /// The materialized transfer: the source's own verified read takes over
+    /// for the stores that do not open a session. It is the transfer of
+    /// HSP-164 exactly as it was: the bytes come whole from the source, are
+    /// hashed here, and nothing is written until they match.
+    async fn repair_via_the_materialized_read(
+        &self,
+        digest: &ContentDigest,
+        was: Was,
+        marker: Option<VersionMarker>,
+        started: Instant,
+    ) -> Result<RepairOutcome, RepairError> {
         let bytes = match self.io(self.source.get(digest)).await? {
             Ok(bytes) => bytes,
             Err(BlobError::NotFound) => return Err(RepairError::SourceUnavailable),

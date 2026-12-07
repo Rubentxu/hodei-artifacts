@@ -45,6 +45,7 @@ pub mod reconcile;
 pub mod relocate;
 pub mod repair;
 pub mod scrub;
+pub(crate) mod transfer;
 
 pub use cutover::{
     Authority, AuthorityError, CutoverError, CutoverMachine, CutoverMetrics, CutoverWindow, Phase,
