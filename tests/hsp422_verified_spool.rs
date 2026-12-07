@@ -165,9 +165,8 @@ fn the_spool_ceiling_is_finite_when_the_deployment_says_nothing() {
         .expect("the default configuration is valid");
     assert!(
         limits.max_spool_bytes > 0,
-        "max_spool_bytes resolved to {} (the declared unlimited): an undeclared spool \
-         budget is an unlimited one, which is the flagged P0; the product must resolve \
-         a finite default",
+        "max_spool_bytes resolved to {} (the declared unlimited): the default spool \
+         budget must be finite, not unlimited; the deployment declares nothing",
         limits.max_spool_bytes
     );
 }
@@ -275,10 +274,9 @@ fn the_configuration_refuses_a_spool_path_inside_the_cas() {
     let mut config = AppConfig::default();
     config.content.cas_path = "./data/hodei.cas".to_string();
     config.content.verified_spool_path = "./data/hodei.cas/verified-spool".to_string();
-    let error = config
-        .content
-        .validate()
-        .expect_err("a spool inside the CAS is the coupling the audit flagged");
+    let error = config.content.validate().expect_err(
+        "a spool inside the CAS couples the ephemeral scratch to the durable authority",
+    );
     assert!(
         error.to_string().contains("verified_spool_path"),
         "the refusal names the spool path: {error}"
