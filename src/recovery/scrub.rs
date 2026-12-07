@@ -365,7 +365,7 @@ impl Scrubber {
 
         let mut checks: BTreeMap<String, Check> = BTreeMap::new();
         for blob in &blobs {
-            // The check is made by streaming (HSP-413): one continuous read
+            // The check is made by streaming: one continuous read
             // session per blob, incremental hash, bounded memory -- the
             // blob is never collected whole to be judged. A store that
             // cannot open a session is answered by its own verdict. The

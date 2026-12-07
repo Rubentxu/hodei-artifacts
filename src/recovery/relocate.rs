@@ -12,7 +12,7 @@
 //! - **a switch needs a verified destination**: the bytes are read back from the
 //!   destination and hashed here, never trusted from the store's word. The
 //!   verification travels through ONE continuous read session, hashed as it
-//!   passes (the bounded transfer of HSP-413, consumed here -- HSP-418): the
+//!   passes (the bounded transfer, consumed here): the
 //!   whole object is never collected in the process, and a restore pumps the
 //!   destination into the origin the same way;
 //! - **the origin is never deleted.** "Retiring" moves the exact version that
@@ -537,10 +537,10 @@ impl Relocator {
     }
 
     /// Whether `store` verifiably holds the digest, judged WITHOUT collecting
-    /// the object in the process (HSP-418): the size is measured first (the
+    /// the object in the process: the size is measured first (the
     /// one call that bounds the rest), and the verdict comes from ONE
     /// continuous read session hashed incrementally -- the bounded transfer of
-    /// HSP-413, consumed here, never rewritten. The ceiling applies to the
+    /// The bounded transfer, consumed here, never rewritten. The ceiling applies to the
     /// metadata AND during the read, so a store that lies about its length is
     /// stopped by the same limit. The whole object never passes through the
     /// process. `Err` is the outcome that says why the copy cannot be
@@ -607,7 +607,7 @@ impl Relocator {
     }
 
     /// Puts verified bytes back in the origin, read from `source` THROUGH THE
-    /// BOUNDED TRANSFER (HSP-413): one continuous read session pumped into a
+    /// BOUNDED TRANSFER: one continuous read session pumped into a
     /// write session of the origin, hashed as they pass, published only by a
     /// commit whose expectation matches. A source that DECLARES no sessions
     /// takes the materialized transfer (its own verified read takes over,
@@ -615,7 +615,7 @@ impl Relocator {
     /// that one kind of store, and ONLY there: a store that declares its
     /// sessions and fails the open anyway is having a transient break, and a
     /// pump that fails MID-transfer is the verdict, never a re-route (the
-    /// doctrine of HSP-413). Failure is logged, not hidden: the journal still
+    /// the bounded-transfer doctrine). Failure is logged, not hidden: the journal still
     /// reads from the destination, so no read is lost.
     async fn restore_origin(&self, digest: &ContentDigest, deadline: Instant) -> bool {
         // The ceiling applies before anything is opened: a blob above it is
@@ -862,7 +862,7 @@ impl Relocator {
         }
         // The destination must STILL verify now: a retirement moves the origin
         // copy aside only when the destination provably holds the bytes
-        // (the falsable question of HSP-418 -- "can the original copy be
+        // (the falsable question -- "can the original copy be
         // retired before the destination and the holds are verified?" -- is
         // answered NO here, by construction).
         if let Err(outcome) = self.destination_verified(digest, deadline).await {

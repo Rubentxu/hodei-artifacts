@@ -5,7 +5,7 @@
 //!
 //! - the bytes come only from the **repair source** the deployment configured
 //!   (a replica or the blob directory of a backup), never from the request,
-//!   and they travel in ONE bounded transfer (HSP-413): a continuous read
+//!   and they travel in ONE bounded transfer: a continuous read
 //!   session, hashed incrementally into a write session of the store -- the
 //!   temporary destination --, never the whole object collected in process;
 //! - nothing is written until the candidate bytes have been hashed here and
@@ -301,7 +301,7 @@ impl Inner {
             _ => None,
         };
 
-        // The verdict is made by streaming (HSP-413): one continuous read
+        // The verdict is made by streaming: one continuous read
         // session over the store's own blob, incremental hash, bounded
         // memory -- the blob is never collected whole to be judged, and the
         // ceiling applies DURING the read. The verdicts keep their names:
@@ -346,7 +346,7 @@ impl Inner {
                 return Err(RepairError::SourceFailed);
             }
         }
-        // The transfer (HSP-413): the bytes come from the source through
+        // The transfer: the bytes come from the source through
         // ONE continuous read session, hashed here as they pass, into a
         // write session of the store -- the temporary destination. Nothing
         // is published until the commit, and the commit publishes only
@@ -385,7 +385,7 @@ impl Inner {
         }
     }
 
-    /// The bounded transfer (HSP-413): the source is read through one
+    /// The bounded transfer: the source is read through one
     /// continuous session into a write session of the store, hashed as it
     /// passes. The write session is the temporary destination: the commit
     /// publishes only what matches the digest and the length, and every

@@ -1,4 +1,4 @@
-//! The bounded transfers of maintenance (HSP-413).
+//! The bounded transfers of maintenance.
 //!
 //! One rule shapes this module: maintenance moves content, it does not hold
 //! it. A verification or a copy reads its source through **one continuous

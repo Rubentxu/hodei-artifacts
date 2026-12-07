@@ -7,7 +7,7 @@
 //! - the bytes are read from the origin and hashed **here**: bytes that do not
 //!   hash to the digest are never written anywhere, so a damaged origin does
 //!   not spread (the remedy is the repair, not the migration); they travel
-//!   in ONE bounded transfer (HSP-413): a continuous read session, hashed
+//!   in ONE bounded transfer: a continuous read session, hashed
 //!   incrementally into a write session of the destination -- the temporary
 //!   staging --, never the whole object collected in process;
 //! - after the destination stored them they are verified again by re-hashing
@@ -445,7 +445,7 @@ impl Run {
             return Moved::Deferred;
         }
 
-        // The transfer (HSP-413): the bytes come from the origin through
+        // The transfer: the bytes come from the origin through
         // ONE continuous read session into a write session of the
         // destination, hashed here as they pass. The write session is the
         // temporary staging: the commit publishes only what matches, and
