@@ -1013,9 +1013,13 @@ impl BlobStore for HotBlobCache {
     /// Reads a range: a fresh entry serves the window from the local
     /// file with the store's own range verdicts (a range cannot be
     /// digest-checked on its own — the same contract as the file
-    /// store's — and the strict reader above verifies the whole content
-    /// before any range reaches a client). Past the lease or on a miss
-    /// it is the source's range, and a range never admits anything.
+    /// store's, which this decorator inherits verbatim, including its
+    /// failure modes: a locally rotten copy serves rotten ranges on the
+    /// lanes that consume `read_range` directly, until a full read
+    /// validates or evicts the entry; the strict reader verifies the
+    /// whole content before any range IT serves reaches a client).
+    /// Past the lease or on a miss it is the source's range, and a
+    /// range never admits anything.
     async fn read_range(
         &self,
         digest: &ContentDigest,

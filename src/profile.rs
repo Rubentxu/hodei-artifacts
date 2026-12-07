@@ -275,7 +275,10 @@ pub async fn assemble_graph_profile(
                 "the catalog cannot open on the graph at {endpoint}: {error}"
             ))
         })?
-        .with_probe(Arc::new(BlobStoreProbe::new(served.clone())))
+        // The durability probe audits the RAW store: answering from the hot
+        // cache (inside its revalidation lease) would declare a blob
+        // "present" that the durable store no longer holds.
+        .with_probe(Arc::new(BlobStoreProbe::new(content.clone())))
         // The search serves the trusted channel and the trust state of every
         // result from the same ledger the download path reads.
         .with_trust_ledger(trust_ledger.clone()),
