@@ -146,6 +146,7 @@ pub async fn repair(
                 RepairError::Raced => (StatusCode::CONFLICT, "E_REPAIR_RACED"),
                 RepairError::Unsupported => (StatusCode::NOT_IMPLEMENTED, "E_REPAIR_UNSUPPORTED"),
                 RepairError::TimedOut => (StatusCode::GATEWAY_TIMEOUT, "E_REPAIR_TIMEOUT"),
+                RepairError::Deferred => (StatusCode::SERVICE_UNAVAILABLE, "E_REPAIR_DEFERRED"),
                 RepairError::SourceFailed | RepairError::StoreFailed => {
                     (StatusCode::SERVICE_UNAVAILABLE, "E_REPAIR_FAILED")
                 }

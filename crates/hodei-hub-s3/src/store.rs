@@ -2266,6 +2266,10 @@ impl BlobStore for S3BlobStore {
         self.get_with(digest, ReadPolicy::Verify).await.map(|_| ())
     }
 
+    fn opens_read_sessions(&self) -> bool {
+        true
+    }
+
     fn reclaimer(&self) -> Option<&dyn hodei_hub::reclaim::BlobReclaim> {
         Some(self)
     }

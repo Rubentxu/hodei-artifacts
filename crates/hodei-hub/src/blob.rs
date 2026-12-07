@@ -587,6 +587,20 @@ pub trait BlobStore: Send + Sync {
     /// failures and are not confused.
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError>;
 
+    /// Whether this store hands out native read sessions.
+    ///
+    /// It is the declaration that decides where the fallback of a
+    /// maintenance open belongs. A store that declares its sessions and
+    /// fails an open anyway is having a transient break, and a transient
+    /// break never degrades a bounded transfer into a whole-object read;
+    /// only a store that declares NO sessions may be answered by its own
+    /// verified read. The declaration travels with the capability, not
+    /// with the error: a caller never has to guess from the text of an
+    /// error whether the store streams.
+    fn opens_read_sessions(&self) -> bool {
+        false
+    }
+
     /// The byte-reclaim view, if the store has it.
     ///
     /// A store that cannot list or delete with a barrier cannot be
@@ -1743,6 +1757,10 @@ impl BlobStore for FileBlobStore {
         }
     }
 
+    fn opens_read_sessions(&self) -> bool {
+        true
+    }
+
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         self.get_with(digest, ReadPolicy::Verify).await.map(|_| ())
     }
@@ -2088,6 +2106,10 @@ impl BlobStore for InMemoryBlobStore {
         let mut sidecars = self.sidecars.lock().expect("el almacén no está envenenado");
         sidecars.remove(name);
         Ok(())
+    }
+
+    fn opens_read_sessions(&self) -> bool {
+        true
     }
 
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {

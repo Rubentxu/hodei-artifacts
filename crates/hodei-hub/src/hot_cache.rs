@@ -1134,6 +1134,10 @@ impl BlobStore for HotBlobCache {
         self.inner.reclaimer()
     }
 
+    fn opens_read_sessions(&self) -> bool {
+        self.inner.opens_read_sessions()
+    }
+
     fn conditional(&self) -> Option<&dyn ConditionalBlob> {
         self.inner.conditional()
     }

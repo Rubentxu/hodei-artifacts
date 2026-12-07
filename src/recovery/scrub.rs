@@ -368,13 +368,20 @@ impl Scrubber {
             // The check is made by streaming (HSP-413): one continuous read
             // session per blob, incremental hash, bounded memory -- the
             // blob is never collected whole to be judged. A store that
-            // cannot open a session is answered by its own verdict.
-            let check = match verify_the_stream(self.store.as_ref(), &blob.digest).await {
+            // cannot open a session is answered by its own verdict. The
+            // scrub judges every size blob (its own memory is bounded by
+            // the stream), so no ceiling of its own applies here.
+            let check = match verify_the_stream(self.store.as_ref(), &blob.digest, u64::MAX).await {
                 Ok(StreamVerdict::Sound) => Check::Sound,
                 Ok(StreamVerdict::Corrupt { found }) => Check::Corrupt {
                     found: found.to_string(),
                 },
                 Ok(StreamVerdict::Absent) => Check::Gone,
+                Ok(StreamVerdict::Above { max }) => {
+                    return Err(RecoveryError::Store(format!(
+                        "the blob grew past the ceiling of {max} bytes while it was judged"
+                    )));
+                }
                 Err(BlobError::Corrupted { found, .. }) => Check::Corrupt {
                     found: found.to_string(),
                 },

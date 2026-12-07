@@ -153,6 +153,10 @@ pub struct Migrator {
     deadline: Duration,
     permits: Arc<tokio::sync::Semaphore>,
     accounts: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    /// The joint budget's maintenance class, when the deployment shares it:
+    /// one turn and the streaming window of the transfer, so maintenance
+    /// moves inside its share and never displaces interactive traffic.
+    budget: Option<crate::upload_budget::UploadBudget>,
 }
 
 /// The place of one migration: one of the global places and the only one its
@@ -189,12 +193,22 @@ impl Migrator {
             deadline: DEFAULT_DEADLINE,
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
             accounts: Arc::default(),
+            budget: None,
         }
     }
 
     /// The same migrator with another timeout for each call to a store.
     pub fn with_io_timeout(mut self, io_timeout: Duration) -> Self {
         self.io_timeout = io_timeout;
+        self
+    }
+
+    /// The same migrator drawing the joint budget's MAINTENANCE class for
+    /// every transfer: one turn and the streaming window of the read. A
+    /// transfer the class cannot admit is `deferred`, to be asked for
+    /// again.
+    pub fn with_maintenance_budget(mut self, budget: crate::upload_budget::UploadBudget) -> Self {
+        self.budget = Some(budget);
         self
     }
 
@@ -255,6 +269,7 @@ impl Migrator {
             max_request_bytes: self.max_request_bytes,
             io_timeout: self.io_timeout,
             deadline: Instant::now() + self.deadline,
+            budget: self.budget.clone(),
         };
         Ok(run.go(&unique).await)
     }
@@ -301,6 +316,7 @@ struct Run {
     max_request_bytes: u64,
     io_timeout: Duration,
     deadline: Instant,
+    budget: Option<crate::upload_budget::UploadBudget>,
 }
 
 impl Run {
@@ -342,16 +358,70 @@ impl Run {
     }
 
     async fn one(&self, digest: &ContentDigest, copied: &mut u64) -> Moved {
-        // What the destination already verifies is not copied again.
-        match self.io(self.destination.verify(digest)).await {
-            Ok(()) => return Moved::AlreadyPresent,
-            Err(BlobError::NotFound) => {}
+        // The ceiling precedes EVERY verification: the size is metadata,
+        // and it bounds the rest. A destination copy above the ceiling is
+        // refused before a single byte of it is read or judged.
+        let destination_holds = match self.io(self.destination.length(digest)).await {
+            Ok(length) if length > self.max_blob_bytes => {
+                return Moved::TooLarge {
+                    max: self.max_blob_bytes,
+                };
+            }
+            Ok(_) => true,
+            Err(BlobError::NotFound) => false,
             Err(BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. }) => {
                 return Moved::DestinationDamaged;
             }
             Err(error) => {
-                tracing::error!(%error, "the destination could not be checked");
+                tracing::error!(%error, "the destination could not be measured");
                 return Moved::DestinationFailed;
+            }
+        };
+
+        // The maintenance class admits the transfer before any byte moves:
+        // one turn and the streaming window, inside the share, never
+        // displacing interactive traffic. What the class cannot admit is
+        // asked for again.
+        let _maintenance = match &self.budget {
+            Some(budget) => match budget
+                .acquire_maintenance(hodei_hub::blob::READ_CHUNK_BYTES)
+                .await
+            {
+                Ok(lease) => Some(lease),
+                Err(refusal) => {
+                    tracing::info!(%refusal, "the maintenance class did not admit the transfer");
+                    return Moved::Deferred;
+                }
+            },
+            None => None,
+        };
+
+        // What the destination already verifies is not copied again. The
+        // verdict is made by the common bounded session -- never by a
+        // whole-object read --, under the ceiling above.
+        if destination_holds {
+            match self
+                .io(transfer::verify_the_stream(
+                    self.destination.as_ref(),
+                    digest,
+                    self.max_blob_bytes,
+                ))
+                .await
+            {
+                Ok(transfer::StreamVerdict::Sound) => return Moved::AlreadyPresent,
+                Ok(transfer::StreamVerdict::Corrupt { .. }) => return Moved::DestinationDamaged,
+                Ok(transfer::StreamVerdict::Above { max }) => {
+                    return Moved::TooLarge { max };
+                }
+                Ok(transfer::StreamVerdict::Absent) => {}
+                Err(BlobError::NotFound) => {}
+                Err(BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. }) => {
+                    return Moved::DestinationDamaged;
+                }
+                Err(error) => {
+                    tracing::error!(%error, "the destination could not be checked");
+                    return Moved::DestinationFailed;
+                }
             }
         }
 
@@ -382,29 +452,40 @@ impl Run {
         // every failure before the commit aborts the staging -- no partial
         // reference ever remains.
         //
-        // The fallback belongs to the open: whatever the reason the origin
-        // does not hand over a session -- it does not stream, the call was
-        // cut short, the copy is already gone --, its own verified read
-        // takes over, exactly as before, and that verdict is the one the
-        // materialized transfer would have given. While nothing has been
-        // written anywhere.
+        // The fallback belongs to the open, and only to the open of a
+        // store that DECLARES no sessions: its own verified read takes
+        // over, exactly as before. A store that declares its sessions and
+        // fails the open anyway is having a transient break: the break is
+        // the typed answer, and nothing degrades to a materialized read.
         let opened = self
-            .io(self.source.open_read(
-                digest,
-                ReadRequest {
-                    range: None,
-                    expected_length: Some(length),
-                },
-            ))
+            .io(async {
+                Ok(transfer::open_the_read(
+                    self.source.as_ref(),
+                    digest,
+                    ReadRequest {
+                        range: None,
+                        expected_length: Some(length),
+                    },
+                )
+                .await)
+            })
             .await;
         let mut session = match opened {
-            Ok(session) => session,
-            Err(error) => {
+            Ok(transfer::TheOpen::Streamed(session)) => session,
+            Ok(transfer::TheOpen::ItsOwnRead) => {
+                return self.one_materialized(digest, copied).await;
+            }
+            Ok(transfer::TheOpen::Absent) => return Moved::SourceAbsent,
+            Ok(transfer::TheOpen::Transient(error)) => {
                 tracing::debug!(
                     %error,
-                    "the origin does not open a read session: its verified read takes over"
+                    "the open of the origin broke: the break is the answer"
                 );
-                return self.one_materialized(digest, copied).await;
+                return Moved::SourceFailed;
+            }
+            Err(error) => {
+                tracing::error!(%error, "the open of the origin was cut short");
+                return Moved::SourceFailed;
             }
         };
 

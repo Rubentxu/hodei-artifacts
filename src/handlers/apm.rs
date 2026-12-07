@@ -2286,6 +2286,10 @@ mod rev03 {
             self.inner.open_read(digest, request).await
         }
 
+        fn opens_read_sessions(&self) -> bool {
+            self.inner.opens_read_sessions()
+        }
+
         async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
             self.inner.verify(digest).await
         }

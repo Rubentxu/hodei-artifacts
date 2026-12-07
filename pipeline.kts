@@ -234,6 +234,16 @@ pipeline {
                                     // pequenos en proceso y el journal en memoria; sin
                                     // contenedores.
                                     "--test hsp425_journal_identity",
+                                    // El mantenimiento con limites reales y una
+                                    // transferencia comun: una apertura rota como se
+                                    // rompe una red nunca degrada a lectura
+                                    // materializada (el get completo prohibido es un
+                                    // numero), el techo va antes que la verificacion
+                                    // del destino y vive durante la lectura, la
+                                    // restauracion sin re-ruta y los turnos de la
+                                    // clase de mantenimiento compartidos. En proceso,
+                                    // sin contenedores.
+                                    "--test hsp429_maintenance_limits",
                                     // HSP-417: el manifiesto autenticado de integridad por
                                     // fragmentos para Range (LST-14), en proceso sobre el doble
                                     // contable de la fuente; la amplificacion acotada de un Range

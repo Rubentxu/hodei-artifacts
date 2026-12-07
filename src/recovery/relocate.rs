@@ -269,6 +269,9 @@ pub struct Relocator {
     lease: Duration,
     permits: Arc<tokio::sync::Semaphore>,
     accounts: Arc<Mutex<HashSet<String>>>,
+    /// The joint budget's maintenance class, when the deployment shares it:
+    /// one turn and the streaming window per digest, inside the share.
+    budget: Option<crate::upload_budget::UploadBudget>,
 }
 
 impl Relocator {
@@ -292,12 +295,21 @@ impl Relocator {
             lease: DEFAULT_LEASE,
             permits: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT)),
             accounts: Arc::default(),
+            budget: None,
         }
     }
 
     /// Another timeout for each call.
     pub fn with_io_timeout(mut self, io_timeout: Duration) -> Self {
         self.io_timeout = io_timeout;
+        self
+    }
+
+    /// The same relocator drawing the joint budget's MAINTENANCE class for
+    /// every digest: one turn and the streaming window of the transfer. A
+    /// digest the class cannot admit is `deferred`, to be asked for again.
+    pub fn with_maintenance_budget(mut self, budget: crate::upload_budget::UploadBudget) -> Self {
+        self.budget = Some(budget);
         self
     }
 
@@ -445,6 +457,17 @@ impl Relocator {
                 return Relocated::JournalFailed;
             }
         };
+        // The maintenance class admits the digest before anything is
+        // verified or moved; what it cannot admit is asked for again.
+        let _maintenance = match self.the_maintenance_turn(deadline).await {
+            Ok(lease) => lease,
+            Err(outcome) => {
+                let _ = self
+                    .catalog(deadline, self.journal.release_location(&lease))
+                    .await;
+                return outcome;
+            }
+        };
         let result = self
             .guarded(operation, digest, account, &owner, &mut lease, deadline)
             .await;
@@ -453,6 +476,34 @@ impl Relocator {
             .catalog(deadline, self.journal.release_location(&lease))
             .await;
         result
+    }
+
+    /// The maintenance class's turn for one digest, when the deployment
+    /// shares the budget: one turn and the streaming window, inside the
+    /// share, never displacing interactive traffic. A digest the class
+    /// cannot admit is deferred, to be asked for again.
+    async fn the_maintenance_turn(
+        &self,
+        deadline: Instant,
+    ) -> Result<Option<crate::upload_budget::BudgetLease>, Relocated> {
+        let Some(budget) = &self.budget else {
+            return Ok(None);
+        };
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let wait = self.io_timeout.min(remaining);
+        let attempt = tokio::time::timeout(
+            wait,
+            budget.acquire_maintenance(hodei_hub::blob::READ_CHUNK_BYTES),
+        )
+        .await;
+        match attempt {
+            Ok(Ok(lease)) => Ok(Some(lease)),
+            Ok(Err(refusal)) => {
+                tracing::info!(%refusal, "the maintenance class did not admit the digest");
+                Err(Relocated::Deferred)
+            }
+            Err(_) => Err(Relocated::Deferred),
+        }
     }
 
     async fn guarded(
@@ -489,9 +540,11 @@ impl Relocator {
     /// the object in the process (HSP-418): the size is measured first (the
     /// one call that bounds the rest), and the verdict comes from ONE
     /// continuous read session hashed incrementally -- the bounded transfer of
-    /// HSP-413, consumed here, never rewritten. The whole object never passes
-    /// through the process. `Err` is the outcome that says why the copy
-    /// cannot be trusted.
+    /// HSP-413, consumed here, never rewritten. The ceiling applies to the
+    /// metadata AND during the read, so a store that lies about its length is
+    /// stopped by the same limit. The whole object never passes through the
+    /// process. `Err` is the outcome that says why the copy cannot be
+    /// trusted.
     async fn verified(
         &self,
         store: &Arc<dyn BlobStore>,
@@ -522,13 +575,14 @@ impl Relocator {
         let bounded = self
             .blob(
                 deadline,
-                transfer::verify_the_stream(store.as_ref(), digest),
+                transfer::verify_the_stream(store.as_ref(), digest, self.max_blob_bytes),
             )
             .await;
         match bounded {
             Ok(transfer::StreamVerdict::Sound) => Ok(()),
             Ok(transfer::StreamVerdict::Corrupt { .. }) => Err(corrupt),
             Ok(transfer::StreamVerdict::Absent) => Err(absent),
+            Ok(transfer::StreamVerdict::Above { max }) => Err(Relocated::TooLarge { max }),
             Err(error) => {
                 tracing::error!(%error, "a store could not be verified");
                 Err(failed)
@@ -555,15 +609,14 @@ impl Relocator {
     /// Puts verified bytes back in the origin, read from `source` THROUGH THE
     /// BOUNDED TRANSFER (HSP-413): one continuous read session pumped into a
     /// write session of the origin, hashed as they pass, published only by a
-    /// commit whose expectation matches. A source that cannot open a session
+    /// commit whose expectation matches. A source that DECLARES no sessions
     /// takes the materialized transfer (its own verified read takes over,
-    /// exactly as a migration does) -- the fallback belongs to the open, and
-    /// ONLY to the open: a pump that fails MID-transfer is the verdict, never
-    /// a re-route (the doctrine of HSP-413; HSP-418's goldfish round struck
-    /// the post-pump materialization, which also re-collected whole the
-    /// object a `TooLarge` ceiling had just refused). Failure is logged, not
-    /// hidden: the journal still reads from the destination, so no read is
-    /// lost.
+    /// exactly as a migration does) -- the fallback belongs to the open of
+    /// that one kind of store, and ONLY there: a store that declares its
+    /// sessions and fails the open anyway is having a transient break, and a
+    /// pump that fails MID-transfer is the verdict, never a re-route (the
+    /// doctrine of HSP-413). Failure is logged, not hidden: the journal still
+    /// reads from the destination, so no read is lost.
     async fn restore_origin(&self, digest: &ContentDigest, deadline: Instant) -> bool {
         // The ceiling applies before anything is opened: a blob above it is
         // not a restore, it is a lie the size already caught.
@@ -579,27 +632,47 @@ impl Relocator {
             }
         };
         let opened = self
-            .blob(
-                deadline,
-                self.destination.open_read(
+            .blob(deadline, async {
+                Ok(transfer::open_the_read(
+                    self.destination.as_ref(),
                     digest,
                     ReadRequest {
                         range: None,
                         expected_length: Some(length),
                     },
-                ),
-            )
+                )
+                .await)
+            })
             .await;
-        // The session open is the one place a fallback may happen. Once the
-        // session lives, its verdict is final: a mid-transfer failure aborts
-        // with the origin untouched, and nothing re-reads the destination
-        // whole behind the pump's back.
-        if let Ok(mut session) = opened {
-            let restored = self
-                .restore_origin_pumped(digest, &mut *session, deadline)
-                .await;
-            let _ = session.close().await;
-            return restored;
+        // The session open is the one place a fallback may happen, and only
+        // for a store that declares no sessions. Once the session lives, its
+        // verdict is final: a mid-transfer failure aborts with the origin
+        // untouched, and nothing re-reads the destination whole behind the
+        // pump's back.
+        match opened {
+            Ok(transfer::TheOpen::Streamed(mut session)) => {
+                let restored = self
+                    .restore_origin_pumped(digest, &mut *session, deadline)
+                    .await;
+                let _ = session.close().await;
+                return restored;
+            }
+            Ok(transfer::TheOpen::Transient(error)) => {
+                tracing::debug!(
+                    %digest, %error,
+                    "the open of the restore broke: the break is the answer"
+                );
+                return false;
+            }
+            Ok(transfer::TheOpen::Absent) => {
+                tracing::error!(%digest, "the copy to restore is not there");
+                return false;
+            }
+            Ok(transfer::TheOpen::ItsOwnRead) => {}
+            Err(error) => {
+                tracing::error!(%error, "the open of the restore was cut short");
+                return false;
+            }
         }
         let bytes = match self.blob(deadline, self.destination.get(digest)).await {
             Ok(bytes) => bytes,
@@ -665,16 +738,17 @@ impl Relocator {
             }
             Err(failure) => {
                 let _ = write.abort().await;
-                let reason = match failure {
-                    transfer::PumpFailure::TooLarge { max } => format!("above the ceiling {max}"),
-                    transfer::PumpFailure::Mismatch => {
+                let reason = match failure.the_family() {
+                    transfer::FailureFamily::TooLarge => match failure {
+                        transfer::PumpFailure::TooLarge { max } => {
+                            format!("above the ceiling {max}")
+                        }
+                        _ => "above the ceiling".to_string(),
+                    },
+                    transfer::FailureFamily::Verification => {
                         "the bytes do not hash to the digest".to_string()
                     }
-                    transfer::PumpFailure::SourceTimedOut
-                    | transfer::PumpFailure::DestinationTimedOut => "a call timed out".to_string(),
-                    transfer::PumpFailure::Source(_) | transfer::PumpFailure::Destination(_) => {
-                        "a store failed".to_string()
-                    }
+                    transfer::FailureFamily::Transient => "a store did not answer".to_string(),
                 };
                 tracing::error!(%digest, reason, "the restore could not pump the bytes");
                 false

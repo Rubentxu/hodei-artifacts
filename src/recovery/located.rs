@@ -457,6 +457,10 @@ impl BlobStore for LocatedStore {
         first_that_answers!(self, digest, |store| store.verify(digest))
     }
 
+    fn opens_read_sessions(&self) -> bool {
+        self.origin.opens_read_sessions() || self.destination.opens_read_sessions()
+    }
+
     fn reclaimer(&self) -> Option<&dyn BlobReclaim> {
         self.origin.reclaimer()
     }
@@ -602,6 +606,10 @@ mod tests {
 
         async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
             self.inner.verify(digest).await
+        }
+
+        fn opens_read_sessions(&self) -> bool {
+            self.inner.opens_read_sessions()
         }
 
         async fn open_read(

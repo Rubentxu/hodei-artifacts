@@ -111,6 +111,10 @@ pub enum RepairError {
     /// The store failed, or the repaired blob did not verify afterwards.
     #[error("the content store failed during the repair")]
     StoreFailed,
+    /// The joint budget's maintenance class did not admit the repair: it is
+    /// not refused for good, it is asked for again.
+    #[error("the maintenance budget did not admit the repair; ask again")]
+    Deferred,
 }
 
 /// The repair of one blob.
@@ -128,6 +132,9 @@ struct Inner {
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Bounds the repairs in flight (and so the bytes held in memory).
     permits: tokio::sync::Semaphore,
+    /// The joint budget's maintenance class, when the deployment shares it:
+    /// one turn and the streaming window per repair, inside the share.
+    budget: Option<crate::upload_budget::UploadBudget>,
 }
 
 /// Removes the per-digest lock entry when nobody else is waiting on it.
@@ -159,6 +166,7 @@ impl Repairer {
                 io_timeout: DEFAULT_IO_TIMEOUT,
                 locks: Mutex::new(HashMap::new()),
                 permits: tokio::sync::Semaphore::new(MAX_CONCURRENT),
+                budget: None,
             }),
         }
     }
@@ -175,6 +183,26 @@ impl Repairer {
                 io_timeout,
                 locks: Mutex::new(HashMap::new()),
                 permits: tokio::sync::Semaphore::new(MAX_CONCURRENT),
+                budget: old.budget.clone(),
+            }),
+        }
+    }
+
+    /// The same repairer drawing the joint budget's MAINTENANCE class for
+    /// every repair: one turn and the streaming window of the transfer. A
+    /// repair the class cannot admit answers `Deferred`, to be asked for
+    /// again.
+    pub fn with_maintenance_budget(self, budget: crate::upload_budget::UploadBudget) -> Self {
+        let old = &self.inner;
+        Self {
+            inner: Arc::new(Inner {
+                store: old.store.clone(),
+                source: old.source.clone(),
+                max_bytes: old.max_bytes,
+                io_timeout: old.io_timeout,
+                locks: Mutex::new(HashMap::new()),
+                permits: tokio::sync::Semaphore::new(MAX_CONCURRENT),
+                budget: Some(budget),
             }),
         }
     }
@@ -240,6 +268,24 @@ impl Inner {
             }
         };
 
+        // The maintenance class admits the repair before anything is judged
+        // or moved: one turn and the streaming window, inside the share,
+        // never displacing interactive traffic. What the class cannot admit
+        // is asked for again, not refused for good.
+        let _maintenance = match &self.budget {
+            Some(budget) => match budget
+                .acquire_maintenance(hodei_hub::blob::READ_CHUNK_BYTES)
+                .await
+            {
+                Ok(lease) => Some(lease),
+                Err(refusal) => {
+                    tracing::info!(%refusal, "the maintenance class did not admit the repair");
+                    return Err(RepairError::Deferred);
+                }
+            },
+            None => None,
+        };
+
         // The version that is observed is pinned *before* it is judged, so the
         // version judged damaged is the only one that can be moved away.
         let marker = match self.store.conditional() {
@@ -257,18 +303,26 @@ impl Inner {
 
         // The verdict is made by streaming (HSP-413): one continuous read
         // session over the store's own blob, incremental hash, bounded
-        // memory -- the blob is never collected whole to be judged. The
-        // verdicts keep their names: corrupt, absent, or sound.
+        // memory -- the blob is never collected whole to be judged, and the
+        // ceiling applies DURING the read. The verdicts keep their names:
+        // corrupt, absent, or sound.
         let was = if !present {
             Was::Absent
         } else {
             match self
-                .io(transfer::verify_the_stream(self.store.as_ref(), digest))
+                .io(transfer::verify_the_stream(
+                    self.store.as_ref(),
+                    digest,
+                    self.max_bytes,
+                ))
                 .await?
             {
                 Ok(StreamVerdict::Sound) => return Ok(RepairOutcome::AlreadySound),
                 Ok(StreamVerdict::Corrupt { .. }) => Was::Corrupt,
                 Ok(StreamVerdict::Absent) => Was::Absent,
+                Ok(StreamVerdict::Above { max }) => {
+                    return Err(RepairError::TooLarge { max });
+                }
                 Err(BlobError::NotFound) => Was::Absent,
                 Err(BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. }) => Was::Corrupt,
                 Err(error) => {
@@ -299,25 +353,34 @@ impl Inner {
         // what matches the digest; a failure before it leaves the staging
         // aborted and the store exactly as it was.
         //
-        // A source that cannot open a read session is answered by the
-        // source itself: its own verified read takes over, exactly as
-        // before. The fallback belongs to the open, while nothing has
-        // been written.
+        // The fallback belongs to the open, and only to the open of a
+        // source that DECLARES no sessions: its own verified read takes
+        // over, exactly as before. A source that declares its sessions and
+        // fails the open anyway is having a transient break: the break is
+        // the typed answer, and nothing degrades to a materialized read.
         match self
-            .io(self.source.open_read(digest, ReadRequest::default()))
+            .io(transfer::open_the_read(
+                self.source.as_ref(),
+                digest,
+                ReadRequest::default(),
+            ))
             .await?
         {
-            Ok(session) => {
+            transfer::TheOpen::Streamed(session) => {
                 self.repair_via_bounded_stream(digest, was, marker, session, started)
                     .await
             }
-            Err(error) => {
-                tracing::debug!(
-                    %error,
-                    "the repair source does not stream: its verified read takes over"
-                );
+            transfer::TheOpen::ItsOwnRead => {
                 self.repair_via_the_materialized_read(digest, was, marker, started)
                     .await
+            }
+            transfer::TheOpen::Absent => Err(RepairError::SourceUnavailable),
+            transfer::TheOpen::Transient(error) => {
+                tracing::debug!(
+                    %error,
+                    "the open of the repair source broke: the break is the answer"
+                );
+                Err(RepairError::SourceFailed)
             }
         }
     }
