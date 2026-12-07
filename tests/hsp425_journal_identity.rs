@@ -490,6 +490,7 @@ fn the_identity(bucket: &str, endpoint: &str) -> String {
         part_size: None,
         max_inflight_parts: None,
         small_object_threshold: None,
+        backend_version: None,
     })
     .the_stable_identity()
 }

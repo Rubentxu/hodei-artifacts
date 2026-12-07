@@ -435,8 +435,21 @@ impl BlobStore for LocatedStore {
     }
 
     /// The native read session, resolved like every other read: the journal
-    /// is consulted **once**, at open, and the first store that opens the
-    /// session is the only source it has (HSP-401, AC3).
+    /// is consulted **once**, at open, and the first store whose content
+    /// VERIFIES is the only source the session has.
+    ///
+    /// "Whose content verifies" is the promise every serving read carries (a
+    /// fallback can never serve other bytes): a native session is a source of
+    /// BYTES, and a store can open one over content it does not hold well --
+    /// the verdicts an open takes (existence, length, bounds) hash nothing.
+    /// So when there is more than one candidate (a placed digest), the FIRST
+    /// candidate proves itself with the store's own streaming `verify` -- no
+    /// whole object is ever collected here -- and it opens the session only
+    /// when its bytes hash to the digest. A candidate that stopped holding
+    /// verified bytes pushes the open to the next store, exactly the fallback
+    /// the whole-object reads already have; that next store does not prove
+    /// itself twice, because the read's own verdict stays the last judge of
+    /// whatever it serves.
     ///
     /// The fallback happens only here, while nothing has been emitted: an
     /// open that failed is an open that emitted nothing. Once the session
@@ -450,7 +463,33 @@ impl BlobStore for LocatedStore {
         digest: &ContentDigest,
         request: ReadRequest,
     ) -> Result<Box<dyn BlobReadSession>, BlobError> {
-        first_that_answers!(self, digest, |store| store.open_read(digest, request))
+        let stores = self.order(digest).await;
+        let mut first_error = None;
+        // A digest without a placement has ONE candidate: the read's own
+        // verdict is its proof, and no store is ever read twice for it.
+        let needs_proof = stores.len() > 1;
+        for (index, store) in stores.iter().enumerate() {
+            if needs_proof && index == 0 {
+                match store.verify(digest).await {
+                    Ok(()) => {}
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                }
+            }
+            match store.open_read(digest, request).await {
+                Ok(session) => return Ok(session),
+                Err(error) => {
+                    let again = may_fall_back(&error);
+                    first_error.get_or_insert(error);
+                    if !again {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(first_error.unwrap_or(BlobError::NotFound))
     }
 
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
@@ -681,7 +720,7 @@ mod tests {
         drained
     }
 
-    /// HSP-401, AC3: the session is resolved once, at open, and one source
+    /// The session is resolved once, at open, and one source
     /// serves it whole. The journal is not asked per frame, and the origin
     /// --which does not hold the content at all-- is never consulted: if
     /// the reads had followed the journal per frame or mixed sources, the
@@ -712,7 +751,7 @@ mod tests {
         );
     }
 
-    /// HSP-401, AC3: the fallback belongs to the open, while nothing has
+    /// The fallback belongs to the open, while nothing has
     /// been emitted, and it is only the fallback the journal authorizes:
     /// the row says `switched`, the destination holds nothing, the origin
     /// holds the content -- the open falls back to the origin and the
@@ -739,7 +778,7 @@ mod tests {
         assert_eq!(journal.the_asked(), 1, "una apertura, una consulta");
     }
 
-    /// HSP-401, AC3: once the session lives, its source is fixed. The
+    /// Once the session lives, its source is fixed. The
     /// destination's transfer dies **mid-stream**: the session aborts with
     /// the source's own error, and it never continues from the origin nor
     /// concatenates the two -- even though the origin holds the very same
@@ -776,7 +815,7 @@ mod tests {
         );
     }
 
-    /// HSP-401: the range of a session is the store's own range verdict,
+    /// The range of a session is the store's own range verdict,
     /// delivered through the pinned source.
     #[tokio::test]
     async fn a_read_session_by_interval_serves_exactly_the_interval() {
