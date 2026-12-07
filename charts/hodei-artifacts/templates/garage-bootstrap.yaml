@@ -58,7 +58,9 @@ data:
     connected() { printf '%s' "$1" | grep -o '"isUp":true' | grep -c . || true; }
     i=0
     while :; do
-      status=$(api GET /v2/GetClusterStatus)
+      # A transport failure (the API still not listening) is a wait
+      # iteration, never an abort: curl then reports code 000.
+      status=$(api GET /v2/GetClusterStatus) || true
       if [ "$(code)" = 200 ] && [ "$(connected "$status")" -ge "$EXPECTED_MEMBERS" ]; then
         break
       fi
@@ -123,7 +125,7 @@ data:
         # a bounded number of times.
         attempt=$((attempt + 1))
         [ "$attempt" -le 5 ] || { echo "UpdateClusterLayout/ApplyClusterLayout failed after $attempt attempts" >&2; exit 1; }
-        status=$(api GET /v2/GetClusterStatus)
+        status=$(api GET /v2/GetClusterStatus) || true
         [ "$(code)" = 200 ] || { echo "GetClusterStatus failed during retry: $(code)" >&2; exit 1; }
         version=$(printf '%s' "$status" | sed -n 's/.*"layoutVersion":\([0-9]*\).*/\1/p')
         staged=$(staged_of "$status")
