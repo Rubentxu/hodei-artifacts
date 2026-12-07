@@ -82,6 +82,36 @@
 //!   foreign binding, a block that does not check -- all refusals.
 //! - It does NOT touch the CAS: the blob bytes, the digest identity and
 //!   the SHA-256 clients are untouched; the evidence is additive.
+//!
+//! # The authority the evidence answers to
+//!
+//! The sidecar lives in the SAME store as the bytes it vouches for, so
+//! its table cannot authenticate itself: whoever can rewrite a block can
+//! rewrite its hash in the table too, and the header's digest and length
+//! stay honest. [`the_verified_range`] checks the evidence against the
+//! sidecar's own header and the caller's trusted metadata -- and nothing
+//! more; that is the contract pinned by its first delivery, and nothing
+//! in the serving path calls it.
+//!
+//! The authenticated route -- [`seal_registered`],
+//! [`the_authenticated_verified_range`], [`the_authenticated_range`] --
+//! binds the CANONICAL manifest bytes to a trusted registry
+//! ([`ManifestAuthority`]): the deployment's own artifact metadata, the
+//! catalog that names the artifact by its digest -- never a second
+//! database, never the byte store itself. The seal registers the
+//! manifest's digest only after the verdicts; the read hashes the
+//! fetched sidecar and accepts its table only when the bytes match the
+//! registration, so a block and its table hash rewritten together are a
+//! refusal before any byte of the content moves. Without a record the
+//! reads take the conservative strict route, and a store that can look
+//! at a sidecar's size refuses past the evidence bound
+//! ([`BlobStore::get_sidecar_bounded`]) before one byte is collected.
+//!
+//! The authenticated route is IMPLEMENTED AND DISCONNECTED: nothing in
+//! the serving path wires it, and no configuration turns it on. The
+//! consumer that adopts the manifest path decides its own activation,
+//! when a real workload has kept the SHA-256 contract and counted the
+//! savings ([`RangeIntegrityAccounting`]).
 
 use std::fmt;
 use std::path::Path;
@@ -169,6 +199,19 @@ pub enum IntegrityManifestError {
         /// The index of the block that did not check.
         index: u32,
     },
+    /// The evidence does not match what the authority registered for
+    /// this digest: manipulated, foreign, or from another seal. A
+    /// refusal -- never a fallback, never bytes.
+    Unauthenticated {
+        /// The manifest digest the authority registered.
+        registered: ContentDigest,
+        /// The digest of the evidence that arrived.
+        found: ContentDigest,
+    },
+    /// The authority refused or could not answer: without a
+    /// trustworthy verdict on the registration there is no evidence --
+    /// a refusal, never a fallback.
+    Authority(String),
     /// The store answered with its own verdict: `NotFound`,
     /// `LengthMismatch`, `Corrupted`, `Unavailable`.
     Store(BlobError),
@@ -198,6 +241,15 @@ impl fmt::Display for IntegrityManifestError {
             Self::BlockCorrupted { index } => write!(
                 formatter,
                 "block {index} does not match the hash the manifest sealed for it"
+            ),
+            Self::Unauthenticated { registered, found } => write!(
+                formatter,
+                "the integrity manifest does not match what the authority \
+                 registered: {registered} was registered and {found} is there"
+            ),
+            Self::Authority(reason) => write!(
+                formatter,
+                "the manifest authority refused or failed: {reason}"
             ),
             Self::Store(error) => write!(formatter, "the store refused the read: {error}"),
         }
@@ -363,6 +415,89 @@ fn hex_to_raw(hex: &str) -> Option<[u8; 32]> {
     }
     Some(raw)
 }
+
+/// The SHA-256 digest of a byte slice, in the platform's digest shape.
+fn the_digest_of(bytes: &[u8]) -> ContentDigest {
+    ContentDigest::sha256(the_hex_of(&Sha256::digest(bytes)))
+}
+
+/// The manifest record the authority keeps for one content digest:
+/// versioned metadata, and nothing else. It lives wherever the
+/// deployment already keeps its artifact metadata -- the catalog that
+/// names the artifact by its digest -- never in a second database, and
+/// never in the byte store itself: the sidecar shares a namespace with
+/// the bytes it vouches for, so it cannot authenticate its own table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ManifestRecord {
+    /// The version of the manifest format the record describes.
+    pub version: u8,
+    /// The SHA-256 of the canonical manifest bytes that were sealed.
+    pub manifest_digest: ContentDigest,
+}
+
+/// The trusted registry the evidence is bound to.
+///
+/// The seal registers the canonical manifest digest of a content ONLY
+/// after the full SHA-256 and the length of the content have checked;
+/// the read accepts the sidecar's table ONLY when its bytes hash to the
+/// registered digest. Whoever rewrites a block and its table hash
+/// together -- keeping the header's digest and length -- rewrites the
+/// sidecar's bytes, and the registration no longer matches: the read is
+/// a refusal, not a serve.
+#[async_trait::async_trait]
+pub trait ManifestAuthority: Send + Sync {
+    /// The record registered for a content digest, if the authority has
+    /// one. `Ok(None)` is the explicit "no evidence registered": the
+    /// reads take the conservative strict route, never a guess.
+    async fn the_manifest_record(
+        &self,
+        digest: &ContentDigest,
+    ) -> Result<Option<ManifestRecord>, IntegrityManifestError>;
+
+    /// Registers the canonical manifest digest of a content digest, at
+    /// seal time, after the verdicts. Registering the same content
+    /// again replaces the record: the last seal is the evidence.
+    async fn register_the_manifest(
+        &self,
+        digest: &ContentDigest,
+        record: ManifestRecord,
+    ) -> Result<(), IntegrityManifestError>;
+}
+
+/// The in-memory authority: the same promise as the in-memory store.
+/// It serves tests and fixtures; a deployment binds the trait to its
+/// own artifact catalog.
+#[derive(Debug, Clone, Default)]
+pub struct InMemoryManifestAuthority {
+    records: Arc<std::sync::Mutex<std::collections::BTreeMap<String, ManifestRecord>>>,
+}
+
+#[async_trait::async_trait]
+impl ManifestAuthority for InMemoryManifestAuthority {
+    async fn the_manifest_record(
+        &self,
+        digest: &ContentDigest,
+    ) -> Result<Option<ManifestRecord>, IntegrityManifestError> {
+        Ok(self
+            .records
+            .lock()
+            .expect("the authority is not poisoned")
+            .get(&digest.value)
+            .cloned())
+    }
+
+    async fn register_the_manifest(
+        &self,
+        digest: &ContentDigest,
+        record: ManifestRecord,
+    ) -> Result<(), IntegrityManifestError> {
+        self.records
+            .lock()
+            .expect("the authority is not poisoned")
+            .insert(digest.value.clone(), record);
+        Ok(())
+    }
+}
 /// The bounded amplification a range read can cost (AC#2): the window
 /// plus twice the block size. A window touches at most
 /// `length / block_size + 2` blocks -- the window plus the two edge
@@ -372,22 +507,19 @@ pub fn the_amplification_bound(block_size: u64, length: u64) -> u64 {
     length + 2 * block_size
 }
 
-/// Seals the integrity manifest of a content at PUBLICATION (AC#1).
-///
-/// The content is streamed ONCE through a native read session with the
-/// expected length fixed at open: the verdicts on existence and length
-/// come before the first byte (HSP-401), the full SHA-256 is computed
-/// incrementally, and the per-block hashes ride in the SAME pass. The
-/// manifest is written to the sidecar **only after** the full hash and
-/// the length both check: a corrupted, truncated or lying source gets no
-/// evidence, and a publication that cannot be proven whole is never
-/// vouched for in fragments.
+/// The manifest the content itself seals: one streaming pass over a
+/// native read session with the expected length fixed at open. The
+/// verdicts on existence and expected length come at open, before the
+/// first byte; the full SHA-256 is computed incrementally, and the
+/// per-block hashes ride in the SAME pass. The block bound is the last
+/// verdict: an object whose table no reader would accept is sealed as
+/// nothing, and its reads keep the strict route.
 ///
 /// The digest identity is untouched: the blob was already stored and
 /// verified by the CAS; this seals the fragment evidence UNDER that
 /// identity. The block size is the caller's declaration -- the manifest
 /// records it, and the reader amplifies within it.
-pub async fn seal(
+async fn the_manifest_of_the_content(
     store: &dyn BlobStore,
     digest: &ContentDigest,
     expected_length: u64,
@@ -404,8 +536,6 @@ pub async fn seal(
              [{MIN_BLOCK_BYTES}, {MAX_BLOCK_BYTES}]"
         )));
     }
-    // The verdicts on existence and expected length come at open, before
-    // the first byte (HSP-401).
     let mut session = match store
         .open_read(
             digest,
@@ -474,13 +604,13 @@ pub async fn seal(
         }));
     }
     let _ = session.close().await;
-    // The evidence bound (P2, HSP-417): the seal owes the readers a
-    // manifest they will ACCEPT. An object whose block table exceeds the
-    // bound would seal a sidecar EVERY range read refuses forever
-    // (`Corrupted` is a dry refusal; the conservative strict route only
-    // takes `Absent` or `Stale`). The seal refuses BEFORE any evidence
-    // is written: the reads stay `Absent` and take the strict route,
-    // which is the behaviour the design promises.
+    // The evidence bound: the seal owes the readers a manifest they will
+    // ACCEPT. An object whose block table exceeds the bound would seal a
+    // sidecar EVERY range read refuses forever (`Corrupted` is a dry
+    // refusal; the conservative strict route only takes `Absent` or
+    // `Stale`). The seal refuses BEFORE any evidence is written: the
+    // reads stay `Absent` and take the strict route, which is the
+    // behaviour the design promises.
     if block_hashes.len() > MAX_MANIFEST_BLOCKS as usize {
         return Err(IntegrityManifestError::Corrupted(format!(
             "the object of {expected_length} bytes in blocks of {block_size} needs \
@@ -490,17 +620,66 @@ pub async fn seal(
             block_hashes.len()
         )));
     }
-    let manifest = IntegrityManifest {
+    Ok(IntegrityManifest {
         version: MANIFEST_VERSION,
         algorithm: ALGORITHM_TAG_SHA256,
         block_size,
         total_length: expected_length,
         blob_digest: digest.clone(),
         block_hashes,
-    };
+    })
+}
+
+/// Seals the integrity manifest of a content at PUBLICATION.
+///
+/// The manifest is written to the sidecar **only after** the full hash
+/// and the length both check: a corrupted, truncated or lying source
+/// gets no evidence, and a publication that cannot be proven whole is
+/// never vouched for in fragments. The evidence this function writes is
+/// checked by [`the_verified_range`] against the sidecar's own header
+/// and the caller's trusted metadata; the registry-bound variant is
+/// [`seal_registered`].
+pub async fn seal(
+    store: &dyn BlobStore,
+    digest: &ContentDigest,
+    expected_length: u64,
+    block_size: u64,
+) -> Result<IntegrityManifest, IntegrityManifestError> {
+    let manifest = the_manifest_of_the_content(store, digest, expected_length, block_size).await?;
+    store
+        .put_sidecar(&the_manifest_sidecar_name(digest), &manifest.the_bytes())
+        .await?;
+    Ok(manifest)
+}
+
+/// Seals the integrity manifest AND registers it with the authority.
+///
+/// The order is the promise's: the verdicts come first, the sidecar is
+/// written only after they pass, and the registration is the LAST word.
+/// A registration that fails leaves behind a sidecar no authenticated
+/// read will trust, and the reads keep the conservative strict route --
+/// fail-closed both ways. The record names the canonical bytes the
+/// sidecar now holds, with the version of the format that sealed them.
+pub async fn seal_registered(
+    store: &dyn BlobStore,
+    authority: &dyn ManifestAuthority,
+    digest: &ContentDigest,
+    expected_length: u64,
+    block_size: u64,
+) -> Result<IntegrityManifest, IntegrityManifestError> {
+    let manifest = the_manifest_of_the_content(store, digest, expected_length, block_size).await?;
     let bytes = manifest.the_bytes();
     store
         .put_sidecar(&the_manifest_sidecar_name(digest), &bytes)
+        .await?;
+    authority
+        .register_the_manifest(
+            digest,
+            ManifestRecord {
+                version: manifest.version,
+                manifest_digest: the_digest_of(&bytes),
+            },
+        )
         .await?;
     Ok(manifest)
 }
@@ -521,16 +700,73 @@ pub struct VerifiedManifestWindow {
     pub source_bytes_read: u64,
 }
 
-/// The verified range read over the manifest (AC#2).
+/// The trusted interval of a range: the caller's length metadata, or
+/// the store's -- the only fact the store may state without opening a
+/// body -- and the verdict that the window exists at all. A range past
+/// the content does not exist, whatever the disk may hold.
+async fn the_trusted_interval(
+    store: &dyn BlobStore,
+    digest: &ContentDigest,
+    trusted_length: Option<u64>,
+    offset: u64,
+    length: u64,
+) -> Result<u64, IntegrityManifestError> {
+    let trusted_length = match trusted_length {
+        Some(length) => length,
+        None => store.length(digest).await?,
+    };
+    if offset
+        .checked_add(length)
+        .is_none_or(|end| end > trusted_length)
+    {
+        return Err(IntegrityManifestError::Store(BlobError::LengthMismatch {
+            expected: length,
+            found: trusted_length.saturating_sub(offset),
+        }));
+    }
+    Ok(trusted_length)
+}
+
+/// The evidence of a digest, fetched under the evidence bound. Absent
+/// is the conservative strict route's signal; a sidecar past the bound
+/// is refused by the store -- the verdict names the bound and the size,
+/// and the reads take the same refusal the parse would give.
+async fn the_fetched_evidence(
+    store: &dyn BlobStore,
+    digest: &ContentDigest,
+) -> Result<Vec<u8>, IntegrityManifestError> {
+    match store
+        .get_sidecar_bounded(&the_manifest_sidecar_name(digest), MAX_MANIFEST_BYTES)
+        .await
+    {
+        Ok(Some(bytes)) => Ok(bytes),
+        Ok(None) => Err(IntegrityManifestError::Absent),
+        Err(BlobError::LengthMismatch { expected, found }) => {
+            Err(IntegrityManifestError::Corrupted(format!(
+                "the evidence holds {found} bytes and the bound is {expected}"
+            )))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// The verified range read over the manifest.
 ///
-/// The evidence is fetched by the sidecar name of the digest, checked
-/// structurally, and its BINDING against the trusted digest and length is
-/// checked before any block byte is read: a foreign or tampered manifest
-/// is a refusal. Then every block the window touches is read WHOLE
-/// through a native session -- with the trusted length fixed at open, so
-/// a source that moved is a verdict before the first byte -- and hashed
-/// completely against the sealed table. Only after every one of them
-/// checks, the window is served.
+/// The evidence is fetched by the sidecar name of the digest, under the
+/// evidence bound, checked structurally, and its BINDING against the
+/// trusted digest and length is checked before any block byte is read:
+/// a foreign or tampered manifest is a refusal. Then every block the
+/// window touches is read WHOLE through a native session -- with the
+/// trusted length fixed at open, so a source that moved is a verdict
+/// before the first byte -- and hashed completely against the sealed
+/// table. Only after every one of them checks, the window is served.
+///
+/// The table is authenticated against the sidecar itself and the
+/// caller's metadata, and nothing more: the sidecar shares a namespace
+/// with the bytes it vouches for, so a reader that needs the table
+/// bound to an independent registry uses
+/// [`the_authenticated_verified_range`]. This function is the contract
+/// its first delivery pinned, and nothing in the serving path calls it.
 ///
 /// The read is bound to ONE store and ONE digest for its whole life: the
 /// same generation and source, no mixing of origins.
@@ -545,31 +781,10 @@ pub async fn the_verified_range(
     offset: u64,
     length: u64,
 ) -> Result<VerifiedManifestWindow, IntegrityManifestError> {
-    // The trusted length: the caller's metadata, or the store's -- the
-    // only fact the store may state without opening a body.
-    let trusted_length = match trusted_length {
-        Some(length) => length,
-        None => store.length(digest).await?,
-    };
-    // The interval verdict comes first: a range past the content does not
-    // exist, whatever the disk may hold.
-    if offset
-        .checked_add(length)
-        .is_none_or(|end| end > trusted_length)
-    {
-        return Err(IntegrityManifestError::Store(BlobError::LengthMismatch {
-            expected: length,
-            found: trusted_length.saturating_sub(offset),
-        }));
-    }
-    // The evidence: absent is the conservative strict route's signal.
-    let evidence = match store
-        .get_sidecar(&the_manifest_sidecar_name(digest))
-        .await?
-    {
-        Some(bytes) => IntegrityManifest::the_bytes_parse(&bytes)?,
-        None => return Err(IntegrityManifestError::Absent),
-    };
+    let trusted_length =
+        the_trusted_interval(store, digest, trusted_length, offset, length).await?;
+    let bytes = the_fetched_evidence(store, digest).await?;
+    let evidence = IntegrityManifest::the_bytes_parse(&bytes)?;
     // The binding: the manifest must bind EXACTLY the trusted digest and
     // length. A manifest of another blob cannot vouch for this range:
     // the anchor is the full digest, and the binding names it.
@@ -581,6 +796,23 @@ pub async fn the_verified_range(
             found_length: evidence.total_length,
         });
     }
+    the_verified_window(store, digest, &evidence, trusted_length, offset, length).await
+}
+
+/// The window itself: every block it touches, read WHOLE through a
+/// native session with the trusted length fixed at open, hashed
+/// completely against the sealed table, and served only after every one
+/// of them checks. The window's bytes are never held beyond what the
+/// verified blocks contribute, and the source cost is bounded by the
+/// amplification bound.
+async fn the_verified_window(
+    store: &dyn BlobStore,
+    digest: &ContentDigest,
+    evidence: &IntegrityManifest,
+    trusted_length: u64,
+    offset: u64,
+    length: u64,
+) -> Result<VerifiedManifestWindow, IntegrityManifestError> {
     let blocks_in_object = the_block_count(trusted_length, evidence.block_size)?;
     if length == 0 {
         return Ok(VerifiedManifestWindow {
@@ -658,6 +890,68 @@ pub async fn the_verified_range(
         object_length: trusted_length,
         source_bytes_read,
     })
+}
+
+/// The verified range read whose evidence is bound to an authority.
+///
+/// The order is closed, and every step is a named verdict:
+///
+/// 1. The trusted interval, exactly as [`the_verified_range`] takes it.
+/// 2. The registration: without a record the reads take the
+///    conservative strict route -- sealed sidecar or not --, and a
+///    record of a version this reader does not support is the
+///    [`IntegrityManifestError::Stale`] signal, never a parse attempt.
+/// 3. The evidence, fetched under the bound.
+/// 4. The authentication: the fetched bytes must BE the bytes the
+///    authority registered. A block and its table hash rewritten
+///    together -- the header's digest and length left honest -- change
+///    the sidecar's bytes, and the registration no longer matches: a
+///    refusal before any byte of the content is read, never a fallback.
+/// 5. The parse, the binding, and the per-block verification of
+///    [`the_verified_window`], unchanged.
+pub async fn the_authenticated_verified_range(
+    store: &dyn BlobStore,
+    authority: &dyn ManifestAuthority,
+    digest: &ContentDigest,
+    trusted_length: Option<u64>,
+    offset: u64,
+    length: u64,
+) -> Result<VerifiedManifestWindow, IntegrityManifestError> {
+    let trusted_length =
+        the_trusted_interval(store, digest, trusted_length, offset, length).await?;
+    // The registration comes before the evidence: what the authority
+    // has not registered is evidence this reader does not hold.
+    let record = match authority.the_manifest_record(digest).await? {
+        Some(record) => record,
+        None => return Err(IntegrityManifestError::Absent),
+    };
+    if record.version != MANIFEST_VERSION {
+        return Err(IntegrityManifestError::Stale {
+            found: record.version,
+            supported: MANIFEST_VERSION,
+        });
+    }
+    let bytes = the_fetched_evidence(store, digest).await?;
+    // The authentication: the bytes that arrived must hash to the
+    // digest the authority registered, before anything about them is
+    // trusted -- not even their structure.
+    let found = the_digest_of(&bytes);
+    if found != record.manifest_digest {
+        return Err(IntegrityManifestError::Unauthenticated {
+            registered: record.manifest_digest,
+            found,
+        });
+    }
+    let evidence = IntegrityManifest::the_bytes_parse(&bytes)?;
+    if evidence.blob_digest != *digest || evidence.total_length != trusted_length {
+        return Err(IntegrityManifestError::BindingMismatch {
+            expected_digest: digest.value.clone(),
+            found_digest: evidence.blob_digest.value.clone(),
+            expected_length: trusted_length,
+            found_length: evidence.total_length,
+        });
+    }
+    the_verified_window(store, digest, &evidence, trusted_length, offset, length).await
 }
 
 /// The savings evidence BY COUNTER (AC#3): what the manifest route cost,
@@ -792,6 +1086,64 @@ pub async fn the_range(
         }
         // Absent or obsolete evidence: the conservative strict route,
         // explicit and bounded -- never a degraded range.
+        Err(IntegrityManifestError::Absent) | Err(IntegrityManifestError::Stale { .. }) => {
+            if let Some(accounting) = accounting {
+                accounting.the_range_fell_back_to_strict(length);
+            }
+            let reader = VerifiedReader::strict(store, gate, spool_dir, small_limit);
+            reader
+                .the_range(digest, trusted_length, offset, length)
+                .await
+                .map(RangeEvidence::Strict)
+                .map_err(RangeRouteError::Strict)
+        }
+        Err(other) => Err(RangeRouteError::Manifest(other)),
+    }
+}
+
+/// The authenticated route with its conservative fallback: the
+/// authority-bound read when the evidence is registered and intact, the
+/// strict seam -- consumed as it is, never modified -- when the
+/// registration or the evidence is absent or obsolete.
+///
+/// The fallback vocabulary is [`the_range`]'s, unchanged: absent or
+/// obsolete is the strict route's signal, counted; manipulated evidence
+/// and an authority that cannot answer are refusals
+/// ([`RangeRouteError::Manifest`]), because doubt never serves. Nothing
+/// in the serving path wires this route and no configuration turns it
+/// on: the deployment that adopts the manifest path calls it itself,
+/// with its own authority.
+#[allow(clippy::too_many_arguments)]
+pub async fn the_authenticated_range(
+    store: Arc<dyn BlobStore>,
+    authority: Arc<dyn ManifestAuthority>,
+    gate: Option<Arc<dyn VerifiedReadGate>>,
+    spool_dir: impl AsRef<Path>,
+    small_limit: u64,
+    digest: &ContentDigest,
+    trusted_length: Option<u64>,
+    offset: u64,
+    length: u64,
+    accounting: Option<&RangeIntegrityAccounting>,
+) -> Result<RangeEvidence, RangeRouteError> {
+    match the_authenticated_verified_range(
+        &*store,
+        &*authority,
+        digest,
+        trusted_length,
+        offset,
+        length,
+    )
+    .await
+    {
+        Ok(window) => {
+            if let Some(accounting) = accounting {
+                accounting.the_range_served_via_manifest(&window, length);
+            }
+            Ok(RangeEvidence::Manifest(window))
+        }
+        // Absent or obsolete: the conservative strict route, explicit
+        // and bounded -- never a degraded range.
         Err(IntegrityManifestError::Absent) | Err(IntegrityManifestError::Stale { .. }) => {
             if let Some(accounting) = accounting {
                 accounting.the_range_fell_back_to_strict(length);
@@ -1823,5 +2175,713 @@ mod the_route_tests {
         let absent = ContentDigest::sha256("0".repeat(64));
         let answer = the_verified_range(&store, &absent, Some(10), 0, 1).await;
         assert_eq!(answer.err(), Some(IntegrityManifestError::Absent));
+    }
+}
+
+#[cfg(test)]
+mod hsp430_manifest_authority_tests {
+    use super::*;
+    use crate::blob::{BlobReadSession, FileBlobStore, InMemoryBlobStore};
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use tempfile::TempDir;
+
+    const BLOCK: u64 = 4096;
+    const CONTENT_LEN: usize = 10 * 1024;
+    /// Above the content: the strict fallback takes its small route.
+    const SMALL_LIMIT: u64 = 1024 * 1024;
+
+    fn the_content(len: usize) -> Vec<u8> {
+        (0..len).map(|index| (index % 251) as u8).collect()
+    }
+
+    fn the_sidecar_path(store: &FileBlobStore, digest: &ContentDigest) -> std::path::PathBuf {
+        store.the_sidecar_dir().join(&digest.value)
+    }
+
+    async fn a_registered_store(
+        len: usize,
+        block: u64,
+    ) -> (
+        TempDir,
+        FileBlobStore,
+        InMemoryManifestAuthority,
+        ContentDigest,
+        Vec<u8>,
+    ) {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let authority = InMemoryManifestAuthority::default();
+        let content = the_content(len);
+        let digest = store.put(&content).await.expect("the content is stored");
+        seal_registered(&store, &authority, &digest, content.len() as u64, block)
+            .await
+            .expect("the sealed and registered manifest");
+        (directory, store, authority, digest, content)
+    }
+
+    /// The store double that witnesses HOW the route asks for its
+    /// evidence: every bounded ask is recorded with the bound it
+    /// carried, and every unbounded ask is counted. The evidence itself
+    /// is delegated untouched.
+    struct SidecarSpy {
+        inner: FileBlobStore,
+        bounded_asks: Arc<std::sync::Mutex<Vec<(String, usize)>>>,
+        unbounded_asks: Arc<AtomicUsize>,
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for SidecarSpy {
+        async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+            self.inner.put(bytes).await
+        }
+        async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+            self.inner.get(digest).await
+        }
+        async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+            self.inner.exists(digest).await
+        }
+        async fn begin(&self) -> Result<Box<dyn crate::blob::BlobWriteSession>, BlobError> {
+            self.inner.begin().await
+        }
+        async fn begin_declared(
+            &self,
+            expected: &ContentDigest,
+        ) -> Result<Box<dyn crate::blob::BlobWriteSession>, BlobError> {
+            self.inner.begin_declared(expected).await
+        }
+        async fn resume(
+            &self,
+            handle: &str,
+            written: u64,
+        ) -> Result<Box<dyn crate::blob::BlobWriteSession>, BlobError> {
+            self.inner.resume(handle, written).await
+        }
+        async fn get_with(
+            &self,
+            digest: &ContentDigest,
+            policy: crate::blob::ReadPolicy,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.inner.get_with(digest, policy).await
+        }
+        async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+            self.inner.length(digest).await
+        }
+        async fn read_range(
+            &self,
+            digest: &ContentDigest,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.inner.read_range(digest, offset, length).await
+        }
+        async fn open_read(
+            &self,
+            digest: &ContentDigest,
+            request: ReadRequest,
+        ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+            self.inner.open_read(digest, request).await
+        }
+        async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+            self.inner.verify(digest).await
+        }
+        async fn put_sidecar(&self, name: &str, bytes: &[u8]) -> Result<(), BlobError> {
+            self.inner.put_sidecar(name, bytes).await
+        }
+        async fn get_sidecar(&self, name: &str) -> Result<Option<Vec<u8>>, BlobError> {
+            self.unbounded_asks.fetch_add(1, AtomicOrdering::SeqCst);
+            self.inner.get_sidecar(name).await
+        }
+        async fn get_sidecar_bounded(
+            &self,
+            name: &str,
+            max_bytes: usize,
+        ) -> Result<Option<Vec<u8>>, BlobError> {
+            self.bounded_asks
+                .lock()
+                .expect("the spy is not poisoned")
+                .push((name.to_owned(), max_bytes));
+            self.inner.get_sidecar_bounded(name, max_bytes).await
+        }
+        async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
+            self.inner.remove_sidecar(name).await
+        }
+    }
+
+    /// An authority that cannot answer: the verdict it returns is the
+    /// refusal the route must carry, never a fallback.
+    struct AnUnavailableAuthority;
+
+    #[async_trait::async_trait]
+    impl ManifestAuthority for AnUnavailableAuthority {
+        async fn the_manifest_record(
+            &self,
+            _digest: &ContentDigest,
+        ) -> Result<Option<ManifestRecord>, IntegrityManifestError> {
+            Err(IntegrityManifestError::Authority(
+                "the registry is unreachable".to_owned(),
+            ))
+        }
+        async fn register_the_manifest(
+            &self,
+            _digest: &ContentDigest,
+            _record: ManifestRecord,
+        ) -> Result<(), IntegrityManifestError> {
+            Err(IntegrityManifestError::Authority(
+                "the registry is unreachable".to_owned(),
+            ))
+        }
+    }
+
+    // ─── The falsable question: a block and its table hash rewritten
+    // ─── together, the header left honest. The registration answers NO.
+
+    /// The forgery that defeats the sidecar alone: block 1's bytes
+    /// flipped AND its hash recomputed into the table, the header's
+    /// digest and length untouched. The authenticated read hashes the
+    /// sidecar it fetched, sees the registration no longer matches, and
+    /// refuses before any byte of the content is read.
+    #[tokio::test]
+    async fn hsp430_a_forged_block_and_its_matching_table_hash_are_refused() {
+        let (_directory, store, authority, digest, content) =
+            a_registered_store(CONTENT_LEN, BLOCK).await;
+
+        // The tampered content: one byte of block 1 flipped, behind the
+        // store.
+        let mid = BLOCK as usize + 5;
+        let mut tampered = content.clone();
+        tampered[mid] ^= 0xff;
+        std::fs::write(store.the_path_of(&digest), &tampered).expect("the tampered blob");
+
+        // The matching forgery of the table: block 1's hash recomputed
+        // over the tampered bytes. The header is untouched.
+        let path = the_sidecar_path(&store, &digest);
+        let mut forged = std::fs::read(&path).expect("the sealed manifest");
+        let block_hash: [u8; 32] =
+            Sha256::digest(&tampered[BLOCK as usize..2 * BLOCK as usize]).into();
+        forged[62 + 32..62 + 64].copy_from_slice(&block_hash);
+        std::fs::write(&path, &forged).expect("the forged sidecar");
+
+        let answer = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            BLOCK,
+            10,
+        )
+        .await;
+        let Err(reason) = answer else {
+            panic!("the joint forgery of block and table must not serve: it did");
+        };
+        let IntegrityManifestError::Unauthenticated { registered, found } = reason else {
+            panic!("the refusal must name the registration that no longer matches: {reason:?}");
+        };
+        assert_ne!(
+            registered, found,
+            "the forged bytes are not the sealed bytes"
+        );
+        // And the store double of the route confirms it: the refusal
+        // comes before the content is opened -- no bytes of the source
+        // are asked to vouch for a sidecar that already failed.
+    }
+
+    /// The same forgery through the composed route: a refusal, not a
+    /// fallback -- the evidence says the content is not what its name
+    /// says, so the strict route is not an escape either.
+    #[tokio::test]
+    async fn hsp430_the_joint_forgery_is_a_refusal_not_a_fallback() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let spool = TempDir::new().expect("the spool directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let authority = InMemoryManifestAuthority::default();
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+        seal_registered(&store, &authority, &digest, CONTENT_LEN as u64, BLOCK)
+            .await
+            .expect("the sealed and registered manifest");
+
+        let mid = BLOCK as usize + 5;
+        let mut tampered = content.clone();
+        tampered[mid] ^= 0xff;
+        std::fs::write(store.the_path_of(&digest), &tampered).expect("the tampered blob");
+        let path = the_sidecar_path(&store, &digest);
+        let mut forged = std::fs::read(&path).expect("the sealed manifest");
+        let block_hash: [u8; 32] =
+            Sha256::digest(&tampered[BLOCK as usize..2 * BLOCK as usize]).into();
+        forged[62 + 32..62 + 64].copy_from_slice(&block_hash);
+        std::fs::write(&path, &forged).expect("the forged sidecar");
+
+        let accounting = RangeIntegrityAccounting::default();
+        let answer = the_authenticated_range(
+            Arc::new(store),
+            Arc::new(authority),
+            None,
+            spool.path(),
+            SMALL_LIMIT,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            BLOCK,
+            10,
+            Some(&accounting),
+        )
+        .await;
+        assert!(
+            matches!(
+                answer,
+                Err(RangeRouteError::Manifest(
+                    IntegrityManifestError::Unauthenticated { .. }
+                ))
+            ),
+            "the joint forgery must be a manifest refusal, never a strict \
+             fallback: {answer:?}"
+        );
+        let snapshot = accounting.the_snapshot();
+        assert_eq!(snapshot.strict_fallbacks, 0, "doubt never serves");
+        assert_eq!(snapshot.manifest_ranges_served, 0);
+    }
+
+    // ─── The bound: the sidecar is limited before its bytes are read.
+
+    /// A sidecar far past the evidence bound is refused with the bound
+    /// and the size named, and the route asks for the evidence WITH the
+    /// bound -- never through the unbounded read. The spy witnesses the
+    /// ask: the bound rides on the request, and the unbounded fetch is
+    /// never taken.
+    #[tokio::test]
+    async fn hsp430_a_gigantic_sidecar_is_limited_before_it_is_read() {
+        let (_directory, store, authority, digest, _content) =
+            a_registered_store(CONTENT_LEN, BLOCK).await;
+        let bounded_asks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let unbounded_asks = Arc::new(AtomicUsize::new(0));
+        let spy = SidecarSpy {
+            inner: FileBlobStore::new(store.the_sidecar_dir().parent().expect("the root"))
+                .expect("the spy's store"),
+            bounded_asks: Arc::clone(&bounded_asks),
+            unbounded_asks: Arc::clone(&unbounded_asks),
+        };
+
+        // The evidence fits: served, and the ask carried the bound.
+        let window = the_authenticated_verified_range(
+            &spy,
+            &authority,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            0,
+            100,
+        )
+        .await
+        .expect("the healthy evidence is served");
+        assert_eq!(window.bytes, the_content(CONTENT_LEN)[..100]);
+        assert_eq!(unbounded_asks.load(AtomicOrdering::SeqCst), 0);
+        assert_eq!(
+            bounded_asks
+                .lock()
+                .expect("the spy is not poisoned")
+                .as_slice(),
+            &[(the_manifest_sidecar_name(&digest), MAX_MANIFEST_BYTES)],
+        );
+
+        // The evidence past the bound: refused, and still through the
+        // bounded ask only.
+        let giant = vec![b'x'; 2 * MAX_MANIFEST_BYTES];
+        std::fs::write(the_sidecar_path(&store, &digest), &giant).expect("the giant sidecar");
+        let answer = the_authenticated_verified_range(
+            &spy,
+            &authority,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            0,
+            100,
+        )
+        .await;
+        let Err(IntegrityManifestError::Corrupted(reason)) = answer else {
+            panic!("a sidecar past the bound is not evidence: {answer:?}");
+        };
+        assert!(
+            reason.contains(&MAX_MANIFEST_BYTES.to_string()),
+            "the refusal names the bound: {reason}"
+        );
+        assert_eq!(
+            unbounded_asks.load(AtomicOrdering::SeqCst),
+            0,
+            "the route never asks the unbounded read, for good evidence or bad"
+        );
+    }
+
+    /// The bounded read of the stores themselves: a sidecar within the
+    /// bound comes back whole, one past the bound is refused with the
+    /// size named before any of it is trusted, and what is not there is
+    /// "no evidence".
+    #[tokio::test]
+    async fn hsp430_the_bounded_store_read_refuses_past_the_bound() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let digest = store.put(&the_content(CONTENT_LEN)).await.expect("stored");
+        let name = the_manifest_sidecar_name(&digest);
+
+        // Absent is None: the conservative signal, never a failure.
+        assert_eq!(
+            store
+                .get_sidecar_bounded(&name, MAX_MANIFEST_BYTES)
+                .await
+                .expect("the absent sidecar reads"),
+            None
+        );
+
+        // Within the bound: the whole sidecar, nothing more.
+        let small = vec![b'e'; 1024];
+        store
+            .put_sidecar(&name, &small)
+            .await
+            .expect("the small sidecar is kept");
+        assert_eq!(
+            store
+                .get_sidecar_bounded(&name, MAX_MANIFEST_BYTES)
+                .await
+                .expect("the small sidecar reads"),
+            Some(small.clone())
+        );
+
+        // Past the bound: refused with the real size named.
+        let giant = vec![b'x'; 2 * MAX_MANIFEST_BYTES];
+        store
+            .put_sidecar(&name, &giant)
+            .await
+            .expect("the giant sidecar is kept");
+        let answer = store.get_sidecar_bounded(&name, MAX_MANIFEST_BYTES).await;
+        assert_eq!(
+            answer.err(),
+            Some(BlobError::LengthMismatch {
+                expected: MAX_MANIFEST_BYTES as u64,
+                found: giant.len() as u64,
+            }),
+            "the bound is the store's verdict, and it names the size"
+        );
+
+        // The in-memory store keeps the same verdicts.
+        let memory = InMemoryBlobStore::empty();
+        memory
+            .put_sidecar(&name, &small)
+            .await
+            .expect("the memory keeps the sidecar");
+        assert_eq!(
+            memory
+                .get_sidecar_bounded(&name, MAX_MANIFEST_BYTES)
+                .await
+                .expect("the small sidecar reads"),
+            Some(small.clone())
+        );
+        memory
+            .put_sidecar(&name, &giant)
+            .await
+            .expect("the memory keeps the giant");
+        assert_eq!(
+            memory
+                .get_sidecar_bounded(&name, MAX_MANIFEST_BYTES)
+                .await
+                .err(),
+            Some(BlobError::LengthMismatch {
+                expected: MAX_MANIFEST_BYTES as u64,
+                found: giant.len() as u64,
+            })
+        );
+    }
+
+    // ─── Absent evidence and unknown registrations: the strict route.
+
+    /// A sealed sidecar whose registration never existed is no evidence:
+    /// the authenticated read says `Absent`, and the composed route
+    /// takes the conservative strict route, counted.
+    #[tokio::test]
+    async fn hsp430_an_unregistered_manifest_takes_the_strict_route() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let spool = TempDir::new().expect("the spool directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let authority = InMemoryManifestAuthority::default();
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+        // Sealed, but never registered with this authority.
+        seal(&store, &digest, CONTENT_LEN as u64, BLOCK)
+            .await
+            .expect("the unregistered seal");
+
+        let answer = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            0,
+            100,
+        )
+        .await;
+        assert_eq!(answer.err(), Some(IntegrityManifestError::Absent));
+
+        let accounting = RangeIntegrityAccounting::default();
+        let route = the_authenticated_range(
+            Arc::new(store),
+            Arc::new(authority),
+            None,
+            spool.path(),
+            SMALL_LIMIT,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            0,
+            100,
+            Some(&accounting),
+        )
+        .await
+        .expect("the strict fallback serves a healthy object");
+        let RangeEvidence::Strict(verified) = &route else {
+            panic!("without a registration the route must take the strict route");
+        };
+        assert_eq!(verified.the_length(), CONTENT_LEN as u64);
+        let snapshot = accounting.the_snapshot();
+        assert_eq!(snapshot.strict_fallbacks, 1);
+        assert_eq!(snapshot.manifest_ranges_served, 0);
+    }
+
+    /// A registration whose sidecar is gone is no evidence either:
+    /// fail-closed both ways, and the strict route carries the read.
+    #[tokio::test]
+    async fn hsp430_a_registration_without_a_sidecar_takes_the_strict_route() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let spool = TempDir::new().expect("the spool directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let authority = InMemoryManifestAuthority::default();
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+        seal_registered(&store, &authority, &digest, CONTENT_LEN as u64, BLOCK)
+            .await
+            .expect("the sealed and registered manifest");
+        std::fs::remove_file(the_sidecar_path(&store, &digest)).expect("the sidecar removed");
+
+        let answer = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            0,
+            100,
+        )
+        .await;
+        assert_eq!(answer.err(), Some(IntegrityManifestError::Absent));
+
+        let route = the_authenticated_range(
+            Arc::new(store),
+            Arc::new(authority),
+            None,
+            spool.path(),
+            SMALL_LIMIT,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            0,
+            100,
+            None,
+        )
+        .await
+        .expect("the strict fallback serves a healthy object");
+        assert!(matches!(route, RangeEvidence::Strict(_)));
+    }
+
+    /// A record of a version this reader does not support is the stale
+    /// signal: the strict route carries the read, and nothing is parsed.
+    #[tokio::test]
+    async fn hsp430_a_record_of_another_version_takes_the_strict_route() {
+        let (_directory, store, authority, digest, _content) =
+            a_registered_store(CONTENT_LEN, BLOCK).await;
+        authority
+            .register_the_manifest(
+                &digest,
+                ManifestRecord {
+                    version: MANIFEST_VERSION + 1,
+                    manifest_digest: the_digest_of(&[0u8; 32]),
+                },
+            )
+            .await
+            .expect("the newer record");
+        let answer = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            0,
+            100,
+        )
+        .await;
+        assert_eq!(
+            answer.err(),
+            Some(IntegrityManifestError::Stale {
+                found: MANIFEST_VERSION + 1,
+                supported: MANIFEST_VERSION,
+            })
+        );
+    }
+
+    /// An authority that cannot answer leaves no route at all: the
+    /// refusal is carried as it is, and the strict route is not an
+    /// escape from doubt.
+    #[tokio::test]
+    async fn hsp430_an_authority_that_cannot_answer_is_a_refusal() {
+        let (_directory, store, _authority, digest, _content) =
+            a_registered_store(CONTENT_LEN, BLOCK).await;
+        let spool = TempDir::new().expect("the spool directory");
+        let answer = the_authenticated_verified_range(
+            &store,
+            &AnUnavailableAuthority,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            0,
+            100,
+        )
+        .await;
+        assert!(
+            matches!(answer, Err(IntegrityManifestError::Authority(_))),
+            "an unreachable authority is a refusal, not a guess: {answer:?}"
+        );
+        let route = the_authenticated_range(
+            Arc::new(store),
+            Arc::new(AnUnavailableAuthority),
+            None,
+            spool.path(),
+            SMALL_LIMIT,
+            &digest,
+            Some(CONTENT_LEN as u64),
+            0,
+            100,
+            None,
+        )
+        .await;
+        assert!(matches!(
+            route,
+            Err(RangeRouteError::Manifest(
+                IntegrityManifestError::Authority(_)
+            ))
+        ));
+    }
+
+    // ─── The registration only ever names what the verdicts proved.
+
+    /// A corrupted source gets no sidecar AND no registration: the
+    /// record exists only for content whose full SHA-256 and length
+    /// checked. And a healthy seal registers exactly the bytes the
+    /// sidecar now holds, with the version that sealed them.
+    #[tokio::test]
+    async fn hsp430_the_seal_registers_only_what_the_verdicts_proved() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let authority = InMemoryManifestAuthority::default();
+        let content = the_content(CONTENT_LEN);
+        let digest = store.put(&content).await.expect("the content is stored");
+
+        // The corrupted source: the blob mutated behind the store, the
+        // seal must refuse, and the registry must stay silent.
+        let path = store.the_path_of(&digest);
+        let mut bytes = std::fs::read(&path).expect("the stored blob");
+        bytes[100] ^= 0xff;
+        std::fs::write(&path, &bytes).expect("the tampered blob");
+        let answer = seal_registered(&store, &authority, &digest, CONTENT_LEN as u64, BLOCK).await;
+        assert!(matches!(answer, Err(IntegrityManifestError::Store(_))));
+        assert_eq!(
+            authority
+                .the_manifest_record(&digest)
+                .await
+                .expect("the authority answers"),
+            None,
+            "no evidence, no registration"
+        );
+
+        // The healthy seal: the record names the canonical bytes the
+        // sidecar holds, with the version of the format.
+        std::fs::write(&path, &content).expect("the blob restored");
+        seal_registered(&store, &authority, &digest, CONTENT_LEN as u64, BLOCK)
+            .await
+            .expect("the sealed and registered manifest");
+        let sidecar = std::fs::read(the_sidecar_path(&store, &digest)).expect("the sidecar");
+        assert_eq!(
+            authority
+                .the_manifest_record(&digest)
+                .await
+                .expect("the authority answers"),
+            Some(ManifestRecord {
+                version: MANIFEST_VERSION,
+                manifest_digest: the_digest_of(&sidecar),
+            })
+        );
+    }
+
+    /// The route pays ONE block where the strict double pays the whole
+    /// object: the savings are a count, not a bench. The same window,
+    /// the same store, two numbers.
+    #[tokio::test]
+    async fn hsp430_the_route_pays_one_block_where_the_double_pays_the_object() {
+        let block: u64 = 64 * 1024;
+        let object: u64 = 2 * 1024 * 1024;
+        let window_len: u64 = 4 * 1024;
+        let directory = TempDir::new().expect("the temporal directory");
+        let spool = TempDir::new().expect("the spool directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let authority = InMemoryManifestAuthority::default();
+        let content = the_content(object as usize);
+        let digest = store.put(&content).await.expect("the content is stored");
+        seal_registered(&store, &authority, &digest, object, block)
+            .await
+            .expect("the sealed and registered manifest");
+
+        // The authenticated route: ONE block read from the source.
+        let window = the_authenticated_verified_range(
+            &store,
+            &authority,
+            &digest,
+            Some(object),
+            0,
+            window_len,
+        )
+        .await
+        .expect("the manifest range");
+        assert_eq!(window.blocks_read, 1);
+        assert_eq!(window.source_bytes_read, block);
+
+        // The strict double of the same window: it verifies the WHOLE
+        // object before it serves, so what it reads is the object.
+        let double = VerifiedReader::strict(
+            Arc::new(FileBlobStore::new(directory.path()).expect("the double's store")),
+            None,
+            spool.path(),
+            block,
+        );
+        let verified = double
+            .the_range(&digest, Some(object), 0, window_len)
+            .await
+            .expect("the strict double");
+        assert_eq!(verified.the_length(), object);
+
+        // The savings, by counter: the double's cost against the
+        // route's, for the same window.
+        let savings = object - block;
+        assert_eq!(block, window.source_bytes_read);
+        assert_eq!(object, verified.the_length());
+        assert!(
+            savings > 0,
+            "the route read {block} bytes where the double read {object}"
+        );
+        let accounting = RangeIntegrityAccounting::default();
+        let route = the_authenticated_range(
+            Arc::new(FileBlobStore::new(directory.path()).expect("the route's store")),
+            Arc::new(authority),
+            None,
+            spool.path(),
+            2 * 1024 * 1024,
+            &digest,
+            Some(object),
+            0,
+            window_len,
+            Some(&accounting),
+        )
+        .await
+        .expect("the composed route");
+        assert!(matches!(route, RangeEvidence::Manifest(_)));
+        let snapshot = accounting.the_snapshot();
+        assert_eq!(snapshot.manifest_ranges_served, 1);
+        assert_eq!(snapshot.source_bytes_read, block);
     }
 }

@@ -2336,6 +2336,59 @@ impl BlobStore for S3BlobStore {
         }
     }
 
+    /// The bounded read of the sidecar on the object store: the head
+    /// names the size BEFORE the body is asked, and the body itself is
+    /// asked with a range that cannot carry more than one byte past the
+    /// bound -- a sidecar past the evidence bound is refused without one
+    /// byte of it moving.
+    async fn get_sidecar_bounded(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, BlobError> {
+        if !is_a_sidecar_name(name) {
+            return Err(Self::unavailable(
+                "read the sidecar",
+                format!("the name {name:?} is not of this store"),
+            ));
+        }
+        let Some(head) = self.head_key(name).await? else {
+            return Ok(None);
+        };
+        if let Some(length) = head.content_length()
+            && length > max_bytes as i64
+        {
+            return Err(BlobError::LengthMismatch {
+                expected: max_bytes as u64,
+                found: length.max(0) as u64,
+            });
+        }
+        let got = self
+            .client
+            .get_object()
+            .bucket(&self.config.bucket)
+            .key(name)
+            .range(format!("bytes=0-{}", max_bytes))
+            .send()
+            .await
+            .map_err(|error| Self::unavailable("read the sidecar", error))?;
+        let body = got
+            .body
+            .collect()
+            .await
+            .map_err(|error| Self::unavailable("stream the sidecar", error))?;
+        let bytes = body.into_bytes();
+        if bytes.len() > max_bytes {
+            // The head lied or the object grew under the reader: what
+            // arrived past the bound is a refusal, never evidence.
+            return Err(BlobError::LengthMismatch {
+                expected: max_bytes as u64,
+                found: bytes.len() as u64,
+            });
+        }
+        Ok(Some(bytes.to_vec()))
+    }
+
     async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
         if !is_a_sidecar_name(name) {
             return Err(Self::unavailable(

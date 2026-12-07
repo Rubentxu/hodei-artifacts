@@ -657,6 +657,33 @@ pub trait BlobStore: Send + Sync {
         Ok(None)
     }
 
+    /// The sidecar of a name, read under a bound.
+    ///
+    /// The evidence is small by definition, and the bound is checked
+    /// BEFORE the bytes are collected wherever the store can: a sidecar
+    /// past `max_bytes` is not evidence -- it is refused with
+    /// [`BlobError::LengthMismatch`] naming the bound and the size, and
+    /// the reads take the conservative route, never an unbounded
+    /// collection.
+    ///
+    /// The default cannot bound the transport, so it applies the bound
+    /// right after the store's own read: stores that can look at the
+    /// size first -- a file's metadata, an object's head -- override
+    /// this and refuse before one byte moves.
+    async fn get_sidecar_bounded(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, BlobError> {
+        match self.get_sidecar(name).await? {
+            Some(bytes) if bytes.len() > max_bytes => Err(BlobError::LengthMismatch {
+                expected: max_bytes as u64,
+                found: bytes.len() as u64,
+            }),
+            answer => Ok(answer),
+        }
+    }
+
     /// Removes the sidecar of a name, on the lifecycle's path.
     ///
     /// Removing what is not there is not an error. The default does
@@ -1746,6 +1773,48 @@ impl BlobStore for FileBlobStore {
         }
     }
 
+    /// The bounded read of the file store: the size of the file decides
+    /// BEFORE the first byte whether anything is read at all, and the
+    /// read itself never collects more than one byte past the bound, so
+    /// a file that grows under the reader is refused, not truncated.
+    async fn get_sidecar_bounded(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, BlobError> {
+        let path = self.the_sidecar_path(name)?;
+        let file = match std::fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(BlobError::Unavailable(error.to_string())),
+        };
+        let declared = file
+            .metadata()
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?
+            .len();
+        if declared > max_bytes as u64 {
+            return Err(BlobError::LengthMismatch {
+                expected: max_bytes as u64,
+                found: declared,
+            });
+        }
+        use std::io::Read;
+        // The reservation is the sidecar's declared size, and the take
+        // is the ceiling: what arrives past either is a refusal, never
+        // bytes.
+        let mut bytes = Vec::with_capacity(declared as usize);
+        file.take(max_bytes as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        if bytes.len() > max_bytes {
+            return Err(BlobError::LengthMismatch {
+                expected: max_bytes as u64,
+                found: bytes.len() as u64,
+            });
+        }
+        Ok(Some(bytes))
+    }
+
     /// The sidecar dies with its content: the removal of what is not
     /// there is not an error.
     async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
@@ -2100,6 +2169,25 @@ impl BlobStore for InMemoryBlobStore {
     async fn get_sidecar(&self, name: &str) -> Result<Option<Vec<u8>>, BlobError> {
         let sidecars = self.sidecars.lock().expect("el almacén no está envenenado");
         Ok(sidecars.get(name).cloned())
+    }
+
+    /// The bounded read of the in-memory store: the bytes are already
+    /// held, so the bound is a verdict on the length, taken before the
+    /// copy leaves the store.
+    async fn get_sidecar_bounded(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, BlobError> {
+        let sidecars = self.sidecars.lock().expect("el almacén no está envenenado");
+        match sidecars.get(name) {
+            Some(bytes) if bytes.len() > max_bytes => Err(BlobError::LengthMismatch {
+                expected: max_bytes as u64,
+                found: bytes.len() as u64,
+            }),
+            Some(bytes) => Ok(Some(bytes.clone())),
+            None => Ok(None),
+        }
     }
 
     async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {

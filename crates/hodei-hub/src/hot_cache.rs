@@ -1154,6 +1154,17 @@ impl BlobStore for HotBlobCache {
         self.inner.get_sidecar(name).await
     }
 
+    /// The bounded sidecar read belongs to the source: the cache adds no
+    /// evidence and no second bound, it passes the ask through, so the
+    /// store that holds the bytes limits them the way it knows.
+    async fn get_sidecar_bounded(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, BlobError> {
+        self.inner.get_sidecar_bounded(name, max_bytes).await
+    }
+
     async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
         self.inner.remove_sidecar(name).await
     }

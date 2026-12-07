@@ -60,8 +60,9 @@ pub use hub::{
     ArtifactHub, Availability, HubArtifact, PromotionAudit, PromotionError, TrustVerdict,
 };
 pub use integrity_manifest::{
-    IntegrityManifest, IntegrityManifestError, RangeEvidence, RangeIntegrityAccounting,
-    RangeIntegritySnapshot, RangeRouteError, VerifiedManifestWindow,
+    InMemoryManifestAuthority, IntegrityManifest, IntegrityManifestError, ManifestAuthority,
+    ManifestRecord, RangeEvidence, RangeIntegrityAccounting, RangeIntegritySnapshot,
+    RangeRouteError, VerifiedManifestWindow,
 };
 pub use oci::{OciDescriptor, OciError, OciManifest, OciSupport};
 pub use reclaim::{
