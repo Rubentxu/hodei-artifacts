@@ -1334,8 +1334,8 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
     assert!(
         kernel_gate["note"]
             .as_str()
-            .is_some_and(|note| note.contains("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set")),
-        "the captured SKIP marker must be preserved in the gate note: {kernel_gate}"
+            .is_some_and(|note| note.contains("HODEI_GRAPH_IT_ENDPOINT no esta definida")),
+        "the note must declare the missing endpoint precondition: {kernel_gate}"
     );
 
     let receipt_path = fixture
@@ -1346,4 +1346,3 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
         "a gate that skipped without running its check must never publish a receipt"
     );
 }
-

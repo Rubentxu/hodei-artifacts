@@ -51,11 +51,59 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 
 SCHEMA = "hodei.test-affected/v1"
-RECEIPT_SCHEMA = "hodei.execution-receipt/v2"
+RECEIPT_SCHEMA = "hodei.execution-receipt/v3"
+SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+
+# Non-secret environment variables that can change a gate's behavior or oracle.
+# Host/runner provenance (USER, HOME, PWD, session/agent markers) and secrets
+# (passwords, tokens, keys) are deliberately excluded from receipt identity.
+RELEVANT_ENV_BY_KIND = {
+    "test": (
+        "HODEI_GRAPH_IT_ENDPOINT",
+        "HODEI_GRAPH_IT_SERVER_NAME",
+        "HODEI_GRAPH_IT_CA",
+        "HODEI_REQUIRE_IT",
+        "HODEI_PACKSLIP_TOOLCHAIN",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+    ),
+    "ci_suites": (
+        "HODEI_GRAPH_IT_ENDPOINT",
+        "HODEI_GRAPH_IT_SERVER_NAME",
+        "HODEI_GRAPH_IT_CA",
+        "HODEI_REQUIRE_IT",
+        "HODEI_PACKSLIP_TOOLCHAIN",
+        "RUSTUP_TOOLCHAIN",
+        "RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+    ),
+    "clippy": (
+        "RUSTUP_TOOLCHAIN",
+        "RUSTFLAGS",
+        "CARGO_BUILD_TARGET",
+    ),
+    "fmt": (
+        "RUSTUP_TOOLCHAIN",
+    ),
+    "compose": (
+        "COMPOSE_FILE",
+        "CONTAINER_HOST",
+    ),
+    "helm": (
+        "HELM_NAMESPACE",
+        "KUBECONFIG",
+    ),
+    "frontend": (
+        "NODE_ENV",
+    ),
+}
 
 # Directories a SELECTION cause binds its guarantees to, beyond the exact
 # changed files: a cause that selected guarantees this run makes every
@@ -113,9 +161,9 @@ def _selection_overlay_paths(plan, root):
                 )
     return rels
 
-# Paths never hashed as gate inputs: build output, vendored dependencies and
-# VCS metadata are not inputs of any guarantee this planner declares.
-HASH_SKIP_DIRECTORIES = frozenset({"target", "node_modules", "dist", ".git"})
+# Paths never hashed as gate inputs: build output, vendored dependencies,
+# bytecode caches, and VCS metadata are not inputs of any declared guarantee.
+HASH_SKIP_DIRECTORIES = frozenset({"target", "node_modules", "dist", ".git", "__pycache__"})
 
 # The policy engine: packages depending on it evaluate Cedar policies.
 POLICY_ENGINE = "cedar-policy"
@@ -1430,6 +1478,52 @@ def safe_receipt_name(gate_name):
     return gate_name.replace(":", "_").replace("/", "_")
 
 
+def relevant_env_for_gate(gate):
+    """The non-secret environment variables the gate's kind can answer to.
+
+    Declared per kind, never collected from the whole environment: only
+    inputs a guarantee genuinely reads (integration endpoints, toolchain
+    selectors, container runtimes) enter receipt identity; the rest of the
+    host stays out of it on purpose.
+    """
+    kind = gate.get("kind") or ""
+    return RELEVANT_ENV_BY_KIND.get(kind, ())
+
+
+def compute_relevant_environment(gate):
+    """Presence-and-value digest of the gate's relevant environment inputs.
+
+    A variable the run does not set hashes as "<absent>" — its absence is
+    itself an input, because the same gate skips itself (or behaves
+    differently) exactly when the endpoint is missing. Secrets are excluded
+    by construction: only the names above, never the whole environment.
+    """
+    digest = hashlib.sha256()
+    for name in relevant_env_for_gate(gate):
+        value = os.environ.get(name)
+        rendered = value if value is not None else "<absent>"
+        digest.update(name.encode("utf-8"))
+        digest.update(b"=")
+        digest.update(rendered.encode("utf-8"))
+        digest.update(b"\0")
+    return digest.hexdigest()
+
+
+def compute_lane_binding(gate):
+    """The execution lane the plan assigned, part of the receipt identity.
+
+    The lane is HOW the guarantee ran (threads, isolation, shared
+    resources): a receipt written for a serialized exclusive run does not
+    cover a parallel re-run of the same command.
+    """
+    return {
+        "isolation": gate.get("isolation"),
+        "parallelizable": gate.get("parallelizable"),
+        "shared_resources": sorted(gate.get("shared_resources") or []),
+        "test_threads": gate.get("test_threads"),
+    }
+
+
 def compute_receipt_id(gate, root, by_name, manifest, overlay_paths=None):
     """The identity of the receipt: only WHAT the guarantee covers, never WHO.
 
@@ -1437,6 +1531,10 @@ def compute_receipt_id(gate, root, by_name, manifest, overlay_paths=None):
     makes guarantees selected this run is an input of every receipt of the
     run (see _selection_overlay_paths) — a runtime-read policy or config
     never moves the artifact bytes, and only its content can invalidate.
+    It also includes the relevant environment (endpoint, toolchain), the
+    execution lane of the plan, and the toolchain files the gate binds to:
+    an endpoint swap or a serialized-vs-parallel change must never be
+    laundered by an old receipt.
     """
     inputs = _gate_input_paths(gate, root, by_name)
     overlay_paths = overlay_paths if overlay_paths is not None else []
@@ -1449,6 +1547,8 @@ def compute_receipt_id(gate, root, by_name, manifest, overlay_paths=None):
             "sources": _hash_inputs(root, inputs),
             "artifact": _artifact_digest_for_gate(gate, manifest),
             "selection_overlay": _hash_inputs(root, overlay_paths),
+            "relevant_environment": compute_relevant_environment(gate),
+            "lane": compute_lane_binding(gate),
         },
     }
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
@@ -1471,6 +1571,23 @@ def _load_metadata_cached(args, root):
         with open(cache, "w", encoding="utf-8") as handle:
             json.dump(metadata, handle)
     return metadata
+
+
+def _receipt_log_matches(stored):
+    """True when the receipt's copied log exists and still hashes to its SHA.
+
+    A receipt whose log copy vanished or was tampered with cannot be shown
+    to anyone: the credit it carries is unverifiable, so it must not be
+    reused (fail closed, never silently accepted).
+    """
+    log_path = stored.get("log")
+    log_sha = stored.get("log_sha256")
+    if not log_path or not log_sha or log_path == "-":
+        return False
+    if not SHA256_HEX_RE.fullmatch(str(log_sha)):
+        return False
+    actual = _hash_file(str(log_path))
+    return actual is not None and actual == log_sha
 
 
 def cmd_receipts_check(args):
@@ -1529,6 +1646,14 @@ def cmd_receipts_check(args):
             elif stored.get("status") != "PASS":
                 decision = "miss"
                 reason = "el recibo previo no acredita PASS"
+            elif not _receipt_log_matches(stored):
+                # The log copy is the only readable evidence of the run the
+                # receipt accredits: without it (vanished copy, unreadable
+                # file, or a SHA that no longer matches) the credit is
+                # unverifiable and the guarantee re-executes.
+                decision = "unvalidated"
+                receipt_id = str(stored.get("receipt_id") or receipt_id)
+                reason = "la copia del log del recibo no existe o su sha no coincide"
             else:
                 is_cargo_test = (gate.get("command") or "").startswith("cargo test")
                 if is_cargo_test:
@@ -1571,6 +1696,51 @@ def package_gate_has_no_artifacts(gate, compiled_here):
     return not rows
 
 
+def _write_receipt_atomically(receipt, receipt_path):
+    """Publish a receipt file atomically: temp file in the same directory,
+    fsync, then rename over the destination. A crash mid-write can leave a
+    stale or no receipt, never a HALF-WRITTEN one a later run would credit."""
+    directory = os.path.dirname(receipt_path)
+    os.makedirs(directory, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=directory, delete=False, suffix=".tmp"
+    )
+    try:
+        with handle:
+            json.dump(receipt, handle, indent=2, ensure_ascii=False)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(handle.name, receipt_path)
+    except BaseException:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+        raise
+
+
+def _write_bytes_atomically(destination, payload):
+    """Write bytes atomically: temp file in the same directory, fsync, rename."""
+    directory = os.path.dirname(destination)
+    os.makedirs(directory, exist_ok=True)
+    handle = tempfile.NamedTemporaryFile(
+        mode="wb", dir=directory, delete=False, suffix=".tmp"
+    )
+    try:
+        with handle:
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(handle.name, destination)
+    except BaseException:
+        try:
+            os.unlink(handle.name)
+        except OSError:
+            pass
+        raise
+
+
 def cmd_receipts_record(args):
     """Record receipts for the guarantees this run executed and passed.
 
@@ -1578,7 +1748,10 @@ def cmd_receipts_record(args):
     its reuse provenance updated (who reused it, never a new identity). A
     FAIL over an identical receipt_id DELETES the receipt: identical inputs
     with a different outcome mean the guarantee is not stable, and a stale
-    PASS must never launder that.
+    PASS must never launder that. A NOT_RUN row (cancelled, skipped, or a
+    forced NOT_RUN for an undeclared omission) invalidates any receipt
+    stored for the same identity: a guarantee whose latest outcome is "it
+    did not run" must never be credited from a PASS that predates it.
     """
     with open(args.plan, encoding="utf-8") as handle:
         plan = json.load(handle)
@@ -1642,15 +1815,30 @@ def cmd_receipts_record(args):
                 if prefix in note:
                     log_path = note.split(prefix, 1)[1].split(";", 1)[0].strip()
                     break
+            # The log copy must exist AND match its recorded SHA, or the
+            # receipt carries no readable evidence at all: a receipt whose
+            # log is missing or corrupt accredits nothing, so it is never
+            # written (a "-"-SHA receipt would be unverifiable forever).
             log_sha = "-"
             log_copy = os.path.join(store_dir, f"{safe_receipt_name(gate_name)}.receipt.log")
             if log_path != "-" and os.path.exists(log_path):
                 log_sha = _hash_file(log_path)
-                try:
-                    with open(log_path, "rb") as src, open(log_copy, "wb") as dst:
-                        dst.write(src.read())
-                except OSError:
-                    log_sha = "-"
+                if log_sha is not None:
+                    try:
+                        with open(log_path, "rb") as src:
+                            _write_bytes_atomically(log_copy, src.read())
+                    except OSError:
+                        # The copy could not be written: without a readable
+                        # copy there is no evidence to point at, so the
+                        # receipt records no log and stays uncredited.
+                        log_sha = "-"
+            if log_sha == "-":
+                print(
+                    f"recibo no registrado para {gate_name}: la copia verificable del log "
+                    "no se pudo escribir (sin evidencia no hay acreditation)",
+                    file=sys.stderr,
+                )
+                continue
             receipt = {
                 "schema": RECEIPT_SCHEMA,
                 "gate": gate_name,
@@ -1667,13 +1855,13 @@ def cmd_receipts_record(args):
                 },
                 "inputs": {
                     "sources": None,  # recomputed on check; id is the binding
+                    "relevant_environment": compute_relevant_environment(gate),
+                    "lane": compute_lane_binding(gate),
                 },
-                "log": log_copy if log_sha != "-" else "-",
+                "log": log_copy,
                 "log_sha256": log_sha,
             }
-            with open(receipt_path, "w", encoding="utf-8") as handle:
-                json.dump(receipt, handle, indent=2, ensure_ascii=False)
-                handle.write("\n")
+            _write_receipt_atomically(receipt, receipt_path)
             recorded += 1
         elif status == "RECEIPT":
             decision = decisions.get(gate_name, {})
@@ -1688,10 +1876,51 @@ def cmd_receipts_record(args):
                 runner = stored.setdefault("reuse_provenance", [])
                 runner.append({"run_id": args.run_id, "commit": args.commit})
                 stored["reuses"] = int(stored.get("reuses") or 0) + 1
-                with open(receipt_path, "w", encoding="utf-8") as handle:
-                    json.dump(stored, handle, indent=2, ensure_ascii=False)
-                    handle.write("\n")
+                _write_receipt_atomically(stored, receipt_path)
                 reused += 1
+        elif status == "NOT_RUN":
+            # A cancel/skip forces NOT_RUN AFTER a stored PASS over the same
+            # identity would let the next run credit a guarantee whose latest
+            # outcome was "it did not run": the stale receipt is deleted so
+            # the guarantee re-executes. A NOT_RUN whose identity cannot be
+            # recomputed also invalidates (fail closed: an unprovable
+            # receipt never survives a run that could not execute the
+            # guarantee). A NOT_RUN over DIFFERENT inputs leaves the stored
+            # receipt alone: it belongs to another state of the tree, not
+            # to this one.
+            stored_latest = None
+            if os.path.exists(receipt_path):
+                try:
+                    with open(receipt_path, encoding="utf-8") as handle:
+                        stored_latest = json.load(handle)
+                except (OSError, json.JSONDecodeError):
+                    stored_latest = None
+                expected_id = decisions.get(gate_name, {}).get("receipt_id")
+                if not expected_id:
+                    try:
+                        expected_id = compute_receipt_id(
+                            gate, root, by_name, manifest, overlay_paths
+                        )
+                    except Exception:
+                        expected_id = None
+                if expected_id is None:
+                    reason_delete = "sin identidad computable"
+                elif (
+                    stored_latest is not None
+                    and stored_latest.get("receipt_id") == expected_id
+                ):
+                    reason_delete = "entradas identicas"
+                else:
+                    reason_delete = None
+                if reason_delete is not None:
+                    try:
+                        os.remove(receipt_path)
+                    except OSError:
+                        pass
+                    print(
+                        f"recibo invalidado por NOT_RUN ({reason_delete}): {gate_name}",
+                        file=sys.stderr,
+                    )
         elif status == "FAIL":
             # Identical inputs must not keep a PASS receipt after a FAIL:
             # delete it so the next run re-executes instead of laundering

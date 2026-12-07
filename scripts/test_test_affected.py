@@ -2704,6 +2704,407 @@ class SelectionCauseReceiptTests(unittest.TestCase):
             self.assertNotEqual(first_ids, second_ids, "the receipt identity must change with the policy input")
 
 
+class RelevantEnvironmentReceiptTests(unittest.TestCase):
+    """A receipt binds to the relevant environment the guarantee reads:
+    swapping the integration endpoint (or its absence/presence) must
+    invalidate the stored receipt even when every file input is identical."""
+
+    def setUp(self):
+        self._patcher = mock.patch.dict(os.environ, {}, clear=False)
+        self._patcher.start()
+        self.addCleanup(self._patcher.stop)
+
+    def test_endpoint_swap_invalidates_the_receipt_identity(self):
+        gate = {
+            "gate": "test:alpha",
+            "kind": "test",
+            "package": "alpha",
+            "command": "cargo test -p alpha",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            os.environ.pop("HODEI_GRAPH_IT_ENDPOINT", None)
+            id_without = planner.compute_receipt_id(gate, str(root), {}, {})
+            os.environ["HODEI_GRAPH_IT_ENDPOINT"] = "127.0.0.1:9080"
+            id_with = planner.compute_receipt_id(gate, str(root), {}, {})
+            os.environ["HODEI_GRAPH_IT_ENDPOINT"] = "127.0.0.1:9999"
+            id_other = planner.compute_receipt_id(gate, str(root), {}, {})
+        self.assertNotEqual(id_without, id_with, "absence vs presence of the endpoint must change the identity")
+        self.assertNotEqual(id_with, id_other, "a different endpoint must change the identity")
+        self.assertNotEqual(id_without, id_other)
+
+    def test_runner_only_environment_never_enters_the_identity(self):
+        gate = {
+            "gate": "test:alpha",
+            "kind": "test",
+            "package": "alpha",
+            "command": "cargo test -p alpha",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            saved = {k: os.environ.get(k) for k in ("USER", "HOME", "SESSION_ID", "AGENT_NAME")}
+            try:
+                for key in saved:
+                    os.environ.pop(key, None)
+                first = planner.compute_receipt_id(gate, str(root), {}, {})
+                os.environ["USER"] = "someone-else"
+                os.environ["HOME"] = "/home/someone-else"
+                os.environ["SESSION_ID"] = "another-session"
+                os.environ["AGENT_NAME"] = "another-agent"
+                second = planner.compute_receipt_id(gate, str(root), {}, {})
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        os.environ.pop(key, None)
+                    else:
+                        os.environ[key] = value
+        self.assertEqual(
+            first, second,
+            "host/runner provenance must never change the receipt identity",
+        )
+
+    def test_lane_binding_part_of_the_identity(self):
+        gate = dict(
+            gate="test:alpha",
+            kind="test",
+            package="alpha",
+            command="cargo test -p alpha",
+            isolation="isolated",
+            parallelizable=True,
+            shared_resources=[],
+            test_threads=None,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            parallel = planner.compute_receipt_id(gate, str(root), {}, {})
+            serialized = dict(gate)
+            serialized.update(
+                isolation="exclusive",
+                parallelizable=False,
+                shared_resources=["dgraph", "ports"],
+                test_threads=1,
+            )
+            exclusive = planner.compute_receipt_id(serialized, str(root), {}, {})
+        self.assertNotEqual(
+            parallel, exclusive,
+            "the same command over a different execution lane is a different run",
+        )
+
+
+class ToolchainReceiptBindingTests(unittest.TestCase):
+    """The toolchain files a gate binds to (rust-toolchain, clippy.toml...)
+    are relevant inputs: editing them must invalidate every stored receipt
+    of the gates they shape, without touching any source file."""
+
+    def test_toolchain_edit_invalidates_the_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt_tests = ExecutionReceiptTests()
+            bin_dir, trace_dir = receipt_tests._make_receipt_repo(root)
+            (root / "rust-toolchain").write_text("1.80\n", encoding="utf-8")
+            env_extra = {"RECEIPT_STUB": str(root / "bin" / "receipt_stub")}
+
+            first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            events_after_first = [
+                e for e in _read_trace_events(trace_dir) if e.get("kind") == "run"
+            ]
+
+            (root / "rust-toolchain").write_text("1.81\n", encoding="utf-8")
+
+            second = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            events_after_second = [
+                e for e in _read_trace_events(trace_dir) if e.get("kind") == "run"
+            ]
+            self.assertEqual(
+                len(events_after_second),
+                len(events_after_first) + 2,
+                "a toolchain change must re-execute both guarantees",
+            )
+
+
+class ReceiptLogIntegrityTests(unittest.TestCase):
+    """The log copy is the evidence a receipt points at: a vanished copy or
+    a mismatched SHA makes the credit unverifiable, so the next run must
+    re-execute instead of crediting an unreadable receipt."""
+
+    def setUp(self):
+        self._patcher = mock.patch.dict(os.environ, {}, clear=False)
+        self._patcher.start()
+        self.addCleanup(self._patcher.stop)
+
+    def test_receipt_with_vanished_log_copy_is_never_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt_tests = ExecutionReceiptTests()
+            bin_dir, trace_dir = receipt_tests._make_receipt_repo(root)
+            env_extra = {"RECEIPT_STUB": str(root / "bin" / "receipt_stub")}
+            first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            store = receipt_tests._receipt_store(root)
+            logs = sorted(store.glob("*.receipt.log"))
+            self.assertTrue(logs, "run 1 leaves a log copy per receipt")
+            for log_copy in logs:
+                os.unlink(log_copy)
+
+            second = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            for gate in report["gates"]:
+                self.assertEqual(
+                    gate["accreditation"], "executed", gate.get("note", "")
+                )
+
+    def test_receipt_with_tampered_log_copy_is_never_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt_tests = ExecutionReceiptTests()
+            bin_dir, trace_dir = receipt_tests._make_receipt_repo(root)
+            env_extra = {"RECEIPT_STUB": str(root / "bin" / "receipt_stub")}
+            first = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            store = receipt_tests._receipt_store(root)
+            for log_copy in sorted(store.glob("*.receipt.log")):
+                log_copy.write_text("tampered evidence\n", encoding="utf-8")
+
+            second = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            for gate in report["gates"]:
+                self.assertEqual(
+                    gate["accreditation"], "executed", gate.get("note", "")
+                )
+
+    def test_receipt_unwritable_log_is_not_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            receipt_tests = ExecutionReceiptTests()
+            bin_dir, trace_dir = receipt_tests._make_receipt_repo(root)
+            env_extra = {"RECEIPT_STUB": str(root / "bin" / "receipt_stub")}
+            # The fake gate's PASS note points at a log path that does not
+            # exist: recording must fail closed (no receipt at all), never
+            # publish a receipt whose log is "-".
+            planner_receipts_record = planner.cmd_receipts_record
+            plan = receipt_tests._receipt_plan()
+            plan_fixture = json.loads((root / "plan-fixture.json").read_text(encoding="utf-8"))
+            self.assertEqual(plan_fixture["gates"][0]["gate"], "test:alpha")
+            args = argparse.Namespace(
+                plan=str(root / "plan-fixture.json"),
+                root=str(root),
+                results=None,
+                decisions="",
+                manifest="",
+                store_dir=str(root / "store"),
+                metadata_cache="",
+                run_id="run.test",
+                commit="c" * 40,
+            )
+            src_lib = root / "alpha" / "src"
+            src_lib.mkdir(parents=True, exist_ok=True)
+            (src_lib / "lib.rs").write_text("pub fn alpha() {}\n", encoding="utf-8")
+            results = root / "results.tsv"
+            results.write_text(
+                "\t".join([
+                    "test:alpha", "PASS", "10", "0",
+                    "log: /nonexistent/path/that/was/never/written.log",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            args.results = str(results)
+            metadata = planner.load_metadata(str(root)) if (root / "Cargo.toml").exists() else None
+            del metadata  # the fixture synthesizes metadata via the fake cargo
+            # The fixture synthesizes metadata through the fake cargo binary;
+            # hand the recorder a matching cache so it does not invoke cargo.
+            cache = root / "metadata.json"
+            packages = [
+                {
+                    "name": "alpha",
+                    "manifest_path": str(root / "alpha" / "Cargo.toml"),
+                    "targets": [{
+                        "name": "alpha",
+                        "kind": ["lib"],
+                        "src_path": str(root / "alpha" / "src" / "lib.rs"),
+                    }],
+                    "dependencies": [],
+                },
+                {
+                    "name": "beta",
+                    "manifest_path": str(root / "beta" / "Cargo.toml"),
+                    "targets": [{
+                        "name": "beta",
+                        "kind": ["lib"],
+                        "src_path": str(root / "beta" / "src" / "lib.rs"),
+                    }],
+                    "dependencies": [],
+                },
+            ]
+            cache.write_text(json.dumps({"packages": packages}), encoding="utf-8")
+            args.metadata_cache = str(cache)
+            planner_receipts_record(args)
+            receipts = sorted((root / "store").glob("*.receipt.json"))
+            self.assertEqual(
+                receipts, [],
+                "a receipt whose log copy is missing must never be recorded",
+            )
+
+
+class CancellationReceiptInvalidationTests(unittest.TestCase):
+    """A gate cancelled mid-run lands NOT_RUN; a stored PASS receipt over
+    the same identity must not survive it, or the next run would credit a
+    guarantee whose latest outcome was 'it did not run'."""
+
+    def test_cancelled_gate_deletes_its_stored_receipt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            budget_tests = BudgetCancellationTests()
+            plan = budget_tests._budget_plan()
+            bin_dir, trace_dir = _make_executor_repo(
+                root, plan, budget_tests._sleeper_cargo_body()
+            )
+            env_extra: dict[str, str] = {}
+
+            # Run 1 with a tiny budget: the slow gate is cancelled mid-run
+            # (its fake cargo appends the run event BEFORE sleeping) and
+            # never records a receipt; nothing executed can be credited.
+            first = _run_affected_sh(
+                root, bin_dir, trace_dir,
+                extra_args=["--budget-seconds", "2"], extra_env=env_extra,
+            )
+            self.assertNotEqual(first.returncode, 0, first.stdout + first.stderr)
+            store = root / "target" / "test-affected" / "receipts"
+            self.assertFalse(
+                (store / "test_slow.receipt.json").exists(),
+                "a cancelled gate must never leave a receipt",
+            )
+
+            # Run 2 without budget: everything runs. The stored receipts of
+            # run 1 were never written for slow (it was cancelled), so slow
+            # executes its full second attempt here; the run counts what
+            # each run did, and run 2 must credit slow by EXECUTION, not by
+            # a receipt that never existed.
+            second = _run_affected_sh(root, bin_dir, trace_dir, extra_env=env_extra)
+            self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            by_gate = {g["gate"]: g for g in report["gates"]}
+            self.assertEqual(by_gate["test:slow"]["accreditation"], "executed")
+
+    def test_forced_not_run_over_identical_inputs_deletes_the_stored_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = root / "store"
+            store.mkdir(parents=True, exist_ok=True)
+            src = root / "alpha" / "src"
+            src.mkdir(parents=True, exist_ok=True)
+            (src / "lib.rs").write_text("pub fn alpha() {}\n", encoding="utf-8")
+            plan = ExecutionReceiptTests._receipt_plan()
+            (root / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+            cache = root / "metadata.json"
+            packages = [
+                {
+                    "name": "alpha",
+                    "manifest_path": str(root / "alpha" / "Cargo.toml"),
+                    "targets": [{
+                        "name": "alpha",
+                        "kind": ["lib"],
+                        "src_path": str(root / "alpha" / "src" / "lib.rs"),
+                    }],
+                    "dependencies": [],
+                },
+                {
+                    "name": "beta",
+                    "manifest_path": str(root / "beta" / "Cargo.toml"),
+                    "targets": [{
+                        "name": "beta",
+                        "kind": ["lib"],
+                        "src_path": str(root / "beta" / "src" / "lib.rs"),
+                    }],
+                    "dependencies": [],
+                },
+            ]
+            cache.write_text(json.dumps({"packages": packages}), encoding="utf-8")
+
+            # Seed a stored PASS receipt by hand with the identity the
+            # recorder would compute for alpha right now.
+            gate = plan["gates"][0]
+            receipt_id = planner.compute_receipt_id(gate, str(root), {"alpha": planner.Package({
+                "name": "alpha",
+                "manifest_path": str(root / "alpha" / "Cargo.toml"),
+                "targets": [{"name": "alpha", "kind": ["lib"], "src_path": str(src / "lib.rs")}],
+                "dependencies": [],
+            })}, {})
+            receipt = {
+                "schema": planner.RECEIPT_SCHEMA,
+                "gate": "test:alpha",
+                "receipt_id": receipt_id,
+                "status": "PASS",
+                "log": "-",
+                "log_sha256": "-",
+            }
+            receipt_path = store / "test_alpha.receipt.json"
+            receipt_path.write_text(json.dumps(receipt), encoding="utf-8")
+
+            # The same run reports test:alpha as NOT_RUN (cancelled) over
+            # identical inputs: the stored PASS must be deleted.
+            results = root / "results.tsv"
+            results.write_text(
+                "\t".join([
+                    "test:alpha", "NOT_RUN", "0", "143",
+                    "cancelado por presupuesto agotado (fencing de grupos propios); codigo de salida 143",
+                ]) + "\n"
+                + "\t".join([
+                    "test:beta", "PASS", "10", "0", "log: /tmp/whatever.log",
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            log = root / "beta.log"
+            log.write_text("beta ran\n", encoding="utf-8")
+            args = argparse.Namespace(
+                plan=str(root / "plan.json"),
+                root=str(root),
+                results=str(results),
+                decisions=str(root / "decisions.tsv"),
+                manifest="",
+                store_dir=str(store),
+                metadata_cache=str(cache),
+                run_id="run.cancel",
+                commit="c" * 40,
+            )
+            (root / "decisions.tsv").write_text("", encoding="utf-8")
+            planner.cmd_receipts_record(args)
+
+            self.assertFalse(
+                receipt_path.exists(),
+                "a stored PASS must not survive a NOT_RUN over identical inputs",
+            )
+
+
+class AtomicReceiptPublicationTests(unittest.TestCase):
+    """A receipt file is published by rename over a fully written temp
+    file: a reader either sees the old receipt or the new one, never a
+    half-written document."""
+
+    def test_write_receipt_atomically_leaves_no_temp_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            receipt = {"schema": planner.RECEIPT_SCHEMA, "gate": "test:x", "status": "PASS"}
+            target = store / "test_x.receipt.json"
+            planner._write_receipt_atomically(receipt, str(target))
+            published = json.loads(target.read_text(encoding="utf-8"))
+            self.assertEqual(published["gate"], "test:x")
+            leftovers = [p for p in store.iterdir() if p.suffix == ".tmp"]
+            self.assertEqual(leftovers, [], "the temp file must be renamed away")
+
+    def test_log_copy_is_written_atomically(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp)
+            target = store / "test_x.receipt.log"
+            planner._write_bytes_atomically(str(target), b"evidence bytes\n")
+            self.assertEqual(target.read_bytes(), b"evidence bytes\n")
+            leftovers = [p for p in store.iterdir() if p.suffix == ".tmp"]
+            self.assertEqual(leftovers, [], "the temp log must be renamed away")
+
+
 def _rmtree(path: Path) -> None:
     import shutil
 

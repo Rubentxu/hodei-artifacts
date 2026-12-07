@@ -770,14 +770,18 @@ run_step() {
     rm -f "${usage}"
 }
 
-# Parse the cargo test log into structured counts (HSP-398 F14). The old
-# predicate only fired with passed == 0, so "1 passed + 1 ignored" was
-# accredited PASS with a guarantee never executed, and so was an empty run
-# ("0 passed; 0 failed; 0 ignored"). Now the executor decides from the
-# counts: only executed guarantees (with every omission declared optional
-# by the toolchain) may be accredited PASS.
+# Parse the cargo test log into structured counts. The old predicate only
+# fired with passed == 0, so "1 passed + 1 ignored" was accredited PASS with
+# a guarantee never executed, and so was an empty run ("0 passed; 0 failed;
+# 0 ignored"). Now the executor decides from the counts: only executed
+# guarantees (with every omission declared optional by the toolchain) may
+# be accredited PASS.
 # Output lines: "COUNTS<TAB>passed<TAB>failed<TAB>ignored<TAB>markers" and
 # one "IGNORED<TAB><test name>" per individually named ignored test.
+# With CAPTURE=1 the wrapper adds --show-output so a test that prints a
+# skip marker and returns early leaves the marker IN the log (a default
+# cargo run swallows the stdout of passing tests, which would leave a
+# skipped-but-PASS guarantee with no marker to notice).
 detect_test_results() {
     local log="$1"
     awk '
@@ -813,7 +817,7 @@ detect_test_results() {
     ' "${log}" 2>/dev/null
 }
 
-# Classify the outcome of a cargo test gate from its log (HSP-398 F14).
+# Classify the outcome of a cargo test gate from its log.
 # Sets CLASS_STATUS and CLASS_NOTE. The guarantee of a mandatory gate is
 # PASS only when tests executed AND every omission is declared optional by
 # the toolchain (#[ignore] via the binary's --list, or a ```ignore doctest
@@ -847,6 +851,32 @@ classify_cargo_outcome() {
         fi
         return 0
     fi
+    # A test that printed a skip marker (and returned early) but still left
+    # the summary line green is NOT a partial pass: the skipped check ran
+    # nothing. The planner's declaration check rejects these markers (only
+    # #[ignore]/doctest fences are legitimate), so the gate lands NOT_RUN
+    # with the marker itself in the note.
+    if [ "${passed}" -gt 0 ] && [ "${markers}" -gt 0 ]; then
+        local verdict
+        if verdict="$(python3 "${PLANNER}" check-omissions \
+                --plan "${RUN_DIR}/plan.json" \
+                --root "${GIT_ROOT}" \
+                --gate "${gate}" \
+                --log "${log}" \
+                --manifest "${SCHEDULE_DIR}/artifacts.tsv" \
+                --metadata-cache "${RUN_DIR}/metadata.json")"; then
+            local declared_count
+            declared_count="$(printf '%s\n' "${verdict}" | awk -F'\t' '$1 == "DECLARED" {print $2}')"
+            CLASS_STATUS="PASS"
+            CLASS_NOTE="log: ${log}; omitidas declaradas opcionales por el toolchain: ${declared_count:-0} (#[ignore]/valla doctest)"
+        else
+            local undeclared
+            undeclared="$(printf '%s\n' "${verdict}" | awk -F'\t' '$1 == "UNDECLARED" {print $2}' | paste -sd ';' -)"
+            CLASS_STATUS="NOT_RUN"
+            CLASS_NOTE="marcadores de omision no declarados en el plan (nunca son un pase): ${undeclared:-sin detalle}; log: ${log}"
+        fi
+        return 0
+    fi
     if [ "${ignored}" -gt 0 ] || [ "${markers}" -gt 0 ]; then
         local verdict undeclared declared_count
         if verdict="$(python3 "${PLANNER}" check-omissions \
@@ -868,6 +898,62 @@ classify_cargo_outcome() {
     fi
     CLASS_STATUS="PASS"
     CLASS_NOTE="log: ${log}"
+}
+
+# Precondition of a cargo test gate's environment: a check the guarantee
+# would refuse to answer (a missing integration endpoint the suite skips
+# itself over, or an explicit require-it demand left unsatisfied) is
+# evaluated BEFORE the gate runs or its receipt is consumed, so neither the
+# execution nor the reuse can miss it. Sets PRECOND_STATUS to one of:
+#   OK        nothing demands attention: run or reuse as usual
+#   NOT_RUN   the suite would skip itself: the gate is declared NOT_RUN
+#   FAIL      an explicit require-it demand is unsatisfied: strict failure
+# PRECOND_NOTE carries the reason either way.
+cargo_precondition_status() {
+    local gate="$1"
+    local command="$2"
+    PRECOND_STATUS="OK"
+    PRECOND_NOTE=""
+    case "${command}" in
+        cargo\ test*)
+            if [ -n "${HODEI_GRAPH_IT_ENDPOINT:-}" ]; then
+                return 0
+            fi
+            # Only a package that actually hosts gated IT suites (a *_it
+            # target reading the endpoint) would skip itself over the
+            # missing endpoint; anything else runs normally.
+            local package
+            package="$(python3 - "${RUN_DIR}/plan.json" "${gate}" <<'PYPKG'
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as handle:
+    plan = json.load(handle)
+for gate in plan.get("gates", []):
+    if gate.get("gate") == sys.argv[2]:
+        print(gate.get("package") or "-")
+        break
+PYPKG
+)"
+            [ "${package}" != "-" ] || return 0
+            local search_paths=()
+            if [ -d "crates/${package}/tests" ]; then
+                search_paths+=("crates/${package}/tests")
+            fi
+            if [ -d "${GIT_ROOT}/tests" ]; then
+                search_paths+=("${GIT_ROOT}/tests")
+            fi
+            [ "${#search_paths[@]}" -gt 0 ] || return 0
+            local gated_sources
+            gated_sources="$(grep -rls --include='*.rs' "HODEI_GRAPH_IT_ENDPOINT" "${search_paths[@]}" 2>/dev/null || true)"
+            [ -n "${gated_sources}" ] || return 0
+            if printf '%s\n' "${gated_sources}" | xargs grep -lqs "HODEI_REQUIRE_IT" 2>/dev/null; then
+                PRECOND_STATUS="FAIL"
+                PRECOND_NOTE="HODEI_REQUIRE_IT declarado en los tests de ${package} pero HODEI_GRAPH_IT_ENDPOINT no esta definida"
+            else
+                PRECOND_STATUS="NOT_RUN"
+                PRECOND_NOTE="HODEI_GRAPH_IT_ENDPOINT no esta definida: los targets *_it de ${package} se saltan a si mismos y no prueban nada"
+            fi
+            ;;
+    esac
 }
 
 # Phase 1: execute grouped compile_plan steps once before any test lane runs.
@@ -985,6 +1071,24 @@ run_gate() {
             ;;
     esac
 
+    # Precondition FIRST: a check the suite would skip itself over (or an
+    # unsatisfied require-it demand) is evaluated BEFORE consuming the
+    # receipt or executing the command — neither path may miss it.
+    cargo_precondition_status "${gate}" "${command}"
+    if [ "${PRECOND_STATUS}" != "OK" ]; then
+        if [ "${PRECOND_STATUS}" = "FAIL" ]; then
+            write_result_file "${result_file}" "${gate}" "FAIL" 0 1 "${PRECOND_NOTE}; log: ${log}"
+            append_phase_file "${phase_file}" "${gate}" execution FAIL 0 UNKNOWN UNKNOWN UNKNOWN
+            printf '  %-28s %-8s %s\n' "${gate}" "FAIL" "${PRECOND_NOTE}"
+            return 0
+        fi
+        write_result_file "${result_file}" "${gate}" "NOT_RUN" 0 77 "${PRECOND_NOTE}"
+        append_phase_file "${phase_file}" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+        printf '  %-28s %-8s %s\n' "${gate}" "NOT_RUN" "${PRECOND_NOTE}"
+        echo "  ${PRECOND_NOTE}" >&2
+        return 0
+    fi
+
     echo "── ${gate} [${lane}] ──"
     echo "  porque ${reason}"
     echo "  ${command}"
@@ -1049,6 +1153,18 @@ run_gate() {
                     exec_command="${exec_command} -- --test-threads=1"
                 fi
             fi
+            # The captured output must include the stdout of PASSING tests:
+            # without --show-output a test that prints a skip marker and
+            # returns early leaves no marker in the log, and the false pass
+            # below could not be noticed by anyone.
+            if [ "${exec_command#cargo test }" != "${exec_command}" ] \
+                && [[ "${exec_command}" != *"--show-output"* ]]; then
+                if [[ "${exec_command}" == *" -- "* ]]; then
+                    exec_command="${exec_command} --show-output"
+                else
+                    exec_command="${exec_command} -- --show-output"
+                fi
+            fi
 
             run_step "${exec_command}" "${log}"
             exit_code="${STEP_EXIT}"
@@ -1104,7 +1220,16 @@ run_gate() {
                 cp "${link_log}" "${log}"
                 append_phase_file "${phase_file}" "${gate}" execution NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
             else
-                run_step "${command}" "${log}"
+                local legacy_exec="${command}"
+                # Same capture rule as the compile_plan path: the stdout of
+                # passing tests must reach the log, or an early-exit skip
+                # would leave no trace to classify.
+                if [[ "${legacy_exec}" == *" -- "* ]]; then
+                    legacy_exec="${legacy_exec} --show-output"
+                else
+                    legacy_exec="${legacy_exec} -- --show-output"
+                fi
+                run_step "${legacy_exec}" "${log}"
                 duration=$(( duration + STEP_MS ))
                 exit_code="${STEP_EXIT}"
                 if [ "${exit_code}" -eq 0 ]; then
