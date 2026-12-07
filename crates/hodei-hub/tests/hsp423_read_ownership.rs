@@ -15,8 +15,8 @@
 //! oracle is a number: a bounded read never asks for the whole body and
 //! never consumes more than one chunk past its declared length.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{
@@ -178,7 +178,11 @@ impl BlobReadSession for TheLyingSession {
 }
 
 /// A strict reader over the lying source, with its own temporal spool.
-fn a_strict_reader(store: Arc<TheLyingSource>, spool: &TempDir, small_limit: u64) -> VerifiedReader {
+fn a_strict_reader(
+    store: Arc<TheLyingSource>,
+    spool: &TempDir,
+    small_limit: u64,
+) -> VerifiedReader {
     VerifiedReader::strict(store, None, spool.path(), small_limit)
 }
 
@@ -204,7 +208,10 @@ async fn a_small_read_of_a_lying_source_never_materializes_the_whole_body() {
     let answer = reader.the_whole(&digest, Some(declared)).await;
     match answer {
         Err(VerifiedReadError::LengthContradiction { expected, found }) => {
-            assert_eq!(expected, declared, "the contradiction names the declared length");
+            assert_eq!(
+                expected, declared,
+                "the contradiction names the declared length"
+            );
             assert!(
                 found > declared,
                 "the contradiction names what the source carried past the declared length"
@@ -254,7 +261,10 @@ async fn a_spooled_read_of_a_lying_source_never_writes_past_its_reservation() {
     let answer = reader.the_whole(&digest, Some(declared)).await;
     match answer {
         Err(VerifiedReadError::LengthContradiction { expected, found }) => {
-            assert_eq!(expected, declared, "the contradiction names the declared length");
+            assert_eq!(
+                expected, declared,
+                "the contradiction names the declared length"
+            );
             assert!(
                 found > declared,
                 "the contradiction names what the source carried past the declared length"
@@ -316,8 +326,14 @@ async fn a_serving_reads_every_chunk_from_one_descriptor() {
     let mut offset = 0u64;
     while offset < total {
         let wanted = hodei_hub::verified_read::VerifiedSpool::the_chunk_bytes().min(total - offset);
-        let bytes = serving.the_interval(offset, wanted).await.expect("the chunk");
-        assert!(!bytes.is_empty(), "the serving never answers a silent short read");
+        let bytes = serving
+            .the_interval(offset, wanted)
+            .await
+            .expect("the chunk");
+        assert!(
+            !bytes.is_empty(),
+            "the serving never answers a silent short read"
+        );
         offset += bytes.len() as u64;
         collected.extend_from_slice(&bytes);
     }
@@ -334,7 +350,9 @@ async fn a_serving_reads_every_chunk_from_one_descriptor() {
         "the private file died with the serving that held it"
     );
     assert_eq!(
-        std::fs::read_dir(spool_place.path()).expect("the spool directory").count(),
+        std::fs::read_dir(spool_place.path())
+            .expect("the spool directory")
+            .count(),
         0,
         "no spool file is left behind"
     );
@@ -372,7 +390,9 @@ async fn a_serving_refuses_a_name_that_stopped_proving_the_verified_file() {
     );
     // The refused serving leaves nothing behind.
     assert_eq!(
-        std::fs::read_dir(spool_place.path()).expect("the spool directory").count(),
+        std::fs::read_dir(spool_place.path())
+            .expect("the spool directory")
+            .count(),
         0,
         "the refused serving cleaned the private file"
     );

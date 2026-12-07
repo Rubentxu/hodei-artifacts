@@ -1482,11 +1482,7 @@ pub(crate) fn the_verified_window_body(
 /// reservation with it.
 enum TheSpoolWindow {
     /// The verified spool, not yet opened for serving.
-    Closed(
-        hodei_hub::verified_read::VerifiedSpool,
-        u64,
-        u64,
-    ),
+    Closed(hodei_hub::verified_read::VerifiedSpool, u64, u64),
     /// The descriptor is open; the chunks flow from it.
     Open(hodei_hub::verified_read::VerifiedSpoolServing, u64, u64),
 }
@@ -2533,12 +2529,11 @@ mod tests {
         /// 416.
         #[test]
         fn the_store_range_verdict_stays_the_client_range_verdict() {
-            let translated = the_verified_error(&VerifiedReadError::Store(
-                BlobError::LengthMismatch {
+            let translated =
+                the_verified_error(&VerifiedReadError::Store(BlobError::LengthMismatch {
                     expected: 10,
                     found: 4,
-                },
-            ));
+                }));
             assert!(
                 matches!(
                     translated,

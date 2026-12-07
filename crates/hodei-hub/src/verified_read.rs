@@ -327,20 +327,21 @@ impl VerifiedSpool {
     pub async fn the_serving(self) -> Result<VerifiedSpoolServing, VerifiedReadError> {
         let path = self.path.clone();
         let identity = self.identity;
-        let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, VerifiedReadError> {
-            let file = std::fs::File::open(&path)
-                .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
-            if !identity.matches(&file) {
-                // The name opened is not the file that was verified: the
-                // strict read refuses instead of guessing.
-                return Err(VerifiedReadError::SpoolWrite(
-                    "the verified spool no longer holds the verified file".to_owned(),
-                ));
-            }
-            Ok(file)
-        })
-        .await
-        .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))??;
+        let file =
+            tokio::task::spawn_blocking(move || -> Result<std::fs::File, VerifiedReadError> {
+                let file = std::fs::File::open(&path)
+                    .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+                if !identity.matches(&file) {
+                    // The name opened is not the file that was verified: the
+                    // strict read refuses instead of guessing.
+                    return Err(VerifiedReadError::SpoolWrite(
+                        "the verified spool no longer holds the verified file".to_owned(),
+                    ));
+                }
+                Ok(file)
+            })
+            .await
+            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))??;
         self.serving_opens
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(VerifiedSpoolServing {
@@ -526,7 +527,9 @@ impl VerifiedSpoolServing {
     /// streaming serving holds one, so the number stays at the openings
     /// the transfers took, never one per fragment.
     pub fn the_serving_opens(&self) -> u64 {
-        self.spool.serving_opens.load(std::sync::atomic::Ordering::SeqCst)
+        self.spool
+            .serving_opens
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The private name of the spool this serving reads, for the
@@ -1564,7 +1567,10 @@ mod tests {
         let mut guard = SpoolGuard::create(directory.path())
             .await
             .expect("the spool");
-        guard.write(b"private bytes").expect("the chunk");
+        guard
+            .write(bytes::Bytes::from_static(b"private bytes"))
+            .await
+            .expect("the chunk");
         let path = guard
             .path
             .clone()

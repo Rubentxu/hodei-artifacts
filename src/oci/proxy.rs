@@ -1605,8 +1605,7 @@ mod tests {
     // and never zero times.
 
     use hodei_catalog::{
-        CatalogWriter, ChecksumEvidence, CatalogError, ProvenanceLedger, ProvenanceReceipt,
-        ReceiptOutcome,
+        CatalogError, ChecksumEvidence, ProvenanceLedger, ProvenanceReceipt, ReceiptOutcome,
     };
 
     /// The ledger that says the upstream backs the copy: one receipt
@@ -1700,13 +1699,14 @@ mod tests {
             fetched_at: now,
         };
 
-        let policy = crate::proxy::egress::EgressPolicy::new(vec![crate::proxy::egress::AllowedHost {
-            host: "127.0.0.1".to_string(),
-            port: Some(9),
-            allow_private: true,
-            allow_http: true,
-        }])
-        .expect("the egress policy holds");
+        let policy =
+            crate::proxy::egress::EgressPolicy::new(vec![crate::proxy::egress::AllowedHost {
+                host: "127.0.0.1".to_string(),
+                port: Some(9),
+                allow_private: true,
+                allow_http: true,
+            }])
+            .expect("the egress policy holds");
         let fetcher = crate::proxy::fetch::ProxyFetcher::new(
             policy,
             crate::proxy::fetch::FetchLimits::default(),
@@ -1742,26 +1742,26 @@ mod tests {
         // The row: the CAS bytes the repository references.
         hodei_catalog::CatalogWriter::publish(
             &*harness.catalog,
-                "acme",
-                hodei_catalog::Publication {
-                    repository: "mirror".to_string(),
-                    asset_path: format!("blobs/{hex}"),
-                    coordinates: PackageCoordinates {
-                        package_name: format!("blobs/{hex}"),
-                        package_version: hex.clone(),
-                    },
-                    digest: ContentDigest::sha256(hex.clone()),
-                    size_bytes: content.len() as u64,
-                    tags: Vec::new(),
-                    actor: "test".to_string(),
-                    correlation_id: "test".to_string(),
-                    overwrite: true,
-                    precondition: None,
-                    subject: None,
+            "acme",
+            hodei_catalog::Publication {
+                repository: "mirror".to_string(),
+                asset_path: format!("blobs/{hex}"),
+                coordinates: PackageCoordinates {
+                    package_name: format!("blobs/{hex}"),
+                    package_version: hex.clone(),
                 },
-            )
-            .await
-            .expect("the blob row");
+                digest: ContentDigest::sha256(hex.clone()),
+                size_bytes: content.len() as u64,
+                tags: Vec::new(),
+                actor: "test".to_string(),
+                correlation_id: "test".to_string(),
+                overwrite: true,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("the blob row");
 
         let descriptor = RepositoryDescriptor {
             repo_key: "mirror".to_string(),
@@ -1852,8 +1852,7 @@ mod tests {
         // The copy rots behind the cache's back: the serving refuses it
         // -- verified once, never served, never trusted.
         let path = {
-            let store =
-                FileBlobStore::new(fixture._cas.path().join("cas")).expect("the cas store");
+            let store = FileBlobStore::new(fixture._cas.path().join("cas")).expect("the cas store");
             store.the_path_of(&fixture.asset.digest)
         };
         std::fs::write(&path, b"rotted bytes behind the cache").expect("the rot is planted");

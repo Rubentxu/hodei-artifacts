@@ -3888,8 +3888,7 @@ mod hsp423_serving_admission {
             .expect("the serving is admitted");
         let pulse = budget.the_budget_pulse();
         assert_eq!(
-            pulse.available_pool_bytes,
-            chunk,
+            pulse.available_pool_bytes, chunk,
             "the chunk in flight is out of the pool while the lease lives"
         );
         drop(lease);
