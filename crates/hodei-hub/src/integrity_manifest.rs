@@ -1026,8 +1026,7 @@ mod tests {
             .await
             .expect("the store answers");
         assert!(evidence.is_none(), "no sidecar was written");
-        let answer =
-            the_verified_range(&store, &digest, Some(content.len() as u64), 0, 100).await;
+        let answer = the_verified_range(&store, &digest, Some(content.len() as u64), 0, 100).await;
         assert!(
             matches!(answer, Err(IntegrityManifestError::Absent)),
             "without evidence the range signal is Absent, not a refusal: {answer:?}"
