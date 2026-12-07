@@ -539,8 +539,8 @@ impl Relocator {
     /// Whether `store` verifiably holds the digest, judged WITHOUT collecting
     /// the object in the process: the size is measured first (the
     /// one call that bounds the rest), and the verdict comes from ONE
-    /// continuous read session hashed incrementally -- the bounded transfer of
-    /// The bounded transfer, consumed here, never rewritten. The ceiling applies to the
+    /// continuous read session hashed incrementally -- the bounded transfer,
+    /// consumed here, never rewritten. The ceiling applies to the
     /// metadata AND during the read, so a store that lies about its length is
     /// stopped by the same limit. The whole object never passes through the
     /// process. `Err` is the outcome that says why the copy cannot be
@@ -615,7 +615,7 @@ impl Relocator {
     /// that one kind of store, and ONLY there: a store that declares its
     /// sessions and fails the open anyway is having a transient break, and a
     /// pump that fails MID-transfer is the verdict, never a re-route (the
-    /// the bounded-transfer doctrine). Failure is logged, not hidden: the journal still
+    /// bounded-transfer doctrine). Failure is logged, not hidden: the journal still
     /// reads from the destination, so no read is lost.
     async fn restore_origin(&self, digest: &ContentDigest, deadline: Instant) -> bool {
         // The ceiling applies before anything is opened: a blob above it is
