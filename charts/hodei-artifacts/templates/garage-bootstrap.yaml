@@ -4,14 +4,14 @@
 {{- if not .Values.s3.existingSecret }}
 {{- fail "garage bootstrap requires s3.existingSecret (access-key-id and secret-access-key to import)" }}
 {{- end }}
-{{- /* HSP-426 (LSR-07): this ConfigMap carries THE Garage reconciler of
-the chart. It no longer runs as a post-install/post-upgrade hook Job: with
-`helm install --wait` Helm waits for the API to be Ready BEFORE running
-those hooks, while the API needs the bucket the reconciler creates to
-become Ready — a circular dependency (audit finding G11). The reconciler
-now runs as an init container of the API pod (deployment.yaml): the pod
-structurally cannot become Ready before the bucket exists, and Helm --wait
-converges instead of deadlocking. There is deliberately NO Job here. */}}
+{{- /* This ConfigMap carries THE Garage reconciler of the chart. It does
+not run as a post-install/post-upgrade hook Job: with `helm install --wait`
+Helm waits for the API to be Ready BEFORE running those hooks, while the
+API needs the bucket the reconciler creates to become Ready — a circular
+dependency. The reconciler runs as an init container of the API pod
+(deployment.yaml): the pod structurally cannot become Ready before the
+bucket exists, and Helm --wait converges instead of deadlocking. There is
+deliberately NO Job here. */}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -51,22 +51,45 @@ data:
       sleep 2
     done
 
-    # 1. Members first: the layout is only declared once EVERY expected
-    # member is connected. A 200 from the admin API with a partial cluster
-    # means the StatefulSet is still booting (parallel pod management, PVC
-    # binding, image pulls); it is never a reason to declare a layout.
-    connected() { printf '%s' "$1" | grep -o '"isUp":true' | grep -c . || true; }
+    # The admin API emits PRETTY-PRINTED JSON (serde_json to_string_pretty):
+    # "isUp": true, one field per line. Parsing is line-based and
+    # whitespace-tolerant; compact one-line JSON (the test double) parses
+    # the same way because every check is anchored on the field name, not
+    # on the spacing.
+    nodes_of() { # status json -> one "id|isUp|hostname|role" record per node
+      printf '%s\n' "$1" | awk '
+        /^[[:space:]]*"nodes"[[:space:]]*:[[:space:]]*\[/ { in_nodes = 1; next }
+        in_nodes && /^[[:space:]]*\][,]?[[:space:]]*$/     { in_nodes = 0; next }
+        in_nodes && /^[[:space:]]*\{[[:space:]]*,?[[:space:]]*$/ {
+          in_node = 1; id = ""; up = 0; host = "-"; roleless = 0; next
+        }
+        in_node && /^[[:space:]]*\},?[[:space:]]*$/ {
+          if (id != "") printf "%s|%s|%s|%s\n", id, (up ? "up" : "down"), host, (roleless ? "none" : "role")
+          in_node = 0; next
+        }
+        in_node && /"id"[[:space:]]*:/ {
+          line = $0; sub(/^[[:space:]]*"[^"]*"[[:space:]]*:[[:space:]]*"?/, "", line); sub(/"?,?[[:space:]]*$/, "", line); id = line
+        }
+        in_node && /"isUp"[[:space:]]*:/   { up = ($0 ~ /true/) }
+        in_node && /"hostname"[[:space:]]*:[[:space:]]*"/ {
+          line = $0; sub(/^[[:space:]]*"[^"]*"[[:space:]]*:[[:space:]]*"/, "", line); sub(/"?,?[[:space:]]*$/, "", line); host = line
+        }
+        in_node && /"role"[[:space:]]*:/   { roleless = ($0 ~ /null/) }
+      '
+    }
     i=0
     while :; do
       # A transport failure (the API still not listening) is a wait
       # iteration, never an abort: curl then reports code 000.
       status=$(api GET /v2/GetClusterStatus) || true
-      if [ "$(code)" = 200 ] && [ "$(connected "$status")" -ge "$EXPECTED_MEMBERS" ]; then
-        break
+      if [ "$(code)" = 200 ]; then
+        records=$(nodes_of "$status")
+        up=$(printf '%s\n' "$records" | grep -c '|up|' || true)
+        [ "${up:-0}" -ge "$EXPECTED_MEMBERS" ] && break
       fi
       i=$((i + 2))
       [ "$i" -le "$MEMBER_WAIT_SECS" ] || {
-        echo "only $(connected "$status" || echo 0) of $EXPECTED_MEMBERS expected members connected after ${MEMBER_WAIT_SECS}s: refusing to declare a layout over a partial cluster" >&2
+        echo "only ${up:-0} of $EXPECTED_MEMBERS expected members connected after ${MEMBER_WAIT_SECS}s: refusing to declare a layout over a partial cluster" >&2
         exit 1
       }
       sleep 2
@@ -90,27 +113,21 @@ data:
       fi
       printf '%s' "${LAYOUT_ZONE}"
     }
-    staged_of() { # status json -> roles for the members that still lack one
-      printf '%s' "$1" | sed 's/^{"layoutVersion":[0-9]*,"nodes":\[//; s/\]}$//' \
-        | sed 's/},{"id":/}\n{"id":/g' | {
-          out=""
-          # The last node has no trailing newline: the || keeps it from
-          # being dropped.
-          while IFS= read -r node || [ -n "$node" ]; do
-            [ -n "$node" ] || continue
-            case $node in *'"role":null'*) ;; *) continue ;; esac
-            case $node in *'"isUp":true'*) ;; *) continue ;; esac
-            id=$(printf '%s' "$node" | sed -n 's/^{"id":"\([0-9a-f]\{64\}\)".*/\1/p')
-            [ -n "$id" ] || continue
-            host=$(printf '%s' "$node" | sed -n 's/.*"hostname":"\([^"]*\)".*/\1/p')
-            out="${out}${out:+,}{\"id\":\"${id}\",\"zone\":\"$(zone_for "$host")\",\"capacity\":${LAYOUT_CAPACITY_BYTES},\"tags\":[]}"
-          done
-          printf '%s' "$out"
-        }
+    staged_from_records() { # node records -> roles for the members that still lack one
+      printf '%s\n' "$1" | {
+        out=""
+        while IFS='|' read -r id up host role; do
+          [ "$up" = "up" ] || continue
+          [ "$role" = "none" ] || continue
+          [ -n "$id" ] || continue
+          out="${out}${out:+,}{\"id\":\"${id}\",\"zone\":\"$(zone_for "$host")\",\"capacity\":${LAYOUT_CAPACITY_BYTES},\"tags\":[]}"
+        done
+        printf '%s' "$out"
+      }
     }
-    staged=$(staged_of "$status")
+    staged=$(staged_from_records "$records")
     if [ -n "$staged" ]; then
-      version=$(printf '%s' "$status" | sed -n 's/.*"layoutVersion":\([0-9]*\).*/\1/p')
+      version=$(printf '%s' "$status" | sed -n 's/.*"layoutVersion":[[:space:]]*\([0-9]*\).*/\1/p')
       attempt=0
       while :; do
         api POST /v2/UpdateClusterLayout "{\"roles\":[${staged}]}" >/dev/null
@@ -127,8 +144,8 @@ data:
         [ "$attempt" -le 5 ] || { echo "UpdateClusterLayout/ApplyClusterLayout failed after $attempt attempts" >&2; exit 1; }
         status=$(api GET /v2/GetClusterStatus) || true
         [ "$(code)" = 200 ] || { echo "GetClusterStatus failed during retry: $(code)" >&2; exit 1; }
-        version=$(printf '%s' "$status" | sed -n 's/.*"layoutVersion":\([0-9]*\).*/\1/p')
-        staged=$(staged_of "$status")
+        version=$(printf '%s' "$status" | sed -n 's/.*"layoutVersion":[[:space:]]*\([0-9]*\).*/\1/p')
+        staged=$(staged_from_records "$(nodes_of "$status")")
         [ -n "$staged" ] || break
       done
       echo "layout applied"
@@ -145,7 +162,7 @@ data:
       i=0
       while :; do
         api GET /v2/GetClusterHealth >/dev/null
-        if [ "$(code)" = 200 ] && grep -q '"status":"healthy"' /tmp/body; then
+        if [ "$(code)" = 200 ] && grep -q '"status":[[:space:]]*"healthy"' /tmp/body; then
           echo "cluster healthy"
           break
         fi
@@ -167,7 +184,7 @@ data:
     elif [ "$(code)" != 200 ]; then
       echo "GetBucketInfo failed: $(code)" >&2; exit 1
     fi
-    bucket_id=$(echo "$info" | sed -n 's/.*"id":"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1)
+    bucket_id=$(echo "$info" | sed -n 's/.*"id":[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1)
 
     # 5. Key import from the Secret (never generated inside the cluster).
     api GET "/v2/GetKeyInfo?id=${ACCESS_KEY_ID}" >/dev/null

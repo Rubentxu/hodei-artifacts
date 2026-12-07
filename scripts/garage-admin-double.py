@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A minimal in-memory double of the Garage admin API v2 (HSP-269, HSP-426).
+"""A minimal in-memory double of the Garage admin API v2.
 
 It implements only the endpoints charts/hodei-artifacts templates call against
 the admin API: GetClusterStatus, GetClusterHealth, UpdateClusterLayout,
@@ -8,11 +8,11 @@ AllowBucketKey. Every request is appended to a log file as "METHOD /path"
 (POST lines carry the JSON body) so a test can assert which mutations
 happened and what they staged.
 
-HSP-426 (LSR-07): the double grew a cluster of N nodes (--nodes) of which K
-are connected (--connected) so the bootstrap reconciler can be exercised
-against a PARTIAL cluster: a 200 from the admin API with fewer connected
-members than the StatefulSet expects must be rejected by the reconciler,
-never declared as a layout. --version seeds the current layout version.
+The double grew a cluster of N nodes (--nodes) of which K are connected
+(--connected) so the bootstrap reconciler can be exercised against a PARTIAL
+cluster: a 200 from the admin API with fewer connected members than the
+StatefulSet expects must be rejected by the reconciler, never declared as a
+layout. --version seeds the current layout version.
 
 Usage: garage-admin-double.py PORT_FILE REQUEST_LOG TOKEN
        [--fail ENDPOINT=STATUS]... [--nodes N] [--connected K] [--version V]
@@ -87,7 +87,11 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
     def reply(self, status, body):
-        data = json.dumps(body, separators=(",", ":")).encode()
+        # Real Garage (serde_json::to_string_pretty) emits PRETTY-PRINTED
+        # JSON; the double mirrors that so the reconciler is exercised
+        # against the shape the real server produces. The REQUEST log below
+        # stays compact: it is the harness's own grep surface.
+        data = json.dumps(body, indent=2).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
