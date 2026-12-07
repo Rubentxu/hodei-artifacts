@@ -26,14 +26,11 @@ impl WireBench {
         let object = Arc::new(object);
         let serving_object = Arc::clone(&object);
         tokio::spawn(async move {
-            loop {
-                match listener.accept().await {
-                    Ok((socket, _)) => {
-                        let object = Arc::clone(&serving_object);
-                        tokio::spawn(serve_connection(socket, object));
-                    }
-                    Err(_) => break,
-                }
+            // The bench serves while the listener holds: every accepted
+            // connection is one request, served and closed.
+            while let Ok((socket, _)) = listener.accept().await {
+                let object = Arc::clone(&serving_object);
+                tokio::spawn(serve_connection(socket, object));
             }
         });
         Self { address, object }

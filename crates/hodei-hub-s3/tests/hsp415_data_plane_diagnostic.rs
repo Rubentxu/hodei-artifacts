@@ -39,7 +39,7 @@ mod common;
 use common::wire::WireBench;
 use hodei_evidence::ContentDigest;
 use hodei_hub::RangeIntegritySnapshot;
-use hodei_hub::blob::{BlobError, BlobReadSession, BlobStore, ReadRequest};
+use hodei_hub::blob::{BlobError, BlobStore, ReadRequest};
 use hodei_hub_s3::{
     AdviceCode, CapabilityState, OperationLabel, ReadRouteSnapshot, S3BackendProfile, S3BlobConfig,
     S3BlobStore, S3Capabilities, THE_ADVICE_CODES, THE_LABELS, THE_MEASURED_FIELDS,
