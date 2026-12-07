@@ -266,25 +266,38 @@ impl DgraphCatalogStore {
         Ok(())
     }
 
-    /// Whether any row still reads from a destination, judged by the existence
-    /// of one row in each placed phase (the cheapest read that answers the
-    /// question; a count is never needed).
+    /// Whether any row still reads from a destination. The phase has no
+    /// equality index (the journal's DDL is additive and adds none to the
+    /// predicate it has always carried), so the verdict is the SERVER-SIDE
+    /// grouping of the rows by their phase, judged by which groups come back:
+    /// a group exists only while at least one row carries that phase, and a
+    /// count is never needed. The read runs only where the gate decides, on
+    /// the rare paths of a first binding or a declared change.
     async fn has_live_placements_here(&self) -> Result<bool, CatalogError> {
-        let query = "{ s(func: eq(hodei.loc.phase, \"switched\"), first: 1) { uid } \
-                      r(func: eq(hodei.loc.phase, \"retired\"), first: 1) { uid } }"
-            .to_owned();
+        const PLACED: [&str; 2] = ["switched", "retired"];
+        let query =
+            "{ q(func: has(hodei.loc.phase)) @groupby(hodei.loc.phase) { count } }".to_owned();
         let json = self
             .client
             .execute_dql(&query)
             .await
             .map(|response| response.json)
             .map_err(|error| CatalogError::unavailable(error.to_string()))?;
-        let any = |name: &str| {
-            json.get(name)
-                .and_then(|value| value.as_array())
-                .is_some_and(|rows| !rows.is_empty())
-        };
-        Ok(any("s") || any("r"))
+        let groups = json
+            .get("q")
+            .and_then(|roots| roots.get(0))
+            .and_then(|root| root.get("@groupby"))
+            .and_then(|groups| groups.as_array())
+            .cloned()
+            .unwrap_or_default();
+        Ok(groups.iter().any(|group| {
+            PLACED.iter().any(|phase| {
+                group
+                    .get("hodei.loc.phase")
+                    .and_then(|value| value.as_str())
+                    .is_some_and(|found| found == *phase)
+            })
+        }))
     }
 }
 
