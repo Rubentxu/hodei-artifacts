@@ -268,6 +268,25 @@ pub struct ContentConfig {
     /// Default: off.
     #[serde(default)]
     pub hot_cache: ContentHotCacheConfig,
+    // HSP-418 (LST-15): the second migration destination, by reference,
+    // appended after the hot cache section: nothing above is reordered.
+    /// The second destination of a migration, BY REFERENCE (HSP-418, opt-in):
+    /// a directory or an S3-compatible store the deployment named, that the
+    /// migration copies to and -- only after verification, through the
+    /// location journal -- the reads may switch to.
+    ///
+    /// It is the by-reference form of `migration_destination_path`, and it
+    /// accepts what that key cannot express: another S3-compatible store.
+    /// Declaring both keys is refused: one deployment, one migration
+    /// destination, and an ambiguous one is a decision nobody made.
+    ///
+    /// When it is absent `POST /api/v1/storage/migrate` answers 501, exactly
+    /// as without `migration_destination_path`. A migration only reads the
+    /// content store: it never writes or deletes it.
+    ///
+    /// Default: absent.
+    #[serde(default)]
+    pub migration_destination: Option<MigrationDestination>,
 }
 
 /// The local hot cache of verified content (HSP-416, LST-13).
@@ -539,6 +558,81 @@ pub struct S3ContentConfig {
     pub small_object_threshold: Option<u64>,
 }
 
+/// The second destination a migration consumes, BY REFERENCE (HSP-418): the
+/// deployment names it in its configuration, and a request can only use the
+/// one the deployment named. There is no request-chosen destination and no
+/// fallback between destinations.
+///
+/// The same rules as the origin apply, on purpose: credentials are never here
+/// (the SDK's own provider chain is the only source), the destination's
+/// directory is never created by the service, and a destination that IS the
+/// origin is refused -- migrating a blob onto itself is not a migration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum MigrationDestination {
+    /// A directory on the local filesystem. It must already exist and be a
+    /// different directory from the origin's (neither may contain the other).
+    Filesystem {
+        /// The directory that receives the verified copies.
+        path: String,
+    },
+    /// An S3-compatible object store: the same declaration as
+    /// `[content.s3]`, for a DIFFERENT bucket. The capability profile of the
+    /// destination is declared like the origin's: absent or `unknown` is the
+    /// conservative path, a foreign name is refused.
+    S3(S3ContentConfig),
+}
+
+fn bad_destination(message: impl std::fmt::Display) -> ConfigError {
+    ConfigError::Message(format!("Invalid content configuration: {message}"))
+}
+
+/// Checks one S3 destination table: what a migration's second store must
+/// declare to be usable at all. The origin's table has its own checks in
+/// `ContentConfig::validate`; the destination re-states the ones that make a
+/// store unusable (an empty bucket, a part size no S3 accepts, a small-object
+/// threshold outside the budget) because a destination that cannot be written
+/// is a migration that can never finish.
+fn validate_s3_destination(table: &S3ContentConfig) -> Result<(), ConfigError> {
+    if table.bucket.trim().is_empty() {
+        return Err(bad_destination(
+            "[content.migration_destination] (kind = \"s3\").bucket cannot be empty",
+        ));
+    }
+    if let Some(part_size) = table.part_size {
+        const S3_MINIMUM_PART: u64 = 5 * 1024 * 1024;
+        if part_size < S3_MINIMUM_PART {
+            return Err(bad_destination(format_args!(
+                "[content.migration_destination].part_size ({part_size}) is below the minimum S3 accepts for every part that is not the last ({S3_MINIMUM_PART})"
+            )));
+        }
+    }
+    if table.max_inflight_parts == Some(0) {
+        return Err(bad_destination(
+            "[content.migration_destination].max_inflight_parts cannot be zero: a session that may hold no part cannot ever write",
+        ));
+    }
+    if let Some(threshold) = table.small_object_threshold {
+        let part_size = table.part_size.unwrap_or(8 * 1024 * 1024);
+        if threshold > part_size {
+            return Err(bad_destination(format_args!(
+                "[content.migration_destination].small_object_threshold ({threshold}) is above part_size ({part_size}): the small path buffers inside the same reservation every write session holds"
+            )));
+        }
+    }
+    if let Some(name) = table
+        .profile
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .filter(|name| hodei_hub_s3::S3BackendProfile::from_name(name).is_none())
+    {
+        return Err(bad_destination(format_args!(
+            "[content.migration_destination].profile = \"{name}\" is not a declared backend family; use one of aws, garage, rustfs, seaweedfs, ceph, localstack, unknown (or leave it absent for the conservative path)"
+        )));
+    }
+    Ok(())
+}
+
 fn the_default_s3_tls() -> bool {
     true
 }
@@ -685,6 +779,77 @@ impl ContentConfig {
                 }
             }
         }
+        // The second destination by reference (HSP-418): the same rules as the
+        // path form, plus the S3 checks, plus the one rule the reference adds:
+        // a deployment declares ONE migration destination, and an ambiguous
+        // one is a decision nobody made.
+        if self.migration_destination_path.is_some() && self.migration_destination.is_some() {
+            return Err(bad_destination(
+                "migration_destination_path and migration_destination are both set: one deployment names ONE migration destination, by path or by reference, never both",
+            ));
+        }
+        match self.migration_destination.as_ref() {
+            None => {}
+            Some(MigrationDestination::Filesystem { path }) => {
+                if path.trim().is_empty() {
+                    return Err(bad_destination(
+                        "[content.migration_destination] (kind = \"filesystem\").path is set but empty",
+                    ));
+                }
+                let canonical = |path: &str| {
+                    std::fs::canonicalize(path)
+                        .unwrap_or_else(|_| std::path::PathBuf::from(path.trim_end_matches('/')))
+                };
+                // The destination must exist and resolve: a directory the
+                // service would have to create is a directory the operator
+                // never chose to look at.
+                let destination = match std::fs::canonicalize(path) {
+                    Ok(path) if path.is_dir() => path,
+                    _ => {
+                        return Err(bad_destination(format_args!(
+                            "[content.migration_destination] (kind = \"filesystem\") '{path}' must be an existing directory: the migration destination is never created by the service"
+                        )));
+                    }
+                };
+                let mut others: Vec<&str> =
+                    self.repair_source_path.as_deref().into_iter().collect();
+                if self.backend == ContentBackend::Filesystem {
+                    others.push(&self.cas_path);
+                }
+                for other in others {
+                    let other = canonical(other);
+                    if destination.starts_with(&other) || other.starts_with(&destination) {
+                        return Err(bad_destination(format_args!(
+                            "[content.migration_destination] '{}' must be a different directory from '{}' (neither may contain the other): migrating a blob onto itself is not a migration",
+                            destination.display(),
+                            other.display()
+                        )));
+                    }
+                }
+            }
+            Some(MigrationDestination::S3(table)) => {
+                validate_s3_destination(table)?;
+                // A destination that IS the origin store would "migrate" a
+                // blob onto itself. What names the origin store is the pair
+                // (bucket, endpoint): the same pair is the same store, whoever
+                // the SDK resolves the credentials for.
+                if self.backend == ContentBackend::S3
+                    && let Some(origin) = self.s3.as_ref()
+                {
+                    let same_endpoint = match (&origin.endpoint, &table.endpoint) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+                        _ => false,
+                    };
+                    if origin.bucket == table.bucket && same_endpoint {
+                        return Err(bad_destination(format_args!(
+                            "[content.migration_destination] (kind = \"s3\") bucket '{}' is the bucket the deployment already serves: the second destination is a DIFFERENT store, never the origin",
+                            table.bucket
+                        )));
+                    }
+                }
+            }
+        }
         // A backend chosen is a backend that has to be configured. The
         // service does not fall back to the directory when the table is
         // missing: content split across two stores is content lost, and
@@ -800,6 +965,7 @@ impl Default for ContentConfig {
             migration_max_blob_bytes: the_default_repair_max_bytes(),
             migration_max_request_bytes: the_default_migration_max_request_bytes(),
             hot_cache: ContentHotCacheConfig::default(),
+            migration_destination: None,
         }
     }
 }
@@ -4032,6 +4198,117 @@ mod repair_config_tests {
         let mut zero = with(&dest);
         zero.migration_max_blob_bytes = 0;
         assert!(zero.validate().is_err());
+    }
+
+    /// HSP-418: the second destination BY REFERENCE -- a directory or an
+    /// S3-compatible store named in the configuration, never both keys, never
+    /// the origin itself.
+    #[test]
+    fn the_migration_destination_by_reference_is_an_exclusive_validated_choice() {
+        let s3 = |bucket: &str, endpoint: Option<&str>, profile: Option<&str>| S3ContentConfig {
+            bucket: bucket.to_string(),
+            endpoint: endpoint.map(str::to_string),
+            region: None,
+            tls: true,
+            profile: profile.map(str::to_string),
+            part_size: None,
+            max_inflight_parts: None,
+            small_object_threshold: None,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = tmp.path().join("cas");
+        let second = tmp.path().join("second-store");
+        for dir in [&cas, &second, &cas.join("inner")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let with = |destination: MigrationDestination| ContentConfig {
+            cas_path: cas.to_string_lossy().into_owned(),
+            migration_destination: Some(destination),
+            ..Default::default()
+        };
+        // A directory by reference behaves like the path form: it must exist
+        // and stay clear of the origin.
+        with(MigrationDestination::Filesystem {
+            path: second.to_string_lossy().into_owned(),
+        })
+        .validate()
+        .expect("a separate directory by reference is valid");
+        for overlapping in [cas.clone(), cas.join("inner"), tmp.path().join("missing")] {
+            let error = with(MigrationDestination::Filesystem {
+                path: overlapping.to_string_lossy().into_owned(),
+            })
+            .validate()
+            .expect_err("the reference destination obeys the path rules");
+            assert!(
+                error.to_string().contains("migration_destination"),
+                "{error}"
+            );
+        }
+        // An S3 destination: a bucket is required, and a foreign profile is
+        // refused exactly like the origin's.
+        with(MigrationDestination::S3(s3("second-bucket", None, None)))
+            .validate()
+            .expect("an S3 destination with a bucket is valid");
+        let error = with(MigrationDestination::S3(s3("  ", None, None)))
+            .validate()
+            .expect_err("an S3 destination without a bucket is refused");
+        assert!(error.to_string().contains("bucket"), "{error}");
+        let error = with(MigrationDestination::S3(s3(
+            "second-bucket",
+            None,
+            Some("minio"),
+        )))
+        .validate()
+        .expect_err("a foreign backend family is refused");
+        assert!(error.to_string().contains("profile"), "{error}");
+        // The destination is never the origin store: the same bucket and
+        // endpoint is the store the deployment already serves.
+        let origin_store = ContentConfig {
+            cas_path: cas.to_string_lossy().into_owned(),
+            backend: ContentBackend::S3,
+            s3: Some(s3(
+                "same-bucket",
+                Some("http://garage:3900"),
+                Some("garage"),
+            )),
+            migration_destination: Some(MigrationDestination::S3(s3(
+                "same-bucket",
+                Some("http://garage:3900"),
+                Some("garage"),
+            ))),
+            ..Default::default()
+        };
+        let error = origin_store
+            .validate()
+            .expect_err("migrating a bucket onto itself is not a migration");
+        assert!(error.to_string().contains("DIFFERENT store"), "{error}");
+        // A DIFFERENT bucket on the same endpoint is the case the slice is for.
+        let s3_to_s3 = ContentConfig {
+            backend: ContentBackend::S3,
+            s3: Some(s3("origin-bucket", Some("http://garage:3900"), None)),
+            migration_destination: Some(MigrationDestination::S3(s3(
+                "second-bucket",
+                Some("http://garage:3900"),
+                None,
+            ))),
+            ..Default::default()
+        };
+        s3_to_s3
+            .validate()
+            .expect("S3 to S3 between different buckets is the case that exists for");
+        // One deployment, one destination: the two keys together are an
+        // ambiguity nobody decided.
+        let mut ambiguous = with(MigrationDestination::Filesystem {
+            path: second.to_string_lossy().into_owned(),
+        });
+        ambiguous.migration_destination_path = Some(second.to_string_lossy().into_owned());
+        let error = ambiguous
+            .validate()
+            .expect_err("both destination keys together are refused");
+        assert!(
+            error.to_string().contains("ONE migration destination"),
+            "{error}"
+        );
     }
 }
 

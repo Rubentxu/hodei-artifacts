@@ -1,10 +1,10 @@
-//! Read-only tiering advisor (HSP-326): the pure core and its validated
-//! configuration.
+//! The tiering advisor (HSP-326) and its applicable half (HSP-418): the pure
+//! core, its validated configuration, and the one door through which a
+//! recommendation may become a placement.
 //!
 //! The advisor recommends, per digest, the tier a blob would live in **given the
-//! facts the platform really has**, and cites every fact it used. It never
-//! places anything: executing a placement is another task with its own Cedar
-//! action.
+//! facts the platform really has**, and cites every fact it used. By itself it
+//! never places anything.
 //!
 //! # Facts that exist and facts that do not
 //!
@@ -14,12 +14,22 @@
 //! | `age_secs` (since last written or reused) | content store metadata | used when the store keeps a date |
 //! | `references` (roots of the repository naming the digest) | catalog ledger | used |
 //! | tier costs | deployment configuration | used |
-//! | access frequency | none: the platform keeps no read counter | **missing** |
-//! | last access | none: reads leave no trace | **missing** |
+//! | read-route counters (`gets`, `heads`, `range_gets`, `bytes_served`) | the backend's own counters (HSP-415, `hodei-hub-s3::ReadRouteCounters`) | cited WHEN the backend keeps them, at STORE level |
+//! | access frequency, per digest | none: the counters are store-wide | **missing** |
+//! | last access, per digest | none: no per-digest read trace | **missing** |
 //!
 //! A missing fact is never invented or defaulted: it is listed in
 //! `missing_facts`, and recency means "since last written", never "since last
-//! read".
+//! read". A backend that keeps read-route counters (an S3 store served by
+//! HSP-415's instrumentation) has its MEASURED numbers cited with their
+//! provenance -- but at store level only: a cumulative counter of a whole
+//! store is not one digest's recency, and it is never dressed up as one. A
+//! backend without them (the file store) is declared as such.
+//!
+//! The vendor's storage class is NOT modeled: a tier is Hodei's LOGICAL
+//! policy (hot, warm, cold -- conditions and logical cost). What storage
+//! class the provider applies at the destination a placement points to is
+//! that destination's own business, never a field of a tier.
 //!
 //! # The decision
 //!
@@ -30,11 +40,53 @@
 //! roots. The recommendation is the **coldest eligible tier**; the hottest tier
 //! has no conditions, so there is always one. The function is pure: same policy
 //! and facts, same advice.
+//!
+//! # Placement: applicable, but only under an explicit decision (HSP-418)
+//!
+//! A recommendation becomes a placement ONLY through [`TieringExecutor`],
+//! which the deployment constructs only when its configuration enables
+//! placement, and which runs ONLY when a caller hands it an explicit
+//! [`PlacementDecision`] -- a value only `PlacementDecision::explicit` builds,
+//! naming the digest, the tier and WHO decided. There is no schedule, no
+//! timer, no cron, and no code path that places by recommendation: a
+//! recommendation the operator never acted on moves no byte. A placement
+//! copies and verifies (the migration machinery), and switches reads through
+//! the location journal -- it NEVER retires the origin and NEVER deletes:
+//! retirement stays the operator's separate, explicit relocation call, holds
+//! gate it there, and tiering holds no delete capability at all.
 
+use hodei_evidence::ContentDigest;
 use serde::{Deserialize, Serialize};
 
-/// The facts that no part of the platform records today.
+use crate::recovery::{Migrator, RelocateOperation, Relocator};
+
+/// The facts that no part of the platform records per digest today: the
+/// read-route counters (HSP-415) are cumulative for a WHOLE store, so a
+/// digest's access frequency and last access remain unknown wherever they
+/// come from.
 pub const MISSING_FACTS: [&str; 2] = ["access_frequency", "last_access"];
+
+/// The read-route facts a backend MEASURED about its own reads (HSP-418).
+/// They are the numbers HSP-415's instrumentation counts on a store that
+/// keeps them (`hodei-hub-s3::ReadRouteCounters`: `gets`, `heads`,
+/// `range_gets`, `bytes_served`); the advisor cites them as they were
+/// measured, at STORE level, with the provenance the deployment declares --
+/// they are never scaled, divided or extrapolated into a per-digest
+/// frequency, and a backend that keeps none is declared, not guessed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MeasuredReads {
+    /// Whole-object reads the backend counted.
+    pub gets: u64,
+    /// Head calls the backend counted.
+    pub heads: u64,
+    /// Range reads the backend counted.
+    pub range_gets: u64,
+    /// The bytes the read route actually served.
+    pub bytes_served: u64,
+    /// Where the numbers come from: the counter's own name and slice (for
+    /// example `hodei-hub-s3::ReadRouteCounters, HSP-415, since boot`).
+    pub source: String,
+}
 
 const BYTES_PER_GIB: u128 = 1 << 30;
 
@@ -82,6 +134,15 @@ pub struct TieringConfig {
     /// The most requests served at once (1 to 32).
     #[serde(default = "default_max_concurrent")]
     pub max_concurrent: usize,
+    /// Whether the deployment made the advisor APPLICABLE (HSP-418, opt-in):
+    /// a tiering executor may be constructed at all. False -- the default --
+    /// keeps the advisor read-only forever, and nothing in the platform
+    /// places a byte by recommendation. Enabling it does NOT place anything
+    /// by itself: a placement still needs an explicit decision naming the
+    /// digest, the tier and who decided, and there is no schedule anywhere
+    /// that could issue one.
+    #[serde(default)]
+    pub placement_enabled: bool,
 }
 
 fn default_cost_unit() -> String {
@@ -237,6 +298,13 @@ pub struct Advice {
     pub hottest_monthly_cost_micro: u128,
     /// The facts the platform does not have and the advice could not use.
     pub missing_facts: Vec<&'static str>,
+    /// What a backend MEASURED about its reads (HSP-415's read-route
+    /// counters), cited with its provenance; or the declaration that this
+    /// backend keeps no such counters. Empty only for the plain [`advise`]
+    /// call, whose shape predates the measurements (HSP-418): the keys above
+    /// never change.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read_facts: Vec<Citation>,
 }
 
 fn monthly_cost(size_bytes: u64, micro_per_gib: u64) -> u128 {
@@ -296,6 +364,22 @@ fn blocker(tier: &TierConfig, facts: &Facts) -> Option<Citation> {
 /// Returns `None` only for an empty ladder (a configuration that cannot exist
 /// once validated), so the caller fails closed instead of inventing a tier.
 pub fn advise(tiers: &[TierConfig], facts: Facts) -> Option<Advice> {
+    // The shape the read-only advisor always answered (HSP-326): no measured
+    // reads in the answer, no new key in its JSON.
+    let mut advice = advise_measured(tiers, facts, None)?;
+    advice.read_facts.clear();
+    Some(advice)
+}
+
+/// The same decision, with what the backend MEASURED about reads (HSP-418):
+/// `Some(measured)` cites the counters with their provenance, `None` declares
+/// that this backend keeps no read-route counters -- the absence is stated,
+/// never papered over with a zero. Everything else is exactly [`advise`].
+pub fn advise_measured(
+    tiers: &[TierConfig],
+    facts: Facts,
+    measured: Option<&MeasuredReads>,
+) -> Option<Advice> {
     let hottest = tiers.first()?;
     let chosen = tiers
         .iter()
@@ -338,6 +422,33 @@ pub fn advise(tiers: &[TierConfig], facts: Facts) -> Option<Advice> {
             tier.monthly_cost_micro_per_gib, tier.name
         ),
     });
+    // The measured reads, as measured, with their provenance. Store-level
+    // facts about the route: never converted into a digest's recency.
+    let read_facts = match measured {
+        Some(m) => {
+            let mut cited = Vec::with_capacity(4);
+            for (fact, value) in [
+                ("read_gets", m.gets),
+                ("read_heads", m.heads),
+                ("read_range_gets", m.range_gets),
+                ("read_bytes_served", m.bytes_served),
+            ] {
+                cited.push(Citation {
+                    fact,
+                    value: Some(value),
+                    rule: format!("measured by {}", m.source),
+                });
+            }
+            cited
+        }
+        None => vec![Citation {
+            fact: "read_route_counters",
+            value: None,
+            rule: "this backend keeps no read-route counters (HSP-415): read \
+                   frequency is unknown, never inferred"
+                .to_string(),
+        }],
+    };
     let mut missing_facts = MISSING_FACTS.to_vec();
     if facts.age_secs.is_none() {
         missing_facts.push("age_secs");
@@ -353,6 +464,7 @@ pub fn advise(tiers: &[TierConfig], facts: Facts) -> Option<Advice> {
             hottest.monthly_cost_micro_per_gib,
         ),
         missing_facts,
+        read_facts,
     })
 }
 
@@ -381,6 +493,232 @@ impl TieringAdvisor {
     /// A place among the requests served at once, or `None` when all are taken.
     pub fn try_reserve(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
         self.permits.clone().try_acquire_owned().ok()
+    }
+
+    /// Whether the deployment made the advisor applicable (HSP-418).
+    pub fn placement_enabled(&self) -> bool {
+        self.config.placement_enabled
+    }
+}
+
+/// The EXPLICIT decision to place one digest in one tier (HSP-418). There is
+/// no other constructor and no default: no recommendation, no schedule and no
+/// background task can build one -- an operator (or the ticket that speaks for
+/// one) names the digest, the tier and WHO decided, and that value is the only
+/// key [`TieringExecutor::place`] accepts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlacementDecision {
+    /// The content to place, `sha256:<hex>`.
+    pub digest: ContentDigest,
+    /// The tier it goes to. It must exist in the ladder and the blob's facts
+    /// must satisfy it: an explicit decision is not a license to break the
+    /// policy, it is the operator choosing among the tiers the facts allow.
+    pub tier: String,
+    /// Who decided (the operator or the ticket that speaks for one). It goes
+    /// in the report, so every placement carries its provenance.
+    pub decided_by: String,
+}
+
+impl PlacementDecision {
+    /// The one way to decide a placement. Returns `None` for a decision with
+    /// no decider: an unnamed decision is a decision nobody made.
+    pub fn explicit(digest: ContentDigest, tier: &str, decided_by: &str) -> Option<Self> {
+        (tier.len() <= 32 && !decided_by.trim().is_empty()).then_some(Self {
+            digest,
+            tier: tier.to_string(),
+            decided_by: decided_by.trim().to_string(),
+        })
+    }
+}
+
+/// Why a placement did not happen.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlacementError {
+    /// The deployment did not enable placement: the advisor stays read-only.
+    #[error(
+        "placement is not enabled in the tiering configuration: nothing is placed by recommendation"
+    )]
+    Disabled,
+    /// The decision names a tier the ladder does not declare.
+    #[error("tier '{tier}' is not declared in the ladder")]
+    UnknownTier {
+        /// The tier the decision named.
+        tier: String,
+    },
+    /// The blob's facts do not satisfy the tier's conditions. The citation is
+    /// the FIRST condition that failed, the same the advice reports.
+    #[error("tier '{tier}' does not accept these facts: {blocked}")]
+    NotEligible {
+        /// The tier the decision named.
+        tier: String,
+        /// The condition that refused the blob.
+        blocked: String,
+    },
+    /// The places of the migration or the relocation are taken.
+    #[error("too many placements are running")]
+    Busy,
+    /// The copy to the tier's destination did not verify.
+    #[error("the copy did not verify: {0}")]
+    TransferFailed(String),
+    /// The switch of reads did not verify through the journal.
+    #[error("the switch did not verify: {0}")]
+    SwitchFailed(String),
+}
+
+/// What a placement did (HSP-418). It never reports a deletion: a placement
+/// copies, verifies and switches -- the origin copy stays exactly where it
+/// was, and its retirement remains the operator's separate relocation call.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlacementReport {
+    /// The content placed, `sha256:<hex>`.
+    pub digest: String,
+    /// The tier the decision named.
+    pub tier: String,
+    /// Who decided.
+    pub decided_by: String,
+    /// The coldest eligible tier the advisor would have recommended.
+    pub recommended_tier: String,
+    /// Whether the decision chose the recommended tier.
+    pub matches_recommendation: bool,
+    /// The bytes copied and verified in the destination.
+    pub bytes_copied: u64,
+    /// Whether the reads now go to the destination (through the journal).
+    pub switched: bool,
+    /// Always `true`: the origin copy is intact, and tiering holds no delete
+    /// capability at all. Retirement is a separate, explicit relocation.
+    pub origin_retained: bool,
+    /// Every fact the eligibility judgment used (the advice's citations).
+    pub reasons: Vec<Citation>,
+}
+
+/// The applicable half of the advisor (HSP-418): the one door through which a
+/// tier recommendation becomes bytes in a destination. It is built only when
+/// the deployment enabled placement, it runs only for an explicit
+/// [`PlacementDecision`], and it is composed of the deployment's OWN
+/// migration machinery: the same Dgraph authority, the same location journal,
+/// the same bounded transfer. There is no schedule, no timer and no cron
+/// anywhere in this type, and no method but `place` moves a byte.
+pub struct TieringExecutor {
+    advisor: std::sync::Arc<TieringAdvisor>,
+    migrator: std::sync::Arc<Migrator>,
+    relocator: std::sync::Arc<Relocator>,
+}
+
+impl TieringExecutor {
+    /// Builds the executor from the deployment's advisor and its migration
+    /// machinery. Refuses when the configuration did not enable placement:
+    /// an applicable advisor is opt-in, never a default.
+    pub fn new(
+        advisor: std::sync::Arc<TieringAdvisor>,
+        migrator: std::sync::Arc<Migrator>,
+        relocator: std::sync::Arc<Relocator>,
+    ) -> Result<Self, PlacementError> {
+        if !advisor.placement_enabled() {
+            return Err(PlacementError::Disabled);
+        }
+        Ok(Self {
+            advisor,
+            migrator,
+            relocator,
+        })
+    }
+
+    /// The validated configuration.
+    pub fn config(&self) -> &TieringConfig {
+        self.advisor.config()
+    }
+
+    /// The plan the decision produces, judged against `facts`: pure, executes
+    /// nothing. The tier must be declared, and the blob's facts must satisfy
+    /// it -- an unknown age satisfies only a tier with no age condition,
+    /// exactly as the advice says.
+    pub fn plan(
+        &self,
+        decision: &PlacementDecision,
+        facts: Facts,
+    ) -> Result<(String, Vec<Citation>), PlacementError> {
+        let tiers = &self.advisor.config().tiers;
+        let Some(tier) = tiers.iter().find(|t| t.name == decision.tier) else {
+            return Err(PlacementError::UnknownTier {
+                tier: decision.tier.clone(),
+            });
+        };
+        if let Some(blocked) = blocker(tier, &facts) {
+            return Err(PlacementError::NotEligible {
+                tier: decision.tier.clone(),
+                blocked: blocked.rule,
+            });
+        }
+        // The recommendation, for the report's provenance.
+        let advice = advise(tiers, facts).ok_or(PlacementError::UnknownTier {
+            tier: decision.tier.clone(),
+        })?;
+        Ok((advice.recommended_tier, advice.reasons))
+    }
+
+    /// Executes ONE placement under an EXPLICIT decision: copies the digest
+    /// to the destination the deployment configured (verified by re-hashing),
+    /// and -- only then -- switches the reads through the location journal.
+    /// The origin copy is NEVER retired and NEVER deleted by a placement:
+    /// retirement stays the operator's separate relocation call, holds gate
+    /// it there, and this type holds no delete capability at all. No
+    /// schedule calls this; nothing in the platform places by recommendation.
+    pub async fn place(
+        &self,
+        decision: &PlacementDecision,
+        facts: Facts,
+        account: &str,
+    ) -> Result<PlacementReport, PlacementError> {
+        let (recommended_tier, reasons) = self.plan(decision, facts)?;
+        let migrator_place = self
+            .migrator
+            .reserve(account)
+            .map_err(|_| PlacementError::Busy)?;
+        // The copy: the migration machinery's own verdict, digest by digest.
+        let report = self
+            .migrator
+            .migrate(&migrator_place, std::slice::from_ref(&decision.digest))
+            .await
+            .map_err(|_| PlacementError::Busy)?;
+        let moved = &report.entries[0].moved;
+        if !moved.is_verified() {
+            return Err(PlacementError::TransferFailed(format!("{moved:?}")));
+        }
+        let bytes_copied = report.bytes_copied;
+        drop(migrator_place);
+        // The switch: the journal is the only switch, and the relocator
+        // refuses it unless the destination verifies NOW.
+        let relocator_place = self
+            .relocator
+            .reserve(account)
+            .map_err(|_| PlacementError::Busy)?;
+        let relocation = self
+            .relocator
+            .relocate(
+                &relocator_place,
+                RelocateOperation::Switch,
+                std::slice::from_ref(&decision.digest),
+            )
+            .await
+            .map_err(|_| PlacementError::Busy)?;
+        let switched = relocation.entries[0].result.is_done();
+        if !switched {
+            return Err(PlacementError::SwitchFailed(format!(
+                "{:?}",
+                relocation.entries[0].result
+            )));
+        }
+        Ok(PlacementReport {
+            digest: decision.digest.to_string(),
+            tier: decision.tier.clone(),
+            decided_by: decision.decided_by.clone(),
+            matches_recommendation: recommended_tier == decision.tier,
+            recommended_tier,
+            bytes_copied,
+            switched,
+            origin_retained: true,
+            reasons,
+        })
     }
 }
 
@@ -417,6 +755,7 @@ mod tests {
             max_response_bytes: 256 * 1024,
             timeout_secs: 20,
             max_concurrent: 4,
+            placement_enabled: false,
         }
     }
 
@@ -425,6 +764,18 @@ mod tests {
             size_bytes: size,
             age_secs: age,
             references: refs,
+        }
+    }
+
+    /// The measured reads of an S3 backend (HSP-415's counters), the way the
+    /// deployment's wiring would hand them over.
+    fn measured() -> MeasuredReads {
+        MeasuredReads {
+            gets: 41,
+            heads: 9,
+            range_gets: 7,
+            bytes_served: 1 << 20,
+            source: "hodei-hub-s3::ReadRouteCounters, HSP-415, since boot".to_string(),
         }
     }
 
@@ -617,5 +968,100 @@ mod tests {
                 f.age_secs.is_none()
             );
         }
+    }
+
+    // ------------------------------------------------------------------
+    // HSP-418: the measured reads are cited with their provenance; the
+    // absence of counters is declared; the shape of `advise` never changed.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn the_measured_reads_are_cited_at_store_level_with_their_provenance() {
+        let advice =
+            advise_measured(&ladder(), facts(1 << 20, Some(DAY), 1), Some(&measured())).unwrap();
+        let cited: Vec<_> = advice
+            .read_facts
+            .iter()
+            .map(|c| (c.fact, c.value))
+            .collect();
+        assert_eq!(
+            cited,
+            [
+                ("read_gets", Some(41)),
+                ("read_heads", Some(9)),
+                ("read_range_gets", Some(7)),
+                ("read_bytes_served", Some(1 << 20)),
+            ],
+            "every counter the backend measured, exactly as it measured it"
+        );
+        assert!(
+            advice
+                .read_facts
+                .iter()
+                .all(|c| c.rule.contains("hodei-hub-s3::ReadRouteCounters, HSP-415")),
+            "every measured citation names its provenance: {:?}",
+            advice.read_facts
+        );
+        // A store-wide counter is NOT a digest's recency: the per-digest
+        // unknowns stay declared, never dressed up as known.
+        assert!(advice.missing_facts.contains(&"access_frequency"));
+        assert!(advice.missing_facts.contains(&"last_access"));
+        // The decision itself is untouched by the measurements.
+        assert_eq!(advice.recommended_tier, "hot");
+    }
+
+    #[test]
+    fn a_backend_without_counters_declares_it_instead_of_inventing() {
+        let advice = advise_measured(&ladder(), facts(1 << 30, Some(200 * DAY), 1), None).unwrap();
+        assert_eq!(advice.read_facts.len(), 1);
+        let declared = &advice.read_facts[0];
+        assert_eq!(declared.fact, "read_route_counters");
+        assert_eq!(
+            declared.value, None,
+            "nothing is invented for what nobody measured"
+        );
+        assert!(
+            declared.rule.contains("never inferred"),
+            "{}",
+            declared.rule
+        );
+        assert_eq!(advice.recommended_tier, "cold", "the decision is the same");
+    }
+
+    #[test]
+    fn the_read_only_advice_keeps_its_shape() {
+        // The keys the HSP-326 answer already had never change: `advise`
+        // carries no read facts at all, and its JSON shows none.
+        let advice = advise(&ladder(), facts(1 << 20, Some(DAY), 1)).unwrap();
+        assert!(advice.read_facts.is_empty());
+        let json = serde_json::to_value(&advice).unwrap();
+        assert!(
+            json.get("read_facts").is_none(),
+            "no new key in the old answer"
+        );
+        for key in [
+            "recommended_tier",
+            "facts",
+            "reasons",
+            "monthly_cost_micro",
+            "hottest_monthly_cost_micro",
+            "missing_facts",
+            "colder_tier_blocked_by",
+        ] {
+            assert!(json.get(key).is_some(), "the key '{key}' must stay");
+        }
+        // And the applicable answer only ADDS a key.
+        let json_measured = serde_json::to_value(
+            advise_measured(&ladder(), facts(1 << 20, Some(DAY), 1), Some(&measured())).unwrap(),
+        )
+        .unwrap();
+        assert!(json_measured.get("read_facts").is_some());
+    }
+
+    #[test]
+    fn a_decision_without_a_decider_is_not_a_decision() {
+        let digest = ContentDigest::of_bytes(b"a placement needs a name behind it");
+        assert!(PlacementDecision::explicit(digest.clone(), "cold", "  ").is_none());
+        assert!(PlacementDecision::explicit(digest, "cold", "operator/alice").is_some());
     }
 }

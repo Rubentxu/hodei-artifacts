@@ -29,6 +29,13 @@ tras Cedar se audita **dentro de la tarea de migración** (aunque el cliente cue
   (`HODEI_CONTENT__MIGRATION_DESTINATION_PATH`) apunta a un directorio **existente** (un error
   tipográfico nunca crea un almacén) con el formato del CAS. Debe ser distinto del `cas_path` y de
   `repair_source_path`, y ninguno puede contener a otro; si no, el servicio no arranca.
+  HSP-418 añade la forma **por referencia** `content.migration_destination`, que además admite
+  **otro almacén S3 compatible** (`kind = "s3"`, misma declaración que `[content.s3]`, cubo
+  distinto del origen: el mismo cubo y endpoint se rechaza al arrancar) o un directorio por
+  referencia (`kind = "filesystem"`). Las dos claves a la vez no arrancan: un despliegue nombra
+  UN destino de migración. El destino de S3 se construye con la cadena de credenciales del SDK
+  (ninguna clave en la configuración) y no se sondea al arrancar: quien no responda, falla la
+  migración cerrado, jamás toca el origen.
 - **No se propaga lo dañado.** Los bytes del origen se hashean en el servicio y solo se escriben si
   igualan el digest (`source_corrupt` si no; el remedio es `POST /api/v1/repair`, que no se estorba
   con la migración: ninguna borra ni pone en cuarentena en el destino).
@@ -65,14 +72,17 @@ tras Cedar se audita **dentro de la tarea de migración** (aunque el cliente cue
 - **Symlinks y hardlinks del destino.** El destino es un directorio del operador: el servicio no
   defiende frente a enlaces simbólicos o duros colocados dentro de él. Quien lo prepara es
   responsable de su contenido y permisos (mismo supuesto que `repair_source_path`).
-- **Memoria.** Cada blob se lee entero en memoria (el `BlobStore` no verifica en streaming): como
-  mucho 2 migraciones x `migration_max_blob_bytes` (2 x 256 MiB por defecto) más la copia hasheada.
-  Ajuste `migration_max_blob_bytes` a la RAM disponible.
+- **Memoria.** Cada blob viaja en UNA transferencia acotada (HSP-413): sesión de lectura continua,
+  hash incremental, trozo a trozo — el objeto entero nunca se colecciona en el proceso. La memoria
+  en vuelo es la del trozo y el *staging* del destino, no el tamaño del blob.
 
 ## Alcance de perfil
 
-Solo el perfil de grafo cablea la migración. El destino es un directorio de ficheros; el origen es
-el backend de contenido configurado (filesystem o S3).
+Solo el perfil de grafo cablea la migración. El destino es un directorio de ficheros (por ruta o
+por referencia) o, desde HSP-418, otro almacén S3 compatible por referencia; el origen es el
+backend de contenido configurado (filesystem o S3). El destino por referencia de S3 no se sondea
+al arrancar: su alcance se demuestra con la primera migración, que falla cerrado si el cubo no
+responde.
 
 ## Journal de ubicación y retirada verificada del origen (HSP-325)
 
@@ -128,8 +138,10 @@ hueco en la reclamación (fence distinto) detiene la operación. Cada operación
    El identificador del hold se devuelve **solo si pertenece a la cuenta que llama** (holds de su
    repositorio o de su cuenta); el de otra cuenta o uno de digest (sin cuenta) bloquea igual pero no
    se nombra (`hold` ausente), para no filtrar su existencia ni su id entre cuentas.
-4. El destino se **relee y se hashea aquí** (no se confía en su palabra): ausente → `destination_absent`,
-   corrupto/mentiroso → `destination_corrupt`, caído → `destination_failed`.
+4. El destino se **relee y se hashea aquí** (no se confía en su palabra), en UNA sesión de lectura
+   continua con hash incremental (HSP-418: el objeto nunca se colecciona en el proceso):
+   ausente → `destination_absent`, corrupto/mentiroso → `destination_corrupt`, caído →
+   `destination_failed`.
 5. El almacén de origen sabe apartar condicionalmente (`unsupported` si no); la versión no cambió
    mientras tanto (`raced` si cambió: no se toca).
 
@@ -190,10 +202,13 @@ el recuento por estado y `set=<16 hex>`.
   la de fence distinto, y no cubre un zombi que se cuelga **después** de la renovación.
 - **No demostrado**: holds de propietarios transitivos vía manifiesto; el zombi en la ventana
   renovación-efecto; scrub/repair sobre el destino (un destino corrupto tras retirar el origen no se
-  repara); varios destinos o S3.
+  repara); varios destinos (uno solo por despliegue, por ruta o por referencia).
 - **Sin purga** de la copia apartada ni de las filas del journal de digests ya borrados por la GC.
 
 ## Fuera de este tramo (decisiones de producto pendientes)
 
-Purga de la copia apartada, varios miembros por pool, políticas de residencia/colocación por cuenta,
-destino S3, selección de «todo el repositorio» sin enumerar digests, medición de RPO/RTO y coste/s.
+Purga de la copia apartada, varios miembros por pool, políticas de residencia por cuenta,
+selección de «todo el repositorio» sin enumerar digests, medición de RPO/RTO y coste/s.
+La colocación de tiering (HSP-418) existe como mitad aplicable del asesor, pero SOLO bajo una
+decisión explícita del operador: no hay colocación automática ni por calendario, y la retirada del
+origen sigue siendo una operación aparte.

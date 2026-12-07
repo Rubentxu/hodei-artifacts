@@ -248,6 +248,9 @@ fn tier(name: &str, cost: u64, age: u64, size: u64, refs: Option<u32>) -> TierCo
 
 fn ladder() -> TieringConfig {
     TieringConfig {
+        // HSP-418: the advisor stays read-only unless the deployment opts in;
+        // this Dgraph suite keeps testing the read-only answer.
+        placement_enabled: false,
         cost_unit: "USD".to_string(),
         tiers: vec![
             tier("hot", 23_000_000, 0, 0, None),

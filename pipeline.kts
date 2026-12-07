@@ -220,6 +220,12 @@ pipeline {
                                     // (LST-08B): reparacion y migracion sobre stores con contador,
                                     // en proceso sobre contenido de varios MiB, sin contenedores.
                                     "--test hsp413_maintenance_bounded_transfer",
+                                    // HSP-418: migracion verificable a un segundo destino por
+                                    // referencia (LST-15): dos stores pequenos en proceso, el
+                                    // journal y el ledger en memoria; switch/rollback/retirada
+                                    // con contador de materializaciones, holds y decision
+                                    // explicita de tiering, sin contenedores.
+                                    "--test hsp418_storage_migration_tiering",
                                     // HSP-417: el manifiesto autenticado de integridad por
                                     // fragmentos para Range (LST-14), en proceso sobre el doble
                                     // contable de la fuente; la amplificacion acotada de un Range

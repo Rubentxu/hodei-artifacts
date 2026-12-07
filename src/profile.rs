@@ -198,9 +198,44 @@ pub async fn assemble_graph_profile(
     //    follow the location journal (HSP-325); the journal lives in the catalog
     //    that is opened next, so it is plugged in afterwards. A digest without a
     //    row is read from the content store exactly as before. The destination
-    //    must exist (a typo never creates a store).
-    let relocation = match config.content.migration_destination_path.as_deref() {
-        Some(path) => {
+    //    must exist (a typo never creates a store). HSP-418: the destination may
+    //    also be declared BY REFERENCE -- a directory or another S3-compatible
+    //    store, named in the configuration; the two keys are mutually exclusive
+    //    and `ContentConfig::validate` refuses the ambiguity.
+    let relocation = match (
+        &config.content.migration_destination,
+        config.content.migration_destination_path.as_deref(),
+    ) {
+        (Some(destination), _) => {
+            let destination: Arc<dyn hodei_hub::BlobStore> = match destination {
+                crate::config::MigrationDestination::Filesystem { path } => {
+                    let directory = std::path::Path::new(path);
+                    if !directory.is_dir() {
+                        return Err(BootstrapError::Initialization(format!(
+                            "content.migration_destination '{path}' is not an existing directory: \
+                             the migration destination is never created by the service"
+                        )));
+                    }
+                    Arc::new(
+                        hodei_hub::blob::FileBlobStore::new(directory).map_err(|error| {
+                            BootstrapError::Initialization(format!(
+                                "the migration destination '{path}' cannot be opened: {error}"
+                            ))
+                        })?,
+                    )
+                }
+                crate::config::MigrationDestination::S3(table) => the_s3_destination(table).await?,
+            };
+            let journal = Arc::new(crate::recovery::located::DeferredJournal::default());
+            let served: Arc<dyn hodei_hub::BlobStore> =
+                Arc::new(crate::recovery::LocatedStore::new(
+                    content.clone(),
+                    destination.clone(),
+                    journal.clone(),
+                ));
+            Some((destination, journal, served))
+        }
+        (None, Some(path)) => {
             let directory = std::path::Path::new(path);
             if !directory.is_dir() {
                 return Err(BootstrapError::Initialization(format!(
@@ -223,7 +258,7 @@ pub async fn assemble_graph_profile(
                 ));
             Some((destination, journal, served))
         }
-        None => None,
+        (None, None) => None,
     };
     let served: Arc<dyn hodei_hub::BlobStore> = relocation
         .as_ref()
@@ -548,6 +583,60 @@ pub async fn assemble_graph_profile(
         "the graph profile assembled: catalog, trust, decisions, provenance, journal, GC and the CAS of bytes"
     );
     Ok(state)
+}
+
+/// The second destination of a migration, BY REFERENCE (HSP-418): an
+/// S3-compatible store built from the same declaration the origin uses, with
+/// the credential chain the deployment chose -- no key ever travels through
+/// the configuration. The store validates its own declaration; the bucket's
+/// reachability is proven by the first migration that uses it (a destination
+/// that does not answer fails that migration closed, and never touches the
+/// origin), which is why the boot does not head_bucket it: a destination down
+/// at boot must not keep a healthy origin from serving.
+async fn the_s3_destination(
+    table: &crate::config::S3ContentConfig,
+) -> Result<Arc<dyn hodei_hub::BlobStore>, BootstrapError> {
+    let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
+    if let Some(region) = table.region.as_deref() {
+        loader = loader.region(aws_config::Region::new(region.to_string()));
+    }
+    let sdk = loader.load().await;
+    let scheme = if table.tls { "https" } else { "http" };
+    let mut builder = aws_sdk_s3::config::Builder::from(&sdk)
+        .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest());
+    if let Some(endpoint) = table.endpoint.as_deref() {
+        let url = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+            endpoint.to_string()
+        } else {
+            format!("{scheme}://{endpoint}")
+        };
+        builder = builder.endpoint_url(url).force_path_style(true);
+    }
+    let client = aws_sdk_s3::Client::from_conf(builder.build());
+    // The capability profile is a decision of the configuration, exactly as
+    // for the origin; validation refused a foreign name already.
+    let profile = table
+        .profile
+        .as_deref()
+        .and_then(hodei_hub_s3::S3BackendProfile::from_name)
+        .unwrap_or(hodei_hub_s3::S3BackendProfile::Unknown);
+    let mut s3_config = hodei_hub_s3::S3BlobConfig::new(table.bucket.clone()).with_profile(profile);
+    if let Some(part_size) = table.part_size {
+        s3_config = s3_config.with_part_size(part_size as usize);
+    }
+    if let Some(parts) = table.max_inflight_parts {
+        s3_config = s3_config.with_max_inflight_parts(parts as usize);
+    }
+    if let Some(threshold) = table.small_object_threshold {
+        s3_config = s3_config.with_small_object_threshold(threshold as usize);
+    }
+    let store = hodei_hub_s3::S3BlobStore::new(client, s3_config).map_err(|error| {
+        BootstrapError::Initialization(format!(
+            "the migration destination of bucket {:?} was declared with values it cannot serve: {error:?}",
+            table.bucket
+        ))
+    })?;
+    Ok(Arc::new(store))
 }
 
 /// The profile's graph also carries the IAM policies: the composition
