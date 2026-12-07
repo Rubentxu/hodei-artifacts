@@ -1271,3 +1271,247 @@ fn a_mixed_run_reports_pass_fail_and_not_run() {
         "the failing gate has to go through bounded: {invoked}"
     );
 }
+
+#[test]
+fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
+    let fixture = fixture();
+    change(
+        &fixture,
+        "case/skip-no-endpoint",
+        &[(
+            "crates/kernel/tests/endpoint_gate.rs",
+            "#[test]\n\
+             fn requires_graph_endpoint() {\n\
+                 if std::env::var(\"HODEI_GRAPH_IT_ENDPOINT\").is_err() {\n\
+                     eprintln!(\"SKIP: HODEI_GRAPH_IT_ENDPOINT is not set\");\n\
+                     return;\n\
+                 }\n\
+                 assert_eq!(kernel::kernel(), 1);\n\
+             }\n",
+        )],
+    );
+
+    let report_file = report_path(&fixture, "skip-no-endpoint");
+    let output = Command::new("bash")
+        .arg("scripts/test-affected.sh")
+        .args([
+            "--no-bounded",
+            "--no-clippy",
+            "--report",
+            report_file.to_str().expect("valid report path"),
+            &fixture.base,
+        ])
+        .current_dir(&fixture.repository)
+        .env("CARGO_TARGET_DIR", &fixture.target)
+        .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+        .output()
+        .expect("selector runs");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a required gate whose test skipped early must exit non-zero:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let report = read_report(&report_file);
+    assert_eq!(
+        report["result"], "NOT_RUN",
+        "a required gate with an early SKIP must produce NOT_RUN, never PASS: {report}"
+    );
+
+    let kernel_gate = report["gates"]
+        .as_array()
+        .expect("report gates")
+        .iter()
+        .find(|entry| entry["gate"] == "test:kernel")
+        .expect("test:kernel gate present");
+    assert_eq!(
+        kernel_gate["status"], "NOT_RUN",
+        "test:kernel must be NOT_RUN when a test prints SKIP: {kernel_gate}"
+    );
+    assert!(
+        kernel_gate["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("HODEI_GRAPH_IT_ENDPOINT no esta definida")),
+        "the note must declare the missing endpoint precondition: {kernel_gate}"
+    );
+
+    let receipt_path = fixture
+        .repository
+        .join("target/test-affected/receipts/test_kernel.receipt.json");
+    assert!(
+        !receipt_path.exists(),
+        "a gate that skipped without running its check must never publish a receipt"
+    );
+}
+
+/// The newest gate log the executor left under the fixture's plan directory.
+fn newest_gate_log(fixture: &Fixture, gate: &str) -> PathBuf {
+    let plan_dir = fixture.repository.join("target/test-affected");
+    let mut found: Option<PathBuf> = None;
+    for entry in fs::read_dir(&plan_dir).expect("the plan directory exists") {
+        let entry = entry.expect("the entry is readable");
+        let candidate = entry.path().join("logs").join(format!("{gate}.log"));
+        if candidate.exists() {
+            match &found {
+                Some(current) if current >= &candidate => {}
+                _ => found = Some(candidate),
+            }
+        }
+    }
+    found.expect("the gate log exists")
+}
+
+#[test]
+fn a_skip_marker_without_an_endpoint_story_is_still_not_run() {
+    // The fixture test NEVER names the integration endpoint: the
+    // precondition guard has nothing to see, so the classification of the
+    // marker in the captured log is the only thing standing between this
+    // gate and a false pass. The marker is printed unconditionally AND
+    // prefixed with unicode whitespace the shell's counter cannot match:
+    // only the planner's parser may decide, and it must refuse.
+    let fixture = fixture();
+    change(
+        &fixture,
+        "case/unconditional-skip",
+        &[(
+            "crates/kernel/tests/laboratory_gate.rs",
+            "#[test]\n\
+             fn needs_the_laboratory() {\n\
+                 eprintln!(\"\\u{00a0}SKIP: the laboratory is not provisioned\");\n\
+                 return;\n\
+             }\n",
+        )],
+    );
+
+    let report_file = report_path(&fixture, "unconditional-skip");
+    let output = Command::new("bash")
+        .arg("scripts/test-affected.sh")
+        .args([
+            "--no-bounded",
+            "--no-clippy",
+            "--report",
+            report_file.to_str().expect("valid report path"),
+            &fixture.base,
+        ])
+        .current_dir(&fixture.repository)
+        .env("CARGO_TARGET_DIR", &fixture.target)
+        .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+        .output()
+        .expect("selector runs");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "an undeclared skip marker must never exit 0:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    // The capture injection is load-bearing: without --show-output a
+    // default cargo run swallows the stdout of passing tests and the
+    // marker would leave no trace to classify. Pin it on the log itself.
+    let log_text = fs::read_to_string(newest_gate_log(&fixture, "test_kernel"))
+        .expect("the gate log is readable");
+    assert!(
+        log_text.contains("SKIP: the laboratory is not provisioned"),
+        "the marker must be IN the captured log (the --show-output injection is what puts it there): {log_text}"
+    );
+
+    let report = read_report(&report_file);
+    assert_eq!(
+        report["result"], "NOT_RUN",
+        "a green summary over an undeclared marker is NOT_RUN, never PASS: {report}"
+    );
+    let kernel_gate = report["gates"]
+        .as_array()
+        .expect("report gates")
+        .iter()
+        .find(|entry| entry["gate"] == "test:kernel")
+        .expect("test:kernel gate present");
+    assert_eq!(
+        kernel_gate["status"], "NOT_RUN",
+        "the planner's verdict must refuse the marker the awk counter cannot see: {kernel_gate}"
+    );
+    assert!(
+        kernel_gate["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("no declaradas")),
+        "the note must name the undeclared omission: {kernel_gate}"
+    );
+
+    let receipt_path = fixture
+        .repository
+        .join("target/test-affected/receipts/test_kernel.receipt.json");
+    assert!(
+        !receipt_path.exists(),
+        "a gate classified NOT_RUN must never publish a receipt"
+    );
+}
+
+#[test]
+fn without_captured_output_a_skip_marker_laundered_a_pass() {
+    // The mutation this suite must never survive: the --show-output
+    // injection stripped from the executor. The same fixture test then
+    // leaves no marker in the log, nothing declares an omission, and the
+    // gate lands PASS with a receipt — the false green the capture
+    // injection exists to prevent. The test pins the injection by
+    // asserting exactly that failure mode appears when it is removed.
+    let fixture = fixture();
+    change(
+        &fixture,
+        "case/mutated-capture",
+        &[(
+            "crates/kernel/tests/laboratory_gate.rs",
+            "#[test]\n\
+             fn needs_the_laboratory() {\n\
+                 eprintln!(\"\\u{00a0}SKIP: the laboratory is not provisioned\");\n\
+                 return;\n\
+             }\n",
+        )],
+    );
+
+    let script_path = fixture.repository.join("scripts/test-affected.sh");
+    let mutated = fs::read_to_string(&script_path)
+        .expect("the executor copy is readable")
+        .replace("--show-output", "");
+    fs::write(&script_path, mutated).expect("the mutated executor is written");
+
+    let report_file = report_path(&fixture, "mutated-capture");
+    let output = Command::new("bash")
+        .arg("scripts/test-affected.sh")
+        .args([
+            "--no-bounded",
+            "--no-clippy",
+            "--report",
+            report_file.to_str().expect("valid report path"),
+            &fixture.base,
+        ])
+        .current_dir(&fixture.repository)
+        .env("CARGO_TARGET_DIR", &fixture.target)
+        .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+        .output()
+        .expect("selector runs");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    // The mutation produces the FALSE pass: green, exit 0. That is the
+    // demonstration that the capture injection is load-bearing — remove
+    // this assertion together with the injection and nothing else in the
+    // suite notices the difference.
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "with the capture stripped the marker cannot be seen and the gate goes PASS (the false green this pins):\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    let report = read_report(&report_file);
+    assert_eq!(report["result"], "PASS", "{report}");
+    let log_text = fs::read_to_string(newest_gate_log(&fixture, "test_kernel"))
+        .expect("the gate log is readable");
+    assert!(
+        !log_text.contains("SKIP: the laboratory is not provisioned"),
+        "without the injection the marker never reaches the log: {log_text}"
+    );
+}
