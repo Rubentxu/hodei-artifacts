@@ -10,7 +10,11 @@
 //!   advancing its row under the live lease; a writer whose lease expired and
 //!   was taken over holds an old fence and its advance is refused;
 //! - **a switch needs a verified destination**: the bytes are read back from the
-//!   destination and hashed here, never trusted from the store's word;
+//!   destination and hashed here, never trusted from the store's word. The
+//!   verification travels through ONE continuous read session, hashed as it
+//!   passes (the bounded transfer of HSP-413, consumed here -- HSP-418): the
+//!   whole object is never collected in the process, and a restore pumps the
+//!   destination into the origin the same way;
 //! - **the origin is never deleted.** "Retiring" moves the exact version that
 //!   was observed aside (the store's versioned quarantine), which is reversible:
 //!   a rollback puts verified bytes back and flips the reads. Anything that
@@ -41,9 +45,12 @@ use hodei_catalog::{
     LocationLease, Phase,
 };
 use hodei_evidence::ContentDigest;
+use hodei_hub::blob::{BlobReadSession, CommitExpectation, ReadRequest};
 use hodei_hub::reclaim::ConditionalOutcome;
 use hodei_hub::{BlobError, BlobStore};
 use serde::{Deserialize, Serialize};
+
+use super::transfer;
 
 /// The most relocations that run at the same time.
 pub const MAX_CONCURRENT: usize = 2;
@@ -478,8 +485,13 @@ impl Relocator {
         }
     }
 
-    /// The bytes of `store`, read back and hashed here. `Err` is the outcome
-    /// that says why they cannot be trusted.
+    /// Whether `store` verifiably holds the digest, judged WITHOUT collecting
+    /// the object in the process (HSP-418): the size is measured first (the
+    /// one call that bounds the rest), and the verdict comes from ONE
+    /// continuous read session hashed incrementally -- the bounded transfer of
+    /// HSP-413, consumed here, never rewritten. The whole object never passes
+    /// through the process. `Err` is the outcome that says why the copy
+    /// cannot be trusted.
     async fn verified(
         &self,
         store: &Arc<dyn BlobStore>,
@@ -488,7 +500,7 @@ impl Relocator {
         absent: Relocated,
         corrupt: Relocated,
         failed: Relocated,
-    ) -> Result<Vec<u8>, Relocated> {
+    ) -> Result<(), Relocated> {
         match self.blob(deadline, store.length(digest)).await {
             Ok(length) if length > self.max_blob_bytes => {
                 return Err(Relocated::TooLarge {
@@ -505,29 +517,30 @@ impl Relocator {
                 return Err(failed);
             }
         }
-        let bytes = match self.blob(deadline, store.get(digest)).await {
-            Ok(bytes) => bytes,
-            Err(BlobError::NotFound) => return Err(absent),
-            Err(BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. }) => {
-                return Err(corrupt);
-            }
+        // The only check that matters, made here and not delegated to the
+        // store's word: the bytes are read back and hashed as they pass.
+        let bounded = self
+            .blob(
+                deadline,
+                transfer::verify_the_stream(store.as_ref(), digest),
+            )
+            .await;
+        match bounded {
+            Ok(transfer::StreamVerdict::Sound) => Ok(()),
+            Ok(transfer::StreamVerdict::Corrupt { .. }) => Err(corrupt),
+            Ok(transfer::StreamVerdict::Absent) => Err(absent),
             Err(error) => {
-                tracing::error!(%error, "a store could not be read");
-                return Err(failed);
+                tracing::error!(%error, "a store could not be verified");
+                Err(failed)
             }
-        };
-        // The only check that matters, made here and not delegated.
-        if bytes.len() as u64 > self.max_blob_bytes || &ContentDigest::of_bytes(&bytes) != digest {
-            return Err(corrupt);
         }
-        Ok(bytes)
     }
 
-    async fn destination_bytes(
+    async fn destination_verified(
         &self,
         digest: &ContentDigest,
         deadline: Instant,
-    ) -> Result<Vec<u8>, Relocated> {
+    ) -> Result<(), Relocated> {
         self.verified(
             &self.destination,
             digest,
@@ -537,6 +550,131 @@ impl Relocator {
             Relocated::DestinationFailed,
         )
         .await
+    }
+
+    /// Puts verified bytes back in the origin, read from `source` THROUGH THE
+    /// BOUNDED TRANSFER (HSP-413): one continuous read session pumped into a
+    /// write session of the origin, hashed as they pass, published only by a
+    /// commit whose expectation matches. A source that cannot open a session
+    /// takes the materialized transfer (its own verified read takes over,
+    /// exactly as a migration does). Failure is logged, not hidden: the
+    /// journal still reads from the destination, so no read is lost.
+    async fn restore_origin(&self, digest: &ContentDigest, deadline: Instant) -> bool {
+        // The ceiling applies before anything is opened: a blob above it is
+        // not a restore, it is a lie the size already caught.
+        let length = match self.blob(deadline, self.destination.length(digest)).await {
+            Ok(length) if length <= self.max_blob_bytes => length,
+            Ok(_) => {
+                tracing::error!(%digest, "the copy to restore is above the ceiling");
+                return false;
+            }
+            Err(error) => {
+                tracing::error!(%error, "the copy to restore could not be measured");
+                return false;
+            }
+        };
+        let opened = self
+            .blob(
+                deadline,
+                self.destination.open_read(
+                    digest,
+                    ReadRequest {
+                        range: None,
+                        expected_length: Some(length),
+                    },
+                ),
+            )
+            .await;
+        if let Ok(mut session) = opened {
+            let restored = self
+                .restore_origin_pumped(digest, &mut *session, deadline)
+                .await;
+            let _ = session.close().await;
+            if restored {
+                return true;
+            }
+            // The pumped restore failed before publishing: the materialized
+            // transfer takes over, exactly as a migration's open fallback does.
+        }
+        let bytes = match self.blob(deadline, self.destination.get(digest)).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                tracing::error!(%error, "the copy to restore could not be read");
+                return false;
+            }
+        };
+        if bytes.len() as u64 > self.max_blob_bytes || &ContentDigest::of_bytes(&bytes) != digest {
+            tracing::error!(%digest, "the copy to restore does not hash to its digest");
+            return false;
+        }
+        let stored = self.blob(deadline, self.origin.put(&bytes)).await;
+        matches!(&stored, Ok(d) if d == digest)
+            && self
+                .blob(deadline, self.origin.verify(digest))
+                .await
+                .is_ok()
+    }
+
+    /// The pumped half of a restore: one continuous read session into a write
+    /// session of the origin, hashed here, published by the commit. Every
+    /// failure aborts the staging and reports `false`; the origin is never
+    /// left with a partial blob.
+    async fn restore_origin_pumped(
+        &self,
+        digest: &ContentDigest,
+        session: &mut dyn BlobReadSession,
+        deadline: Instant,
+    ) -> bool {
+        let Ok(mut write) = self
+            .blob(deadline, self.origin.begin_declared(digest))
+            .await
+        else {
+            tracing::error!(%digest, "the origin could not stage the restore");
+            return false;
+        };
+        let bound = transfer::Bound::Until {
+            per_call: self.io_timeout,
+            deadline,
+        };
+        match transfer::pump(&bound, session, &mut *write, digest, self.max_blob_bytes).await {
+            Ok(pumped) => {
+                let committed = self
+                    .blob(
+                        deadline,
+                        write.commit(CommitExpectation {
+                            digest: digest.clone(),
+                            length: pumped.bytes,
+                        }),
+                    )
+                    .await;
+                let published = matches!(&committed, Ok(stored) if stored == digest)
+                    && self
+                        .blob(deadline, self.origin.verify(digest))
+                        .await
+                        .is_ok();
+                if !published {
+                    let _ = write.abort().await;
+                    tracing::error!(%digest, "the restored copy did not publish verified");
+                }
+                published
+            }
+            Err(failure) => {
+                let _ = write.abort().await;
+                let reason = match failure {
+                    transfer::PumpFailure::TooLarge { max } => format!("above the ceiling {max}"),
+                    transfer::PumpFailure::Mismatch => {
+                        "the bytes do not hash to the digest".to_string()
+                    }
+                    transfer::PumpFailure::SourceTimedOut
+                    | transfer::PumpFailure::DestinationTimedOut => "a call timed out".to_string(),
+                    transfer::PumpFailure::Source(_) | transfer::PumpFailure::Destination(_) => {
+                        "a store failed".to_string()
+                    }
+                };
+                tracing::error!(%digest, reason, "the restore could not pump the bytes");
+                false
+            }
+        }
     }
 
     async fn advance(
@@ -571,7 +709,7 @@ impl Relocator {
         if entry.phase != Phase::Origin {
             return Relocated::Unchanged;
         }
-        if let Err(outcome) = self.destination_bytes(digest, deadline).await {
+        if let Err(outcome) = self.destination_verified(digest, deadline).await {
             return outcome;
         }
         match self
@@ -643,10 +781,14 @@ impl Relocator {
             }
             Err(outcome) => return outcome,
         }
-        let bytes = match self.destination_bytes(digest, deadline).await {
-            Ok(bytes) => bytes,
-            Err(outcome) => return outcome,
-        };
+        // The destination must STILL verify now: a retirement moves the origin
+        // copy aside only when the destination provably holds the bytes
+        // (the falsable question of HSP-418 -- "can the original copy be
+        // retired before the destination and the holds are verified?" -- is
+        // answered NO here, by construction).
+        if let Err(outcome) = self.destination_verified(digest, deadline).await {
+            return outcome;
+        }
         let Some(conditional) = self
             .origin
             .conditional()
@@ -692,11 +834,12 @@ impl Relocator {
             {
                 Ok(ConditionalOutcome::Applied { .. }) => {
                     // A hold placed while the origin was being moved: put the
-                    // origin back and leave the reads where they were.
+                    // origin back (pumped from the destination, bounded
+                    // memory) and leave the reads where they were.
                     match self.covering_hold(digest, deadline).await {
                         Ok(None) => {}
                         other => {
-                            let restored = self.restore_origin(digest, &bytes, deadline).await;
+                            let restored = self.restore_origin(digest, deadline).await;
                             return match (other, restored) {
                                 (Ok(Some(hold)), true) => Relocated::Held {
                                     hold: visible_id(&hold, account),
@@ -732,24 +875,6 @@ impl Relocator {
 
     /// Puts verified bytes back in the origin. Failure is logged, not hidden:
     /// the journal still reads from the destination, so no read is lost.
-    async fn restore_origin(
-        &self,
-        digest: &ContentDigest,
-        bytes: &[u8],
-        deadline: Instant,
-    ) -> bool {
-        let stored = self.blob(deadline, self.origin.put(bytes)).await;
-        let ok = matches!(&stored, Ok(d) if d == digest)
-            && self
-                .blob(deadline, self.origin.verify(digest))
-                .await
-                .is_ok();
-        if !ok {
-            tracing::error!(%digest, "the origin copy could not be restored");
-        }
-        ok
-    }
-
     async fn rollback(
         &self,
         digest: &ContentDigest,
@@ -767,14 +892,18 @@ impl Relocator {
                 return Relocated::OriginCorrupt;
             }
             Err(BlobError::NotFound) => {
-                let bytes = match self.destination_bytes(digest, deadline).await {
-                    Ok(bytes) => bytes,
+                // The origin copy is gone: the rollback puts the destination's
+                // verified copy back, pumped through the bounded transfer. The
+                // outcomes keep their names: an absent or corrupt destination
+                // has nothing to restore, a failed one is a failure.
+                match self.destination_verified(digest, deadline).await {
+                    Ok(()) => {}
                     Err(Relocated::DestinationAbsent | Relocated::DestinationCorrupt) => {
                         return Relocated::NothingToRestore;
                     }
                     Err(outcome) => return outcome,
-                };
-                if !self.restore_origin(digest, &bytes, deadline).await {
+                }
+                if !self.restore_origin(digest, deadline).await {
                     return Relocated::OriginFailed;
                 }
             }
