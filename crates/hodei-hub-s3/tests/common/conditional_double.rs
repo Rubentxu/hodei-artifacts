@@ -80,6 +80,20 @@ pub struct ConditionalDouble {
     /// condition: the same observable difference, for the part
     /// checksum the declaration accredits or withholds.
     checksum_requests: std::sync::atomic::AtomicU64,
+    /// How many object bodies the double actually stored through
+    /// `PutObject`: the write count a settlement is read against.
+    put_writes: std::sync::atomic::AtomicU64,
+    /// How many object bodies the double actually stored through
+    /// `CopyObject`: the copy count a publication is read against.
+    copy_writes: std::sync::atomic::AtomicU64,
+    /// How many object bodies the double served through `GetObject`.
+    gets_served: std::sync::atomic::AtomicU64,
+    /// How many write acknowledgments are still to be lost: the next
+    /// `PutObject` that lands is stored and its connection is closed
+    /// without an answer, until the count runs out.
+    acks_to_lose: std::sync::atomic::AtomicU64,
+    /// How many acknowledgments were lost so far.
+    lost_acks: std::sync::atomic::AtomicU64,
 }
 
 impl ConditionalDouble {
@@ -91,12 +105,69 @@ impl ConditionalDouble {
             etag_counter: std::sync::atomic::AtomicU64::new(1),
             conditional_requests: std::sync::atomic::AtomicU64::new(0),
             checksum_requests: std::sync::atomic::AtomicU64::new(0),
+            put_writes: std::sync::atomic::AtomicU64::new(0),
+            copy_writes: std::sync::atomic::AtomicU64::new(0),
+            gets_served: std::sync::atomic::AtomicU64::new(0),
+            acks_to_lose: std::sync::atomic::AtomicU64::new(0),
+            lost_acks: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
     /// A double that accepts and ignores every precondition.
     pub fn ignoring_conditions() -> std::sync::Arc<Self> {
         Self::with_conditions(Conditions::Ignored)
+    }
+
+    /// How many object bodies the double stored through `PutObject`.
+    pub fn put_writes(&self) -> u64 {
+        self.put_writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many object bodies the double stored through `CopyObject`.
+    pub fn copy_writes(&self) -> u64 {
+        self.copy_writes.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many object bodies the double served through `GetObject`.
+    pub fn gets_served(&self) -> u64 {
+        self.gets_served.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many write acknowledgments were lost so far.
+    pub fn lost_acks(&self) -> u64 {
+        self.lost_acks.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Arms the loss of the next `count` write acknowledgments: each
+    /// `PutObject` that arrives is stored whole and its connection is
+    /// closed without an answer. The write landed; the caller never
+    /// learns of it from the wire.
+    pub fn lose_the_next_acks(&self, count: u64) {
+        self.acks_to_lose
+            .store(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Corrupts the body of the current version of a key, one byte, and
+    /// touches nothing else: the metadata a stamp check reads survives
+    /// whole, exactly as a backend that keeps its user metadata across a
+    /// silent content change would serve it. `false` when the key holds
+    /// no object.
+    pub fn corrupt_the_body(&self, bucket: &str, key: &str) -> bool {
+        let mut buckets = self.buckets.lock().unwrap();
+        let Some(versions) = buckets
+            .get_mut(bucket)
+            .and_then(|bucket| bucket.objects.get_mut(key))
+        else {
+            return false;
+        };
+        let Some(current) = versions.last_mut() else {
+            return false;
+        };
+        let Some(last) = current.bytes.last_mut() else {
+            return false;
+        };
+        *last = last.wrapping_add(0x5A);
+        true
     }
 
     /// How many requests carried a precondition so far.
@@ -205,25 +276,32 @@ impl ConditionalDouble {
 
     /// Answers one HTTP connection. One request per connection keeps the
     /// parser honest; the SDK opens a new connection when the answer
-    /// closes it.
+    /// closes it. `None` is the lost acknowledgment: the work was done
+    /// and the connection dies without an answer.
     async fn answer(self: std::sync::Arc<Self>, mut stream: TcpStream) {
         let Ok(request) = read_request(&mut stream).await else {
             return;
         };
         self.count_conditional(&request);
         let answer = self.route(&request).await;
+        let Some(answer) = answer else {
+            self.lost_acks
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let _ = stream.shutdown().await;
+            return;
+        };
         let _ = stream.write_all(&answer).await;
         let _ = stream.flush().await;
         let _ = stream.shutdown().await;
     }
 
-    async fn route(&self, request: &Request) -> Vec<u8> {
+    async fn route(&self, request: &Request) -> Option<Vec<u8>> {
         let (bucket, key) = split_path(&request.path);
         let query = Query::parse(&request.query);
         let Some(bucket) = bucket else {
-            return xml_respond(400, "InvalidArgument", "the double serves bucketed paths");
+            return Some(xml_respond(400, "InvalidArgument", "the double serves bucketed paths"));
         };
-        match request.method.as_str() {
+        Some(match request.method.as_str() {
             "HEAD" if key.is_none() => respond(
                 200,
                 &[],
@@ -241,7 +319,12 @@ impl ConditionalDouble {
                 let source = request.header("x-amz-copy-source");
                 match source {
                     Some(source) => self.copy_object(bucket, key, &source, request),
-                    None => self.put_object(bucket, key, request),
+                    None => match self.put_object(bucket, key, request) {
+                        Some(answer) => answer,
+                        // The write landed and the acknowledgment died
+                        // with the connection.
+                        None => return None,
+                    },
                 }
             }
             "POST" if query.has("uploads") => {
@@ -257,7 +340,7 @@ impl ConditionalDouble {
             "GET" if query.has("uploadId") => self.list_parts(bucket, &query),
             "GET" => self.get_object(bucket, key.expect("the object key"), request),
             _ => xml_respond(405, "MethodNotAllowed", "the double does not serve this"),
-        }
+        })
     }
 
     /// The HEAD of an object: the metadata a `head_marker` or a stamp
@@ -292,10 +375,25 @@ impl ConditionalDouble {
         respond(200, &[], &borrowed, true)
     }
 
-    fn put_object(&self, bucket: &str, key: &str, request: &Request) -> Vec<u8> {
+    fn put_object(&self, bucket: &str, key: &str, request: &Request) -> Option<Vec<u8>> {
+        // The armed acknowledgment loss comes before any verdict: a
+        // write whose answer dies on the wire leaves the caller unable
+        // to tell landed from refused, whatever the server decided.
+        let mut pending = self.acks_to_lose.load(std::sync::atomic::Ordering::Relaxed);
+        while pending > 0 {
+            match self.acks_to_lose.compare_exchange(
+                pending,
+                pending - 1,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return None,
+                Err(now) => pending = now,
+            }
+        }
         let exists = self.object_exists(bucket, key);
         if let Some(decision) = self.decide_put(&request.header("if-none-match"), exists) {
-            return decision;
+            return Some(decision);
         }
         let etag = self.next_etag();
         let metadata = self.metadata_of(request);
@@ -311,7 +409,10 @@ impl ConditionalDouble {
                 bytes: request.body.clone(),
                 metadata,
             });
-        respond(200, &[], &[("ETag", &etag)], true)
+        drop(buckets);
+        self.put_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(respond(200, &[], &[("ETag", &etag)], true))
     }
 
     /// The precondition verdict of a conditional write, when the
@@ -382,6 +483,9 @@ impl ConditionalDouble {
                 bytes,
                 metadata,
             });
+        drop(buckets);
+        self.copy_writes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let body = format!(
             "<CopyObjectResult><ETag>{etag}</ETag><LastModified>2026-12-06T00:00:00.000Z</LastModified></CopyObjectResult>"
         );
@@ -436,6 +540,10 @@ impl ConditionalDouble {
         let Some((bytes, etag)) = current else {
             return xml_respond(404, "NoSuchKey", "the key does not exist");
         };
+        if wanted_range.is_none() {
+            self.gets_served
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(range) = wanted_range
             && let Some((first, last)) = parse_range(&range, bytes.len() as u64)
         {
