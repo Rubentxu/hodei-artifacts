@@ -268,6 +268,25 @@ pub struct ContentConfig {
     /// Default: off.
     #[serde(default)]
     pub hot_cache: ContentHotCacheConfig,
+    // HSP-418 (LST-15): the second migration destination, by reference,
+    // appended after the hot cache section: nothing above is reordered.
+    /// The second destination of a migration, BY REFERENCE (HSP-418, opt-in):
+    /// a directory or an S3-compatible store the deployment named, that the
+    /// migration copies to and -- only after verification, through the
+    /// location journal -- the reads may switch to.
+    ///
+    /// It is the by-reference form of `migration_destination_path`, and it
+    /// accepts what that key cannot express: another S3-compatible store.
+    /// Declaring both keys is refused: one deployment, one migration
+    /// destination, and an ambiguous one is a decision nobody made.
+    ///
+    /// When it is absent `POST /api/v1/storage/migrate` answers 501, exactly
+    /// as without `migration_destination_path`. A migration only reads the
+    /// content store: it never writes or deletes it.
+    ///
+    /// Default: absent.
+    #[serde(default)]
+    pub migration_destination: Option<MigrationDestination>,
 }
 
 /// The local hot cache of verified content (HSP-416, LST-13).
@@ -457,24 +476,7 @@ mod hot_cache_config_tests {
         content.hot_cache.entry_lease_secs = 0;
         let shape = content.hot_cache.the_shape_of(&content.cas_path);
         assert_eq!(shape.entry_lease, std::time::Duration::ZERO);
-        /// The second destination of a migration, BY REFERENCE (HSP-418, opt-in):
-    /// a directory or an S3-compatible store the deployment named, that the
-    /// migration copies to and -- only after verification, through the
-    /// location journal -- the reads may switch to.
-    ///
-    /// It is the by-reference form of `migration_destination_path`, and it
-    /// accepts what that key cannot express: another S3-compatible store.
-    /// Declaring both keys is refused: one deployment, one migration
-    /// destination, and an ambiguous one is a decision nobody made.
-    ///
-    /// When it is absent `POST /api/v1/storage/migrate` answers 501, exactly
-    /// as without `migration_destination_path`. A migration only reads the
-    /// content store: it never writes or deletes it.
-    ///
-    /// Default: absent.
-    #[serde(default)]
-    pub migration_destination: Option<MigrationDestination>,
-}
+    }
 }
 
 /// Which store of content the deployment uses.
@@ -845,9 +847,6 @@ impl ContentConfig {
                             table.bucket
                         )));
                     }
-                }
-            }
-        }
                 }
             }
         }
