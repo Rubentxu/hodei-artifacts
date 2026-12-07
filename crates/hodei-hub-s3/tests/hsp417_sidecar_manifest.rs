@@ -104,10 +104,7 @@ async fn the_sidecar_lives_by_the_store_convention(store: &S3BlobStore) {
         .put_sidecar(&name, &evidence)
         .await
         .expect("the sidecar is kept");
-    let read = store
-        .get_sidecar(&name)
-        .await
-        .expect("the sidecar is read");
+    let read = store.get_sidecar(&name).await.expect("the sidecar is read");
     assert_eq!(read.as_deref(), Some(evidence.as_slice()));
 
     store
@@ -129,15 +126,9 @@ async fn the_sidecar_lives_by_the_store_convention(store: &S3BlobStore) {
     // A name that escapes the convention is refused, not written.
     for escape in ["../escape", "/absolute", "manifests/..", ""] {
         let answer = store.put_sidecar(escape, b"no").await;
-        assert!(
-            answer.is_err(),
-            "the name {escape:?} is not of this store"
-        );
+        assert!(answer.is_err(), "the name {escape:?} is not of this store");
         let answer = store.get_sidecar(escape).await;
-        assert!(
-            answer.is_err(),
-            "the name {escape:?} is not read either"
-        );
+        assert!(answer.is_err(), "the name {escape:?} is not read either");
     }
 }
 
@@ -158,15 +149,10 @@ async fn the_seal_and_the_verified_range_on_the_object_store(store: &S3BlobStore
     assert_eq!(manifest.total_length, OBJECT_LEN);
     assert_eq!(manifest.block_hashes.len(), 4);
 
-    let window = integrity_manifest::the_verified_range(
-        store,
-        &digest,
-        Some(OBJECT_LEN),
-        0,
-        RANGE_LEN,
-    )
-    .await
-    .expect("the manifest range of a healthy object");
+    let window =
+        integrity_manifest::the_verified_range(store, &digest, Some(OBJECT_LEN), 0, RANGE_LEN)
+            .await
+            .expect("the manifest range of a healthy object");
     assert_eq!(window.bytes, content[..RANGE_LEN as usize]);
     assert_eq!(window.blocks_in_object, 4);
     assert_eq!(window.blocks_read, 1);
@@ -175,15 +161,10 @@ async fn the_seal_and_the_verified_range_on_the_object_store(store: &S3BlobStore
     // A window at the edge of two blocks pays exactly the two blocks it
     // touches, and nothing else: the bound is the edges', not the
     // object's.
-    let window = integrity_manifest::the_verified_range(
-        store,
-        &digest,
-        Some(OBJECT_LEN),
-        BLOCK_SIZE - 1,
-        2,
-    )
-    .await
-    .expect("the cross-block window");
+    let window =
+        integrity_manifest::the_verified_range(store, &digest, Some(OBJECT_LEN), BLOCK_SIZE - 1, 2)
+            .await
+            .expect("the cross-block window");
     assert_eq!(
         window.bytes,
         content[(BLOCK_SIZE - 1) as usize..(BLOCK_SIZE + 1) as usize]
@@ -244,15 +225,10 @@ async fn a_mutated_object_is_refused_before_any_byte(
     // And the window that does NOT touch it is served clean: the
     // declared limit of the route, not a hole -- the whole object's
     // verdict is the full read's job (the strict route, the scrub).
-    let window = integrity_manifest::the_verified_range(
-        store,
-        &digest,
-        Some(OBJECT_LEN),
-        0,
-        RANGE_LEN,
-    )
-    .await
-    .expect("the untouched window is served");
+    let window =
+        integrity_manifest::the_verified_range(store, &digest, Some(OBJECT_LEN), 0, RANGE_LEN)
+            .await
+            .expect("the untouched window is served");
     assert_eq!(window.bytes, content[..RANGE_LEN as usize]);
 }
 
@@ -292,18 +268,16 @@ async fn a_foreign_manifest_cannot_vouch_for_a_corrupted_object(
 
     // The forgery: B's manifest under A's name.
     store
-        .put_sidecar(&the_manifest_sidecar_name(&digest_a), &manifest_b.the_bytes())
+        .put_sidecar(
+            &the_manifest_sidecar_name(&digest_a),
+            &manifest_b.the_bytes(),
+        )
         .await
         .expect("the planted sidecar");
 
-    let answer = integrity_manifest::the_verified_range(
-        store,
-        &digest_a,
-        Some(OBJECT_LEN),
-        0,
-        RANGE_LEN,
-    )
-    .await;
+    let answer =
+        integrity_manifest::the_verified_range(store, &digest_a, Some(OBJECT_LEN), 0, RANGE_LEN)
+            .await;
     assert!(
         matches!(answer, Err(IntegrityManifestError::BindingMismatch { .. })),
         "a foreign manifest is refused by its binding: {answer:?}"
@@ -346,10 +320,7 @@ async fn the_collector_takes_the_sidecar_with_its_blob(store: &S3BlobStore) {
         !store.exists(&digest).await.expect("the store answers"),
         "the blob is gone"
     );
-    let gone = store
-        .get_sidecar(&name)
-        .await
-        .expect("the store answers");
+    let gone = store.get_sidecar(&name).await.expect("the store answers");
     assert_eq!(gone, None, "the evidence died with its content");
 }
 

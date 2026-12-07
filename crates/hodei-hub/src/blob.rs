@@ -1701,12 +1701,10 @@ impl BlobStore for FileBlobStore {
             })?;
         drop(file);
         let _ = std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o600));
-        tokio::fs::rename(&staging, &path)
-            .await
-            .map_err(|error| {
-                let _ = std::fs::remove_file(&staging);
-                BlobError::Unavailable(error.to_string())
-            })?;
+        tokio::fs::rename(&staging, &path).await.map_err(|error| {
+            let _ = std::fs::remove_file(&staging);
+            BlobError::Unavailable(error.to_string())
+        })?;
         Ok(())
     }
 

@@ -47,8 +47,8 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{
-    the_manifest_sidecar_name, BlobError, BlobReadSession, BlobStore, BlobWriteSession,
-    FileBlobStore, ReadPolicy, ReadRequest, ReadSessionInfo,
+    BlobError, BlobReadSession, BlobStore, BlobWriteSession, FileBlobStore, ReadPolicy,
+    ReadRequest, ReadSessionInfo, the_manifest_sidecar_name,
 };
 use hodei_hub::integrity_manifest::{
     self, IntegrityManifestError, RangeEvidence, RangeIntegrityAccounting,
@@ -167,10 +167,7 @@ impl BlobStore for CountingStore {
         self.inner.length(digest).await
     }
 
-    async fn age(
-        &self,
-        digest: &ContentDigest,
-    ) -> Result<Option<std::time::Duration>, BlobError> {
+    async fn age(&self, digest: &ContentDigest) -> Result<Option<std::time::Duration>, BlobError> {
         self.inner.age(digest).await
     }
 
@@ -245,7 +242,10 @@ async fn the_strict_range_of_a_healthy_object_serves_the_exact_window() {
         .the_range(&digest, Some(OBJECT_LEN), 1000, RANGE_LEN)
         .await
         .expect("the strict range");
-    let window = verified.the_interval(1000, RANGE_LEN).await.expect("the window");
+    let window = verified
+        .the_interval(1000, RANGE_LEN)
+        .await
+        .expect("the window");
     assert_eq!(window, content[1000..1000 + RANGE_LEN as usize]);
 }
 
@@ -303,27 +303,29 @@ async fn a_small_range_under_the_sealed_manifest_stays_inside_the_bound() {
         served: Arc::clone(&served),
     };
     let content = the_content();
-    let digest = store.inner.put(&content).await.expect("the content is stored");
+    let digest = store
+        .inner
+        .put(&content)
+        .await
+        .expect("the content is stored");
 
     // Publication: the seal is the price paid once, at write time.
     let manifest = integrity_manifest::seal(&store, &digest, OBJECT_LEN, BLOCK_SIZE)
         .await
         .expect("the seal only after the full verdicts");
     assert_eq!(manifest.total_length, OBJECT_LEN);
-    assert_eq!(manifest.block_hashes.len(), (OBJECT_LEN / BLOCK_SIZE) as usize);
+    assert_eq!(
+        manifest.block_hashes.len(),
+        (OBJECT_LEN / BLOCK_SIZE) as usize
+    );
 
     // The counter measures the RANGE, not the publication.
     served.store(0, Ordering::SeqCst);
 
-    let window = integrity_manifest::the_verified_range(
-        &store,
-        &digest,
-        Some(OBJECT_LEN),
-        0,
-        RANGE_LEN,
-    )
-    .await
-    .expect("the manifest range of a healthy object");
+    let window =
+        integrity_manifest::the_verified_range(&store, &digest, Some(OBJECT_LEN), 0, RANGE_LEN)
+            .await
+            .expect("the manifest range of a healthy object");
     assert_eq!(window.bytes, content[..RANGE_LEN as usize]);
     assert_eq!(window.object_length, OBJECT_LEN);
     assert_eq!(window.blocks_in_object, (OBJECT_LEN / BLOCK_SIZE) as u32);
@@ -382,19 +384,17 @@ async fn a_manifest_of_another_blob_cannot_vouch_for_a_corrupted_range() {
     // The forgery: B's manifest under A's name.
     store
         .inner
-        .put_sidecar(&the_manifest_sidecar_name(&digest_a), &manifest_b.the_bytes())
+        .put_sidecar(
+            &the_manifest_sidecar_name(&digest_a),
+            &manifest_b.the_bytes(),
+        )
         .await
         .expect("the planted sidecar");
     served.store(0, Ordering::SeqCst);
 
-    let answer = integrity_manifest::the_verified_range(
-        &store,
-        &digest_a,
-        Some(OBJECT_LEN),
-        0,
-        RANGE_LEN,
-    )
-    .await;
+    let answer =
+        integrity_manifest::the_verified_range(&store, &digest_a, Some(OBJECT_LEN), 0, RANGE_LEN)
+            .await;
     assert!(
         matches!(answer, Err(IntegrityManifestError::BindingMismatch { .. })),
         "a foreign manifest must be refused by its binding before any \
@@ -429,7 +429,11 @@ async fn the_route_serves_by_manifest_with_evidence_and_falls_back_without_it() 
     };
     let content = the_content();
     let store = the_store(Arc::clone(&served));
-    let digest = store.inner.put(&content).await.expect("the content is stored");
+    let digest = store
+        .inner
+        .put(&content)
+        .await
+        .expect("the content is stored");
     let accounting = RangeIntegrityAccounting::default();
 
     // Without evidence: the conservative strict route, counted.
