@@ -139,12 +139,27 @@ check "fixture external: declared family reaches the environment" "$([ "$(envval
 check "fixture external: custom CA mounted and announced as AWS_CA_BUNDLE" "$([ "$(envval "$extern" AWS_CA_BUNDLE)" = /etc/hodei/s3/ca.crt ] && [ -n "$(q "$extern" "$dep | .spec.template.spec.containers[0].volumeMounts[]? | select(.name==\"s3-ca\") | .mountPath")" ] && echo ok || echo no)"
 leftover=$(helm template t "$chart" -f "$chart/fixtures/probe-external-leftover-claim.yaml")
 check "fixture external: a foreign filesystem leftover is never projected (goldfish B)" "$(grep -q 'filesystemClaim: ""' <<<"$(q "$leftover" "$bindcm")" && grep -q 'casPath: ""' <<<"$(q "$leftover" "$bindcm")" && [ -z "$(q "$leftover" "$dep | .spec.template.spec.volumes[]? | select(.persistentVolumeClaim) | .name")" ] && echo ok || echo no)"
+
+# --- The verified private spool ---
+# Every profile renders its own writable emptyDir with a size limit, its
+# mount and the product's finite quota: the strict read above 1 MiB
+# stages there, and the place is never the CAS authority and never the
+# read-only rootfs. A quota above the disk fails the render.
+for f in "$chart"/fixtures/profile-{nano,lean,balanced,external}.yaml; do
+  n=$(basename "$f")
+  m=$(helm template t "$chart" -f "$f")
+  check "fixture $n: spool path, finite quota, private mount and bounded emptyDir" "$([ "$(envval "$m" HODEI_CONTENT__VERIFIED_SPOOL_PATH)" = /var/hodei/verified-spool ] && [ "$(envval "$m" HODEI_UPLOAD_BUDGET__MAX_SPOOL_BYTES)" = 2147483648 ] && [ "$(q "$m" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"verified-spool\") | .mountPath")" = /var/hodei/verified-spool ] && [ "$(q "$m" "$dep | .spec.template.spec.volumes[] | select(.name==\"verified-spool\") | .emptyDir.sizeLimit")" = 2Gi ] && echo ok || echo no)"
+done
+check "fixture nano: the spool is an emptyDir, never the CAS claim, and its path is not the CAS path" "$([ "$(q "$nano" "$dep | .spec.template.spec.volumes[] | select(.name==\"verified-spool\") | .emptyDir.sizeLimit")" = 2Gi ] && [ "$(envval "$nano" HODEI_CONTENT__CAS_PATH)" != "$(envval "$nano" HODEI_CONTENT__VERIFIED_SPOOL_PATH)" ] && echo ok || echo no)"
+check "spool: a quota above the emptyDir fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-external.yaml" --set verifiedSpool.maxBytes=9999999999999)" = no ] && echo ok || echo no)"
+check "spool: a non-integer quota fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-external.yaml" --set verifiedSpool.maxBytes=2Gi)" = no ] && echo ok || echo no)"
+check "spool: a relative path fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-external.yaml" --set verifiedSpool.path=var/hodei/spool)" = no ] && echo ok || echo no)"
 for f in "$chart"/fixtures/rojo-*.yaml "$chart"/fixtures/invalid-*.yaml; do
   n=$(basename "$f")
   if helm template t "$chart" -f "$f" >/dev/null 2>/tmp/hsp404-err; then
     check "fixture $n fails" no
   else
-    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level\|below the write quorum" /tmp/hsp404-err && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
+    grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level\|below the write quorum\|verifiedSpool" /tmp/hsp404-err && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
   fi
 done
 

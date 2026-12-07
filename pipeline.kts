@@ -250,6 +250,14 @@ pipeline {
                                     // plano conjunto; el pulso lo muestra en calma. En
                                     // proceso, sin contenedores.
                                     "--test hsp415_budget_cancellation",
+                                    // El spool verificado escribible,
+                                    // finito y operativo en los perfiles reales: la
+                                    // descarga de 2 MiB bajo un rootfs de solo lectura
+                                    // (simulado con un fichero donde el CAS no puede
+                                    // crearse), el techo finito por defecto y la
+                                    // aritmetica de permits por bloques que no rechaza
+                                    // tamanos soportados. En proceso, sin contenedores.
+                                    "--test hsp422_verified_spool",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",
