@@ -244,7 +244,7 @@ impl S3BackendProfile {
             Self::Rustfs => "0dff1515",
             // The daily bench, pinned by image and tag.
             Self::Localstack => "4.14",
-            // No audit, no anchor: nothing is accredited anyway.
+            // No declaration, no anchor: nothing is accredited anyway.
             Self::Seaweedfs | Self::Ceph | Self::Unknown => "undeclared",
         }
     }
@@ -575,9 +575,10 @@ mod tests {
         assert_eq!(bench.the_anchor().profile, S3BackendProfile::Localstack);
     }
 
-    /// The audit pin IS the version anchor where the bench is pinned by
-    /// digest: a deployment declaring its build digest is covered while
-    /// the digest matches, and the same family elsewhere is not.
+    /// The version anchor is the declaration's own pin where the bench
+    /// is named by digest: a deployment declaring its build digest is
+    /// covered while the digest matches, and the same family elsewhere
+    /// is not.
     #[test]
     fn a_digest_pinned_anchor_covers_only_its_own_digest() {
         let bench = S3Capabilities::for_profile(S3BackendProfile::Rustfs);
