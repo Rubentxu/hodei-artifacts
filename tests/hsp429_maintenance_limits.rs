@@ -23,8 +23,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hodei_artifacts_api::recovery::{
-    Migrator, Moved, RelocateOperation, Relocated, Relocator, RepairError, RepairOutcome, Repairer,
-    Was,
+    Migrator, Moved, RecoveryError, RelocateOperation, Relocated, Relocator, RepairError,
+    RepairOutcome, Repairer, Scrubber, Was,
 };
 use hodei_catalog::{
     CatalogError, ContentHold, ContentLedger, LocationEntry, LocationJournal, LocationLease, Phase,
@@ -65,6 +65,7 @@ fn the_count_of(directory: &std::path::Path) -> usize {
 struct BrokenOpenSource {
     inner: FileBlobStore,
     gets: AtomicU64,
+    opens: AtomicU64,
 }
 
 impl BrokenOpenSource {
@@ -72,11 +73,16 @@ impl BrokenOpenSource {
         Arc::new(Self {
             inner,
             gets: AtomicU64::new(0),
+            opens: AtomicU64::new(0),
         })
     }
 
     fn the_gets(&self) -> u64 {
         self.gets.load(Ordering::SeqCst)
+    }
+
+    fn the_opens(&self) -> u64 {
+        self.opens.load(Ordering::SeqCst)
     }
 }
 
@@ -133,6 +139,7 @@ impl BlobStore for BrokenOpenSource {
         _digest: &ContentDigest,
         _request: ReadRequest,
     ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
         Err(BlobError::Unavailable(
             "the network between the stores broke".to_owned(),
         ))
@@ -1316,6 +1323,40 @@ fn a_joint_budget() -> hodei_artifacts_api::upload_budget::UploadBudget {
             per_replica_bytes: 64 * 1024 * 4,
         },
     )
+}
+
+#[tokio::test]
+async fn the_scrub_draws_the_maintenance_class_and_defers_before_read_when_saturated() {
+    let tmp = TempDir::new().expect("the temp dir");
+    let inner = FileBlobStore::new(tmp.path().join("cas")).expect("the CAS");
+    inner
+        .put(&the_content(4096))
+        .await
+        .expect("the blob is stored");
+    let store = BrokenOpenSource::over(inner);
+    let ledger = MemoryLedger::without_holds();
+    let budget = a_joint_budget();
+    let scrubber = Scrubber::new(ledger, store.clone(), Duration::from_secs(60))
+        .expect("the scrubber")
+        .with_maintenance_budget(budget.clone());
+    let _held = budget
+        .acquire_maintenance(hodei_hub::blob::READ_CHUNK_BYTES)
+        .await
+        .expect("the maintenance class admits its holder");
+
+    let result = scrubber.run().await;
+    assert!(matches!(result, Err(RecoveryError::Deferred)));
+    assert_eq!(store.the_opens(), 0);
+    assert_eq!(store.the_gets(), 0);
+
+    drop(_held);
+    assert!(matches!(scrubber.run().await, Err(RecoveryError::Store(_))));
+    assert_eq!(store.the_opens(), 1);
+    assert_eq!(store.the_gets(), 0);
+    budget
+        .acquire_maintenance(hodei_hub::blob::READ_CHUNK_BYTES)
+        .await
+        .expect("the maintenance slot is released after the read fails");
 }
 
 /// La migración dibuja la clase de mantenimiento: con el único turno

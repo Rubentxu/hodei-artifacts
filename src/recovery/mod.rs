@@ -93,6 +93,9 @@ pub enum RecoveryError {
     /// The resolution bundle could not be exported or imported.
     #[error("the resolution bundle failed: {0}")]
     Bundle(String),
+    /// The maintenance budget is saturated; retry the operation later.
+    #[error("the maintenance operation was deferred by the shared budget")]
+    Deferred,
     /// The filesystem failed.
     #[error("the file system failed: {0}")]
     Io(String),

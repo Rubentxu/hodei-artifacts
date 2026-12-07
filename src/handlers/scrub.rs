@@ -40,11 +40,15 @@ pub async fn report(
         Err(error) => {
             // The detail is for the log: a path is not for the client.
             tracing::error!(%error, "the scrub failed");
-            let status = match error {
-                RecoveryError::Invalid(_) => StatusCode::BAD_REQUEST,
-                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            let (status, message) = match error {
+                RecoveryError::Invalid(_) => (StatusCode::BAD_REQUEST, "the scrub failed"),
+                RecoveryError::Deferred => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the scrub was deferred by maintenance capacity",
+                ),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "the scrub failed"),
             };
-            Err(ScrubApiError::new(status, "the scrub failed"))
+            Err(ScrubApiError::new(status, message))
         }
     }
 }

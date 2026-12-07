@@ -477,7 +477,8 @@ pub async fn assemble_graph_profile(
         ledger.clone(),
         content.clone(),
         std::time::Duration::from_secs(config.content.gc_grace_secs),
-    );
+    )
+    .map(|scrubber| scrubber.with_maintenance_budget(budget.clone()));
     let gc = crate::gc::GcService::new(
         ledger.clone(),
         content.clone(),
