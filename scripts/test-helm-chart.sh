@@ -70,6 +70,13 @@ for s in UpdateClusterLayout ApplyClusterLayout CreateBucket ImportKey AllowBuck
   check "bootstrap script: $s" "$(grep -q "$s" <<<"$(q "$rg" "$job")" && echo ok || echo no)"
 done
 check "bootstrap Job reads key from Secret" "$([ "$(q "$rg" 'select(.kind=="Job") | .spec.template.spec.containers[0].env[] | select(.name=="SECRET_ACCESS_KEY") | .valueFrom.secretKeyRef.name')" = hodei-s3 ] && echo ok || echo no)"
+# --- HSP-426 (LSR-07/G11): no circular dependency with helm --wait ---
+# The bootstrap ran as a post-install hook: with `helm install --wait` Helm
+# waits for the API to be Ready BEFORE running the hook, while the API needs
+# the bucket the hook creates to become Ready. The reconciler must not be a
+# hook, and it must run inside the API pod, structurally before readiness.
+check "bootstrap: no helm.sh hook in the render (the post-install hook deadlocks helm --wait)" "$([ "$(grep -c 'helm.sh/hook:' <<<"$rg")" = 0 ] && echo ok || echo no)"
+check "bootstrap: the API pod declares the garage-bootstrap init container" "$([ -n "$(q "$rg" 'select(.kind=="Deployment") | .spec.template.spec.initContainers // [] | .[] | select(.name=="garage-bootstrap") | .name')" ] && echo ok || echo no)"
 check "graph+dgraph: Zero/Alpha StatefulSets with PVC templates" "$([ "$(q "$ext" 'select(.kind=="StatefulSet" and (.metadata.name|test("dgraph"))) | .spec.volumeClaimTemplates[0].metadata.name' | sort | tr "\n" ,)" = alpha-data,zero-data, ] && echo ok || echo no)"
 
 check "removed profile standalone fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=standalone)" = no ] && echo ok || echo no)"
@@ -205,6 +212,11 @@ boot() { # runs the extracted script once with the Secret values in the environm
   GARAGE_ADMIN_TOKEN=tok BUCKET=hodei KEY_NAME=hodei LAYOUT_ZONE=dc1 LAYOUT_CAPACITY_BYTES=1000 \
     ACCESS_KEY_ID=GK0123456789abcdef01234567 SECRET_ACCESS_KEY=s3cret sh "$work/run.sh" >"$work/out" 2>&1 && echo 0 || echo $?
 }
+boot_env() { # the bootstrap environment plus extra K=V words, for HSP-426 scenarios
+  env GARAGE_ADMIN_TOKEN=tok BUCKET=hodei KEY_NAME=hodei LAYOUT_ZONE=dc1 LAYOUT_CAPACITY_BYTES=1000 \
+    ACCESS_KEY_ID=GK0123456789abcdef01234567 SECRET_ACCESS_KEY=s3cret "$@" \
+    sh "$work/run.sh" >"$work/out" 2>&1 && echo 0 || echo $?
+}
 count() { grep -c "$1" "$work/log" || true; }
 
 run_bootstrap "bootstrap"
@@ -224,5 +236,35 @@ for ep in GetBucketInfo GetKeyInfo UpdateClusterLayout CreateBucket ImportKey; d
   check "bootstrap: 5xx on $ep exits non-zero" "$([ "$rc" != 0 ] && grep -q 'failed' "$work/out" && echo ok || echo no)"
   stop_double
 done
+
+# --- HSP-426 (LSR-07/G11): the reconciler converges the cluster, never a part of it ---
+# The old bootstrap staged every roleless node it could see as soon as the
+# admin API answered 200 (one node of the StatefulSet): the members that
+# were still starting were left without a role and every role shared one
+# declared zone. A 200 with fewer members than the StatefulSet expects must
+# be REJECTED, and convergence must assign one zone per member.
+run_bootstrap "partial members" --nodes 3 --connected 1
+rc=$(boot_env EXPECTED_MEMBERS=3 MEMBER_WAIT_SECS=2 API_WAIT_SECS=2 CONVERGE_WAIT_SECS=0)
+applied=$(grep -c 'ApplyClusterLayout' "$work/log" || true)
+check "bootstrap: a 200 with fewer members than expected is REJECTED (no layout over a partial cluster)" "$([ "$rc" != 0 ] && [ "$applied" = 0 ] && echo ok || echo no)"
+stop_double
+
+run_bootstrap "full members" --nodes 3 --connected 3
+rc=$(boot_env EXPECTED_MEMBERS=3 MEMBER_WAIT_SECS=2 API_WAIT_SECS=2 CONVERGE_WAIT_SECS=0)
+update=$(grep 'POST /v2/UpdateClusterLayout' "$work/log" | head -n1)
+zones=$(grep -o '"zone":"[^"]*"' <<<"$update" | sort -u | grep -c . || true)
+check "bootstrap: the full cluster converges" "$([ "$rc" = 0 ] && echo ok || echo no)"
+check "bootstrap: one distinct zone per member (a single shared zone announces redundancy it does not offer)" "$([ "$zones" = 3 ] && echo ok || echo no)"
+stop_double
+
+run_bootstrap "incremental members" --nodes 3 --connected 3 --version 5 --roles 2
+rc=$(boot_env EXPECTED_MEMBERS=3 MEMBER_WAIT_SECS=2 API_WAIT_SECS=2 CONVERGE_WAIT_SECS=0)
+update=$(grep 'POST /v2/UpdateClusterLayout' "$work/log" | head -n1)
+check "bootstrap: scale-up converges" "$([ "$rc" = 0 ] && echo ok || echo no)"
+check "bootstrap: only the roleless member is staged (existing roles are never rewritten)" "$([ "$(grep -o '"id":"[0-9a-f]*"' <<<"$update" | sort -u | grep -c . || true)" = 1 ] && grep -q '"id":"0202' <<<"$update" && echo ok || echo no)"
+check "bootstrap: the staged zone continues the per-member sequence (dc1-2)" "$([ "$(grep -o '"zone":"dc1-2"' <<<"$update" | grep -c . || true)" = 1 ] && echo ok || echo no)"
+apply_version=$(grep 'POST /v2/ApplyClusterLayout' "$work/log" | sed -n 's/.*"version":\([0-9]*\).*/\1/p')
+check "bootstrap: the layout is applied at version+1 over the current one (6)" "$([ "$apply_version" = 6 ] && echo ok || echo no)"
+stop_double
 
 exit "$fail"
