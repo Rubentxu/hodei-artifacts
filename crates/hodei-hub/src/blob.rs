@@ -835,23 +835,30 @@ pub fn the_manifest_sidecar_name(digest: &ContentDigest) -> String {
 
 /// Whether the name is a sidecar of this store (HSP-417).
 ///
-/// A sidecar name is a relative path of safe characters under the store
-/// root -- the convention of the manifest module is
-/// `manifests/<64 hex>` -- and never escapes it: no leading slash, no
-/// `..` component, no control character. Anything else is not a name of
-/// this store and is refused, not written.
+/// A sidecar name is a single safe component under the evidence's OWN
+/// namespace -- the convention of the manifest module is
+/// `manifests/<64 hex>` -- and never anything else: no leading slash, no
+/// `..` component, no control character, and ALWAYS under `manifests/`,
+/// so a sidecar write can never reach a blob of this store
+/// (`blobs/ab/cd/<hex>` on the object store, `ab/cd/<hex>` on the file
+/// store) even if a future caller passes a wrong name. Anything else is
+/// refused, not written.
 ///
 /// Public because the convention is shared: the object stores apply the
 /// same rule to the same names (HSP-417).
 pub fn is_a_sidecar_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with('/')
-        && !name
-            .split('/')
-            .any(|component| component.is_empty() || component == "..")
-        && name
+    let Some(rest) = name
+        .strip_prefix(SIDECAR_DIR)
+        .and_then(|rest| rest.strip_prefix('/'))
+    else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest.contains('/')
+        && rest != ".."
+        && rest
             .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b'.' | b'_' | b'-'))
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
 /// Whether the name is that of a write in progress of this store.
@@ -2461,6 +2468,38 @@ mod tests {
     /// range is noticed.
     fn the_bytes() -> Vec<u8> {
         (0u8..=255).collect()
+    }
+
+    /// The sidecar namespace is the evidence's, and only its own
+    /// (P3-b, HSP-417): a name under `manifests/` of safe components is
+    /// a sidecar; anything else -- the blobs' own namespace in both
+    /// stores' shapes, prefix look-alikes, escapes, empties and dot
+    /// components -- is refused, so a future `put_sidecar` can never
+    /// overwrite a real blob.
+    #[test]
+    fn the_sidecar_namespace_closes_the_blob_names_out() {
+        // The convention itself: the manifest's own name, and any safe
+        // name of the evidence namespace.
+        let digest = ContentDigest::sha256("a".repeat(64));
+        assert!(is_a_sidecar_name(&the_manifest_sidecar_name(&digest)));
+        assert!(is_a_sidecar_name("manifests/evidence"));
+
+        // The blobs' namespace, in both stores' shapes: closed.
+        assert!(!is_a_sidecar_name("blobs/ab/cd/deadbeef"));
+        assert!(!is_a_sidecar_name("ab/cd/deadbeef"));
+        // Prefix look-alikes: closed.
+        assert!(!is_a_sidecar_name("manifest"));
+        assert!(!is_a_sidecar_name("manifestsX/abc"));
+        assert!(!is_a_sidecar_name("manifests"));
+        assert!(!is_a_sidecar_name("manifests/"));
+        // Escapes and empties: closed.
+        assert!(!is_a_sidecar_name(""));
+        assert!(!is_a_sidecar_name("/absolute"));
+        assert!(!is_a_sidecar_name("../escape"));
+        assert!(!is_a_sidecar_name("manifests/.."));
+        assert!(!is_a_sidecar_name("manifests/../blobs/ab/cd/deadbeef"));
+        // Nested paths are not a convention of this store: closed.
+        assert!(!is_a_sidecar_name("manifests/a/b"));
     }
 
     #[tokio::test]
