@@ -81,6 +81,7 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -143,11 +144,14 @@ struct EntryMeta {
     /// The size of the content, in bytes.
     size: u64,
     /// When the entry was admitted or last revalidated: the lease runs
-    /// from here, and hits do NOT extend it — a hot entry revalidates
-    /// as often as a cold one, or a busy digest would never revalidate.
+    /// from here, and hits do NOT extend it.
     admitted: tokio::time::Instant,
     /// When the entry was last served or admitted: the eviction order.
     last_access: tokio::time::Instant,
+    /// Open readers keep the backing file's storage allocated.
+    active_readers: usize,
+    /// The entry is unavailable to new readers and awaits its last close.
+    evicted: bool,
 }
 
 /// The in-memory index of the entries on disk.
@@ -157,6 +161,10 @@ struct CacheState {
     entries: HashMap<String, EntryMeta>,
     /// The sum of the sizes of the indexed entries.
     total_bytes: u64,
+    /// Reservations held by admissions that have not been published yet.
+    pending: HashMap<String, u64>,
+    /// The bytes held by those reservations.
+    pending_bytes: u64,
 }
 
 /// The shared core of the cache: the index, the quota and the
@@ -169,7 +177,35 @@ struct CacheCore {
     /// The index of the entries on disk, with the byte accounting.
     state: Mutex<CacheState>,
     /// The misses in flight, by digest value: the singleflight.
-    inflight: Mutex<HashMap<String, Arc<OnceCell<Vec<u8>>>>>,
+    inflight: Mutex<HashMap<String, Arc<CacheFlightState>>>,
+}
+
+struct CacheFlightState {
+    cell: OnceCell<Vec<u8>>,
+    waiters: AtomicUsize,
+}
+
+struct CacheFlight {
+    core: Arc<CacheCore>,
+    value: String,
+    flight: Arc<CacheFlightState>,
+}
+
+impl Drop for CacheFlight {
+    fn drop(&mut self) {
+        let mut inflight = self
+            .core
+            .inflight
+            .lock()
+            .expect("the singleflight is not poisoned");
+        if self.flight.waiters.fetch_sub(1, Ordering::AcqRel) == 1
+            && inflight
+                .get(&self.value)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.flight))
+        {
+            inflight.remove(&self.value);
+        }
+    }
 }
 
 impl CacheCore {
@@ -212,6 +248,8 @@ impl CacheCore {
                                 size: metadata.len(),
                                 admitted: now,
                                 last_access: now,
+                                active_readers: 0,
+                                evicted: false,
                             },
                         );
                         state.total_bytes += metadata.len();
@@ -268,6 +306,16 @@ impl CacheCore {
         the_entry_path_of(&self.config.root, value)
     }
 
+    fn the_entry_size(&self, value: &str) -> Option<u64> {
+        self.state
+            .lock()
+            .expect("the cache index is not poisoned")
+            .entries
+            .get(value)
+            .filter(|meta| !meta.evicted)
+            .map(|meta| meta.size)
+    }
+
     /// How many entries the cache holds and how many bytes they sum
     /// to: the shape of the reserve, for diagnostics and tests.
     fn the_entries(&self) -> (usize, u64) {
@@ -284,28 +332,20 @@ impl CacheCore {
     }
 
     /// Whether the entry is present and inside its revalidation lease.
-    /// `None` says there is no entry. The lease runs from the admission
-    /// or the last revalidation; hits do not extend it.
     fn the_entry_is_fresh(&self, value: &str) -> Option<bool> {
         let state = self.state.lock().expect("the cache index is not poisoned");
         state
             .entries
             .get(value)
+            .filter(|meta| !meta.evicted)
             .map(|meta| meta.admitted.elapsed() < self.config.entry_lease)
     }
 
-    /// The size the index declares for an entry, if it holds one.
-    fn the_entry_size(&self, value: &str) -> Option<u64> {
-        let state = self.state.lock().expect("the cache index is not poisoned");
-        state.entries.get(value).map(|meta| meta.size)
-    }
-
     /// Touches the recency of an entry that was just served.
-    /// `refresh` also restarts the lease: only a revalidation may.
     fn the_touch(&self, value: &str, refresh: bool) {
         let now = tokio::time::Instant::now();
         let mut state = self.state.lock().expect("the cache index is not poisoned");
-        if let Some(meta) = state.entries.get_mut(value) {
+        if let Some(meta) = state.entries.get_mut(value).filter(|meta| !meta.evicted) {
             meta.last_access = now;
             if refresh {
                 meta.admitted = now;
@@ -313,86 +353,221 @@ impl CacheCore {
         }
     }
 
-    /// Removes an entry from the index and from the disk. It is the
-    /// verdict of a revalidation that found the content gone, of a
-    /// local copy that does not verify, or of a file that vanished.
-    fn the_evict(&self, value: &str) {
-        let mut state = self.state.lock().expect("the cache index is not poisoned");
-        if let Some(meta) = state.entries.remove(value) {
-            state.total_bytes = state.total_bytes.saturating_sub(meta.size);
-        }
-        let _ = std::fs::remove_file(self.the_entry_path_of(value));
+    /// Pins an entry while an open file may keep its storage allocated.
+    fn the_pin(self: &Arc<Self>, value: &str) -> Option<CacheEntryPin> {
+        let size = {
+            let mut state = self.state.lock().expect("the cache index is not poisoned");
+            let meta = state.entries.get_mut(value).filter(|meta| !meta.evicted)?;
+            meta.active_readers += 1;
+            meta.size
+        };
+        Some(CacheEntryPin {
+            core: Arc::clone(self),
+            value: value.to_owned(),
+            size,
+        })
     }
 
-    /// Makes room in the reserve for an admission of `size` bytes and
-    /// charges it to the index, atomically: the least recently used
-    /// entries are evicted until the new entry fits, and the previous
-    /// charge of the same digest (a re-admission) is replaced.
-    ///
-    /// `false` says the cache MAY NOT hold this admission: bigger than
-    /// the quota, or a misshaped quota — the caller stays cold.
-    fn the_reserve_and_charge(&self, value: &str, size: u64) -> bool {
+    /// Releases an entry pin and its quota once the last reader closes.
+    fn the_unpin(&self, value: &str) {
+        let removed = {
+            let mut state = self.state.lock().expect("the cache index is not poisoned");
+            let Some(meta) = state.entries.get_mut(value) else {
+                return;
+            };
+            meta.active_readers = meta.active_readers.saturating_sub(1);
+            if meta.active_readers == 0 && meta.evicted {
+                let size = meta.size;
+                state.entries.remove(value);
+                state.total_bytes = state.total_bytes.saturating_sub(size);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            let _ = std::fs::remove_file(self.the_entry_path_of(value));
+        }
+    }
+
+    /// Removes an entry from the cache. Open readers keep its charge until
+    /// their file handles close.
+    fn the_evict(&self, value: &str) {
+        let unlink = {
+            let mut state = self.state.lock().expect("the cache index is not poisoned");
+            let Some(meta) = state.entries.get_mut(value) else {
+                return;
+            };
+            if meta.evicted {
+                false
+            } else if meta.active_readers > 0 {
+                meta.evicted = true;
+                true
+            } else {
+                let size = meta.size;
+                state.entries.remove(value);
+                state.total_bytes = state.total_bytes.saturating_sub(size);
+                true
+            }
+        };
+        if unlink {
+            let _ = std::fs::remove_file(self.the_entry_path_of(value));
+        }
+    }
+
+    /// Reserves quota before an admission creates or writes a temporary.
+    fn the_reserve(self: &Arc<Self>, value: &str, size: u64) -> Option<CacheAdmission> {
         let mut victims = VecDeque::new();
-        let fits;
         {
             let mut state = self.state.lock().expect("the cache index is not poisoned");
-            if self.config.max_bytes == 0
-                || self.config.max_entries == 0
-                || size > self.config.max_bytes
+            let max_bytes = self.config.max_bytes;
+            let max_entries = self.config.max_entries;
+            if max_bytes == 0
+                || max_entries == 0
+                || size > max_bytes
+                || state.entries.contains_key(value)
+                || state.pending.contains_key(value)
+                || state.pending.len() >= max_entries
             {
-                return false;
+                return None;
             }
-            loop {
-                let over_bytes = state.total_bytes + size > self.config.max_bytes;
-                let already_held = state.entries.contains_key(value);
-                let over_entries = state.entries.len() >= self.config.max_entries && !already_held;
-                if !over_bytes && !over_entries {
+
+            let available_bytes = max_bytes
+                .checked_sub(state.pending_bytes)?
+                .checked_sub(size)?;
+            let available_entries = max_entries
+                .checked_sub(state.pending.len())?
+                .checked_sub(1)?;
+            let bytes_to_free = state.total_bytes.saturating_sub(available_bytes);
+            let entries_to_free = state.entries.len().saturating_sub(available_entries);
+            let mut candidates: Vec<(String, EntryMeta)> = state
+                .entries
+                .iter()
+                .filter(|(_, meta)| meta.active_readers == 0 && !meta.evicted)
+                .map(|(key, meta)| (key.clone(), *meta))
+                .collect();
+            candidates.sort_by_key(|(key, meta)| (meta.last_access, key.clone()));
+            if candidates.len() < entries_to_free
+                || candidates
+                    .iter()
+                    .map(|(_, meta)| meta.size)
+                    .fold(0u64, u64::saturating_add)
+                    < bytes_to_free
+            {
+                return None;
+            }
+
+            let mut freed_bytes = 0u64;
+            for (key, meta) in candidates {
+                if freed_bytes >= bytes_to_free && victims.len() >= entries_to_free {
                     break;
                 }
-                let Some((victim_key, victim_meta)) = state
-                    .entries
-                    .iter()
-                    .min_by_key(|(key, meta)| (meta.last_access, std::cmp::Reverse(key.as_str())))
-                    .map(|(key, meta)| (key.clone(), *meta))
-                else {
-                    break;
-                };
-                state.entries.remove(&victim_key);
-                state.total_bytes = state.total_bytes.saturating_sub(victim_meta.size);
-                victims.push_back(victim_key);
+                state.entries.remove(&key);
+                state.total_bytes = state.total_bytes.saturating_sub(meta.size);
+                freed_bytes = freed_bytes.saturating_add(meta.size);
+                victims.push_back(key);
             }
-            // A re-admission replaces the previous charge: the disk
-            // rename below overwrites the file either way.
-            if let Some(previous) = state.entries.get(value) {
-                state.total_bytes = state.total_bytes.saturating_sub(previous.size);
-            }
-            let now = tokio::time::Instant::now();
-            state.entries.insert(
-                value.to_owned(),
-                EntryMeta {
-                    size,
-                    admitted: now,
-                    last_access: now,
-                },
-            );
-            state.total_bytes += size;
-            fits = true;
+            state.pending.insert(value.to_owned(), size);
+            state.pending_bytes += size;
         }
-        // The evictions happen outside the lock: the index no longer
-        // names them, so nobody can be served one.
         for victim in victims {
             let _ = std::fs::remove_file(self.the_entry_path_of(&victim));
         }
-        fits
+        Some(CacheAdmission {
+            core: Arc::clone(self),
+            value: value.to_owned(),
+            size,
+            active: true,
+        })
     }
 
-    /// Rolls the charge of an admission back: the rename that would
-    /// have published it failed, so the index names nothing.
-    fn the_discharge(&self, value: &str) {
+    /// Finishes an admission after its temporary has been renamed into place.
+    fn the_publish(&self, value: &str, size: u64) {
         let mut state = self.state.lock().expect("the cache index is not poisoned");
-        if let Some(meta) = state.entries.remove(value) {
-            state.total_bytes = state.total_bytes.saturating_sub(meta.size);
+        let reserved = state.pending.remove(value);
+        if reserved != Some(size) {
+            return;
         }
+        state.pending_bytes = state.pending_bytes.saturating_sub(size);
+        let now = tokio::time::Instant::now();
+        state.entries.insert(
+            value.to_owned(),
+            EntryMeta {
+                size,
+                admitted: now,
+                last_access: now,
+                active_readers: 0,
+                evicted: false,
+            },
+        );
+        state.total_bytes += size;
+    }
+
+    /// Releases a reservation that did not become an entry.
+    fn the_release_reservation(&self, value: &str, size: u64) {
+        let mut state = self.state.lock().expect("the cache index is not poisoned");
+        if state.pending.remove(value).is_some() {
+            state.pending_bytes = state.pending_bytes.saturating_sub(size);
+        }
+    }
+}
+
+struct CacheAdmission {
+    core: Arc<CacheCore>,
+    value: String,
+    size: u64,
+    active: bool,
+}
+
+impl CacheAdmission {
+    fn the_publish(mut self) {
+        self.core.the_publish(&self.value, self.size);
+        self.active = false;
+    }
+}
+
+impl Drop for CacheAdmission {
+    fn drop(&mut self) {
+        if self.active {
+            self.core.the_release_reservation(&self.value, self.size);
+        }
+    }
+}
+
+struct CacheStaging {
+    temp_path: PathBuf,
+    reservation: Option<CacheAdmission>,
+    active: bool,
+}
+
+impl CacheStaging {
+    fn the_into_parts(mut self) -> (PathBuf, CacheAdmission) {
+        self.active = false;
+        let reservation = self
+            .reservation
+            .take()
+            .expect("staging owns its cache reservation");
+        (self.temp_path.clone(), reservation)
+    }
+}
+
+impl Drop for CacheStaging {
+    fn drop(&mut self) {
+        if self.active {
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+struct CacheEntryPin {
+    core: Arc<CacheCore>,
+    value: String,
+    size: u64,
+}
+
+impl Drop for CacheEntryPin {
+    fn drop(&mut self) {
+        self.core.the_unpin(&self.value);
     }
 }
 
@@ -453,6 +628,7 @@ struct SelfHealingSession {
     value: String,
     hasher: Sha256,
     core: Arc<CacheCore>,
+    pin: Option<CacheEntryPin>,
     /// Whether the stream reached its natural end: the moment the
     /// verdict is taken.
     finished: bool,
@@ -497,7 +673,9 @@ impl BlobReadSession for SelfHealingSession {
     }
 
     async fn close(&mut self) -> Result<(), BlobError> {
-        self.inner.close().await
+        let result = self.inner.close().await;
+        self.pin.take();
+        result
     }
 }
 
@@ -512,46 +690,46 @@ struct PullThroughSession {
     hasher: Sha256,
     temp_path: PathBuf,
     temp_file: Option<tokio::fs::File>,
-    core: Arc<CacheCore>,
+    reservation: Option<CacheAdmission>,
     /// Whether the stream reached its natural end and the staging was
     /// decided (published or removed).
     finished: bool,
 }
 
 impl PullThroughSession {
-    /// Publishes what streamed, if it verifies. Everything else — a
-    /// hash that does not match, a quota that cannot be paid, a rename
-    /// the disk refuses — stays cold: the staging is removed and the
-    /// index names nothing that is not on disk.
+    fn the_abandon(&mut self) {
+        self.temp_file = None;
+        self.reservation = None;
+        let _ = std::fs::remove_file(&self.temp_path);
+    }
+
     fn the_finish(&mut self) {
         if self.finished {
             return;
         }
         self.finished = true;
         self.temp_file = None;
-        let found = the_hex_of(&std::mem::take(&mut self.hasher).finalize()[..]);
-        if found != self.value {
+        let Some(reservation) = self.reservation.take() else {
             let _ = std::fs::remove_file(&self.temp_path);
             return;
-        }
+        };
+        let found = the_hex_of(&std::mem::take(&mut self.hasher).finalize()[..]);
         let size = std::fs::metadata(&self.temp_path)
             .map(|meta| meta.len())
             .unwrap_or(0);
-        if self.core.the_reserve_and_charge(&self.value, size) {
-            let entry_path = self.core.the_entry_path_of(&self.value);
-            if let Some(parent) = entry_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::rename(&self.temp_path, &entry_path).is_err() {
-                // The disk said no: roll the charge back and stay cold.
-                self.core.the_discharge(&self.value);
-                let _ = std::fs::remove_file(&self.temp_path);
-            }
-        } else {
-            // The admission does not fit the quota: the staging is
-            // nobody's entry.
+        if found != self.value || size != reservation.size {
             let _ = std::fs::remove_file(&self.temp_path);
+            return;
         }
+        let entry_path = reservation.core.the_entry_path_of(&self.value);
+        if let Some(parent) = entry_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::rename(&self.temp_path, &entry_path).is_err() {
+            let _ = std::fs::remove_file(&self.temp_path);
+            return;
+        }
+        reservation.the_publish();
     }
 }
 
@@ -576,14 +754,14 @@ impl BlobReadSession for PullThroughSession {
         match self.inner.next_chunk().await {
             Ok(Some(chunk)) => {
                 self.hasher.update(&chunk);
-                if let Some(file) = self.temp_file.as_mut() {
+                let write_failed = if let Some(file) = self.temp_file.as_mut() {
                     use tokio::io::AsyncWriteExt;
-                    if file.write_all(&chunk).await.is_err() {
-                        // The cache's disk is full: the pull-through
-                        // stops caching and keeps serving what the
-                        // source streams — cold, not error.
-                        self.temp_file = None;
-                    }
+                    file.write_all(&chunk).await.is_err()
+                } else {
+                    false
+                };
+                if write_failed {
+                    self.the_abandon();
                 }
                 Ok(Some(chunk))
             }
@@ -592,12 +770,8 @@ impl BlobReadSession for PullThroughSession {
                 Ok(None)
             }
             Err(error) => {
-                // The transport failed mid-stream: the staging dies,
-                // the index is untouched, and the caller sees the
-                // source's own verdict.
                 self.finished = true;
-                self.temp_file = None;
-                let _ = std::fs::remove_file(&self.temp_path);
+                self.the_abandon();
                 Err(error)
             }
         }
@@ -609,8 +783,7 @@ impl BlobReadSession for PullThroughSession {
 
     async fn close(&mut self) -> Result<(), BlobError> {
         self.finished = true;
-        self.temp_file = None;
-        let _ = std::fs::remove_file(&self.temp_path);
+        self.the_abandon();
         self.inner.close().await
     }
 }
@@ -705,6 +878,7 @@ impl HotBlobCache {
     /// recomputed. `None` says the copy is not servable (rotten,
     /// vanished, unreadable) and was evicted: the caller goes cold.
     async fn the_local_verified(&self, digest: &ContentDigest) -> Option<Vec<u8>> {
+        let _pin = self.core.the_pin(&digest.value)?;
         match tokio::fs::read(self.the_entry_path(digest)).await {
             Ok(bytes) if ContentDigest::of_bytes(&bytes) == *digest => {
                 self.core.the_touch(&digest.value, false);
@@ -721,37 +895,35 @@ impl HotBlobCache {
     /// singleflight, and admit what comes back verified. A failure of
     /// the fetch is the source's own verdict; nothing is admitted.
     async fn the_fetch(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
-        let cell = {
+        let flight = {
             let mut inflight = self
                 .core
                 .inflight
                 .lock()
                 .expect("the singleflight is not poisoned");
-            Arc::clone(inflight.entry(digest.value.clone()).or_default())
+            let flight = Arc::clone(inflight.entry(digest.value.clone()).or_insert_with(|| {
+                Arc::new(CacheFlightState {
+                    cell: OnceCell::new(),
+                    waiters: AtomicUsize::new(0),
+                })
+            }));
+            flight.waiters.fetch_add(1, Ordering::Relaxed);
+            flight
         };
-        let result = cell
+        let _flight = CacheFlight {
+            core: Arc::clone(&self.core),
+            value: digest.value.clone(),
+            flight: Arc::clone(&flight),
+        };
+        flight
+            .cell
             .get_or_try_init(|| async {
                 let bytes = self.inner.get_with(digest, ReadPolicy::Verify).await?;
                 self.the_admit(digest, &bytes);
                 Ok(bytes)
             })
             .await
-            .cloned();
-        // The flight is over: drop the cell so a later miss starts a
-        // fresh one (a `OnceCell` never caches a failure, and an empty
-        // cell must not stay behind).
-        let mut inflight = self
-            .core
-            .inflight
-            .lock()
-            .expect("the singleflight is not poisoned");
-        if inflight
-            .get(&digest.value)
-            .is_some_and(|current| Arc::ptr_eq(current, &cell))
-        {
-            inflight.remove(&digest.value);
-        }
-        result
+            .cloned()
     }
 
     /// Admits verified bytes into the reserve: staged under `tmp/`,
@@ -768,25 +940,25 @@ impl HotBlobCache {
         if ContentDigest::of_bytes(bytes) != *digest {
             return;
         }
+        let Some(reservation) = self.core.the_reserve(&digest.value, bytes.len() as u64) else {
+            return;
+        };
         let temp = the_tmp_dir(&self.core.config.root).join(format!("{}.part", the_temp_id()));
         if std::fs::write(&temp, bytes).is_err() {
             return;
         }
-        if !self
-            .core
-            .the_reserve_and_charge(&digest.value, bytes.len() as u64)
+        let entry_path = self.the_entry_path(digest);
+        if let Some(parent) = entry_path.parent()
+            && std::fs::create_dir_all(parent).is_err()
         {
             let _ = std::fs::remove_file(&temp);
             return;
         }
-        let entry_path = self.the_entry_path(digest);
-        if let Some(parent) = entry_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         if std::fs::rename(&temp, &entry_path).is_err() {
-            self.core.the_discharge(&digest.value);
             let _ = std::fs::remove_file(&temp);
+            return;
         }
+        reservation.the_publish();
     }
 
     /// The serving body of the verified read: the lease decides whether
@@ -828,11 +1000,10 @@ impl HotBlobCache {
         offset: u64,
         length: u64,
     ) -> Option<Result<Vec<u8>, BlobError>> {
-        let size = self.core.the_entry_size(&digest.value)?;
+        let pin = self.core.the_pin(&digest.value)?;
+        let size = pin.size;
         let available = size.saturating_sub(offset);
         if offset > size || length > available {
-            // The range does not exist: the store's own verdict, taken
-            // from the local metadata, without touching the source.
             return Some(Err(BlobError::LengthMismatch {
                 expected: length,
                 found: available,
@@ -845,31 +1016,47 @@ impl HotBlobCache {
                 return None;
             }
         };
-        {
-            use tokio::io::AsyncSeekExt;
-            if offset > 0 && file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
-                self.core.the_evict(&digest.value);
-                return None;
-            }
-        }
-        let mut bytes = vec![0u8; usize::try_from(length).unwrap_or(0)];
-        let mut read = 0usize;
-        {
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; crate::blob::READ_CHUNK_BYTES];
+        let mut hashed = 0u64;
+        loop {
             use tokio::io::AsyncReadExt;
-            while read < bytes.len() {
-                match file.read(&mut bytes[read..]).await {
-                    Ok(granted) if granted > 0 => read += granted,
-                    // A short local read is a copy that no longer
-                    // matches its index: discard and ask the source.
-                    _ => {
-                        self.core.the_evict(&digest.value);
-                        return None;
-                    }
+            match file.read(&mut buffer).await {
+                Ok(0) => break,
+                Ok(read) => {
+                    hasher.update(&buffer[..read]);
+                    hashed += read as u64;
+                }
+                Err(_) => {
+                    self.core.the_evict(&digest.value);
+                    return None;
                 }
             }
         }
-        self.core.the_touch(&digest.value, false);
-        Some(Ok(bytes))
+        if hashed != size || the_hex_of(&hasher.finalize()[..]) != digest.value {
+            self.core.the_evict(&digest.value);
+            return None;
+        }
+        {
+            use tokio::io::{AsyncReadExt, AsyncSeekExt};
+            if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
+                self.core.the_evict(&digest.value);
+                return None;
+            }
+            let Ok(length) = usize::try_from(length) else {
+                return Some(Err(BlobError::LengthMismatch {
+                    expected: length,
+                    found: available,
+                }));
+            };
+            let mut bytes = vec![0u8; length];
+            if file.read_exact(&mut bytes).await.is_err() {
+                self.core.the_evict(&digest.value);
+                return None;
+            }
+            self.core.the_touch(&digest.value, false);
+            Some(Ok(bytes))
+        }
     }
 
     /// The local serve of a hit for the session routes: a native
@@ -880,6 +1067,10 @@ impl HotBlobCache {
         digest: &ContentDigest,
         request: ReadRequest,
     ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        let pin = self
+            .core
+            .the_pin(&digest.value)
+            .ok_or(BlobError::NotFound)?;
         match FileBlobReadSession::open(digest, self.the_entry_path(digest), request).await {
             Ok(session) => {
                 self.core.the_touch(&digest.value, false);
@@ -888,12 +1079,11 @@ impl HotBlobCache {
                     value: digest.value.clone(),
                     hasher: Sha256::new(),
                     core: Arc::clone(&self.core),
+                    pin: Some(pin),
                     finished: false,
                 }))
             }
             Err(error) => {
-                // The copy vanished or cannot be opened: cold. The
-                // caller falls through to the source.
                 self.core.the_evict(&digest.value);
                 Err(error)
             }
@@ -990,34 +1180,15 @@ impl BlobStore for HotBlobCache {
         }
     }
 
-    /// How long ago the entry was last served or admitted, locally.
-    /// A miss asks the source, as the contract says.
+    /// Returns the age reported by the durable content authority.
     async fn age(&self, digest: &ContentDigest) -> Result<Option<Duration>, BlobError> {
-        let local = {
-            let state = self
-                .core
-                .state
-                .lock()
-                .expect("the cache index is not poisoned");
-            state
-                .entries
-                .get(&digest.value)
-                .map(|meta| meta.last_access)
-        };
-        match local {
-            Some(last_access) => Ok(Some(last_access.elapsed())),
-            None => self.inner.age(digest).await,
-        }
+        self.inner.age(digest).await
     }
 
     /// Reads a range: a fresh entry serves the window from the local
-    /// file with the store's own range verdicts (a range cannot be
-    /// digest-checked on its own — the same contract as the file
-    /// store's, which this decorator inherits verbatim, including its
-    /// failure modes: a locally rotten copy serves rotten ranges on the
-    /// lanes that consume `read_range` directly, until a full read
-    /// validates or evicts the entry; the strict reader verifies the
-    /// whole content before any range IT serves reaches a client).
+    /// file with the store's own range verdicts after verifying the
+    /// complete cached object against its digest. A corrupt or incomplete
+    /// local copy is discarded and the request retries through the source.
     /// Past the lease or on a miss it is the source's range, and a
     /// range never admits anything.
     async fn read_range(
@@ -1083,19 +1254,30 @@ impl BlobStore for HotBlobCache {
         let inner = self.inner.open_read(digest, request).await?;
         let whole = request.range.is_none();
         if whole && Self::the_digest_is_admissible(digest) {
+            let size = inner.the_info().total_length;
+            let Some(reservation) = self.core.the_reserve(&digest.value, size) else {
+                return Ok(inner);
+            };
             let temp_path =
                 the_tmp_dir(&self.core.config.root).join(format!("{}.part", the_temp_id()));
-            match tokio::fs::File::create(&temp_path).await {
-                Ok(file) => Ok(Box::new(PullThroughSession {
-                    inner,
-                    value: digest.value.clone(),
-                    hasher: Sha256::new(),
-                    temp_path,
-                    temp_file: Some(file),
-                    core: Arc::clone(&self.core),
-                    finished: false,
-                })),
-                // No staging place: the source is served as it is.
+            let staging = CacheStaging {
+                temp_path,
+                reservation: Some(reservation),
+                active: true,
+            };
+            match std::fs::File::create(&staging.temp_path).map(tokio::fs::File::from_std) {
+                Ok(file) => {
+                    let (temp_path, reservation) = staging.the_into_parts();
+                    Ok(Box::new(PullThroughSession {
+                        inner,
+                        value: digest.value.clone(),
+                        hasher: Sha256::new(),
+                        temp_path,
+                        temp_file: Some(file),
+                        reservation: Some(reservation),
+                        finished: false,
+                    }))
+                }
                 Err(_) => Ok(inner),
             }
         } else {
@@ -1118,6 +1300,9 @@ impl BlobStore for HotBlobCache {
             },
             None => return self.inner.verify(digest).await,
         }
+        let Some(_pin) = self.core.the_pin(&digest.value) else {
+            return self.inner.verify(digest).await;
+        };
         match tokio::fs::read(self.the_entry_path(digest)).await {
             Ok(bytes) if ContentDigest::of_bytes(&bytes) == *digest => {
                 self.core.the_touch(&digest.value, false);

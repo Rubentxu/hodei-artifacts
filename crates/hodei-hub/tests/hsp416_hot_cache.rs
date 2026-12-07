@@ -157,6 +157,10 @@ impl BlobStore for CountingSource {
         self.inner.length(digest).await
     }
 
+    async fn age(&self, digest: &ContentDigest) -> Result<Option<Duration>, BlobError> {
+        self.inner.age(digest).await
+    }
+
     async fn read_range(
         &self,
         digest: &ContentDigest,
@@ -433,6 +437,116 @@ async fn eviction_keeps_the_reserve_under_its_byte_quota_and_prefers_recency() {
     assert_eq!(rig.source.the_verified_reads(), 5);
 }
 
+#[tokio::test]
+async fn concurrent_large_sessions_reserve_before_staging() {
+    let quota = 512 * 1024;
+    let rig = the_rig_with(|cache| HotCacheConfig {
+        max_bytes: quota,
+        max_entries: 4,
+        ..HotCacheConfig::over(cache)
+    })
+    .await;
+    let first_bytes = the_content_of(quota as usize);
+    let second_bytes: Vec<u8> = first_bytes
+        .iter()
+        .map(|byte| byte.wrapping_add(1))
+        .collect();
+    let first_digest = the_source_holds(&rig.source, &first_bytes).await;
+    let second_digest = the_source_holds(&rig.source, &second_bytes).await;
+
+    let mut first = rig
+        .cache
+        .open_read(&first_digest, ReadRequest::default())
+        .await
+        .expect("the first session");
+    let mut second = rig
+        .cache
+        .open_read(&second_digest, ReadRequest::default())
+        .await
+        .expect("the second session");
+
+    let staging = rig._cache_dir.path().join("tmp");
+    let staging_files = std::fs::read_dir(staging)
+        .expect("the staging directory")
+        .count();
+    assert_eq!(staging_files, 1, "only the reserved admission stages bytes");
+
+    for (session, expected) in [(&mut first, first_bytes), (&mut second, second_bytes)] {
+        let mut served = Vec::new();
+        while let Some(chunk) = session.next_chunk().await.expect("the chunk") {
+            served.extend_from_slice(&chunk);
+        }
+        assert_eq!(served, expected);
+    }
+
+    let (entries, reserved) = rig.cache.the_entries();
+    assert_eq!(entries, 1);
+    assert_eq!(reserved, quota);
+}
+
+#[tokio::test]
+async fn an_open_cached_reader_keeps_its_quota_until_close() {
+    let size = 64 * 1024;
+    let rig = the_rig_with(|cache| HotCacheConfig {
+        max_bytes: size as u64,
+        max_entries: 2,
+        ..HotCacheConfig::over(cache)
+    })
+    .await;
+    let first_bytes = the_content_of(size);
+    let second_bytes = first_bytes
+        .iter()
+        .map(|byte| byte.wrapping_add(1))
+        .collect::<Vec<_>>();
+    let first_digest = the_source_holds(&rig.source, &first_bytes).await;
+    let second_digest = the_source_holds(&rig.source, &second_bytes).await;
+    rig.cache
+        .get(&first_digest)
+        .await
+        .expect("the first object");
+
+    let mut reader = rig
+        .cache
+        .open_read(&first_digest, ReadRequest::default())
+        .await
+        .expect("the pinned local reader");
+    assert!(
+        reader
+            .next_chunk()
+            .await
+            .expect("the first chunk")
+            .is_some()
+    );
+    rig.cache
+        .get(&second_digest)
+        .await
+        .expect("the second object");
+
+    assert_eq!(rig.cache.the_entries(), (1, size as u64));
+    assert!(rig.cache.the_entry_path(&first_digest).exists());
+    reader.close().await.expect("close the local reader");
+    rig.cache
+        .get(&second_digest)
+        .await
+        .expect("the second object after the reader closes");
+    assert_eq!(rig.cache.the_entries(), (1, size as u64));
+    assert!(rig.cache.the_entry_path(&second_digest).exists());
+}
+
+#[tokio::test]
+async fn cache_access_does_not_change_the_durable_age() {
+    let rig = the_rig().await;
+    let digest = the_source_holds(&rig.source, &the_content_of(2048)).await;
+    rig.cache.get(&digest).await.expect("the warming read");
+
+    let source_age = rig.source.inner.age(&digest).await.expect("source age");
+    let cache_age = rig.cache.age(&digest).await.expect("cache age");
+    assert!(
+        cache_age >= source_age,
+        "cache age must follow durable object age, not its recent access"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Singleflight: N concurrent misses of one digest fetch the source ONCE.
 // ---------------------------------------------------------------------------
@@ -468,6 +582,32 @@ async fn concurrent_misses_of_one_digest_fetch_the_source_once() {
         1,
         "concurrent misses of one digest must share one fetch"
     );
+}
+
+#[tokio::test]
+async fn a_cancelled_singleflight_is_removed_for_the_next_miss() {
+    let rig = the_rig().await;
+    rig.source.the_read_takes_ms.store(200, Ordering::SeqCst);
+    let bytes = the_content_of(4096);
+    let digest = the_source_holds(&rig.source, &bytes).await;
+    let cache = Arc::clone(&rig.cache);
+    let flight_digest = digest.clone();
+    let flight = tokio::spawn(async move { cache.get(&flight_digest).await });
+
+    while rig.source.the_verified_reads() == 0 {
+        tokio::task::yield_now().await;
+    }
+    flight.abort();
+    let _ = flight.await;
+    rig.source.the_read_takes_ms.store(0, Ordering::SeqCst);
+
+    assert_eq!(rig.cache.get(&digest).await.expect("the retry"), bytes);
+    assert_eq!(
+        rig.source.the_verified_reads(),
+        2,
+        "the retry must start a new source read after cancellation"
+    );
+    assert_eq!(rig.cache.the_entries(), (1, bytes.len() as u64));
 }
 
 // ---------------------------------------------------------------------------
@@ -618,6 +758,25 @@ async fn a_range_of_cached_content_is_served_without_the_backend() {
     let past = rig.cache.read_range(&digest, 4000, 1000).await;
     assert!(matches!(past, Err(BlobError::LengthMismatch { .. })));
     assert_eq!(rig.source.the_range_reads(), 0);
+}
+
+#[tokio::test]
+async fn a_corrupt_cached_range_falls_back_to_the_source() {
+    let rig = the_rig().await;
+    let bytes = the_content_of(4096);
+    let digest = the_source_holds(&rig.source, &bytes).await;
+    rig.cache.get(&digest).await.expect("the warming read");
+    std::fs::write(rig.cache.the_entry_path(&digest), vec![0; bytes.len()])
+        .expect("corrupt the local copy");
+
+    let window = rig
+        .cache
+        .read_range(&digest, 100, 500)
+        .await
+        .expect("the source range after corruption");
+    assert_eq!(window, bytes[100..600]);
+    assert_eq!(rig.source.the_range_reads(), 1);
+    assert_eq!(rig.cache.the_entries(), (0, 0));
 }
 
 // ---------------------------------------------------------------------------
