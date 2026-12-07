@@ -1,0 +1,179 @@
+# Observabilidad y diagnóstico del data plane — contadores existentes, etiquetas acotadas
+
+> HSP-415 (LST-12). La fuente de verdad ejecutable de este contrato es
+> `hodei_hub_s3::observability` (`crates/hodei-hub-s3/src/observability.rs`) y
+> el pulso del presupuesto `BudgetPulse` (`src/upload_budget.rs`). Los
+> contadores que aquí se agregan fueron clavados por sus propios testigos:
+> HSP-403 (presupuesto conjunto del data plane), HSP-412 (estrategia de
+> escritura), HSP-414 (propietario único del hash y barrera reducida) y
+> HSP-417 (manifiesto de integridad por fragmentos).
+
+## Qué es y qué no es
+
+Este contrato **agrega** contadores que ya existían en un snapshot legible y
+etiquetado; **no instrumenta nada nuevo** y **no cambia la semántica** de
+ningún contador. Tampoco es un daemon, ni Prometheus, ni un panel, ni
+autotuning, ni un *benchmark*, ni un segundo doctor: el consumo de este
+diagnóstico corresponde al Deployment Doctor **DST2-14**, que todavía no
+existe en el repositorio. El snapshot es consumible sin acoplarse a él.
+
+## La regla del contrato: ningún consejo declara rendimiento real desde un contador teórico
+
+El diagnóstico distingue dos naturalezas y las rotula siempre:
+
+- **Medido** (`measured`): el valor de un contador en el instante del
+  snapshot. Los contadores son **hechos acumulados del proceso**, no una
+  serie temporal ni una certificación de rendimiento.
+- **Declarado** (`declared`): la configuración que acota lo medido — los
+  límites de la ruta de escritura, el perfil del backend y su matriz de
+  capacidades, el techo por réplica y por despliegue del presupuesto. La
+  procedencia es evidencia de **límites**, nunca de rendimiento.
+
+Lo que nadie midió se muestra como **unknown** (o como *no medido*), jamás
+disfrazado de cero. Y la cardinalidad de las etiquetas está **acotada por
+construcción**: el vocabulario es un conjunto cerrado de palabras estáticas.
+Un *digest*, una URL, una cuenta o un secreto no tiene palabra en él y no
+puede entrar; un test lo demuestra con valores adversarios.
+
+## Dónde viven los contadores
+
+| Contador | Fuente | Tarea |
+| --- | --- | --- |
+| `WriteRouteCounters` / `WriteRouteSnapshot` (PUT, create, part, part-copy, complete, copy, abort, `hashers_started`, `gate_lock_waits`, `gate_lock_wait_nanos`) | `crates/hodei-hub-s3/src/store.rs` | HSP-412 / HSP-414 |
+| `WriteRouteLimits` (umbral *small*, `part_size`, partes en vuelo, memoria por sesión) | `crates/hodei-hub-s3/src/store.rs` | HSP-412 |
+| `RangeIntegrityAccounting` / `RangeIntegritySnapshot` (`manifest_ranges_served`, `strict_fallbacks`, `blocks_read`, `source_bytes_read`, `bytes_served`) | `crates/hodei-hub/src/integrity_manifest.rs` | HSP-417 |
+| `DataPlaneLimits` / `BudgetProfile` (perfil, clases, réplicas, *pool* por réplica, techo de despliegue) | `src/upload_budget.rs` | HSP-403 |
+| Disponibilidad medida del *pool* y de las clases (permisos libres de los semáforos) | `src/upload_budget.rs` | HSP-403 / HSP-415 |
+
+La matriz de capacidades declarada por familia de backend vive en
+`hodei_hub_s3::capabilities`; sus estados y su alcance están descritos en el
+[contrato S3](contrato-s3.md).
+
+## El diagnóstico de la ruta de escritura
+
+`WriteRouteDiagnostic` es el snapshot del coste real del data plane de
+escritura y de rangos. Se construye de dos maneras:
+
+- `WriteRouteDiagnostic::of_store(&store, rango_opcional)` — sobre una tienda
+  viva, cuyos contadores comparten todas las sesiones que abrió.
+- `WriteRouteDiagnostic::of(snapshot, límites, capacidades, rango_opcional)` —
+  desde las piezas, cuando el que compone ya las sostiene.
+
+El snapshot del accounting de rango (HSP-417) se **consume tal cual**: quien
+sostiene el `RangeIntegrityAccounting` pasa su `the_snapshot()`; el
+diagnóstico no toca esa semántica. Si nadie lo mide, el campo es `None` y el
+informe dice *not measured*.
+
+El `Display` produce un informe breve (una lectura, no una serie):
+
+```text
+data plane diagnostic (write route, measured)
+backend: rustfs, declared by HSP-139 (hsp139_rustfs_conformance) against rustfs/rustfs:latest, pinned digest 0dff1515
+operations (measured): put_object=1 create_multipart=0 upload_part=0 upload_part_copy=0 complete_multipart=0 copy_object=0 abort_multipart=0
+hashers started (measured): 1
+gate (measured): 2 acquisitions, 100 ns total, average wait 50 ns
+range integrity (measured): not measured
+limits (declared): small_object_threshold=1048576 part_size=8388608 max_inflight_parts=4 the_memory_per_session=33554432
+backend not accredited (declared): conditional_delete=unsupported ...
+advice: none (the measured counters are quiet)
+```
+
+## El vocabulario de etiquetas está cerrado
+
+`THE_LABELS` (nueve palabras): los siete tipos de operación que
+`WriteRouteSnapshot` cuenta — `put_object`, `create_multipart`,
+`upload_part`, `upload_part_copy`, `complete_multipart`, `copy_object`,
+`abort_multipart` — más los dos desenlaces que el accounting de rango
+distingue — `manifest_range`, `strict_fallback`. Los códigos de consejo
+(`THE_ADVICE_CODES`, cuatro palabras) y las notas de saturación del pulso
+(`THE_SATURATION_NOTES`, ocho palabras) están cerrados igual. La
+procedencia del backend habla solo las palabras del vocabulario de
+capacidades (`documented`, `observed`, `unsupported`, `unknown`).
+
+La cardinalidad es así **acotada por construcción**: ninguna etiqueta lleva
+contenido. El test `no_high_cardinality_value_can_enter_the_diagnosis`
+renderiza el diagnóstico con contadores adversarios (`u64::MAX`) y comprueba
+que no aparece ninguna secuencia con forma de *digest*, URL, ARN, cuenta ni
+secreto.
+
+## Los consejos y su evidencia
+
+Cada consejo es un aviso codificado, una frase accionable y **los campos
+medidos que lo sustentan**. `THE_MEASURED_FIELDS` (quince nombres) es la
+lista cerrada de lo que un consejo puede citar; los límites declarados están
+fuera a propósito. Un test recorre una batería de snapshots y sostiene que
+todo consejo cita solo campos medidos; otro sostiene que su texto no
+certifica rendimiento.
+
+| Código | Hecho medido que lo dispara | Consejo | Evidencia citada |
+| --- | --- | --- | --- |
+| `gate_waited` | `gate_lock_wait_nanos > 0` | La barrera de publicación costó esperas: mantener pequeña la sección crítica y mirar quién más toma el *gate* antes de añadir concurrencia. | `gate_lock_waits`, `gate_lock_wait_nanos` |
+| `writes_copied` | `copy_object + upload_part_copy > 0` | La ruta gastó operaciones de copia en el almacén (la ruta *staging* replica bytes por diseño): confirmar que este despliegue quiere esa copia extra. | `copy_object`, `upload_part_copy` |
+| `routes_aborted` | `abort_multipart > 0` | Hubo rutas multipart que murieron antes o en el commit: si se agrupan, mirar las negativas y cancelaciones alrededor. | `abort_multipart` |
+| `strict_fallback_majority` | En el accounting de rango: `strict_fallbacks > manifest_ranges_served` | La mayoría de los rangos medidos cayó a la ruta estricta: la evidencia del manifiesto faltó u obsolesció donde ocurrieron; revisar el ciclo de vida del *sidecar*. | `manifest_ranges_served`, `strict_fallbacks` |
+
+Contadores en calma, diagnóstico sin consejos: la ausencia de consejo es la
+respuesta honesta. La detección de **saturación** vive en el pulso del
+presupuesto (abajo); la de **backend incompatible** en la procedencia
+declarada (las operaciones que nada acredita, *unknown* incluido); la de
+**posible doble replicación** en el aviso `writes_copied` (hecho medido de
+operaciones gastadas, nunca una afirmación de rendimiento).
+
+## El pulso del presupuesto
+
+`UploadBudget::the_budget_pulse()` expone en un instante la **disponibilidad
+medida** — permisos libres del *pool* conjunto, de los turnos de subida y de
+cada clase (validación, sesiones multipart, bytes multipart, mantenimiento),
+más el *spool* y el registro de veredictos — junto a los **límites
+declarados** — perfil, *pool* por réplica, réplicas y techo de despliegue
+(por réplica × réplicas, expuesto y nunca impuesto). Un despliegue que
+declaró el *spool* ilimitado lo ve como ilimitado (`available_bytes: None`
+con su `declared_limit_bytes: 0`), no como cero.
+
+`BudgetPulse::the_saturation()` nombra la saturación **solo desde la
+disponibilidad medida** con el vocabulario cerrado `THE_SATURATION_NOTES`
+(`upload_slots`, `pool`, `validation_slots`, `multipart_sessions`,
+`multipart_bytes`, `maintenance_transfers`, `maintenance_bytes`, `spool`):
+una clase cuyo permiso medido llegó a cero se nombra; un límite declarado
+jamás nombra una saturación por sí solo. Un presupuesto aislado (no conjunto)
+declara lo que no acota: sin perfil, sin *spool*, con el *pool* que siempre
+acotó.
+
+## Consumo futuro: DST2-14
+
+El consumo previsto es directo y sin acoplamiento: tanto
+`WriteRouteDiagnostic` como `BudgetPulse` son *snapshots* copiables con un
+`Display` breve; el doctor futuro los lee, los compone y los explica. No hay
+almacén de telemetría, ni API administrativa nueva, ni segundo doctor: este
+contrato es la **fuente de hechos**; el doctor será la **voz**. La
+verificación compartida con DST2-14 queda documentada aquí.
+
+## Límites declarados (lo que hoy NO se mide)
+
+- **GET y HEAD por transferencia**: hoy no hay contador de operaciones de
+  lectura en la tienda S3 (las lecturas son sesiones; el accounting de
+  rango cuenta su propio doble contable, no el GET). El diagnóstico lo
+  muestra como no medido; instrumentarlo sería otra tarea.
+- **Bytes útiles de escritura**: la ruta de escritura no lleva contador de
+  bytes; los bytes útiles medidos hoy son los del accounting de rango
+  (`source_bytes_read`, `bytes_served`).
+- **Serie temporal**: los contadores son acumulados del proceso. El pulso y
+  el snapshot son lecturas de un instante; las derivadas (tendencias,
+  percentiles) corresponden a quien los consuma periódicamente, no a este
+  contrato.
+- **Rendimiento**: nada aquí certifica *throughput* ni latencia externa; los
+  contadores son hechos, y los límites, declaraciones.
+
+## La batería que sostiene el contrato
+
+- `crates/hodei-hub-s3/tests/hsp415_data_plane_diagnostic.rs` — diez tests
+  deterministas en proceso, sin contenedores: tienda real abierta sin red,
+  hechos leídos tal cual los contadores los cuentan, consejo citando solo
+  evidencia medida, vocabulario cerrado, cardinalidad acotada, *unknown*
+  mostrado como tal.
+- `src/upload_budget.rs` (`hsp415_budget_pulse_tests`) — cinco tests del
+  pulso: disponibilidad medida junto a límites declarados, movimiento con
+  los permisos tomados, saturación solo desde lo medido, presupuesto
+  aislado declarando lo que no acota, vocabulario cerrado.
+
+El target está registrado en la suite *fast* de `pipeline.kts`.
