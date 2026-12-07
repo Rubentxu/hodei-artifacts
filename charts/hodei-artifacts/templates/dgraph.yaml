@@ -4,6 +4,12 @@
 {{- if not $d.aclSecret }}
 {{- fail "dgraph.enabled requires dgraph.aclSecret (existing Secret with the ACL HMAC secret)" }}
 {{- end }}
+{{- if not $d.securityWhitelist }}
+{{- fail "dgraph.enabled requires dgraph.securityWhitelist (the pod ranges the ACL guardian accepts logins from; without it every API pod fails its login with an unnamed cause)" }}
+{{- end }}
+{{- if not (regexMatch "^([0-9a-fA-F.:]+(/[0-9]{1,3})?)(;[0-9a-fA-F.:]+(/[0-9]{1,3})?)*$" (toString $d.securityWhitelist)) }}
+{{- fail (printf "dgraph.securityWhitelist must be a semicolon separated list of IPs or CIDRs (got %q)" (toString $d.securityWhitelist)) }}
+{{- end }}
 {{- $image := ternary (printf "%s@%s" $d.image.repository $d.image.digest) (printf "%s:%s" $d.image.repository $d.image.tag) (ne $d.image.digest "") }}
 apiVersion: v1
 kind: Service
@@ -137,6 +143,7 @@ spec:
               --zero={{ $name }}-zero-0.{{ $name }}-zero.{{ .Release.Namespace }}.svc:5080
               --postings=/dgraph-data/p --wal=/dgraph-data/w
               --acl "secret-file=/dgraph/secrets/{{ $d.aclSecretKey }}; access-ttl=24h; refresh-ttl=72h; jwt-alg=HS256"
+              --security "whitelist={{ $d.securityWhitelist }}"
               --telemetry "reports=false"
           securityContext:
             allowPrivilegeEscalation: false

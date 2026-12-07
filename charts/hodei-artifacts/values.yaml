@@ -408,6 +408,13 @@ dgraph:
   # Existing Secret with the ACL HMAC secret (key below, >= 32 bytes).
   aclSecret: ""
   aclSecretKey: hmac-secret
+  # Pod ranges the ACL guardian accepts logins from, as a semicolon
+  # separated list of IPs or CIDRs (e.g. 10.244.0.0/16): with the ACL on,
+  # the guardian account the API logs in with only accepts logins from
+  # these ranges, so this must cover the pod network of the cluster the
+  # chart installs into. Empty fails the render: an undeclared range makes
+  # every API pod fail its login with an unnamed cause.
+  securityWhitelist: ""
   podSecurityContext:
     runAsNonRoot: true
     runAsUser: 10001

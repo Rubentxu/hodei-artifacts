@@ -151,7 +151,7 @@ data:
         # re-read the status, re-stage only what is still missing, retry
         # a bounded number of times.
         attempt=$((attempt + 1))
-        [ "$attempt" -le 5 ] || { echo "UpdateClusterLayout/ApplyClusterLayout failed after $attempt attempts" >&2; exit 1; }
+        [ "$attempt" -le 5 ] || { echo "UpdateClusterLayout/ApplyClusterLayout failed after $attempt attempts: $(cat /tmp/body)" >&2; exit 1; }
         status=$(api GET /v2/GetClusterStatus) || true
         [ "$(code)" = 200 ] || { echo "GetClusterStatus failed during retry: $(code)" >&2; exit 1; }
         version=$(printf '%s' "$status" | sed -n 's/.*"layoutVersion":[[:space:]]*\([0-9]*\).*/\1/p')
@@ -185,31 +185,57 @@ data:
       done
     fi
 
-    # 4. Bucket: create when the alias does not exist.
+    # 4. Bucket: create when the alias does not exist. A create that comes
+    # back with a conflict is accepted only when the bucket answers
+    # afterwards (a sibling reconciler created it in between); any other
+    # failure names the reason the API gave.
     info=$(api GET "/v2/GetBucketInfo?globalAlias=${BUCKET}")
     if [ "$(code)" = 404 ]; then
       info=$(api POST /v2/CreateBucket "{\"globalAlias\":\"${BUCKET}\"}")
-      [ "$(code)" = 200 ] || { echo "CreateBucket failed: $(code)" >&2; exit 1; }
-      echo "bucket created"
-    elif [ "$(code)" != 200 ]; then
-      echo "GetBucketInfo failed: $(code)" >&2; exit 1
+      if [ "$(code)" = 200 ]; then
+        echo "bucket created"
+      else
+        err=$(cat /tmp/body)
+        info=$(api GET "/v2/GetBucketInfo?globalAlias=${BUCKET}")
+        [ "$(code)" = 200 ] || { echo "CreateBucket failed: $err" >&2; exit 1; }
+        echo "bucket already present"
+      fi
+    elif [ "$(code)" = 200 ]; then
+      echo "bucket already present"
+    else
+      echo "GetBucketInfo failed: $(code): $(cat /tmp/body)" >&2
+      exit 1
     fi
     bucket_id=$(echo "$info" | sed -n 's/.*"id":[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1)
 
     # 5. Key import from the Secret (never generated inside the cluster).
+    # Garage refuses to ever re-create an id that once existed in the data
+    # store, even after a deletion, so an import that comes back with a
+    # conflict is settled by the key answering the pre-check afterwards; a
+    # key that still does not answer is a named failure (an invalid id in
+    # the Secret, for one, reports its own reason).
     api GET "/v2/GetKeyInfo?id=${ACCESS_KEY_ID}" >/dev/null
     if [ "$(code)" = 404 ]; then
       api POST /v2/ImportKey "{\"accessKeyId\":\"${ACCESS_KEY_ID}\",\"secretAccessKey\":\"${SECRET_ACCESS_KEY}\",\"name\":\"${KEY_NAME}\"}" >/dev/null
-      [ "$(code)" = 200 ] || { echo "ImportKey failed: $(code)" >&2; exit 1; }
-      echo "key imported"
-    elif [ "$(code)" != 200 ]; then
-      echo "GetKeyInfo failed: $(code)" >&2; exit 1
+      if [ "$(code)" = 200 ]; then
+        echo "key imported"
+      else
+        err=$(cat /tmp/body)
+        api GET "/v2/GetKeyInfo?id=${ACCESS_KEY_ID}" >/dev/null
+        [ "$(code)" = 200 ] || { echo "ImportKey failed: $err" >&2; exit 1; }
+        echo "key already present"
+      fi
+    elif [ "$(code)" = 200 ]; then
+      echo "key already present"
+    else
+      echo "GetKeyInfo failed: $(code): $(cat /tmp/body)" >&2
+      exit 1
     fi
 
     # 6. Grant the key read/write on the bucket. Always re-asserted: the
     # grant is an absolute permission set, so repeating it is a no-op on an
     # already converged cluster and repairs a partially granted one.
     api POST /v2/AllowBucketKey "{\"bucketId\":\"${bucket_id}\",\"accessKeyId\":\"${ACCESS_KEY_ID}\",\"permissions\":{\"read\":true,\"write\":true,\"owner\":false}}" >/dev/null
-    [ "$(code)" = 200 ] || { echo "AllowBucketKey failed: $(code)" >&2; exit 1; }
+    [ "$(code)" = 200 ] || { echo "AllowBucketKey failed: $(code): $(cat /tmp/body)" >&2; exit 1; }
     echo "bootstrap complete"
 {{- end }}

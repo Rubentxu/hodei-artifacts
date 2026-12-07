@@ -81,6 +81,18 @@ check "bootstrap: the reconciler reads the S3 key from a Secret, never inline" "
 check "bootstrap: the init container mounts the reconciler script read-only" "$([ "$(q "$rg" "$init | .volumeMounts[] | select(.name==\"garage-bootstrap-scripts\") | .readOnly")" = true ] && echo ok || echo no)"
 check "bootstrap: the declared Garage topology annotates the API pod template" "$([ -n "$(q "$rg" 'select(.kind=="Deployment") | .spec.template.metadata.annotations."hodei.io/garage-layout-declared"')" ] && echo ok || echo no)"
 check "graph+dgraph: Zero/Alpha StatefulSets with PVC templates" "$([ "$(q "$ext" 'select(.kind=="StatefulSet" and (.metadata.name|test("dgraph"))) | .spec.volumeClaimTemplates[0].metadata.name' | sort | tr "\n" ,)" = alpha-data,zero-data, ] && echo ok || echo no)"
+# --- The ACL guardian only accepts logins from the declared pod ranges ---
+check "dgraph: the alpha declares the pod ranges the ACL guardian accepts logins from" "$(grep -q -- '--security "whitelist=10.244.0.0/16"' <<<"$(q "$ext" 'select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .spec.template.spec.containers[0].args[0]')" && echo ok || echo no)"
+if helm template t "$chart" -f "$chart/values-graph.yaml" --set dgraph.securityWhitelist="" >/dev/null 2>/tmp/dgraph-whitelist-err; then
+  check "dgraph: an empty guardian whitelist fails the render" no
+else
+  check "dgraph: an empty guardian whitelist fails the render" "$(grep -q 'securityWhitelist' /tmp/dgraph-whitelist-err && echo ok || echo no)"
+fi
+if helm template t "$chart" -f "$chart/values-graph.yaml" --set dgraph.securityWhitelist=bogus >/dev/null 2>/tmp/dgraph-whitelist-err; then
+  check "dgraph: a non-CIDR guardian whitelist fails the render" no
+else
+  check "dgraph: a non-CIDR guardian whitelist fails the render" "$(grep -q 'semicolon separated list of IPs or CIDRs' /tmp/dgraph-whitelist-err && echo ok || echo no)"
+fi
 
 check "removed profile standalone fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=standalone)" = no ] && echo ok || echo no)"
 check "removed profile rocksdb-garage fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=rocksdb-garage)" = no ] && echo ok || echo no)"
@@ -294,6 +306,29 @@ check "bootstrap: only the roleless member is staged (existing roles are never r
 check "bootstrap: the staged zone continues the per-member sequence (dc1-2)" "$([ "$(grep -o '"zone":"dc1-2"' <<<"$update" | grep -c . || true)" = 1 ] && echo ok || echo no)"
 apply_version=$(grep 'POST /v2/ApplyClusterLayout' "$work/log" | sed -n 's/.*"version":\([0-9]*\).*/\1/p')
 check "bootstrap: the layout is applied at version+1 over the current one (6)" "$([ "$apply_version" = 6 ] && echo ok || echo no)"
+stop_double
+
+# --- The key import is idempotent against the real API's answers ---
+# The real API refuses to re-create an id that once existed (409
+# KeyAlreadyExists, even after a deletion), reports an unusable id with a
+# 400 naming the expected shape, and the pre-check of an imported key
+# answers 200: a re-run must skip the import entirely, a race must settle
+# through the key answering afterwards, and a malformed Secret id must
+# fail naming its own reason.
+run_bootstrap "key already present" --seed-key GK0123456789abcdef01234567
+rc=$(boot)
+imports=$(grep -c 'POST /v2/ImportKey' "$work/log" || true)
+check "bootstrap: a re-run over an imported key skips the import" "$([ "$rc" = 0 ] && [ "$imports" = 0 ] && grep -q 'key already present' "$work/out" && echo ok || echo no)"
+stop_double
+
+run_bootstrap "import race" --race-import
+rc=$(boot)
+check "bootstrap: an import race converges through the key answering afterwards" "$([ "$rc" = 0 ] && grep -q 'key already present' "$work/out" && echo ok || echo no)"
+stop_double
+
+run_bootstrap "malformed key id"
+rc=$(boot_env ACCESS_KEY_ID=GKSMOKE0123456789abcdef01 SECRET_ACCESS_KEY=s3cret)
+check "bootstrap: a malformed Secret key id fails naming the reason" "$([ "$rc" != 0 ] && grep -q 'Invalid key format' "$work/out" && echo ok || echo no)"
 stop_double
 
 exit "$fail"
