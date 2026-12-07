@@ -310,10 +310,21 @@ pub async fn assemble_graph_profile(
                 "the catalog cannot open on the graph at {endpoint}: {error}"
             ))
         })?
-        // The durability probe audits the RAW store: answering from the hot
-        // cache (inside its revalidation lease) would declare a blob
-        // "present" that the durable store no longer holds.
-        .with_probe(Arc::new(BlobStoreProbe::new(content.clone())))
+        // The integrity probe watches the SERVING store, not the raw one
+        // (HSP-325): with a relocation switched, the origin deliberately
+        // does NOT hold the blob any more -- the location journal decides
+        // where the content lives, and a probe on the raw origin would
+        // answer "missing" for exactly the content the reads still serve,
+        // refusing downloads the surface must answer. The hot cache
+        // (HSP-416) rides on this same view: inside the lease its length
+        // answers from the admitted entry -- the declared bound every
+        // serving read carries -- and past the lease it revalidates with
+        // the source before answering, so a deletion is learned exactly
+        // when any other serving read would learn it. The DURABILITY
+        // audits stay on the raw store: the GC and the scrub below keep
+        // `content`, and they are the ones that may declare what the
+        // durable CAS holds.
+        .with_probe(Arc::new(BlobStoreProbe::new(served.clone())))
         // The search serves the trusted channel and the trust state of every
         // result from the same ledger the download path reads.
         .with_trust_ledger(trust_ledger.clone()),
