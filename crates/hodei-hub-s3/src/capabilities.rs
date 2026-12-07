@@ -382,15 +382,25 @@ impl S3Capabilities {
 
     /// Whether the anchor covers the version a deployment declares it
     /// runs. `None` -- the deployment asserts nothing -- inherits the
-    /// anchor's assumption, and the boot names that inheritance; a
-    /// declared version is covered only while the anchor's token is a
-    /// prefix of it, because a capability measured on one build is a
-    /// claim about that build, never about the family at large.
+    /// anchor's assumption, and the boot names that inheritance. A
+    /// declared version is covered only while the anchor's token is
+    /// the whole of it, or its dotted numbering continues the anchor's:
+    /// `4.14` covers `4.14.1`, never `4.140` -- a string that extends
+    /// the token without continuing its numbering is another version,
+    /// and a capability measured on one build is a claim about that
+    /// build, never about the family at large.
     pub fn the_version_covers(&self, running: Option<&str>) -> bool {
         let anchor = self.the_anchor().version.to_ascii_lowercase();
         match running {
             None => true,
-            Some(running) => running.trim().to_ascii_lowercase().starts_with(&anchor),
+            Some(running) => match running.trim().to_ascii_lowercase().strip_prefix(&anchor) {
+                // The anchor is the version, whole.
+                Some("") => true,
+                // The numbering continues the anchor's: `4.14.1`, not
+                // `4.140`.
+                Some(rest) => rest.starts_with('.'),
+                None => false,
+            },
         }
     }
 
@@ -576,9 +586,10 @@ mod tests {
     }
 
     /// The version anchor is the declaration's own pin where the bench
-    /// is named by digest: a deployment declaring its build digest is
-    /// covered while the digest matches, and the same family elsewhere
-    /// is not.
+    /// is named by digest: the covered token is the pinned digest and
+    /// nothing that merely extends its string -- a rebuild of the same
+    /// family is another build, and nothing is accredited on its
+    /// behalf.
     #[test]
     fn a_digest_pinned_anchor_covers_only_its_own_digest() {
         let bench = S3Capabilities::for_profile(S3BackendProfile::Rustfs);
@@ -589,12 +600,58 @@ mod tests {
             "the pinned digest is covered"
         );
         assert!(
-            bench.accredits_on(operation, Some("0dff1515-extended")),
-            "a build naming the pinned digest as its base is covered"
+            !bench.accredits_on(operation, Some("0dff1515-extended")),
+            "a rebuild naming the pinned digest as its base is another \
+             build: not covered"
         );
         assert!(
             !bench.accredits_on(operation, Some("another-build")),
             "another build of the same family is not covered"
+        );
+    }
+
+    /// The dot is the frontier of the anchor's coverage: the anchor's
+    /// numbering continues the token -- `4.14.1` is the anchored
+    /// version's own patch -- while a string that merely extends it
+    /// names another version -- `4.140` -- and inherits nothing. Without
+    /// the frontier a plain prefix check would hand `4.140` the anchor's
+    /// accreditations.
+    #[test]
+    fn a_version_prefix_never_extends_into_another_version() {
+        let bench = S3Capabilities::for_profile(S3BackendProfile::Localstack);
+        let operation = S3Operation::ConditionalPut;
+        assert_eq!(bench.the_anchor().version, "4.14");
+        assert!(
+            bench.accredits_on(operation, Some("4.14.1")),
+            "the dotted numbering continues the anchor: covered"
+        );
+        assert!(
+            !bench.accredits_on(operation, Some("4.140")),
+            "a string that extends the token without continuing its \
+             numbering is another version: not covered"
+        );
+    }
+
+    /// The same frontier where the anchor is a digest: the pinned token
+    /// is covered whole, and any extension of its string -- a longer
+    /// hash or a rebuild naming it as base -- is another build that
+    /// inherits nothing.
+    #[test]
+    fn a_digest_anchor_does_not_cover_a_string_extension_of_its_pin() {
+        let bench = S3Capabilities::for_profile(S3BackendProfile::Rustfs);
+        let operation = S3Operation::DigestStamp;
+        assert!(
+            bench.accredits_on(operation, Some("0dff1515")),
+            "the pinned token whole is covered"
+        );
+        assert!(
+            !bench.accredits_on(operation, Some("0dff15150")),
+            "a longer hash that extends the token is another build: not \
+             covered"
+        );
+        assert!(
+            !bench.accredits_on(operation, Some("0dff1515-rebuild")),
+            "a rebuild extending the token is another build: not covered"
         );
     }
 

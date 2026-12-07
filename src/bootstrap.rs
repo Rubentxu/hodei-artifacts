@@ -634,7 +634,23 @@ async fn the_content_store(
                                  declaration covers",
                             );
                         }
-                        None => {}
+                        // No version declared: the anchor's assumption is
+                        // inherited, and this is where the boot names
+                        // that inheritance, so the accreditation's reach
+                        // is said out loud instead of assumed.
+                        None => {
+                            info!(
+                                bucket = %table.bucket,
+                                profile = %profile,
+                                anchor_version = %anchor.version,
+                                "content store runs without a declared endpoint \
+                                 version: the declaration's anchor is inherited \
+                                 as the deployment asserts nothing -- declare \
+                                 [content.s3].backend_version to have the \
+                                 accreditation answer for the version actually \
+                                 serving the bytes",
+                            );
+                        }
                     }
                     if limits.is_empty() {
                         info!(
