@@ -161,33 +161,28 @@ impl BlobStore for RefusingDestination {
     }
 }
 
-/// The ledger whose holds appear while the retirement is running: the first
-/// read answers none, every read after the arm answers the hold. That is the
-/// hold race of a retirement, made deterministic.
-struct LateHoldLedger {
-    armed: std::sync::atomic::AtomicBool,
+/// The ledger of the hold race of a retirement (goldfish P3): the FIRST read
+/// of the holds answers NONE and every LATER read answers the hold, counted
+/// by reads. The retirement reads the holds once BEFORE quarantining the
+/// origin and once AFTER; so the first guard passes, the origin copy is moved
+/// aside, and the second guard finds the hold -- the race is reached offline
+/// for real, and the post-quarantine restore is genuinely exercised (without
+/// the second read, the retirement would answer `held` without ever running
+/// the restore, and none of the asserts would discriminate).
+struct HoldOnSecondReadLedger {
+    reads: AtomicU64,
     hold: Mutex<Option<ContentHold>>,
 }
 
-impl LateHoldLedger {
-    fn new() -> Arc<Self> {
+impl HoldOnSecondReadLedger {
+    fn holding(hold: ContentHold) -> Arc<Self> {
         Arc::new(Self {
-            armed: std::sync::atomic::AtomicBool::new(false),
-            hold: Mutex::new(None),
+            reads: AtomicU64::new(0),
+            hold: Mutex::new(Some(hold)),
         })
     }
 
-    fn arm_with(&self, hold: ContentHold) {
-        if let Ok(mut slot) = self.hold.lock() {
-            *slot = Some(hold);
-        }
-        self.armed.store(true, Ordering::SeqCst);
-    }
-
     fn the_holds(&self) -> Vec<ContentHold> {
-        if !self.armed.load(Ordering::SeqCst) {
-            return Vec::new();
-        }
         self.hold
             .lock()
             .ok()
@@ -198,22 +193,31 @@ impl LateHoldLedger {
 }
 
 #[async_trait]
-impl ContentLedger for LateHoldLedger {
+impl ContentLedger for HoldOnSecondReadLedger {
     async fn content_roots(&self) -> Result<Vec<hodei_catalog::ContentRoot>, CatalogError> {
         Ok(Vec::new())
     }
 
     async fn holds(&self) -> Result<Vec<ContentHold>, CatalogError> {
-        Ok(self.the_holds())
+        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+        Ok(if read == 0 {
+            Vec::new()
+        } else {
+            self.the_holds()
+        })
     }
 
     async fn place_hold(&self, hold: &ContentHold) -> Result<(), CatalogError> {
-        self.arm_with(hold.clone());
+        if let Ok(mut slot) = self.hold.lock() {
+            *slot = Some(hold.clone());
+        }
         Ok(())
     }
 
     async fn release_hold(&self, _id: &str) -> Result<bool, CatalogError> {
-        self.armed.store(false, Ordering::SeqCst);
+        if let Ok(mut slot) = self.hold.lock() {
+            *slot = None;
+        }
         Ok(true)
     }
 
@@ -1055,14 +1059,17 @@ async fn a_hold_in_force_stops_the_retirement_with_the_origin_intact() {
 
 /// AC2 (HSP-418): a hold that appears WHILE the origin copy is being moved
 /// aside puts the origin back -- pumped from the destination through the
-/// bounded transfer -- and leaves the reads where they were. The restore is
-/// the new streaming path, and the counter is its witness.
+/// bounded transfer -- and leaves the reads where they were. The ledger
+/// answers the FIRST read of the holds empty and the SECOND with the hold:
+/// exactly the two reads of one retirement, so the race is real, the
+/// post-quarantine guard is required, and the restore below is genuinely
+/// executed. The counter is its witness.
 #[tokio::test]
 async fn a_hold_appearing_mid_retirement_puts_the_origin_back_pumped() {
     let (scenario, digest) = Scenario::start().await;
     let migrated = scenario.migrated(&digest).await;
     assert!(matches!(migrated, Moved::Migrated { .. }));
-    let ledger = LateHoldLedger::new();
+    let ledger = HoldOnSecondReadLedger::holding(a_digest_hold(&digest));
     let relocator = scenario.relocator(ledger.clone() as Arc<dyn ContentLedger>);
     {
         let place = relocator.reserve("acct").expect("the place is free");
@@ -1076,10 +1083,6 @@ async fn a_hold_appearing_mid_retirement_puts_the_origin_back_pumped() {
             .expect("the switch runs");
         assert_eq!(report.entries[0].result, Relocated::Switched);
     }
-    // The first read of the holds answers none; the second (after the origin
-    // copy was moved aside) answers a hold. The retirement must put the
-    // origin back and answer `held`.
-    ledger.arm_with(a_digest_hold(&digest));
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
