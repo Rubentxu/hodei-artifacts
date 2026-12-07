@@ -3239,6 +3239,9 @@ pub(crate) mod test_support {
         pub(crate) catalog: Arc<InMemoryCatalog>,
         pub(crate) store: Arc<FileBlobStore>,
         pub(crate) _dir: TempDir,
+        /// The private spool the strict read spools into, alive as long
+        /// as the harness.
+        pub(crate) _spool: TempDir,
     }
 
     impl UploadTestHarness {
@@ -3273,6 +3276,11 @@ pub(crate) mod test_support {
             wiring: impl FnOnce(AppState) -> AppState,
         ) -> Self {
             let dir = tempfile::tempdir().expect("tempdir");
+            // The private spool of the strict read (HSP-405): the
+            // production composition roots mount one, so every fixture is
+            // seam-ready the same way. A fixture that needs another place
+            // overrides it in `wiring`.
+            let spool = tempfile::tempdir().expect("spool dir");
             let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("cas store"));
             let catalog = Arc::new(InMemoryCatalog::default());
             catalog.add_repository("acme", repo_key, format, repo_settings);
@@ -3289,6 +3297,7 @@ pub(crate) mod test_support {
                 .with_content_store(store.clone())
                 .with_body_limit(max_body)
                 .with_upload_budget(UploadBudget::new(budget_limits))
+                .with_verified_spool_dir(spool.path().to_path_buf())
                 .with_quota(quota_limits);
             let state = wiring(state);
 
@@ -3304,6 +3313,7 @@ pub(crate) mod test_support {
                 catalog,
                 store,
                 _dir: dir,
+                _spool: spool,
             }
         }
     }
