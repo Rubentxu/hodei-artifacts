@@ -1,21 +1,27 @@
-# Observabilidad y diagnóstico del data plane — contadores existentes, etiquetas acotadas
+# Observabilidad y diagnóstico del data plane — contadores medidos, etiquetas acotadas
 
 > HSP-415 (LST-12). La fuente de verdad ejecutable de este contrato es
-> `hodei_hub_s3::observability` (`crates/hodei-hub-s3/src/observability.rs`) y
-> el pulso del presupuesto `BudgetPulse` (`src/upload_budget.rs`). Los
-> contadores que aquí se agregan fueron clavados por sus propios testigos:
-> HSP-403 (presupuesto conjunto del data plane), HSP-412 (estrategia de
-> escritura), HSP-414 (propietario único del hash y barrera reducida) y
-> HSP-417 (manifiesto de integridad por fragmentos).
+> `hodei_hub_s3::observability` (`crates/hodei-hub-s3/src/observability.rs`), la
+> ruta de lectura contada en `crates/hodei-hub-s3/src/store.rs`
+> (`ReadRouteCounters`) y el pulso del presupuesto `BudgetPulse`
+> (`src/upload_budget.rs`). Los contadores de escritura, gate y rango que aquí
+> se agregan fueron clavados por sus propios testigos: HSP-403 (presupuesto
+> conjunto del data plane), HSP-412 (estrategia de escritura), HSP-414
+> (propietario único del hash y barrera reducida) y HSP-417 (manifiesto de
+> integridad por fragmentos).
 
 ## Qué es y qué no es
 
-Este contrato **agrega** contadores que ya existían en un snapshot legible y
-etiquetado; **no instrumenta nada nuevo** y **no cambia la semántica** de
-ningún contador. Tampoco es un daemon, ni Prometheus, ni un panel, ni
-autotuning, ni un *benchmark*, ni un segundo doctor: el consumo de este
-diagnóstico corresponde al Deployment Doctor **DST2-14**, que todavía no
-existe en el repositorio. El snapshot es consumible sin acoplarse a él.
+Este contrato **agrega** en un snapshot legible y etiquetado los contadores
+de escritura, gate, rango y presupuesto que ya existían — sin cambiar la
+semántica de ninguno — y **instrumenta** la única ruta que nadie contaba: la
+de lectura (GET, HEAD, Range, bytes útiles servidos y fallos de integridad
+observables, AC#1), con el mismo estilo de contador en proceso que clavó
+HSP-414 y sin otra API administrativa ni almacén de telemetría. Tampoco es
+un daemon, ni Prometheus, ni un panel, ni autotuning, ni un *benchmark*, ni
+un segundo doctor: el consumo de este diagnóstico corresponde al Deployment
+Doctor **DST2-14**, que todavía no existe en el repositorio. El snapshot es
+consumible sin acoplarse a él.
 
 ## La regla del contrato: ningún consejo declara rendimiento real desde un contador teórico
 
@@ -40,6 +46,7 @@ puede entrar; un test lo demuestra con valores adversarios.
 | Contador | Fuente | Tarea |
 | --- | --- | --- |
 | `WriteRouteCounters` / `WriteRouteSnapshot` (PUT, create, part, part-copy, complete, copy, abort, `hashers_started`, `gate_lock_waits`, `gate_lock_wait_nanos`) | `crates/hodei-hub-s3/src/store.rs` | HSP-412 / HSP-414 |
+| `ReadRouteCounters` / `ReadRouteSnapshot` (`gets`, `range_gets`, `heads`, `bytes_served`, `integrity_failures`) — los GET, HEAD y Range GET de lectura contados en el intento, los bytes realmente servidos y los veredictos de integridad de la ruta de lectura | `crates/hodei-hub-s3/src/store.rs` | HSP-415 (AC#1) |
 | `WriteRouteLimits` (umbral *small*, `part_size`, partes en vuelo, memoria por sesión) | `crates/hodei-hub-s3/src/store.rs` | HSP-412 |
 | `RangeIntegrityAccounting` / `RangeIntegritySnapshot` (`manifest_ranges_served`, `strict_fallbacks`, `blocks_read`, `source_bytes_read`, `bytes_served`) | `crates/hodei-hub/src/integrity_manifest.rs` | HSP-417 |
 | `DataPlaneLimits` / `BudgetProfile` (perfil, clases, réplicas, *pool* por réplica, techo de despliegue) | `src/upload_budget.rs` | HSP-403 |
@@ -49,29 +56,39 @@ La matriz de capacidades declarada por familia de backend vive en
 `hodei_hub_s3::capabilities`; sus estados y su alcance están descritos en el
 [contrato S3](contrato-s3.md).
 
-## El diagnóstico de la ruta de escritura
+## El diagnóstico del data plane
 
-`WriteRouteDiagnostic` es el snapshot del coste real del data plane de
-escritura y de rangos. Se construye de dos maneras:
+`WriteRouteDiagnostic` es el snapshot del coste real del data plane:
+escritura, lectura (GET/HEAD/Range con sus bytes) y rangos verificados. Se
+construye de dos maneras:
 
 - `WriteRouteDiagnostic::of_store(&store, rango_opcional)` — sobre una tienda
-  viva, cuyos contadores comparten todas las sesiones que abrió.
-- `WriteRouteDiagnostic::of(snapshot, límites, capacidades, rango_opcional)` —
-  desde las piezas, cuando el que compone ya las sostiene.
+  viva, cuyos contadores de ambas rutas comparten todas las sesiones que
+  abrió.
+- `WriteRouteDiagnostic::of(snapshot_escritura, snapshot_lectura, límites,
+  capacidades, rango_opcional)` — desde las piezas, cuando el que compone ya
+  las sostiene.
 
 El snapshot del accounting de rango (HSP-417) se **consume tal cual**: quien
 sostiene el `RangeIntegrityAccounting` pasa su `the_snapshot()`; el
 diagnóstico no toca esa semántica. Si nadie lo mide, el campo es `None` y el
 informe dice *not measured*.
 
+Los contadores de lectura se cuentan **en el intento** — un GET gastado es
+una operación gastada, haya o no veredicto — y los bytes servidos se cuentan
+**al entregarse**. Un fallo de integridad observable (un *digest* que no
+cuadra, una longitud que miente) es un contador: la negativa nunca es
+silenciosa.
+
 El `Display` produce un informe breve (una lectura, no una serie):
 
 ```text
 data plane diagnostic (write route, measured)
 backend: rustfs, declared by HSP-139 (hsp139_rustfs_conformance) against rustfs/rustfs:latest, pinned digest 0dff1515
-operations (measured): put_object=1 create_multipart=0 upload_part=0 upload_part_copy=0 complete_multipart=0 copy_object=0 abort_multipart=0
+operations (measured): put_object=1 create_multipart=0 upload_part=0 upload_part_copy=0 complete_multipart=0 copy_object=0 abort_multipart=0 get=3 head=2 range_get=1
 hashers started (measured): 1
 gate (measured): 2 acquisitions, 100 ns total, average wait 50 ns
+reads (measured): get=3 range_get=1 head=2 bytes_served=512 integrity_failures=0
 range integrity (measured): not measured
 limits (declared): small_object_threshold=1048576 part_size=8388608 max_inflight_parts=4 the_memory_per_session=33554432
 backend not accredited (declared): conditional_delete=unsupported ...
@@ -80,15 +97,18 @@ advice: none (the measured counters are quiet)
 
 ## El vocabulario de etiquetas está cerrado
 
-`THE_LABELS` (nueve palabras): los siete tipos de operación que
+`THE_LABELS` (doce palabras): los siete tipos de operación que
 `WriteRouteSnapshot` cuenta — `put_object`, `create_multipart`,
 `upload_part`, `upload_part_copy`, `complete_multipart`, `copy_object`,
-`abort_multipart` — más los dos desenlaces que el accounting de rango
-distingue — `manifest_range`, `strict_fallback`. Los códigos de consejo
-(`THE_ADVICE_CODES`, cuatro palabras) y las notas de saturación del pulso
-(`THE_SATURATION_NOTES`, ocho palabras) están cerrados igual. La
-procedencia del backend habla solo las palabras del vocabulario de
-capacidades (`documented`, `observed`, `unsupported`, `unknown`).
+`abort_multipart` —, los tres de la ruta de lectura que `ReadRouteSnapshot`
+cuenta — `get`, `head`, `range_get` — y los dos desenlaces que el
+accounting de rango distingue — `manifest_range`, `strict_fallback`. Los
+códigos de consejo (`THE_ADVICE_CODES`, cinco palabras) y las notas de
+saturación del pulso (`THE_SATURATION_NOTES`, ocho palabras) están cerrados
+igual. La procedencia del backend habla solo las palabras del vocabulario de
+capacidades (`documented`, `observed`, `unsupported`, `unknown`), y los
+campos medidos que un consejo puede citar son la lista cerrada
+`THE_MEASURED_FIELDS`.
 
 La cardinalidad es así **acotada por construcción**: ninguna etiqueta lleva
 contenido. El test `no_high_cardinality_value_can_enter_the_diagnosis`
@@ -99,11 +119,11 @@ secreto.
 ## Los consejos y su evidencia
 
 Cada consejo es un aviso codificado, una frase accionable y **los campos
-medidos que lo sustentan**. `THE_MEASURED_FIELDS` (quince nombres) es la
-lista cerrada de lo que un consejo puede citar; los límites declarados están
-fuera a propósito. Un test recorre una batería de snapshots y sostiene que
-todo consejo cita solo campos medidos; otro sostiene que su texto no
-certifica rendimiento.
+medidos que lo sustentan**. `THE_MEASURED_FIELDS` (la lista cerrada de
+nombres de contadores medidos) es lo único que un consejo puede citar; los
+límites declarados están fuera a propósito. Un test recorre una batería de
+*snapshots* — de escritura y de lectura — y sostiene que todo consejo cita
+solo campos medidos; otro sostiene que su texto no certifica rendimiento.
 
 | Código | Hecho medido que lo dispara | Consejo | Evidencia citada |
 | --- | --- | --- | --- |
@@ -111,6 +131,7 @@ certifica rendimiento.
 | `writes_copied` | `copy_object + upload_part_copy > 0` | La ruta gastó operaciones de copia en el almacén (la ruta *staging* replica bytes por diseño): confirmar que este despliegue quiere esa copia extra. | `copy_object`, `upload_part_copy` |
 | `routes_aborted` | `abort_multipart > 0` | Hubo rutas multipart que murieron antes o en el commit: si se agrupan, mirar las negativas y cancelaciones alrededor. | `abort_multipart` |
 | `strict_fallback_majority` | En el accounting de rango: `strict_fallbacks > manifest_ranges_served` | La mayoría de los rangos medidos cayó a la ruta estricta: la evidencia del manifiesto faltó u obsolesció donde ocurrieron; revisar el ciclo de vida del *sidecar*. | `manifest_ranges_served`, `strict_fallbacks` |
+| `integrity_failures_observed` | `integrity_failures > 0` | La ruta de lectura rechazó contenido cuyo *digest* o longitud mintió: esos bytes no se sirvieron más allá del veredicto; mirar la fuente que los guardó y quién los escribió. | `integrity_failures` |
 
 Contadores en calma, diagnóstico sin consejos: la ausencia de consejo es la
 respuesta honesta. La detección de **saturación** vive en el pulso del
@@ -150,13 +171,14 @@ verificación compartida con DST2-14 queda documentada aquí.
 
 ## Límites declarados (lo que hoy NO se mide)
 
-- **GET y HEAD por transferencia**: hoy no hay contador de operaciones de
-  lectura en la tienda S3 (las lecturas son sesiones; el accounting de
-  rango cuenta su propio doble contable, no el GET). El diagnóstico lo
-  muestra como no medido; instrumentarlo sería otra tarea.
 - **Bytes útiles de escritura**: la ruta de escritura no lleva contador de
-  bytes; los bytes útiles medidos hoy son los del accounting de rango
-  (`source_bytes_read`, `bytes_served`).
+  bytes; los bytes útiles medidos son los de la lectura (`bytes_served`) y
+  los del accounting de rango (`source_bytes_read`, `bytes_served`).
+- **Solo la tienda S3**: los contadores de lectura viven en el backend S3.
+  El *file store* no los lleva, y los veredictos que la capa de sesiones del
+  `hodei-hub` decide por encima de la tienda no incrementan este contador:
+  aquí se cuenta la ruta de lectura de la tienda, que es donde el coste del
+  *object store* se gasta.
 - **Serie temporal**: los contadores son acumulados del proceso. El pulso y
   el snapshot son lecturas de un instante; las derivadas (tendencias,
   percentiles) corresponden a quien los consuma periódicamente, no a este
@@ -166,14 +188,27 @@ verificación compartida con DST2-14 queda documentada aquí.
 
 ## La batería que sostiene el contrato
 
-- `crates/hodei-hub-s3/tests/hsp415_data_plane_diagnostic.rs` — diez tests
-  deterministas en proceso, sin contenedores: tienda real abierta sin red,
-  hechos leídos tal cual los contadores los cuentan, consejo citando solo
-  evidencia medida, vocabulario cerrado, cardinalidad acotada, *unknown*
+Los tres focales del AC#1 (contabilidad por transferencia y bytes útiles,
+ocupación cero tras cancelación, fallo de integridad observable) están
+sostenidos por tests deterministas, sin contenedores:
+
+- `crates/hodei-hub-s3/tests/hsp415_data_plane_diagnostic.rs` — trece tests
+  en proceso: el banco de *wire* (`tests/common/wire.rs`, HTTP/1.1 real en
+  *loopback*) sirve un objeto de mentira para la contabilidad — un GET, un
+  HEAD y un Range cuentan exactamente 1/1/1 y los bytes servidos cuadran —
+  y para la integridad — la fuente corrupta y la que miente en la longitud
+  se rechazan y el rechazo se ve en el contador, en el *snapshot*, en el
+  informe y en el consejo; más la tienda sin red en calma, los hechos leídos
+  tal cual los contadores los cuentan, el consejo citando solo evidencia
+  medida, el vocabulario cerrado, la cardinalidad acotada y el *unknown*
   mostrado como tal.
+- `tests/hsp415_budget_cancellation.rs` (crate raíz) — dos tests de la
+  ocupación cero: la escritura cancelada devuelve slot y reserva al plano
+  conjunto y el pulso lo muestra en calma; la sesión negada jamás perturbó
+  el plano.
 - `src/upload_budget.rs` (`hsp415_budget_pulse_tests`) — cinco tests del
   pulso: disponibilidad medida junto a límites declarados, movimiento con
   los permisos tomados, saturación solo desde lo medido, presupuesto
   aislado declarando lo que no acota, vocabulario cerrado.
 
-El target está registrado en la suite *fast* de `pipeline.kts`.
+Los dos targets están registrados en la suite *fast* de `pipeline.kts`.
