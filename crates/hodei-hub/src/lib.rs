@@ -42,6 +42,7 @@
 #![forbid(unsafe_code)]
 
 pub mod blob;
+pub mod hot_cache;
 pub mod hub;
 pub mod integrity_manifest;
 pub mod oci;
@@ -54,6 +55,7 @@ pub use blob::{
     InMemoryBlobStore, InMemoryBlobWriteSession, READ_CHUNK_BYTES, ReadPolicy, ReadRange,
     ReadRequest, ReadSessionInfo, StagingEntry,
 };
+pub use hot_cache::{HotBlobCache, HotCacheConfig};
 pub use hub::{
     ArtifactHub, Availability, HubArtifact, PromotionAudit, PromotionError, TrustVerdict,
 };

@@ -36,16 +36,14 @@
 //!   route, permission or trust metadata — the cache keys are content
 //!   digests and nothing else.
 
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::Bytes;
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{
-    BlobError, BlobReadSession, BlobStore, BlobWriteSession, FileBlobStore, ReadPolicy,
-    ReadRequest,
+    BlobError, BlobReadSession, BlobStore, BlobWriteSession, FileBlobStore, ReadPolicy, ReadRequest,
 };
 use hodei_hub::hot_cache::{HotBlobCache, HotCacheConfig};
 use hodei_hub::verified_read::VerifiedReader;
@@ -74,9 +72,9 @@ struct CountingSource {
     range_reads: AtomicU64,
     /// `open_read`: the native session open.
     session_opens: AtomicU64,
-    /// How long one verified read takes: it widens the singleflight
-    /// window so concurrent misses really overlap.
-    the_read_takes: Duration,
+    /// How long one verified read takes, in milliseconds: it widens
+    /// the singleflight window so concurrent misses really overlap.
+    the_read_takes_ms: AtomicU64,
 }
 
 impl CountingSource {
@@ -89,7 +87,7 @@ impl CountingSource {
             length_asks: AtomicU64::new(0),
             range_reads: AtomicU64::new(0),
             session_opens: AtomicU64::new(0),
-            the_read_takes: Duration::ZERO,
+            the_read_takes_ms: AtomicU64::new(0),
         })
     }
 
@@ -144,8 +142,9 @@ impl BlobStore for CountingSource {
     ) -> Result<Vec<u8>, BlobError> {
         if policy == ReadPolicy::Verify {
             self.verified_reads.fetch_add(1, Ordering::SeqCst);
-            if !self.the_read_takes.is_zero() {
-                tokio::time::sleep(self.the_read_takes).await;
+            let delay_ms = self.the_read_takes_ms.load(Ordering::SeqCst);
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
         } else {
             self.unverified_reads.fetch_add(1, Ordering::SeqCst);
@@ -194,9 +193,8 @@ struct TheRig {
 async fn the_rig_with(config_of: impl FnOnce(std::path::PathBuf) -> HotCacheConfig) -> TheRig {
     let source_dir = TempDir::new().expect("the source directory");
     let cache_dir = TempDir::new().expect("the cache directory");
-    let source = CountingSource::over(
-        FileBlobStore::new(source_dir.path()).expect("the source store"),
-    );
+    let source =
+        CountingSource::over(FileBlobStore::new(source_dir.path()).expect("the source store"));
     let config = config_of(cache_dir.path().to_path_buf());
     let cache = Arc::new(
         HotBlobCache::open(Arc::clone(&source) as Arc<dyn BlobStore>, config)
@@ -228,7 +226,10 @@ async fn the_strict_rig() -> TheRig {
 
 /// Puts one object into the source directly, returning its digest.
 async fn the_source_holds(source: &CountingSource, bytes: &[u8]) -> ContentDigest {
-    source.put(bytes).await.expect("the source holds the content")
+    source
+        .put(bytes)
+        .await
+        .expect("the source holds the content")
 }
 
 // ---------------------------------------------------------------------------
@@ -280,9 +281,7 @@ async fn the_deleted_content_is_not_served_by_the_cache() {
     let after = rig.cache.get(&digest).await;
     match after {
         Err(BlobError::NotFound) => {}
-        other => panic!(
-            "the deleted content must not be served by the cache: got {other:?}"
-        ),
+        other => panic!("the deleted content must not be served by the cache: got {other:?}"),
     }
     // The revalidation was the ask the cache made (one metadata ask),
     // and no further byte read happened.
@@ -291,16 +290,18 @@ async fn the_deleted_content_is_not_served_by_the_cache() {
     // The entry is gone: the cache does not keep serving a ghost.
     let (entries, reserved) = rig.cache.the_entries();
     assert_eq!((entries, reserved), (0, 0));
-    // And a later read is cold again, not a cached lie.
+    // And a later read is cold again, not a cached lie: a miss asks
+    // the source for the bytes, never for a cached answer.
     assert!(rig.cache.get(&digest).await.is_err());
-    assert_eq!(rig.source.the_exists_asks(), 2);
+    assert_eq!(rig.source.the_exists_asks(), 1);
+    assert_eq!(rig.source.the_verified_reads(), 2);
 }
 
 #[tokio::test]
 async fn the_lease_bounds_how_long_a_deletion_stays_invisible() {
     let rig = the_rig_with(|cache| HotCacheConfig {
         entry_lease: Duration::from_millis(120),
-        ..HotCacheConfig::over(cache.path().to_path_buf())
+        ..HotCacheConfig::over(cache)
     })
     .await;
     let bytes = the_content_of(1024);
@@ -314,7 +315,11 @@ async fn the_lease_bounds_how_long_a_deletion_stays_invisible() {
     // WITHIN the lease the hit is served: this is the declared limit of
     // the mechanism, the same shape as the trust admission lease — the
     // window is bounded by configuration, and `0` closes it.
-    let within = rig.cache.get(&digest).await.expect("the hit inside the lease");
+    let within = rig
+        .cache
+        .get(&digest)
+        .await
+        .expect("the hit inside the lease");
     assert_eq!(within, bytes);
     assert_eq!(rig.source.the_verified_reads(), 1);
 
@@ -388,13 +393,13 @@ async fn eviction_keeps_the_reserve_under_its_byte_quota_and_prefers_recency() {
     let rig = the_rig_with(|cache| HotCacheConfig {
         max_bytes: 3000,
         max_entries: 64,
-        ..HotCacheConfig::over(cache.path().to_path_buf())
+        ..HotCacheConfig::over(cache)
     })
     .await;
-    let one = the_content_of(1000);
-    let two = the_content_of(1001);
-    let three = the_content_of(1002);
-    let four = the_content_of(1003);
+    let one = the_content_of(900);
+    let two = the_content_of(950);
+    let three = the_content_of(1000);
+    let four = the_content_of(1100);
     let one_digest = the_source_holds(&rig.source, &one).await;
     let two_digest = the_source_holds(&rig.source, &two).await;
     let three_digest = the_source_holds(&rig.source, &three).await;
@@ -407,7 +412,8 @@ async fn eviction_keeps_the_reserve_under_its_byte_quota_and_prefers_recency() {
     rig.cache.get(&one_digest).await.expect("one again");
 
     // The fourth admission must evict the least recently used entry
-    // (`two`), never break the quota.
+    // (`two`), never break the quota: 900 + 1000 + 1100 is exactly the
+    // quota, with `two` out.
     rig.cache.get(&four_digest).await.expect("four");
 
     let (_, reserved) = rig.cache.the_entries();
@@ -416,14 +422,15 @@ async fn eviction_keeps_the_reserve_under_its_byte_quota_and_prefers_recency() {
         "the reserve must stay under the byte quota: {reserved}"
     );
 
-    // The evicted entry is cold: reading it pays the source again.
+    // The evicted entry is cold: reading it pays the source again
+    // (five reads: one, two, three, four, and the evicted two).
     rig.cache.get(&two_digest).await.expect("two is cold now");
-    assert_eq!(rig.source.the_verified_reads(), 4);
+    assert_eq!(rig.source.the_verified_reads(), 5);
 
     // The recent entries stayed hot: no further backend reads.
     rig.cache.get(&one_digest).await.expect("one stays hot");
     rig.cache.get(&four_digest).await.expect("four stays hot");
-    assert_eq!(rig.source.the_verified_reads(), 4);
+    assert_eq!(rig.source.the_verified_reads(), 5);
 }
 
 // ---------------------------------------------------------------------------
@@ -434,10 +441,10 @@ async fn eviction_keeps_the_reserve_under_its_byte_quota_and_prefers_recency() {
 async fn concurrent_misses_of_one_digest_fetch_the_source_once() {
     let rig = the_rig_with(|cache| HotCacheConfig {
         entry_lease: Duration::from_secs(5),
-        ..HotCacheConfig::over(cache.path().to_path_buf())
+        ..HotCacheConfig::over(cache)
     })
     .await;
-    rig.source.the_read_takes = Duration::from_millis(150);
+    rig.source.the_read_takes_ms.store(150, Ordering::SeqCst);
     let bytes = the_content_of(8192);
     let digest = the_source_holds(&rig.source, &bytes).await;
 
@@ -488,12 +495,23 @@ async fn a_cancelled_pull_through_leaves_no_partial_entry() {
 
     // No partial entry, no reservation, no temp left behind.
     let (entries, reserved) = rig.cache.the_entries();
-    assert_eq!((entries, reserved), (0, 0), "a cancelled admission publishes nothing");
-    assert!(rig.cache.the_cache_is_clean(), "no temp files survive a cancellation");
+    assert_eq!(
+        (entries, reserved),
+        (0, 0),
+        "a cancelled admission publishes nothing"
+    );
+    assert!(
+        rig.cache.the_cache_is_clean(),
+        "no temp files survive a cancellation"
+    );
 
     // The cache never served a guess: the next full read is a miss that
     // fetches, verifies and publishes the whole.
-    let served = rig.cache.get(&digest).await.expect("the read after the cancellation");
+    let served = rig
+        .cache
+        .get(&digest)
+        .await
+        .expect("the read after the cancellation");
     assert_eq!(served, bytes);
     let (entries, reserved) = rig.cache.the_entries();
     assert_eq!(entries, 1);
@@ -620,6 +638,9 @@ async fn unverified_reads_are_never_admitted() {
         .await
         .expect("the unverified read");
     assert_eq!(trust, bytes);
+    // The pass-through really reached the source, and it admitted
+    // nothing.
+    assert_eq!(rig.source.the_unverified_reads(), 1);
     let (entries, _) = rig.cache.the_entries();
     assert_eq!(entries, 0, "an unverified read admits nothing");
 
@@ -643,8 +664,14 @@ async fn the_write_route_is_never_cached() {
     let (entries, reserved) = rig.cache.the_entries();
     assert_eq!((entries, reserved), (0, 0));
 
-    // The durable store really has it.
-    let durable = rig.source.get(&digest).await.expect("the durable bytes");
+    // The durable store really has it (asked past the counter: this
+    // assert is about durability, not about the read accounting).
+    let durable = rig
+        .source
+        .inner
+        .get(&digest)
+        .await
+        .expect("the durable bytes");
     assert_eq!(durable, bytes);
 
     // And the first read is the ordinary verified miss.
@@ -662,9 +689,8 @@ async fn the_write_route_is_never_cached() {
 async fn the_boot_reindexes_what_survived_and_cleans_its_own_temps() {
     let source_dir = TempDir::new().expect("the source directory");
     let cache_dir = TempDir::new().expect("the cache directory");
-    let source = CountingSource::over(
-        FileBlobStore::new(source_dir.path()).expect("the source store"),
-    );
+    let source =
+        CountingSource::over(FileBlobStore::new(source_dir.path()).expect("the source store"));
     let config_of = |root: std::path::PathBuf| HotCacheConfig::over(root);
     let first_root = cache_dir.path().to_path_buf();
     let cache = HotBlobCache::open(
@@ -685,7 +711,10 @@ async fn the_boot_reindexes_what_survived_and_cleans_its_own_temps() {
     std::fs::create_dir_all(&temp_dir).expect("the temp directory");
     let stale = temp_dir.join("abandoned.part");
     std::fs::write(&stale, b"half written").expect("the stale temp");
-    let file = std::fs::File::options().write(true).open(&stale).expect("the stale temp");
+    let file = std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .expect("the stale temp");
     let two_hours_ago = std::time::SystemTime::now() - Duration::from_secs(7200);
     file.set_times(std::fs::FileTimes::new().set_modified(two_hours_ago))
         .expect("the old date");
@@ -700,7 +729,10 @@ async fn the_boot_reindexes_what_survived_and_cleans_its_own_temps() {
     let (entries, reserved) = reopened.the_entries();
     assert_eq!(entries, 1, "what survived the restart is re-indexed");
     assert_eq!(reserved, bytes.len() as u64);
-    assert!(!stale.exists(), "the abandoned temp is cleaned by its owner");
+    assert!(
+        !stale.exists(),
+        "the abandoned temp is cleaned by its owner"
+    );
 
     // The re-indexed entry serves: the warm restart does not pay the
     // source again within the lease.
@@ -718,11 +750,13 @@ async fn the_boot_reindexes_what_survived_and_cleans_its_own_temps() {
 #[tokio::test]
 async fn misses_of_missing_content_stay_cold_and_orderly() {
     let rig = the_rig().await;
-    let digest = ContentDigest::sha256(
-        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-    );
+    let bytes = the_content_of(512);
+    let digest = ContentDigest::of_bytes(&bytes);
     for _ in 0..3 {
-        assert!(matches!(rig.cache.get(&digest).await, Err(BlobError::NotFound)));
+        assert!(matches!(
+            rig.cache.get(&digest).await,
+            Err(BlobError::NotFound)
+        ));
     }
     // Three cold misses, three asks: a negative is never cached, so a
     // later arrival of the content is served.
@@ -730,9 +764,12 @@ async fn misses_of_missing_content_stay_cold_and_orderly() {
     let (entries, _) = rig.cache.the_entries();
     assert_eq!(entries, 0);
 
-    let bytes = the_content_of(512);
     let now_it_exists = rig.source.put(&bytes).await.expect("the content arrives");
     assert_eq!(now_it_exists, digest);
-    let served = rig.cache.get(&digest).await.expect("the read after the arrival");
+    let served = rig
+        .cache
+        .get(&digest)
+        .await
+        .expect("the read after the arrival");
     assert_eq!(served, bytes);
 }

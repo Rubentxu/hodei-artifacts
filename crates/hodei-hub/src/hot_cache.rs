@@ -1,0 +1,1152 @@
+//! The local hot cache of verified content, by digest (HSP-416, LST-13).
+//!
+//! # What it is
+//!
+//! An OPT-IN decorator of [`BlobStore`] that keeps **already verified
+//! content** on a local ephemeral disk — an NVMe mount or a Kubernetes
+//! `emptyDir` — under a byte quota, so the second read of a digest is
+//! served locally and the content authority is paid once. It reuses the
+//! idea the platform discarded with HSP-148, in the era before the
+//! single integrity policy (HSP-405) existed; it does not revive its
+//! benchmark.
+//!
+//! # Where it sits
+//!
+//! It sits **behind the verified reader**, never in front of it: the
+//! composition mounts it as the store the strict reader of HSP-405
+//! wraps. That order is what keeps the guarantees intact:
+//!
+//! - The authorization and trust verdicts of a request are taken BEFORE
+//!   any store is touched, and the cache is only a store: it holds no
+//!   permission, no grant, no decision. A revoked principal or a
+//!   revoked grant never reaches it — with a hit or without one —
+//!   because the request is refused before the first byte of any store
+//!   is asked for.
+//! - The strict reader re-verifies every byte it serves anyway; the
+//!   cache cannot weaken that promise, it can only make the bytes
+//!   cheaper to obtain.
+//!
+//! # What is cached, and what is NEVER cached
+//!
+//! Cached: whole content whose digest this process recomputed and
+//! checked — admitted on the verified read routes (`get`/`get_with(
+//! Verify)`, and a pull-through `open_read` of the whole object whose
+//! stream is hashed before it is published).
+//!
+//! Never cached: unverified reads (`ReadPolicy::Trust`), ranges (a
+//! range cannot be digest-checked on its own, so a range miss is a
+//! pass-through that admits nothing), the write route, the sidecars,
+//! and — always — permission or trust metadata. The key of an entry is
+//! a content digest and nothing else. The cache is not an authority of
+//! data: losing it wholesale is turning cold, never an error and never
+//! a durable loss.
+//!
+//! # How it learns of a higher-level revocation
+//!
+//! A digest names immutable bytes, so the only revocation that exists
+//! AT this layer is deletion at the source (the serving-side
+//! revocations — authorization and trust — are resolved per request
+//! before any store is touched, and a cache hit cannot answer for
+//! them). The mechanism is a **revalidation lease**: an entry carries
+//! the moment of its last admission or revalidation, and a hit past the
+//! lease asks the source whether the content is still there before it
+//! is served (`exists`, one metadata ask). The source's `false` evicts
+//! the entry and the read fails closed with `NotFound`.
+//!
+//! The declared limit: within the lease a deletion at the source can be
+//! masked by a hit — the same shape as the trust admission lease of
+//! HSP-146. The lease is configuration (`entry_lease`); `0` is the
+//! strict profile where every hit revalidates and the answer to the
+//! falsable question has NO window at all.
+//!
+//! # The bounds
+//!
+//! - Byte quota (`max_bytes`): the reserve never exceeds it. Admission
+//!   over the quota evicts the least recently used entries until it
+//!   fits; a single object larger than the quota is never cached.
+//! - Entry bound (`max_entries`): the same eviction, counted by entry.
+//! - Every admission is staged under the cache's own `tmp/` directory
+//!   and published by rename: no partial entry is ever visible, a
+//!   cancelled pull-through leaves nothing behind, and a boot cleans
+//!   the temporaries of processes that died.
+//!
+//! # Failure behavior
+//!
+//! Every failure OF THE CACHE (a full disk, a vanished file, a rename
+//! that cannot happen) degrades to **cold**: the read falls through to
+//! the source, and the caller sees what it would have seen without the
+//! cache. A cache failure is never surfaced as a read error while the
+//! source can still answer, and never serves by itself what the source
+//! says is not there.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use hodei_evidence::{ContentDigest, DigestAlgorithm};
+use sha2::{Digest as DigestTrait, Sha256};
+use tokio::sync::OnceCell;
+
+use crate::blob::{
+    BlobError, BlobReadSession, BlobStore, BlobWriteSession, FileBlobReadSession, ReadPolicy,
+    ReadRequest, ReadSessionInfo, WriteHashLedger,
+};
+use crate::reclaim::{BlobReclaim, ConditionalBlob};
+
+/// The directory, inside the cache root, where admissions in progress
+/// live. It is the cache's own staging: nothing here is ever an entry.
+const TMP_DIR: &str = "tmp";
+
+/// The age past which a boot may remove a temporary of the cache. A
+/// write in progress belongs to a live process; the temporaries of a
+/// process that died are the ones this margin is for.
+const TEMP_MARGIN: Duration = Duration::from_secs(3600);
+
+/// The shape of the cache: where it lives and how much it may take.
+///
+/// The defaults are the shipped shape: four gibibytes, sixty-five
+/// thousand entries, a revalidation lease of five seconds — the same
+/// order as the trust admission lease of HSP-146.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HotCacheConfig {
+    /// The directory of the cache. It is created if it is not there;
+    /// it is NOT part of the durable CAS, and the deployment picks a
+    /// disk whose loss is acceptable (NVMe mount, `emptyDir`).
+    pub root: PathBuf,
+    /// The byte quota of the reserve. The cache never holds more.
+    pub max_bytes: u64,
+    /// The entry bound. It bounds the index memory and the inodes.
+    pub max_entries: usize,
+    /// How long a hit may be served without asking the source whether
+    /// the content is still there. `0` is the strict profile: every hit
+    /// revalidates.
+    pub entry_lease: Duration,
+}
+
+impl HotCacheConfig {
+    /// The shipped shape over a directory.
+    pub fn over(root: PathBuf) -> Self {
+        Self {
+            root,
+            max_bytes: 4 * 1024 * 1024 * 1024,
+            max_entries: 65_536,
+            entry_lease: Duration::from_secs(5),
+        }
+    }
+}
+
+/// What the index knows about one entry.
+#[derive(Debug, Clone, Copy)]
+struct EntryMeta {
+    /// The size of the content, in bytes.
+    size: u64,
+    /// When the entry was admitted or last revalidated: the lease runs
+    /// from here, and hits do NOT extend it — a hot entry revalidates
+    /// as often as a cold one, or a busy digest would never revalidate.
+    admitted: tokio::time::Instant,
+    /// When the entry was last served or admitted: the eviction order.
+    last_access: tokio::time::Instant,
+}
+
+/// The in-memory index of the entries on disk.
+#[derive(Default)]
+struct CacheState {
+    /// By the digest value (lowercase hexadecimal).
+    entries: HashMap<String, EntryMeta>,
+    /// The sum of the sizes of the indexed entries.
+    total_bytes: u64,
+}
+
+/// The shared core of the cache: the index, the quota and the
+/// singleflight. The store and the sessions it opens hold the same
+/// `Arc` of it, so the verdicts a session takes reach the same cache
+/// instance the read used.
+struct CacheCore {
+    /// The cache's own copy of the shape it was built with.
+    config: HotCacheConfig,
+    /// The index of the entries on disk, with the byte accounting.
+    state: Mutex<CacheState>,
+    /// The misses in flight, by digest value: the singleflight.
+    inflight: Mutex<HashMap<String, Arc<OnceCell<Vec<u8>>>>>,
+}
+
+impl CacheCore {
+    /// The index and the disk after the boot scan: what a previous
+    /// life of the cache left on disk becomes entries again, the quota
+    /// is re-applied, and the abandoned temporaries are removed.
+    fn the_scan_of_boot(&self) {
+        let now = tokio::time::Instant::now();
+        let root = &self.config.root;
+        let Ok(shards) = std::fs::read_dir(root) else {
+            return;
+        };
+        for shard in shards.flatten() {
+            if !is_a_shard_name(&shard.file_name().to_string_lossy()) {
+                continue;
+            }
+            let Ok(shards_two) = std::fs::read_dir(shard.path()) else {
+                continue;
+            };
+            for shard_two in shards_two.flatten() {
+                if !is_a_shard_name(&shard_two.file_name().to_string_lossy()) {
+                    continue;
+                }
+                let Ok(files) = std::fs::read_dir(shard_two.path()) else {
+                    continue;
+                };
+                for file in files.flatten() {
+                    let name = file.file_name().to_string_lossy().to_string();
+                    if !is_a_digest_name(&name) {
+                        continue;
+                    }
+                    let Ok(metadata) = file.metadata() else {
+                        continue;
+                    };
+                    {
+                        let mut state = self.state.lock().expect("the cache index is not poisoned");
+                        state.entries.insert(
+                            name.clone(),
+                            EntryMeta {
+                                size: metadata.len(),
+                                admitted: now,
+                                last_access: now,
+                            },
+                        );
+                        state.total_bytes += metadata.len();
+                    }
+                }
+            }
+        }
+        // The reserve of a previous life may be over the quota this
+        // life declares: the same eviction as always, oldest first.
+        loop {
+            let mut state = self.state.lock().expect("the cache index is not poisoned");
+            if state.total_bytes <= self.config.max_bytes
+                && state.entries.len() <= self.config.max_entries
+            {
+                break;
+            }
+            let Some((victim_key, _)) = state
+                .entries
+                .iter()
+                .min_by_key(|(key, meta)| (meta.last_access, std::cmp::Reverse(key.as_str())))
+                .map(|(key, meta)| (key.clone(), *meta))
+            else {
+                break;
+            };
+            let meta = state.entries.remove(&victim_key);
+            if let Some(meta) = meta {
+                state.total_bytes = state.total_bytes.saturating_sub(meta.size);
+            }
+            let _ = std::fs::remove_file(self.the_entry_path_of(&victim_key));
+        }
+        // The temporaries of a process that died: older than the margin
+        // is nobody's write in progress.
+        if let Ok(temps) = std::fs::read_dir(the_tmp_dir(root)) {
+            for temp in temps.flatten() {
+                let Ok(metadata) = temp.metadata() else {
+                    continue;
+                };
+                let Ok(modified) = metadata.modified() else {
+                    continue;
+                };
+                let age = std::time::SystemTime::now()
+                    .duration_since(modified)
+                    .unwrap_or(Duration::ZERO);
+                if age > TEMP_MARGIN {
+                    let _ = std::fs::remove_file(temp.path());
+                }
+            }
+        }
+    }
+
+    /// Where the entry of a digest value lives, in the cache's own
+    /// shards. It is NOT inside the durable CAS.
+    fn the_entry_path_of(&self, value: &str) -> PathBuf {
+        the_entry_path_of(&self.config.root, value)
+    }
+
+    /// How many entries the cache holds and how many bytes they sum
+    /// to: the shape of the reserve, for diagnostics and tests.
+    fn the_entries(&self) -> (usize, u64) {
+        let state = self.state.lock().expect("the cache index is not poisoned");
+        (state.entries.len(), state.total_bytes)
+    }
+
+    /// Whether the cache's own temporaries are clean: no admission in
+    /// progress left anything behind.
+    fn the_cache_is_clean(&self) -> bool {
+        std::fs::read_dir(the_tmp_dir(&self.config.root))
+            .map(|mut entries| entries.next().is_none())
+            .unwrap_or(true)
+    }
+
+    /// Whether the entry is present and inside its revalidation lease.
+    /// `None` says there is no entry. The lease runs from the admission
+    /// or the last revalidation; hits do not extend it.
+    fn the_entry_is_fresh(&self, value: &str) -> Option<bool> {
+        let state = self.state.lock().expect("the cache index is not poisoned");
+        state
+            .entries
+            .get(value)
+            .map(|meta| meta.admitted.elapsed() < self.config.entry_lease)
+    }
+
+    /// The size the index declares for an entry, if it holds one.
+    fn the_entry_size(&self, value: &str) -> Option<u64> {
+        let state = self.state.lock().expect("the cache index is not poisoned");
+        state.entries.get(value).map(|meta| meta.size)
+    }
+
+    /// Touches the recency of an entry that was just served.
+    /// `refresh` also restarts the lease: only a revalidation may.
+    fn the_touch(&self, value: &str, refresh: bool) {
+        let now = tokio::time::Instant::now();
+        let mut state = self.state.lock().expect("the cache index is not poisoned");
+        if let Some(meta) = state.entries.get_mut(value) {
+            meta.last_access = now;
+            if refresh {
+                meta.admitted = now;
+            }
+        }
+    }
+
+    /// Removes an entry from the index and from the disk. It is the
+    /// verdict of a revalidation that found the content gone, of a
+    /// local copy that does not verify, or of a file that vanished.
+    fn the_evict(&self, value: &str) {
+        let mut state = self.state.lock().expect("the cache index is not poisoned");
+        if let Some(meta) = state.entries.remove(value) {
+            state.total_bytes = state.total_bytes.saturating_sub(meta.size);
+        }
+        let _ = std::fs::remove_file(self.the_entry_path_of(value));
+    }
+
+    /// Makes room in the reserve for an admission of `size` bytes and
+    /// charges it to the index, atomically: the least recently used
+    /// entries are evicted until the new entry fits, and the previous
+    /// charge of the same digest (a re-admission) is replaced.
+    ///
+    /// `false` says the cache MAY NOT hold this admission: bigger than
+    /// the quota, or a misshaped quota — the caller stays cold.
+    fn the_reserve_and_charge(&self, value: &str, size: u64) -> bool {
+        let mut victims = VecDeque::new();
+        let fits;
+        {
+            let mut state = self.state.lock().expect("the cache index is not poisoned");
+            if self.config.max_bytes == 0
+                || self.config.max_entries == 0
+                || size > self.config.max_bytes
+            {
+                return false;
+            }
+            loop {
+                let over_bytes = state.total_bytes + size > self.config.max_bytes;
+                let already_held = state.entries.contains_key(value);
+                let over_entries = state.entries.len() >= self.config.max_entries && !already_held;
+                if !over_bytes && !over_entries {
+                    break;
+                }
+                let Some((victim_key, victim_meta)) = state
+                    .entries
+                    .iter()
+                    .min_by_key(|(key, meta)| (meta.last_access, std::cmp::Reverse(key.as_str())))
+                    .map(|(key, meta)| (key.clone(), *meta))
+                else {
+                    break;
+                };
+                state.entries.remove(&victim_key);
+                state.total_bytes = state.total_bytes.saturating_sub(victim_meta.size);
+                victims.push_back(victim_key);
+            }
+            // A re-admission replaces the previous charge: the disk
+            // rename below overwrites the file either way.
+            if let Some(previous) = state.entries.get(value) {
+                state.total_bytes = state.total_bytes.saturating_sub(previous.size);
+            }
+            let now = tokio::time::Instant::now();
+            state.entries.insert(
+                value.to_owned(),
+                EntryMeta {
+                    size,
+                    admitted: now,
+                    last_access: now,
+                },
+            );
+            state.total_bytes += size;
+            fits = true;
+        }
+        // The evictions happen outside the lock: the index no longer
+        // names them, so nobody can be served one.
+        for victim in victims {
+            let _ = std::fs::remove_file(self.the_entry_path_of(&victim));
+        }
+        fits
+    }
+
+    /// Rolls the charge of an admission back: the rename that would
+    /// have published it failed, so the index names nothing.
+    fn the_discharge(&self, value: &str) {
+        let mut state = self.state.lock().expect("the cache index is not poisoned");
+        if let Some(meta) = state.entries.remove(value) {
+            state.total_bytes = state.total_bytes.saturating_sub(meta.size);
+        }
+    }
+}
+
+/// Where the temporaries of the admissions live.
+fn the_tmp_dir(root: &Path) -> PathBuf {
+    root.join(TMP_DIR)
+}
+
+/// Where the entry of a digest value lives, in the cache's own shards —
+/// the same `<ab>/<cd>` spread the store uses, under the cache root.
+fn the_entry_path_of(root: &Path, value: &str) -> PathBuf {
+    if is_a_digest_name(value) {
+        root.join(&value[0..2]).join(&value[2..4]).join(value)
+    } else {
+        root.join(value)
+    }
+}
+
+/// Whether a directory name is one of the cache's own shards.
+fn is_a_shard_name(name: &str) -> bool {
+    name.len() == 2 && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Whether a file name is the name of a well-formed SHA-256 digest.
+fn is_a_digest_name(name: &str) -> bool {
+    name.len() == 64 && name.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// The hexadecimal of the bytes.
+fn the_hex_of(bytes: &[u8]) -> String {
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+/// The name of one temporary: unique enough within the process, and
+/// never a digest name.
+fn the_temp_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{}-{}", nanos, COUNTER.fetch_add(1, Ordering::Relaxed))
+}
+
+/// A read session over the cache's own copy that hashes what it serves,
+/// so a local copy that does not verify dies the moment the stream is
+/// over. It changes nothing about the bytes: the session is a
+/// transport, as the contract says, and the strict reader above keeps
+/// its own verdict.
+struct SelfHealingSession {
+    inner: FileBlobReadSession,
+    value: String,
+    hasher: Sha256,
+    core: Arc<CacheCore>,
+    /// Whether the stream reached its natural end: the moment the
+    /// verdict is taken.
+    finished: bool,
+}
+
+#[async_trait::async_trait]
+impl BlobReadSession for SelfHealingSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        self.inner.the_info()
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError> {
+        match self.inner.next_chunk().await {
+            Ok(Some(chunk)) => {
+                self.hasher.update(&chunk);
+                Ok(Some(chunk))
+            }
+            Ok(None) => {
+                if !self.finished {
+                    self.finished = true;
+                    // The verdict of the whole local copy: a copy that
+                    // does not verify is evicted, so the next read
+                    // refetches through the verified path.
+                    let found = the_hex_of(&std::mem::take(&mut self.hasher).finalize()[..]);
+                    if found != self.value {
+                        self.core.the_evict(&self.value);
+                    }
+                }
+                Ok(None)
+            }
+            Err(error) => {
+                // A local copy that cannot be served whole is not a
+                // copy to keep: the next read is a miss.
+                self.core.the_evict(&self.value);
+                Err(error)
+            }
+        }
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.inner.bytes_read()
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.inner.close().await
+    }
+}
+
+/// A pull-through admission: the bytes of the source pass through once,
+/// are hashed while they fly, and are published by rename ONLY if the
+/// whole stream verifies. A session that is dropped before the end
+/// deletes its own staging: a cancelled admission leaves nothing
+/// behind.
+struct PullThroughSession {
+    inner: Box<dyn BlobReadSession>,
+    value: String,
+    hasher: Sha256,
+    temp_path: PathBuf,
+    temp_file: Option<tokio::fs::File>,
+    core: Arc<CacheCore>,
+    /// Whether the stream reached its natural end and the staging was
+    /// decided (published or removed).
+    finished: bool,
+}
+
+impl PullThroughSession {
+    /// Publishes what streamed, if it verifies. Everything else — a
+    /// hash that does not match, a quota that cannot be paid, a rename
+    /// the disk refuses — stays cold: the staging is removed and the
+    /// index names nothing that is not on disk.
+    fn the_finish(&mut self) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.temp_file = None;
+        let found = the_hex_of(&std::mem::take(&mut self.hasher).finalize()[..]);
+        if found != self.value {
+            let _ = std::fs::remove_file(&self.temp_path);
+            return;
+        }
+        let size = std::fs::metadata(&self.temp_path)
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        if self.core.the_reserve_and_charge(&self.value, size) {
+            let entry_path = self.core.the_entry_path_of(&self.value);
+            if let Some(parent) = entry_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::rename(&self.temp_path, &entry_path).is_err() {
+                // The disk said no: roll the charge back and stay cold.
+                self.core.the_discharge(&self.value);
+                let _ = std::fs::remove_file(&self.temp_path);
+            }
+        } else {
+            // The admission does not fit the quota: the staging is
+            // nobody's entry.
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+impl Drop for PullThroughSession {
+    fn drop(&mut self) {
+        // Cancelled before the end: the staging dies with the session,
+        // and the index was never charged with a half admission.
+        self.temp_file = None;
+        if !self.finished {
+            let _ = std::fs::remove_file(&self.temp_path);
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobReadSession for PullThroughSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        self.inner.the_info()
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError> {
+        match self.inner.next_chunk().await {
+            Ok(Some(chunk)) => {
+                self.hasher.update(&chunk);
+                if let Some(file) = self.temp_file.as_mut() {
+                    use tokio::io::AsyncWriteExt;
+                    if file.write_all(&chunk).await.is_err() {
+                        // The cache's disk is full: the pull-through
+                        // stops caching and keeps serving what the
+                        // source streams — cold, not error.
+                        self.temp_file = None;
+                    }
+                }
+                Ok(Some(chunk))
+            }
+            Ok(None) => {
+                self.the_finish();
+                Ok(None)
+            }
+            Err(error) => {
+                // The transport failed mid-stream: the staging dies,
+                // the index is untouched, and the caller sees the
+                // source's own verdict.
+                self.finished = true;
+                self.temp_file = None;
+                let _ = std::fs::remove_file(&self.temp_path);
+                Err(error)
+            }
+        }
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.inner.bytes_read()
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.finished = true;
+        self.temp_file = None;
+        let _ = std::fs::remove_file(&self.temp_path);
+        self.inner.close().await
+    }
+}
+
+/// The hot cache of verified content, by digest.
+///
+/// Built once over the content store it decorates; every read route of
+/// [`BlobStore`] is served first from the local reserve, and only a
+/// miss reaches the source. The decorator keeps every verdict of the
+/// source as the law: a miss that the source refuses is refused, a
+/// source that is gone is an error, and the cache's own failures are
+/// cold.
+pub struct HotBlobCache {
+    /// The content authority: the only place the truth of a digest
+    /// comes from.
+    inner: Arc<dyn BlobStore>,
+    /// The index, the quota and the singleflight, shared with the
+    /// sessions the cache opens.
+    core: Arc<CacheCore>,
+}
+
+impl HotBlobCache {
+    /// Opens the cache over a content authority and a directory.
+    ///
+    /// The boot scan re-indexes what a previous life of the cache left
+    /// on disk (a warm restart pays the source only past the lease),
+    /// clamps the reserve back under its quota, and cleans the
+    /// temporaries old enough to be nobody's write in progress. A
+    /// directory that cannot be created is an `Unavailable`: the cache
+    /// is opt-in, and a deployment that asked for it asked for a disk
+    /// that must exist.
+    pub fn open(inner: Arc<dyn BlobStore>, config: HotCacheConfig) -> Result<Self, BlobError> {
+        std::fs::create_dir_all(&config.root)
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        std::fs::create_dir_all(the_tmp_dir(&config.root))
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        let core = Arc::new(CacheCore {
+            config,
+            state: Mutex::new(CacheState::default()),
+            inflight: Mutex::new(HashMap::new()),
+        });
+        core.the_scan_of_boot();
+        Ok(Self { inner, core })
+    }
+
+    /// How many entries the cache holds and how many bytes they sum
+    /// to: the shape of the reserve, for diagnostics and tests.
+    pub fn the_entries(&self) -> (usize, u64) {
+        self.core.the_entries()
+    }
+
+    /// Where the entry of a digest lives. It is the cache's own
+    /// convention (the same `<ab>/<cd>` shards as the store), exposed
+    /// for diagnostics; it is NOT inside the durable CAS.
+    pub fn the_entry_path(&self, digest: &ContentDigest) -> PathBuf {
+        self.core.the_entry_path_of(&digest.value)
+    }
+
+    /// Whether the cache's own temporaries are clean: no admission in
+    /// progress left anything behind.
+    pub fn the_cache_is_clean(&self) -> bool {
+        self.core.the_cache_is_clean()
+    }
+
+    /// Whether this cache may hold the digest at all: it can only
+    /// recompute SHA-256, so a digest of another algorithm is served by
+    /// the source and admitted never — caching what it cannot check
+    /// would be caching a guess.
+    fn the_digest_is_admissible(digest: &ContentDigest) -> bool {
+        digest.algorithm == DigestAlgorithm::Sha256 && digest.is_well_formed()
+    }
+
+    /// The revalidation of a stale entry: one metadata ask to the
+    /// source. The source's `false` evicts the entry; its `true`
+    /// restarts the lease. This is how the cache learns that the
+    /// content was deleted or revoked at the level above it.
+    async fn the_revalidate(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+        match self.inner.exists(digest).await {
+            Ok(false) => {
+                self.core.the_evict(&digest.value);
+                Ok(false)
+            }
+            Ok(true) => {
+                self.core.the_touch(&digest.value, true);
+                Ok(true)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// The local verdict of a hit: the copy is read and its digest is
+    /// recomputed. `None` says the copy is not servable (rotten,
+    /// vanished, unreadable) and was evicted: the caller goes cold.
+    async fn the_local_verified(&self, digest: &ContentDigest) -> Option<Vec<u8>> {
+        match tokio::fs::read(self.the_entry_path(digest)).await {
+            Ok(bytes) if ContentDigest::of_bytes(&bytes) == *digest => {
+                self.core.the_touch(&digest.value, false);
+                Some(bytes)
+            }
+            _ => {
+                self.core.the_evict(&digest.value);
+                None
+            }
+        }
+    }
+
+    /// The miss route: fetch the source ONCE per digest, through the
+    /// singleflight, and admit what comes back verified. A failure of
+    /// the fetch is the source's own verdict; nothing is admitted.
+    async fn the_fetch(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        let cell = {
+            let mut inflight = self
+                .core
+                .inflight
+                .lock()
+                .expect("the singleflight is not poisoned");
+            Arc::clone(inflight.entry(digest.value.clone()).or_default())
+        };
+        let result = cell
+            .get_or_try_init(|| async {
+                let bytes = self.inner.get_with(digest, ReadPolicy::Verify).await?;
+                self.the_admit(digest, &bytes);
+                Ok(bytes)
+            })
+            .await
+            .cloned();
+        // The flight is over: drop the cell so a later miss starts a
+        // fresh one (a `OnceCell` never caches a failure, and an empty
+        // cell must not stay behind).
+        let mut inflight = self
+            .core
+            .inflight
+            .lock()
+            .expect("the singleflight is not poisoned");
+        if inflight
+            .get(&digest.value)
+            .is_some_and(|current| Arc::ptr_eq(current, &cell))
+        {
+            inflight.remove(&digest.value);
+        }
+        result
+    }
+
+    /// Admits verified bytes into the reserve: staged under `tmp/`,
+    /// published by rename, the quota paid before the bytes land. Any
+    /// failure of the cache's own disk is swallowed into cold:
+    /// admission is a favor, never a duty.
+    fn the_admit(&self, digest: &ContentDigest, bytes: &[u8]) {
+        if !Self::the_digest_is_admissible(digest) {
+            return;
+        }
+        // The cache's own guarantee: what is on disk under a digest IS
+        // that digest. The strict read above already verified; this
+        // hash is the admission's own.
+        if ContentDigest::of_bytes(bytes) != *digest {
+            return;
+        }
+        let temp = the_tmp_dir(&self.core.config.root).join(format!("{}.part", the_temp_id()));
+        if std::fs::write(&temp, bytes).is_err() {
+            return;
+        }
+        if !self
+            .core
+            .the_reserve_and_charge(&digest.value, bytes.len() as u64)
+        {
+            let _ = std::fs::remove_file(&temp);
+            return;
+        }
+        let entry_path = self.the_entry_path(digest);
+        if let Some(parent) = entry_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::rename(&temp, &entry_path).is_err() {
+            self.core.the_discharge(&digest.value);
+            let _ = std::fs::remove_file(&temp);
+        }
+    }
+
+    /// The serving body of the verified read: the lease decides whether
+    /// the hit is served or revalidated, the local copy is always
+    /// digest-checked, and everything the local copy cannot answer goes
+    /// to the source.
+    async fn the_verified_read(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        match self.core.the_entry_is_fresh(&digest.value) {
+            Some(true) => {
+                if let Some(bytes) = self.the_local_verified(digest).await {
+                    return Ok(bytes);
+                }
+            }
+            Some(false) => {
+                // The lease is over: ask the source whether the content
+                // is still there before serving a hit.
+                match self.the_revalidate(digest).await {
+                    Ok(true) => {
+                        if let Some(bytes) = self.the_local_verified(digest).await {
+                            return Ok(bytes);
+                        }
+                    }
+                    Ok(false) => return Err(BlobError::NotFound),
+                    Err(error) => return Err(error),
+                }
+            }
+            None => {}
+        }
+        self.the_fetch(digest).await
+    }
+
+    /// The local serve of a window, with the store's own range verdicts
+    /// over the index's size. `None` says the copy is not servable and
+    /// was evicted: the caller goes to the source. `Some(verdict)` is
+    /// the answer — the window, or the store's own `LengthMismatch`.
+    async fn the_local_range(
+        &self,
+        digest: &ContentDigest,
+        offset: u64,
+        length: u64,
+    ) -> Option<Result<Vec<u8>, BlobError>> {
+        let size = self.core.the_entry_size(&digest.value)?;
+        let available = size.saturating_sub(offset);
+        if offset > size || length > available {
+            // The range does not exist: the store's own verdict, taken
+            // from the local metadata, without touching the source.
+            return Some(Err(BlobError::LengthMismatch {
+                expected: length,
+                found: available,
+            }));
+        }
+        let mut file = match tokio::fs::File::open(self.the_entry_path(digest)).await {
+            Ok(file) => file,
+            Err(_) => {
+                self.core.the_evict(&digest.value);
+                return None;
+            }
+        };
+        {
+            use tokio::io::AsyncSeekExt;
+            if offset > 0 && file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
+                self.core.the_evict(&digest.value);
+                return None;
+            }
+        }
+        let mut bytes = vec![0u8; usize::try_from(length).unwrap_or(0)];
+        let mut read = 0usize;
+        {
+            use tokio::io::AsyncReadExt;
+            while read < bytes.len() {
+                match file.read(&mut bytes[read..]).await {
+                    Ok(granted) if granted > 0 => read += granted,
+                    // A short local read is a copy that no longer
+                    // matches its index: discard and ask the source.
+                    _ => {
+                        self.core.the_evict(&digest.value);
+                        return None;
+                    }
+                }
+            }
+        }
+        self.core.the_touch(&digest.value, false);
+        Some(Ok(bytes))
+    }
+
+    /// The local serve of a hit for the session routes: a native
+    /// session over the local file, hashing what it serves so a copy
+    /// that does not verify is evicted at the end of its stream.
+    async fn the_cached_session(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        match FileBlobReadSession::open(digest, self.the_entry_path(digest), request).await {
+            Ok(session) => {
+                self.core.the_touch(&digest.value, false);
+                Ok(Box::new(SelfHealingSession {
+                    inner: session,
+                    value: digest.value.clone(),
+                    hasher: Sha256::new(),
+                    core: Arc::clone(&self.core),
+                    finished: false,
+                }))
+            }
+            Err(error) => {
+                // The copy vanished or cannot be opened: cold. The
+                // caller falls through to the source.
+                self.core.the_evict(&digest.value);
+                Err(error)
+            }
+        }
+    }
+}
+
+/// The behavior of the decorated store. The write route, the reclaiming
+/// views and the sidecars belong to the source: the cache adds no
+/// writes and no deletion — the durable CAS keeps its collector, its
+/// conditional deletes and its ledger, and the collector never sees
+/// the cache.
+#[async_trait::async_trait]
+impl BlobStore for HotBlobCache {
+    async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+        self.inner.put(bytes).await
+    }
+
+    /// Reads the content of a digest: the hit is local, the miss is
+    /// the source's verified read.
+    async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        self.get_with(digest, ReadPolicy::Verify).await
+    }
+
+    /// Whether the content is there. A fresh entry answers from the
+    /// local metadata; past the lease the source is asked, and its
+    /// `false` evicts. The cache never claims a presence the source
+    /// would deny once the lease gives it a chance to answer.
+    async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+        match self.core.the_entry_is_fresh(&digest.value) {
+            Some(true) => Ok(true),
+            Some(false) => self.the_revalidate(digest).await,
+            None => self.inner.exists(digest).await,
+        }
+    }
+
+    async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.begin().await
+    }
+
+    async fn begin_declared(
+        &self,
+        expected: &ContentDigest,
+    ) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.begin_declared(expected).await
+    }
+
+    async fn resume(
+        &self,
+        handle: &str,
+        written: u64,
+    ) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.resume(handle, written).await
+    }
+
+    /// Reads the content under an explicit policy.
+    ///
+    /// `Verify` is the cache's own route: hits are served from the
+    /// local reserve after the lease and the local verdict, misses are
+    /// the source's verified read, and what passed is admitted.
+    /// `Trust` checks nothing, so it caches nothing: it is a
+    /// pass-through, and it never admits.
+    async fn get_with(
+        &self,
+        digest: &ContentDigest,
+        policy: ReadPolicy,
+    ) -> Result<Vec<u8>, BlobError> {
+        match policy {
+            ReadPolicy::Trust => self.inner.get_with(digest, policy).await,
+            ReadPolicy::Verify => self.the_verified_read(digest).await,
+        }
+    }
+
+    /// The length of the content: local metadata for a fresh entry,
+    /// the source's metadata past the lease or on a miss.
+    async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+        match self.core.the_entry_is_fresh(&digest.value) {
+            Some(true) => match self.core.the_entry_size(&digest.value) {
+                Some(size) => {
+                    self.core.the_touch(&digest.value, false);
+                    Ok(size)
+                }
+                None => self.inner.length(digest).await,
+            },
+            Some(false) => match self.the_revalidate(digest).await {
+                Ok(true) => match self.core.the_entry_size(&digest.value) {
+                    Some(size) => Ok(size),
+                    None => self.inner.length(digest).await,
+                },
+                Ok(false) => self.inner.length(digest).await,
+                Err(error) => Err(error),
+            },
+            None => self.inner.length(digest).await,
+        }
+    }
+
+    /// How long ago the entry was last served or admitted, locally.
+    /// A miss asks the source, as the contract says.
+    async fn age(&self, digest: &ContentDigest) -> Result<Option<Duration>, BlobError> {
+        let local = {
+            let state = self
+                .core
+                .state
+                .lock()
+                .expect("the cache index is not poisoned");
+            state
+                .entries
+                .get(&digest.value)
+                .map(|meta| meta.last_access)
+        };
+        match local {
+            Some(last_access) => Ok(Some(last_access.elapsed())),
+            None => self.inner.age(digest).await,
+        }
+    }
+
+    /// Reads a range: a fresh entry serves the window from the local
+    /// file with the store's own range verdicts (a range cannot be
+    /// digest-checked on its own — the same contract as the file
+    /// store's — and the strict reader above verifies the whole content
+    /// before any range reaches a client). Past the lease or on a miss
+    /// it is the source's range, and a range never admits anything.
+    async fn read_range(
+        &self,
+        digest: &ContentDigest,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, BlobError> {
+        match self.core.the_entry_is_fresh(&digest.value) {
+            Some(true) => match self.the_local_range(digest, offset, length).await {
+                Some(served) => served,
+                // The copy is gone or short: cold.
+                None => self.inner.read_range(digest, offset, length).await,
+            },
+            Some(false) => match self.the_revalidate(digest).await {
+                Ok(true) => match self.the_local_range(digest, offset, length).await {
+                    Some(served) => served,
+                    None => self.inner.read_range(digest, offset, length).await,
+                },
+                Ok(false) => self.inner.read_range(digest, offset, length).await,
+                Err(error) => Err(error),
+            },
+            None => self.inner.read_range(digest, offset, length).await,
+        }
+    }
+
+    /// Opens a native read session (HSP-401).
+    ///
+    /// A hit is served by a session over the local file — one that
+    /// hashes what it serves and evicts a copy that does not verify. A
+    /// miss of the WHOLE content is a pull-through: the source streams
+    /// once, the stream is hashed while it flies, and only a stream
+    /// that verifies is published. A range miss is a pass-through: a
+    /// range is never admitted.
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        match self.core.the_entry_is_fresh(&digest.value) {
+            Some(true) => {}
+            Some(false) => {
+                match self.the_revalidate(digest).await {
+                    Ok(true) => {}
+                    // The content is not there any more: the same
+                    // verdict a fresh miss would get, without opening
+                    // a body.
+                    Ok(false) => return Err(BlobError::NotFound),
+                    Err(error) => return Err(error),
+                }
+            }
+            None => {}
+        }
+        if self.core.the_entry_is_fresh(&digest.value).is_some() {
+            match self.the_cached_session(digest, request).await {
+                Ok(session) => return Ok(session),
+                Err(_) => {
+                    // The copy vanished between the index and the
+                    // open: fall through, exactly as a miss would.
+                }
+            }
+        }
+        let inner = self.inner.open_read(digest, request).await?;
+        let whole = request.range.is_none();
+        if whole && Self::the_digest_is_admissible(digest) {
+            let temp_path =
+                the_tmp_dir(&self.core.config.root).join(format!("{}.part", the_temp_id()));
+            match tokio::fs::File::create(&temp_path).await {
+                Ok(file) => Ok(Box::new(PullThroughSession {
+                    inner,
+                    value: digest.value.clone(),
+                    hasher: Sha256::new(),
+                    temp_path,
+                    temp_file: Some(file),
+                    core: Arc::clone(&self.core),
+                    finished: false,
+                })),
+                // No staging place: the source is served as it is.
+                Err(_) => Ok(inner),
+            }
+        } else {
+            Ok(inner)
+        }
+    }
+
+    /// Checks that the content is still the one its digest says.
+    ///
+    /// An entry whose local copy verifies is `Ok`; a copy that does not
+    /// verify is evicted and the DURABLE verdict is reported — the
+    /// scrub must learn the truth of the authority, not of the cache.
+    async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+        match self.core.the_entry_is_fresh(&digest.value) {
+            Some(true) => {}
+            Some(false) => match self.the_revalidate(digest).await {
+                Ok(true) => {}
+                Ok(false) => return Err(BlobError::NotFound),
+                Err(error) => return Err(error),
+            },
+            None => return self.inner.verify(digest).await,
+        }
+        match tokio::fs::read(self.the_entry_path(digest)).await {
+            Ok(bytes) if ContentDigest::of_bytes(&bytes) == *digest => {
+                self.core.the_touch(&digest.value, false);
+                Ok(())
+            }
+            _ => {
+                self.core.the_evict(&digest.value);
+                self.inner.verify(digest).await
+            }
+        }
+    }
+
+    fn reclaimer(&self) -> Option<&dyn BlobReclaim> {
+        self.inner.reclaimer()
+    }
+
+    fn conditional(&self) -> Option<&dyn ConditionalBlob> {
+        self.inner.conditional()
+    }
+
+    fn the_write_hash_ledger(&self) -> Option<&WriteHashLedger> {
+        self.inner.the_write_hash_ledger()
+    }
+
+    async fn put_sidecar(&self, name: &str, bytes: &[u8]) -> Result<(), BlobError> {
+        self.inner.put_sidecar(name, bytes).await
+    }
+
+    async fn get_sidecar(&self, name: &str) -> Result<Option<Vec<u8>>, BlobError> {
+        self.inner.get_sidecar(name).await
+    }
+
+    async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
+        self.inner.remove_sidecar(name).await
+    }
+}
