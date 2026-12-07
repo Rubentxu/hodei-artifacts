@@ -379,6 +379,9 @@ impl BlobStore for Wrapper {
             Ok(inner)
         }
     }
+    fn opens_read_sessions(&self) -> bool {
+        true
+    }
     fn reclaimer(&self) -> Option<&dyn BlobReclaim> {
         self.inner.reclaimer()
     }
