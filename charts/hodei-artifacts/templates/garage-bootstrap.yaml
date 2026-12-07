@@ -52,10 +52,12 @@ data:
     done
 
     # The admin API emits PRETTY-PRINTED JSON (serde_json to_string_pretty):
-    # "isUp": true, one field per line. Parsing is line-based and
-    # whitespace-tolerant; compact one-line JSON (the test double) parses
-    # the same way because every check is anchored on the field name, not
-    # on the spacing.
+    # "isUp": true, one field per line. The parser walks the nodes array
+    # line by line and recognizes only that shape; any payload it does not
+    # recognize (a compact one-line document, renamed fields, a foreign
+    # server) yields no records at all, so the reconciler fails closed: it
+    # keeps waiting, names the unreadable payload at the deadline, and never
+    # stages or applies anything it did not understand.
     nodes_of() { # status json -> one "id|isUp|hostname|role" record per node
       printf '%s\n' "$1" | awk '
         /^[[:space:]]*"nodes"[[:space:]]*:[[:space:]]*\[/ { in_nodes = 1; next }
@@ -78,6 +80,7 @@ data:
       '
     }
     i=0
+    recognized=""
     while :; do
       # A transport failure (the API still not listening) is a wait
       # iteration, never an abort: curl then reports code 000.
@@ -85,11 +88,18 @@ data:
       if [ "$(code)" = 200 ]; then
         records=$(nodes_of "$status")
         up=$(printf '%s\n' "$records" | grep -c '|up|' || true)
+        recognized=$([ -n "$records" ] && echo yes || echo no)
         [ "${up:-0}" -ge "$EXPECTED_MEMBERS" ] && break
+      else
+        up=0
       fi
       i=$((i + 2))
       [ "$i" -le "$MEMBER_WAIT_SECS" ] || {
-        echo "only ${up:-0} of $EXPECTED_MEMBERS expected members connected after ${MEMBER_WAIT_SECS}s: refusing to declare a layout over a partial cluster" >&2
+        if [ "$recognized" = no ]; then
+          echo "the status payload was not recognized as a cluster status after ${MEMBER_WAIT_SECS}s: refusing to declare a layout over an unreadable cluster" >&2
+        else
+          echo "only ${up:-0} of $EXPECTED_MEMBERS expected members connected after ${MEMBER_WAIT_SECS}s: refusing to declare a layout over a partial cluster" >&2
+        fi
         exit 1
       }
       sleep 2
