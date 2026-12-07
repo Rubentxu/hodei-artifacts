@@ -355,3 +355,118 @@ fn the_declared_spool_ceiling_is_validated_by_what_permits_can_express() {
         .validate(config.server.max_body_size)
         .expect("the explicit declared unlimited is a legitimate choice");
 }
+
+/// A traversal form of the declared spool path is judged by where it
+/// RESOLVES, not by how it is spelled. A `..` that lands inside the
+/// durable CAS is refused even when the final component does not exist
+/// yet — the shape a bare-metal deployment declares before its volume is
+/// created, where canonicalization cannot run, so the guard resolves the
+/// components lexically. A sibling traversal that lands OUTSIDE the CAS
+/// keeps passing, so the guard closes exactly the coupling it exists to
+/// refuse and nothing more.
+#[test]
+fn a_spool_traversal_is_judged_by_where_it_resolves_not_how_it_is_spelled() {
+    let root = tempfile::tempdir().expect("the test root is created");
+    let cas = root.path().join("data/hodei.cas");
+    std::fs::create_dir_all(&cas).expect("the CAS directory exists");
+
+    // The escape: the final component does not exist yet, so the place
+    // cannot be canonicalized; the traversal form must still be refused,
+    // and the boot must not proceed past the preflight either.
+    let mut config = AppConfig::default();
+    config.content.cas_path = cas.display().to_string();
+    config.content.verified_spool_path = root
+        .path()
+        .join("data/../data/hodei.cas/spool")
+        .display()
+        .to_string();
+    let error = config
+        .content
+        .validate()
+        .expect_err("a traversal that lands inside the CAS is refused before the boot");
+    assert!(
+        error.to_string().contains("verified_spool_path"),
+        "the refusal names the spool path: {error}"
+    );
+    config
+        .content
+        .preflight_verified_spool()
+        .expect_err("the boot never proceeds past the preflight on the same coupling");
+    assert_eq!(
+        cas.read_dir().expect("the CAS is readable").count(),
+        0,
+        "the place the preflight made inside the CAS is removed best effort"
+    );
+
+    // The sibling: the same traversal shape that lands OUTSIDE the CAS
+    // keeps passing, and the preflight creates exactly the resolved
+    // sibling, never anything inside the CAS.
+    let mut config = AppConfig::default();
+    config.content.cas_path = cas.display().to_string();
+    config.content.verified_spool_path = root
+        .path()
+        .join("data/../data/hodei.verified-spool")
+        .display()
+        .to_string();
+    config
+        .content
+        .validate()
+        .expect("a traversal that lands outside the CAS is the declared shape");
+    config
+        .content
+        .preflight_verified_spool()
+        .expect("the sibling spool is created outside the CAS");
+    let sibling = root.path().join("data/hodei.verified-spool");
+    assert!(
+        sibling.is_dir(),
+        "the spool is created at the resolved sibling path"
+    );
+    assert_eq!(
+        cas.read_dir().expect("the CAS is readable").count(),
+        0,
+        "the CAS stays empty: nothing was ever created inside it"
+    );
+}
+
+/// The containment verdict of the preflight is taken against the
+/// filesystem's OWN truth, once the directory exists: a declared path
+/// whose existing ancestor is an alias (a symlink) into the durable CAS
+/// looks decoupled to any spelling-level comparison, and is refused after
+/// the creation with both canonical paths named — and the place it just
+/// made inside the CAS is removed best effort (only while empty).
+#[test]
+fn the_preflight_judges_the_containment_on_the_filesystems_own_truth() {
+    let root = tempfile::tempdir().expect("the test root is created");
+    let cas = root.path().join("data/hodei.cas");
+    std::fs::create_dir_all(&cas).expect("the CAS directory exists");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&cas, root.path().join("data/alias"))
+        .expect("the alias into the CAS");
+    #[cfg(not(unix))]
+    panic!("the alias test needs a filesystem with symlinks");
+    let mut config = AppConfig::default();
+    config.content.cas_path = cas.display().to_string();
+    config.content.verified_spool_path = root.path().join("data/alias/spool").display().to_string();
+    // Before the spool exists the declaration looks decoupled: no
+    // spelling of the declared path mentions the CAS.
+    config
+        .content
+        .validate()
+        .expect("the declared form is decoupled by spelling before the place exists");
+    // The truth comes with the creation: the alias resolves into the CAS
+    // and the preflight refuses it.
+    let error = config
+        .content
+        .preflight_verified_spool()
+        .expect_err("the spool must never land inside the CAS through an alias");
+    let said = error.to_string();
+    assert!(
+        said.contains("Verified spool directory") && said.contains("resolves inside"),
+        "the refusal names the resolved place and the CAS: {said}"
+    );
+    assert_eq!(
+        cas.read_dir().expect("the CAS is readable").count(),
+        0,
+        "the place the preflight made inside the CAS is removed best effort"
+    );
+}

@@ -821,11 +821,24 @@ impl ContentConfig {
             ));
         }
         {
+            // A final component that does not exist yet (the normal shape
+            // of a bare-metal deployment: the volume is created later)
+            // cannot be canonicalized, so the raw form is resolved
+            // LEXICALLY instead: `..` and `.` are resolved before the
+            // comparison, because `Path::starts_with` compares components
+            // verbatim, and a traversal spelling would otherwise slip
+            // past the guard only for the OS to resolve it later and land
+            // the spool inside the CAS.
             let spool_root = std::path::PathBuf::from(self.verified_spool_path.trim());
-            let spool_root =
-                std::fs::canonicalize(&spool_root).unwrap_or_else(|_| spool_root.clone());
+            let spool_root = match std::fs::canonicalize(&spool_root) {
+                Ok(path) => path,
+                Err(_) => the_lexically_resolved(&spool_root),
+            };
             let cas_root = std::path::PathBuf::from(&self.cas_path);
-            let cas_root = std::fs::canonicalize(&cas_root).unwrap_or_else(|_| cas_root.clone());
+            let cas_root = match std::fs::canonicalize(&cas_root) {
+                Ok(path) => path,
+                Err(_) => the_lexically_resolved(&cas_root),
+            };
             if spool_root == cas_root
                 || spool_root.starts_with(&cas_root)
                 || cas_root.starts_with(&spool_root)
@@ -1025,6 +1038,17 @@ impl ContentConfig {
     /// product's own leftovers after a crash and are removed; ANYTHING
     /// else in that directory is not ours and is never touched.
     ///
+    /// The containment against the durable CAS is judged twice: the
+    /// configuration validation refuses the declared forms that resolve
+    /// inside it, and here — once the directory EXISTS — the verdict is
+    /// re-taken against the filesystem's own truth, because
+    /// canonicalization can only see traversals and aliases once the
+    /// place is on disk. A spool that landed inside the CAS (or that
+    /// swallowed it) is refused with both canonical paths named, and the
+    /// place this preflight just made is removed best effort:
+    /// `remove_dir` succeeds only while the place is empty, so it can
+    /// never delete content.
+    ///
     /// A spool place that cannot be written stops the boot: every
     /// download above 1 MiB stages there, so an unwritable spool is a
     /// serving surface that only looks healthy.
@@ -1040,6 +1064,29 @@ impl ContentConfig {
                  stages there, and there is no fallback to the CAS or to the rootfs.",
                 path.display()
             )));
+        }
+        {
+            let spool_root =
+                std::fs::canonicalize(&path).unwrap_or_else(|_| the_lexically_resolved(&path));
+            let cas_root = std::path::PathBuf::from(&self.cas_path);
+            let cas_root = match std::fs::canonicalize(&cas_root) {
+                Ok(path) => path,
+                Err(_) => the_lexically_resolved(&cas_root),
+            };
+            if spool_root == cas_root
+                || spool_root.starts_with(&cas_root)
+                || cas_root.starts_with(&spool_root)
+            {
+                let _ = std::fs::remove_dir(&path);
+                return Err(ConfigError::Message(format!(
+                    "Verified spool directory '{}' resolves inside the content directory '{}': \
+                     the spool is ephemeral scratch with its own disk budget and must live on \
+                     a separate writable volume. Set HODEI_CONTENT__VERIFIED_SPOOL_PATH to a \
+                     directory the CAS can never reach",
+                    spool_root.display(),
+                    cas_root.display()
+                )));
+            }
         }
         let probe = path.join(".hodei_verified_spool_probe");
         if let Err(error) = std::fs::write(&probe, b"probe") {
@@ -1086,6 +1133,33 @@ fn is_a_verified_spool_leftover(name: &str) -> bool {
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
     };
     is_decimal(pid) && is_hex(nanos) && is_hex(counter)
+}
+
+/// Resolves the `.` and `..` components of a path LEXICALLY, without
+/// asking the filesystem: `a/b/../c` becomes `a/c`. It is the honest form
+/// of a path whose final components do not exist yet (canonicalization
+/// needs them on disk): a containment comparison on the raw form would
+/// compare the traversal verbatim — `Path::starts_with` never resolves
+/// `..` — and `a/cas/../cas/spool` would slip past a `starts_with`
+/// against `a/cas`, only for the OS to resolve the traversal later and
+/// land the spool inside the CAS. A `..` climbing past the root of a
+/// relative path is kept as it stands: it cannot be resolved without the
+/// filesystem's truth, and the preflight re-judges the containment
+/// against that truth once the directory exists.
+fn the_lexically_resolved(path: &std::path::Path) -> std::path::PathBuf {
+    let mut resolved = std::path::PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if !resolved.pop() {
+                    resolved.push(component.as_os_str());
+                }
+            }
+            other => resolved.push(other.as_os_str()),
+        }
+    }
+    resolved
 }
 
 /// Removes the verified spool files a previous life of this replica left
