@@ -490,6 +490,25 @@ pub async fn assemble_graph_profile(
     // dispatcher in production (same state as the embedded profile).
     let _ = &outbox;
 
+    // The verified spool (HSP-422/LSR-01): the private, EPHEMERAL place
+    // the strict read above 1 MiB stages in, declared by the deployment
+    // and decoupled from the durable CAS — never derived from it, never
+    // falling back to it. The preflight is loud on purpose: an unwritable
+    // spool place is every download above 1 MiB failing after a boot that
+    // looked healthy, so the boot refuses instead, and whatever the last
+    // life of this replica left in the spool is reclaimed (own files
+    // only, anything else is never touched).
+    let reclaimed_leftovers = config
+        .content
+        .preflight_verified_spool()
+        .map_err(|error| BootstrapError::Initialization(error.to_string()))?;
+    tracing::info!(
+        spool = %config.content.the_verified_spool_dir().display(),
+        reclaimed_leftovers,
+        "verified spool ready: a private writable place with its own declared ceiling, \
+         decoupled from the durable CAS"
+    );
+
     let state = state
         .with_catalog(reader, writer)
         .with_catalog_search(searcher)
@@ -501,9 +520,7 @@ pub async fn assemble_graph_profile(
         .with_trust_plane(plane)
         .with_policy_studio(lifecycle, config.trust.policy_id.clone())
         .with_content_store(served.clone())
-        .with_verified_spool_dir(
-            std::path::PathBuf::from(&config.content.cas_path).join("verified-spool"),
-        )
+        .with_verified_spool_dir(config.content.the_verified_spool_dir())
         .with_uploads(Arc::new(uploads));
     // GC and scrub open or warn, as in the embedded profile: a
     // deletion surface that cannot check what is alive is a

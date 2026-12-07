@@ -287,6 +287,35 @@ pub struct ContentConfig {
     /// Default: absent.
     #[serde(default)]
     pub migration_destination: Option<MigrationDestination>,
+    // HSP-422 (LSR-01): the verified spool, appended after the migration
+    // destination section: nothing above is reordered.
+    /// Where the verified read stages content above 1 MiB (HSP-422,
+    /// LSR-01): the private spool the strict reader writes to while it
+    /// verifies, and serves from once the digest matches.
+    ///
+    /// The spool is EPHEMERAL scratch: it is never a second content
+    /// authority, the garbage collector and the scrub never look at it,
+    /// and its disk budget is declared separately
+    /// (`upload_budget.max_spool_bytes`, finite by default). The path is
+    /// DECOUPLED from the durable CAS on purpose — deriving it under
+    /// `cas_path` used to couple a write-anywhere surface to the one
+    /// durable authority, and under the S3 backends it named a directory
+    /// no volume ever mounted. A declared path that is the CAS (or lives
+    /// inside it, or contains it) is refused at boot.
+    ///
+    /// The deployment must give this directory real, writable disk (a
+    /// Kubernetes `emptyDir` with a size limit, a tmpfs mount); the boot
+    /// refuses to start when the place cannot be written, because every
+    /// download above 1 MiB would.
+    ///
+    /// Default: `./data/hodei.verified-spool` (a sibling of the default
+    /// CAS, never inside it).
+    #[serde(default = "the_default_verified_spool_path")]
+    pub verified_spool_path: String,
+}
+
+fn the_default_verified_spool_path() -> String {
+    "./data/hodei.verified-spool".to_string()
 }
 
 /// The local hot cache of verified content (HSP-416, LST-13).
@@ -779,6 +808,36 @@ impl ContentConfig {
                 }
             }
         }
+        // The verified spool (HSP-422/LSR-01): an explicit path must name
+        // a directory, and it must stay DECOUPLED from the durable CAS.
+        // The default resolution is a sibling of the CAS, never inside it;
+        // a declaration that would couple the scratch disk to the one
+        // durable authority (or swallow the CAS into the scratch disk) is
+        // refused at boot, because the spool's budget is its own and the
+        // CAS is the single content authority.
+        if self.verified_spool_path.trim().is_empty() {
+            return Err(ConfigError::Message(
+                "Invalid content configuration: verified_spool_path is set but empty. Set HODEI_CONTENT__VERIFIED_SPOOL_PATH to an absolute directory with its own writable disk (for example an emptyDir mount), or omit it for the decoupled default".to_string(),
+            ));
+        }
+        {
+            let spool_root = std::path::PathBuf::from(self.verified_spool_path.trim());
+            let spool_root =
+                std::fs::canonicalize(&spool_root).unwrap_or_else(|_| spool_root.clone());
+            let cas_root = std::path::PathBuf::from(&self.cas_path);
+            let cas_root =
+                std::fs::canonicalize(&cas_root).unwrap_or_else(|_| cas_root.clone());
+            if spool_root == cas_root
+                || spool_root.starts_with(&cas_root)
+                || cas_root.starts_with(&spool_root)
+            {
+                return Err(ConfigError::Message(format!(
+                    "Invalid content configuration: verified_spool_path '{}' must be a different directory from cas_path '{}' (neither may contain the other): the spool is ephemeral scratch with its own disk budget, never the durable authority and never inside it. Set HODEI_CONTENT__VERIFIED_SPOOL_PATH to a separate writable volume",
+                    spool_root.display(),
+                    cas_root.display()
+                )));
+            }
+        }
         // The second destination by reference (HSP-418): the same rules as the
         // path form, plus the S3 checks, plus the one rule the reference adds:
         // a deployment declares ONE migration destination, and an ambiguous
@@ -949,6 +1008,118 @@ impl ContentConfig {
             ))),
         }
     }
+
+    /// The directory the verified read (HSP-405) stages content above
+    /// 1 MiB in: the declared spool path, DECOUPLED from the durable CAS
+    /// (HSP-422/LSR-01). This is the one resolution seam: the profile
+    /// wiring, the boot preflight and any diagnostic read the spool place
+    /// through it, and none of them ever derives it from `cas_path`.
+    pub fn the_verified_spool_dir(&self) -> std::path::PathBuf {
+        std::path::PathBuf::from(&self.verified_spool_path)
+    }
+
+    /// Preflight of the verified spool (HSP-422/LSR-01, AC#2): the place
+    /// must exist and be writable, and whatever the LAST life of this
+    /// replica left behind is reclaimed — the spool files the strict
+    /// reader names (`verified-<pid>-<nanos>-<counter>.spool`, the same
+    /// discipline `hodei_hub::verified_read` creates them with) are this
+    /// product's own leftovers after a crash and are removed; ANYTHING
+    /// else in that directory is not ours and is never touched.
+    ///
+    /// A spool place that cannot be written stops the boot: every
+    /// download above 1 MiB stages there, so an unwritable spool is a
+    /// serving surface that only looks healthy.
+    ///
+    /// Returns the number of own leftovers reclaimed.
+    pub fn preflight_verified_spool(&self) -> Result<usize, ConfigError> {
+        let path = self.the_verified_spool_dir();
+        if let Err(error) = std::fs::create_dir_all(&path) {
+            return Err(ConfigError::Message(format!(
+                "Verified spool directory '{}' cannot be created: {error}. \
+                 Give the deployment a writable volume at HODEI_CONTENT__VERIFIED_SPOOL_PATH \
+                 (for example an emptyDir with a size limit); the verified read above 1 MiB \
+                 stages there, and there is no fallback to the CAS or to the rootfs.",
+                path.display()
+            )));
+        }
+        let probe = path.join(".hodei_verified_spool_probe");
+        if let Err(error) = std::fs::write(&probe, b"probe") {
+            return Err(ConfigError::Message(format!(
+                "Verified spool directory '{}' is not writable: {error}. \
+                 Fix the volume mounted at HODEI_CONTENT__VERIFIED_SPOOL_PATH (ownership, \
+                 permissions, free space); the verified read above 1 MiB stages there, \
+                 and there is no fallback to the CAS or to the rootfs.",
+                path.display()
+            )));
+        }
+        let _ = std::fs::remove_file(probe);
+        sweep_verified_spool_leftovers(&path).map_err(|error| {
+            ConfigError::Message(format!(
+                "Verified spool directory '{}' cannot be read to reclaim its leftovers: {error}. \
+                 Fix the volume mounted at HODEI_CONTENT__VERIFIED_SPOOL_PATH.",
+                path.display()
+            ))
+        })
+    }
+}
+
+/// Whether a file name is one of THIS product's verified spool leftovers:
+/// the exact shape `hodei_hub::verified_read` names its files with
+/// (`verified-<pid>-<nanos:x>-<counter:x>.spool`). Anything else — a
+/// differently shaped name, another product's files, an operator's
+/// notes — is foreign and must never be removed by the boot.
+fn is_a_verified_spool_leftover(name: &str) -> bool {
+    let Some(body) = name
+        .strip_prefix("verified-")
+        .and_then(|rest| rest.strip_suffix(".spool"))
+    else {
+        return false;
+    };
+    let parts: Vec<&str> = body.split('-').collect();
+    let [pid, nanos, counter] = parts.as_slice() else {
+        return false;
+    };
+    let is_decimal = |value: &str| !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+    let is_hex = |value: &str| {
+        !value.is_empty()
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    };
+    is_decimal(pid) && is_hex(nanos) && is_hex(counter)
+}
+
+/// Removes the verified spool files a previous life of this replica left
+/// behind (crash, power loss), and nothing else. The count of reclaimed
+/// files is returned; a leftover that cannot be removed is reported and
+/// skipped — the boot never dies for a dead file it already refuses to
+/// serve from.
+fn sweep_verified_spool_leftovers(dir: &std::path::Path) -> std::io::Result<usize> {
+    let mut reclaimed = 0usize;
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if !is_a_verified_spool_leftover(name) {
+            continue;
+        }
+        match std::fs::remove_file(entry.path()) {
+            Ok(()) => reclaimed += 1,
+            Err(error) => {
+                tracing::warn!(
+                    path = %entry.path().display(),
+                    %error,
+                    "a verified spool leftover could not be reclaimed; it is never served from"
+                );
+            }
+        }
+    }
+    Ok(reclaimed)
 }
 
 impl Default for ContentConfig {
@@ -966,6 +1137,7 @@ impl Default for ContentConfig {
             migration_max_request_bytes: the_default_migration_max_request_bytes(),
             hot_cache: ContentHotCacheConfig::default(),
             migration_destination: None,
+            verified_spool_path: the_default_verified_spool_path(),
         }
     }
 }
@@ -1648,12 +1820,15 @@ pub struct UploadBudgetConfig {
     /// Default: 0 (the declared unlimited).
     #[serde(default)]
     pub max_concurrent_per_account: Option<usize>,
-    /// Staging disk ceiling, in bytes (HSP-403 AC#2): the spool gate is
-    /// its own budget, not the RAM pool. `0` is the DECLARED unlimited,
-    /// and it is valid: the local staging of the file store stays outside
-    /// the limit and the margin is declared.
+    /// Staging disk ceiling, in bytes (HSP-403 AC#2; HSP-422/LSR-01): the
+    /// spool gate is its own budget, not the RAM pool. It is FINITE by
+    /// default — an undeclared disk budget was an unlimited one, which is
+    /// exactly the flagged P0 — and an explicit `0` remains the DECLARED
+    /// unlimited for the deployment that measured its margin and wants
+    /// it. Must be at most `u32::MAX` spool permits (1 MiB each), so any
+    /// single admission inside the ceiling converts to permits.
     ///
-    /// Default: 0 (the declared unlimited).
+    /// Default: 2147483648 (2 GiB).
     #[serde(default)]
     pub max_spool_bytes: Option<usize>,
     /// How many replicas the deployment runs. The deployment's ceiling is
@@ -1726,7 +1901,10 @@ impl UploadBudgetConfig {
     /// refused; a class cap at or above the pool (the class would draw
     /// the whole pool) or past the semaphore's permit range is refused; a DECLARED profile whose minimum memory the pool
     /// does not meet is refused with its name. `0` per account and `0`
-    /// spool are the declared unlimited, and they are valid.
+    /// spool are the declared unlimited, and they are valid; an absent
+    /// spool ceiling resolves FINITE (HSP-422/LSR-01), and a declared one
+    /// must stay inside the range any single admission can convert to
+    /// permits.
     pub fn validate(&self, server_max_body_size: usize) -> Result<(), ConfigError> {
         if self.max_metadata_bytes == 0 {
             return Err(ConfigError::Message(
@@ -1833,6 +2011,21 @@ impl UploadBudgetConfig {
                 }
             }
         }
+        // The spool ceiling (HSP-422/LSR-01): explicit `0` is the declared
+        // unlimited; a declared ceiling must stay inside the range any
+        // single admission can convert to the semaphore's 1 MiB permits,
+        // so no size the ceiling holds is ever refused by the conversion.
+        if let Some(ceiling) = self.max_spool_bytes {
+            const THE_SPOOL_PERMIT_RANGE: usize =
+                u32::MAX as usize * crate::upload_budget::THE_SPOOL_PERMIT_BYTES;
+            if ceiling > THE_SPOOL_PERMIT_RANGE {
+                return Err(ConfigError::Message(format!(
+                    "Invalid upload_budget configuration: max_spool_bytes ({ceiling}) must be at most {THE_SPOOL_PERMIT_RANGE} ({} spool permits of {} bytes): above it a single admission could not convert to permits, and a size the ceiling holds would be refused by arithmetic. Set HODEI_UPLOAD_BUDGET__MAX_SPOOL_BYTES inside that range, or 0 to declare it unlimited",
+                    u32::MAX,
+                    crate::upload_budget::THE_SPOOL_PERMIT_BYTES
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -1852,9 +2045,11 @@ impl UploadBudgetConfig {
     }
 
     /// Resolves the joint per-replica limits (HSP-403): the profile's
-    /// coherent bundle over the pool, the explicit overrides winning, and
-    /// the declared unlimited (`0`) for per-account and spool when the
-    /// deployment says nothing.
+    /// coherent bundle over the pool, the explicit overrides winning, the
+    /// declared unlimited (`0`) for per-account, and the FINITE default
+    /// spool ceiling ([`crate::upload_budget::DEFAULT_MAX_SPOOL_BYTES`])
+    /// when the deployment says nothing (HSP-422/LSR-01): an undeclared
+    /// disk budget is never an unlimited one.
     pub fn the_joint_limits(&self) -> Result<crate::upload_budget::DataPlaneLimits, ConfigError> {
         let profile = self.the_profile()?;
         let pool = self.the_pool();
@@ -1868,7 +2063,9 @@ impl UploadBudgetConfig {
             max_maintenance_transfers: self.max_maintenance_transfers.unwrap_or(transfers),
             max_maintenance_bytes: self.max_maintenance_bytes.unwrap_or(maintenance),
             max_concurrent_per_account: self.max_concurrent_per_account.unwrap_or(0),
-            max_spool_bytes: self.max_spool_bytes.unwrap_or(0),
+            max_spool_bytes: self
+                .max_spool_bytes
+                .unwrap_or(crate::upload_budget::DEFAULT_MAX_SPOOL_BYTES),
             replicas: self.deployment_replicas,
             per_replica_bytes: pool,
         };

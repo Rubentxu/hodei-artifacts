@@ -113,12 +113,18 @@ async fn a_2mib_verified_download_serves_under_a_readonly_rootfs() {
         .expect("the rootfs directories are laid out");
     std::fs::write(&cas_place, b"a read-only rootfs cannot create a directory here")
         .expect("the read-only simulation is planted");
-    // The spool, resolved exactly the way `src/profile.rs` resolves it for
-    // the graph profile today: under the CAS path. The fix commit rewires
-    // this one line to the declared, decoupled spool path of the
-    // configuration (the chart's emptyDir); until then the oracle keeps
-    // failing on the CAS place, which is the defect under audit.
-    let spool_dir: PathBuf = cas_place.join("verified-spool");
+    // The spool, read through the ONE resolution seam the product uses
+    // (`the_verified_spool_dir`): a declared, decoupled path anchored on
+    // the test root exactly the way the chart anchors it on the
+    // deployment's own emptyDir. The CAS place stays the read-only
+    // rootfs simulation, and the spool never derives from it.
+    let mut config = AppConfig::default();
+    config.content.verified_spool_path = root
+        .path()
+        .join("mnt/hodei/verified-spool")
+        .display()
+        .to_string();
+    let spool_dir: PathBuf = config.content.the_verified_spool_dir();
 
     let store = Arc::new(FileBlobStore::new(authority.path()).expect("the CAS opens"));
     let digest = store
@@ -192,4 +198,155 @@ async fn a_spool_need_within_the_ceiling_is_never_refused_by_permit_conversion()
         .await
         .expect("the released reservation is reusable");
     drop(again);
+}
+
+/// AC#2 — the boot preflight refuses a spool place it cannot bring into
+/// existence or write: every download above 1 MiB would stage there, so
+/// the boot fails closed naming the path and the corrective action,
+/// instead of looking healthy and failing per request.
+#[test]
+fn the_boot_preflight_refuses_an_unwritable_spool_place() {
+    let root = tempfile::tempdir().expect("the test root is created");
+    let mut config = AppConfig::default();
+    // The same deterministic read-only rootfs: the place is a FILE.
+    let place = root.path().join("var/hodei/verified-spool");
+    std::fs::create_dir_all(place.parent().expect("the place has a parent"))
+        .expect("the rootfs directories are laid out");
+    std::fs::write(&place, b"a read-only rootfs cannot create a directory here")
+        .expect("the read-only simulation is planted");
+    config.content.verified_spool_path = place.display().to_string();
+    let error = config
+        .content
+        .preflight_verified_spool()
+        .expect_err("a spool place that cannot be created stops the boot");
+    let said = error.to_string();
+    assert!(
+        said.contains(&place.display().to_string()) && said.contains("HODEI_CONTENT__VERIFIED_SPOOL_PATH"),
+        "the refusal names the path and the corrective action: {said}"
+    );
+}
+
+/// AC#2 — the boot reclaims the previous life's OWN spool leftovers (the
+/// exact `verified-<pid>-<nanos>-<counter>.spool` shape the strict reader
+/// names its files with) and never touches anything else: a differently
+/// shaped name, a foreign file, or a directory that happens to look like
+/// a leftover all survive the sweep untouched.
+#[test]
+fn the_boot_reclaims_own_spool_leftovers_and_never_foreign_files() {
+    let root = tempfile::tempdir().expect("the test root is created");
+    let mut config = AppConfig::default();
+    let spool = root.path().join("mnt/hodei/verified-spool");
+    config.content.verified_spool_path = spool.display().to_string();
+    std::fs::create_dir_all(&spool).expect("the spool place is created");
+    // The previous life's own leftover: the exact shape the reader names.
+    let own = spool.join("verified-4242-18e2f-1a.spool");
+    std::fs::write(&own, b"verified bytes of a dead read").expect("the leftover is planted");
+    // Foreign material: a differently shaped name, an operator's file,
+    // and a directory wearing a leftover's name.
+    let foreign_note = spool.join("verified-notes.spool");
+    std::fs::write(&foreign_note, b"the operator's notes").expect("the note is planted");
+    let foreign_file = spool.join("operator.txt");
+    std::fs::write(&foreign_file, b"not ours").expect("the file is planted");
+    let foreign_dir = spool.join("verified-9999-aa-1.spool");
+    std::fs::create_dir_all(&foreign_dir).expect("the foreign directory is planted");
+
+    let reclaimed = config
+        .content
+        .preflight_verified_spool()
+        .expect("a writable spool place passes the preflight");
+    assert_eq!(reclaimed, 1, "exactly the own leftover is reclaimed");
+    assert!(!own.exists(), "the own leftover is gone");
+    assert!(foreign_note.exists(), "a differently shaped name is never ours");
+    assert!(foreign_file.exists(), "a foreign file is never touched");
+    assert!(foreign_dir.is_dir(), "a directory is never removed by the sweep");
+}
+
+/// AC#1 — the configuration refuses a spool path that couples the scratch
+/// disk with the durable CAS: neither may contain the other, and the
+/// refusal names the fix.
+#[test]
+fn the_configuration_refuses_a_spool_path_inside_the_cas() {
+    let mut config = AppConfig::default();
+    config.content.cas_path = "./data/hodei.cas".to_string();
+    config.content.verified_spool_path = "./data/hodei.cas/verified-spool".to_string();
+    let error = config
+        .content
+        .validate()
+        .expect_err("a spool inside the CAS is the coupling the audit flagged");
+    assert!(
+        error.to_string().contains("verified_spool_path"),
+        "the refusal names the spool path: {error}"
+    );
+
+    // And the other direction: a spool that would swallow the CAS.
+    let mut config = AppConfig::default();
+    config.content.verified_spool_path = "./data".to_string();
+    let error = config
+        .content
+        .validate()
+        .expect_err("a CAS inside the spool is the same coupling");
+    assert!(
+        error.to_string().contains("verified_spool_path"),
+        "the refusal names the spool path: {error}"
+    );
+
+    // The decoupled default (a sibling) and a separate place are valid.
+    let mut config = AppConfig::default();
+    config
+        .content
+        .validate()
+        .expect("the default spool path is a sibling of the CAS, never inside it");
+    config.content.verified_spool_path = "/var/hodei/verified-spool".to_string();
+    config
+        .content
+        .validate()
+        .expect("a separate absolute place is the declared shape");
+}
+
+/// AC#2 — a declared ceiling is only refused when no single admission
+/// could ever convert it to permits; everything the deployment can name
+/// below that bound is accepted, and the undeclared default resolves to
+/// the product's finite ceiling, never to the declared unlimited.
+#[test]
+fn the_declared_spool_ceiling_is_validated_by_what_permits_can_express() {
+    let config = AppConfig::default();
+    let limits = config
+        .upload_budget
+        .the_joint_limits()
+        .expect("the default configuration is valid");
+    assert_eq!(
+        limits.max_spool_bytes,
+        hodei_artifacts_api::upload_budget::DEFAULT_MAX_SPOOL_BYTES,
+        "the undeclared ceiling resolves to the product's finite default"
+    );
+
+    // 8 GiB is a supported ceiling: it converts, it validates.
+    let mut config = AppConfig::default();
+    config.upload_budget.max_spool_bytes = Some(8 * 1024 * 1024 * 1024);
+    config
+        .upload_budget
+        .validate(config.server.max_body_size)
+        .expect("8 GiB is inside the permit range");
+
+    // Past `u32::MAX` permits of 1 MiB, a single admission inside the
+    // ceiling could not convert: the declaration itself is refused.
+    let mut config = AppConfig::default();
+    config.upload_budget.max_spool_bytes =
+        Some((u32::MAX as usize + 1) * 1024 * 1024);
+    let error = config
+        .upload_budget
+        .validate(config.server.max_body_size)
+        .expect_err("an unconvertible ceiling is refused with the bound named");
+    assert!(
+        error.to_string().contains("max_spool_bytes"),
+        "the refusal names the field: {error}"
+    );
+
+    // The explicit `0` stays the declared unlimited, and it is valid.
+    let mut config = AppConfig::default();
+    config.upload_budget.max_spool_bytes = Some(0);
+    config
+        .upload_budget
+        .validate(config.server.max_body_size)
+        .expect("the explicit declared unlimited is a legitimate choice");
 }

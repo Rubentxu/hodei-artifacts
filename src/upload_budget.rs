@@ -56,6 +56,26 @@ pub const DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 5_000;
 /// Default `Retry-After` hint, in seconds, when the global budget is saturated.
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 1;
 
+/// Default staging disk (spool) ceiling: 2 GiB per replica (HSP-422 /
+/// LSR-01). The verified read above 1 MiB stages privately on this disk,
+/// so an undeclared budget used to be an unlimited one; the resolved
+/// default is this finite ceiling, aligned with the ephemeral storage the
+/// deployments give the spool (the chart's `verifiedSpool` `emptyDir`).
+pub const DEFAULT_MAX_SPOOL_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// The unit one spool permit names, in bytes: 1 MiB (HSP-422 / LSR-01).
+///
+/// The spool semaphore counts in these chunks, NOT in raw bytes: a permit
+/// count must fit the semaphore's `u32` range, and a byte-counted ceiling
+/// above 4 GiB would make every larger single admission die in the
+/// conversion (`u32::try_from`) before the ceiling itself had a word — a
+/// supported size refused by permit arithmetic. With 1 MiB chunks any
+/// ceiling the configuration accepts (up to
+/// `u32::MAX * THE_SPOOL_PERMIT_BYTES`) admits any need it holds. A need
+/// under one chunk rounds up to one: the over-reservation is bounded by
+/// the chunk and the admission check stays in bytes.
+pub const THE_SPOOL_PERMIT_BYTES: usize = 1024 * 1024;
+
 /// Transport slack for PyPI multipart boundaries and MIME headers on top of
 /// `max_payload_bytes + max_metadata_bytes`.
 pub const PYPI_ENVELOPE_SLACK: usize = 64 * 1024;
@@ -180,9 +200,12 @@ impl BudgetProfile {
 
 /// The joint per-replica limits, resolved from the configuration (HSP-403).
 ///
-/// `0` in `max_concurrent_per_account` and `max_spool_bytes` is **not** a
-/// broken ceiling but the DECLARED unlimited: those two scopes say what the
-/// budget does not bound, and the declaration is the honest answer.
+/// `0` in `max_concurrent_per_account` is **not** a broken ceiling but the
+/// DECLARED unlimited: that scope says what the budget does not bound, and
+/// the declaration is the honest answer. `max_spool_bytes` is finite by
+/// default ([`DEFAULT_MAX_SPOOL_BYTES`], HSP-422/LSR-01): the spool is a
+/// real disk an operator must be able to size, and only an EXPLICIT `0`
+/// declares it unlimited.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DataPlaneLimits {
     /// The profile the resolution came from.
@@ -200,7 +223,9 @@ pub struct DataPlaneLimits {
     pub max_maintenance_bytes: usize,
     /// Live leases per account; `0` is the declared unlimited.
     pub max_concurrent_per_account: usize,
-    /// Staging disk ceiling in bytes; `0` is the declared unlimited.
+    /// Staging disk ceiling in bytes, finite by default
+    /// ([`DEFAULT_MAX_SPOOL_BYTES`]); an explicit `0` is the declared
+    /// unlimited (HSP-422/LSR-01).
     pub max_spool_bytes: usize,
     /// How many replicas the deployment runs: the ceiling of the deployment
     /// is per replica TIMES replicas, EXPOSED and never a semaphore.
@@ -659,8 +684,17 @@ impl JointPlane {
             multipart_bytes: Arc::new(Semaphore::new(multipart)),
             maintenance_transfers: Arc::new(Semaphore::new(transfers)),
             maintenance_bytes: Arc::new(Semaphore::new(maintenance)),
-            spool: (limits.max_spool_bytes > 0)
-                .then(|| Arc::new(Semaphore::new(limits.max_spool_bytes))),
+            spool: (limits.max_spool_bytes > 0).then(|| {
+                Arc::new(Semaphore::new(
+                    // The spool counts in 1 MiB chunks (HSP-422/LSR-01):
+                    // a byte-counted ceiling above u32::MAX would make the
+                    // permit conversion refuse every larger single
+                    // admission before the ceiling had a word.
+                    limits
+                        .max_spool_bytes
+                        .div_ceil(crate::upload_budget::THE_SPOOL_PERMIT_BYTES),
+                ))
+            }),
             accounts: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             max_concurrent_per_account: limits.max_concurrent_per_account,
             limits,
@@ -988,6 +1022,12 @@ impl JointPlane {
 
     /// The staging disk gate: its OWN budget, not the RAM pool. `None` is
     /// the declared unlimited.
+    ///
+    /// The admission is decided in BYTES against the declared ceiling, and
+    /// only then converted to the semaphore's 1 MiB chunks
+    /// ([`THE_SPOOL_PERMIT_BYTES`], HSP-422/LSR-01): a need the
+    /// ceiling holds is never refused by the permit conversion, and a need
+    /// past the ceiling is refused before anything is staged.
     async fn acquire_spool(&self, bytes_needed: usize) -> Result<BudgetLease, DataPlaneRefusal> {
         let Some(spool) = &self.spool else {
             return Ok(BudgetLease {
@@ -1000,10 +1040,11 @@ impl JointPlane {
                 reserved: 0,
             });
         };
-        let permits = u32::try_from(bytes_needed).map_err(|_| DataPlaneRefusal::SpoolExceeds)?;
-        if permits as usize > self.limits.max_spool_bytes {
+        if bytes_needed > self.limits.max_spool_bytes {
             return Err(DataPlaneRefusal::SpoolExceeds);
         }
+        let permits = u32::try_from(bytes_needed.div_ceil(THE_SPOOL_PERMIT_BYTES))
+            .map_err(|_| DataPlaneRefusal::SpoolExceeds)?;
         let remaining = self.acquire_timeout;
         let permit = if remaining.is_zero() {
             spool.clone().try_acquire_many_owned(permits).map_err(|_| {
@@ -1028,7 +1069,9 @@ impl JointPlane {
             class_bytes: None,
             _spool: Some(permit),
             _account: None,
-            reserved: permits as usize,
+            // The lease names BYTES, even though the semaphore counts
+            // 1 MiB chunks: every reader of the reservation speaks bytes.
+            reserved: bytes_needed,
         })
     }
 }
