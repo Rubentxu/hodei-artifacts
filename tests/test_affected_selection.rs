@@ -1271,3 +1271,79 @@ fn a_mixed_run_reports_pass_fail_and_not_run() {
         "the failing gate has to go through bounded: {invoked}"
     );
 }
+
+#[test]
+fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
+    let fixture = fixture();
+    change(
+        &fixture,
+        "case/skip-no-endpoint",
+        &[(
+            "crates/kernel/tests/endpoint_gate.rs",
+            "#[test]\n\
+             fn requires_graph_endpoint() {\n\
+                 if std::env::var(\"HODEI_GRAPH_IT_ENDPOINT\").is_err() {\n\
+                     eprintln!(\"SKIP: HODEI_GRAPH_IT_ENDPOINT is not set\");\n\
+                     return;\n\
+                 }\n\
+                 assert_eq!(kernel::kernel(), 1);\n\
+             }\n",
+        )],
+    );
+
+    let report_file = report_path(&fixture, "skip-no-endpoint");
+    let output = Command::new("bash")
+        .arg("scripts/test-affected.sh")
+        .args([
+            "--no-bounded",
+            "--no-clippy",
+            "--report",
+            report_file.to_str().expect("valid report path"),
+            &fixture.base,
+        ])
+        .current_dir(&fixture.repository)
+        .env("CARGO_TARGET_DIR", &fixture.target)
+        .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+        .output()
+        .expect("selector runs");
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a required gate whose test skipped early must exit non-zero:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+
+    let report = read_report(&report_file);
+    assert_eq!(
+        report["result"], "NOT_RUN",
+        "a required gate with an early SKIP must produce NOT_RUN, never PASS: {report}"
+    );
+
+    let kernel_gate = report["gates"]
+        .as_array()
+        .expect("report gates")
+        .iter()
+        .find(|entry| entry["gate"] == "test:kernel")
+        .expect("test:kernel gate present");
+    assert_eq!(
+        kernel_gate["status"], "NOT_RUN",
+        "test:kernel must be NOT_RUN when a test prints SKIP: {kernel_gate}"
+    );
+    assert!(
+        kernel_gate["note"]
+            .as_str()
+            .is_some_and(|note| note.contains("SKIP: HODEI_GRAPH_IT_ENDPOINT is not set")),
+        "the captured SKIP marker must be preserved in the gate note: {kernel_gate}"
+    );
+
+    let receipt_path = fixture
+        .repository
+        .join("target/test-affected/receipts/test_kernel.receipt.json");
+    assert!(
+        !receipt_path.exists(),
+        "a gate that skipped without running its check must never publish a receipt"
+    );
+}
+
