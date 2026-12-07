@@ -840,7 +840,10 @@ pub fn the_manifest_sidecar_name(digest: &ContentDigest) -> String {
 /// `manifests/<64 hex>` -- and never escapes it: no leading slash, no
 /// `..` component, no control character. Anything else is not a name of
 /// this store and is refused, not written.
-fn is_a_sidecar_name(name: &str) -> bool {
+///
+/// Public because the convention is shared: the object stores apply the
+/// same rule to the same names (HSP-417).
+pub fn is_a_sidecar_name(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('/')
         && !name
