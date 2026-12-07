@@ -22,7 +22,7 @@ use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{
     BlobError, BlobReadSession, BlobStore, FileBlobStore, ReadPolicy, ReadRequest, ReadSessionInfo,
 };
-use hodei_hub::verified_read::VerifiedReader;
+use hodei_hub::verified_read::{VerifiedReadError, VerifiedReader};
 use tempfile::TempDir;
 
 /// One transport frame, the way the native sessions serve.
@@ -196,10 +196,19 @@ async fn a_small_read_of_a_lying_source_never_materializes_the_whole_body() {
     let reader = a_strict_reader(Arc::clone(&source), &spool, 1024 * 1024);
 
     let answer = reader.the_whole(&digest, Some(declared)).await;
-    assert!(
-        answer.is_err(),
-        "a source that carries more than it declared is never served"
-    );
+    match answer {
+        Err(VerifiedReadError::LengthContradiction { expected, found }) => {
+            assert_eq!(expected, declared, "the contradiction names the declared length");
+            assert!(
+                found > declared,
+                "the contradiction names what the source carried past the declared length"
+            );
+        }
+        other => panic!(
+            "a source that carries more than it declared is a contradiction, \
+             never bytes and never a client range verdict: {other:?}"
+        ),
+    }
     assert_eq!(
         source.the_get_withs(),
         0,
@@ -237,10 +246,19 @@ async fn a_spooled_read_of_a_lying_source_never_writes_past_its_reservation() {
     let reader = a_strict_reader(Arc::clone(&source), &spool, FRAME as u64);
 
     let answer = reader.the_whole(&digest, Some(declared)).await;
-    assert!(
-        answer.is_err(),
-        "a source that carries more than it declared is never served"
-    );
+    match answer {
+        Err(VerifiedReadError::LengthContradiction { expected, found }) => {
+            assert_eq!(expected, declared, "the contradiction names the declared length");
+            assert!(
+                found > declared,
+                "the contradiction names what the source carried past the declared length"
+            );
+        }
+        other => panic!(
+            "a source that carries more than it declared is a contradiction, \
+             never bytes and never a client range verdict: {other:?}"
+        ),
+    }
     assert_eq!(
         source.the_get_withs(),
         0,

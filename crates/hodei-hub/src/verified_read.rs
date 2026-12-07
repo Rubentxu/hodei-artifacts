@@ -4,11 +4,15 @@
 //!
 //! One strict contract, with two routes and one refusal:
 //!
-//! - **Small**: a reserved buffer and the verifying read the store already
-//!   has (`get_with` under [`ReadPolicy::Verify`], the LST-01 route). The
-//!   store recomputes the digest and answers `Corrupted` without bytes;
-//!   this module adds the reservation of the buffer and hands the
-//!   verified bytes out only after that verdict.
+//! - **Small**: a reserved buffer and a **bounded** verifying read. The
+//!   reservation names the declared length, so the read may never hold
+//!   more than it admitted: the native read session fixes object and
+//!   expected length before the first byte, the frames stream once into
+//!   the reserved buffer while the digest is hashed incrementally, and a
+//!   source that would carry the read past the declared length is
+//!   refused mid-flight -- the excess is never held, and the verdict is
+//!   the contradiction, never a guess. On a match, the verified bytes
+//!   are handed out only after the digest and the length are settled.
 //! - **Large**: a **private spool** under the data-plane budget. The
 //!   native read session (HSP-401) fixes object and expected length
 //!   before the first byte; the chunks stream once, are hashed
@@ -58,7 +62,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hodei_evidence::ContentDigest;
 
-use crate::blob::{BlobError, BlobStore, ReadPolicy, ReadRequest};
+use crate::blob::{BlobError, BlobStore, ReadRequest};
 
 /// How many bytes one serving chunk of a verified spool carries at most.
 pub const SPOOL_CHUNK_BYTES: u64 = 64 * 1024;
@@ -95,6 +99,17 @@ pub enum VerifiedReadError {
     /// `LengthMismatch`, `Corrupted`, `Unavailable` -- all of them taken
     /// **before** any byte is served.
     Store(BlobError),
+    /// The source contradicted the length the read declared: its body
+    /// does not have the length its metadata names. The read is bounded
+    /// by the length it admitted, so the contradiction is taken
+    /// mid-flight -- the excess is never held or written -- and the
+    /// verdict names the source, not any interval a client asked for.
+    LengthContradiction {
+        /// The length the read declared and reserved for.
+        expected: u64,
+        /// The length the source had served when the read stopped.
+        found: u64,
+    },
     /// The content is larger than the whole declared spool ceiling: the
     /// explicit negative of a strict range (or read) that cannot verify
     /// under the budget. Never a degradation.
@@ -118,6 +133,12 @@ impl fmt::Display for VerifiedReadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Store(error) => write!(formatter, "the store refused the read: {error}"),
+            Self::LengthContradiction { expected, found } => write!(
+                formatter,
+                "the source served {found} bytes for the {expected} its \
+                 metadata declares: the read holds only what it admitted, \
+                 and the contradiction is the verdict"
+            ),
             Self::SpoolExceeds => write!(
                 formatter,
                 "the content does not fit the declared spool ceiling, and a strict \
@@ -191,9 +212,8 @@ pub trait VerifiedLease: Send + Sync + fmt::Debug {}
 /// What a verified read hands out: **only verified content**.
 #[derive(Debug)]
 pub enum VerifiedContent {
-    /// The small route: the bytes the store verified under
-    /// [`ReadPolicy::Verify`], with the reservation of the buffer that
-    /// holds them.
+    /// The small route: the bytes the bounded verifying read hashed to
+    /// the digest, held in the buffer whose length the read reserved.
     InMemory {
         /// The verified bytes.
         bytes: Vec<u8>,
@@ -542,8 +562,15 @@ impl VerifiedReader {
         }
     }
 
-    /// The small route: reserved buffer, store's verifying verdict, and
-    /// only then the bytes (the LST-01 route, under a reservation).
+    /// The small route: the reservation first, then a **bounded**
+    /// verifying read, and only then the bytes.
+    ///
+    /// The reservation names the declared length, so the read may never
+    /// hold more than it admitted: the native session fixes object and
+    /// expected length before the first byte, the frames stream into the
+    /// reserved buffer while the digest is hashed incrementally, and a
+    /// source that would carry the read past the declared length is
+    /// refused mid-flight -- the excess is never held.
     async fn the_small(
         &self,
         digest: &ContentDigest,
@@ -557,17 +584,70 @@ impl VerifiedReader {
             ),
             None => None,
         };
-        let bytes = self.store.get_with(digest, ReadPolicy::Verify).await?;
-        // The store's verdict covers digest and length at once, but the
-        // declared length is re-checked against what came back: a source
-        // that moved between the metadata and the read is a refusal, not
-        // a guess.
-        if bytes.len() as u64 != declared {
-            return Err(VerifiedReadError::Store(BlobError::LengthMismatch {
+        let capacity = usize::try_from(declared).map_err(|_| VerifiedReadError::BufferExceeds)?;
+        // The verdicts of the session -- existence, expected length --
+        // are all taken before the first byte.
+        let mut session = match self
+            .store
+            .open_read(
+                digest,
+                ReadRequest {
+                    range: None,
+                    expected_length: Some(declared),
+                },
+            )
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => return Err(VerifiedReadError::Store(error)),
+        };
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        let mut bytes = Vec::with_capacity(capacity);
+        loop {
+            match session.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() as u64 + chunk.len() as u64 > declared {
+                        // The source contradicted the length the read
+                        // declared: taking this frame would pass the
+                        // reservation, so the read stops here and the
+                        // excess is never held.
+                        let _ = session.close().await;
+                        return Err(VerifiedReadError::LengthContradiction {
+                            expected: declared,
+                            found: bytes.len() as u64 + chunk.len() as u64,
+                        });
+                    }
+                    hasher.update(&chunk);
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = session.close().await;
+                    return Err(VerifiedReadError::Store(error));
+                }
+            }
+        }
+        // A source that ran out short also contradicted the declared
+        // length: what it served is not what its metadata names.
+        if (bytes.len() as u64) != declared {
+            let _ = session.close().await;
+            return Err(VerifiedReadError::LengthContradiction {
                 expected: declared,
                 found: bytes.len() as u64,
+            });
+        }
+        let found = the_hex_of(&hasher.finalize()[..]);
+        if found != digest.value {
+            // The verdict failed: the buffer dies with the refusal, and
+            // not one byte of it was ever served.
+            let _ = session.close().await;
+            return Err(VerifiedReadError::Store(BlobError::Corrupted {
+                expected: digest.clone(),
+                found: ContentDigest::sha256(found),
             }));
         }
+        let _ = session.close().await;
         // The lease must outlive the bytes; it travels inside the
         // content. An absent gate is the declared-unbounded fixture mode.
         Ok(VerifiedContent::InMemory {
@@ -620,6 +700,18 @@ impl VerifiedReader {
         loop {
             match session.next_chunk().await {
                 Ok(Some(chunk)) => {
+                    if written + chunk.len() as u64 > declared {
+                        // The source contradicted the length the read
+                        // declared: the reservation names the declared
+                        // bytes, so the spool never takes the excess --
+                        // the write stops before it, and the verdict
+                        // names the contradiction.
+                        let _ = session.close().await;
+                        return Err(VerifiedReadError::LengthContradiction {
+                            expected: declared,
+                            found: written + chunk.len() as u64,
+                        });
+                    }
                     hasher.update(&chunk);
                     if let Err(error) = guard.write(&chunk) {
                         // A full disk is a failure of the strict read,
@@ -641,11 +733,14 @@ impl VerifiedReader {
             }
         }
         if written != declared {
+            // The source ran out short: it contradicted the length its
+            // metadata names, and the verdict names the contradiction --
+            // never a range verdict for an interval the client asked.
             let _ = session.close().await;
-            return Err(VerifiedReadError::Store(BlobError::LengthMismatch {
+            return Err(VerifiedReadError::LengthContradiction {
                 expected: declared,
                 found: written,
-            }));
+            });
         }
         let found = the_hex_of(&hasher.finalize()[..]);
         if found != digest.value {

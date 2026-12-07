@@ -1345,8 +1345,16 @@ pub(crate) fn the_verified_error(
         | TheError::Store(BlobError::DigestMismatch { .. }) => ResolutionError::Untrustworthy(
             "the stored object no longer matches the digest it is named by",
         ),
-        // A length verdict against a strict read is the range verdict:
-        // what the client asked for does not exist in the content.
+        // The source contradicted the length the read declared: the
+        // verdict is about the content, never about the client's range --
+        // a whole read with no interval asked is not an unsatisfiable
+        // range, and whoever composes across origins must stop here.
+        TheError::LengthContradiction { .. } => ResolutionError::Untrustworthy(
+            "the source served a length that contradicts the one the content is named by",
+        ),
+        // A length verdict of the store is the range verdict: the
+        // interval the client asked for does not exist in the content
+        // the metadata names.
         TheError::Store(BlobError::LengthMismatch { found, .. }) => {
             ResolutionError::RangeNotSatisfiable(*found)
         }
@@ -2449,6 +2457,47 @@ mod tests {
                 retry_after_secs: None,
             });
             assert_eq!(silent.the_retry_after(), None, "no hint, no header");
+        }
+
+        /// The verdict of a source that contradicted the declared length
+        /// is about the content: it reaches the client as the integrity
+        /// verdict, never as an unsatisfiable range -- a whole read with
+        /// no interval asked is not the client's fault.
+        #[test]
+        fn a_source_contradiction_is_the_integrity_verdict_never_a_range() {
+            let translated = the_verified_error(&VerifiedReadError::LengthContradiction {
+                expected: 100,
+                found: 40,
+            });
+            assert!(
+                matches!(translated, super::super::ResolutionError::Untrustworthy(_)),
+                "the contradiction is the integrity verdict: {translated:?}"
+            );
+            assert_ne!(
+                translated.the_verdict().0,
+                axum::http::StatusCode::RANGE_NOT_SATISFIABLE,
+                "the contradiction is never translated into an invalid range"
+            );
+        }
+
+        /// The store's own range verdict stays the range verdict: an
+        /// interval past the content the metadata names is the client's
+        /// 416.
+        #[test]
+        fn the_store_range_verdict_stays_the_client_range_verdict() {
+            let translated = the_verified_error(&VerifiedReadError::Store(
+                BlobError::LengthMismatch {
+                    expected: 10,
+                    found: 4,
+                },
+            ));
+            assert!(
+                matches!(
+                    translated,
+                    super::super::ResolutionError::RangeNotSatisfiable(4)
+                ),
+                "the range verdict stays the client's 416: {translated:?}"
+            );
         }
 
         #[tokio::test]

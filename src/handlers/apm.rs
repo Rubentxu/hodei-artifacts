@@ -2268,6 +2268,15 @@ mod rev03 {
             digest: &ContentDigest,
             request: hodei_hub::blob::ReadRequest,
         ) -> Result<Box<dyn hodei_hub::blob::BlobReadSession>, BlobError> {
+            // A native session is a content read like a whole read: the
+            // counter names how many times the bytes left the store,
+            // whatever the mechanism.
+            *self
+                .reads
+                .lock()
+                .unwrap()
+                .entry(digest.value.clone())
+                .or_insert(0) += 1;
             *self
                 .sessions
                 .lock()
