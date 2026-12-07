@@ -28,14 +28,15 @@ use std::fmt;
 use hodei_hub::RangeIntegritySnapshot;
 
 use crate::capabilities::S3Capabilities;
-use crate::store::{S3BlobStore, WriteRouteLimits, WriteRouteSnapshot};
+use crate::store::{ReadRouteSnapshot, S3BlobStore, WriteRouteLimits, WriteRouteSnapshot};
 
-/// The closed vocabulary of the operation labels. Nine words: the
-/// write route's seven object-store operations, exactly as
-/// [`WriteRouteSnapshot`] counts them, plus the two outcomes the range
-/// accounting distinguishes. Content (digests, URLs, accounts,
-/// secrets) has no word here, and cannot: the set is closed.
-pub const THE_LABELS: [&str; 9] = [
+/// The closed vocabulary of the operation labels. Twelve words: the
+/// write route's seven object-store operations and the read route's
+/// three, exactly as [`WriteRouteSnapshot`] and [`ReadRouteSnapshot`]
+/// count them, plus the two outcomes the range accounting
+/// distinguishes. Content (digests, URLs, accounts, secrets) has no
+/// word here, and cannot: the set is closed.
+pub const THE_LABELS: [&str; 12] = [
     "put_object",
     "create_multipart",
     "upload_part",
@@ -43,26 +44,32 @@ pub const THE_LABELS: [&str; 9] = [
     "complete_multipart",
     "copy_object",
     "abort_multipart",
+    "get",
+    "head",
+    "range_get",
     "manifest_range",
     "strict_fallback",
 ];
 
-/// The closed vocabulary of the advice codes: four sightings the
+/// The closed vocabulary of the advice codes: five sightings the
 /// measured counters can name today. A sighting that would need a
 /// counter nobody counts is not here -- and not invented.
-pub const THE_ADVICE_CODES: [&str; 4] = [
+pub const THE_ADVICE_CODES: [&str; 5] = [
     "gate_waited",
     "writes_copied",
     "routes_aborted",
     "strict_fallback_majority",
+    "integrity_failures_observed",
 ];
 
 /// The MEASURED fields, by name: the only identifiers an advice may
 /// cite as evidence. Ten belong to [`WriteRouteSnapshot`], five to
-/// `RangeIntegritySnapshot`. The declared bounds (`part_size`, the
-/// profile, the capability states) are outside this list on purpose:
-/// they are provenance, not performance.
-pub const THE_MEASURED_FIELDS: [&str; 15] = [
+/// [`ReadRouteSnapshot`], five to `RangeIntegritySnapshot` --
+/// `bytes_served` names both the read route's delivered bytes and the
+/// range route's, and it is listed once. The declared bounds
+/// (`part_size`, the profile, the capability states) are outside this
+/// list on purpose: they are provenance, not performance.
+pub const THE_MEASURED_FIELDS: [&str; 19] = [
     "put_object",
     "create_multipart",
     "upload_part",
@@ -73,12 +80,35 @@ pub const THE_MEASURED_FIELDS: [&str; 15] = [
     "hashers_started",
     "gate_lock_waits",
     "gate_lock_wait_nanos",
+    "gets",
+    "range_gets",
+    "heads",
+    "bytes_served",
+    "integrity_failures",
     "manifest_ranges_served",
     "strict_fallbacks",
     "blocks_read",
     "source_bytes_read",
-    "bytes_served",
 ];
+
+/// The read route's reading (HSP-415 AC#1), verbatim from
+/// [`ReadRouteSnapshot`]: the wire operations the reads spent, the
+/// bytes actually delivered, and the integrity verdicts the route
+/// raised. All measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadReading {
+    /// Whole-object `GetObject` calls.
+    pub gets: u64,
+    /// Ranged `GetObject` calls.
+    pub range_gets: u64,
+    /// `HeadObject` calls.
+    pub heads: u64,
+    /// The bytes the read route actually served.
+    pub bytes_served: u64,
+    /// The integrity verdicts the read route raised (`Corrupted`
+    /// digests, `LengthMismatch` lies).
+    pub integrity_failures: u64,
+}
 
 /// One label of the bounded vocabulary, bound to its counter's value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +128,12 @@ pub enum OperationLabel {
     CopyObject,
     /// `AbortMultipartUpload` calls.
     AbortMultipart,
+    /// Whole-object `GetObject` calls of the read route (HSP-415).
+    Get,
+    /// `HeadObject` calls of the read route (HSP-415).
+    Head,
+    /// Ranged `GetObject` calls of the read route (HSP-415).
+    RangeGet,
     /// A range served through verified manifest blocks (HSP-417).
     ManifestRange,
     /// A range that took the conservative strict fallback (HSP-417).
@@ -115,6 +151,9 @@ impl OperationLabel {
             Self::CompleteMultipart => "complete_multipart",
             Self::CopyObject => "copy_object",
             Self::AbortMultipart => "abort_multipart",
+            Self::Get => "get",
+            Self::Head => "head",
+            Self::RangeGet => "range_get",
             Self::ManifestRange => "manifest_range",
             Self::StrictFallback => "strict_fallback",
         }
@@ -132,6 +171,8 @@ pub enum AdviceCode {
     RoutesAborted,
     /// Most measured range reads took the strict fallback.
     StrictFallbackMajority,
+    /// The read route refused content whose digest or length lied.
+    IntegrityFailuresObserved,
 }
 
 impl AdviceCode {
@@ -142,6 +183,7 @@ impl AdviceCode {
             Self::WritesCopied => "writes_copied",
             Self::RoutesAborted => "routes_aborted",
             Self::StrictFallbackMajority => "strict_fallback_majority",
+            Self::IntegrityFailuresObserved => "integrity_failures_observed",
         }
     }
 }
@@ -208,9 +250,10 @@ pub struct Advice {
 
 /// The data plane's cost diagnostic at one instant: the write route's
 /// measured counters, labeled with the bounded vocabulary; the gate's
-/// measured reading; the range accounting's measured reading when
-/// somebody holds it; and the DECLARED provenance and bounds next to
-/// them, labeled for what they are.
+/// measured reading; the read route's measured reading (gets, heads,
+/// ranges, bytes served, integrity verdicts); the range accounting's
+/// measured reading when somebody holds it; and the DECLARED
+/// provenance and bounds next to them, labeled for what they are.
 #[derive(Debug, Clone)]
 pub struct WriteRouteDiagnostic {
     /// The write route's operations, each with its counter's value.
@@ -219,6 +262,9 @@ pub struct WriteRouteDiagnostic {
     pub hashers_started: u64,
     /// The publication barrier's reading.
     pub gate: GateReading,
+    /// The read route's reading (HSP-415 AC#1): gets, heads, ranges,
+    /// bytes served and integrity verdicts.
+    pub reads: ReadReading,
     /// The range integrity reading; `None` when nobody measured it --
     /// shown as unknown, never as zero.
     pub range: Option<RangeReading>,
@@ -230,12 +276,14 @@ pub struct WriteRouteDiagnostic {
 }
 
 impl WriteRouteDiagnostic {
-    /// The diagnostic of one snapshot next to its declared bounds and
-    /// the backend's declared matrix, with the range accounting's
-    /// reading when the caller holds one. The counters travel
-    /// verbatim: this is aggregation, not interpretation.
+    /// The diagnostic of one instant next to its declared bounds and
+    /// the backend's declared matrix: the write route's snapshot, the
+    /// read route's snapshot, and the range accounting's reading when
+    /// the caller holds one. The counters travel verbatim: this is
+    /// aggregation, not interpretation.
     pub fn of(
         snapshot: WriteRouteSnapshot,
+        reads: ReadRouteSnapshot,
         limits: WriteRouteLimits,
         capabilities: &S3Capabilities,
         range: Option<RangeIntegritySnapshot>,
@@ -251,6 +299,9 @@ impl WriteRouteDiagnostic {
             ),
             (OperationLabel::CopyObject, snapshot.copy_object),
             (OperationLabel::AbortMultipart, snapshot.abort_multipart),
+            (OperationLabel::Get, reads.gets),
+            (OperationLabel::Head, reads.heads),
+            (OperationLabel::RangeGet, reads.range_gets),
         ];
         Self {
             hashers_started: snapshot.hashers_started,
@@ -259,6 +310,13 @@ impl WriteRouteDiagnostic {
                 total_wait_nanos: snapshot.gate_lock_wait_nanos,
                 average_wait_nanos: (snapshot.gate_lock_waits > 0)
                     .then(|| snapshot.gate_lock_wait_nanos / snapshot.gate_lock_waits),
+            },
+            reads: ReadReading {
+                gets: reads.gets,
+                range_gets: reads.range_gets,
+                heads: reads.heads,
+                bytes_served: reads.bytes_served,
+                integrity_failures: reads.integrity_failures,
             },
             range: range.map(|range| RangeReading {
                 manifest_ranges_served: range.manifest_ranges_served,
@@ -289,6 +347,7 @@ impl WriteRouteDiagnostic {
     pub fn of_store(store: &S3BlobStore, range: Option<RangeIntegritySnapshot>) -> Self {
         Self::of(
             store.the_write_route_snapshot(),
+            store.the_read_route_snapshot(),
             store.the_write_route_limits(),
             store.capabilities(),
             range,
@@ -347,6 +406,15 @@ impl WriteRouteDiagnostic {
                 evidence: &["manifest_ranges_served", "strict_fallbacks"],
             });
         }
+        if self.reads.integrity_failures > 0 {
+            advice.push(Advice {
+                code: AdviceCode::IntegrityFailuresObserved,
+                text: "the read route refused content whose digest or length lied: \
+                       those bytes were not served past the verdict; look at the \
+                       source that stored them and at who wrote them",
+                evidence: &["integrity_failures"],
+            });
+        }
         advice
     }
 }
@@ -392,6 +460,16 @@ impl fmt::Display for WriteRouteDiagnostic {
                 self.gate.acquisitions, self.gate.total_wait_nanos
             )?,
         }
+        writeln!(
+            formatter,
+            "reads (measured): get={} range_get={} head={} bytes_served={} \
+             integrity_failures={}",
+            self.reads.gets,
+            self.reads.range_gets,
+            self.reads.heads,
+            self.reads.bytes_served,
+            self.reads.integrity_failures
+        )?;
         match &self.range {
             Some(range) => writeln!(
                 formatter,

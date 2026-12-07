@@ -220,7 +220,11 @@ fn the_diagnosis_reads_exactly_what_the_counters_count() {
     assert_eq!(the_count_of(&diagnostic, OperationLabel::Get), 1);
     assert_eq!(the_count_of(&diagnostic, OperationLabel::Head), 3);
     assert_eq!(the_count_of(&diagnostic, OperationLabel::RangeGet), 2);
-    assert_eq!(diagnostic.the_total_operations(), 14);
+    assert_eq!(
+        diagnostic.the_total_operations(),
+        20,
+        "el total suma TODAS las etiquetas: 14 de escritura y 6 de lectura"
+    );
     assert_eq!(diagnostic.hashers_started, 2);
     assert_eq!(diagnostic.gate.acquisitions, 4);
     assert_eq!(diagnostic.gate.total_wait_nanos, 200);
