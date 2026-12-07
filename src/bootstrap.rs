@@ -556,6 +556,14 @@ async fn the_content_store(
             // share.
             let mut s3_config =
                 hodei_hub_s3::S3BlobConfig::new(table.bucket.clone()).with_profile(profile);
+            // The endpoint version is a DECLARATION of the deployment,
+            // never a probe: the store binds the capability matrix's
+            // accreditations to the version it declares it runs, and a
+            // version the declaration's anchor does not cover runs the
+            // conservative path.
+            if table.backend_version.is_some() {
+                s3_config = s3_config.with_backend_version(table.backend_version.clone());
+            }
             if let Some(part_size) = table.part_size {
                 s3_config = s3_config.with_part_size(part_size as usize);
             }
@@ -598,6 +606,52 @@ async fn the_content_store(
                 Ok(Ok(_response)) => {
                     let capabilities = store.capabilities();
                     let limits = capabilities.the_limits();
+                    // The version story, said once at boot: what the
+                    // deployment declared it runs, and what the
+                    // declaration's anchor makes of it. Nothing here
+                    // probes the backend -- the declaration rules.
+                    let anchor = capabilities.the_anchor();
+                    match table.backend_version.as_deref() {
+                        Some(declared) if !capabilities.the_version_covers(Some(declared)) => {
+                            warn!(
+                                bucket = %table.bucket,
+                                profile = %profile,
+                                declared_version = %declared,
+                                anchor_version = %anchor.version,
+                                "content store runs a declared version its declaration \
+                                 does not cover: every accreditation is withdrawn and \
+                                 the conservative path runs -- the declaration speaks \
+                                 for its version and for no other",
+                            );
+                        }
+                        Some(declared) => {
+                            info!(
+                                bucket = %table.bucket,
+                                profile = %profile,
+                                declared_version = %declared,
+                                anchor_version = %anchor.version,
+                                "content store runs the declared version its \
+                                 declaration covers",
+                            );
+                        }
+                        // No version declared: the anchor's assumption is
+                        // inherited, and this is where the boot names
+                        // that inheritance, so the accreditation's reach
+                        // is said out loud instead of assumed.
+                        None => {
+                            info!(
+                                bucket = %table.bucket,
+                                profile = %profile,
+                                anchor_version = %anchor.version,
+                                "content store runs without a declared endpoint \
+                                 version: the declaration's anchor is inherited \
+                                 as the deployment asserts nothing -- declare \
+                                 [content.s3].backend_version to have the \
+                                 accreditation answer for the version actually \
+                                 serving the bytes",
+                            );
+                        }
+                    }
                     if limits.is_empty() {
                         info!(
                             bucket = %table.bucket,

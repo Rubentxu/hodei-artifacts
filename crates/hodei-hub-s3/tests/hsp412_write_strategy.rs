@@ -470,12 +470,13 @@ async fn a_declared_write_without_the_capacity_keeps_the_staging() {
     let snapshot = store.the_write_route_snapshot();
     // The conservative publication writes unconditioned and settles the
     // destination afterwards; on a profile that accredits NOTHING, the
-    // settle cannot trust a stamp, so it repairs by copying once more --
-    // two copies is the honest price of the conservative route, and the
-    // second one carries the stamp the destination needed.
+    // settle has no stamp to shortcut, so it settles the destination by
+    // streaming its bytes and comparing them with the digest the
+    // publication declared -- ONE copy is the whole publication, and
+    // the settlement that proves it never derives a second one.
     assert_eq!(
-        snapshot.copy_object, 2,
-        "la ruta conservadora publica por copia y asienta por copia: {snapshot:?}"
+        snapshot.copy_object, 1,
+        "la ruta conservadora publica por una copia y asienta leyendo: {snapshot:?}"
     );
 }
 
