@@ -57,7 +57,9 @@ use hodei_catalog::{
 };
 use hodei_catalog_storage::DgraphCatalogStore;
 use hodei_evidence::ContentDigest;
-use hodei_graph_client::{GraphClient, GraphClientConfig};
+use hodei_graph_client::{
+    GraphClient, GraphClientConfig, GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction,
+};
 use hodei_hub::blob::{
     BlobError, BlobStore, FileBlobStore, ReadPolicy, ReadRequest, ReadSessionInfo,
 };
@@ -1627,6 +1629,31 @@ async fn the_graph_profile_wires_the_journal_from_the_configured_destination() {
         skip_or_fail();
         return;
     };
+    // The lab's graph carries the journal the other ephemeral deployments of
+    // the run left behind: rows still reading from destinations that no
+    // longer exist, and a binding no boot of THIS configuration ever wrote.
+    // The profile refuses to serve such a journal (a placed row belongs to
+    // the destination that wrote it, and a boot that cannot prove it names
+    // the same place must not reinterpret it), so this fixture hands the
+    // profile a journal it can own: the journal is the deployment's own
+    // state, and this test mounts the only deployment of the run that
+    // declares its destination through the configuration.
+    {
+        let mut cleaner = GraphClient::connect(graph.clone()).await.unwrap();
+        cleaner.login().await.unwrap();
+        cleaner
+            .upsert(GraphUpsertTransaction {
+                query: "{ lr as var(func: has(hodei.loc.key)) }".to_string(),
+                blocks: vec![GraphMutationBlock {
+                    cond: None,
+                    set_nquads: String::new(),
+                    delete_nquads: "uid(lr) * * .".to_string(),
+                }],
+                commit_now: true,
+            })
+            .await
+            .expect("the journal of the lab is left to the deployment under test");
+    }
     let account = unique_account();
     let a = unique_blob("A, the profile artifact");
     let tmp = tempfile::tempdir().expect("temp dir");
