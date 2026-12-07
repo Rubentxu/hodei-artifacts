@@ -2785,10 +2785,14 @@ mod rev03 {
             fixture.entry.digest_hex,
             "the streamed bytes hash to the digest the verdict carries"
         );
+        // The reservation lives with the bytes, not with the stream: the
+        // budget comes whole only when the last owner of the bytes lets
+        // them go.
+        drop(body);
         assert_eq!(
             fixture.state.upload_budget.available_bytes(),
             whole,
-            "the budget is whole again once the body is gone"
+            "the budget is whole again once the bytes are gone"
         );
     }
 

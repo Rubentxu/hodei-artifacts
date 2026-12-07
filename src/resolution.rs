@@ -1375,8 +1375,10 @@ pub(crate) fn the_verified_error(
 /// The verified content as a response body (HSP-405).
 ///
 /// Every byte in the stream comes from **what was verified**: the small
-/// route hands the verdict's own buffer out, the large route reads the
-/// verified spool in bounded chunks. A serving failure after the headers
+/// route hands the verdict's own buffer out -- its reservation bound to
+/// the frame, alive until the last owner of the bytes dies -- and the
+/// large route reads the verified spool in bounded chunks from ONE
+/// identity-proved descriptor. A serving failure after the headers
 /// -- a vanished spool, a short read -- is an **aborted transfer**: the
 /// stream ends in an error and the client sees a cut body, never a
 /// padded one. The budget lease travels inside the body and dies with
@@ -1393,7 +1395,7 @@ pub(crate) fn the_verified_window_body(
     window: Option<(u64, u64)>,
 ) -> Body {
     use bytes::Bytes;
-    use hodei_hub::verified_read::{VerifiedContent as TheContent, VerifiedLease, VerifiedSpool};
+    use hodei_hub::verified_read::{VerifiedContent as TheContent, VerifiedSpool};
     let total = content.the_length();
     let (offset, length) = match window {
         None => (0, total),
@@ -1405,60 +1407,115 @@ pub(crate) fn the_verified_window_body(
     match content {
         TheContent::InMemory { mut bytes, lease } => {
             // The window of the verdict's own buffer, one frame. The
-            // lease rides along and dies when the body does.
+            // lease travels INSIDE the frame: the bytes can outlive the
+            // stream that emitted them -- a clone, a connection buffer
+            // -- and the reservation dies only when the last owner of
+            // the bytes dies, never before.
             bytes.drain(..offset as usize);
             bytes.truncate(length as usize);
-            let stream = futures_util::stream::try_unfold(
-                (Some(lease), Some(bytes)),
-                |(lease, bytes): (Option<Box<dyn VerifiedLease>>, Option<Vec<u8>>)| async move {
-                    match bytes {
-                        Some(bytes) => {
-                            Ok::<
-                                Option<(Bytes, (Option<Box<dyn VerifiedLease>>, Option<Vec<u8>>))>,
-                                std::io::Error,
-                            >(Some((Bytes::from(bytes), (lease, None))))
-                        }
-                        None => Ok(None),
-                    }
-                },
-            );
+            let frame = TheOwnedFrame {
+                bytes,
+                lease: Some(lease),
+            };
+            let stream = futures_util::stream::once(async move {
+                Ok::<Bytes, std::io::Error>(Bytes::from_owner(frame))
+            });
             Body::from_stream(stream)
         }
         TheContent::OnSpool(spool) => {
-            // Bounded identity-checked chunks of the verified spool,
-            // from the window's origin to its end, one in flight.
+            // Bounded chunks of the verified spool, from the window's
+            // origin to its end, one in flight, read from ONE descriptor
+            // the serving opened by the private name and proved once
+            // against the verification's identity: no per-fragment
+            // reopening, and the lease dies with the serving.
             let end = offset + length;
             let stream = futures_util::stream::try_unfold(
-                Some((spool, offset, end)),
-                |state: Option<(VerifiedSpool, u64, u64)>| async move {
-                    let Some((spool, offset, end)) = state else {
-                        return Ok::<
-                            Option<(Bytes, Option<(VerifiedSpool, u64, u64)>)>,
-                            std::io::Error,
-                        >(None);
-                    };
-                    if offset >= end {
-                        return Ok(None);
+                TheSpoolWindow::Closed(spool, offset, end),
+                |state: TheSpoolWindow| async move {
+                    match state {
+                        TheSpoolWindow::Closed(spool, offset, end) => {
+                            if offset >= end {
+                                return Ok(None);
+                            }
+                            let mut serving = spool
+                                .the_serving()
+                                .await
+                                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                            let wanted = VerifiedSpool::the_chunk_bytes().min(end - offset);
+                            let bytes = serving
+                                .the_interval(offset, wanted)
+                                .await
+                                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                            if bytes.is_empty() {
+                                return Err(std::io::Error::other(
+                                    "the verified spool ended before its verified length",
+                                ));
+                            }
+                            let served = bytes.len() as u64;
+                            Ok(Some((
+                                Bytes::from(bytes),
+                                TheSpoolWindow::Open(serving, offset + served, end),
+                            )))
+                        }
+                        TheSpoolWindow::Open(mut serving, offset, end) => {
+                            if offset >= end {
+                                return Ok(None);
+                            }
+                            let wanted = VerifiedSpool::the_chunk_bytes().min(end - offset);
+                            let bytes = serving
+                                .the_interval(offset, wanted)
+                                .await
+                                .map_err(|error| std::io::Error::other(error.to_string()))?;
+                            if bytes.is_empty() {
+                                return Err(std::io::Error::other(
+                                    "the verified spool ended before its verified length",
+                                ));
+                            }
+                            let served = bytes.len() as u64;
+                            Ok(Some((
+                                Bytes::from(bytes),
+                                TheSpoolWindow::Open(serving, offset + served, end),
+                            )))
+                        }
                     }
-                    let wanted = VerifiedSpool::the_chunk_bytes().min(end - offset);
-                    let bytes = spool
-                        .the_interval(offset, wanted)
-                        .await
-                        .map_err(|error| std::io::Error::other(error.to_string()))?;
-                    if bytes.is_empty() {
-                        return Err(std::io::Error::other(
-                            "the verified spool ended before its verified length",
-                        ));
-                    }
-                    let served = bytes.len() as u64;
-                    Ok(Some((
-                        Bytes::from(bytes),
-                        Some((spool, offset + served, end)),
-                    )))
                 },
             );
             Body::from_stream(stream)
         }
+    }
+}
+
+/// The serving state of one spool window: the spool until its ONE
+/// descriptor is opened, and the descriptor from then on -- whatever
+/// the exit, the dropped state takes the private file and the
+/// reservation with it.
+enum TheSpoolWindow {
+    /// The verified spool, not yet opened for serving.
+    Closed(
+        hodei_hub::verified_read::VerifiedSpool,
+        u64,
+        u64,
+    ),
+    /// The descriptor is open; the chunks flow from it.
+    Open(hodei_hub::verified_read::VerifiedSpoolServing, u64, u64),
+}
+
+/// The owner of one response frame of the small route: the verified
+/// bytes and the reservation that names them, dying together -- with
+/// the LAST owner of the bytes, however many clones the connection
+/// takes and however long the frame outlives the stream that emitted
+/// it.
+struct TheOwnedFrame {
+    bytes: Vec<u8>,
+    /// Held for its RAII -- the reservation dies when the last clone of
+    /// the frame dies -- and holds no readable facts.
+    #[allow(dead_code)]
+    lease: Option<Box<dyn hodei_hub::verified_read::VerifiedLease>>,
+}
+
+impl AsRef<[u8]> for TheOwnedFrame {
+    fn as_ref(&self) -> &[u8] {
+        &self.bytes
     }
 }
 
@@ -2514,6 +2571,46 @@ mod tests {
             let body = the_verified_body(content);
             let served = to_bytes(body, usize::MAX).await.expect("the body");
             assert_eq!(&served[..], &the_small_content()[..]);
+        }
+
+        /// The lease of the test: one live count, dropped loudly.
+        #[derive(Debug)]
+        struct TheCountingLease(Arc<std::sync::atomic::AtomicU64>);
+
+        impl hodei_hub::verified_read::VerifiedLease for TheCountingLease {}
+
+        impl Drop for TheCountingLease {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        /// The reservation of the small route dies with the LAST owner
+        /// of the bytes: a frame can outlive the stream that emitted it
+        /// -- a clone, a connection buffer -- and the reservation lives
+        /// exactly as long as the bytes do, never before.
+        #[tokio::test]
+        async fn the_buffer_lease_dies_with_the_last_owner_of_its_frame() {
+            let live = Arc::new(std::sync::atomic::AtomicU64::new(1));
+            let content = hodei_hub::verified_read::VerifiedContent::InMemory {
+                bytes: the_small_content(),
+                lease: Box::new(TheCountingLease(Arc::clone(&live))),
+            };
+            let body = the_verified_body(content);
+            let served = to_bytes(body, usize::MAX).await.expect("the body");
+            assert_eq!(served.len(), the_small_content().len());
+            assert_eq!(
+                live.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "the stream is gone and the frame is alive: the reservation \
+                 lives with its bytes, not with the stream"
+            );
+            drop(served);
+            assert_eq!(
+                live.load(std::sync::atomic::Ordering::SeqCst),
+                0,
+                "the reservation dies when the last owner of the bytes dies"
+            );
         }
     }
 }

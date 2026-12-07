@@ -22,11 +22,17 @@ use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{
     BlobError, BlobReadSession, BlobStore, FileBlobStore, ReadPolicy, ReadRequest, ReadSessionInfo,
 };
-use hodei_hub::verified_read::{VerifiedReadError, VerifiedReader};
+use hodei_hub::verified_read::{VerifiedContent, VerifiedReadError, VerifiedReader};
 use tempfile::TempDir;
 
 /// One transport frame, the way the native sessions serve.
 const FRAME: usize = 64 * 1024;
+
+/// The honest content of the spool-route tests: three frames and a
+/// tail, comfortably above the small limit the tests use.
+fn the_spooled_content() -> Vec<u8> {
+    (0u8..=255).cycle().take(3 * FRAME + 123).collect()
+}
 
 /// A source whose metadata and whose body disagree: the metadata
 /// declares `declared` bytes, the body holds `actual` bytes, and the
@@ -279,5 +285,95 @@ async fn a_spooled_read_of_a_lying_source_never_writes_past_its_reservation() {
         leftovers, 0,
         "a refused read left {} spool files behind",
         leftovers
+    );
+}
+
+/// The serving of a verified spool holds ONE descriptor for its whole
+/// transfer: several intervals, one opening. Every chunk comes from
+/// the file the verification hashed, the reservation dies when the
+/// serving dies, and the private file goes with them.
+#[tokio::test]
+async fn a_serving_reads_every_chunk_from_one_descriptor() {
+    let directory = TempDir::new().expect("the cas directory");
+    let store = FileBlobStore::new(directory.path()).expect("the cas store");
+    let content = the_spooled_content();
+    let digest = store.put(&content).await.expect("the blob is stored");
+
+    let spool_place = TempDir::new().expect("the spool directory");
+    let reader = VerifiedReader::strict(Arc::new(store), None, spool_place.path(), FRAME as u64);
+    let content = reader
+        .the_whole(&digest, Some(the_spooled_content().len() as u64))
+        .await
+        .expect("the verified spool");
+    let VerifiedContent::OnSpool(spool) = content else {
+        panic!("the content is above the small limit: the spool carries it")
+    };
+    let total = spool.the_length();
+    let name = spool.the_private_name().to_path_buf();
+
+    let mut serving = spool.the_serving().await.expect("the proved serving");
+    let mut collected = Vec::new();
+    let mut offset = 0u64;
+    while offset < total {
+        let wanted = hodei_hub::verified_read::VerifiedSpool::the_chunk_bytes().min(total - offset);
+        let bytes = serving.the_interval(offset, wanted).await.expect("the chunk");
+        assert!(!bytes.is_empty(), "the serving never answers a silent short read");
+        offset += bytes.len() as u64;
+        collected.extend_from_slice(&bytes);
+    }
+    assert_eq!(collected, the_spooled_content(), "the bytes are the bytes");
+    assert_eq!(
+        serving.the_serving_opens(),
+        1,
+        "the whole serving read from ONE descriptor: the chunks never \
+         reopened anything"
+    );
+    drop(serving);
+    assert!(
+        !name.exists(),
+        "the private file died with the serving that held it"
+    );
+    assert_eq!(
+        std::fs::read_dir(spool_place.path()).expect("the spool directory").count(),
+        0,
+        "no spool file is left behind"
+    );
+}
+
+/// A name that no longer proves the verified file is a refusal, never
+/// bytes: the serving opens the private name once and proves it
+/// against the identity the verification wrote -- device, inode, size.
+#[tokio::test]
+async fn a_serving_refuses_a_name_that_stopped_proving_the_verified_file() {
+    let directory = TempDir::new().expect("the cas directory");
+    let store = FileBlobStore::new(directory.path()).expect("the cas store");
+    let content = the_spooled_content();
+    let digest = store.put(&content).await.expect("the blob is stored");
+
+    let spool_place = TempDir::new().expect("the spool directory");
+    let reader = VerifiedReader::strict(Arc::new(store), None, spool_place.path(), FRAME as u64);
+    let content = reader
+        .the_whole(&digest, Some(the_spooled_content().len() as u64))
+        .await
+        .expect("the verified spool");
+    let VerifiedContent::OnSpool(spool) = content else {
+        panic!("the content is above the small limit: the spool carries it")
+    };
+    // The swap: under the spool's own private name, other bytes now
+    // live -- the file the verification wrote is not the file the name
+    // opens any more.
+    std::fs::write(spool.the_private_name(), b"not the verified bytes")
+        .expect("the swap is planted");
+
+    let answer = spool.the_serving().await;
+    assert!(
+        matches!(answer, Err(VerifiedReadError::SpoolWrite(_))),
+        "the serving refuses the name it cannot prove: {answer:?}"
+    );
+    // The refused serving leaves nothing behind.
+    assert_eq!(
+        std::fs::read_dir(spool_place.path()).expect("the spool directory").count(),
+        0,
+        "the refused serving cleaned the private file"
     );
 }

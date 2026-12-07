@@ -18,12 +18,17 @@
 //!   before the first byte; the chunks stream once, are hashed
 //!   incrementally and land in a spool file this module created for
 //!   itself (`create_new`, `0o600`, in a `0o700` directory of the
-//!   caller's choosing). When the session is exhausted, the digest is
+//!   caller's choosing; the writes run on the blocking pool, never on
+//!   the executor). When the session is exhausted, the digest is
 //!   settled: on a mismatch the spool dies and `Corrupted` comes back
-//!   without a byte served; on a match the verified spool serves -- by
-//!   **reopening its own private name on every serving operation** and
-//!   **proving the opened file's identity** (same device, same inode,
-//!   same size) against the descriptor the verification wrote. The
+//!   without a byte served; on a match the verified spool serves. A
+//!   streaming serving opens its private name **once**, proves the
+//!   opened file's identity (same device, same inode, same size)
+//!   against the descriptor the verification wrote, and reads every
+//!   chunk of the transfer from that one descriptor -- no per-fragment
+//!   reopening, and with a descriptor held, a swap behind the name
+//!   cannot touch what is being read. One-shot intervals reopen the
+//!   name and prove it per call. The
 //!   mutable-name hazard -- another writer changing the bytes behind a
 //!   shared path between the hash and the delivery -- does not exist for
 //!   a name that only this read ever holds, and the identity proof makes
@@ -289,12 +294,17 @@ pub struct VerifiedSpool {
     path: PathBuf,
     /// The identity -- device, inode, size -- of the descriptor the
     /// verification wrote, taken at the handover. The serving compares
-    /// it on every read: same file, or refusal.
+    /// it on every open: same file, or refusal.
     identity: SpoolIdentity,
     /// The verified length of the content.
     pub length: u64,
     /// The spool reservation; dies with the spool.
     lease: Box<dyn VerifiedLease>,
+    /// How many descriptors the servings of this spool have opened: a
+    /// streaming serving opens ONE proved descriptor for its whole
+    /// transfer, so the number measures the reopenings the deliveries
+    /// took.
+    serving_opens: std::sync::atomic::AtomicU64,
 }
 
 impl VerifiedSpool {
@@ -307,6 +317,36 @@ impl VerifiedSpool {
     /// The verified length of the content the spool holds.
     pub fn the_length(&self) -> u64 {
         self.length
+    }
+
+    /// Opens the serving of this spool: ONE descriptor, opened by the
+    /// private name and proved against the identity the verification
+    /// wrote; from then on every chunk of this serving is read from
+    /// that same descriptor -- no per-fragment reopening. An open that
+    /// cannot prove the identity is the refusal, never bytes.
+    pub async fn the_serving(self) -> Result<VerifiedSpoolServing, VerifiedReadError> {
+        let path = self.path.clone();
+        let identity = self.identity;
+        let file = tokio::task::spawn_blocking(move || -> Result<std::fs::File, VerifiedReadError> {
+            let file = std::fs::File::open(&path)
+                .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+            if !identity.matches(&file) {
+                // The name opened is not the file that was verified: the
+                // strict read refuses instead of guessing.
+                return Err(VerifiedReadError::SpoolWrite(
+                    "the verified spool no longer holds the verified file".to_owned(),
+                ));
+            }
+            Ok(file)
+        })
+        .await
+        .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))??;
+        self.serving_opens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(VerifiedSpoolServing {
+            spool: self,
+            file: Some(file),
+        })
     }
 }
 
@@ -401,6 +441,107 @@ impl Drop for VerifiedSpool {
         // The private name dies with the read: on normal exit, on error,
         // on panic or on cancellation. The data dies with the name.
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// One serving pass over the verified spool: ONE descriptor for the
+/// whole transfer.
+///
+/// The descriptor was opened by the spool's private name and proved,
+/// once, against the identity the verification wrote -- device, inode,
+/// size. With a descriptor held, the serving reads the very file the
+/// verification hashed: a swap behind the name cannot touch an open
+/// handle, so one proof at open is stronger than a proof per fragment,
+/// and no fragment reopens anything. The spool travels inside: the
+/// reservation is held for as long as the serving holds frames, and
+/// dropping the serving -- completion, error or cancellation -- removes
+/// the private file and frees the lease.
+pub struct VerifiedSpoolServing {
+    spool: VerifiedSpool,
+    file: Option<std::fs::File>,
+}
+
+impl VerifiedSpoolServing {
+    /// The bytes of an interval of the verified spool, read from the
+    /// ONE descriptor this serving opened: a seek and a bounded read on
+    /// the blocking pool, never a reopening, never the executor. A
+    /// short read is a failure of the serving, never a short answer.
+    pub async fn the_interval(
+        &mut self,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, VerifiedReadError> {
+        let mut file = self.file.take().ok_or_else(|| {
+            VerifiedReadError::SpoolWrite("the serving lost its descriptor".to_owned())
+        })?;
+        let outcome = tokio::task::spawn_blocking(
+            move || -> (std::fs::File, Result<Vec<u8>, VerifiedReadError>) {
+                use std::io::{Read, Seek, SeekFrom};
+                let result = (|| {
+                    file.seek(SeekFrom::Start(offset))
+                        .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+                    let mut bytes = vec![0u8; usize::try_from(length).unwrap_or(usize::MAX)];
+                    let mut filled = 0usize;
+                    while filled < bytes.len() {
+                        let read = file
+                            .read(&mut bytes[filled..])
+                            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+                        if read == 0 {
+                            break;
+                        }
+                        filled += read;
+                    }
+                    if filled != bytes.len() {
+                        // The verified file came up short: that is not a
+                        // short answer to the client, it is a failure of
+                        // the serving.
+                        return Err(VerifiedReadError::SpoolWrite(format!(
+                            "the verified spool served {filled} of {} bytes",
+                            bytes.len()
+                        )));
+                    }
+                    Ok(bytes)
+                })();
+                (file, result)
+            },
+        )
+        .await
+        .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+        let (returned, result) = outcome;
+        self.file = Some(returned);
+        result
+    }
+
+    /// One serving chunk of the verified spool, bounded by
+    /// [`SPOOL_CHUNK_BYTES`], from the descriptor this serving holds.
+    pub async fn the_chunk(&mut self, offset: u64) -> Result<Vec<u8>, VerifiedReadError> {
+        let wanted = SPOOL_CHUNK_BYTES.min(self.spool.length.saturating_sub(offset));
+        if wanted == 0 {
+            return Ok(Vec::new());
+        }
+        self.the_interval(offset, wanted).await
+    }
+
+    /// How many descriptors the servings of this spool have opened: a
+    /// streaming serving holds one, so the number stays at the openings
+    /// the transfers took, never one per fragment.
+    pub fn the_serving_opens(&self) -> u64 {
+        self.spool.serving_opens.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The private name of the spool this serving reads, for the
+    /// diagnostics only.
+    pub fn the_private_name(&self) -> &Path {
+        &self.spool.path
+    }
+}
+
+impl fmt::Debug for VerifiedSpoolServing {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VerifiedSpoolServing")
+            .field("length", &self.spool.length)
+            .finish_non_exhaustive()
     }
 }
 
@@ -713,7 +854,7 @@ impl VerifiedReader {
                         });
                     }
                     hasher.update(&chunk);
-                    if let Err(error) = guard.write(&chunk) {
+                    if let Err(error) = guard.write(chunk.clone()).await {
                         // A full disk is a failure of the strict read,
                         // not a short answer: the session closes, the
                         // spool dies with the guard, the lease dies with
@@ -761,6 +902,7 @@ impl VerifiedReader {
             identity,
             length: declared,
             lease: Box::new(OwnedLease(lease)),
+            serving_opens: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 }
@@ -833,16 +975,26 @@ impl SpoolGuard {
     }
 
     /// Appends one chunk to the spool. The write is bounded -- one
-    /// transport chunk of at most [`SPOOL_CHUNK_BYTES`] -- and goes to
-    /// the page cache of the local disk; the standard descriptor keeps
-    /// the lifetime explicit: the verification is the only writer.
-    fn write(&mut self, chunk: &[u8]) -> Result<(), std::io::Error> {
+    /// transport chunk of at most [`SPOOL_CHUNK_BYTES`] -- and runs on
+    /// the blocking pool: the executor never waits on the disk. The
+    /// descriptor travels with the guard, the write ends in the page
+    /// cache of the local disk with an explicit flush, and the
+    /// verification is the only writer.
+    async fn write(&mut self, chunk: bytes::Bytes) -> Result<(), std::io::Error> {
         use std::io::Write;
-        if let Some(file) = self.file.as_mut() {
-            file.write_all(chunk)?;
-            file.flush()?;
-        }
-        Ok(())
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| std::io::Error::other("the spool lost its descriptor"))?;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let result = file.write_all(&chunk).and_then(|_| file.flush());
+            (file, result)
+        })
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let (returned, result) = outcome;
+        self.file = Some(returned);
+        result
     }
 
     /// Hands the spool over to the serving: the private name -- kept
