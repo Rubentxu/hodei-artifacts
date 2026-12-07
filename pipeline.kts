@@ -289,11 +289,11 @@ pipeline {
                         sh(measureCmd("contract (openapi)", "setup", "bash scripts/check-openapi.sh"))
                     }
                     branch("contract (helm chart)") {
-                        // HSP-426: the chart contract runs in the lane of the
-                        // repo, once and green: renders, fixtures, shared pins
-                        // and the Garage reconciler against the admin API
-                        // double. Render-only, it never touches a cluster;
-                        // exit 77 says a tool is missing (NOT_RUN, not fail).
+                        // The chart contract runs in the lane of the repo,
+                        // once and green: renders, fixtures, shared pins and
+                        // the Garage reconciler against the admin API double.
+                        // Render-only, it never touches a cluster; exit 77
+                        // says a tool is missing (NOT_RUN, not fail).
                         sh(measureCmd("contract (helm chart)", "setup", "bash scripts/test-helm-chart.sh"))
                     }
                     branch("scripts (python contracts)") {

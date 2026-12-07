@@ -69,24 +69,17 @@ job='select(.kind=="ConfigMap" and .metadata.name=="t-hodei-artifacts-garage-boo
 for s in UpdateClusterLayout ApplyClusterLayout CreateBucket ImportKey AllowBucketKey; do
   check "bootstrap script: $s" "$(grep -q "$s" <<<"$(q "$rg" "$job")" && echo ok || echo no)"
 done
-check "bootstrap: the API pod declares the garage-bootstrap init container" "$([ -n "$(q "$rg" 'select(.kind=="Deployment") | .spec.template.spec.initContainers // [] | .[] | select(.name=="garage-bootstrap") | .name')" ] && echo ok || echo no)"
-# --- HSP-426 (LSR-07): no circular dependency with helm --wait ---
+# --- No circular dependency with helm --wait ---
 # The reconciler runs as an init container of the API pod: the pod cannot
 # become Ready before the bucket exists, so `helm install --wait` converges.
-# The old post-install hook Job ran AFTER the API was Ready, behind the very
-# readiness that needed the bucket it creates (audit finding G11).
+# A post-install hook would run AFTER the API is Ready, behind the very
+# readiness that needs the bucket it creates: no hook may remain.
 check "bootstrap: no helm.sh hook in the render (the post-install hook deadlocks helm --wait)" "$([ "$(grep -c 'helm.sh/hook:' <<<"$rg")" = 0 ] && echo ok || echo no)"
+check "bootstrap: the API pod declares the garage-bootstrap init container" "$([ -n "$(q "$rg" 'select(.kind=="Deployment") | .spec.template.spec.initContainers // [] | .[] | select(.name=="garage-bootstrap") | .name')" ] && echo ok || echo no)"
 init='select(.kind=="Deployment") | .spec.template.spec.initContainers[] | select(.name=="garage-bootstrap")'
 check "bootstrap: the reconciler reads the S3 key from a Secret, never inline" "$([ "$(q "$rg" "$init | .env[] | select(.name==\"SECRET_ACCESS_KEY\") | .valueFrom.secretKeyRef.name")" = hodei-s3 ] && echo ok || echo no)"
 check "bootstrap: the init container mounts the reconciler script read-only" "$([ "$(q "$rg" "$init | .volumeMounts[] | select(.name==\"garage-bootstrap-scripts\") | .readOnly")" = true ] && echo ok || echo no)"
 check "bootstrap: the declared Garage topology annotates the API pod template" "$([ -n "$(q "$rg" 'select(.kind=="Deployment") | .spec.template.metadata.annotations."hodei.io/garage-layout-declared"')" ] && echo ok || echo no)"
-# --- HSP-426 (LSR-07/G11): no circular dependency with helm --wait ---
-# The bootstrap ran as a post-install hook: with `helm install --wait` Helm
-# waits for the API to be Ready BEFORE running the hook, while the API needs
-# the bucket the hook creates to become Ready. The reconciler must not be a
-# hook, and it must run inside the API pod, structurally before readiness.
-check "bootstrap: no helm.sh hook in the render (the post-install hook deadlocks helm --wait)" "$([ "$(grep -c 'helm.sh/hook:' <<<"$rg")" = 0 ] && echo ok || echo no)"
-check "bootstrap: the API pod declares the garage-bootstrap init container" "$([ -n "$(q "$rg" 'select(.kind=="Deployment") | .spec.template.spec.initContainers // [] | .[] | select(.name=="garage-bootstrap") | .name')" ] && echo ok || echo no)"
 check "graph+dgraph: Zero/Alpha StatefulSets with PVC templates" "$([ "$(q "$ext" 'select(.kind=="StatefulSet" and (.metadata.name|test("dgraph"))) | .spec.volumeClaimTemplates[0].metadata.name' | sort | tr "\n" ,)" = alpha-data,zero-data, ] && echo ok || echo no)"
 
 check "removed profile standalone fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=standalone)" = no ] && echo ok || echo no)"
@@ -135,7 +128,7 @@ check "engine config: an fsync=false declaration fails (durability base is expli
 check "engine config: an unknown compression level fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml" --set garage.config.compressionLevel=compression)" = no ] && echo ok || echo no)"
 check "engine config: 'none' compression is an accepted opt-in" "$(yes helm template t "$chart" -f "$chart/fixtures/profile-lean.yaml" --set garage.config.compressionLevel=none)"
 check "pins: compose and chart declare the same Garage v2" "$([ "$(grep -o 'docker.io/dxflrs/garage:v[0-9.]*' "$root/compose.external.yaml" | head -n1)" = "docker.io/dxflrs/garage:$(yq -r '.garage.image.tag' "$chart/values.yaml")" ] && [ "$(grep -o 'docker.io/dxflrs/garage:v[0-9.]*' "$root/compose.env.example" | head -n1)" = "docker.io/dxflrs/garage:$(yq -r '.garage.image.tag' "$chart/values.yaml")" ] && echo ok || echo no)"
-# --- HSP-426 (LSR-07): convergence and shared pins ---
+# --- Convergence and shared pins ---
 check "lean: digest pin reaches the rendered Garage image" "$(grep -q 'dxflrs/garage:v2.1.0@sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a' <<<"$lean" && echo ok || echo no)"
 check "lean: a single member declares no bootstrap_peers (nothing to discover)" "$([ "$(grep -c 'bootstrap_peers' <<<"$(q "$lean" "$gconf")")" = 0 ] && echo ok || echo no)"
 balinit='select(.kind=="Deployment") | .spec.template.spec.initContainers[] | select(.name=="garage-bootstrap")'
@@ -232,7 +225,7 @@ boot() { # runs the extracted script once with the Secret values in the environm
     EXPECTED_MEMBERS=1 REPLICATION_FACTOR=1 MEMBER_WAIT_SECS=2 API_WAIT_SECS=2 CONVERGE_WAIT_SECS=2 \
     ACCESS_KEY_ID=GK0123456789abcdef01234567 SECRET_ACCESS_KEY=s3cret sh "$work/run.sh" >"$work/out" 2>&1 && echo 0 || echo $?
 }
-boot_env() { # the bootstrap environment plus extra K=V words, for HSP-426 scenarios
+boot_env() { # the bootstrap environment plus extra K=V words, for the multi-node scenarios
   env GARAGE_ADMIN_TOKEN=tok BUCKET=hodei KEY_NAME=hodei LAYOUT_ZONE=dc1 LAYOUT_CAPACITY_BYTES=1000 \
     EXPECTED_MEMBERS=1 REPLICATION_FACTOR=1 MEMBER_WAIT_SECS=2 API_WAIT_SECS=2 CONVERGE_WAIT_SECS=2 \
     ACCESS_KEY_ID=GK0123456789abcdef01234567 SECRET_ACCESS_KEY=s3cret "$@" \
@@ -258,12 +251,12 @@ for ep in GetBucketInfo GetKeyInfo UpdateClusterLayout CreateBucket ImportKey; d
   stop_double
 done
 
-# --- HSP-426 (LSR-07/G11): the reconciler converges the cluster, never a part of it ---
-# The old bootstrap staged every roleless node it could see as soon as the
-# admin API answered 200 (one node of the StatefulSet): the members that
-# were still starting were left without a role and every role shared one
-# declared zone. A 200 with fewer members than the StatefulSet expects must
-# be REJECTED, and convergence must assign one zone per member.
+# --- The reconciler converges the cluster, never a part of it ---
+# Staging every roleless node the moment the admin API answers 200 (one
+# node of the StatefulSet still booting) leaves the late members without a
+# role and shares one declared zone across every role: a 200 with fewer
+# members than the StatefulSet expects must be REJECTED, and convergence
+# must assign one zone per member.
 run_bootstrap "partial members" --nodes 3 --connected 1
 rc=$(boot_env EXPECTED_MEMBERS=3 MEMBER_WAIT_SECS=2 API_WAIT_SECS=2 CONVERGE_WAIT_SECS=0)
 applied=$(grep -c 'ApplyClusterLayout' "$work/log" || true)

@@ -35,11 +35,11 @@ spec:
         hodei.io/storage-provider: {{ $binding.provider }}
       {{- if and .Values.garage.enabled .Values.garage.bootstrap.enabled }}
       annotations:
-        # HSP-426 (LSR-07): the declared Garage topology tuple (members /
-        # replication factor / zone / capacity / bucket). It annotates the
-        # pod template so a Garage scale-up or re-declaration rolls the API
-        # and the garage-bootstrap init container reconciles the new member
-        # into the layout on the next rollout.
+        # The declared Garage topology tuple (members / replication factor /
+        # zone / capacity / bucket). It annotates the pod template so a
+        # Garage scale-up or re-declaration rolls the API and the
+        # garage-bootstrap init container reconciles the new member into the
+        # layout on the next rollout.
         hodei.io/garage-layout-declared: "{{ .Values.garage.replicas }}/{{ .Values.garage.replicationFactor }}/{{ .Values.garage.zone }}/{{ include "hodei.bytes" .Values.garage.capacity }}/{{ .Values.s3.bucket }}"
       {{- end }}
       {{- with .Values.podAnnotations }}
@@ -58,13 +58,13 @@ spec:
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       {{- $gb := .Values.garage.bootstrap }}
       {{- if and .Values.garage.enabled .Values.garage.bootstrap.enabled }}
-      {{- /* HSP-426 (LSR-07): THE Garage reconciler, as an init container.
-      The API pod structurally cannot become Ready before the bucket exists:
-      there is no readiness circular dependency, and `helm install/upgrade
-      --wait` waits for the pod while the init container waits for the
-      Garage members and converges the layout, bucket and key. Idempotent:
-      rollouts, rollbacks and retries re-run it without changing the
-      result. There is no post-install hook anywhere for Garage. */}}
+      {{- /* THE Garage reconciler, as an init container. The API pod
+      structurally cannot become Ready before the bucket exists: there is no
+      readiness circular dependency, and `helm install/upgrade --wait` waits
+      for the pod while the init container waits for the Garage members and
+      converges the layout, bucket and key. Idempotent: rollouts, rollbacks
+      and retries re-run it without changing the result. There is no
+      post-install hook anywhere for Garage. */}}
       initContainers:
         - name: garage-bootstrap
           image: {{ ternary (printf "%s:%s@%s" $gb.image.repository $gb.image.tag $gb.image.digest) (printf "%s:%s" $gb.image.repository $gb.image.tag) (ne $gb.image.digest "") | quote }}

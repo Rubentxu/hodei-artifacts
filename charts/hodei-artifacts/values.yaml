@@ -258,11 +258,10 @@ garage:
   image:
     repository: docker.io/dxflrs/garage
     tag: v2.1.0
-    # HSP-426 (LSR-07): the digest is the shared pin with Distribution &
-    # Deployment (the Compose files declare the same tag this chart
-    # watches, scripts/test-helm-chart.sh guards the divergence). Set to ""
-    # to trust the tag alone; the rendered image falls back to
-    # repository:tag.
+    # The digest is the shared pin with Distribution & Deployment (the
+    # Compose files declare the same tag this chart watches, and
+    # scripts/test-helm-chart.sh guards the divergence). Set to "" to trust
+    # the tag alone; the rendered image falls back to repository:tag.
     digest: sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a
     pullPolicy: IfNotPresent
   replicas: 1
@@ -338,8 +337,8 @@ garage:
   tolerations: []
   affinity: {}
   bootstrap:
-    # HSP-426 (LSR-07): the reconciler runs as an init container of the API
-    # pod (deployment.yaml), NOT as a post-install hook Job: with
+    # The reconciler runs as an init container of the API pod
+    # (deployment.yaml), NOT as a post-install hook Job: with
     # `helm install --wait` a post-install hook runs after the API is Ready,
     # while the API needs the bucket the reconciler creates. There are no
     # Job-specific values (backoffLimit, ttlSecondsAfterFinished) anymore.
