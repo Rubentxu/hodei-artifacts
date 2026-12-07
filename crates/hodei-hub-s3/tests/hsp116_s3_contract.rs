@@ -180,6 +180,7 @@ async fn a_part_size_below_the_s3_minimum_is_refused_at_construction() {
         profile: S3BackendProfile::Localstack,
         budget: None,
         small_object_threshold: hodei_hub_s3::SMALL_OBJECT_THRESHOLD,
+        the_part_timeout: hodei_hub_s3::UPLOAD_TIMEOUT,
     };
     let error = S3BlobStore::new(client, small).expect_err("S3 exige 5 MiB por trozo");
     assert_eq!(

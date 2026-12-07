@@ -98,6 +98,13 @@ pub struct S3BlobConfig {
     /// the same reservation every session holds (`part_size`), so the
     /// check refuses a threshold above `part_size`.
     pub small_object_threshold: usize,
+    /// How long a part may take before the session stops its worker,
+    /// joins it and gives the part up for lost. The default is
+    /// [`UPLOAD_TIMEOUT`]; a shorter one is how the wait is injected
+    /// where the store must be proven, and a shorter one changes no
+    /// outcome except the wait itself: the expired wait stops the
+    /// worker before the verdict either way.
+    pub the_part_timeout: Duration,
 }
 
 impl S3BlobConfig {
@@ -112,6 +119,7 @@ impl S3BlobConfig {
             profile: S3BackendProfile::Unknown,
             budget: None,
             small_object_threshold: SMALL_OBJECT_THRESHOLD,
+            the_part_timeout: UPLOAD_TIMEOUT,
         }
     }
 
@@ -144,6 +152,15 @@ impl S3BlobConfig {
     /// the store never builds one.
     pub fn with_budget(mut self, budget: std::sync::Arc<dyn TransferBudget>) -> Self {
         self.budget = Some(budget);
+        self
+    }
+
+    /// How long a part may take before the session stops its worker and
+    /// gives the part up for lost. Whatever the value, the expired wait
+    /// stops the worker before the verdict travels: the injection only
+    /// decides when the wait ends.
+    pub fn with_part_timeout(mut self, timeout: Duration) -> Self {
+        self.the_part_timeout = timeout;
         self
     }
 
@@ -670,6 +687,12 @@ impl S3BlobStore {
     /// no-overwrite condition is only worth anything if afterwards there is something to prove that
     /// what is there is what was published.
     ///
+    /// The body is the bytes themselves: they arrive owned and fly
+    /// without a second copy, so whatever reservation names them (the
+    /// small session's buffer, the caller's own upload budget) keeps
+    /// naming exactly the live bytes -- no duplicate of the content
+    /// exists in process while the request is in flight.
+    ///
     /// The error travels boxed: the PUT's `SdkError` weighs hundreds of
     /// bytes, and this function is called on the hot path of every
     /// publication (the wide Result would cost more to move than the error
@@ -678,25 +701,26 @@ impl S3BlobStore {
     async fn conditional_put(
         &self,
         digest: &ContentDigest,
-        bytes: &[u8],
+        bytes: Bytes,
         only_if_absent: bool,
     ) -> Result<
         (),
         Box<aws_sdk_s3::error::SdkError<aws_sdk_s3::operation::put_object::PutObjectError>>,
     > {
         self.counters.the_put();
+        let checksum = Self::content_md5(&bytes);
         let mut request = self
             .client
             .put_object()
             .bucket(&self.config.bucket)
             .key(self.the_key_of(digest))
             .set_metadata(Some(Self::the_stamp_map(digest)))
-            .body(ByteStream::from(bytes.to_vec()));
+            .body(ByteStream::from(bytes));
         // The integrity condition of the body travels only where the
         // declaration accredits it; unaccredited, the commit's digest
         // check remains the honest one.
         if self.capabilities.accredits(S3Operation::PartChecksum) {
-            request = request.content_md5(Self::content_md5(bytes));
+            request = request.content_md5(checksum);
         }
         // The create-if-absent condition travels only where the
         // declaration accredits it. A backend that accepts and IGNORES
@@ -1116,17 +1140,22 @@ impl BlobStore for S3BlobStore {
         // server rejects it, `settle_a_refused_write` checks the
         // pre-existing object instead of trusting a HEAD. What does not add up
         // is repaired, never deduplicated.
-        match self.conditional_put(&digest, bytes, true).await {
+        match self
+            .conditional_put(&digest, Bytes::copy_from_slice(bytes), true)
+            .await
+        {
             Ok(()) => Ok(digest),
             Err(error) if is_precondition_failed(&error) => {
-                // The `bytes.to_vec()` is only paid on the
-                // rejection path, which in a healthy CAS is the exception (a
-                // pre-existing object without a stamp or corrupt), not the dedupe.
-                let owned = bytes.to_vec();
+                // The body's own copy happens once, at the boundary of
+                // the caller's slice; the repair's copy is only paid on
+                // the rejection path, which in a healthy CAS is the
+                // exception (a pre-existing object without a stamp or
+                // corrupt), not the dedupe.
+                let owned = Bytes::copy_from_slice(bytes);
                 let repair = {
                     let digest = digest.clone();
                     async move {
-                        self.conditional_put(&digest, &owned, false)
+                        self.conditional_put(&digest, owned, false)
                             .await
                             .map_err(|error| Self::unavailable("repair the content", error))
                     }
@@ -2444,14 +2473,12 @@ impl S3BlobWriteSession {
         // The session's own memory shape is enforced by waiting, not by
         // accumulating.
         while self.pending.len() >= self.config.max_inflight_parts {
-            let oldest = self
+            let PendingPart { handle, _budget } = self
                 .pending
                 .pop_front()
                 .expect("habia trozos en vuelo para esperar");
-            let PendingPart { handle, _budget } = oldest;
-            self.collect_part(tokio::time::timeout(UPLOAD_TIMEOUT, handle).await)?;
-            // The part's bytes left this process: its reservation too.
-            drop(_budget);
+            self.collect_a_part(handle, _budget, self.config.the_part_timeout)
+                .await?;
         }
         // The upload materializes HERE, the first time a part flies --
         // never at open (HSP-412): a write that ends small never creates
@@ -2532,17 +2559,42 @@ impl S3BlobWriteSession {
         Ok(())
     }
 
-    /// Collects a finished part and records it for the commit.
-    fn collect_part(
+    /// Collects a finished part and records it for the commit. The wait
+    /// owns the part's worker: the handle stays here the whole time, so
+    /// an expired wait is not a detach -- the task is aborted and joined
+    /// BEFORE the verdict travels, and the part's bytes reservation is
+    /// released only then. A part given up for lost never keeps writing
+    /// with its bytes already returned to the budget.
+    async fn collect_a_part(
         &mut self,
-        joined: Result<Result<UploadedPart, tokio::task::JoinError>, tokio::time::error::Elapsed>,
+        mut handle: tokio::task::JoinHandle<UploadedPart>,
+        budget: Option<Box<dyn BytesGuard>>,
+        within: Duration,
     ) -> Result<(), BlobError> {
-        let part = match joined {
-            Ok(Ok(part)) => part?,
+        let part = match tokio::time::timeout(within, &mut handle).await {
+            Ok(Ok(Ok(part))) => {
+                // The part's bytes left this process: its reservation too.
+                drop(budget);
+                part
+            }
+            Ok(Ok(Err(error))) => {
+                drop(budget);
+                return Err(error);
+            }
             Ok(Err(joined)) => {
+                drop(budget);
                 return Err(S3BlobStore::unavailable("join the part upload", joined));
             }
             Err(_elapsed) => {
+                // The wait is over and the verdict is the timeout; the
+                // worker dies here, joined, before its reservation goes
+                // back. The part it may have written on the server is
+                // not recorded, so no complete ever claims it: the
+                // session's own abort -- or the reaper at worst --
+                // closes the upload it belonged to.
+                handle.abort();
+                let _ = handle.await;
+                drop(budget);
                 return Err(S3BlobStore::unavailable(
                     "upload a part",
                     "the object store did not answer within the timeout",
@@ -2864,28 +2916,31 @@ impl S3BlobWriteSession {
     /// key's mutations -- write, renew, or repair --, so the phase takes
     /// the publication barrier for exactly that, and its passage is
     /// counted with its wait (HSP-414 AC4).
-    async fn publish_small(&self, digest: &ContentDigest, bytes: &[u8]) -> Result<(), BlobError> {
+    async fn publish_small(&self, digest: &ContentDigest, bytes: Bytes) -> Result<(), BlobError> {
         let gate = Arc::clone(&self.gate);
         let wait_started = std::time::Instant::now();
         let barrier = gate.lock().await;
         self.counters.the_gate_waited(wait_started.elapsed());
         let store = self.the_store_view();
-        let outcome = match store.conditional_put(digest, bytes, true).await {
+        let outcome = match store.conditional_put(digest, bytes.clone(), true).await {
             Ok(()) => Ok(()),
             Err(ref error) if is_precondition_failed(error) => {
-                let owned = bytes.to_vec();
                 let repair = {
                     let digest = digest.clone();
                     let store = &store;
+                    // The repair hands the bytes over once more; a
+                    // shared body is a reference count, never a second
+                    // copy of the content.
+                    let shared = bytes.clone();
                     async move {
                         store
-                            .conditional_put(&digest, &owned, false)
+                            .conditional_put(&digest, shared, false)
                             .await
                             .map_err(|error| S3BlobStore::unavailable("repair the content", error))
                     }
                 };
                 store
-                    .settle_a_refused_write(digest, Some(bytes), repair)
+                    .settle_a_refused_write(digest, Some(bytes.as_ref()), repair)
                     .await
             }
             Err(error) => Err(S3BlobStore::unavailable("store the content", error)),
@@ -3332,8 +3387,12 @@ impl S3BlobWriteSession {
     }
 }
 
-/// How long a part may take before the session gives it up for lost.
-const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long a part may take, by default, before the session stops its
+/// worker, joins it, gives the part up for lost and names the timeout.
+/// The deployment can make it shorter per store
+/// ([`S3BlobConfig::with_part_timeout`]); whatever the value, an
+/// expired wait never leaves the part's task flying detached.
+pub const UPLOAD_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// What `CopyObject` serves in one go: above it, the publication
 /// needs a multipart copy. Five gigabytes, the server maximum.
@@ -3345,13 +3404,28 @@ impl BlobWriteSession for S3BlobWriteSession {
         if !self.open {
             return Err(BlobError::SessionClosed);
         }
-        self.buffer.extend_from_slice(chunk);
-        self.hasher.update(chunk);
-        self.written += chunk.len() as u64;
-        while self.buffer.len() >= self.config.part_size {
-            let rest = self.buffer.split_off(self.config.part_size);
-            self.flush_part(false).await?;
-            self.buffer = rest;
+        // The increment enters bounded: each copy fills the part the
+        // reservation names and the part flies before more is taken
+        // from the chunk, whatever its size. The buffer never grows
+        // past `part_size`, and the accounting and the hasher only ever
+        // cover bytes the session actually holds -- an append that
+        // cannot fly its full part leaves the rest with the caller,
+        // uncounted, instead of counting bytes it dropped.
+        let mut consumed = 0usize;
+        loop {
+            if self.buffer.len() >= self.config.part_size {
+                self.flush_part(false).await?;
+            }
+            if consumed >= chunk.len() {
+                break;
+            }
+            let room = self.config.part_size - self.buffer.len();
+            let take = room.min(chunk.len() - consumed);
+            self.buffer
+                .extend_from_slice(&chunk[consumed..consumed + take]);
+            self.hasher.update(&chunk[consumed..consumed + take]);
+            self.written += take as u64;
+            consumed += take;
         }
         Ok(())
     }
@@ -3396,10 +3470,8 @@ impl BlobWriteSession for S3BlobWriteSession {
             // budget.
             self.flush_part(true).await?;
             while let Some(PendingPart { handle, _budget }) = self.pending.pop_front() {
-                self.collect_part(tokio::time::timeout(UPLOAD_TIMEOUT, handle).await)?;
-                // The collected part's bytes left this process: its
-                // reservation too (HSP-403).
-                drop(_budget);
+                self.collect_a_part(handle, _budget, self.config.the_part_timeout)
+                    .await?;
             }
         }
 
@@ -3463,9 +3535,11 @@ impl BlobWriteSession for S3BlobWriteSession {
             // The small route: one conditional PUT, the bytes in process.
             // A journaled session had materialized its upload for the
             // durable handle; with zero parts it dies here, best effort --
-            // off the barrier, staging-key business.
+            // off the barrier, staging-key business. The buffer's own
+            // bytes are the body: the reservation that named them covers
+            // exactly what flies, and no duplicate is ever taken.
             let bytes = std::mem::take(&mut self.buffer);
-            let outcome = self.publish_small(&declared, &bytes).await;
+            let outcome = self.publish_small(&declared, Bytes::from(bytes)).await;
             self.drop_the_upload().await;
             outcome
         } else if self.route == WriteRoute::Direct {
@@ -3614,8 +3688,8 @@ impl BlobWriteSession for S3BlobWriteSession {
     /// `Range` that the authority declares.
     async fn flush_durable(&mut self) -> Result<u64, BlobError> {
         while let Some(PendingPart { handle, _budget }) = self.pending.pop_front() {
-            self.collect_part(tokio::time::timeout(UPLOAD_TIMEOUT, handle).await)?;
-            drop(_budget);
+            self.collect_a_part(handle, _budget, self.config.the_part_timeout)
+                .await?;
         }
         Ok(self.written - self.buffer.len() as u64)
     }
@@ -3972,6 +4046,166 @@ mod hsp403_flush_part_reservation_tests {
         assert_eq!(counting.held(), 100);
         assert_eq!(counting.refused(), 2);
         assert_eq!(session.buffer.len(), 100);
+        assert!(session.buffer_budget.is_some());
+    }
+}
+
+/// The offline unit coverage of the increment the part being built
+/// accepts: the buffer never grows past the reservation it carries,
+/// whatever the caller's chunk size is, and the accounting says only
+/// what the session holds. A budget whose cap is exactly one part makes
+/// the flush that follows a full part refuse, and the append's state
+/// after that refusal is the one under test.
+#[cfg(test)]
+mod hsp424_part_limits_tests {
+    use super::*;
+
+    /// The budget whose cap is exactly one part: while the first
+    /// reservation lives, the next one is refused.
+    #[derive(Clone)]
+    struct TheOnePartBudget {
+        cap: usize,
+        held: Arc<std::sync::Mutex<usize>>,
+    }
+
+    impl TheOnePartBudget {
+        fn with_cap(cap: usize) -> Self {
+            Self {
+                cap,
+                held: Arc::new(std::sync::Mutex::new(0)),
+            }
+        }
+
+        fn held(&self) -> usize {
+            *self.held.lock().expect("the counting lock is not poisoned")
+        }
+    }
+
+    struct TheCountedBytes {
+        budget: TheOnePartBudget,
+        bytes: usize,
+    }
+
+    impl Drop for TheCountedBytes {
+        fn drop(&mut self) {
+            let mut held = self
+                .budget
+                .held
+                .lock()
+                .expect("the counting lock is not poisoned");
+            *held -= self.bytes;
+        }
+    }
+
+    impl BytesGuard for TheCountedBytes {}
+
+    impl TransferBudget for TheOnePartBudget {
+        fn try_open_session(&self) -> Option<Box<dyn SessionGuard>> {
+            struct Noop;
+            impl SessionGuard for Noop {}
+            Some(Box::new(Noop))
+        }
+
+        fn try_reserve_bytes(&self, bytes: usize) -> Option<Box<dyn BytesGuard>> {
+            let mut held = self.held.lock().expect("the counting lock is not poisoned");
+            if *held + bytes > self.cap {
+                return None;
+            }
+            *held += bytes;
+            drop(held);
+            Some(Box::new(TheCountedBytes {
+                budget: self.clone(),
+                bytes,
+            }))
+        }
+    }
+
+    /// A session whose shape is one part of one hundred bytes over the
+    /// one-part budget, with the upload already materialized: the flush's
+    /// only live decision is the budget's, and no network is touched.
+    fn the_part_sized_session(counting: &TheOnePartBudget) -> S3BlobWriteSession {
+        let client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .build(),
+        );
+        let config = S3BlobConfig::new("offline-bucket")
+            .with_part_size(100)
+            .with_max_inflight_parts(1)
+            .with_budget(Arc::new(counting.clone()));
+        S3BlobWriteSession {
+            client,
+            config,
+            capabilities: S3Capabilities::for_profile(S3BackendProfile::Unknown),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            counters: Arc::new(WriteRouteCounters::default()),
+            read_counters: Arc::new(ReadRouteCounters::default()),
+            upload_key: "staging/offline".to_owned(),
+            upload_id: Some("offline-upload".to_owned()),
+            route: WriteRoute::Staging,
+            expected: None,
+            budget: Some(Arc::new(counting.clone())),
+            _session_slot: None,
+            buffer_budget: counting.try_reserve_bytes(100),
+            buffer: Vec::new(),
+            pending: VecDeque::new(),
+            completed: Vec::new(),
+            part_number: 0,
+            hasher: Sha256::new(),
+            written: 0,
+            open: true,
+            // The journal owns the staging: a stray drop never touches a
+            // runtime (and there is no runtime to touch).
+            durable: true,
+            covers_all: true,
+        }
+    }
+
+    /// A chunk bigger than the part arrives at a session whose budget
+    /// holds exactly one part: the increment enters bounded by the
+    /// reservation, the refusal is named, and what the session counts is
+    /// exactly what it holds -- no byte entered the process outside the
+    /// reservation, and none was counted that the session does not have.
+    #[tokio::test]
+    async fn an_oversized_increment_counts_exactly_what_the_session_holds() {
+        let budget = TheOnePartBudget::with_cap(100);
+        let mut session = the_part_sized_session(&budget);
+        let chunk = [0xA5u8; 250];
+
+        let error = session
+            .append(&chunk)
+            .await
+            .expect_err("the next part's reservation is refused and names it");
+        let BlobError::Unavailable(reason) = &error else {
+            panic!("the saturation is named, not silent: {error:?}");
+        };
+        assert!(
+            reason.contains("budget"),
+            "the refusal names the budget: {reason}"
+        );
+
+        // The session holds the full part it reserved, and nothing else:
+        // the head of the chunk, ready to fly once the budget allows it.
+        assert_eq!(session.buffer.len(), 100, "the part being built is whole");
+        assert_eq!(
+            session.buffer[..],
+            chunk[..100],
+            "the head entered first, in order"
+        );
+
+        // The accounting is the session's truth: only the bytes it holds
+        // are counted, and only they are hashed.
+        assert_eq!(session.bytes_written(), 100);
+        let mut hasher = Sha256::new();
+        hasher.update(&chunk[..100]);
+        assert_eq!(
+            session.hasher.clone().finalize(),
+            hasher.finalize(),
+            "the digest covers exactly the bytes the session holds"
+        );
+
+        // The live reservation survived the refusal untouched.
+        assert_eq!(budget.held(), 100);
         assert!(session.buffer_budget.is_some());
     }
 }
