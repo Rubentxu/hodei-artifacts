@@ -677,7 +677,7 @@ impl TieringExecutor {
         // The copy: the migration machinery's own verdict, digest by digest.
         let report = self
             .migrator
-            .migrate(&migrator_place, &[decision.digest.clone()])
+            .migrate(&migrator_place, std::slice::from_ref(&decision.digest))
             .await
             .map_err(|_| PlacementError::Busy)?;
         let moved = &report.entries[0].moved;
@@ -697,7 +697,7 @@ impl TieringExecutor {
             .relocate(
                 &relocator_place,
                 RelocateOperation::Switch,
-                &[decision.digest.clone()],
+                std::slice::from_ref(&decision.digest),
             )
             .await
             .map_err(|_| PlacementError::Busy)?;

@@ -618,12 +618,15 @@ fn validate_s3_destination(table: &S3ContentConfig) -> Result<(), ConfigError> {
             )));
         }
     }
-    if let Some(name) = table.profile.as_deref() {
-        if !name.trim().is_empty() && hodei_hub_s3::S3BackendProfile::from_name(name).is_none() {
-            return Err(bad_destination(format_args!(
-                "[content.migration_destination].profile = \"{name}\" is not a declared backend family; use one of aws, garage, rustfs, seaweedfs, ceph, localstack, unknown (or leave it absent for the conservative path)"
-            )));
-        }
+    if let Some(name) = table
+        .profile
+        .as_deref()
+        .filter(|name| !name.trim().is_empty())
+        .filter(|name| hodei_hub_s3::S3BackendProfile::from_name(name).is_none())
+    {
+        return Err(bad_destination(format_args!(
+            "[content.migration_destination].profile = \"{name}\" is not a declared backend family; use one of aws, garage, rustfs, seaweedfs, ceph, localstack, unknown (or leave it absent for the conservative path)"
+        )));
     }
     Ok(())
 }
@@ -828,19 +831,19 @@ impl ContentConfig {
                 // blob onto itself. What names the origin store is the pair
                 // (bucket, endpoint): the same pair is the same store, whoever
                 // the SDK resolves the credentials for.
-                if self.backend == ContentBackend::S3 {
-                    if let Some(origin) = self.s3.as_ref() {
-                        let same_endpoint = match (&origin.endpoint, &table.endpoint) {
-                            (None, None) => true,
-                            (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
-                            _ => false,
-                        };
-                        if origin.bucket == table.bucket && same_endpoint {
-                            return Err(bad_destination(format_args!(
-                                "[content.migration_destination] (kind = \"s3\") bucket '{}' is the bucket the deployment already serves: the second destination is a DIFFERENT store, never the origin",
-                                table.bucket
-                            )));
-                        }
+                if self.backend == ContentBackend::S3
+                    && let Some(origin) = self.s3.as_ref()
+                {
+                    let same_endpoint = match (&origin.endpoint, &table.endpoint) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => a.trim().eq_ignore_ascii_case(b.trim()),
+                        _ => false,
+                    };
+                    if origin.bucket == table.bucket && same_endpoint {
+                        return Err(bad_destination(format_args!(
+                            "[content.migration_destination] (kind = \"s3\") bucket '{}' is the bucket the deployment already serves: the second destination is a DIFFERENT store, never the origin",
+                            table.bucket
+                        )));
                     }
                 }
             }

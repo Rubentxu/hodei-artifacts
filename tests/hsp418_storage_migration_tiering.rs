@@ -487,11 +487,11 @@ impl LocationJournal for MemoryJournal {
             .rows
             .lock()
             .map_err(|_| CatalogError::unavailable("the journal row is poisoned"))?;
-        if let Some(row) = rows.get_mut(&lease.digest.to_string()) {
-            if row.token.as_deref() == Some(lease.token.as_str()) {
-                row.owner = None;
-                row.token = None;
-            }
+        if let Some(row) = rows.get_mut(&lease.digest.to_string())
+            && row.token.as_deref() == Some(lease.token.as_str())
+        {
+            row.owner = None;
+            row.token = None;
         }
         Ok(())
     }
@@ -682,7 +682,7 @@ impl Scenario {
         let migrator = self.migrator();
         let place = migrator.reserve("acct").expect("the place is free");
         let report = migrator
-            .migrate(&place, &[digest.clone()])
+            .migrate(&place, std::slice::from_ref(digest))
             .await
             .expect("the migration runs");
         report.entries[0].moved.clone()
@@ -798,7 +798,11 @@ async fn the_relocation_never_materializes_the_object() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Switch,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the switch runs");
         assert_eq!(
@@ -817,7 +821,11 @@ async fn the_relocation_never_materializes_the_object() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Rollback, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Rollback,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the rollback runs");
         assert_eq!(
@@ -836,7 +844,11 @@ async fn the_relocation_never_materializes_the_object() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Switch,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the second switch runs");
         assert_eq!(report.entries[0].result, Relocated::Switched);
@@ -844,7 +856,11 @@ async fn the_relocation_never_materializes_the_object() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Retire, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Retire,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the retire runs");
         assert_eq!(
@@ -889,13 +905,13 @@ async fn a_destination_failure_half_way_allows_no_switch() {
     // construction (the read of the origin succeeds, the write cannot start).
     let migrator = Migrator::new(
         scenario.origin.clone() as Arc<dyn BlobStore>,
-        Arc::new(RefusingDestination::default()) as Arc<dyn BlobStore>,
+        Arc::new(RefusingDestination) as Arc<dyn BlobStore>,
         1 << 20,
         1 << 21,
     );
     let place = migrator.reserve("acct").expect("the place is free");
     let report = migrator
-        .migrate(&place, &[digest.clone()])
+        .migrate(&place, std::slice::from_ref(&digest))
         .await
         .expect("the migration runs");
     assert_eq!(
@@ -913,7 +929,11 @@ async fn a_destination_failure_half_way_allows_no_switch() {
     let relocator = scenario.relocator(ledger);
     let place = relocator.reserve("acct").expect("the place is free");
     let report = relocator
-        .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+        .relocate(
+            &place,
+            RelocateOperation::Switch,
+            std::slice::from_ref(&digest),
+        )
         .await
         .expect("the switch runs");
     assert_eq!(
@@ -944,7 +964,11 @@ async fn the_origin_is_never_retired_before_the_destination_verifies() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Switch,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the switch runs");
         assert_eq!(report.entries[0].result, Relocated::Switched);
@@ -960,7 +984,11 @@ async fn the_origin_is_never_retired_before_the_destination_verifies() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Retire, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Retire,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the retire runs");
         assert_eq!(
@@ -992,7 +1020,11 @@ async fn a_hold_in_force_stops_the_retirement_with_the_origin_intact() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Switch,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the switch runs");
         assert_eq!(report.entries[0].result, Relocated::Switched);
@@ -1000,7 +1032,11 @@ async fn a_hold_in_force_stops_the_retirement_with_the_origin_intact() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Retire, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Retire,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the retire runs");
         assert_eq!(
@@ -1030,7 +1066,11 @@ async fn a_hold_appearing_mid_retirement_puts_the_origin_back_pumped() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Switch,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the switch runs");
         assert_eq!(report.entries[0].result, Relocated::Switched);
@@ -1042,7 +1082,11 @@ async fn a_hold_appearing_mid_retirement_puts_the_origin_back_pumped() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Retire, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Retire,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the retire runs");
         assert_eq!(
@@ -1093,7 +1137,11 @@ async fn a_rollback_rebuilds_a_lost_origin_from_the_destination_pumped() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Switch,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the switch runs");
         assert_eq!(report.entries[0].result, Relocated::Switched);
@@ -1104,7 +1152,11 @@ async fn a_rollback_rebuilds_a_lost_origin_from_the_destination_pumped() {
     {
         let place = relocator.reserve("acct").expect("the place is free");
         let report = relocator
-            .relocate(&place, RelocateOperation::Rollback, &[digest.clone()])
+            .relocate(
+                &place,
+                RelocateOperation::Rollback,
+                std::slice::from_ref(&digest),
+            )
             .await
             .expect("the rollback runs");
         assert_eq!(
@@ -1156,7 +1208,7 @@ async fn no_operation_ever_touches_a_store_the_deployment_did_not_name() {
     ] {
         let place = relocator.reserve("acct").expect("the place is free");
         let _ = relocator
-            .relocate(&place, operation, &[digest.clone()])
+            .relocate(&place, operation, std::slice::from_ref(&digest))
             .await
             .expect("the operation runs");
     }

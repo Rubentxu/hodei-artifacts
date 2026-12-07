@@ -208,6 +208,7 @@ el patrón `HODEI_SECURITY__<CLAVE>` en mayúsculas (sección 2.1):
 | `content.repair_source_path` | ausente | Directorio con una copia verificable de los blobs (réplica o directorio de blobs de un backup, mismo formato `<ab>/<cd>/<digest>`) desde el que `POST /api/v1/repair` puede reparar. Debe existir; el servicio solo lo lee. Debe ser distinto de `cas_path` y no estar dentro de él. Sin él, o en un arranque sin perfil de grafo, la reparación responde 501. |
 | `content.repair_max_bytes` | `268435456` | Máximo de bytes que una reparación puede mover; también acota lo que lee/verifica del blob propio (por encima, 413). Debe ser > 0. |
 | `content.migration_destination_path` | ausente | Directorio **existente** con formato del CAS que recibe las copias verificadas de `POST /api/v1/storage/migrate`. Distinto de `cas_path` y de `repair_source_path`, sin contención mutua. Debe existir y resolverse (canonicalización estricta: si no, el servicio no arranca). Sin él (o sin perfil de grafo) la migración responde 501. El origen nunca se escribe ni se borra. |
+| `content.migration_destination` | ausente | El **segundo destino por referencia** de una migración (HSP-418, opt-in): lo que `migration_destination_path` no puede expresar, otro almacén S3 compatible, o un directorio por referencia. Tabla con `kind`: `kind = "filesystem"` y `path` (directorio existente, mismas reglas de exclusión que la forma por ruta), o `kind = "s3"` con la misma declaración que `[content.s3]` (`bucket`, `endpoint`, `region`, `tls`, `profile`, `part_size`, `max_inflight_parts`, `small_object_threshold`) para un cubo **distinto** del origen: el mismo cubo y endpoint es el almacén que el despliegue ya sirve y se rechaza al arrancar. Las credenciales nunca van aquí (las resuelve la cadena del SDK). Las dos claves de destino juntas (`migration_destination_path` y `migration_destination`) no arrancan: un despliegue nombra UN destino de migración. El destino entra por el mismo journal de ubicación y la misma autoridad Dgraph; switch, rollback y retirada siguen siendo operaciones explícitas con verificación y holds (HSP-325). |
 | `content.migration_max_blob_bytes` | `268435456` | Mayor blob que una migración mueve; uno mayor en el origen es `too_large` y no se lee (el `verify` previo de una copia ya existente en el destino sí lee el destino, sin tope). Memoria: hasta 2 migraciones x este valor. Debe ser > 0. |
 | `content.migration_max_request_bytes` | `1073741824` | Máximo de bytes copiados por petición (lo que no cabe queda `deferred`). Debe ser >= `migration_max_blob_bytes`. |
 | `content.hot_cache.enabled` | `false` | Caché caliente local de contenido ya verificado (HSP-416, LST-13), **opt-in**: apagada no se escribe nada en ningún disco y la lectura llega a la autoridad de contenido tal cual. Encendida, la segunda lectura de un mismo digest se sirve de un disco efímero local (NVMe, `emptyDir`) bajo cuota, y la autoridad solo paga el fallo de caché. No es una segunda fuente de verdad: perderla (caída del pod, directorio vaciado) es volver a frío, nunca un error ni una pérdida durable. La composición la monta DETRÁS del lector verificado y de las decisiones de autorización/trust, que se resuelven por petición con o sin caché: una revocación de acceso nunca se sirve desde un acierto de caché. |
@@ -436,12 +437,17 @@ por capacidad se rechaza con `503` (`unavailable`) y su `Retry-After`.
 ### 5.11 `[tiering]`
 
 La clave `tiering` de la configuración es la tabla `[tiering]` del fichero: el
-**asesor de tiering de solo lectura** (HSP-326). `GET
-/api/v1/storage/tiering/advice` recomienda, por digest, el tier en el que
-viviría un blob **dados los hechos que la plataforma tiene de verdad**, y cita
-cada hecho que usó. **Nunca coloca nada**: ejecutar un movimiento es otra tarea,
-con su propia acción de Cedar. Sin este bloque el endpoint responde `501`
-(`E_TIERING_UNAVAILABLE`), porque no hay escalera que aplicar.
+**asesor de tiering** (HSP-326). `GET /api/v1/storage/tiering/advice` recomienda,
+por digest, el tier en el que viviría un blob **dados los hechos que la
+plataforma tiene de verdad**, y cita cada hecho que usó. Por defecto es de **solo
+lectura** y nunca coloca nada. La mitad aplicable (HSP-418) es **opt-in**:
+solo con `placement_enabled = true` puede construirse el ejecutor de colocación,
+y aun así ninguna colocación ocurre sin una **decisión explícita** que nombre el
+digest, el tier y quién decidió — no hay planificación, ni temporizador, ni ruta
+alguna que coloque por recomendación. Una colocación copia y verifica con la
+maquinaria de migración del despliegue y cambia las lecturas solo por el journal
+de ubicación; nunca retira el origen ni borra nada. Sin este bloque el endpoint
+responde `501` (`E_TIERING_UNAVAILABLE`), porque no hay escalera que aplicar.
 
 Un blob es **elegible** para un tier cuando se cumplen todas sus condiciones:
 tiene al menos `min_age_secs` de antigüedad (si el almacén no guarda fecha, la
@@ -450,7 +456,10 @@ edad se desconoce y solo cumple un tier con `min_age_secs = 0`), mide al menos
 repositorio. La recomendación es el tier elegible **más frío**; el más caliente
 no lleva condiciones, así que siempre hay uno. Los hechos que la plataforma no
 registra (frecuencia de acceso y última lectura) no se inventan: se listan en
-`missing_facts`.
+`missing_facts`. Lo que un backend S3 sí mide de verdad — los contadores de
+ruta de lectura de HSP-415 (`gets`, `heads`, `range_gets`, `bytes_served`) — se
+cita tal cual, a nivel de almacén y con su procedencia (`read_facts`); un
+backend sin contadores (el almacén de ficheros) lo declara, nunca lo estima.
 
 | Clave | Por defecto | Variable de entorno | Qué hace |
 | --- | --- | --- | --- |
@@ -461,6 +470,7 @@ registra (frecuencia de acceso y última lectura) no se inventan: se listan en
 | `max_response_bytes` | `262144` (256 KiB) | `HODEI_TIERING__MAX_RESPONSE_BYTES` | Bytes máximos de una respuesta (1024 a 4 MiB). |
 | `timeout_secs` | `20` | `HODEI_TIERING__TIMEOUT_SECS` | Plazo de una petición (1 a 120). Vencido, la respuesta es `504`. |
 | `max_concurrent` | `4` | `HODEI_TIERING__MAX_CONCURRENT` | Peticiones asesoradas a la vez (1 a 32). Sin sitio, la respuesta es `429` (`E_TIERING_BUSY`). |
+| `placement_enabled` | `false` | `HODEI_TIERING__PLACEMENT_ENABLED` | HSP-418: hace al asesor **aplicable** (opt-in). Solo con esta clave a `true` puede construirse el ejecutor de colocación sobre la maquinaria de migración del despliegue (`content.migration_destination` o `migration_destination_path`), y toda colocación exige una decisión explícita que nombre digest, tier y quién decidió: los hechos del blob deben satisfacer el tier elegido (una edad desconocida no satisface un `min_age_secs > 0`). `false` — el valor por defecto — deja el asesor de solo lectura para siempre: nada coloca nada por recomendación. |
 
 Cada entrada de la escalera (`[[tiering.tiers]]`):
 
