@@ -226,6 +226,17 @@ pipeline {
                                     // pequeno es un numero y las corrupciones se rechazan antes
                                     // de emitir bytes.
                                     "--test hsp417_range_integrity_manifest",
+                                    // HSP-415: el diagnostico del coste real del data plane
+                                    // (LST-12): los contadores existentes agregados en un
+                                    // snapshot legible, con vocabulario de etiquetas acotado
+                                    // y consejo que solo cita contadores medidos; en proceso
+                                    // y determinista, sin contenedores.
+                                    "--test hsp415_data_plane_diagnostic",
+                                    // HSP-415: la ocupacion cero tras cancelacion (AC#1):
+                                    // la escritura cancelada devuelve slot y reserva al
+                                    // plano conjunto; el pulso lo muestra en calma. En
+                                    // proceso, sin contenedores.
+                                    "--test hsp415_budget_cancellation",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",

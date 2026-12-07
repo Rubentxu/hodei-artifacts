@@ -1218,6 +1218,152 @@ impl hodei_hub::verified_read::VerifiedReadGate for UploadBudget {
     }
 }
 
+/// The closed vocabulary of the saturation notes (HSP-415): the
+/// classes whose MEASURED availability can run out. Eight words; the
+/// class a deployment declared unlimited has nothing to run out and
+/// names nothing here.
+pub const THE_SATURATION_NOTES: [&str; 8] = [
+    "upload_slots",
+    "pool",
+    "validation_slots",
+    "multipart_sessions",
+    "multipart_bytes",
+    "maintenance_transfers",
+    "maintenance_bytes",
+    "spool",
+];
+
+/// One saturation note, from the closed vocabulary: the fact that a
+/// class's measured availability reached zero at the pulse's instant.
+/// It is a fact of the instant, never a throughput claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaturationNote {
+    /// The upload turnstile has no slot left.
+    UploadSlots,
+    /// The joint pool has no byte permit left.
+    Pool,
+    /// The validation class has no turn left.
+    ValidationSlots,
+    /// The sessions class admits no staging stream more.
+    MultipartSessions,
+    /// The multipart class's byte share is spent.
+    MultipartBytes,
+    /// The maintenance class has no transfer turn left.
+    MaintenanceTransfers,
+    /// The maintenance class's byte share is spent.
+    MaintenanceBytes,
+    /// The staging disk gate has no byte permit left.
+    Spool,
+}
+
+impl SaturationNote {
+    /// The word of the bounded vocabulary.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UploadSlots => "upload_slots",
+            Self::Pool => "pool",
+            Self::ValidationSlots => "validation_slots",
+            Self::MultipartSessions => "multipart_sessions",
+            Self::MultipartBytes => "multipart_bytes",
+            Self::MaintenanceTransfers => "maintenance_transfers",
+            Self::MaintenanceBytes => "maintenance_bytes",
+            Self::Spool => "spool",
+        }
+    }
+}
+
+/// The staging disk's reading: the DECLARED ceiling next to the
+/// MEASURED availability. `available_bytes` is `None` when the
+/// deployment declared the spool unlimited -- there is no permit to
+/// read, and unlimited is shown as unlimited, never as zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpoolPulse {
+    /// The declared staging ceiling in bytes; `0` is the DECLARED
+    /// unlimited.
+    pub declared_limit_bytes: usize,
+    /// The measured free staging bytes; `None` when the deployment
+    /// declared the spool unlimited.
+    pub available_bytes: Option<usize>,
+}
+
+/// The pulse of the budget at one instant (HSP-415): the MEASURED
+/// availability of the pool, the upload slots and every joint class,
+/// next to the DECLARED bounds they live under. Facts for the data
+/// plane's diagnostic; no throughput is certified here, and nothing
+/// that was not measured is claimed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetPulse {
+    /// Whether the joint classes are active.
+    pub joint: bool,
+    /// The declared profile the resolution came from, when joint.
+    pub profile: Option<&'static str>,
+    /// The declared per-replica pool, when joint.
+    pub per_replica_bytes: Option<usize>,
+    /// The declared replicas, when joint.
+    pub replicas: Option<u32>,
+    /// The declared deployment ceiling: per replica TIMES replicas.
+    /// Exposed, never enforced.
+    pub deployment_ceiling_bytes: Option<usize>,
+    /// The MEASURED free bytes of the joint pool (the upload
+    /// admission's own semaphore).
+    pub available_pool_bytes: usize,
+    /// The MEASURED free upload slots.
+    pub available_upload_slots: usize,
+    /// The MEASURED free validation turns, when joint.
+    pub available_validation_slots: Option<usize>,
+    /// The MEASURED free staging streams, when joint.
+    pub available_multipart_sessions: Option<usize>,
+    /// The MEASURED free bytes of the multipart class's share, when
+    /// joint.
+    pub available_multipart_bytes: Option<usize>,
+    /// The MEASURED free maintenance turns, when joint.
+    pub available_maintenance_transfers: Option<usize>,
+    /// The MEASURED free bytes of the maintenance class's share, when
+    /// joint.
+    pub available_maintenance_bytes: Option<usize>,
+    /// The staging disk's reading, when joint.
+    pub spool: Option<SpoolPulse>,
+    /// The recorded validation verdicts (the bounded registry).
+    pub recorded_verdicts: usize,
+}
+
+impl BudgetPulse {
+    /// The classes whose MEASURED availability reached zero at this
+    /// instant; empty when every measured permit is in place. Only the
+    /// measured availability names a saturation: the declared bounds
+    /// never do.
+    pub fn the_saturation(&self) -> Vec<SaturationNote> {
+        let mut notes = Vec::new();
+        if self.available_upload_slots == 0 {
+            notes.push(SaturationNote::UploadSlots);
+        }
+        if self.available_pool_bytes == 0 {
+            notes.push(SaturationNote::Pool);
+        }
+        if self.available_validation_slots == Some(0) {
+            notes.push(SaturationNote::ValidationSlots);
+        }
+        if self.available_multipart_sessions == Some(0) {
+            notes.push(SaturationNote::MultipartSessions);
+        }
+        if self.available_multipart_bytes == Some(0) {
+            notes.push(SaturationNote::MultipartBytes);
+        }
+        if self.available_maintenance_transfers == Some(0) {
+            notes.push(SaturationNote::MaintenanceTransfers);
+        }
+        if self.available_maintenance_bytes == Some(0) {
+            notes.push(SaturationNote::MaintenanceBytes);
+        }
+        if let Some(spool) = &self.spool
+            && spool.available_bytes == Some(0)
+        {
+            notes.push(SaturationNote::Spool);
+        }
+        notes
+    }
+}
+
 /// Shared process-wide upload memory and concurrency gate.
 #[derive(Debug, Clone)]
 pub struct UploadBudget {
@@ -1291,6 +1437,38 @@ impl UploadBudget {
     /// Whether the joint classes are active.
     pub fn is_joint(&self) -> bool {
         self.joint.is_some()
+    }
+
+    /// The pulse of the budget at one instant (HSP-415): the MEASURED
+    /// availability of the pool, the upload slots and every joint
+    /// class, next to the DECLARED bounds they live under. Exposure
+    /// only: nothing is enforced here, nothing is inferred -- the
+    /// permits are read, the limits are quoted.
+    pub fn the_budget_pulse(&self) -> BudgetPulse {
+        let joint = self.joint.as_ref();
+        BudgetPulse {
+            joint: joint.is_some(),
+            profile: joint.map(|plane| plane.limits.profile.as_str()),
+            per_replica_bytes: joint.map(|plane| plane.limits.per_replica_bytes),
+            replicas: joint.map(|plane| plane.limits.replicas),
+            deployment_ceiling_bytes: joint.map(|plane| plane.limits.the_deployment_ceiling()),
+            available_pool_bytes: self.bytes.available_permits(),
+            available_upload_slots: self.slots.available_permits(),
+            available_validation_slots: joint
+                .map(|plane| plane.validation_slots.available_permits()),
+            available_multipart_sessions: joint
+                .map(|plane| plane.multipart_sessions.available_permits()),
+            available_multipart_bytes: joint.map(|plane| plane.multipart_bytes.available_permits()),
+            available_maintenance_transfers: joint
+                .map(|plane| plane.maintenance_transfers.available_permits()),
+            available_maintenance_bytes: joint
+                .map(|plane| plane.maintenance_bytes.available_permits()),
+            spool: joint.map(|plane| SpoolPulse {
+                declared_limit_bytes: plane.limits.max_spool_bytes,
+                available_bytes: plane.spool.as_ref().map(|spool| spool.available_permits()),
+            }),
+            recorded_verdicts: self.recorded_verdicts(),
+        }
     }
 
     /// The resolved joint limits, when the budget is joint.
@@ -3359,5 +3537,161 @@ impl hodei_hub_s3::TransferBudget for MultipartBudgetAdapter {
         self.budget
             .try_multipart_bytes(bytes)
             .map(|lease| Box::new(LeaseBytesGuard(lease)) as Box<dyn hodei_hub_s3::BytesGuard>)
+    }
+}
+
+/// The budget pulse tests (HSP-415, LST-12).
+///
+/// The battery holds the budget's EXPOSURE contract: measured
+/// availability next to declared bounds, the declared unlimited shown
+/// as such, and a saturation named ONLY from measured availability.
+/// The RED probe of this contract was the previous commit; this one
+/// holds the delivered exposure to its word.
+#[cfg(test)]
+mod hsp415_budget_pulse_tests {
+    use super::*;
+
+    /// A small deterministic joint budget: a pool of 1024 bytes, two
+    /// upload slots, and a spool DECLARED unlimited (`0`).
+    fn a_joint_budget() -> UploadBudget {
+        UploadBudget::the_joint_budget(
+            UploadBudgetLimits {
+                max_metadata_bytes: 1024,
+                max_payload_bytes: 4096,
+                max_in_flight_bytes: 1024,
+                max_concurrent_uploads: 2,
+                acquire_timeout: Duration::ZERO,
+                retry_after_secs: 1,
+            },
+            DataPlaneLimits {
+                profile: BudgetProfile::Lean,
+                max_concurrent_validations: 1,
+                max_multipart_sessions: 2,
+                max_multipart_bytes: 1024,
+                max_maintenance_transfers: 1,
+                max_maintenance_bytes: 256,
+                max_concurrent_per_account: 0,
+                max_spool_bytes: 0,
+                replicas: 2,
+                per_replica_bytes: 1024,
+            },
+        )
+    }
+
+    /// The pulse names the MEASURED availability of the pool and the
+    /// classes next to the DECLARED bounds they live under; the
+    /// declared unlimited spool shows as such, not as a zero.
+    #[test]
+    fn the_pulse_names_measured_availability_next_to_declared_bounds() {
+        let budget = a_joint_budget();
+        let pulse = budget.the_budget_pulse();
+        assert!(pulse.joint);
+        assert_eq!(pulse.profile, Some("lean"));
+        assert_eq!(pulse.per_replica_bytes, Some(1024));
+        assert_eq!(pulse.replicas, Some(2));
+        assert_eq!(pulse.deployment_ceiling_bytes, Some(2048));
+        assert_eq!(pulse.available_pool_bytes, 1024);
+        assert_eq!(pulse.available_upload_slots, 2);
+        assert_eq!(pulse.available_validation_slots, Some(1));
+        assert_eq!(pulse.available_multipart_sessions, Some(2));
+        assert_eq!(pulse.available_multipart_bytes, Some(1024));
+        assert_eq!(pulse.available_maintenance_transfers, Some(1));
+        assert_eq!(pulse.available_maintenance_bytes, Some(256));
+        let spool = pulse.spool.expect("el pulso conjunto lleva el spool");
+        assert_eq!(spool.declared_limit_bytes, 0);
+        assert_eq!(
+            spool.available_bytes, None,
+            "lo declarado ilimitado no tiene permiso que leer: se muestra como tal"
+        );
+    }
+
+    /// The measured availability MOVES with the permits taken and
+    /// returns when the lease dies: the pulse is a fact of the instant,
+    /// never a cached estimate.
+    #[test]
+    fn the_measured_availability_moves_with_the_permits_taken() {
+        let budget = a_joint_budget();
+        let lease = budget
+            .try_multipart_bytes(512)
+            .expect("media pool cabe en la clase");
+        let pulse = budget.the_budget_pulse();
+        assert_eq!(pulse.available_pool_bytes, 512);
+        assert_eq!(pulse.available_multipart_bytes, Some(512));
+        drop(lease);
+        let pulse = budget.the_budget_pulse();
+        assert_eq!(pulse.available_pool_bytes, 1024);
+        assert_eq!(pulse.available_multipart_bytes, Some(1024));
+    }
+
+    /// The saturation is named ONLY from the measured availability: a
+    /// quiet pool names nothing, a drained pool names its classes.
+    #[test]
+    fn the_saturation_shows_only_from_measured_availability() {
+        let budget = a_joint_budget();
+        assert!(
+            budget.the_budget_pulse().the_saturation().is_empty(),
+            "una pool en calma no nombra saturacion"
+        );
+        let _first = budget
+            .try_multipart_bytes(512)
+            .expect("la primera mitad entra");
+        let _second = budget
+            .try_multipart_bytes(512)
+            .expect("la segunda mitad agota la pool");
+        let notes = budget.the_budget_pulse().the_saturation();
+        assert!(
+            notes.contains(&SaturationNote::Pool),
+            "la pool medida a cero se nombra: {notes:?}"
+        );
+        assert!(
+            notes.contains(&SaturationNote::MultipartBytes),
+            "la clase multipart medida a cero se nombra: {notes:?}"
+        );
+    }
+
+    /// A standalone budget declares what it does not bound: no profile,
+    /// no spool, and the plain pool it has always bounded.
+    #[test]
+    fn a_standalone_budget_declares_what_it_does_not_bound() {
+        let budget = UploadBudget::for_body_limit(4096);
+        let pulse = budget.the_budget_pulse();
+        assert!(!pulse.joint);
+        assert_eq!(pulse.profile, None, "sin plano conjunto no hay perfil");
+        assert_eq!(pulse.per_replica_bytes, None);
+        assert_eq!(
+            pulse.spool, None,
+            "el presupuesto aislato no acota el staging disk y lo declara"
+        );
+        assert_eq!(pulse.available_pool_bytes, DEFAULT_MAX_IN_FLIGHT_BYTES);
+        assert_eq!(pulse.available_upload_slots, DEFAULT_MAX_CONCURRENT_UPLOADS);
+        assert!(pulse.the_saturation().is_empty());
+    }
+
+    /// The saturation vocabulary is closed: every note the pulse can
+    /// name is in the declared list, without duplicates.
+    #[test]
+    fn the_saturation_vocabulary_is_closed() {
+        let notes = [
+            SaturationNote::UploadSlots,
+            SaturationNote::Pool,
+            SaturationNote::ValidationSlots,
+            SaturationNote::MultipartSessions,
+            SaturationNote::MultipartBytes,
+            SaturationNote::MaintenanceTransfers,
+            SaturationNote::MaintenanceBytes,
+            SaturationNote::Spool,
+        ];
+        assert_eq!(notes.len(), THE_SATURATION_NOTES.len());
+        for note in notes {
+            assert!(
+                THE_SATURATION_NOTES.contains(&note.as_str()),
+                "la nota `{}` no esta en el vocabulario declarado",
+                note.as_str()
+            );
+        }
+        let mut seen = THE_SATURATION_NOTES.to_vec();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), THE_SATURATION_NOTES.len());
     }
 }

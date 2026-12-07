@@ -333,6 +333,77 @@ impl WriteRouteCounters {
     }
 }
 
+/// The counters of one store's READ route (HSP-415 AC#1): every wire
+/// operation the reads spend is counted at the attempt -- the GET
+/// whole, the Range GET, the HEAD, whatever its verdict -- and the
+/// bytes actually served are counted as they are delivered, so the
+/// read cost is READ, not inferred. The integrity verdicts the read
+/// route raises -- a digest that does not match (`Corrupted`) or a
+/// length that lied (`LengthMismatch`) -- are counted too: an
+/// observable refusal, never a silent one. The counters live on the
+/// store and travel (shared) into every read session it opens, the
+/// same way the write route's do.
+#[derive(Debug, Default)]
+pub struct ReadRouteCounters {
+    gets: AtomicU64,
+    range_gets: AtomicU64,
+    heads: AtomicU64,
+    bytes_served: AtomicU64,
+    integrity_failures: AtomicU64,
+}
+
+/// One instant of [`ReadRouteCounters`]: the numbers the read route's
+/// diagnostic reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ReadRouteSnapshot {
+    /// Whole-object `GetObject` calls, attempted ones included.
+    pub gets: u64,
+    /// `GetObject` calls with a Range, attempted ones included.
+    pub range_gets: u64,
+    /// `HeadObject` calls, attempted ones included.
+    pub heads: u64,
+    /// The bytes the read route actually served, whole and ranged,
+    /// delivered to the caller.
+    pub bytes_served: u64,
+    /// The read route's integrity verdicts: `Corrupted` digests and
+    /// `LengthMismatch` lies the route refused to serve past.
+    pub integrity_failures: u64,
+}
+
+impl ReadRouteCounters {
+    fn the_get(&self) {
+        self.gets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn the_range_get(&self) {
+        self.range_gets.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn the_head(&self) {
+        self.heads.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn the_bytes_served(&self, bytes: u64) {
+        self.bytes_served.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    fn the_integrity_failure(&self) {
+        self.integrity_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The instant of the counters.
+    pub fn the_snapshot(&self) -> ReadRouteSnapshot {
+        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        ReadRouteSnapshot {
+            gets: of(&self.gets),
+            range_gets: of(&self.range_gets),
+            heads: of(&self.heads),
+            bytes_served: of(&self.bytes_served),
+            integrity_failures: of(&self.integrity_failures),
+        }
+    }
+}
+
 /// The content store on an S3-compatible Object Store.
 ///
 /// The client arrives built from outside, with the credential chain that
@@ -355,6 +426,10 @@ pub struct S3BlobStore {
     /// session the store opens, so the whole route's cost is one
     /// snapshot.
     counters: Arc<WriteRouteCounters>,
+    /// The read route's counters (HSP-415 AC#1): shared with every
+    /// read session the store opens, so the whole route's cost is one
+    /// snapshot.
+    read_counters: Arc<ReadRouteCounters>,
 }
 
 impl std::fmt::Debug for S3BlobStore {
@@ -380,6 +455,7 @@ impl S3BlobStore {
             capabilities,
             gate: Arc::new(tokio::sync::Mutex::new(())),
             counters: Arc::new(WriteRouteCounters::default()),
+            read_counters: Arc::new(ReadRouteCounters::default()),
         })
     }
 
@@ -395,6 +471,13 @@ impl S3BlobStore {
     /// since the store was built.
     pub fn the_write_route_snapshot(&self) -> WriteRouteSnapshot {
         self.counters.the_snapshot()
+    }
+
+    /// The instant of the read route's counters (HSP-415 AC#1): the
+    /// GETs, HEADs and Range GETs every read spent, the bytes actually
+    /// served, and the integrity verdicts the route raised.
+    pub fn the_read_route_snapshot(&self) -> ReadRouteSnapshot {
+        self.read_counters.the_snapshot()
     }
 
     /// The memory limits the route decision lives under: the small
@@ -1106,6 +1189,7 @@ impl BlobStore for S3BlobStore {
             capabilities: self.capabilities,
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
+            read_counters: Arc::clone(&self.read_counters),
             upload_key: staging_key,
             upload_id: None,
             route: WriteRoute::Staging,
@@ -1182,6 +1266,7 @@ impl BlobStore for S3BlobStore {
             capabilities: self.capabilities,
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
+            read_counters: Arc::clone(&self.read_counters),
             upload_key: blob_key(expected),
             upload_id: None,
             route: WriteRoute::Direct,
@@ -1367,6 +1452,7 @@ impl BlobStore for S3BlobStore {
             capabilities: self.capabilities,
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
+            read_counters: Arc::clone(&self.read_counters),
             upload_key: key.to_owned(),
             upload_id: Some(upload_id.to_owned()),
             route,
@@ -1397,6 +1483,9 @@ impl BlobStore for S3BlobStore {
         if policy == ReadPolicy::Verify {
             let found = ContentDigest::of_bytes(&bytes);
             if found != *digest {
+                // The digest lie is the read route's observable
+                // integrity failure (HSP-415 AC#1).
+                self.read_counters.the_integrity_failure();
                 return Err(BlobError::Corrupted {
                     expected: digest.clone(),
                     found,
@@ -1427,6 +1516,7 @@ impl BlobStore for S3BlobStore {
             return Ok(Vec::new());
         }
         if offset > size {
+            self.read_counters.the_integrity_failure();
             return Err(BlobError::LengthMismatch {
                 expected: length,
                 found: 0,
@@ -1434,6 +1524,7 @@ impl BlobStore for S3BlobStore {
         }
         let available = size - offset;
         if length > available {
+            self.read_counters.the_integrity_failure();
             return Err(BlobError::LengthMismatch {
                 expected: length,
                 found: available,
@@ -1443,13 +1534,13 @@ impl BlobStore for S3BlobStore {
             let whole = self.read(digest, None).await?;
             let start = offset as usize;
             let end = start + length as usize;
-            return whole
-                .get(start..end)
-                .map(<[u8]>::to_vec)
-                .ok_or(BlobError::LengthMismatch {
+            return whole.get(start..end).map(<[u8]>::to_vec).ok_or_else(|| {
+                self.read_counters.the_integrity_failure();
+                BlobError::LengthMismatch {
                     expected: length,
                     found: whole.len() as u64,
-                });
+                }
+            });
         }
         let range = format!("bytes={}-{}", offset, offset + length - 1);
         let bytes = self.read(digest, Some(&range)).await?;
@@ -1457,6 +1548,7 @@ impl BlobStore for S3BlobStore {
             // The object changed size between the HEAD and the GET: the requested
             // range is no longer what is there. It says how much there is, it does not
             // return a half range.
+            self.read_counters.the_integrity_failure();
             return Err(BlobError::LengthMismatch {
                 expected: length,
                 found: bytes.len() as u64,
@@ -1495,6 +1587,7 @@ impl BlobStore for S3BlobStore {
                 if let Some(expected) = request.expected_length
                     && expected != total
                 {
+                    self.read_counters.the_integrity_failure();
                     return Err(BlobError::LengthMismatch {
                         expected,
                         found: total,
@@ -1508,6 +1601,7 @@ impl BlobStore for S3BlobStore {
                         length: total,
                     },
                     stream: Some(got.body),
+                    counters: Arc::clone(&self.read_counters),
                     read: 0,
                     open: true,
                 }))
@@ -1525,12 +1619,14 @@ impl BlobStore for S3BlobStore {
                 if let Some(expected) = request.expected_length
                     && expected != total
                 {
+                    self.read_counters.the_integrity_failure();
                     return Err(BlobError::LengthMismatch {
                         expected,
                         found: total,
                     });
                 }
                 if the_range.offset > total {
+                    self.read_counters.the_integrity_failure();
                     return Err(BlobError::LengthMismatch {
                         expected: the_range.length,
                         found: total.saturating_sub(the_range.offset),
@@ -1544,6 +1640,7 @@ impl BlobStore for S3BlobStore {
                         length: 0,
                     },
                     stream: None,
+                    counters: Arc::clone(&self.read_counters),
                     read: 0,
                     open: true,
                 }))
@@ -1583,6 +1680,7 @@ impl BlobStore for S3BlobStore {
                 // `read_range` gives, the same numbers.
                 let available = total.saturating_sub(served_start);
                 if the_range.length > available {
+                    self.read_counters.the_integrity_failure();
                     return Err(BlobError::LengthMismatch {
                         expected: the_range.length,
                         found: available,
@@ -1601,6 +1699,7 @@ impl BlobStore for S3BlobStore {
                 if let Some(expected) = request.expected_length
                     && expected != total
                 {
+                    self.read_counters.the_integrity_failure();
                     return Err(BlobError::LengthMismatch {
                         expected,
                         found: total,
@@ -1614,6 +1713,7 @@ impl BlobStore for S3BlobStore {
                         length: the_range.length,
                     },
                     stream: Some(got.body),
+                    counters: Arc::clone(&self.read_counters),
                     read: 0,
                     open: true,
                 }))
@@ -1915,6 +2015,9 @@ impl ConditionalBlob for S3BlobStore {
 impl S3BlobStore {
     /// The blob header: length and date, or `NotFound`.
     async fn head(&self, digest: &ContentDigest) -> Result<Option<u64>, BlobError> {
+        // The HEAD is counted at the attempt: an operation spent,
+        // whatever its verdict (HSP-415 AC#1).
+        self.read_counters.the_head();
         match self
             .client
             .head_object()
@@ -1943,6 +2046,13 @@ impl S3BlobStore {
         if let Some(range) = range {
             request = request.range(range);
         }
+        // The GET is counted at the attempt, whole or ranged: an
+        // operation spent, whatever its verdict (HSP-415 AC#1).
+        if range.is_some() {
+            self.read_counters.the_range_get();
+        } else {
+            self.read_counters.the_get();
+        }
         let got = match request.send().await {
             Ok(got) => got,
             Err(error) if is_not_found(&error) => return Err(BlobError::NotFound),
@@ -1953,7 +2063,13 @@ impl S3BlobStore {
             .collect()
             .await
             .map_err(|error| Self::unavailable("stream the content", error))?;
-        Ok(body.into_bytes().to_vec())
+        let bytes = body.into_bytes();
+        // Counted when the body is collected, BEFORE the Verify verdict: a
+        // corrupted GET still reports its bytes here even though the caller
+        // receives none (the refusal is counted apart as an integrity
+        // failure).
+        self.read_counters.the_bytes_served(bytes.len() as u64);
+        Ok(bytes.to_vec())
     }
 
     /// The one GET of a read session, whole or ranged. The body is NOT
@@ -1975,6 +2091,13 @@ impl S3BlobStore {
         if let Some(range) = range {
             request = request.range(range);
         }
+        // The session's GET is counted at the attempt, whole or ranged
+        // (HSP-415 AC#1).
+        if range.is_some() {
+            self.read_counters.the_range_get();
+        } else {
+            self.read_counters.the_get();
+        }
         match request.send().await {
             Ok(got) => Ok(got),
             Err(error) if is_not_found(&error) => Err(BlobError::NotFound),
@@ -1982,6 +2105,7 @@ impl S3BlobStore {
                 if ProvideErrorMetadata::code(&error) == Some("InvalidRange")
                     || ProvideErrorMetadata::code(&error) == Some("InvalidArgument") =>
             {
+                self.read_counters.the_integrity_failure();
                 Err(BlobError::LengthMismatch {
                     expected: asked_length.unwrap_or(0),
                     found: 0,
@@ -2019,6 +2143,10 @@ fn the_content_range_of(header: &str) -> Option<(u64, u64, u64)> {
 pub struct S3BlobReadSession {
     info: ReadSessionInfo,
     stream: Option<ByteStream>,
+    /// The read route's counters (HSP-415 AC#1): the bytes the session
+    /// delivers are served bytes, and a length lie it refuses is an
+    /// observable integrity failure.
+    counters: Arc<ReadRouteCounters>,
     read: u64,
     open: bool,
 }
@@ -2051,6 +2179,7 @@ impl BlobReadSession for S3BlobReadSession {
                 if self.read > self.info.length {
                     // The transport served more than the interval it
                     // declared: a length lie. It is not served.
+                    self.counters.the_integrity_failure();
                     let error = BlobError::LengthMismatch {
                         expected: self.info.length,
                         found: self.read,
@@ -2063,11 +2192,15 @@ impl BlobReadSession for S3BlobReadSession {
                     // and the session stays open, answering `None`.
                     self.stream = None;
                 }
+                // The bytes the caller receives are the served bytes
+                // (HSP-415 AC#1).
+                self.counters.the_bytes_served(chunk.len() as u64);
                 Ok(Some(chunk))
             }
             // The transport closed cleanly before the promised length: a
             // short response is a length lie, and it is named as such.
             Ok(None) => {
+                self.counters.the_integrity_failure();
                 let error = BlobError::LengthMismatch {
                     expected: self.info.length,
                     found: self.read,
@@ -2170,6 +2303,10 @@ pub struct S3BlobWriteSession {
     /// The route's counters (HSP-412 AC4), shared with the store: every
     /// operation the session spends is one increment the snapshot sees.
     counters: Arc<WriteRouteCounters>,
+    /// The read route's counters (HSP-415 AC#1), shared with the store:
+    /// the reads the session's own paths spend (a stamp's HEAD, a
+    /// verification) count where every other read counts.
+    read_counters: Arc<ReadRouteCounters>,
     /// The key the upload lives on: a staging key outside the blob
     /// space, or -- direct route -- the CAS key of the declared digest.
     upload_key: String,
@@ -2221,6 +2358,7 @@ impl S3BlobWriteSession {
             capabilities: self.capabilities,
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
+            read_counters: Arc::clone(&self.read_counters),
         }
     }
 
@@ -3765,6 +3903,7 @@ mod hsp403_flush_part_reservation_tests {
             capabilities: S3Capabilities::for_profile(S3BackendProfile::Unknown),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             counters: Arc::new(WriteRouteCounters::default()),
+            read_counters: Arc::new(ReadRouteCounters::default()),
             upload_key: "staging/offline".to_owned(),
             upload_id: Some("offline-upload".to_owned()),
             route: WriteRoute::Staging,

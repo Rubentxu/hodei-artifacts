@@ -46,13 +46,18 @@
 
 mod budget;
 mod capabilities;
+mod observability;
 mod store;
 
 pub use budget::{BytesGuard, SessionGuard, TransferBudget};
 pub use capabilities::{
     CapabilityState, DECLARATION_DATE, S3BackendProfile, S3Capabilities, S3Operation,
 };
+pub use observability::{
+    Advice, AdviceCode, BackendProvenance, GateReading, OperationLabel, RangeReading, ReadReading,
+    THE_ADVICE_CODES, THE_LABELS, THE_MEASURED_FIELDS, WriteRouteDiagnostic,
+};
 pub use store::{
-    S3BlobConfig, S3BlobConfigError, S3BlobStore, SMALL_OBJECT_THRESHOLD, WriteRouteCounters,
-    WriteRouteLimits, WriteRouteSnapshot,
+    ReadRouteCounters, ReadRouteSnapshot, S3BlobConfig, S3BlobConfigError, S3BlobStore,
+    SMALL_OBJECT_THRESHOLD, WriteRouteCounters, WriteRouteLimits, WriteRouteSnapshot,
 };
