@@ -250,7 +250,7 @@ pipeline {
                                     // plano conjunto; el pulso lo muestra en calma. En
                                     // proceso, sin contenedores.
                                     "--test hsp415_budget_cancellation",
-                                    // HSP-422: el spool verificado (LSR-01) escribible,
+                                    // El spool verificado escribible,
                                     // finito y operativo en los perfiles reales: la
                                     // descarga de 2 MiB bajo un rootfs de solo lectura
                                     // (simulado con un fichero donde el CAS no puede

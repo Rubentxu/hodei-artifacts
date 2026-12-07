@@ -490,7 +490,7 @@ pub async fn assemble_graph_profile(
     // dispatcher in production (same state as the embedded profile).
     let _ = &outbox;
 
-    // The verified spool (HSP-422/LSR-01): the private, EPHEMERAL place
+    // The verified spool: the private, EPHEMERAL place
     // the strict read above 1 MiB stages in, declared by the deployment
     // and decoupled from the durable CAS — never derived from it, never
     // falling back to it. The preflight is loud on purpose: an unwritable

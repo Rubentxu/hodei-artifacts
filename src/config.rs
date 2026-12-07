@@ -287,11 +287,11 @@ pub struct ContentConfig {
     /// Default: absent.
     #[serde(default)]
     pub migration_destination: Option<MigrationDestination>,
-    // HSP-422 (LSR-01): the verified spool, appended after the migration
-    // destination section: nothing above is reordered.
-    /// Where the verified read stages content above 1 MiB (HSP-422,
-    /// LSR-01): the private spool the strict reader writes to while it
-    /// verifies, and serves from once the digest matches.
+    // The verified spool, appended after the migration destination
+    // section: nothing above is reordered.
+    /// Where the verified read stages content above 1 MiB: the private
+    /// spool the strict reader writes to while it verifies, and serves
+    /// from once the digest matches.
     ///
     /// The spool is EPHEMERAL scratch: it is never a second content
     /// authority, the garbage collector and the scrub never look at it,
@@ -808,7 +808,7 @@ impl ContentConfig {
                 }
             }
         }
-        // The verified spool (HSP-422/LSR-01): an explicit path must name
+        // The verified spool: an explicit path must name
         // a directory, and it must stay DECOUPLED from the durable CAS.
         // The default resolution is a sibling of the CAS, never inside it;
         // a declaration that would couple the scratch disk to the one
@@ -1008,16 +1008,16 @@ impl ContentConfig {
         }
     }
 
-    /// The directory the verified read (HSP-405) stages content above
-    /// 1 MiB in: the declared spool path, DECOUPLED from the durable CAS
-    /// (HSP-422/LSR-01). This is the one resolution seam: the profile
+    /// The directory the verified read stages content above
+    /// 1 MiB in: the declared spool path, DECOUPLED from the durable CAS.
+    /// This is the one resolution seam: the profile
     /// wiring, the boot preflight and any diagnostic read the spool place
     /// through it, and none of them ever derives it from `cas_path`.
     pub fn the_verified_spool_dir(&self) -> std::path::PathBuf {
         std::path::PathBuf::from(&self.verified_spool_path)
     }
 
-    /// Preflight of the verified spool (HSP-422/LSR-01, AC#2): the place
+    /// Preflight of the verified spool: the place
     /// must exist and be writable, and whatever the LAST life of this
     /// replica left behind is reclaimed — the spool files the strict
     /// reader names (`verified-<pid>-<nanos>-<counter>.spool`, the same
@@ -1819,10 +1819,10 @@ pub struct UploadBudgetConfig {
     /// Default: 0 (the declared unlimited).
     #[serde(default)]
     pub max_concurrent_per_account: Option<usize>,
-    /// Staging disk ceiling, in bytes (HSP-403 AC#2; HSP-422/LSR-01): the
+    /// Staging disk ceiling, in bytes: the
     /// spool gate is its own budget, not the RAM pool. It is FINITE by
-    /// default — an undeclared disk budget was an unlimited one, which is
-    /// exactly the flagged P0 — and an explicit `0` remains the DECLARED
+    /// default — an undeclared disk budget must never amount to an
+    /// unlimited one — and an explicit `0` remains the DECLARED
     /// unlimited for the deployment that measured its margin and wants
     /// it. Must be at most `u32::MAX` spool permits (1 MiB each), so any
     /// single admission inside the ceiling converts to permits.
@@ -1901,7 +1901,7 @@ impl UploadBudgetConfig {
     /// the whole pool) or past the semaphore's permit range is refused; a DECLARED profile whose minimum memory the pool
     /// does not meet is refused with its name. `0` per account and `0`
     /// spool are the declared unlimited, and they are valid; an absent
-    /// spool ceiling resolves FINITE (HSP-422/LSR-01), and a declared one
+    /// spool ceiling resolves FINITE, and a declared one
     /// must stay inside the range any single admission can convert to
     /// permits.
     pub fn validate(&self, server_max_body_size: usize) -> Result<(), ConfigError> {
@@ -2010,7 +2010,7 @@ impl UploadBudgetConfig {
                 }
             }
         }
-        // The spool ceiling (HSP-422/LSR-01): explicit `0` is the declared
+        // The spool ceiling: explicit `0` is the declared
         // unlimited; a declared ceiling must stay inside the range any
         // single admission can convert to the semaphore's 1 MiB permits,
         // so no size the ceiling holds is ever refused by the conversion.
@@ -2047,7 +2047,7 @@ impl UploadBudgetConfig {
     /// coherent bundle over the pool, the explicit overrides winning, the
     /// declared unlimited (`0`) for per-account, and the FINITE default
     /// spool ceiling ([`crate::upload_budget::DEFAULT_MAX_SPOOL_BYTES`])
-    /// when the deployment says nothing (HSP-422/LSR-01): an undeclared
+    /// when the deployment says nothing: an undeclared
     /// disk budget is never an unlimited one.
     pub fn the_joint_limits(&self) -> Result<crate::upload_budget::DataPlaneLimits, ConfigError> {
         let profile = self.the_profile()?;

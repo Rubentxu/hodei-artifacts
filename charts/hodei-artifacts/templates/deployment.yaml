@@ -1,6 +1,6 @@
 {{- $profile := include "hodei.profile" . -}}
 {{- $binding := include "hodei.storage.binding" . | fromJson -}}
-{{- /* The verified spool (HSP-422/LSR-01): the product's quota inside the
+{{- /* The verified spool: the product's quota inside the
 ephemeral disk must be coherent. The quota is what the product enforces
 and the sizeLimit is what the kubelet enforces; a quota above the disk
 would only be discovered on a full disk, so the render refuses it. */}}
@@ -162,7 +162,7 @@ spec:
             - name: HODEI_CONTENT__HOT_CACHE__ENTRY_LEASE_SECS
               value: {{ .Values.contentHotCache.entryLeaseSecs | quote }}
             {{- end }}
-            {{- /* The verified spool (HSP-422/LSR-01): NOT opt-in. Every
+            {{- /* The verified spool: NOT opt-in. Every
             verified read above 1 MiB stages privately here, so EVERY
             profile renders the declared path and the product's own
             finite quota. The place is never the CAS authority and never
@@ -247,7 +247,7 @@ spec:
             - name: hot-cache
               mountPath: /var/hodei/hot-cache
             {{- end }}
-            {{- /* The verified spool (HSP-422/LSR-01): the ONE private
+            {{- /* The verified spool: the ONE private
             writable place of the strict read above 1 MiB, rendered in
             every profile (nano, lean, balanced, external). Under the S3
             authorities nothing else is writable (readOnlyRootFilesystem,
@@ -280,7 +280,7 @@ spec:
           emptyDir:
             sizeLimit: {{ .Values.contentHotCache.size }}
         {{- end }}
-        {{- /* The verified spool (HSP-422/LSR-01): an emptyDir with the
+        {{- /* The verified spool: an emptyDir with the
         declared size limit, so the kubelet bounds the disk exactly the
         way the product's quota (HODEI_UPLOAD_BUDGET__MAX_SPOOL_BYTES)
         bounds the bytes. Pod lifetime: a verified read dies with its

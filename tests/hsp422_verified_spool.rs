@@ -1,32 +1,28 @@
-//! HSP-422 — [LSR-01] The verified spool is writable, bounded and
-//! operational on the real profiles.
+//! The verified spool is writable, bounded, decoupled from the durable
+//! content authority, and reclaimed by preflight.
 //!
-//! The falsable question of the audit (Lean Storage Review 2026-12-07,
-//! finding G01), made a number: **does a 2 MiB download on the default S3
-//! profile work under a read-only rootfs with a finite temporary disk?**
+//! The suite makes the serving contract of the private spool a number,
+//! on the shapes the real deployments render (an S3 authority behind a
+//! read-only rootfs, a declared ephemeral disk, a finite ceiling):
 //!
-//! Today the answer is no, three times over:
-//!
-//! 1. The profile resolves the spool under the CAS path
-//!    (`<cas_path>/verified-spool`, `src/profile.rs`), but the chart only
-//!    mounts that volume for the filesystem authority and the container runs
-//!    `readOnlyRootFilesystem: true`: under any S3 authority the spool place
-//!    cannot be created, so every verified read above 1 MiB dies with an
-//!    I/O verdict **after the boot looked healthy**.
-//! 2. The spool ceiling is **unlimited by default**
-//!    (`upload_budget.max_spool_bytes` resolves to the declared-unlimited
-//!    `0` when the deployment says nothing): an undeclared disk budget is
-//!    an unlimited one.
-//! 3. The spool arithmetic converts the need straight into the semaphore's
-//!    `u32` permit range, so a blob above 4 GiB is refused as
-//!    `SpoolExceeds` even when the declared ceiling would hold it: a
-//!    supported size rejected by permit conversion.
-//!
-//! Estado ROJO deliberado: these three tests pin the contract the fix must
-//! satisfy and FAIL on the audited base (`0d913bb`) with the named
-//! verdicts. This commit is NOT the delivery; the implementation arrives in
-//! the following commits (config seam, finite default, chunked permits,
-//! private writable mount in every chart profile).
+//! 1. **Writable and decoupled.** A 2 MiB verified download — twice the
+//!    small-route threshold, so the private spool is the only way it can
+//!    be served — works with the spool resolved from the declared,
+//!    decoupled path while the CAS place itself cannot be brought into
+//!    existence: the spool is never the durable authority and never the
+//!    rootfs.
+//! 2. **Bounded.** The spool ceiling the product resolves when the
+//!    deployment says nothing is a declared, finite number, never the
+//!    declared unlimited.
+//! 3. **Arithmetic without conversion refusals.** The spool budget counts
+//!    in units that let any supported size convert to the semaphore's
+//!    permit range: a 5 GiB need on an 8 GiB ceiling is admitted, not
+//!    refused by the conversion.
+//! 4. **Preflight.** The boot refuses an unwritable spool place (every
+//!    download above 1 MiB stages there), reclaims the previous life's
+//!    own leftovers by their exact name shape, never touches foreign
+//!    files, and refuses a configuration that couples the scratch disk
+//!    with the durable CAS.
 //!
 //! The read-only rootfs is simulated **deterministically** for any uid: the
 //! place where the deployment would have to create the spool directory is
@@ -49,10 +45,10 @@ use hodei_artifacts_api::upload_budget::{
 use hodei_hub::blob::{BlobStore, FileBlobStore};
 use hodei_hub::verified_read::{VerifiedReadGate, VerifiedReader};
 
-/// The small-route threshold of the transfer seam (HSP-405,
-/// `resolution.rs`): at or under 1 MiB the verdict rides the reserved
-/// buffer; above it, the private spool. The 2 MiB of the oracle is twice
-/// that threshold: the spool route is the only way it can be served.
+/// The small-route threshold of the transfer seam: at or under 1 MiB the
+/// verdict rides the reserved buffer; above it, the private spool. The
+/// 2 MiB of the oracle is twice that threshold: the spool route is the
+/// only way it can be served.
 const THE_SMALL_ROUTE_BYTES: u64 = 1024 * 1024;
 
 /// The oracle's content: 2 MiB, deterministic, above the small route.
@@ -61,7 +57,7 @@ fn the_two_mib_content() -> Vec<u8> {
 }
 
 /// The joint budget with a DECLARED finite spool ceiling, the way the
-/// chart declares it once the fix lands: zero wait (fail closed at once),
+/// chart declares it: zero wait (fail closed at once),
 /// a finite `Retry-After`, and a ceiling that comfortably holds the
 /// oracle's 2 MiB — so these tests isolate the PLACE and the ARITHMETIC,
 /// never a shortage the declaration itself would explain.
@@ -90,13 +86,13 @@ fn the_budget_with_spool_ceiling(max_spool_bytes: usize) -> Arc<UploadBudget> {
     ))
 }
 
-/// AC#1 — the oracle itself: a 2 MiB verified download on the S3 profile
+/// The oracle itself: a 2 MiB verified download on the S3 profile
 /// under a read-only rootfs serves, from a private spool place that has
 /// nothing to do with the durable CAS.
 ///
-/// The spool is resolved exactly the way `src/profile.rs` resolves it for
-/// the graph profile, under the CAS path the deployment declares; the CAS
-/// place cannot exist (the read-only rootfs), and nothing else is mounted.
+/// The spool is resolved through the one resolution seam the product
+/// uses, the declared path of the configuration; the CAS place cannot
+/// exist (the read-only rootfs), and nothing else is mounted.
 /// The durable content lives somewhere else entirely (the object store,
 /// doubled here by the real file CAS in its own directory).
 #[tokio::test]
@@ -157,8 +153,8 @@ async fn a_2mib_verified_download_serves_under_a_readonly_rootfs() {
     assert_eq!(served, the_two_mib_content(), "the bytes are the bytes");
 }
 
-/// AC#1 — the ceiling is FINITE when the deployment says nothing: an
-/// undeclared disk budget is the unlimited one the audit flags, and the
+/// The ceiling is FINITE when the deployment says nothing: an
+/// undeclared disk budget must never amount to an unlimited one, and the
 /// default the product resolves must be a declared, finite number.
 #[test]
 fn the_spool_ceiling_is_finite_when_the_deployment_says_nothing() {
@@ -176,7 +172,7 @@ fn the_spool_ceiling_is_finite_when_the_deployment_says_nothing() {
     );
 }
 
-/// AC#2 — a need within the declared ceiling is never refused by the
+/// A need within the declared ceiling is never refused by the
 /// semaphore's permit conversion: the spool budget counts in units that
 /// let any supported size convert, so a 5 GiB verified read on an 8 GiB
 /// ceiling is admitted, not `SpoolExceeds`.
@@ -203,7 +199,7 @@ async fn a_spool_need_within_the_ceiling_is_never_refused_by_permit_conversion()
     drop(again);
 }
 
-/// AC#2 — the boot preflight refuses a spool place it cannot bring into
+/// The boot preflight refuses a spool place it cannot bring into
 /// existence or write: every download above 1 MiB would stage there, so
 /// the boot fails closed naming the path and the corrective action,
 /// instead of looking healthy and failing per request.
@@ -230,7 +226,7 @@ fn the_boot_preflight_refuses_an_unwritable_spool_place() {
     );
 }
 
-/// AC#2 — the boot reclaims the previous life's OWN spool leftovers (the
+/// The boot reclaims the previous life's OWN spool leftovers (the
 /// exact `verified-<pid>-<nanos>-<counter>.spool` shape the strict reader
 /// names its files with) and never touches anything else: a differently
 /// shaped name, a foreign file, or a directory that happens to look like
@@ -271,7 +267,7 @@ fn the_boot_reclaims_own_spool_leftovers_and_never_foreign_files() {
     );
 }
 
-/// AC#1 — the configuration refuses a spool path that couples the scratch
+/// The configuration refuses a spool path that couples the scratch
 /// disk with the durable CAS: neither may contain the other, and the
 /// refusal names the fix.
 #[test]
@@ -313,7 +309,7 @@ fn the_configuration_refuses_a_spool_path_inside_the_cas() {
         .expect("a separate absolute place is the declared shape");
 }
 
-/// AC#2 — a declared ceiling is only refused when no single admission
+/// A declared ceiling is only refused when no single admission
 /// could ever convert it to permits; everything the deployment can name
 /// below that bound is accepted, and the undeclared default resolves to
 /// the product's finite ceiling, never to the declared unlimited.

@@ -794,7 +794,7 @@ impl Workdir {
     /// Point the application config at the graph profile of this tenant.
     pub fn apply(&self, config: &mut hodei_artifacts_api::AppConfig) {
         self.tenant.apply(config, &self.dir.path().join("cas"));
-        // The verified spool (HSP-422/LSR-01) lives in the workdir too,
+        // The verified spool lives in the workdir too,
         // a sibling of the CAS and never inside it: the boot's preflight
         // needs a real writable place and the harness leaves nothing behind.
         config.content.verified_spool_path = self

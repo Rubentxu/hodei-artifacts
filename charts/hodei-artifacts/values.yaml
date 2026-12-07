@@ -154,7 +154,7 @@ contentHotCache:
   # ask per hit) and no hit can outlive a deletion at the authority.
   entryLeaseSecs: 5
 
-# The verified private spool (HSP-422 / LSR-01). NOT opt-in: every
+# The verified private spool. NOT opt-in: every
 # download above 1 MiB is verified and served through a private spool
 # file, so EVERY profile (nano, lean, balanced, external) gets its own
 # writable mount on an emptyDir with a size limit. The spool is NOT the

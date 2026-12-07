@@ -140,7 +140,7 @@ check "fixture external: custom CA mounted and announced as AWS_CA_BUNDLE" "$([ 
 leftover=$(helm template t "$chart" -f "$chart/fixtures/probe-external-leftover-claim.yaml")
 check "fixture external: a foreign filesystem leftover is never projected (goldfish B)" "$(grep -q 'filesystemClaim: ""' <<<"$(q "$leftover" "$bindcm")" && grep -q 'casPath: ""' <<<"$(q "$leftover" "$bindcm")" && [ -z "$(q "$leftover" "$dep | .spec.template.spec.volumes[]? | select(.persistentVolumeClaim) | .name")" ] && echo ok || echo no)"
 
-# --- The verified private spool (HSP-422 / LSR-01) ---
+# --- The verified private spool ---
 # Every profile renders its own writable emptyDir with a size limit, its
 # mount and the product's finite quota: the strict read above 1 MiB
 # stages there, and the place is never the CAS authority and never the

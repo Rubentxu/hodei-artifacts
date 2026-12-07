@@ -56,14 +56,14 @@ pub const DEFAULT_ACQUIRE_TIMEOUT_MS: u64 = 5_000;
 /// Default `Retry-After` hint, in seconds, when the global budget is saturated.
 pub const DEFAULT_RETRY_AFTER_SECS: u64 = 1;
 
-/// Default staging disk (spool) ceiling: 2 GiB per replica (HSP-422 /
-/// LSR-01). The verified read above 1 MiB stages privately on this disk,
+/// Default staging disk (spool) ceiling: 2 GiB per replica. The verified
+/// read above 1 MiB stages privately on this disk,
 /// so an undeclared budget used to be an unlimited one; the resolved
 /// default is this finite ceiling, aligned with the ephemeral storage the
 /// deployments give the spool (the chart's `verifiedSpool` `emptyDir`).
 pub const DEFAULT_MAX_SPOOL_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
-/// The unit one spool permit names, in bytes: 1 MiB (HSP-422 / LSR-01).
+/// The unit one spool permit names, in bytes: 1 MiB.
 ///
 /// The spool semaphore counts in these chunks, NOT in raw bytes: a permit
 /// count must fit the semaphore's `u32` range, and a byte-counted ceiling
@@ -203,7 +203,7 @@ impl BudgetProfile {
 /// `0` in `max_concurrent_per_account` is **not** a broken ceiling but the
 /// DECLARED unlimited: that scope says what the budget does not bound, and
 /// the declaration is the honest answer. `max_spool_bytes` is finite by
-/// default ([`DEFAULT_MAX_SPOOL_BYTES`], HSP-422/LSR-01): the spool is a
+/// default ([`DEFAULT_MAX_SPOOL_BYTES`]): the spool is a
 /// real disk an operator must be able to size, and only an EXPLICIT `0`
 /// declares it unlimited.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,7 +225,7 @@ pub struct DataPlaneLimits {
     pub max_concurrent_per_account: usize,
     /// Staging disk ceiling in bytes, finite by default
     /// ([`DEFAULT_MAX_SPOOL_BYTES`]); an explicit `0` is the declared
-    /// unlimited (HSP-422/LSR-01).
+    /// unlimited.
     pub max_spool_bytes: usize,
     /// How many replicas the deployment runs: the ceiling of the deployment
     /// is per replica TIMES replicas, EXPOSED and never a semaphore.
@@ -686,7 +686,7 @@ impl JointPlane {
             maintenance_bytes: Arc::new(Semaphore::new(maintenance)),
             spool: (limits.max_spool_bytes > 0).then(|| {
                 Arc::new(Semaphore::new(
-                    // The spool counts in 1 MiB chunks (HSP-422/LSR-01):
+                    // The spool counts in 1 MiB chunks:
                     // a byte-counted ceiling above u32::MAX would make the
                     // permit conversion refuse every larger single
                     // admission before the ceiling had a word.
@@ -1025,7 +1025,7 @@ impl JointPlane {
     ///
     /// The admission is decided in BYTES against the declared ceiling, and
     /// only then converted to the semaphore's 1 MiB chunks
-    /// ([`THE_SPOOL_PERMIT_BYTES`], HSP-422/LSR-01): a need the
+    /// ([`THE_SPOOL_PERMIT_BYTES`]): a need the
     /// ceiling holds is never refused by the permit conversion, and a need
     /// past the ceiling is refused before anything is staged.
     async fn acquire_spool(&self, bytes_needed: usize) -> Result<BudgetLease, DataPlaneRefusal> {

@@ -1,4 +1,4 @@
-# StorageBinding fixture (HSP-422 / LSR-01): the verified spool's quota
+# StorageBinding fixture: the verified spool's quota
 # above its ephemeral disk fails the render.
 #
 # The product's byte quota (HODEI_UPLOAD_BUDGET__MAX_SPOOL_BYTES) and the
