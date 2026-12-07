@@ -126,6 +126,34 @@ storageBinding:
     existingClaim: ""
     casPath: /var/lib/hodei/cas
 
+# Local hot cache of verified content (HSP-416 / LST-13). OPT-IN and
+# OFF by default: without this flag the serving path reads the declared
+# content authority exactly as before. When it is on, every replica
+# keeps an EPHEMERAL copy of the content it has already verified on a
+# fast local disk (an emptyDir on the node's NVMe), under a byte quota,
+# so the second read of one digest does not reach the authority. The
+# cache is NOT a second authority: losing it (a pod rescheduled, the
+# emptyDir emptied) is turning cold, never losing content; it sits
+# behind the verified reader and the per-request authorization, and a
+# deletion at the authority is not served past the revalidation lease.
+contentHotCache:
+  enabled: false
+  # The emptyDir that holds the reserve (pod lifetime: the cache is
+  # ephemeral by design) and its size limit (K/M/G/T suffix).
+  size: 4Gi
+  # The byte quota the product enforces inside that disk. It must not
+  # exceed the size above: the quota is what eviction obeys, the
+  # sizeLimit is what the kubelet enforces. Quoted: Helm would render a
+  # bare integer this large in scientific notation.
+  maxBytes: "4294967296"
+  # The entry bound (the index memory and the inodes).
+  maxEntries: "65536"
+  # The revalidation lease, in seconds: how long a cache hit may be
+  # served without asking the authority whether the content is still
+  # there. 0 is the strict profile: every hit revalidates (one metadata
+  # ask per hit) and no hit can outlive a deletion at the authority.
+  entryLeaseSecs: 5
+
 # S3 content backend (the low-level wiring of the s3External or garage
 # authority declared by storageBinding above).
 s3:
