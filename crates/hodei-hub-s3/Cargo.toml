@@ -24,4 +24,4 @@ md-5 = { workspace = true }
 aws-credential-types = { version = "1", features = ["hardcoded-credentials"] }
 futures = { workspace = true }
 tempfile = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

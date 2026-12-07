@@ -3976,6 +3976,166 @@ mod hsp403_flush_part_reservation_tests {
     }
 }
 
+/// The offline unit coverage of the increment the part being built
+/// accepts: the buffer never grows past the reservation it carries,
+/// whatever the caller's chunk size is, and the accounting says only
+/// what the session holds. A budget whose cap is exactly one part makes
+/// the flush that follows a full part refuse, and the append's state
+/// after that refusal is the one under test.
+#[cfg(test)]
+mod hsp424_part_limits_tests {
+    use super::*;
+
+    /// The budget whose cap is exactly one part: while the first
+    /// reservation lives, the next one is refused.
+    #[derive(Clone)]
+    struct TheOnePartBudget {
+        cap: usize,
+        held: Arc<std::sync::Mutex<usize>>,
+    }
+
+    impl TheOnePartBudget {
+        fn with_cap(cap: usize) -> Self {
+            Self {
+                cap,
+                held: Arc::new(std::sync::Mutex::new(0)),
+            }
+        }
+
+        fn held(&self) -> usize {
+            *self.held.lock().expect("the counting lock is not poisoned")
+        }
+    }
+
+    struct TheCountedBytes {
+        budget: TheOnePartBudget,
+        bytes: usize,
+    }
+
+    impl Drop for TheCountedBytes {
+        fn drop(&mut self) {
+            let mut held = self
+                .budget
+                .held
+                .lock()
+                .expect("the counting lock is not poisoned");
+            *held -= self.bytes;
+        }
+    }
+
+    impl BytesGuard for TheCountedBytes {}
+
+    impl TransferBudget for TheOnePartBudget {
+        fn try_open_session(&self) -> Option<Box<dyn SessionGuard>> {
+            struct Noop;
+            impl SessionGuard for Noop {}
+            Some(Box::new(Noop))
+        }
+
+        fn try_reserve_bytes(&self, bytes: usize) -> Option<Box<dyn BytesGuard>> {
+            let mut held = self.held.lock().expect("the counting lock is not poisoned");
+            if *held + bytes > self.cap {
+                return None;
+            }
+            *held += bytes;
+            drop(held);
+            Some(Box::new(TheCountedBytes {
+                budget: self.clone(),
+                bytes,
+            }))
+        }
+    }
+
+    /// A session whose shape is one part of one hundred bytes over the
+    /// one-part budget, with the upload already materialized: the flush's
+    /// only live decision is the budget's, and no network is touched.
+    fn the_part_sized_session(counting: &TheOnePartBudget) -> S3BlobWriteSession {
+        let client = aws_sdk_s3::Client::from_conf(
+            aws_sdk_s3::config::Builder::new()
+                .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+                .build(),
+        );
+        let config = S3BlobConfig::new("offline-bucket")
+            .with_part_size(100)
+            .with_max_inflight_parts(1)
+            .with_budget(Arc::new(counting.clone()));
+        S3BlobWriteSession {
+            client,
+            config,
+            capabilities: S3Capabilities::for_profile(S3BackendProfile::Unknown),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+            counters: Arc::new(WriteRouteCounters::default()),
+            read_counters: Arc::new(ReadRouteCounters::default()),
+            upload_key: "staging/offline".to_owned(),
+            upload_id: Some("offline-upload".to_owned()),
+            route: WriteRoute::Staging,
+            expected: None,
+            budget: Some(Arc::new(counting.clone())),
+            _session_slot: None,
+            buffer_budget: counting.try_reserve_bytes(100),
+            buffer: Vec::new(),
+            pending: VecDeque::new(),
+            completed: Vec::new(),
+            part_number: 0,
+            hasher: Sha256::new(),
+            written: 0,
+            open: true,
+            // The journal owns the staging: a stray drop never touches a
+            // runtime (and there is no runtime to touch).
+            durable: true,
+            covers_all: true,
+        }
+    }
+
+    /// A chunk bigger than the part arrives at a session whose budget
+    /// holds exactly one part: the increment enters bounded by the
+    /// reservation, the refusal is named, and what the session counts is
+    /// exactly what it holds -- no byte entered the process outside the
+    /// reservation, and none was counted that the session does not have.
+    #[tokio::test]
+    async fn an_oversized_increment_counts_exactly_what_the_session_holds() {
+        let budget = TheOnePartBudget::with_cap(100);
+        let mut session = the_part_sized_session(&budget);
+        let chunk = [0xA5u8; 250];
+
+        let error = session
+            .append(&chunk)
+            .await
+            .expect_err("the next part's reservation is refused and names it");
+        let BlobError::Unavailable(reason) = &error else {
+            panic!("the saturation is named, not silent: {error:?}");
+        };
+        assert!(
+            reason.contains("budget"),
+            "the refusal names the budget: {reason}"
+        );
+
+        // The session holds the full part it reserved, and nothing else:
+        // the head of the chunk, ready to fly once the budget allows it.
+        assert_eq!(session.buffer.len(), 100, "the part being built is whole");
+        assert_eq!(
+            session.buffer[..],
+            chunk[..100],
+            "the head entered first, in order"
+        );
+
+        // The accounting is the session's truth: only the bytes it holds
+        // are counted, and only they are hashed.
+        assert_eq!(session.bytes_written(), 100);
+        let mut hasher = Sha256::new();
+        hasher.update(&chunk[..100]);
+        assert_eq!(
+            session.hasher.clone().finalize(),
+            hasher.finalize(),
+            "the digest covers exactly the bytes the session holds"
+        );
+
+        // The live reservation survived the refusal untouched.
+        assert_eq!(budget.held(), 100);
+        assert!(session.buffer_budget.is_some());
+    }
+}
+
 /// The offline unit coverage of the write strategy itself (HSP-412): the
 /// route decision's invariants that need no network at all -- the
 /// threshold's budget bound and the lazy session's empty durability.

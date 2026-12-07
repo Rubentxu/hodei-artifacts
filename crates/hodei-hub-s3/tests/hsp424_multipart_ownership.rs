@@ -1,0 +1,399 @@
+//! The multipart write owns its work: a part in flight is somebody's
+//! bytes for as long as somebody is writing them.
+//!
+//! The battery holds two properties of the multipart session, offline
+//! and deterministic, against an in-process loopback bench that speaks
+//! the S3 wire:
+//!
+//! - the **increment bound**: a chunk bigger than the part size enters
+//!   the part being built bounded by the reservation the session
+//!   already carries -- the unit battery in the store covers the
+//!   accounting with a saturated budget;
+//! - the **wait owns its worker**: when the session gives a part up for
+//!   lost -- the wait's time expired -- the part's task does not keep
+//!   flying detached: it is stopped, and only then does its bytes
+//!   reservation return. The bench hangs the part upload on a real
+//!   connection and watches who closes it first.
+//!
+//! The time the wait needs is advanced by the test clock, not by the
+//! wall: the battery runs in seconds.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use aws_credential_types::Credentials;
+use aws_sdk_s3::Client;
+use hodei_hub::blob::{BlobError, BlobStore, CommitExpectation};
+use hodei_hub_s3::{S3BlobConfig, S3BlobStore};
+
+use common::{CountingTransferBudget, PartBudgetFixture};
+
+/// The part shape of the battery: the S3 minimum, so the appended
+/// chunks are real parts and the fixture stays small.
+const THE_PART: usize = 5 * 1024 * 1024;
+
+/// Distinguishable content, one fill per part.
+fn the_part_bytes(seed: u8) -> Vec<u8> {
+    (0..THE_PART)
+        .map(|offset| seed.wrapping_add(offset as u8))
+        .collect()
+}
+
+/// The loopback bench: it speaks enough S3 to open, feed and abort a
+/// multipart, and it can HANG every part upload on purpose -- the
+/// request is read whole and no answer ever leaves. The hung
+/// connection is the worker's life sign: it closes when the worker
+/// dies, and not before.
+struct TheHangingBench {
+    address: SocketAddr,
+    hung_opened: Arc<AtomicUsize>,
+    hung_closed: Arc<AtomicUsize>,
+}
+
+impl TheHangingBench {
+    /// Starts the bench; `hang_parts` decides whether part uploads are
+    /// answered or held forever.
+    async fn serving(hang_parts: bool) -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("el banco abre su puerto de loopback");
+        let address = listener.local_addr().expect("el banco sabe su direccion");
+        let hung_opened = Arc::new(AtomicUsize::new(0));
+        let hung_closed = Arc::new(AtomicUsize::new(0));
+        let opened = Arc::clone(&hung_opened);
+        let closed = Arc::clone(&hung_closed);
+        tokio::spawn(async move {
+            while let Ok((socket, _)) = listener.accept().await {
+                let opened = Arc::clone(&opened);
+                let closed = Arc::clone(&closed);
+                tokio::spawn(serve_one(socket, hang_parts, opened, closed));
+            }
+        });
+        Self {
+            address,
+            hung_opened,
+            hung_closed,
+        }
+    }
+
+    fn the_address(&self) -> SocketAddr {
+        self.address
+    }
+
+    fn hung_opened(&self) -> usize {
+        self.hung_opened.load(Ordering::SeqCst)
+    }
+
+    /// Waits, within a bounded window, until the named number of part
+    /// uploads has arrived and been held: the append that spawns a
+    /// worker returns before the wire does.
+    async fn until_hung_parts_opened(&self, expected: usize) {
+        for _ in 0..400 {
+            if self.hung_opened.load(Ordering::SeqCst) >= expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "el trozo nunca llego al banco: {} colgados de {} esperados",
+            self.hung_opened.load(Ordering::SeqCst),
+            expected,
+        );
+    }
+
+    /// Waits, within a bounded window, until every hung part's
+    /// connection has been closed by its writer. A part whose worker
+    /// survives its own wait never closes, and this names it.
+    async fn until_hung_parts_closed(&self, expected: usize) {
+        for _ in 0..400 {
+            if self.hung_closed.load(Ordering::SeqCst) >= expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!(
+            "el worker de un trozo dado por perdido sigue escribiendo: \
+             {} trozos colgados y solo {} conexiones cerradas",
+            self.hung_opened.load(Ordering::SeqCst),
+            self.hung_closed.load(Ordering::SeqCst),
+        );
+    }
+}
+
+/// Serves exactly one request per connection. A hung part is drained
+/// (its body arrives whole) and then held until the peer goes away;
+/// everything else gets the canned XML the SDK expects.
+async fn serve_one(
+    mut socket: tokio::net::TcpStream,
+    hang_parts: bool,
+    opened: Arc<AtomicUsize>,
+    closed: Arc<AtomicUsize>,
+) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut received: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 16 * 1024];
+    loop {
+        let read = socket.read(&mut buffer).await.unwrap_or(0);
+        if read == 0 {
+            return;
+        }
+        received.extend_from_slice(&buffer[..read]);
+        if received.windows(4).any(|window| window == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let head_end = received
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .expect("la cabecera llego entera")
+        + 4;
+    let head = String::from_utf8_lossy(&received[..head_end]);
+    let request_line = head.lines().next().unwrap_or_default();
+    let mut fields = request_line.split_whitespace();
+    let method = fields.next().unwrap_or_default().to_ascii_uppercase();
+    let target = fields.next().unwrap_or_default().to_string();
+    let content_length = head
+        .lines()
+        .find_map(|line| {
+            let (name, value) = line.split_once(':')?;
+            name.trim()
+                .eq_ignore_ascii_case("content-length")
+                .then(|| value.trim().parse::<usize>().ok())?
+        })
+        .unwrap_or(0);
+    // The body follows the head; nothing is answered before it is in.
+    let needed = head_end + content_length;
+    while received.len() < needed {
+        let read = socket.read(&mut buffer).await.unwrap_or(0);
+        if read == 0 {
+            return;
+        }
+        received.extend_from_slice(&buffer[..read]);
+    }
+    let is_upload_part = target.contains("partNumber=") && target.contains("uploadId=");
+    if is_upload_part && hang_parts {
+        opened.fetch_add(1, Ordering::SeqCst);
+        // Held forever: the next read parks until the writer dies and
+        // the socket closes -- that read returning empty is the close.
+        loop {
+            if socket.read(&mut buffer).await.unwrap_or(0) == 0 {
+                break;
+            }
+        }
+        closed.fetch_add(1, Ordering::SeqCst);
+        return;
+    }
+    // The answered shapes, exactly the wire the SDK parses: a part is
+    // an etag header, the create names the upload, the abort is a bare
+    // no-content.
+    let response: String = if is_upload_part {
+        "HTTP/1.1 200 OK\r\netag: \"part\"\r\nconnection: close\r\n\r\n".to_owned()
+    } else if method == "POST" && target.contains("uploads") && !target.contains("uploadId=") {
+        let body = "<InitiateMultipartUploadResult><Bucket>hung</Bucket><Key>hung</Key>\
+                    <UploadId>hung-upload</UploadId></InitiateMultipartUploadResult>";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    } else if method == "DELETE" {
+        "HTTP/1.1 204 No Content\r\nconnection: close\r\n\r\n".to_owned()
+    } else {
+        let body = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><Empty/>";
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/xml\r\n\
+             content-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        )
+    };
+    let _ = socket.write_all(response.as_bytes()).await;
+    let _ = socket.shutdown().await;
+}
+
+/// A real client over the loopback bench, with no timeouts of its own:
+/// the only wait that governs a part is the session's.
+async fn the_client(address: SocketAddr) -> Client {
+    aws_sdk_s3::Client::from_conf(
+        aws_sdk_s3::config::Builder::new()
+            .behavior_version(aws_sdk_s3::config::BehaviorVersion::latest())
+            .region(aws_sdk_s3::config::Region::new("us-east-1"))
+            .credentials_provider(Credentials::from_keys("hung", "hung", None))
+            .endpoint_url(format!("http://{address}"))
+            .force_path_style(true)
+            .build(),
+    )
+}
+
+/// The store of the battery: parts of five MiB, one in flight, over the
+/// counting budget, against the bench.
+fn the_store(client: Client, counting: &CountingTransferBudget) -> S3BlobStore {
+    S3BlobStore::new(
+        client,
+        S3BlobConfig::new("hung-bucket")
+            .with_part_size(THE_PART)
+            .with_max_inflight_parts(1)
+            .with_small_object_threshold(4 * 1024 * 1024)
+            .with_budget(Arc::new(counting.clone())),
+    )
+    .expect("el almacen abre")
+}
+
+/// The harness speaks the store's own dialect: with nobody hanging, the
+/// parts fly, are collected and the session ends back at the baseline
+/// -- no slot held, no byte reserved. This is the control the two
+/// properties below are read against.
+#[tokio::test(start_paused = true)]
+async fn the_bench_serves_a_whole_multipart_when_nobody_hangs() {
+    let bench = TheHangingBench::serving(false).await;
+    let counting = CountingTransferBudget::capped(PartBudgetFixture {
+        session_slots: 2,
+        byte_cap: 4 * THE_PART,
+    });
+    let store = the_store(the_client(bench.the_address()).await, &counting);
+    let mut session = store.begin().await.expect("la sesion abre");
+
+    for seed in 1..=3u8 {
+        let part = the_part_bytes(seed);
+        session
+            .append(&part)
+            .await
+            .expect("el trozo vuela y el siguiente lo espera");
+    }
+    // The part in flight and the part being built are both accounted.
+    assert_eq!(
+        counting.held_bytes(),
+        2 * THE_PART,
+        "el trozo en vuelo y el que se construye estan contados"
+    );
+    session.abort().await.expect("abortar es limpio");
+    assert_eq!(counting.held_bytes(), 0, "sin bytes reservados al final");
+    assert_eq!(counting.live_sessions(), 0, "sin sesiones vivas al final");
+    assert_eq!(bench.hung_opened(), 0, "nadie quedo colgado");
+}
+
+/// A part whose upload hangs forever is given up for lost by the
+/// session's wait. The verdict must not decouple the work: the part's
+/// task is stopped, and the reservation it carried returns only then --
+/// while the session dies back to the baseline. A worker that survives
+/// its own wait keeps this bench's connection open, and the battery
+/// names it.
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_part_never_keeps_flying_after_its_wait() {
+    let bench = TheHangingBench::serving(true).await;
+    let counting = CountingTransferBudget::capped(PartBudgetFixture {
+        session_slots: 2,
+        byte_cap: 4 * THE_PART,
+    });
+    let store = the_store(the_client(bench.the_address()).await, &counting);
+    let mut session = store.begin().await.expect("la sesion abre");
+
+    let first = the_part_bytes(7);
+    session
+        .append(&first)
+        .await
+        .expect("el primer trozo vuela y el banco lo cuelga");
+    bench.until_hung_parts_opened(1).await;
+    assert_eq!(bench.hung_opened(), 1, "el primer trozo esta colgado");
+
+    // The second part's flush must wait for the hung one, and the wait
+    // gives up: named, and in test time.
+    let second = the_part_bytes(11);
+    let error = session
+        .append(&second)
+        .await
+        .expect_err("la espera del trozo colgado se rinde");
+    let BlobError::Unavailable(reason) = &error else {
+        panic!("la rendicion se llama por su nombre: {error:?}");
+    };
+    assert!(
+        reason.contains("timeout"),
+        "la rendicion nombra su tiempo: {reason}"
+    );
+
+    // The timed-out part's own reservation came back while it waited:
+    // what is still accounted is the part being built, nothing else.
+    assert_eq!(
+        counting.held_bytes(),
+        THE_PART,
+        "solo el trozo en construccion sigue contado"
+    );
+
+    // The session ends clean: slot and bytes back to the baseline.
+    session
+        .abort()
+        .await
+        .expect("la sesion muere y aborta el upload");
+    assert_eq!(
+        counting.held_bytes(),
+        0,
+        "sin bytes reservados tras el abort"
+    );
+    assert_eq!(
+        counting.live_sessions(),
+        0,
+        "sin sesiones vivas tras el abort"
+    );
+
+    // The worker of the given-up part must have died with its wait: its
+    // connection closed, nobody still writing against a dead session.
+    bench.until_hung_parts_closed(1).await;
+}
+
+/// The same ownership through the commit: collecting the parts that
+/// must add up gives up on a hung part, and the verdict travels only
+/// after the worker stopped -- the session ends at the baseline with
+/// nothing still flying.
+#[tokio::test(start_paused = true)]
+async fn a_commit_that_gives_up_a_part_stops_its_worker_too() {
+    let bench = TheHangingBench::serving(true).await;
+    let counting = CountingTransferBudget::capped(PartBudgetFixture {
+        session_slots: 2,
+        byte_cap: 4 * THE_PART,
+    });
+    let store = the_store(the_client(bench.the_address()).await, &counting);
+    let mut session = store.begin().await.expect("la sesion abre");
+
+    let first = the_part_bytes(21);
+    session
+        .append(&first)
+        .await
+        .expect("el primer trozo vuela y el banco lo cuelga");
+    bench.until_hung_parts_opened(1).await;
+
+    // The commit collects what flew; the hung part's wait gives up.
+    let error = session
+        .commit(CommitExpectation::of(&first))
+        .await
+        .expect_err("el commit no puede sumar un trozo colgado");
+    let BlobError::Unavailable(reason) = &error else {
+        panic!("la rendicion se llama por su nombre: {error:?}");
+    };
+    assert!(
+        reason.contains("timeout"),
+        "la rendicion nombra su tiempo: {reason}"
+    );
+
+    session
+        .abort()
+        .await
+        .expect("la sesion muere y aborta el upload");
+    assert_eq!(
+        counting.held_bytes(),
+        0,
+        "sin bytes reservados tras el abort"
+    );
+    assert_eq!(
+        counting.live_sessions(),
+        0,
+        "sin sesiones vivas tras el abort"
+    );
+
+    // The collected-but-lost part's worker did not survive the commit.
+    bench.until_hung_parts_closed(1).await;
+}

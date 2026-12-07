@@ -269,6 +269,16 @@ pipeline {
                                     // bytes. En proceso, sin
                                     // contenedores.
                                     "--test hsp423_read_ownership",
+                                    // La propiedad de la escritura multipart: el
+                                    // incremento entra acotado por la reserva del
+                                    // trozo en construccion y la espera de un trozo
+                                    // es duena de su worker (la espera vencida para
+                                    // y reconcilia antes de dar el veredicto),
+                                    // contra un banco en proceso que cuelga el
+                                    // trozo en una conexion real. En proceso, sin
+                                    // contenedores; el tiempo lo avanza el reloj de
+                                    // prueba, no la pared.
+                                    "--test hsp424_multipart_ownership",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",
