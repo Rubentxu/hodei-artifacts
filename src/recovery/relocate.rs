@@ -557,8 +557,13 @@ impl Relocator {
     /// write session of the origin, hashed as they pass, published only by a
     /// commit whose expectation matches. A source that cannot open a session
     /// takes the materialized transfer (its own verified read takes over,
-    /// exactly as a migration does). Failure is logged, not hidden: the
-    /// journal still reads from the destination, so no read is lost.
+    /// exactly as a migration does) -- the fallback belongs to the open, and
+    /// ONLY to the open: a pump that fails MID-transfer is the verdict, never
+    /// a re-route (the doctrine of HSP-413; HSP-418's goldfish round struck
+    /// the post-pump materialization, which also re-collected whole the
+    /// object a `TooLarge` ceiling had just refused). Failure is logged, not
+    /// hidden: the journal still reads from the destination, so no read is
+    /// lost.
     async fn restore_origin(&self, digest: &ContentDigest, deadline: Instant) -> bool {
         // The ceiling applies before anything is opened: a blob above it is
         // not a restore, it is a lie the size already caught.
@@ -585,16 +590,16 @@ impl Relocator {
                 ),
             )
             .await;
+        // The session open is the one place a fallback may happen. Once the
+        // session lives, its verdict is final: a mid-transfer failure aborts
+        // with the origin untouched, and nothing re-reads the destination
+        // whole behind the pump's back.
         if let Ok(mut session) = opened {
             let restored = self
                 .restore_origin_pumped(digest, &mut *session, deadline)
                 .await;
             let _ = session.close().await;
-            if restored {
-                return true;
-            }
-            // The pumped restore failed before publishing: the materialized
-            // transfer takes over, exactly as a migration's open fallback does.
+            return restored;
         }
         let bytes = match self.blob(deadline, self.destination.get(digest)).await {
             Ok(bytes) => bytes,

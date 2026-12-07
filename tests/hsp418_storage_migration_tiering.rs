@@ -40,7 +40,8 @@ use hodei_catalog::{
 };
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{
-    BlobError, BlobReadSession, BlobStore, BlobWriteSession, FileBlobStore, ReadPolicy, ReadRequest,
+    BlobError, BlobReadSession, BlobStore, BlobWriteSession, FileBlobStore, ReadPolicy,
+    ReadRequest, ReadSessionInfo,
 };
 use hodei_hub::reclaim::{BlobReclaim, ConditionalBlob};
 use serde_json::json;
@@ -1381,4 +1382,345 @@ fn executor_with(
     let migrator = Arc::new(scenario.migrator());
     let relocator = Arc::new(scenario.relocator(ledger));
     TieringExecutor::new(advisor, migrator, relocator)
+}
+
+// ---------------------------------------------------------------------------
+// P2 witness (goldfish round): a pump that fails MID-transfer is the verdict,
+// never a re-route. The restore's fallback belongs to the OPEN, and only to
+// the open.
+// ---------------------------------------------------------------------------
+
+/// A destination whose read sessions die after the FIRST chunk once the flag
+/// is set -- a mid-transfer source failure, made deterministic. It counts its
+/// own whole-object reads and session opens.
+struct MidFailStore {
+    inner: FileBlobStore,
+    broken: Arc<std::sync::atomic::AtomicBool>,
+    gets: AtomicU64,
+    opens: AtomicU64,
+}
+
+impl MidFailStore {
+    fn over(inner: FileBlobStore, broken: Arc<std::sync::atomic::AtomicBool>) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            broken,
+            gets: AtomicU64::new(0),
+            opens: AtomicU64::new(0),
+        })
+    }
+
+    fn the_gets(&self) -> u64 {
+        self.gets.load(Ordering::SeqCst)
+    }
+
+    fn the_opens(&self) -> u64 {
+        self.opens.load(Ordering::SeqCst)
+    }
+}
+
+/// The session that serves exactly one chunk and then dies with its source's
+/// own error, once the transfer is marked broken.
+struct MidFailSession {
+    inner: Box<dyn BlobReadSession>,
+    broken: Arc<std::sync::atomic::AtomicBool>,
+    served_chunks: usize,
+}
+
+#[async_trait]
+impl BlobReadSession for MidFailSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        self.inner.the_info()
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+        if self.broken.load(Ordering::SeqCst) && self.served_chunks >= 1 {
+            return Err(BlobError::Unavailable(
+                "the transfer broke mid-stream".to_owned(),
+            ));
+        }
+        let chunk = self.inner.next_chunk().await?;
+        if chunk.is_some() {
+            self.served_chunks += 1;
+        }
+        Ok(chunk)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.inner.bytes_read()
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.inner.close().await
+    }
+}
+
+#[async_trait]
+impl BlobStore for MidFailStore {
+    async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+        self.inner.put(bytes).await
+    }
+
+    async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        self.inner.get(digest).await
+    }
+
+    async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+        self.inner.exists(digest).await
+    }
+
+    async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.begin().await
+    }
+
+    async fn begin_declared(
+        &self,
+        expected: &ContentDigest,
+    ) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.begin_declared(expected).await
+    }
+
+    async fn get_with(
+        &self,
+        digest: &ContentDigest,
+        policy: ReadPolicy,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.get_with(digest, policy).await
+    }
+
+    async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+        self.inner.length(digest).await
+    }
+
+    async fn read_range(
+        &self,
+        digest: &ContentDigest,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.read_range(digest, offset, length).await
+    }
+
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        self.opens.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(MidFailSession {
+            inner: self.inner.open_read(digest, request).await?,
+            broken: Arc::clone(&self.broken),
+            served_chunks: 0,
+        }))
+    }
+
+    async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+        self.inner.verify(digest).await
+    }
+
+    fn reclaimer(&self) -> Option<&dyn BlobReclaim> {
+        self.inner.reclaimer()
+    }
+
+    fn conditional(&self) -> Option<&dyn ConditionalBlob> {
+        self.inner.conditional()
+    }
+}
+
+/// The ledger of the mid-failure race: the FIRST read of the holds answers
+/// none; the SECOND (after the origin copy was moved aside) answers the hold
+/// AND breaks the destination's transfers, so the restore's pump dies
+/// mid-stream. One flip, deterministic.
+struct MidRaceLedger {
+    reads: AtomicU64,
+    hold: Mutex<Option<ContentHold>>,
+    break_the_transfer: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl MidRaceLedger {
+    fn arming(
+        hold: ContentHold,
+        break_the_transfer: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            reads: AtomicU64::new(0),
+            hold: Mutex::new(Some(hold)),
+            break_the_transfer,
+        })
+    }
+}
+
+#[async_trait]
+impl ContentLedger for MidRaceLedger {
+    async fn content_roots(&self) -> Result<Vec<hodei_catalog::ContentRoot>, CatalogError> {
+        Ok(Vec::new())
+    }
+
+    async fn holds(&self) -> Result<Vec<ContentHold>, CatalogError> {
+        let read = self.reads.fetch_add(1, Ordering::SeqCst);
+        if read >= 1 {
+            self.break_the_transfer.store(true, Ordering::SeqCst);
+        }
+        let hold = self.hold.lock().ok().and_then(|slot| slot.clone());
+        Ok(if read >= 1 {
+            hold.into_iter().collect()
+        } else {
+            Vec::new()
+        })
+    }
+
+    async fn place_hold(&self, hold: &ContentHold) -> Result<(), CatalogError> {
+        if let Ok(mut slot) = self.hold.lock() {
+            *slot = Some(hold.clone());
+        }
+        Ok(())
+    }
+
+    async fn release_hold(&self, _id: &str) -> Result<bool, CatalogError> {
+        Ok(true)
+    }
+
+    async fn pending_run(&self) -> Result<Option<hodei_catalog::GcRun>, CatalogError> {
+        Ok(None)
+    }
+
+    async fn last_swept_run(&self) -> Result<Option<hodei_catalog::GcRun>, CatalogError> {
+        Ok(None)
+    }
+
+    async fn open_run(&self, _run: &hodei_catalog::GcRun) -> Result<(), CatalogError> {
+        Err(CatalogError::unavailable("the mid-race test opens no run"))
+    }
+
+    async fn complete_run(
+        &self,
+        _run_id: &str,
+        _deleted: u64,
+        _bytes_freed: u64,
+        _at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        Err(CatalogError::unavailable("the mid-race test closes no run"))
+    }
+
+    async fn record_deletion(
+        &self,
+        _deletion: &hodei_catalog::GcDeletion,
+    ) -> Result<(), CatalogError> {
+        Err(CatalogError::unavailable(
+            "the mid-race test records no deletion",
+        ))
+    }
+
+    async fn deletion_of(
+        &self,
+        _digest: &ContentDigest,
+    ) -> Result<Option<hodei_catalog::GcDeletion>, CatalogError> {
+        Ok(None)
+    }
+}
+
+/// THE DOCTRINE (HSP-413, goldfish P2): a hold appears mid-retirement and the
+/// restore's pump dies MID-transfer -- the failure is the verdict. The origin
+/// stays aside, the phase stays `switched`, the destination keeps serving, and
+/// NOT ONE whole-object read answers the failure: the fallback belongs to the
+/// open, and only to the open. The counter of `get` calls is the witness that
+/// no re-route happened behind the pump's back.
+#[tokio::test]
+async fn a_mid_transfer_pump_failure_is_the_verdict_never_a_reroute() {
+    let origin_dir = TempDir::new().expect("the origin directory exists");
+    let destination_dir = TempDir::new().expect("the destination directory exists");
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let origin =
+        CountingStore::over(FileBlobStore::new(origin_dir.path()).expect("the origin store opens"));
+    let destination = MidFailStore::over(
+        FileBlobStore::new(destination_dir.path()).expect("the destination store opens"),
+        Arc::clone(&broken),
+    );
+    let bytes = the_content();
+    let digest = ContentDigest::of_bytes(&bytes);
+    origin.put(&bytes).await.expect("the origin holds the blob");
+    let journal = MemoryJournal::with_owners(&digest, &[("acct", "repo")]);
+
+    let migrator = Migrator::new(
+        origin.clone() as Arc<dyn BlobStore>,
+        destination.clone() as Arc<dyn BlobStore>,
+        1 << 20,
+        1 << 21,
+    );
+    {
+        let place = migrator.reserve("acct").expect("the place is free");
+        let report = migrator
+            .migrate(&place, std::slice::from_ref(&digest))
+            .await
+            .expect("the migration runs");
+        assert!(
+            matches!(report.entries[0].moved, Moved::Migrated { .. }),
+            "the copy reached the destination while the transfers were healthy"
+        );
+    }
+    let ledger = MidRaceLedger::arming(a_digest_hold(&digest), Arc::clone(&broken));
+    let relocator = Relocator::new(
+        origin.clone() as Arc<dyn BlobStore>,
+        destination.clone() as Arc<dyn BlobStore>,
+        journal.clone() as Arc<dyn LocationJournal>,
+        ledger as Arc<dyn ContentLedger>,
+        1 << 20,
+    )
+    .with_lease(Duration::from_secs(90));
+    {
+        let place = relocator.reserve("acct").expect("the place is free");
+        let report = relocator
+            .relocate(
+                &place,
+                RelocateOperation::Switch,
+                std::slice::from_ref(&digest),
+            )
+            .await
+            .expect("the switch runs");
+        assert_eq!(
+            report.entries[0].result,
+            Relocated::Switched,
+            "the switch ran while the transfers were healthy"
+        );
+    }
+    {
+        let place = relocator.reserve("acct").expect("the place is free");
+        let report = relocator
+            .relocate(
+                &place,
+                RelocateOperation::Retire,
+                std::slice::from_ref(&digest),
+            )
+            .await
+            .expect("the retire runs");
+        assert_eq!(
+            report.entries[0].result,
+            Relocated::HeldOriginAside { hold: None },
+            "the hold appeared, the restore's pump died mid-transfer, and the \
+             verdict is HONEST: the origin copy stays aside"
+        );
+        assert_eq!(
+            journal.the_phase(&digest),
+            Some(Phase::Switched),
+            "the reads stay at the destination"
+        );
+    }
+    // THE WITNESS: the mid-transfer failure asked for NO whole-object read.
+    // On the struck post-pump fallback this counter shows 1 (and the re-route
+    // would even have succeeded, masking the failure as a clean `held`).
+    assert_eq!(
+        destination.the_gets(),
+        0,
+        "the failed pump re-routed to a materialized read: {} gets",
+        destination.the_gets()
+    );
+    assert!(
+        destination.the_opens() > 0,
+        "the restore went through the bounded transfer's sessions"
+    );
+    assert!(
+        !origin.inner_file_of(&digest).exists(),
+        "the origin copy stays aside: a broken restore is reported, never faked"
+    );
 }
