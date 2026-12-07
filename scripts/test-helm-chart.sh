@@ -281,4 +281,27 @@ apply_version=$(grep 'POST /v2/ApplyClusterLayout' "$work/log" | sed -n 's/.*"ve
 check "bootstrap: the layout is applied at version+1 over the current one (6)" "$([ "$apply_version" = 6 ] && echo ok || echo no)"
 stop_double
 
+# --- The key import is idempotent against the real API's answers ---
+# The real API refuses to re-create an id that once existed (409
+# KeyAlreadyExists, even after a deletion), reports an unusable id with a
+# 400 naming the expected shape, and the pre-check of an imported key
+# answers 200: a re-run must skip the import entirely, a race must settle
+# through the key answering afterwards, and a malformed Secret id must
+# fail naming its own reason.
+run_bootstrap "key already present" --seed-key GK0123456789abcdef01234567
+rc=$(boot)
+imports=$(grep -c 'POST /v2/ImportKey' "$work/log" || true)
+check "bootstrap: a re-run over an imported key skips the import" "$([ "$rc" = 0 ] && [ "$imports" = 0 ] && grep -q 'key already present' "$work/out" && echo ok || echo no)"
+stop_double
+
+run_bootstrap "import race" --race-import
+rc=$(boot)
+check "bootstrap: an import race converges through the key answering afterwards" "$([ "$rc" = 0 ] && grep -q 'key already present' "$work/out" && echo ok || echo no)"
+stop_double
+
+run_bootstrap "malformed key id"
+rc=$(boot_env ACCESS_KEY_ID=GKSMOKE0123456789abcdef01 SECRET_ACCESS_KEY=s3cret)
+check "bootstrap: a malformed Secret key id fails naming the reason" "$([ "$rc" != 0 ] && grep -q 'Invalid key format' "$work/out" && echo ok || echo no)"
+stop_double
+
 exit "$fail"
