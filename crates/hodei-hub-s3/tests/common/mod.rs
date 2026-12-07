@@ -12,6 +12,7 @@ pub mod conditional_double;
 pub mod conformity;
 pub mod localstack;
 pub mod rustfs;
+pub mod wire;
 
 use hodei_evidence::{ContentDigest, DigestAlgorithm};
 use hodei_hub::blob::{

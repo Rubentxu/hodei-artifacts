@@ -232,6 +232,11 @@ pipeline {
                                     // y consejo que solo cita contadores medidos; en proceso
                                     // y determinista, sin contenedores.
                                     "--test hsp415_data_plane_diagnostic",
+                                    // HSP-415: la ocupacion cero tras cancelacion (AC#1):
+                                    // la escritura cancelada devuelve slot y reserva al
+                                    // plano conjunto; el pulso lo muestra en calma. En
+                                    // proceso, sin contenedores.
+                                    "--test hsp415_budget_cancellation",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",

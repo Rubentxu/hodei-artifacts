@@ -1,36 +1,51 @@
 //! HSP-415 — the data plane's cost diagnostic (LST-12).
 //!
-//! The counters already exist: the write route and its gate
-//! (HSP-412/414), the range integrity accounting (HSP-417), the joint
-//! budgets (HSP-403). What the base lacks is the aggregation contract:
-//! one readable diagnostic whose labels are a CLOSED and BOUNDED
-//! vocabulary, and whose advice cites only MEASURED counters -- never
-//! a declared capacity dressed up as performance.
+//! The counters the diagnostic aggregates: the write route and its
+//! gate (HSP-412/414), the READ route the store spends on gets, heads
+//! and ranges -- bytes served and integrity verdicts included
+//! (HSP-415 AC#1) --, the range integrity accounting (HSP-417), and
+//! the joint budgets (HSP-403). What the base lacked was the
+//! aggregation contract: one readable diagnostic whose labels are a
+//! CLOSED and BOUNDED vocabulary, and whose advice cites only MEASURED
+//! counters -- never a declared capacity dressed up as performance.
 //!
-//! The battery holds that contract, offline and deterministic (a real
-//! store opened against no endpoint; snapshots built from their public
-//! fields):
+//! The battery holds that contract, offline and deterministic:
 //!
 //! - the **quiet store**: a fresh store's diagnostic is all zeros, its
 //!   advice empty, its backend named by the DECLARED profile;
-//! - the **facts**: the diagnosis reads exactly what the counters
-//!   count, no inference, no throughput;
+//! - the **accounting focal (AC#1)**: one GET, one HEAD and one Range
+//!   over a real store against an in-process wire bench count exactly
+//!   1/1/1, and the bytes served square with what was delivered;
+//! - the **integrity focal (AC#1)**: a corrupt or lying source is
+//!   refused and the refusal is OBSERVABLE in the counters, in the
+//!   snapshot and in the rendered report;
 //! - the **falsable question**: no advice may cite a declared bound as
 //!   evidence; every advice names measured fields only;
 //! - the **vocabulary**: labels, advice codes and saturation notes are
 //!   closed sets; no digest, URL, account or secret can enter the
 //!   diagnosis, and `unknown` is shown as unknown.
 //!
-//! RED STATE, NOT THE DELIVERY: the diagnostic contract did not exist
-//! in the base (E0432 in the first commit); the implementation landed
-//! in the next commit and this battery holds it.
+//! The zero-occupancy-after-cancellation focal lives in the root
+//! crate's target (`hsp415_budget_cancellation`), where the joint
+//! budget and its pulse are visible.
+//!
+//! RED STATE OF THE READ-ROUTE ROUND, NOT THE DELIVERY: the read
+//! route's counters (`ReadRouteSnapshot`, `the_read_route_snapshot`)
+//! do not exist yet (E0432/E0599); this file fixes the verifiable
+//! contract, the implementation lands in the next commit.
 
+mod common;
+
+use common::wire::WireBench;
+use hodei_evidence::ContentDigest;
 use hodei_hub::RangeIntegritySnapshot;
+use hodei_hub::blob::{BlobError, BlobReadSession, BlobStore, ReadRequest};
 use hodei_hub_s3::{
-    AdviceCode, CapabilityState, OperationLabel, S3BackendProfile, S3BlobConfig, S3BlobStore,
-    S3Capabilities, THE_ADVICE_CODES, THE_LABELS, THE_MEASURED_FIELDS, WriteRouteDiagnostic,
-    WriteRouteLimits, WriteRouteSnapshot,
+    AdviceCode, CapabilityState, OperationLabel, ReadRouteSnapshot, S3BackendProfile, S3BlobConfig,
+    S3BlobStore, S3Capabilities, THE_ADVICE_CODES, THE_LABELS, THE_MEASURED_FIELDS,
+    WriteRouteDiagnostic, WriteRouteLimits, WriteRouteSnapshot,
 };
+use sha2::{Digest as _, Sha256};
 
 /// The declared field names: provenance and bounds, NEVER evidence.
 const THE_DECLARED_FIELDS: [&str; 6] = [
@@ -41,6 +56,28 @@ const THE_DECLARED_FIELDS: [&str; 6] = [
     "profile",
     "declared_by",
 ];
+
+/// Deterministic content: its digest is the same on any bench.
+fn the_bulk(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (i as u8).wrapping_mul(31).wrapping_add(seed))
+        .collect()
+}
+
+fn the_digest_of(content: &[u8]) -> ContentDigest {
+    let mut hasher = Sha256::new();
+    hasher.update(content);
+    ContentDigest::sha256(hex_of(&hasher.finalize()))
+}
+
+fn hex_of(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        use std::fmt::Write;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
 
 /// An offline store: a real `S3BlobStore` over a client configured
 /// against no endpoint. Nothing connects; the counters, the limits and
@@ -78,8 +115,9 @@ fn the_count_of(diagnostic: &WriteRouteDiagnostic, label: OperationLabel) -> u64
         .unwrap_or(0)
 }
 
-/// A fresh store reports a quiet diagnosis: zeros, no advice, and the
-/// backend named by what the deployment DECLARED.
+/// A fresh store reports a quiet diagnosis: zeros -- the write route's
+/// AND the read route's --, no advice, and the backend named by what
+/// the deployment DECLARED.
 #[test]
 fn a_fresh_store_reports_a_quiet_diagnostic() {
     let store = an_offline_store(S3BackendProfile::Localstack);
@@ -93,6 +131,9 @@ fn a_fresh_store_reports_a_quiet_diagnostic() {
         OperationLabel::CompleteMultipart,
         OperationLabel::CopyObject,
         OperationLabel::AbortMultipart,
+        OperationLabel::Get,
+        OperationLabel::Head,
+        OperationLabel::RangeGet,
     ] {
         assert_eq!(
             the_count_of(&diagnostic, label),
@@ -112,6 +153,16 @@ fn a_fresh_store_reports_a_quiet_diagnostic() {
         diagnostic.gate.average_wait_nanos, None,
         "sin adquisiciones medidas el promedio es unknown, nunca cero"
     );
+    assert_eq!(
+        diagnostic.reads,
+        hodei_hub_s3::ReadReading::default(),
+        "sin lecturas la ruta de lectura esta en calma"
+    );
+    assert_eq!(
+        store.the_read_route_snapshot(),
+        ReadRouteSnapshot::default(),
+        "los contadores de lectura de una tienda recien abierta son cero"
+    );
     assert!(
         diagnostic.the_advice().is_empty(),
         "los contadores en calma no aconsejan nada"
@@ -126,9 +177,9 @@ fn a_fresh_store_reports_a_quiet_diagnostic() {
     );
 }
 
-/// The diagnosis reads exactly what the counters count: every labeled
-/// count is the counter's value, the gate's average is the measured
-/// division, nothing is inferred.
+/// The diagnosis reads exactly what the counters count -- write route
+/// AND read route: every labeled count is the counter's value, the
+/// gate's average is the measured division, nothing is inferred.
 #[test]
 fn the_diagnosis_reads_exactly_what_the_counters_count() {
     let snapshot = WriteRouteSnapshot {
@@ -143,8 +194,15 @@ fn the_diagnosis_reads_exactly_what_the_counters_count() {
         gate_lock_waits: 4,
         gate_lock_wait_nanos: 200,
     };
+    let reads = ReadRouteSnapshot {
+        gets: 1,
+        range_gets: 2,
+        heads: 3,
+        bytes_served: 100,
+        integrity_failures: 0,
+    };
     let capabilities = S3Capabilities::for_profile(S3BackendProfile::Rustfs);
-    let diagnostic = WriteRouteDiagnostic::of(snapshot, the_limits(), &capabilities, None);
+    let diagnostic = WriteRouteDiagnostic::of(snapshot, reads, the_limits(), &capabilities, None);
 
     assert_eq!(the_count_of(&diagnostic, OperationLabel::PutObject), 3);
     assert_eq!(
@@ -159,6 +217,9 @@ fn the_diagnosis_reads_exactly_what_the_counters_count() {
     );
     assert_eq!(the_count_of(&diagnostic, OperationLabel::CopyObject), 1);
     assert_eq!(the_count_of(&diagnostic, OperationLabel::AbortMultipart), 1);
+    assert_eq!(the_count_of(&diagnostic, OperationLabel::Get), 1);
+    assert_eq!(the_count_of(&diagnostic, OperationLabel::Head), 3);
+    assert_eq!(the_count_of(&diagnostic, OperationLabel::RangeGet), 2);
     assert_eq!(diagnostic.the_total_operations(), 14);
     assert_eq!(diagnostic.hashers_started, 2);
     assert_eq!(diagnostic.gate.acquisitions, 4);
@@ -168,6 +229,205 @@ fn the_diagnosis_reads_exactly_what_the_counters_count() {
         Some(50),
         "el promedio es la division de lo medido, no una estimacion"
     );
+    assert_eq!(diagnostic.reads.gets, 1);
+    assert_eq!(diagnostic.reads.range_gets, 2);
+    assert_eq!(diagnostic.reads.heads, 3);
+    assert_eq!(diagnostic.reads.bytes_served, 100);
+    assert_eq!(diagnostic.reads.integrity_failures, 0);
+}
+
+/// AC#1, the accounting focal: one GET, one HEAD and one Range over a
+/// real store against the wire bench count exactly 1/1/1, and the
+/// bytes served square with what was delivered.
+#[tokio::test]
+async fn one_get_one_head_one_range_count_and_the_bytes_square() {
+    let content = the_bulk(7, 3072);
+    let digest = the_digest_of(&content);
+    let bench = WireBench::serving(content.clone()).await;
+    let store = S3BlobStore::new(
+        bench.the_client().await,
+        S3BlobConfig::new("wire-bucket").with_profile(S3BackendProfile::Aws),
+    )
+    .expect("el almacen abre contra el banco de wire");
+    assert_eq!(
+        store.the_read_route_snapshot(),
+        ReadRouteSnapshot::default(),
+        "una tienda recien abierta no ha gastado lecturas"
+    );
+
+    let got = store
+        .get(&digest)
+        .await
+        .expect("el contenido entero se sirve");
+    assert_eq!(got, content, "lo que sale es lo que entro");
+    let existed = store
+        .exists(&digest)
+        .await
+        .expect("la existencia se asienta");
+    assert!(existed);
+    let mut session = store
+        .open_read(&digest, ReadRequest::the_range(1, 2))
+        .await
+        .expect("la sesion de rango abre");
+    let mut served = Vec::new();
+    while let Some(chunk) = session.next_chunk().await.expect("el trozo se sirve") {
+        served.extend_from_slice(&chunk);
+    }
+    assert_eq!(served, content[1..3], "el intervalo pedido es el servido");
+
+    let after = store.the_read_route_snapshot();
+    assert_eq!(after.gets, 1, "un GET entero: exactamente un get");
+    assert_eq!(after.heads, 1, "una existencia: exactamente un head");
+    assert_eq!(
+        after.range_gets, 1,
+        "un intervalo: exactamente un range_get"
+    );
+    assert_eq!(
+        after.bytes_served,
+        (content.len() + 2) as u64,
+        "los bytes utiles servidos cuadran con lo entregado"
+    );
+    assert_eq!(after.integrity_failures, 0, "nada mintio aqui");
+
+    let diagnostic = WriteRouteDiagnostic::of_store(&store, None);
+    assert_eq!(the_count_of(&diagnostic, OperationLabel::Get), 1);
+    assert_eq!(the_count_of(&diagnostic, OperationLabel::Head), 1);
+    assert_eq!(the_count_of(&diagnostic, OperationLabel::RangeGet), 1);
+    assert_eq!(diagnostic.reads.bytes_served, (content.len() + 2) as u64);
+    let rendered = diagnostic.to_string();
+    assert!(
+        rendered.contains("get=1")
+            && rendered.contains("head=1")
+            && rendered.contains("range_get=1"),
+        "las lecturas se renderizan con sus etiquetas: {rendered}"
+    );
+}
+
+/// AC#1, the integrity focal: a corrupt source is refused (the digest
+/// does not match) and a lying length is refused (the expected length
+/// does not match), and both refusals are OBSERVABLE -- in the
+/// counter, in the snapshot, in the rendered report, and in the advice
+/// the measured counter names.
+#[tokio::test]
+async fn a_corrupt_or_lying_source_is_refused_and_observable() {
+    let content = the_bulk(9, 512);
+    let digest = the_digest_of(&content);
+    let lies = the_bulk(11, 512);
+    let bench = WireBench::serving(lies).await;
+    let store = S3BlobStore::new(
+        bench.the_client().await,
+        S3BlobConfig::new("wire-bucket").with_profile(S3BackendProfile::Aws),
+    )
+    .expect("el almacen abre contra el banco de wire");
+
+    let error = store.get(&digest).await.expect_err("la mentira no pasa");
+    assert!(
+        matches!(error, BlobError::Corrupted { .. }),
+        "el veredicto es Corrupted: {error}"
+    );
+    let snapshot = store.the_read_route_snapshot();
+    assert_eq!(
+        snapshot.integrity_failures, 1,
+        "el fallo de integridad es observable en el contador"
+    );
+    assert_eq!(snapshot.gets, 1, "el intento se gasto aunque se rechazo");
+
+    let diagnostic = WriteRouteDiagnostic::of_store(&store, None);
+    assert_eq!(diagnostic.reads.integrity_failures, 1);
+    let rendered = diagnostic.to_string();
+    assert!(
+        rendered.contains("integrity_failures=1"),
+        "el fallo se ve en el informe: {rendered}"
+    );
+    assert!(
+        diagnostic
+            .the_advice()
+            .iter()
+            .any(|advice| advice.code == AdviceCode::IntegrityFailuresObserved),
+        "el fallo medido aconseja"
+    );
+
+    // The length lie: the verdict comes from the headers, before any
+    // byte, and it is the same observable refusal.
+    let second = WireBench::serving(the_bulk(11, 512)).await;
+    let store = S3BlobStore::new(
+        second.the_client().await,
+        S3BlobConfig::new("wire-bucket").with_profile(S3BackendProfile::Aws),
+    )
+    .expect("el almacen abre contra el banco de wire");
+    let opened = store
+        .open_read(
+            &digest,
+            ReadRequest {
+                range: None,
+                expected_length: Some(999),
+            },
+        )
+        .await;
+    assert!(
+        matches!(opened, Err(BlobError::LengthMismatch { expected: 999, .. })),
+        "la longitud mentida se rechaza en la apertura"
+    );
+    let snapshot = store.the_read_route_snapshot();
+    assert_eq!(
+        snapshot.integrity_failures, 1,
+        "la mentira de longitud cuenta"
+    );
+    assert_eq!(snapshot.gets, 1, "el intento se gasto aunque se rechazo");
+    assert_eq!(snapshot.bytes_served, 0, "a nadie se le sirvio la mentira");
+}
+
+/// An observable integrity failure advises FROM THE MEASURED COUNTER:
+/// a quiet read route advises nothing about integrity.
+#[test]
+fn an_observable_integrity_failure_advises_from_the_measured_counter() {
+    let capabilities = S3Capabilities::for_profile(S3BackendProfile::Aws);
+    let measured = ReadRouteSnapshot {
+        gets: 4,
+        integrity_failures: 2,
+        ..ReadRouteSnapshot::default()
+    };
+    let diagnostic = WriteRouteDiagnostic::of(
+        WriteRouteSnapshot::default(),
+        measured,
+        the_limits(),
+        &capabilities,
+        None,
+    );
+    let advice = diagnostic
+        .the_advice()
+        .into_iter()
+        .find(|advice| advice.code == AdviceCode::IntegrityFailuresObserved)
+        .expect("el fallo medido se avista");
+    assert_eq!(advice.evidence, &["integrity_failures"]);
+    for word in [
+        "faster",
+        "slower",
+        "throughput",
+        "MB/s",
+        "ops/s",
+        "performance",
+    ] {
+        assert!(
+            !advice.text.contains(word),
+            "el consejo no certifica rendimiento: los contadores son hechos"
+        );
+    }
+
+    let quiet = WriteRouteDiagnostic::of(
+        WriteRouteSnapshot::default(),
+        ReadRouteSnapshot::default(),
+        the_limits(),
+        &capabilities,
+        None,
+    );
+    assert!(
+        !quiet
+            .the_advice()
+            .iter()
+            .any(|advice| advice.code == AdviceCode::IntegrityFailuresObserved),
+        "una ruta de lectura en calma no aconseja integridad"
+    );
 }
 
 /// The falsable question, closed by test: every advice cites measured
@@ -176,7 +436,7 @@ fn the_diagnosis_reads_exactly_what_the_counters_count() {
 #[test]
 fn the_advice_names_only_measured_evidence() {
     let capabilities = S3Capabilities::for_profile(S3BackendProfile::Aws);
-    let cases = vec![
+    let write_cases = vec![
         WriteRouteSnapshot::default(),
         WriteRouteSnapshot {
             gate_lock_waits: 9,
@@ -200,26 +460,51 @@ fn the_advice_names_only_measured_evidence() {
             ..WriteRouteSnapshot::default()
         },
     ];
-    for snapshot in cases {
-        let diagnostic = WriteRouteDiagnostic::of(snapshot, the_limits(), &capabilities, None);
-        for advice in diagnostic.the_advice() {
-            assert!(
-                !advice.evidence.is_empty(),
-                "un consejo sin evidencia medida no existe"
+    let read_cases = vec![
+        ReadRouteSnapshot::default(),
+        ReadRouteSnapshot {
+            gets: 9,
+            range_gets: 1,
+            heads: 2,
+            bytes_served: 4096,
+            integrity_failures: 1,
+        },
+        ReadRouteSnapshot {
+            gets: u64::MAX,
+            range_gets: u64::MAX,
+            heads: u64::MAX,
+            bytes_served: u64::MAX,
+            integrity_failures: u64::MAX,
+        },
+    ];
+    for write_snapshot in write_cases {
+        for read_snapshot in &read_cases {
+            let diagnostic = WriteRouteDiagnostic::of(
+                write_snapshot,
+                *read_snapshot,
+                the_limits(),
+                &capabilities,
+                None,
             );
-            for field in advice.evidence {
+            for advice in diagnostic.the_advice() {
                 assert!(
-                    THE_MEASURED_FIELDS.contains(field),
-                    "el consejo {:?} cita `{}`, que no es un contador medido",
-                    advice.code,
-                    field
+                    !advice.evidence.is_empty(),
+                    "un consejo sin evidencia medida no existe"
                 );
-            }
-            for declared in THE_DECLARED_FIELDS {
-                assert!(
-                    !advice.evidence.contains(&declared),
-                    "un consejo cita el limite declarado `{declared}` como si fuera rendimiento real"
-                );
+                for field in advice.evidence {
+                    assert!(
+                        THE_MEASURED_FIELDS.contains(field),
+                        "el consejo {:?} cita `{}`, que no es un contador medido",
+                        advice.code,
+                        field
+                    );
+                }
+                for declared in THE_DECLARED_FIELDS {
+                    assert!(
+                        !advice.evidence.contains(&declared),
+                        "un consejo cita el limite declarado `{declared}` como si fuera rendimiento real"
+                    );
+                }
             }
         }
     }
@@ -238,6 +523,9 @@ fn the_label_vocabulary_is_closed_and_bounded() {
         OperationLabel::CompleteMultipart,
         OperationLabel::CopyObject,
         OperationLabel::AbortMultipart,
+        OperationLabel::Get,
+        OperationLabel::Head,
+        OperationLabel::RangeGet,
         OperationLabel::ManifestRange,
         OperationLabel::StrictFallback,
     ];
@@ -267,6 +555,7 @@ fn the_label_vocabulary_is_closed_and_bounded() {
         AdviceCode::WritesCopied,
         AdviceCode::RoutesAborted,
         AdviceCode::StrictFallbackMajority,
+        AdviceCode::IntegrityFailuresObserved,
     ];
     assert_eq!(
         codes.len(),
@@ -281,12 +570,29 @@ fn the_label_vocabulary_is_closed_and_bounded() {
         );
     }
 
+    // The measured fields cover the read route (HSP-415 AC#1): the
+    // reads the route spends, the bytes it serves, and the integrity
+    // verdicts it raises are all MEASURED facts.
+    for field in [
+        "gets",
+        "range_gets",
+        "heads",
+        "bytes_served",
+        "integrity_failures",
+    ] {
+        assert!(
+            THE_MEASURED_FIELDS.contains(&field),
+            "el campo de lectura `{field}` es un contador medido declarado"
+        );
+    }
+
     // The backend provenance is the DECLARED matrix, only the words the
     // capabilities vocabulary already declares, and only the operations
     // nothing accredits (unknown included: unknown is not a pass).
     let capabilities = S3Capabilities::for_profile(S3BackendProfile::Localstack);
     let diagnostic = WriteRouteDiagnostic::of(
         WriteRouteSnapshot::default(),
+        ReadRouteSnapshot::default(),
         the_limits(),
         &capabilities,
         None,
@@ -332,6 +638,13 @@ fn no_high_cardinality_value_can_enter_the_diagnosis() {
         gate_lock_waits: u64::MAX,
         gate_lock_wait_nanos: u64::MAX,
     };
+    let adversarial_reads = ReadRouteSnapshot {
+        gets: u64::MAX,
+        range_gets: u64::MAX,
+        heads: u64::MAX,
+        bytes_served: u64::MAX,
+        integrity_failures: u64::MAX,
+    };
     let range = RangeIntegritySnapshot {
         manifest_ranges_served: u64::MAX,
         strict_fallbacks: u64::MAX,
@@ -340,8 +653,13 @@ fn no_high_cardinality_value_can_enter_the_diagnosis() {
         bytes_served: u64::MAX,
     };
     let capabilities = S3Capabilities::for_profile(S3BackendProfile::Unknown);
-    let diagnostic =
-        WriteRouteDiagnostic::of(adversarial, the_limits(), &capabilities, Some(range));
+    let diagnostic = WriteRouteDiagnostic::of(
+        adversarial,
+        adversarial_reads,
+        the_limits(),
+        &capabilities,
+        Some(range),
+    );
     let rendered = diagnostic.to_string();
 
     for token in ["http", "s3://", "arn:", "@", "\\"] {
@@ -371,6 +689,7 @@ fn unknown_is_shown_as_unknown() {
     let capabilities = S3Capabilities::for_profile(S3BackendProfile::Aws);
     let diagnostic = WriteRouteDiagnostic::of(
         WriteRouteSnapshot::default(),
+        ReadRouteSnapshot::default(),
         the_limits(),
         &capabilities,
         None,
@@ -405,6 +724,7 @@ fn the_strict_fallback_majority_is_a_measured_sighting() {
     };
     let diagnostic = WriteRouteDiagnostic::of(
         WriteRouteSnapshot::default(),
+        ReadRouteSnapshot::default(),
         the_limits(),
         &capabilities,
         Some(majority),
@@ -432,6 +752,7 @@ fn the_strict_fallback_majority_is_a_measured_sighting() {
     };
     let diagnostic = WriteRouteDiagnostic::of(
         WriteRouteSnapshot::default(),
+        ReadRouteSnapshot::default(),
         the_limits(),
         &capabilities,
         Some(manifest_majority),
@@ -456,7 +777,13 @@ fn the_doubled_write_is_reported_as_operations_spent_not_throughput() {
         upload_part_copy: 1,
         ..WriteRouteSnapshot::default()
     };
-    let diagnostic = WriteRouteDiagnostic::of(snapshot, the_limits(), &capabilities, None);
+    let diagnostic = WriteRouteDiagnostic::of(
+        snapshot,
+        ReadRouteSnapshot::default(),
+        the_limits(),
+        &capabilities,
+        None,
+    );
     let advice = diagnostic
         .the_advice()
         .into_iter()
@@ -490,6 +817,7 @@ fn the_gate_advice_fires_only_from_measured_waiting() {
     };
     let diagnostic = WriteRouteDiagnostic::of(
         acquisitions_without_measured_wait,
+        ReadRouteSnapshot::default(),
         the_limits(),
         &capabilities,
         None,
@@ -507,7 +835,13 @@ fn the_gate_advice_fires_only_from_measured_waiting() {
         gate_lock_wait_nanos: 3,
         ..WriteRouteSnapshot::default()
     };
-    let diagnostic = WriteRouteDiagnostic::of(measured_wait, the_limits(), &capabilities, None);
+    let diagnostic = WriteRouteDiagnostic::of(
+        measured_wait,
+        ReadRouteSnapshot::default(),
+        the_limits(),
+        &capabilities,
+        None,
+    );
     let advice = diagnostic
         .the_advice()
         .into_iter()
@@ -521,7 +855,7 @@ fn the_gate_advice_fires_only_from_measured_waiting() {
 
 /// The elapsed gate average is rendered from the measured division and
 /// the diagnosis is quiet in words when the counters are quiet in
-/// numbers: the operator reads one short report.
+/// numbers: the operator reads one short report, reads included.
 #[test]
 fn the_render_is_one_short_report_with_the_declared_bounds_labeled() {
     let snapshot = WriteRouteSnapshot {
@@ -531,11 +865,28 @@ fn the_render_is_one_short_report_with_the_declared_bounds_labeled() {
         hashers_started: 1,
         ..WriteRouteSnapshot::default()
     };
+    let reads = ReadRouteSnapshot {
+        gets: 3,
+        range_gets: 1,
+        heads: 2,
+        bytes_served: 512,
+        integrity_failures: 0,
+    };
     let capabilities = S3Capabilities::for_profile(S3BackendProfile::Rustfs);
-    let diagnostic = WriteRouteDiagnostic::of(snapshot, the_limits(), &capabilities, None);
+    let diagnostic = WriteRouteDiagnostic::of(snapshot, reads, the_limits(), &capabilities, None);
     let rendered = diagnostic.to_string();
     assert!(rendered.contains("put_object=1"));
     assert!(rendered.contains("average wait 50 ns"));
+    assert!(
+        rendered.contains("get=3")
+            && rendered.contains("head=2")
+            && rendered.contains("range_get=1"),
+        "las lecturas se renderizan con sus etiquetas: {rendered}"
+    );
+    assert!(
+        rendered.contains("bytes_served=512"),
+        "los bytes utiles servidos se renderizan: {rendered}"
+    );
     assert!(
         rendered.contains("small_object_threshold=1048576"),
         "los limites se muestran como DECLARADOS"
