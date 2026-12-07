@@ -825,8 +825,7 @@ impl ContentConfig {
             let spool_root =
                 std::fs::canonicalize(&spool_root).unwrap_or_else(|_| spool_root.clone());
             let cas_root = std::path::PathBuf::from(&self.cas_path);
-            let cas_root =
-                std::fs::canonicalize(&cas_root).unwrap_or_else(|_| cas_root.clone());
+            let cas_root = std::fs::canonicalize(&cas_root).unwrap_or_else(|_| cas_root.clone());
             if spool_root == cas_root
                 || spool_root.starts_with(&cas_root)
                 || cas_root.starts_with(&spool_root)

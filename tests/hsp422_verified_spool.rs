@@ -42,10 +42,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use hodei_artifacts_api::AppConfig;
 use hodei_artifacts_api::upload_budget::{
     BudgetProfile, DataPlaneLimits, UploadBudget, UploadBudgetLimits,
 };
-use hodei_artifacts_api::AppConfig;
 use hodei_hub::blob::{BlobStore, FileBlobStore};
 use hodei_hub::verified_read::{VerifiedReadGate, VerifiedReader};
 
@@ -111,8 +111,11 @@ async fn a_2mib_verified_download_serves_under_a_readonly_rootfs() {
     let cas_place = root.path().join("var/lib/hodei/cas");
     std::fs::create_dir_all(cas_place.parent().expect("the CAS place has a parent"))
         .expect("the rootfs directories are laid out");
-    std::fs::write(&cas_place, b"a read-only rootfs cannot create a directory here")
-        .expect("the read-only simulation is planted");
+    std::fs::write(
+        &cas_place,
+        b"a read-only rootfs cannot create a directory here",
+    )
+    .expect("the read-only simulation is planted");
     // The spool, read through the ONE resolution seam the product uses
     // (`the_verified_spool_dir`): a declared, decoupled path anchored on
     // the test root exactly the way the chart anchors it on the
@@ -221,7 +224,8 @@ fn the_boot_preflight_refuses_an_unwritable_spool_place() {
         .expect_err("a spool place that cannot be created stops the boot");
     let said = error.to_string();
     assert!(
-        said.contains(&place.display().to_string()) && said.contains("HODEI_CONTENT__VERIFIED_SPOOL_PATH"),
+        said.contains(&place.display().to_string())
+            && said.contains("HODEI_CONTENT__VERIFIED_SPOOL_PATH"),
         "the refusal names the path and the corrective action: {said}"
     );
 }
@@ -256,9 +260,15 @@ fn the_boot_reclaims_own_spool_leftovers_and_never_foreign_files() {
         .expect("a writable spool place passes the preflight");
     assert_eq!(reclaimed, 1, "exactly the own leftover is reclaimed");
     assert!(!own.exists(), "the own leftover is gone");
-    assert!(foreign_note.exists(), "a differently shaped name is never ours");
+    assert!(
+        foreign_note.exists(),
+        "a differently shaped name is never ours"
+    );
     assert!(foreign_file.exists(), "a foreign file is never touched");
-    assert!(foreign_dir.is_dir(), "a directory is never removed by the sweep");
+    assert!(
+        foreign_dir.is_dir(),
+        "a directory is never removed by the sweep"
+    );
 }
 
 /// AC#1 — the configuration refuses a spool path that couples the scratch
@@ -331,8 +341,7 @@ fn the_declared_spool_ceiling_is_validated_by_what_permits_can_express() {
     // Past `u32::MAX` permits of 1 MiB, a single admission inside the
     // ceiling could not convert: the declaration itself is refused.
     let mut config = AppConfig::default();
-    config.upload_budget.max_spool_bytes =
-        Some((u32::MAX as usize + 1) * 1024 * 1024);
+    config.upload_budget.max_spool_bytes = Some((u32::MAX as usize + 1) * 1024 * 1024);
     let error = config
         .upload_budget
         .validate(config.server.max_body_size)
