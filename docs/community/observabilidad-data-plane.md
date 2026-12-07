@@ -46,7 +46,7 @@ puede entrar; un test lo demuestra con valores adversarios.
 | Contador | Fuente | Tarea |
 | --- | --- | --- |
 | `WriteRouteCounters` / `WriteRouteSnapshot` (PUT, create, part, part-copy, complete, copy, abort, `hashers_started`, `gate_lock_waits`, `gate_lock_wait_nanos`) | `crates/hodei-hub-s3/src/store.rs` | HSP-412 / HSP-414 |
-| `ReadRouteCounters` / `ReadRouteSnapshot` (`gets`, `range_gets`, `heads`, `bytes_served`, `integrity_failures`) — los GET, HEAD y Range GET de lectura contados en el intento, los bytes realmente servidos y los veredictos de integridad de la ruta de lectura | `crates/hodei-hub-s3/src/store.rs` | HSP-415 (AC#1) |
+| `ReadRouteCounters` / `ReadRouteSnapshot` (`gets`, `range_gets`, `heads`, `bytes_served`, `integrity_failures`) — los GET, HEAD y Range GET de lectura contados en el intento y los veredictos de integridad de la ruta de lectura; `bytes_served` cuenta los bytes leídos: en la ruta bufferizada al recolectar el cuerpo (ANTES del veredicto de integridad — una GET corrupta los reporta aunque el llamador no reciba ninguno) y en la sesión, cada chunk servido | `crates/hodei-hub-s3/src/store.rs` | HSP-415 (AC#1) |
 | `WriteRouteLimits` (umbral *small*, `part_size`, partes en vuelo, memoria por sesión) | `crates/hodei-hub-s3/src/store.rs` | HSP-412 |
 | `RangeIntegrityAccounting` / `RangeIntegritySnapshot` (`manifest_ranges_served`, `strict_fallbacks`, `blocks_read`, `source_bytes_read`, `bytes_served`) | `crates/hodei-hub/src/integrity_manifest.rs` | HSP-417 |
 | `DataPlaneLimits` / `BudgetProfile` (perfil, clases, réplicas, *pool* por réplica, techo de despliegue) | `src/upload_budget.rs` | HSP-403 |

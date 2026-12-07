@@ -2064,6 +2064,10 @@ impl S3BlobStore {
             .await
             .map_err(|error| Self::unavailable("stream the content", error))?;
         let bytes = body.into_bytes();
+        // Counted when the body is collected, BEFORE the Verify verdict: a
+        // corrupted GET still reports its bytes here even though the caller
+        // receives none (the refusal is counted apart as an integrity
+        // failure).
         self.read_counters.the_bytes_served(bytes.len() as u64);
         Ok(bytes.to_vec())
     }
