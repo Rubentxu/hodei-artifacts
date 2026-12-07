@@ -663,15 +663,11 @@ async fn the_resolved(
             let asset = current.ok_or_else(|| {
                 OciFailure::unavailable("the catalog and the cache disagree about the content")
             })?;
-            // Offline there is nobody to fix a damaged blob: it is checked
-            // before serving it.
-            let store = the_content_store(state)?;
-            if store.verify(&asset.digest).await.is_err() {
-                plane.metrics.record_offline_miss();
-                return Err(OciFailure::unavailable(
-                    "the cached content failed its integrity check",
-                ));
-            }
+            // Offline there is nobody to fix a damaged blob, and the copy
+            // is checked before it is served -- by the strict read that
+            // serves it: the serving verifies the digest before its
+            // first byte, ONCE, and a copy that fails it is refused
+            // there. Hashing the blob here too would verify it twice.
             plane.metrics.record_offline_hit();
             return Ok(Resolved { asset });
         }
@@ -1342,6 +1338,7 @@ mod tests {
         gets: AtomicU64,
         get_withs: AtomicU64,
         session_opens: AtomicU64,
+        verifies: AtomicU64,
     }
 
     impl CountingStore {
@@ -1351,6 +1348,7 @@ mod tests {
                 gets: AtomicU64::new(0),
                 get_withs: AtomicU64::new(0),
                 session_opens: AtomicU64::new(0),
+                verifies: AtomicU64::new(0),
             })
         }
 
@@ -1358,6 +1356,11 @@ mod tests {
             self.gets.load(Ordering::SeqCst)
                 + self.get_withs.load(Ordering::SeqCst)
                 + self.session_opens.load(Ordering::SeqCst)
+        }
+
+        /// The whole-blob integrity checks the store was asked for.
+        fn the_verifies(&self) -> u64 {
+            self.verifies.load(Ordering::SeqCst)
         }
     }
 
@@ -1412,6 +1415,9 @@ mod tests {
         }
 
         async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+            // The whole-blob integrity check: counted, because the
+            // offline serving may verify the copy exactly once.
+            self.verifies.fetch_add(1, Ordering::SeqCst);
             self.inner.verify(digest).await
         }
     }
@@ -1588,6 +1594,289 @@ mod tests {
             fixture.counting.the_content_asks(),
             1,
             "HEAD opened the body: the metadata answer must not read the content"
+        );
+    }
+    // ------------------- the offline serving, hashed once -------------------
+    //
+    // The offline decision holds a backed copy and serves it: the
+    // verification of the copy belongs to whoever serves or vouches the
+    // bytes -- the strict read for blobs, the store's verifying read for
+    // manifests -- so a served copy is hashed exactly once, never twice
+    // and never zero times.
+
+    use hodei_catalog::{
+        CatalogError, ChecksumEvidence, ProvenanceLedger, ProvenanceReceipt, ReceiptOutcome,
+    };
+
+    /// The ledger that says the upstream backs the copy: one receipt
+    /// whose digest and upstream match the row, which is what the
+    /// offline decision asks for.
+    struct TheBackingLedger {
+        receipt: std::sync::Mutex<Option<ProvenanceReceipt>>,
+    }
+
+    impl TheBackingLedger {
+        fn backing(receipt: ProvenanceReceipt) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                receipt: std::sync::Mutex::new(Some(receipt)),
+            })
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ProvenanceLedger for TheBackingLedger {
+        async fn record(&self, receipt: &ProvenanceReceipt) -> Result<(), CatalogError> {
+            *self.receipt.lock().expect("the receipt lock") = Some(receipt.clone());
+            Ok(())
+        }
+
+        async fn receipts_of(
+            &self,
+            _account: &str,
+            _repository: &str,
+            _asset_path: &str,
+        ) -> Result<Vec<ProvenanceReceipt>, CatalogError> {
+            Ok(self
+                .receipt
+                .lock()
+                .expect("the receipt lock")
+                .clone()
+                .into_iter()
+                .collect())
+        }
+    }
+
+    /// One offline proxy repository, its backed blob in the counting CAS
+    /// and the plane without egress.
+    struct OfflineFixture {
+        state: crate::app_state::AppState,
+        descriptor: RepositoryDescriptor,
+        asset: AssetRecord,
+        content: Vec<u8>,
+        counting: std::sync::Arc<CountingStore>,
+        _spool: tempfile::TempDir,
+        _cas: tempfile::TempDir,
+        _harness: crate::upload_budget::test_support::UploadTestHarness,
+    }
+
+    /// Builds the offline fixture: the plane answers offline, the ledger
+    /// backs the blob with a receipt of the same upstream the
+    /// configuration names, and the row references the bytes the CAS
+    /// holds.
+    async fn the_offline_fixture() -> OfflineFixture {
+        let spool = tempfile::tempdir().expect("the spool directory");
+        let cas = tempfile::tempdir().expect("the cas directory");
+        let counting =
+            CountingStore::over(FileBlobStore::new(cas.path().join("cas")).expect("the cas store"));
+        let counting_for_state = std::sync::Arc::clone(&counting) as std::sync::Arc<dyn BlobStore>;
+        let spool_for_state = spool.path().to_path_buf();
+
+        let content: Vec<u8> = (0u16..4096)
+            .map(|value| (value as u8).wrapping_add(11))
+            .collect();
+        let digest = counting.put(&content).await.expect("the blob stored");
+        let hex = digest.value.clone();
+        let now = Utc::now();
+        let upstream_id = "lab".to_string();
+        let receipt = ProvenanceReceipt {
+            id: format!("receipt-{hex}"),
+            account: "acme".to_string(),
+            repository: "mirror".to_string(),
+            asset_path: format!("blobs/{hex}"),
+            upstream_id: upstream_id.clone(),
+            source_url: format!("http://127.0.0.1:9/v2/mirror/blobs/sha256:{hex}"),
+            config_version: 1,
+            digest: digest.clone(),
+            size_bytes: content.len() as u64,
+            checksum: ChecksumEvidence::ComputedOnly,
+            status: 200,
+            redirects: 0,
+            etag: None,
+            last_modified: None,
+            outcome: ReceiptOutcome::Fetched,
+            actor: "test".to_string(),
+            correlation_id: "test".to_string(),
+            fetched_at: now,
+        };
+
+        let policy =
+            crate::proxy::egress::EgressPolicy::new(vec![crate::proxy::egress::AllowedHost {
+                host: "127.0.0.1".to_string(),
+                port: Some(9),
+                allow_private: true,
+                allow_http: true,
+            }])
+            .expect("the egress policy holds");
+        let fetcher = crate::proxy::fetch::ProxyFetcher::new(
+            policy,
+            crate::proxy::fetch::FetchLimits::default(),
+            4,
+        )
+        .with_offline(true);
+        let plane = std::sync::Arc::new(crate::proxy::ProxyPlane::new(
+            fetcher,
+            TheBackingLedger::backing(receipt),
+        ));
+
+        let harness = crate::upload_budget::test_support::UploadTestHarness::new_wired(
+            RepositoryFormat::Oci,
+            "mirror",
+            serde_json::json!({
+                "proxy": {
+                    "upstream": {
+                        "id": "lab",
+                        "url": "http://127.0.0.1:9/",
+                        "scopes": ["/"]
+                    }
+                }
+            }),
+            the_roomy_limits(),
+            crate::quota::QuotaLimits::default(),
+            move |state| {
+                state
+                    .with_content_store(counting_for_state)
+                    .with_verified_spool_dir(spool_for_state)
+                    .with_proxy_plane(plane)
+            },
+        );
+        // The row: the CAS bytes the repository references.
+        hodei_catalog::CatalogWriter::publish(
+            &*harness.catalog,
+            "acme",
+            hodei_catalog::Publication {
+                repository: "mirror".to_string(),
+                asset_path: format!("blobs/{hex}"),
+                coordinates: PackageCoordinates {
+                    package_name: format!("blobs/{hex}"),
+                    package_version: hex.clone(),
+                },
+                digest: ContentDigest::sha256(hex.clone()),
+                size_bytes: content.len() as u64,
+                tags: Vec::new(),
+                actor: "test".to_string(),
+                correlation_id: "test".to_string(),
+                overwrite: true,
+                precondition: None,
+                subject: None,
+            },
+        )
+        .await
+        .expect("the blob row");
+
+        let descriptor = RepositoryDescriptor {
+            repo_key: "mirror".to_string(),
+            account: "acme".to_string(),
+            hrn: kernel::Hrn::from_string("hrn:hodei:artifacts:eu:acme:repository/mirror")
+                .expect("valid hrn"),
+            format: RepositoryFormat::Oci,
+            mode: RepositoryMode::Proxy,
+            config: RepositoryConfig {
+                version: 1,
+                digest_scope: DigestScope::Global,
+                config_settings: serde_json::json!({
+                    "proxy": {
+                        "upstream": {
+                            "id": "lab",
+                            "url": "http://127.0.0.1:9/",
+                            "scopes": ["/"]
+                        }
+                    }
+                }),
+            },
+            created_at: now,
+            updated_at: now,
+        };
+        let asset = AssetRecord {
+            account: "acme".to_string(),
+            repository: "mirror".to_string(),
+            asset_path: format!("blobs/{hex}"),
+            coordinates: PackageCoordinates {
+                package_name: format!("blobs/{hex}"),
+                package_version: hex.clone(),
+            },
+            digest,
+            size_bytes: content.len() as u64,
+            subject: None,
+            updated_at: now,
+        };
+        OfflineFixture {
+            state: harness.state.clone(),
+            descriptor,
+            asset,
+            content,
+            counting,
+            _spool: spool,
+            _cas: cas,
+            _harness: harness,
+        }
+    }
+
+    /// The offline serving of a backed blob verifies the copy exactly
+    /// ONCE -- the strict read that serves it verifies before its first
+    /// byte -- and a copy that fails the verdict is refused, not served.
+    #[tokio::test]
+    async fn the_offline_serving_verifies_the_copy_once() {
+        let fixture = the_offline_fixture().await;
+        let context = the_context_of(&fixture.state).await;
+        let headers = HeaderMap::new();
+        let hex = fixture.asset.digest.value.clone();
+
+        let served = the_content(
+            &fixture.state,
+            &context,
+            &fixture.descriptor,
+            "mirror",
+            &hex,
+            TheKind::Blob,
+            &headers,
+            false,
+        )
+        .await
+        .expect("the offline GET serves the backed copy");
+        assert_eq!(served.status(), StatusCode::OK, "the backed copy serves");
+        let body = axum::body::to_bytes(served.into_body(), 1024 * 1024)
+            .await
+            .expect("the body");
+        assert_eq!(&body[..], &fixture.content[..], "the bytes are the copy's");
+        // The hash passes over the copy: a whole-blob verify of the
+        // store, or a full read through a session -- either way, the
+        // served copy is hashed exactly once, by the strict read that
+        // serves it.
+        let hash_passes = fixture.counting.the_verifies() + fixture.counting.the_content_asks();
+        assert_eq!(
+            hash_passes, 1,
+            "the offline serve hashed the copy exactly once: the strict \
+             read that serves it is the one verification"
+        );
+
+        // The copy rots behind the cache's back: the serving refuses it
+        // -- verified once, never served, never trusted.
+        let path = {
+            let store = FileBlobStore::new(fixture._cas.path().join("cas")).expect("the cas store");
+            store.the_path_of(&fixture.asset.digest)
+        };
+        std::fs::write(&path, b"rotted bytes behind the cache").expect("the rot is planted");
+
+        let answer = the_content(
+            &fixture.state,
+            &context,
+            &fixture.descriptor,
+            "mirror",
+            &hex,
+            TheKind::Blob,
+            &headers,
+            false,
+        )
+        .await;
+        assert!(
+            answer.is_err(),
+            "a rotted copy is never served, offline or not"
+        );
+        let second = fixture.counting.the_verifies() + fixture.counting.the_content_asks();
+        assert_eq!(
+            second - 1,
+            1,
+            "the refusing serve hashed the copy exactly once too: {second}"
         );
     }
 }

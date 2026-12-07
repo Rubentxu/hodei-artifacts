@@ -4,22 +4,31 @@
 //!
 //! One strict contract, with two routes and one refusal:
 //!
-//! - **Small**: a reserved buffer and the verifying read the store already
-//!   has (`get_with` under [`ReadPolicy::Verify`], the LST-01 route). The
-//!   store recomputes the digest and answers `Corrupted` without bytes;
-//!   this module adds the reservation of the buffer and hands the
-//!   verified bytes out only after that verdict.
+//! - **Small**: a reserved buffer and a **bounded** verifying read. The
+//!   reservation names the declared length, so the read may never hold
+//!   more than it admitted: the native read session fixes object and
+//!   expected length before the first byte, the frames stream once into
+//!   the reserved buffer while the digest is hashed incrementally, and a
+//!   source that would carry the read past the declared length is
+//!   refused mid-flight -- the excess is never held, and the verdict is
+//!   the contradiction, never a guess. On a match, the verified bytes
+//!   are handed out only after the digest and the length are settled.
 //! - **Large**: a **private spool** under the data-plane budget. The
 //!   native read session (HSP-401) fixes object and expected length
 //!   before the first byte; the chunks stream once, are hashed
 //!   incrementally and land in a spool file this module created for
 //!   itself (`create_new`, `0o600`, in a `0o700` directory of the
-//!   caller's choosing). When the session is exhausted, the digest is
+//!   caller's choosing; the writes run on the blocking pool, never on
+//!   the executor). When the session is exhausted, the digest is
 //!   settled: on a mismatch the spool dies and `Corrupted` comes back
-//!   without a byte served; on a match the verified spool serves -- by
-//!   **reopening its own private name on every serving operation** and
-//!   **proving the opened file's identity** (same device, same inode,
-//!   same size) against the descriptor the verification wrote. The
+//!   without a byte served; on a match the verified spool serves. A
+//!   streaming serving opens its private name **once**, proves the
+//!   opened file's identity (same device, same inode, same size)
+//!   against the descriptor the verification wrote, and reads every
+//!   chunk of the transfer from that one descriptor -- no per-fragment
+//!   reopening, and with a descriptor held, a swap behind the name
+//!   cannot touch what is being read. One-shot intervals reopen the
+//!   name and prove it per call. The
 //!   mutable-name hazard -- another writer changing the bytes behind a
 //!   shared path between the hash and the delivery -- does not exist for
 //!   a name that only this read ever holds, and the identity proof makes
@@ -58,7 +67,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hodei_evidence::ContentDigest;
 
-use crate::blob::{BlobError, BlobStore, ReadPolicy, ReadRequest};
+use crate::blob::{BlobError, BlobStore, ReadRequest};
 
 /// How many bytes one serving chunk of a verified spool carries at most.
 pub const SPOOL_CHUNK_BYTES: u64 = 64 * 1024;
@@ -95,6 +104,17 @@ pub enum VerifiedReadError {
     /// `LengthMismatch`, `Corrupted`, `Unavailable` -- all of them taken
     /// **before** any byte is served.
     Store(BlobError),
+    /// The source contradicted the length the read declared: its body
+    /// does not have the length its metadata names. The read is bounded
+    /// by the length it admitted, so the contradiction is taken
+    /// mid-flight -- the excess is never held or written -- and the
+    /// verdict names the source, not any interval a client asked for.
+    LengthContradiction {
+        /// The length the read declared and reserved for.
+        expected: u64,
+        /// The length the source had served when the read stopped.
+        found: u64,
+    },
     /// The content is larger than the whole declared spool ceiling: the
     /// explicit negative of a strict range (or read) that cannot verify
     /// under the budget. Never a degradation.
@@ -118,6 +138,12 @@ impl fmt::Display for VerifiedReadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Store(error) => write!(formatter, "the store refused the read: {error}"),
+            Self::LengthContradiction { expected, found } => write!(
+                formatter,
+                "the source served {found} bytes for the {expected} its \
+                 metadata declares: the read holds only what it admitted, \
+                 and the contradiction is the verdict"
+            ),
             Self::SpoolExceeds => write!(
                 formatter,
                 "the content does not fit the declared spool ceiling, and a strict \
@@ -191,9 +217,8 @@ pub trait VerifiedLease: Send + Sync + fmt::Debug {}
 /// What a verified read hands out: **only verified content**.
 #[derive(Debug)]
 pub enum VerifiedContent {
-    /// The small route: the bytes the store verified under
-    /// [`ReadPolicy::Verify`], with the reservation of the buffer that
-    /// holds them.
+    /// The small route: the bytes the bounded verifying read hashed to
+    /// the digest, held in the buffer whose length the read reserved.
     InMemory {
         /// The verified bytes.
         bytes: Vec<u8>,
@@ -269,12 +294,17 @@ pub struct VerifiedSpool {
     path: PathBuf,
     /// The identity -- device, inode, size -- of the descriptor the
     /// verification wrote, taken at the handover. The serving compares
-    /// it on every read: same file, or refusal.
+    /// it on every open: same file, or refusal.
     identity: SpoolIdentity,
     /// The verified length of the content.
     pub length: u64,
     /// The spool reservation; dies with the spool.
     lease: Box<dyn VerifiedLease>,
+    /// How many descriptors the servings of this spool have opened: a
+    /// streaming serving opens ONE proved descriptor for its whole
+    /// transfer, so the number measures the reopenings the deliveries
+    /// took.
+    serving_opens: std::sync::atomic::AtomicU64,
 }
 
 impl VerifiedSpool {
@@ -287,6 +317,37 @@ impl VerifiedSpool {
     /// The verified length of the content the spool holds.
     pub fn the_length(&self) -> u64 {
         self.length
+    }
+
+    /// Opens the serving of this spool: ONE descriptor, opened by the
+    /// private name and proved against the identity the verification
+    /// wrote; from then on every chunk of this serving is read from
+    /// that same descriptor -- no per-fragment reopening. An open that
+    /// cannot prove the identity is the refusal, never bytes.
+    pub async fn the_serving(self) -> Result<VerifiedSpoolServing, VerifiedReadError> {
+        let path = self.path.clone();
+        let identity = self.identity;
+        let file =
+            tokio::task::spawn_blocking(move || -> Result<std::fs::File, VerifiedReadError> {
+                let file = std::fs::File::open(&path)
+                    .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+                if !identity.matches(&file) {
+                    // The name opened is not the file that was verified: the
+                    // strict read refuses instead of guessing.
+                    return Err(VerifiedReadError::SpoolWrite(
+                        "the verified spool no longer holds the verified file".to_owned(),
+                    ));
+                }
+                Ok(file)
+            })
+            .await
+            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))??;
+        self.serving_opens
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(VerifiedSpoolServing {
+            spool: self,
+            file: Some(file),
+        })
     }
 }
 
@@ -381,6 +442,109 @@ impl Drop for VerifiedSpool {
         // The private name dies with the read: on normal exit, on error,
         // on panic or on cancellation. The data dies with the name.
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// One serving pass over the verified spool: ONE descriptor for the
+/// whole transfer.
+///
+/// The descriptor was opened by the spool's private name and proved,
+/// once, against the identity the verification wrote -- device, inode,
+/// size. With a descriptor held, the serving reads the very file the
+/// verification hashed: a swap behind the name cannot touch an open
+/// handle, so one proof at open is stronger than a proof per fragment,
+/// and no fragment reopens anything. The spool travels inside: the
+/// reservation is held for as long as the serving holds frames, and
+/// dropping the serving -- completion, error or cancellation -- removes
+/// the private file and frees the lease.
+pub struct VerifiedSpoolServing {
+    spool: VerifiedSpool,
+    file: Option<std::fs::File>,
+}
+
+impl VerifiedSpoolServing {
+    /// The bytes of an interval of the verified spool, read from the
+    /// ONE descriptor this serving opened: a seek and a bounded read on
+    /// the blocking pool, never a reopening, never the executor. A
+    /// short read is a failure of the serving, never a short answer.
+    pub async fn the_interval(
+        &mut self,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, VerifiedReadError> {
+        let mut file = self.file.take().ok_or_else(|| {
+            VerifiedReadError::SpoolWrite("the serving lost its descriptor".to_owned())
+        })?;
+        let outcome = tokio::task::spawn_blocking(
+            move || -> (std::fs::File, Result<Vec<u8>, VerifiedReadError>) {
+                use std::io::{Read, Seek, SeekFrom};
+                let result = (|| {
+                    file.seek(SeekFrom::Start(offset))
+                        .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+                    let mut bytes = vec![0u8; usize::try_from(length).unwrap_or(usize::MAX)];
+                    let mut filled = 0usize;
+                    while filled < bytes.len() {
+                        let read = file
+                            .read(&mut bytes[filled..])
+                            .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+                        if read == 0 {
+                            break;
+                        }
+                        filled += read;
+                    }
+                    if filled != bytes.len() {
+                        // The verified file came up short: that is not a
+                        // short answer to the client, it is a failure of
+                        // the serving.
+                        return Err(VerifiedReadError::SpoolWrite(format!(
+                            "the verified spool served {filled} of {} bytes",
+                            bytes.len()
+                        )));
+                    }
+                    Ok(bytes)
+                })();
+                (file, result)
+            },
+        )
+        .await
+        .map_err(|error| VerifiedReadError::SpoolWrite(error.to_string()))?;
+        let (returned, result) = outcome;
+        self.file = Some(returned);
+        result
+    }
+
+    /// One serving chunk of the verified spool, bounded by
+    /// [`SPOOL_CHUNK_BYTES`], from the descriptor this serving holds.
+    pub async fn the_chunk(&mut self, offset: u64) -> Result<Vec<u8>, VerifiedReadError> {
+        let wanted = SPOOL_CHUNK_BYTES.min(self.spool.length.saturating_sub(offset));
+        if wanted == 0 {
+            return Ok(Vec::new());
+        }
+        self.the_interval(offset, wanted).await
+    }
+
+    /// How many descriptors the servings of this spool have opened: a
+    /// streaming serving holds one, so the number stays at the openings
+    /// the transfers took, never one per fragment.
+    pub fn the_serving_opens(&self) -> u64 {
+        self.spool
+            .serving_opens
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The private name of the spool this serving reads, for the
+    /// diagnostics only.
+    pub fn the_private_name(&self) -> &Path {
+        &self.spool.path
+    }
+}
+
+impl fmt::Debug for VerifiedSpoolServing {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("VerifiedSpoolServing")
+            .field("length", &self.spool.length)
+            .finish_non_exhaustive()
     }
 }
 
@@ -542,8 +706,15 @@ impl VerifiedReader {
         }
     }
 
-    /// The small route: reserved buffer, store's verifying verdict, and
-    /// only then the bytes (the LST-01 route, under a reservation).
+    /// The small route: the reservation first, then a **bounded**
+    /// verifying read, and only then the bytes.
+    ///
+    /// The reservation names the declared length, so the read may never
+    /// hold more than it admitted: the native session fixes object and
+    /// expected length before the first byte, the frames stream into the
+    /// reserved buffer while the digest is hashed incrementally, and a
+    /// source that would carry the read past the declared length is
+    /// refused mid-flight -- the excess is never held.
     async fn the_small(
         &self,
         digest: &ContentDigest,
@@ -557,17 +728,70 @@ impl VerifiedReader {
             ),
             None => None,
         };
-        let bytes = self.store.get_with(digest, ReadPolicy::Verify).await?;
-        // The store's verdict covers digest and length at once, but the
-        // declared length is re-checked against what came back: a source
-        // that moved between the metadata and the read is a refusal, not
-        // a guess.
-        if bytes.len() as u64 != declared {
-            return Err(VerifiedReadError::Store(BlobError::LengthMismatch {
+        let capacity = usize::try_from(declared).map_err(|_| VerifiedReadError::BufferExceeds)?;
+        // The verdicts of the session -- existence, expected length --
+        // are all taken before the first byte.
+        let mut session = match self
+            .store
+            .open_read(
+                digest,
+                ReadRequest {
+                    range: None,
+                    expected_length: Some(declared),
+                },
+            )
+            .await
+        {
+            Ok(session) => session,
+            Err(error) => return Err(VerifiedReadError::Store(error)),
+        };
+        use sha2::Digest;
+        let mut hasher = sha2::Sha256::new();
+        let mut bytes = Vec::with_capacity(capacity);
+        loop {
+            match session.next_chunk().await {
+                Ok(Some(chunk)) => {
+                    if bytes.len() as u64 + chunk.len() as u64 > declared {
+                        // The source contradicted the length the read
+                        // declared: taking this frame would pass the
+                        // reservation, so the read stops here and the
+                        // excess is never held.
+                        let _ = session.close().await;
+                        return Err(VerifiedReadError::LengthContradiction {
+                            expected: declared,
+                            found: bytes.len() as u64 + chunk.len() as u64,
+                        });
+                    }
+                    hasher.update(&chunk);
+                    bytes.extend_from_slice(&chunk);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    let _ = session.close().await;
+                    return Err(VerifiedReadError::Store(error));
+                }
+            }
+        }
+        // A source that ran out short also contradicted the declared
+        // length: what it served is not what its metadata names.
+        if (bytes.len() as u64) != declared {
+            let _ = session.close().await;
+            return Err(VerifiedReadError::LengthContradiction {
                 expected: declared,
                 found: bytes.len() as u64,
+            });
+        }
+        let found = the_hex_of(&hasher.finalize()[..]);
+        if found != digest.value {
+            // The verdict failed: the buffer dies with the refusal, and
+            // not one byte of it was ever served.
+            let _ = session.close().await;
+            return Err(VerifiedReadError::Store(BlobError::Corrupted {
+                expected: digest.clone(),
+                found: ContentDigest::sha256(found),
             }));
         }
+        let _ = session.close().await;
         // The lease must outlive the bytes; it travels inside the
         // content. An absent gate is the declared-unbounded fixture mode.
         Ok(VerifiedContent::InMemory {
@@ -620,8 +844,20 @@ impl VerifiedReader {
         loop {
             match session.next_chunk().await {
                 Ok(Some(chunk)) => {
+                    if written + chunk.len() as u64 > declared {
+                        // The source contradicted the length the read
+                        // declared: the reservation names the declared
+                        // bytes, so the spool never takes the excess --
+                        // the write stops before it, and the verdict
+                        // names the contradiction.
+                        let _ = session.close().await;
+                        return Err(VerifiedReadError::LengthContradiction {
+                            expected: declared,
+                            found: written + chunk.len() as u64,
+                        });
+                    }
                     hasher.update(&chunk);
-                    if let Err(error) = guard.write(&chunk) {
+                    if let Err(error) = guard.write(chunk.clone()).await {
                         // A full disk is a failure of the strict read,
                         // not a short answer: the session closes, the
                         // spool dies with the guard, the lease dies with
@@ -641,11 +877,14 @@ impl VerifiedReader {
             }
         }
         if written != declared {
+            // The source ran out short: it contradicted the length its
+            // metadata names, and the verdict names the contradiction --
+            // never a range verdict for an interval the client asked.
             let _ = session.close().await;
-            return Err(VerifiedReadError::Store(BlobError::LengthMismatch {
+            return Err(VerifiedReadError::LengthContradiction {
                 expected: declared,
                 found: written,
-            }));
+            });
         }
         let found = the_hex_of(&hasher.finalize()[..]);
         if found != digest.value {
@@ -666,6 +905,7 @@ impl VerifiedReader {
             identity,
             length: declared,
             lease: Box::new(OwnedLease(lease)),
+            serving_opens: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 }
@@ -738,16 +978,26 @@ impl SpoolGuard {
     }
 
     /// Appends one chunk to the spool. The write is bounded -- one
-    /// transport chunk of at most [`SPOOL_CHUNK_BYTES`] -- and goes to
-    /// the page cache of the local disk; the standard descriptor keeps
-    /// the lifetime explicit: the verification is the only writer.
-    fn write(&mut self, chunk: &[u8]) -> Result<(), std::io::Error> {
+    /// transport chunk of at most [`SPOOL_CHUNK_BYTES`] -- and runs on
+    /// the blocking pool: the executor never waits on the disk. The
+    /// descriptor travels with the guard, the write ends in the page
+    /// cache of the local disk with an explicit flush, and the
+    /// verification is the only writer.
+    async fn write(&mut self, chunk: bytes::Bytes) -> Result<(), std::io::Error> {
         use std::io::Write;
-        if let Some(file) = self.file.as_mut() {
-            file.write_all(chunk)?;
-            file.flush()?;
-        }
-        Ok(())
+        let mut file = self
+            .file
+            .take()
+            .ok_or_else(|| std::io::Error::other("the spool lost its descriptor"))?;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let result = file.write_all(&chunk).and_then(|_| file.flush());
+            (file, result)
+        })
+        .await
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+        let (returned, result) = outcome;
+        self.file = Some(returned);
+        result
     }
 
     /// Hands the spool over to the serving: the private name -- kept
@@ -1317,7 +1567,10 @@ mod tests {
         let mut guard = SpoolGuard::create(directory.path())
             .await
             .expect("the spool");
-        guard.write(b"private bytes").expect("the chunk");
+        guard
+            .write(bytes::Bytes::from_static(b"private bytes"))
+            .await
+            .expect("the chunk");
         let path = guard
             .path
             .clone()

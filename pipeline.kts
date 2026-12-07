@@ -258,6 +258,17 @@ pipeline {
                                     // aritmetica de permits por bloques que no rechaza
                                     // tamanos soportados. En proceso, sin contenedores.
                                     "--test hsp422_verified_spool",
+                                    // La propiedad de la lectura: la
+                                    // lectura acotada nunca supera lo
+                                    // que su reserva nombra (fuente que
+                                    // miente en la longitud, small y
+                                    // spool), el serving del spool
+                                    // abierto una sola vez por
+                                    // descriptor probado y la reserva
+                                    // ligada al ultimo dueno de los
+                                    // bytes. En proceso, sin
+                                    // contenedores.
+                                    "--test hsp423_read_ownership",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",
