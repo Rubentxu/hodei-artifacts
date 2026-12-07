@@ -1434,6 +1434,29 @@ mod the_binding_tests {
         );
     }
 
+    /// P3-a (HSP-417): the algorithm byte tampered. A manifest that
+    /// declares an algorithm the format does not know is `Corrupted` --
+    /// a structural refusal, never a fallback signal and never a
+    /// `Stale` (only the version is migration's business).
+    #[tokio::test]
+    async fn an_unknown_algorithm_tag_is_corrupted() {
+        let (_directory, store, digest, _content) = a_sealed_store(CONTENT_LEN, BLOCK).await;
+        tamper_the_sidecar(&store, &digest, |bytes| {
+            bytes[9] ^= 0xff; // the algorithm tag no longer names SHA-256
+        });
+        let answer = the_verified_range(&store, &digest, Some(CONTENT_LEN as u64), 0, 100).await;
+        let Err(reason) = answer else {
+            panic!("an unknown algorithm tag must be refused: served instead");
+        };
+        let IntegrityManifestError::Corrupted(reason) = reason else {
+            panic!("the unknown algorithm tag is a structural refusal: {reason:?}");
+        };
+        assert!(
+            reason.contains("algorithm"),
+            "the refusal names the algorithm it does not know: {reason}"
+        );
+    }
+
     /// Absent evidence signals the conservative strict route.
     #[tokio::test]
     async fn absent_evidence_signals_the_strict_route() {
