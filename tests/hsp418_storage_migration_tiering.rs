@@ -317,6 +317,10 @@ impl BlobStore for CountingStore {
         self.inner.open_read(digest, request).await
     }
 
+    fn opens_read_sessions(&self) -> bool {
+        true
+    }
+
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         self.inner.verify(digest).await
     }
@@ -1516,6 +1520,10 @@ impl BlobStore for MidFailStore {
             broken: Arc::clone(&self.broken),
             served_chunks: 0,
         }))
+    }
+
+    fn opens_read_sessions(&self) -> bool {
+        true
     }
 
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {

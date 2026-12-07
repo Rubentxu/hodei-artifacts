@@ -327,9 +327,14 @@ async fn bootstrap_graph_profile(
         );
 
     // Step 4: the vertical stores, all over the same client, with the
-    // failure of any of them stopping the boot.
+    // failure of any of them stopping the boot. The joint budget travels
+    // with the profile: the maintenance of the graph profile draws the
+    // same classes the embedded one does, and a second S3 destination
+    // shares the budget of the first client instead of doubling the
+    // admission.
     let app_state =
-        crate::profile::assemble_graph_profile(app_state, config, &graph, content).await?;
+        crate::profile::assemble_graph_profile(app_state, config, &graph, content, &upload_budget)
+            .await?;
 
     // The tail: the body limit, the quotas (the
     // in-memory ledger; the durable

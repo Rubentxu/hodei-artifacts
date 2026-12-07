@@ -2243,6 +2243,10 @@ mod tests {
                 }))
             }
 
+            fn opens_read_sessions(&self) -> bool {
+                self.inner.opens_read_sessions()
+            }
+
             async fn verify(&self, digest: &super::super::ContentDigest) -> Result<(), BlobError> {
                 self.inner.verify(digest).await
             }

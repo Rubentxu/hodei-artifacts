@@ -1414,6 +1414,10 @@ mod tests {
             self.inner.open_read(digest, request).await
         }
 
+        fn opens_read_sessions(&self) -> bool {
+            self.inner.opens_read_sessions()
+        }
+
         async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
             // The whole-blob integrity check: counted, because the
             // offline serving may verify the copy exactly once.
