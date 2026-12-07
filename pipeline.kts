@@ -226,6 +226,14 @@ pipeline {
                                     // con contador de materializaciones, holds y decision
                                     // explicita de tiering, sin contenedores.
                                     "--test hsp418_storage_migration_tiering",
+                                    // El journal de ubicaciones y la identidad del destino
+                                    // declarado: el arranque prueba que las filas colocadas
+                                    // pertenecen al destino que va a servir, y una
+                                    // reconfiguracion que nombrara otro lugar se rechaza
+                                    // nombrando la razon, con el origen intacto. Tres stores
+                                    // pequenos en proceso y el journal en memoria; sin
+                                    // contenedores.
+                                    "--test hsp425_journal_identity",
                                     // HSP-417: el manifiesto autenticado de integridad por
                                     // fragmentos para Range (LST-14), en proceso sobre el doble
                                     // contable de la fuente; la amplificacion acotada de un Range

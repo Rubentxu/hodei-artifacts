@@ -680,6 +680,94 @@ fn the_default_s3_tls() -> bool {
     true
 }
 
+impl MigrationDestination {
+    /// The stable, secret-free identity of the place this declaration names:
+    /// the reference the location journal binds its placed rows to, so a boot
+    /// can prove that the destination it is about to serve is the destination
+    /// those rows were written for.
+    ///
+    /// Stable means the same place spelled twice answers the same identity:
+    /// an endpoint with or without its scheme, with or without its default
+    /// port, in either case, and a tuning of the transfer (part sizes, flight
+    /// windows, thresholds, capability profiles) never moves it. It is the
+    /// PLACE that is identified, never the way one talk to it. Secret-free by
+    /// construction: this configuration carries no credential fields, and the
+    /// identity reads none.
+    pub fn the_stable_identity(&self) -> String {
+        match self {
+            Self::Filesystem { path } => the_stable_identity_of_path(path),
+            Self::S3(table) => the_stable_identity_of_s3(table),
+        }
+    }
+}
+
+/// The identity of a destination declared by plain path
+/// (`content.migration_destination_path`): the same reference the
+/// by-reference declaration carries for a directory, so the two spellings of
+/// one directory bind the journal to one identity.
+pub fn the_stable_identity_of_path(path: &str) -> String {
+    let canonical = std::fs::canonicalize(path).ok().unwrap_or_else(|| {
+        // A path that cannot be resolved today still needs a stable answer:
+        // make it absolute and walk it lexically. The validation of the
+        // configuration requires the directory to exist, so this is the
+        // fallback, never the usual road.
+        let walked = std::path::Path::new(path);
+        let mut absolute = if walked.is_absolute() {
+            std::path::PathBuf::from("/")
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
+        };
+        for part in walked.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    absolute.pop();
+                }
+                other => absolute.push(other.as_os_str()),
+            }
+        }
+        absolute
+    });
+    format!("fs://{}", canonical.to_string_lossy())
+}
+
+/// The identity of an S3-compatible destination: the bucket, on the host the
+/// endpoint names. The host is lowercased and freed of any path or query an
+/// endpoint may carry, and the port is always explicit (the channel's default
+/// when the endpoint names none, from the TLS flag). Without a declared
+/// endpoint the store is AWS S3 itself: one host, because a bucket of AWS S3
+/// is reachable over the regional endpoints and the region is a routing
+/// decision, not a different place.
+fn the_stable_identity_of_s3(table: &S3ContentConfig) -> String {
+    let default_port = if table.tls { "443" } else { "80" };
+    let authority = match table.endpoint.as_deref() {
+        Some(endpoint) => {
+            // The scheme is spelled in any case; the authority of an endpoint
+            // is case-insensitive by its own rules, so everything goes down
+            // before the parts are picked.
+            let lowered = endpoint.to_ascii_lowercase();
+            let stripped = lowered
+                .strip_prefix("https://")
+                .or_else(|| lowered.strip_prefix("http://"))
+                .unwrap_or(&lowered);
+            // Only the authority survives: a path or a query an endpoint
+            // carries says nothing about the place.
+            let authority = stripped
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or(stripped)
+                .trim_end_matches('.');
+            if authority.contains(':') {
+                authority.to_string()
+            } else {
+                format!("{authority}:{default_port}")
+            }
+        }
+        None => format!("s3.amazonaws.com:{default_port}"),
+    };
+    format!("s3://{authority}/{}", table.bucket)
+}
+
 impl ContentConfig {
     /// Check that the values of the content configuration make sense.
     ///
@@ -4593,6 +4681,130 @@ mod repair_config_tests {
         assert!(
             error.to_string().contains("ONE migration destination"),
             "{error}"
+        );
+    }
+
+    /// The identity of a destination is the identity of the PLACE: the same
+    /// place spelled twice answers the same reference, whatever the transfer
+    /// tuning or the spelling of the endpoint, and two different places never
+    /// share one.
+    #[test]
+    fn the_destination_identity_is_stable_across_spellings_and_tuning() {
+        let s3 = |bucket: &str,
+                  endpoint: Option<&str>,
+                  tls: bool,
+                  part_size: Option<u64>|
+         -> MigrationDestination {
+            MigrationDestination::S3(S3ContentConfig {
+                bucket: bucket.to_string(),
+                endpoint: endpoint.map(str::to_string),
+                region: None,
+                tls,
+                profile: None,
+                part_size,
+                max_inflight_parts: None,
+                small_object_threshold: None,
+            })
+        };
+        // The endpoint with or without its scheme, with or without the
+        // explicit default port, in any case: the same place.
+        let plain = s3("vault", Some("minio.internal"), true, None).the_stable_identity();
+        for spelled in [
+            "minio.internal",
+            "HTTPS://MINIO.INTERNAL",
+            "https://minio.internal",
+            "https://minio.internal:443",
+            "https://minio.internal/",
+            "https://minio.internal/prefix?x=1",
+        ] {
+            assert_eq!(
+                s3("vault", Some(spelled), true, None).the_stable_identity(),
+                plain,
+                "the endpoint spelled '{spelled}' names the same place"
+            );
+        }
+        // The transfer tuning never moves the place.
+        assert_eq!(
+            s3("vault", Some("minio.internal"), true, Some(16 << 20)).the_stable_identity(),
+            plain,
+            "a transfer tuning is not a different place"
+        );
+        // A different bucket, host, or port is a different place.
+        let others = [
+            s3("other", Some("minio.internal"), true, None).the_stable_identity(),
+            s3("vault", Some("minio.other"), true, None).the_stable_identity(),
+            s3("vault", Some("minio.internal:9000"), true, None).the_stable_identity(),
+        ];
+        for other in &others {
+            assert_ne!(
+                &plain, other,
+                "a different authority or bucket is another place"
+            );
+        }
+        // A channel whose default port differs names another authority too.
+        assert_ne!(
+            s3("vault", Some("minio.internal"), false, None).the_stable_identity(),
+            plain,
+            "the default port of the other channel is another authority"
+        );
+        // Without a declared endpoint the place is AWS S3 itself, whatever the
+        // region: a bucket of AWS S3 is reachable over the regional endpoints.
+        let aws = |region: Option<&str>| {
+            MigrationDestination::S3(S3ContentConfig {
+                bucket: "vault".to_string(),
+                endpoint: None,
+                region: region.map(str::to_string),
+                tls: true,
+                profile: None,
+                part_size: None,
+                max_inflight_parts: None,
+                small_object_threshold: None,
+            })
+            .the_stable_identity()
+        };
+        assert_eq!(
+            aws(None),
+            aws(Some("eu-west-1")),
+            "the region of AWS S3 is a routing decision, not a different place"
+        );
+        assert!(
+            aws(None).starts_with("s3://s3.amazonaws.com:443/vault"),
+            "{}",
+            aws(None)
+        );
+        assert!(
+            plain.starts_with("s3://minio.internal:443/vault"),
+            "{plain}"
+        );
+    }
+
+    /// A directory declared by path and by reference answer the same
+    /// identity: the two spellings of one directory bind the journal to one
+    /// reference. The identity reads nothing but the path itself.
+    #[test]
+    fn the_path_destination_identity_is_the_canonical_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = tmp.path().join("vault");
+        std::fs::create_dir_all(&inner).unwrap();
+        let canonical = std::fs::canonicalize(&inner).unwrap();
+        let by_path = the_stable_identity_of_path(&inner.to_string_lossy());
+        assert_eq!(
+            by_path,
+            format!("fs://{}", canonical.to_string_lossy()),
+            "the identity of an existing directory is its canonical path"
+        );
+        // The winding spelling of the same directory resolves to the same
+        // canonical place.
+        let winding =
+            the_stable_identity_of_path(&inner.join(".").join("sub").join("..").to_string_lossy());
+        assert_eq!(winding, by_path, "a lexical detour is the same directory");
+        // A directory that cannot be resolved still answers a stable,
+        // absolute reference.
+        let missing = the_stable_identity_of_path("/definitely/not/here/vault");
+        assert!(missing.starts_with("fs:///"), "{missing}");
+        assert_eq!(
+            missing,
+            the_stable_identity_of_path("/definitely/not/here/vault")
         );
     }
 }

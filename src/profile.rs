@@ -202,11 +202,18 @@ pub async fn assemble_graph_profile(
     //    also be declared BY REFERENCE -- a directory or another S3-compatible
     //    store, named in the configuration; the two keys are mutually exclusive
     //    and `ContentConfig::validate` refuses the ambiguity.
+    //
+    //    The destination is also reduced to its stable identity (the
+    //    normalized, secret-free reference of the PLACE): the gate that runs
+    //    once the journal is plugged proves that the placed rows of the
+    //    journal belong to this very place, and refuses the boot when they do
+    //    not -- a relocated configuration must never reinterpret them.
     let relocation = match (
         &config.content.migration_destination,
         config.content.migration_destination_path.as_deref(),
     ) {
         (Some(destination), _) => {
+            let identity = destination.the_stable_identity();
             let destination: Arc<dyn hodei_hub::BlobStore> = match destination {
                 crate::config::MigrationDestination::Filesystem { path } => {
                     let directory = std::path::Path::new(path);
@@ -233,7 +240,7 @@ pub async fn assemble_graph_profile(
                     destination.clone(),
                     journal.clone(),
                 ));
-            Some((destination, journal, served))
+            Some((destination, journal, served, identity))
         }
         (None, Some(path)) => {
             let directory = std::path::Path::new(path);
@@ -249,6 +256,7 @@ pub async fn assemble_graph_profile(
                 ))
             })?;
             let destination: Arc<dyn hodei_hub::BlobStore> = Arc::new(destination);
+            let identity = crate::config::the_stable_identity_of_path(path);
             let journal = Arc::new(crate::recovery::located::DeferredJournal::default());
             let served: Arc<dyn hodei_hub::BlobStore> =
                 Arc::new(crate::recovery::LocatedStore::new(
@@ -256,13 +264,13 @@ pub async fn assemble_graph_profile(
                     destination.clone(),
                     journal.clone(),
                 ));
-            Some((destination, journal, served))
+            Some((destination, journal, served, identity))
         }
         (None, None) => None,
     };
     let served: Arc<dyn hodei_hub::BlobStore> = relocation
         .as_ref()
-        .map_or_else(|| content.clone(), |(_, _, served)| served.clone());
+        .map_or_else(|| content.clone(), |(_, _, served, _)| served.clone());
 
     // 2c. The local hot cache of verified content (HSP-416, LST-13):
     //     OPT-IN, off by default. When it is on, the SERVING store
@@ -329,8 +337,19 @@ pub async fn assemble_graph_profile(
         // result from the same ledger the download path reads.
         .with_trust_ledger(trust_ledger.clone()),
     );
-    if let Some((_, journal, _)) = &relocation {
+    if let Some((_, journal, _, identity)) = &relocation {
         journal.plug(catalog.clone());
+        // The gate: the placed rows of the journal belong to one destination,
+        // and a boot may only serve them with the destination they were
+        // written for. A configuration that names another place (or a state
+        // that predates the record) cannot prove where its rows point, so the
+        // boot refuses and NOTHING is served or moved: the origin stays
+        // exactly as it is, and so does every phase of the journal.
+        if let Err(refusal) =
+            crate::recovery::located::the_placement_gate(journal.as_ref(), identity).await
+        {
+            return Err(BootstrapError::Initialization(refusal.to_string()));
+        }
     }
     let reader: Arc<dyn hodei_catalog::CatalogReader> = catalog.clone();
     let writer: Arc<dyn hodei_catalog::CatalogWriter> = catalog.clone();
@@ -563,7 +582,7 @@ pub async fn assemble_graph_profile(
     // Migration and relocation open only when the deployment names a
     // destination: where the copies go is never decided by a request.
     let state = match relocation {
-        Some((destination, journal, _)) => state
+        Some((destination, journal, _, _)) => state
             .with_migrator(Arc::new(crate::recovery::Migrator::new(
                 content.clone(),
                 destination.clone(),

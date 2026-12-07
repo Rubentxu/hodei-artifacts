@@ -134,4 +134,48 @@ pub trait LocationJournal: Send + Sync {
         &self,
         digest: &ContentDigest,
     ) -> Result<Vec<(String, String)>, CatalogError>;
+
+    /// The identity of the destination the journal is bound to: the normalized,
+    /// secret-free reference every placed row was written for. `None` when no
+    /// boot ever declared a destination to this journal (rows may still exist:
+    /// a journal can carry placements made before any identity was recorded,
+    /// and those rows cannot be attributed to a destination with proof).
+    ///
+    /// A journal that does not record the identity at all answers an error:
+    /// without the record the reads of a `switched` or `retired` row cannot be
+    /// proven to belong to the destination now declared, and no boot may serve
+    /// one as if it did.
+    async fn destination_of(&self) -> Result<Option<String>, CatalogError> {
+        Err(CatalogError::unavailable(
+            "this journal does not record which destination its placements were made for",
+        ))
+    }
+
+    /// Binds the journal to `identity` if, and only if, the binding it reads is
+    /// exactly `expected` (`None` binds only an unbound journal). A binding
+    /// that moved under the writer's feet is a `Conflict`: the verdict was
+    /// read by somebody else and the boot that read it must not proceed.
+    ///
+    /// The caller proves the change safe BEFORE asking for the bind (no row
+    /// still reads from a destination the declared one does not name); this
+    /// method only keeps the write from racing another boot's verdict.
+    async fn bind_destination(
+        &self,
+        expected: Option<&str>,
+        identity: &str,
+    ) -> Result<(), CatalogError> {
+        let _ = (expected, identity);
+        Err(CatalogError::unavailable(
+            "this journal does not record which destination its placements were made for",
+        ))
+    }
+
+    /// Whether any row still reads from a destination: a row in phase
+    /// `switched` or `retired`. Rows in `origin` (and digests without a row)
+    /// never do, so they are not placements.
+    async fn has_live_placements(&self) -> Result<bool, CatalogError> {
+        Err(CatalogError::unavailable(
+            "this journal cannot tell which of its rows still read from a destination",
+        ))
+    }
 }
