@@ -199,12 +199,14 @@ ninguna PVC de CAS. El contrato de la ficha se aplica así:
 - **CAS y staging en el mismo filesystem.** El producto deriva el staging de
   las subidas dentro del propio CAS (`<content.cas_path>/staging`,
   `crates/hodei-hub/src/blob.rs`), de modo que publicar termina en un
-  renombrado atómico dentro del mismo volumen; el chart solo renderiza
-  `HODEI_CONTENT__CAS_PATH` (la única variable del camino que el producto
-  lee). No separamos CAS y staging en montajes distintos: no hay variables
-  de producto para hacerlo y un staging fuera del CAS rompería el renombrado
-  atómico. (El spool dedicado es trabajo de HSP-403: no depende de esta
-  lane.)
+  renombrado atómico dentro del mismo volumen; el chart renderiza
+  `HODEI_CONTENT__CAS_PATH` para ello. No separamos CAS y staging de
+  subidas en montajes distintos: un staging fuera del CAS rompería el
+  renombrado atómico. El **spool de la lectura verificada** (HSP-422,
+  LSR-01) sí es un montaje distinto y propio: `verifiedSpool.path` sobre
+  un `emptyDir` con `sizeLimit`, en los cuatro perfiles, con la cuota
+  finita `verifiedSpool.maxBytes`; nunca comparte claim ni presupuesto
+  con el CAS.
 - **Sin promesa de HA.** Una réplica API, un escritor, `Recreate`: el
   almacenamiento local del perfil Nano no es alta disponibilidad ni tolera
   el fallo de un nodo. El contrato operativo completo está en

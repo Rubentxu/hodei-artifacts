@@ -1,5 +1,20 @@
 {{- $profile := include "hodei.profile" . -}}
 {{- $binding := include "hodei.storage.binding" . | fromJson -}}
+{{- /* The verified spool (HSP-422/LSR-01): the product's quota inside the
+ephemeral disk must be coherent. The quota is what the product enforces
+and the sizeLimit is what the kubelet enforces; a quota above the disk
+would only be discovered on a full disk, so the render refuses it. */}}
+{{- $spoolSize := int64 (include "hodei.bytes" (required "verifiedSpool.size is required: the spool is the private writable disk of every verified read above 1 MiB" .Values.verifiedSpool.size)) -}}
+{{- $spoolQuota := toString .Values.verifiedSpool.maxBytes -}}
+{{- if not (regexMatch "^[0-9]+$" $spoolQuota) -}}
+{{- fail (printf "verifiedSpool.maxBytes must be a plain byte count (got %q): quote the integer, Helm renders a bare number this large in scientific notation" $spoolQuota) -}}
+{{- end -}}
+{{- if gt (int64 $spoolQuota) $spoolSize -}}
+{{- fail (printf "verifiedSpool.maxBytes (%s) must not exceed verifiedSpool.size (%s): the quota is what the product enforces inside the disk, the sizeLimit is what the kubelet enforces; the ephemeral budget is one declared number, not two" $spoolQuota (.Values.verifiedSpool.size | toString)) -}}
+{{- end -}}
+{{- if not (regexMatch "^/" (trim (toString .Values.verifiedSpool.path))) -}}
+{{- fail (printf "verifiedSpool.path %q must be an absolute path: it is the mount point of the spool inside the container and the value the product reads as HODEI_CONTENT__VERIFIED_SPOOL_PATH" (toString .Values.verifiedSpool.path)) -}}
+{{- end -}}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -147,6 +162,16 @@ spec:
             - name: HODEI_CONTENT__HOT_CACHE__ENTRY_LEASE_SECS
               value: {{ .Values.contentHotCache.entryLeaseSecs | quote }}
             {{- end }}
+            {{- /* The verified spool (HSP-422/LSR-01): NOT opt-in. Every
+            verified read above 1 MiB stages privately here, so EVERY
+            profile renders the declared path and the product's own
+            finite quota. The place is never the CAS authority and never
+            the read-only rootfs; the boot refuses to start when the
+            volume is not writable. */}}
+            - name: HODEI_CONTENT__VERIFIED_SPOOL_PATH
+              value: {{ .Values.verifiedSpool.path | quote }}
+            - name: HODEI_UPLOAD_BUDGET__MAX_SPOOL_BYTES
+              value: {{ .Values.verifiedSpool.maxBytes | quote }}
             {{- with .Values.config.publicBaseUrl }}
             - name: HODEI_PUBLIC_URL__PUBLIC_BASE_URL
               value: {{ . | quote }}
@@ -222,6 +247,15 @@ spec:
             - name: hot-cache
               mountPath: /var/hodei/hot-cache
             {{- end }}
+            {{- /* The verified spool (HSP-422/LSR-01): the ONE private
+            writable place of the strict read above 1 MiB, rendered in
+            every profile (nano, lean, balanced, external). Under the S3
+            authorities nothing else is writable (readOnlyRootFilesystem,
+            no CAS mount), and under the filesystem authority the CAS
+            claim is the durable authority whose budget the spool must
+            never touch. */}}
+            - name: verified-spool
+              mountPath: {{ .Values.verifiedSpool.path }}
             {{- with $binding.caConfigMap }}
             - name: s3-ca
               mountPath: /etc/hodei/s3
@@ -246,6 +280,14 @@ spec:
           emptyDir:
             sizeLimit: {{ .Values.contentHotCache.size }}
         {{- end }}
+        {{- /* The verified spool (HSP-422/LSR-01): an emptyDir with the
+        declared size limit, so the kubelet bounds the disk exactly the
+        way the product's quota (HODEI_UPLOAD_BUDGET__MAX_SPOOL_BYTES)
+        bounds the bytes. Pod lifetime: a verified read dies with its
+        pod, and the boot reclaims the leftovers it can see. */}}
+        - name: verified-spool
+          emptyDir:
+            sizeLimit: {{ .Values.verifiedSpool.size }}
         {{- with $binding.caConfigMap }}
         - name: s3-ca
           configMap:

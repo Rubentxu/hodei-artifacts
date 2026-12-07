@@ -154,6 +154,30 @@ contentHotCache:
   # ask per hit) and no hit can outlive a deletion at the authority.
   entryLeaseSecs: 5
 
+# The verified private spool (HSP-422 / LSR-01). NOT opt-in: every
+# download above 1 MiB is verified and served through a private spool
+# file, so EVERY profile (nano, lean, balanced, external) gets its own
+# writable mount on an emptyDir with a size limit. The spool is NOT the
+# content authority and never falls back to it: under the S3 providers
+# the rootfs is read-only and nothing else is writable, and under the
+# filesystem provider the CAS claim is the one durable authority with
+# its own budget — the spool never shares it. The product enforces the
+# byte quota (HODEI_UPLOAD_BUDGET__MAX_SPOOL_BYTES, finite by contract)
+# and the kubelet enforces the same disk through the sizeLimit: the
+# quota must not exceed the size, and a render that breaks that fails.
+verifiedSpool:
+  # The mount path inside the container; rendered as
+  # HODEI_CONTENT__VERIFIED_SPOOL_PATH. Absolute, and never the CAS path.
+  path: /var/hodei/verified-spool
+  # The emptyDir that holds the spool (pod lifetime: the spool is
+  # ephemeral by design — a verified read dies with its pod) and its
+  # size limit (K/M/G/T suffix).
+  size: 2Gi
+  # The byte quota the product enforces inside that disk. It must not
+  # exceed the size above. Quoted: Helm would render a bare integer this
+  # large in scientific notation.
+  maxBytes: "2147483648"
+
 # S3 content backend (the low-level wiring of the s3External or garage
 # authority declared by storageBinding above).
 s3:

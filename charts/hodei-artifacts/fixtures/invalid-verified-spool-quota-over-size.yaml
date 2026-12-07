@@ -1,0 +1,34 @@
+# StorageBinding fixture (HSP-422 / LSR-01): the verified spool's quota
+# above its ephemeral disk fails the render.
+#
+# The product's byte quota (HODEI_UPLOAD_BUDGET__MAX_SPOOL_BYTES) and the
+# kubelet's sizeLimit are ONE declared ephemeral budget, not two: a quota
+# above the emptyDir would only be discovered on a full disk, so the
+# render refuses it naming both numbers.
+profile: graph
+replicaCount: 2
+storageBinding:
+  provider: s3External
+  profile: external
+  contentFamily: aws
+  credentialMode: secretRef
+  capacity:
+    declared: 500G
+  retention:
+    days: 365
+  redundancy:
+    storeReplicas: 3
+    underlyingReplicated: false
+graph:
+  endpoint: alpha.example.invalid:9080
+  credentials:
+    existingSecret: hodei-dgraph-credentials
+s3:
+  endpoint: s3.external.example.invalid
+  region: eu-west-1
+  bucket: hodei-content
+  existingSecret: hodei-s3
+verifiedSpool:
+  path: /var/hodei/verified-spool
+  size: 2Gi
+  maxBytes: "9999999999999"
