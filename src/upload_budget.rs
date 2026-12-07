@@ -1218,6 +1218,152 @@ impl hodei_hub::verified_read::VerifiedReadGate for UploadBudget {
     }
 }
 
+/// The closed vocabulary of the saturation notes (HSP-415): the
+/// classes whose MEASURED availability can run out. Eight words; the
+/// class a deployment declared unlimited has nothing to run out and
+/// names nothing here.
+pub const THE_SATURATION_NOTES: [&str; 8] = [
+    "upload_slots",
+    "pool",
+    "validation_slots",
+    "multipart_sessions",
+    "multipart_bytes",
+    "maintenance_transfers",
+    "maintenance_bytes",
+    "spool",
+];
+
+/// One saturation note, from the closed vocabulary: the fact that a
+/// class's measured availability reached zero at the pulse's instant.
+/// It is a fact of the instant, never a throughput claim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SaturationNote {
+    /// The upload turnstile has no slot left.
+    UploadSlots,
+    /// The joint pool has no byte permit left.
+    Pool,
+    /// The validation class has no turn left.
+    ValidationSlots,
+    /// The sessions class admits no staging stream more.
+    MultipartSessions,
+    /// The multipart class's byte share is spent.
+    MultipartBytes,
+    /// The maintenance class has no transfer turn left.
+    MaintenanceTransfers,
+    /// The maintenance class's byte share is spent.
+    MaintenanceBytes,
+    /// The staging disk gate has no byte permit left.
+    Spool,
+}
+
+impl SaturationNote {
+    /// The word of the bounded vocabulary.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::UploadSlots => "upload_slots",
+            Self::Pool => "pool",
+            Self::ValidationSlots => "validation_slots",
+            Self::MultipartSessions => "multipart_sessions",
+            Self::MultipartBytes => "multipart_bytes",
+            Self::MaintenanceTransfers => "maintenance_transfers",
+            Self::MaintenanceBytes => "maintenance_bytes",
+            Self::Spool => "spool",
+        }
+    }
+}
+
+/// The staging disk's reading: the DECLARED ceiling next to the
+/// MEASURED availability. `available_bytes` is `None` when the
+/// deployment declared the spool unlimited -- there is no permit to
+/// read, and unlimited is shown as unlimited, never as zero.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpoolPulse {
+    /// The declared staging ceiling in bytes; `0` is the DECLARED
+    /// unlimited.
+    pub declared_limit_bytes: usize,
+    /// The measured free staging bytes; `None` when the deployment
+    /// declared the spool unlimited.
+    pub available_bytes: Option<usize>,
+}
+
+/// The pulse of the budget at one instant (HSP-415): the MEASURED
+/// availability of the pool, the upload slots and every joint class,
+/// next to the DECLARED bounds they live under. Facts for the data
+/// plane's diagnostic; no throughput is certified here, and nothing
+/// that was not measured is claimed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BudgetPulse {
+    /// Whether the joint classes are active.
+    pub joint: bool,
+    /// The declared profile the resolution came from, when joint.
+    pub profile: Option<&'static str>,
+    /// The declared per-replica pool, when joint.
+    pub per_replica_bytes: Option<usize>,
+    /// The declared replicas, when joint.
+    pub replicas: Option<u32>,
+    /// The declared deployment ceiling: per replica TIMES replicas.
+    /// Exposed, never enforced.
+    pub deployment_ceiling_bytes: Option<usize>,
+    /// The MEASURED free bytes of the joint pool (the upload
+    /// admission's own semaphore).
+    pub available_pool_bytes: usize,
+    /// The MEASURED free upload slots.
+    pub available_upload_slots: usize,
+    /// The MEASURED free validation turns, when joint.
+    pub available_validation_slots: Option<usize>,
+    /// The MEASURED free staging streams, when joint.
+    pub available_multipart_sessions: Option<usize>,
+    /// The MEASURED free bytes of the multipart class's share, when
+    /// joint.
+    pub available_multipart_bytes: Option<usize>,
+    /// The MEASURED free maintenance turns, when joint.
+    pub available_maintenance_transfers: Option<usize>,
+    /// The MEASURED free bytes of the maintenance class's share, when
+    /// joint.
+    pub available_maintenance_bytes: Option<usize>,
+    /// The staging disk's reading, when joint.
+    pub spool: Option<SpoolPulse>,
+    /// The recorded validation verdicts (the bounded registry).
+    pub recorded_verdicts: usize,
+}
+
+impl BudgetPulse {
+    /// The classes whose MEASURED availability reached zero at this
+    /// instant; empty when every measured permit is in place. Only the
+    /// measured availability names a saturation: the declared bounds
+    /// never do.
+    pub fn the_saturation(&self) -> Vec<SaturationNote> {
+        let mut notes = Vec::new();
+        if self.available_upload_slots == 0 {
+            notes.push(SaturationNote::UploadSlots);
+        }
+        if self.available_pool_bytes == 0 {
+            notes.push(SaturationNote::Pool);
+        }
+        if self.available_validation_slots == Some(0) {
+            notes.push(SaturationNote::ValidationSlots);
+        }
+        if self.available_multipart_sessions == Some(0) {
+            notes.push(SaturationNote::MultipartSessions);
+        }
+        if self.available_multipart_bytes == Some(0) {
+            notes.push(SaturationNote::MultipartBytes);
+        }
+        if self.available_maintenance_transfers == Some(0) {
+            notes.push(SaturationNote::MaintenanceTransfers);
+        }
+        if self.available_maintenance_bytes == Some(0) {
+            notes.push(SaturationNote::MaintenanceBytes);
+        }
+        if let Some(spool) = &self.spool
+            && spool.available_bytes == Some(0)
+        {
+            notes.push(SaturationNote::Spool);
+        }
+        notes
+    }
+}
+
 /// Shared process-wide upload memory and concurrency gate.
 #[derive(Debug, Clone)]
 pub struct UploadBudget {
@@ -1291,6 +1437,38 @@ impl UploadBudget {
     /// Whether the joint classes are active.
     pub fn is_joint(&self) -> bool {
         self.joint.is_some()
+    }
+
+    /// The pulse of the budget at one instant (HSP-415): the MEASURED
+    /// availability of the pool, the upload slots and every joint
+    /// class, next to the DECLARED bounds they live under. Exposure
+    /// only: nothing is enforced here, nothing is inferred -- the
+    /// permits are read, the limits are quoted.
+    pub fn the_budget_pulse(&self) -> BudgetPulse {
+        let joint = self.joint.as_ref();
+        BudgetPulse {
+            joint: joint.is_some(),
+            profile: joint.map(|plane| plane.limits.profile.as_str()),
+            per_replica_bytes: joint.map(|plane| plane.limits.per_replica_bytes),
+            replicas: joint.map(|plane| plane.limits.replicas),
+            deployment_ceiling_bytes: joint.map(|plane| plane.limits.the_deployment_ceiling()),
+            available_pool_bytes: self.bytes.available_permits(),
+            available_upload_slots: self.slots.available_permits(),
+            available_validation_slots: joint
+                .map(|plane| plane.validation_slots.available_permits()),
+            available_multipart_sessions: joint
+                .map(|plane| plane.multipart_sessions.available_permits()),
+            available_multipart_bytes: joint.map(|plane| plane.multipart_bytes.available_permits()),
+            available_maintenance_transfers: joint
+                .map(|plane| plane.maintenance_transfers.available_permits()),
+            available_maintenance_bytes: joint
+                .map(|plane| plane.maintenance_bytes.available_permits()),
+            spool: joint.map(|plane| SpoolPulse {
+                declared_limit_bytes: plane.limits.max_spool_bytes,
+                available_bytes: plane.spool.as_ref().map(|spool| spool.available_permits()),
+            }),
+            recorded_verdicts: self.recorded_verdicts(),
+        }
     }
 
     /// The resolved joint limits, when the budget is joint.
@@ -3364,11 +3542,11 @@ impl hodei_hub_s3::TransferBudget for MultipartBudgetAdapter {
 
 /// The budget pulse tests (HSP-415, LST-12).
 ///
-/// DELIBERATE RED STATE: `BudgetPulse`, `SpoolPulse`, `SaturationNote`
-/// and `the_budget_pulse` do not exist yet (E0428/E0599); this module
-/// fixes the verifiable contract of the budget's EXPOSURE -- measured
-/// availability next to declared bounds -- not the delivery. The
-/// implementation lands in the next commit.
+/// The battery holds the budget's EXPOSURE contract: measured
+/// availability next to declared bounds, the declared unlimited shown
+/// as such, and a saturation named ONLY from measured availability.
+/// The RED probe of this contract was the previous commit; this one
+/// holds the delivered exposure to its word.
 #[cfg(test)]
 mod hsp415_budget_pulse_tests {
     use super::*;

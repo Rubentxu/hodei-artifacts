@@ -21,18 +21,15 @@
 //!   closed sets; no digest, URL, account or secret can enter the
 //!   diagnosis, and `unknown` is shown as unknown.
 //!
-//! RED STATE, NOT THE DELIVERY: `hodei_hub_s3::observability` does not
-//! exist yet (E0432); this file fixes the verifiable contract, the
-//! implementation lands in the next commit.
+//! RED STATE, NOT THE DELIVERY: the diagnostic contract did not exist
+//! in the base (E0432 in the first commit); the implementation landed
+//! in the next commit and this battery holds it.
 
 use hodei_hub::RangeIntegritySnapshot;
-use hodei_hub_s3::observability::{
-    AdviceCode, OperationLabel, THE_ADVICE_CODES, THE_LABELS, THE_MEASURED_FIELDS,
-    WriteRouteDiagnostic,
-};
 use hodei_hub_s3::{
-    CapabilityState, S3BackendProfile, S3BlobConfig, S3BlobStore, S3Capabilities, WriteRouteLimits,
-    WriteRouteSnapshot,
+    AdviceCode, CapabilityState, OperationLabel, S3BackendProfile, S3BlobConfig, S3BlobStore,
+    S3Capabilities, THE_ADVICE_CODES, THE_LABELS, THE_MEASURED_FIELDS, WriteRouteDiagnostic,
+    WriteRouteLimits, WriteRouteSnapshot,
 };
 
 /// The declared field names: provenance and bounds, NEVER evidence.
@@ -306,12 +303,12 @@ fn the_label_vocabulary_is_closed_and_bounded() {
     );
     for (_, state) in &diagnostic.backend.not_accredited {
         assert_ne!(
-            state,
+            *state,
             CapabilityState::Documented.as_str(),
             "lo documentado se acredita y no se lista"
         );
         assert_ne!(
-            state,
+            *state,
             CapabilityState::Observed.as_str(),
             "lo observado se acredita y no se lista"
         );
