@@ -14,6 +14,12 @@
 //! 3. **Every advance is guarded in the same transaction** by token, fence,
 //!    live lease and the phase it expects to leave. The verdict comes from the
 //!    post-commit re-read, never from the commit having gone through.
+//! 4. **The journal names the destination its rows were written for.** One
+//!    binding node holds the normalized, secret-free identity of the
+//!    destination every placed row (phase `switched` or `retired`) belongs to.
+//!    A boot whose declared destination does not match the binding must not
+//!    serve those rows as if the declared one held them; the binding is only
+//!    moved by a boot that proved no row still reads from the previous one.
 
 use async_trait::async_trait;
 use chrono::{DateTime, SecondsFormat, Utc};
@@ -31,6 +37,14 @@ pub const LOCATION_TYPE: &str = "LocationJournal";
 const LOCATION_FIELDS: &str = "hodei.loc.digest_of hodei.loc.phase hodei.loc.fence \
      hodei.loc.token hodei.loc.owner hodei.loc.lease_until";
 
+const DESTINATION_FIELD: &str = "hodei.loc.destination";
+
+/// The key of the one node that carries the identity of the destination the
+/// placed rows belong to. Row keys are `loc|<algorithm>|<value>` with every
+/// part escaped, and no digest algorithm is named `destination`, so this key
+/// is reserved: a location row can never collide with it.
+const DESTINATION_BINDING_KEY: &str = "loc|destination|binding";
+
 /// The additive DDL of the journal: own predicates, idempotent.
 pub fn location_schema_dql() -> String {
     let mut ddl = String::new();
@@ -43,6 +57,10 @@ pub fn location_schema_dql() -> String {
         ("hodei.loc.owner", "string", ""),
         ("hodei.loc.lease_until", "datetime", ""),
         ("hodei.loc.updated_at", "datetime", ""),
+        // The identity of the destination the placed rows were written for.
+        // It lives on the binding node; appended last so the predicates above
+        // keep the order they have always had.
+        (DESTINATION_FIELD, "string", "@index(exact)"),
     ] {
         ddl.push_str(&format!("{predicate}: {kind}"));
         if !index.is_empty() {
@@ -54,7 +72,7 @@ pub fn location_schema_dql() -> String {
     ddl.push_str(&format!(
         "type {LOCATION_TYPE} {{\nhodei.loc.key\nhodei.loc.digest_of\nhodei.loc.phase\n\
          hodei.loc.fence\nhodei.loc.token\nhodei.loc.owner\nhodei.loc.lease_until\n\
-         hodei.loc.updated_at\n}}\n"
+         hodei.loc.updated_at\n{DESTINATION_FIELD}\n}}\n"
     ));
     ddl
 }
@@ -145,6 +163,128 @@ impl DgraphCatalogStore {
             fence: row.fence,
             lease_until: row.lease_until,
         }))
+    }
+
+    /// The binding node of the destination identity, read.
+    async fn destination_row(&self) -> Result<Option<serde_json::Value>, CatalogError> {
+        let query = format!(
+            "{{ q(func: eq(hodei.loc.key, {})) {{ {DESTINATION_FIELD} }} }}",
+            dql_string(DESTINATION_BINDING_KEY)
+        );
+        let json = self
+            .client
+            .execute_dql(&query)
+            .await
+            .map(|response| response.json)
+            .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        single_row(
+            json.get("q"),
+            "location",
+            DESTINATION_BINDING_KEY.to_string(),
+        )
+    }
+
+    /// The identity the journal is bound to, read from the binding node.
+    async fn destination_of_here(&self) -> Result<Option<String>, CatalogError> {
+        let Some(node) = self.destination_row().await? else {
+            return Ok(None);
+        };
+        let identity = node_text(&node, DESTINATION_FIELD)?;
+        if identity.is_empty() {
+            return Err(CatalogError::corrupt(
+                "location",
+                DESTINATION_BINDING_KEY,
+                "the destination binding holds no identity",
+            ));
+        }
+        Ok(Some(identity))
+    }
+
+    /// Moves the binding to `identity` if the binding it reads is exactly
+    /// `expected`. The verdict comes from the post-commit re-read, like every
+    /// other write of this journal.
+    async fn bind_destination_here(
+        &self,
+        expected: Option<&str>,
+        identity: &str,
+    ) -> Result<(), CatalogError> {
+        let now = Utc::now();
+        let (query, cond, set) = match expected {
+            None => (
+                format!(
+                    "{{ nc as var(func: eq(hodei.loc.key, {})) }}",
+                    dql_string(DESTINATION_BINDING_KEY)
+                ),
+                "eq(len(nc), 0)".to_owned(),
+                format!(
+                    "_:br <dgraph.type> \"{LOCATION_TYPE}\" .\n\
+                     _:br <hodei.loc.key> {key_q} .\n\
+                     _:br <hodei.loc.destination> {identity_q} .\n\
+                     _:br <hodei.loc.updated_at> \"{at}\" .\n",
+                    key_q = dql_string(DESTINATION_BINDING_KEY),
+                    identity_q = dql_string(identity),
+                    at = stamp(now),
+                ),
+            ),
+            Some(expected_identity) => (
+                format!(
+                    "{{ br as var(func: eq(hodei.loc.key, {})) \
+                     @filter(eq(hodei.loc.destination, {})) }}",
+                    dql_string(DESTINATION_BINDING_KEY),
+                    dql_string(expected_identity)
+                ),
+                "eq(len(br), 1)".to_owned(),
+                format!(
+                    "uid(br) <hodei.loc.destination> {identity_q} .\n\
+                     uid(br) <hodei.loc.updated_at> \"{at}\" .\n",
+                    identity_q = dql_string(identity),
+                    at = stamp(now),
+                ),
+            ),
+        };
+        self.client
+            .upsert(GraphUpsertTransaction {
+                query,
+                blocks: vec![GraphMutationBlock::set_if(cond, set)],
+                commit_now: true,
+            })
+            .await
+            .map_err(graph_error)?;
+        // The verdict is the re-read: a binding that is not the one this bind
+        // meant to leave was moved by somebody else in between.
+        let back = self.destination_of_here().await?;
+        if back.as_deref() != Some(identity) {
+            return Err(CatalogError::conflict(
+                "location binding",
+                DESTINATION_BINDING_KEY,
+                format!(
+                    "the binding was expected to be {expected:?} and to move to '{identity}', \
+                     but it reads {back:?}"
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether any row still reads from a destination, judged by the existence
+    /// of one row in each placed phase (the cheapest read that answers the
+    /// question; a count is never needed).
+    async fn has_live_placements_here(&self) -> Result<bool, CatalogError> {
+        let query = "{ s(func: eq(hodei.loc.phase, \"switched\"), first: 1) { uid } \
+                      r(func: eq(hodei.loc.phase, \"retired\"), first: 1) { uid } }"
+            .to_owned();
+        let json = self
+            .client
+            .execute_dql(&query)
+            .await
+            .map(|response| response.json)
+            .map_err(|error| CatalogError::unavailable(error.to_string()))?;
+        let any = |name: &str| {
+            json.get(name)
+                .and_then(|value| value.as_array())
+                .is_some_and(|rows| !rows.is_empty())
+        };
+        Ok(any("s") || any("r"))
     }
 }
 
@@ -385,5 +525,73 @@ impl LocationJournal for DgraphCatalogStore {
         digest: &ContentDigest,
     ) -> Result<Vec<(String, String)>, CatalogError> {
         self.digest_owners_here(digest).await
+    }
+
+    async fn destination_of(&self) -> Result<Option<String>, CatalogError> {
+        self.destination_of_here().await
+    }
+
+    async fn bind_destination(
+        &self,
+        expected: Option<&str>,
+        identity: &str,
+    ) -> Result<(), CatalogError> {
+        self.bind_destination_here(expected, identity).await
+    }
+
+    async fn has_live_placements(&self) -> Result<bool, CatalogError> {
+        self.has_live_placements_here().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The additive DDL keeps every predicate the journal has always declared,
+    /// in the order it has always had, and appends the destination identity
+    /// after all of them: a binary from before the identity read the same
+    /// schema and found everything where it was, and the identity is the only
+    /// thing it does not know.
+    #[test]
+    fn the_schema_appends_the_destination_identity_without_moving_anything() {
+        let ddl = location_schema_dql();
+        let predicates: Vec<&str> = ddl
+            .lines()
+            // Only the predicate declarations carry a type and the closing
+            // dot; the lines of the graph type name their fields bare.
+            .filter(|line| line.starts_with("hodei.loc.") && line.ends_with(" ."))
+            .collect();
+        let always_declared = [
+            "hodei.loc.key: string @index(exact) @upsert .",
+            "hodei.loc.digest_of: string @index(exact) .",
+            "hodei.loc.phase: string .",
+            "hodei.loc.fence: int .",
+            "hodei.loc.token: string .",
+            "hodei.loc.owner: string .",
+            "hodei.loc.lease_until: datetime .",
+            "hodei.loc.updated_at: datetime .",
+        ];
+        for (line, expected) in predicates.iter().zip(always_declared) {
+            assert_eq!(*line, expected, "the predicate moved or changed: {line}");
+        }
+        assert_eq!(
+            predicates.len(),
+            always_declared.len() + 1,
+            "the identity is appended, never inserted between the declared ones"
+        );
+        assert_eq!(
+            predicates[predicates.len() - 1],
+            "hodei.loc.destination: string @index(exact) .",
+            "the destination identity is the appended predicate"
+        );
+        assert!(ddl.contains(&format!("type {LOCATION_TYPE} {{")));
+        assert!(
+            ddl.rsplit('{')
+                .next()
+                .map(|type_block| type_block.contains(DESTINATION_FIELD))
+                .unwrap_or(false),
+            "the graph type carries the destination identity too"
+        );
     }
 }

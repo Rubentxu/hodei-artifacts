@@ -58,7 +58,7 @@ pub use import::{
     MemorySink, Row, RowSink, SetReconciler, canonical_digest, canonicalize_id, import_export,
     read_batch, read_import_manifest,
 };
-pub use located::LocatedStore;
+pub use located::{DeferredJournal, LocatedStore, PlacementRefusal, the_placement_gate};
 pub use manifest::{BackupManifest, BlobEntry, Excluded, FORMAT, MetadataEntry};
 pub use migrate::{MigrateError, MigrationReport, Migrator, Moved};
 pub use reconcile::{
