@@ -310,6 +310,7 @@ pub fn assess(evidence: &Evidence<'_>, elapsed: Duration) -> ScrubReport {
 pub struct Scrubber {
     store: Arc<dyn BlobStore>,
     gc: GcService,
+    budget: Option<crate::upload_budget::UploadBudget>,
     /// A scrub reads the whole store: there is only one at a time in the service.
     running: tokio::sync::Mutex<()>,
 }
@@ -326,8 +327,15 @@ impl Scrubber {
         Ok(Self {
             store,
             gc,
+            budget: None,
             running: tokio::sync::Mutex::new(()),
         })
+    }
+
+    /// Uses the shared maintenance class while the scrub is running.
+    pub fn with_maintenance_budget(mut self, budget: crate::upload_budget::UploadBudget) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     /// Like [`Self::run`], but returns `None` if a scrub is already in progress.
@@ -343,6 +351,15 @@ impl Scrubber {
 
     /// Performs the scrub. It only reads: it writes, moves and deletes nothing.
     pub async fn run(&self) -> Result<ScrubReport, RecoveryError> {
+        let _maintenance = match &self.budget {
+            Some(budget) => Some(
+                budget
+                    .acquire_maintenance(hodei_hub::blob::READ_CHUNK_BYTES)
+                    .await
+                    .map_err(|_| RecoveryError::Deferred)?,
+            ),
+            None => None,
+        };
         let started = Instant::now();
         // The census lists the blobs first and reads the roots afterwards: that way what
         // gets published in the meantime can only be over-protected, never
