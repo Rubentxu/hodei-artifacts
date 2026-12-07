@@ -4701,10 +4701,10 @@ mod repair_config_tests {
                 region: None,
                 tls,
                 profile: None,
+                backend_version: None,
                 part_size,
                 max_inflight_parts: None,
                 small_object_threshold: None,
-                backend_version: None,
             })
         };
         // The endpoint with or without its scheme, with or without the
@@ -4757,10 +4757,10 @@ mod repair_config_tests {
                 region: region.map(str::to_string),
                 tls: true,
                 profile: None,
+                backend_version: None,
                 part_size: None,
                 max_inflight_parts: None,
                 small_object_threshold: None,
-                backend_version: None,
             })
             .the_stable_identity()
         };
