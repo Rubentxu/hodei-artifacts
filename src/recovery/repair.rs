@@ -426,12 +426,10 @@ impl Inner {
         // The publication: the commit publishes exactly what matches the
         // digest and the length, under the store's barrier.
         match self
-            .io(
-                write.commit(CommitExpectation {
-                    digest: digest.clone(),
-                    length: pumped.bytes,
-                }),
-            )
+            .io(write.commit(CommitExpectation {
+                digest: digest.clone(),
+                length: pumped.bytes,
+            }))
             .await?
         {
             Ok(stored) if &stored == digest => {}

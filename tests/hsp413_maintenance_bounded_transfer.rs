@@ -300,7 +300,11 @@ struct StallingSource {
 
 impl StallingSource {
     async fn maybe_stall(&self, digest: &ContentDigest) {
-        let stalled = self.stall.lock().expect("el bloqueo no está envenenado").clone();
+        let stalled = self
+            .stall
+            .lock()
+            .expect("el bloqueo no está envenenado")
+            .clone();
         if stalled.as_deref() == Some(digest.value.as_str()) {
             std::future::pending::<()>().await;
         }
@@ -380,7 +384,9 @@ impl BlobStore for StallingSource {
 
 /// How many files a directory holds, or zero when it does not exist.
 fn the_count_of(directory: &std::path::Path) -> usize {
-    std::fs::read_dir(directory).map(|entries| entries.count()).unwrap_or(0)
+    std::fs::read_dir(directory)
+        .map(|entries| entries.count())
+        .unwrap_or(0)
 }
 
 /// HSP-413 AC#1/AC#2: la reparación de un blob corrupto de varios MiB pide a
@@ -394,7 +400,10 @@ async fn the_repair_moves_the_source_in_one_session_and_never_gets_the_whole_obj
     let tmp = TempDir::new().expect("the temp dir");
     let cas = Arc::new(FileBlobStore::new(tmp.path().join("cas")).expect("the CAS"));
     let source = FileBlobStore::new(tmp.path().join("source")).expect("the source");
-    source.put(&content).await.expect("the source holds the content");
+    source
+        .put(&content)
+        .await
+        .expect("the source holds the content");
     cas.put(&content).await.expect("the CAS holds the content");
     // The blob is damaged in place, the way HSP-322 damages it.
     std::fs::write(cas.the_path_of(&digest), b"rot that is not the content")
@@ -438,7 +447,9 @@ async fn the_repair_moves_the_source_in_one_session_and_never_gets_the_whole_obj
         0,
         "ni un Range por bloque: la verificación no emite Ranges"
     );
-    cas.verify(&digest).await.expect("the blob verifies after the repair");
+    cas.verify(&digest)
+        .await
+        .expect("the blob verifies after the repair");
     assert!(
         the_count_of(&tmp.path().join("cas").join("quarantine")) > 0,
         "the damaged version is kept under a quarantine name"
@@ -456,7 +467,10 @@ async fn the_migration_moves_the_origin_in_one_session_and_never_gets_the_whole_
     let source = FileBlobStore::new(tmp.path().join("source")).expect("the source");
     let destination =
         Arc::new(FileBlobStore::new(tmp.path().join("destination")).expect("the destination"));
-    source.put(&content).await.expect("the origin holds the content");
+    source
+        .put(&content)
+        .await
+        .expect("the origin holds the content");
 
     let counted = CountingStore::counting(source);
     let migrator = Migrator::new(counted.clone(), destination.clone(), CEILING, 4 * CEILING);
@@ -515,7 +529,10 @@ async fn a_lying_source_is_refused_and_the_store_is_left_exactly_as_it_was() {
     let tmp = TempDir::new().expect("the temp dir");
     let cas = Arc::new(FileBlobStore::new(tmp.path().join("cas")).expect("the CAS"));
     let source = FileBlobStore::new(tmp.path().join("source")).expect("the source");
-    source.put(&content).await.expect("the source holds the content");
+    source
+        .put(&content)
+        .await
+        .expect("the source holds the content");
     cas.put(&content).await.expect("the CAS holds the content");
     let damaged = b"rot that is not the content".to_vec();
     std::fs::write(cas.the_path_of(&digest), &damaged).expect("the blob is damaged");
@@ -524,8 +541,8 @@ async fn a_lying_source_is_refused_and_the_store_is_left_exactly_as_it_was() {
         inner: source,
         wrong: b"bytes that are not the content".to_vec(),
     };
-    let repairer =
-        Repairer::new(cas.clone(), Arc::new(lying), CEILING).with_io_timeout(Duration::from_secs(30));
+    let repairer = Repairer::new(cas.clone(), Arc::new(lying), CEILING)
+        .with_io_timeout(Duration::from_secs(30));
     let outcome = repairer.repair(&digest).await;
 
     assert_eq!(
@@ -557,7 +574,10 @@ async fn a_stalled_source_times_out_and_leaves_no_partial_reference() {
     let tmp = TempDir::new().expect("the temp dir");
     let cas = Arc::new(FileBlobStore::new(tmp.path().join("cas")).expect("the CAS"));
     let source = FileBlobStore::new(tmp.path().join("source")).expect("the source");
-    source.put(&content).await.expect("the source holds the content");
+    source
+        .put(&content)
+        .await
+        .expect("the source holds the content");
     // The blob is absent from the CAS: the repair has something to do.
 
     let stalling = StallingSource {
@@ -595,7 +615,10 @@ async fn a_damaged_origin_is_never_copied_to_the_destination() {
     let source = FileBlobStore::new(tmp.path().join("source")).expect("the source");
     let destination =
         Arc::new(FileBlobStore::new(tmp.path().join("destination")).expect("the destination"));
-    source.put(&content).await.expect("the origin holds the content");
+    source
+        .put(&content)
+        .await
+        .expect("the origin holds the content");
     // The origin is damaged in place: the same length, other bytes.
     std::fs::write(source.the_path_of(&digest), vec![0xA5; content.len()])
         .expect("the origin is damaged");
@@ -637,7 +660,10 @@ async fn the_reservation_yields_and_the_request_ceiling_defers_what_does_not_fit
     let source = FileBlobStore::new(tmp.path().join("source")).expect("the source");
     let destination =
         Arc::new(FileBlobStore::new(tmp.path().join("destination")).expect("the destination"));
-    source.put(&content).await.expect("the origin holds the content");
+    source
+        .put(&content)
+        .await
+        .expect("the origin holds the content");
 
     // A request ceiling below the blob: it does not fit, it is deferred.
     let migrator = Migrator::new(Arc::new(source), destination.clone(), CEILING, 64);

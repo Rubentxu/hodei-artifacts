@@ -389,15 +389,13 @@ impl Run {
         // materialized transfer would have given. While nothing has been
         // written anywhere.
         let opened = self
-            .io(
-                self.source.open_read(
-                    digest,
-                    ReadRequest {
-                        range: None,
-                        expected_length: Some(length),
-                    },
-                ),
-            )
+            .io(self.source.open_read(
+                digest,
+                ReadRequest {
+                    range: None,
+                    expected_length: Some(length),
+                },
+            ))
             .await;
         let mut session = match opened {
             Ok(session) => session,
@@ -464,8 +462,7 @@ impl Run {
             Err(transfer::PumpFailure::Source(
                 BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. },
             )) => return Moved::SourceCorrupt,
-            Err(transfer::PumpFailure::SourceTimedOut)
-            | Err(transfer::PumpFailure::Source(_)) => {
+            Err(transfer::PumpFailure::SourceTimedOut) | Err(transfer::PumpFailure::Source(_)) => {
                 tracing::error!("the origin could not be read");
                 return Moved::SourceFailed;
             }
@@ -497,7 +494,9 @@ impl Run {
             return Moved::DestinationFailed;
         }
         *copied += pumped.bytes;
-        Moved::Migrated { bytes: pumped.bytes }
+        Moved::Migrated {
+            bytes: pumped.bytes,
+        }
     }
 
     /// The materialized transfer: the origin's own verified read takes over
