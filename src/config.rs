@@ -411,8 +411,10 @@ mod hot_cache_config_tests {
     #[test]
     fn a_cache_directory_inside_the_cas_is_refused() {
         let directory = tempfile::tempdir().expect("a directory");
-        let mut content = ContentConfig::default();
-        content.cas_path = directory.path().join("cas").display().to_string();
+        let mut content = ContentConfig {
+            cas_path: directory.path().join("cas").display().to_string(),
+            ..ContentConfig::default()
+        };
         content.hot_cache.enabled = true;
         content.hot_cache.path = Some(directory.path().join("elsewhere").display().to_string());
         assert!(content.validate().is_ok(), "a separate directory is fine");
