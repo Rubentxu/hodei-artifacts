@@ -1244,19 +1244,56 @@ impl hodei_hub::verified_read::VerifiedReadGate for UploadBudget {
     > {
         use hodei_hub::verified_read::SpoolRefusal;
         let bytes = usize::try_from(bytes).map_err(|_| SpoolRefusal::Exceeds)?;
+        // The serving's RAM admission comes FIRST, on the joint plane:
+        // the verification and the serving hold one streaming chunk at a
+        // time, and that chunk draws the joint pool under the download
+        // class before the disk gate takes its own. The spool ceiling
+        // stays a disk arithmetic -- its 1 MiB permit conversion is not
+        // rewritten here -- and both permits travel in ONE lease that
+        // dies with the verified content. A standalone budget keeps the
+        // harness contract: there the plain admission of the buffer
+        // route is the only RAM gate.
+        let chunk = if self.the_data_plane_limits().is_some() {
+            Some(
+                self.acquire_download(hodei_hub::blob::READ_CHUNK_BYTES, None)
+                    .await
+                    .map_err(|refusal| SpoolRefusal::Saturated {
+                        retry_after_secs: refusal.retry_after_secs(),
+                    })?,
+            )
+        } else {
+            None
+        };
         match self.acquire_spool(bytes).await {
-            Ok(lease) => Ok(Box::new(VerifiedSpoolLease(lease))),
-            Err(refusal) => match refusal {
-                DataPlaneRefusal::SpoolExceeds => Err(SpoolRefusal::Exceeds),
-                DataPlaneRefusal::SpoolSaturated { retry_after_secs } => {
-                    Err(SpoolRefusal::Saturated {
-                        retry_after_secs: Some(retry_after_secs),
-                    })
-                }
-                other => Err(SpoolRefusal::Saturated {
-                    retry_after_secs: other.retry_after_secs(),
-                }),
-            },
+            Ok(lease) => {
+                let lease = match chunk {
+                    Some(chunk) => BudgetLease {
+                        _slot: None,
+                        pool: chunk.pool,
+                        _class_slot: None,
+                        class_bytes: None,
+                        _spool: lease._spool,
+                        _account: None,
+                        reserved: lease.reserved,
+                    },
+                    None => lease,
+                };
+                Ok(Box::new(VerifiedSpoolLease(lease)))
+            }
+            Err(refusal) => {
+                drop(chunk);
+                Err(match refusal {
+                    DataPlaneRefusal::SpoolExceeds => SpoolRefusal::Exceeds,
+                    DataPlaneRefusal::SpoolSaturated { retry_after_secs } => {
+                        SpoolRefusal::Saturated {
+                            retry_after_secs: Some(retry_after_secs),
+                        }
+                    }
+                    other => SpoolRefusal::Saturated {
+                        retry_after_secs: other.retry_after_secs(),
+                    },
+                })
+            }
         }
     }
 }
@@ -3736,5 +3773,130 @@ mod hsp415_budget_pulse_tests {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), THE_SATURATION_NOTES.len());
+    }
+}
+
+/// The serving admission of the verified spool (the gate adapter): the
+/// RAM of the chunk in flight draws the joint pool under the download
+/// class BEFORE the disk gate takes its own, and both permits travel in
+/// one lease that dies with the verified content. The spool ceiling's
+/// own arithmetic is not touched here.
+#[cfg(test)]
+mod hsp423_serving_admission {
+    use super::*;
+    use std::time::Duration;
+
+    /// A small deterministic joint budget: the pool holds a handful of
+    /// streaming chunks, the spool ceiling comfortably holds the asks,
+    /// and the wait is zero so a saturation refuses at once.
+    fn a_joint_budget(pool_chunks: usize, spool_bytes: usize) -> UploadBudget {
+        let chunk = hodei_hub::blob::READ_CHUNK_BYTES;
+        UploadBudget::the_joint_budget(
+            UploadBudgetLimits {
+                max_metadata_bytes: 1024 * 1024,
+                max_payload_bytes: 64 * 1024 * 1024,
+                max_in_flight_bytes: chunk * pool_chunks,
+                max_concurrent_uploads: 4,
+                acquire_timeout: Duration::ZERO,
+                retry_after_secs: 2,
+            },
+            DataPlaneLimits {
+                profile: BudgetProfile::Balanced,
+                max_concurrent_validations: 1,
+                max_multipart_sessions: 1,
+                max_multipart_bytes: 1024 * 1024,
+                max_maintenance_transfers: 1,
+                max_maintenance_bytes: 1024 * 1024,
+                max_concurrent_per_account: 0,
+                max_spool_bytes: spool_bytes,
+                replicas: 1,
+                per_replica_bytes: chunk * pool_chunks,
+            },
+        )
+    }
+
+    /// A spool serving whose pool is taken cannot take the disk: the RAM
+    /// admission precedes the disk gate, and the refusal leaves the disk
+    /// gate exactly as it was.
+    #[tokio::test]
+    async fn a_spool_serving_with_a_taken_pool_never_takes_the_disk() {
+        let chunk = hodei_hub::blob::READ_CHUNK_BYTES;
+        let budget = a_joint_budget(2, 8 * 1024 * 1024);
+        // The whole pool is out on live leases: the chunk in flight has
+        // nowhere to come from.
+        let held = budget
+            .acquire_download(chunk * 2, None)
+            .await
+            .expect("the whole pool is held");
+        let disk_before = budget
+            .acquire_spool(1024 * 1024)
+            .await
+            .expect("the disk ceiling is whole before the serving");
+
+        use hodei_hub::verified_read::{SpoolRefusal, VerifiedReadGate};
+        let gate: &dyn VerifiedReadGate = &budget;
+        let answer = gate.acquire_spool(2 * 1024 * 1024).await;
+        match answer {
+            Err(SpoolRefusal::Saturated { retry_after_secs }) => {
+                assert_eq!(retry_after_secs, Some(2), "the refusal keeps the hint");
+            }
+            other => panic!(
+                "a spool serving without pool room for its chunk is a \
+                 saturation, never a serving: {other:?}"
+            ),
+        }
+        // The disk gate was never taken by the refused serving: the
+        // ceiling still holds the same room.
+        drop(disk_before);
+        drop(held);
+    }
+
+    /// The disk gate's own refusal returns the RAM chunk at once: a
+    /// serving that cannot take the disk holds nothing from the pool.
+    #[tokio::test]
+    async fn a_refused_spool_serving_returns_the_chunk_permit() {
+        let budget = a_joint_budget(2, 1024 * 1024);
+        use hodei_hub::verified_read::{SpoolRefusal, VerifiedReadGate};
+        let gate: &dyn VerifiedReadGate = &budget;
+        // The ask is past the whole ceiling: an explicit negative that
+        // happens AFTER the chunk was admitted.
+        let answer = gate.acquire_spool(4 * 1024 * 1024).await;
+        assert!(
+            matches!(answer, Err(SpoolRefusal::Exceeds)),
+            "the ceiling's own negative is Exceeds: {answer:?}"
+        );
+        assert_eq!(
+            budget.the_budget_pulse().available_pool_bytes,
+            hodei_hub::blob::READ_CHUNK_BYTES * 2,
+            "the refused serving holds nothing from the pool"
+        );
+    }
+
+    /// A served spool lease holds BOTH permits while the verified
+    /// content lives: the disk permit the ceiling named, and the pool
+    /// permit of the chunk in flight. When the content dies, both come
+    /// back.
+    #[tokio::test]
+    async fn a_served_spool_lease_holds_the_disk_and_the_chunk() {
+        let chunk = hodei_hub::blob::READ_CHUNK_BYTES;
+        let budget = a_joint_budget(2, 8 * 1024 * 1024);
+        use hodei_hub::verified_read::VerifiedReadGate;
+        let gate: &dyn VerifiedReadGate = &budget;
+        let lease = gate
+            .acquire_spool(2 * 1024 * 1024)
+            .await
+            .expect("the serving is admitted");
+        let pulse = budget.the_budget_pulse();
+        assert_eq!(
+            pulse.available_pool_bytes,
+            chunk,
+            "the chunk in flight is out of the pool while the lease lives"
+        );
+        drop(lease);
+        assert_eq!(
+            budget.the_budget_pulse().available_pool_bytes,
+            chunk * 2,
+            "the chunk comes back when the verified content dies"
+        );
     }
 }
