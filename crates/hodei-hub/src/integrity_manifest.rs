@@ -474,6 +474,22 @@ pub async fn seal(
         }));
     }
     let _ = session.close().await;
+    // The evidence bound (P2, HSP-417): the seal owes the readers a
+    // manifest they will ACCEPT. An object whose block table exceeds the
+    // bound would seal a sidecar EVERY range read refuses forever
+    // (`Corrupted` is a dry refusal; the conservative strict route only
+    // takes `Absent` or `Stale`). The seal refuses BEFORE any evidence
+    // is written: the reads stay `Absent` and take the strict route,
+    // which is the behaviour the design promises.
+    if block_hashes.len() > MAX_MANIFEST_BLOCKS as usize {
+        return Err(IntegrityManifestError::Corrupted(format!(
+            "the object of {expected_length} bytes in blocks of {block_size} needs \
+             {} block hashes, past what a manifest can name \
+             ({MAX_MANIFEST_BLOCKS} blocks, {MAX_MANIFEST_BYTES} bytes): \
+             no evidence is written, and the reads keep the strict route",
+            block_hashes.len()
+        )));
+    }
     let manifest = IntegrityManifest {
         version: MANIFEST_VERSION,
         algorithm: ALGORITHM_TAG_SHA256,
@@ -978,6 +994,43 @@ mod tests {
                 .await
                 .expect("the sidecar reads")
                 .is_none()
+        );
+    }
+
+    /// P2 (HSP-417): the seal refuses to write evidence NO reader will
+    /// accept. The goldfish counterexample: an object of 2047 blocks of
+    /// 1024 bytes needs a manifest of 62 + 2047*32 = 65566 bytes, past
+    /// the 65536 bound -- the most a manifest can name is 2046 blocks
+    /// (`MAX_MANIFEST_BLOCKS`). If the seal wrote it, EVERY range read of
+    /// the blob would refuse forever (`Corrupted` is a dry refusal; the
+    /// conservative strict route only takes `Absent` or `Stale`). The
+    /// seal refuses instead, writes no sidecar, and the reads keep the
+    /// strict route: the behaviour the design promises.
+    #[tokio::test]
+    async fn the_seal_refuses_evidence_no_reader_will_accept() {
+        let directory = TempDir::new().expect("the temporal directory");
+        let store = FileBlobStore::new(directory.path()).expect("the file store");
+        let content = the_content(2047 * 1024);
+        let digest = store.put(&content).await.expect("the content is stored");
+
+        let answer = seal(&store, &digest, content.len() as u64, 1024).await;
+        assert!(
+            matches!(answer, Err(IntegrityManifestError::Corrupted(_))),
+            "the seal must refuse a manifest past the evidence bound: {answer:?}"
+        );
+        // And the refusal wrote nothing: the evidence stays absent, so
+        // the range signal is `Absent` -- the strict route's own, not a
+        // refusal of the content.
+        let evidence = store
+            .get_sidecar(&the_manifest_sidecar_name(&digest))
+            .await
+            .expect("the store answers");
+        assert!(evidence.is_none(), "no sidecar was written");
+        let answer =
+            the_verified_range(&store, &digest, Some(content.len() as u64), 0, 100).await;
+        assert!(
+            matches!(answer, Err(IntegrityManifestError::Absent)),
+            "without evidence the range signal is Absent, not a refusal: {answer:?}"
         );
     }
 }
