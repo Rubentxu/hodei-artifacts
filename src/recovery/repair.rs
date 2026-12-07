@@ -360,7 +360,10 @@ impl Inner {
     /// session, quarantine the damaged version if there is one, and publish
     /// with the commit. Every answer here is a [`RepairError`]; the caller
     /// aborts the staging on any of them, so a failure never leaves a half
-    /// written blob or a quarantined original with nothing in its place.
+    /// written blob. One corner stays honest: if the commit itself fails
+    /// after the quarantine already took the damaged version, the digest
+    /// slot is left empty until a later scrub/repair pass restores it —
+    /// never a half-written blob in its place.
     async fn quarantine_then_publish(
         &self,
         digest: &ContentDigest,
