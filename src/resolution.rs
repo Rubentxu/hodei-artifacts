@@ -839,23 +839,14 @@ pub(crate) async fn the_proxy_asset_as_verified(
                     "the cached content does not match the expected digest",
                 ));
             }
-            let verification = if repository.format == RepositoryFormat::Hf {
-                verify_sha256_in_chunks(store.as_ref(), &asset.digest, asset.size_bytes).await
-            } else {
-                store.verify(&asset.digest).await
-            };
-            if let Err(error) = verification {
-                tracing::error!(
-                    target: "hodei_artifacts::proxy",
-                    repository = %repository.repo_key,
-                    error = %error,
-                    "the cached content failed its integrity check"
-                );
-                plane.metrics.record_offline_miss();
-                return Err(ResolutionError::Untrustworthy(
-                    "the cached content failed its integrity check",
-                ));
-            }
+            // The copy is checked before it is served -- ONCE, by whoever
+            // consumes it: the strict read verifies digest and length
+            // before its first byte where the serving goes through it,
+            // the content store's verifying read checks the digest where
+            // the dialect serves its own bytes, and a metadata consumer
+            // that vouches the digests of others re-verifies each object
+            // it names. Hashing the blob here too would verify the
+            // served ones twice.
             plane.metrics.record_offline_hit();
             return Ok(ProxyServed {
                 provenance: confirmed(entry.as_ref()),

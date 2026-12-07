@@ -1967,16 +1967,18 @@ async fn read_proxy(
                     correlation,
                 )
                 .await?;
-                // Offline resolution already verified this same CAS object in chunks.
-                if served.status != crate::resolution::CacheStatus::Offline {
-                    crate::resolution::verify_sha256_in_chunks(
-                        the_content_store(state)?.as_ref(),
-                        &served.asset.digest,
-                        served.asset.size_bytes,
-                    )
-                    .await
-                    .map_err(|error| the_blob_error(&error))?;
-                }
+                // The document vouches every file it names with the
+                // digest of what the store holds NOW: each object is
+                // re-hashed in bounded chunks, once on this path -- the
+                // resolution's own verdict is about the cache, not
+                // about this document.
+                crate::resolution::verify_sha256_in_chunks(
+                    the_content_store(state)?.as_ref(),
+                    &served.asset.digest,
+                    served.asset.size_bytes,
+                )
+                .await
+                .map_err(|error| the_blob_error(&error))?;
             }
             // The document declares the **commit** the name resolved
             // to: the client downloads that commit and not a name that
