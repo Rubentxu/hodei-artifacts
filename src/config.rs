@@ -559,6 +559,20 @@ pub struct S3ContentConfig {
     /// Default: absent (conservative).
     #[serde(default)]
     pub profile: Option<String>,
+    /// The version the deployment declares the endpoint runs, so the
+    /// capability declaration answers for what actually serves the
+    /// bytes: the declaration is anchored to the version its states
+    /// were fixed against, and an accreditation only travels to a
+    /// deployment whose declared version the anchor covers. A version
+    /// outside the anchor runs the conservative path -- the declaration
+    /// speaks for its version and for no other -- and the boot says
+    /// so. Absent, the anchor's assumption is inherited and the boot
+    /// names it. Declared, never probed: no write is ever spent to
+    /// learn the version.
+    ///
+    /// Default: absent (the anchor's assumption is inherited).
+    #[serde(default)]
+    pub backend_version: Option<String>,
     /// The part size of the multipart upload, in bytes (HSP-403): the
     /// in-flight memory of one write session is bounded by
     /// `part_size * max_inflight_parts`, and the parts pending plus the
@@ -4481,6 +4495,7 @@ mod repair_config_tests {
             region: None,
             tls: true,
             profile: profile.map(str::to_string),
+            backend_version: None,
             part_size: None,
             max_inflight_parts: None,
             small_object_threshold: None,

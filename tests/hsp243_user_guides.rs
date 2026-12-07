@@ -556,6 +556,7 @@ fn every_serde_config_field_is_documented_in_configuration_md() {
         region: Some("r".into()),
         tls: true,
         profile: None,
+        backend_version: None,
         part_size: None,
         max_inflight_parts: None,
         small_object_threshold: None,

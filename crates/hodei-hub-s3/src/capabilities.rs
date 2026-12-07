@@ -225,12 +225,50 @@ impl S3BackendProfile {
             Self::Unknown => "no family declared: the store assumes nothing",
         }
     }
+
+    /// The version this family's declaration is anchored to: the token
+    /// of the backend the states below were fixed against. A deployment
+    /// that declares the version it runs is accredited only while the
+    /// anchor covers it; the same family on another version is another
+    /// backend, and nothing is accredited on its behalf.
+    pub fn the_anchor_version(&self) -> &'static str {
+        match self {
+            // The reference service documents its current behavior, not
+            // a release: the anchor is the live documentation itself.
+            Self::Aws => "aws-current",
+            // The compatibility page this declaration consulted is the
+            // main-v2 branch.
+            Self::Garage => "main-v2",
+            // The bench the battery observed is pinned BY DIGEST: the
+            // digest is the version.
+            Self::Rustfs => "0dff1515",
+            // The daily bench, pinned by image and tag.
+            Self::Localstack => "4.14",
+            // No audit, no anchor: nothing is accredited anyway.
+            Self::Seaweedfs | Self::Ceph | Self::Unknown => "undeclared",
+        }
+    }
 }
 
 impl fmt::Display for S3BackendProfile {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(self.name())
     }
+}
+
+/// The identity of a capability declaration: the family, the version
+/// the states were fixed against, and the bench that pinned the
+/// observation. An accreditation is accredited FOR THIS TRIPLE -- the
+/// same family on a version the anchor does not cover is another
+/// backend, and the store runs the conservative path on its behalf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeclarationAnchor {
+    /// The family the matrix belongs to.
+    pub profile: S3BackendProfile,
+    /// The version token the declaration is anchored to.
+    pub version: &'static str,
+    /// The image, branch or document that pinned the observation.
+    pub bench: &'static str,
 }
 
 /// The declared matrix of one profile: the state of every operation the
@@ -330,6 +368,51 @@ impl S3Capabilities {
     /// accredit -- unknown is not a pass, and unsupported is not sent.
     pub fn accredits(&self, operation: S3Operation) -> bool {
         self.state(operation).accredits()
+    }
+
+    /// The identity of this declaration: who it speaks about, which
+    /// version it was fixed against, and what pinned the observation.
+    pub fn the_anchor(&self) -> DeclarationAnchor {
+        DeclarationAnchor {
+            profile: self.profile,
+            version: self.profile.the_anchor_version(),
+            bench: self.profile.the_source(),
+        }
+    }
+
+    /// Whether the anchor covers the version a deployment declares it
+    /// runs. `None` -- the deployment asserts nothing -- inherits the
+    /// anchor's assumption, and the boot names that inheritance; a
+    /// declared version is covered only while the anchor's token is a
+    /// prefix of it, because a capability measured on one build is a
+    /// claim about that build, never about the family at large.
+    pub fn the_version_covers(&self, running: Option<&str>) -> bool {
+        let anchor = self.the_anchor().version.to_ascii_lowercase();
+        match running {
+            None => true,
+            Some(running) => running.trim().to_ascii_lowercase().starts_with(&anchor),
+        }
+    }
+
+    /// Whether the store may send the operation AND believe its
+    /// verdict for a deployment that reports what it runs: the same
+    /// accreditation rule, bound to the version the declaration is
+    /// anchored to. This is the question the publication strategy
+    /// asks; the bare `accredits` is the matrix's word alone.
+    pub fn accredits_on(&self, operation: S3Operation, running: Option<&str>) -> bool {
+        self.accredits(operation) && self.the_version_covers(running)
+    }
+
+    /// Whether the accreditation of one operation is, by itself, a
+    /// guarantee about the bytes at rest. It never is, and this says so
+    /// as a contract instead of an implication: the matrix says what
+    /// may be SENT and which verdicts may be BELIEVED; whether the
+    /// bytes at a key still hash to their stamp is answered by the
+    /// bytes -- read or streamed -- and the publication's verdict
+    /// names which of the two spoke.
+    pub fn guarantees_the_bytes(&self, operation: S3Operation) -> bool {
+        let _ = operation;
+        false
     }
 
     /// The operations this profile does NOT accredit, with their
@@ -457,5 +540,85 @@ mod tests {
             9,
             "only multipart resume is documented: {limits:?}"
         );
+    }
+
+    /// The accreditation is anchored: it travels to a deployment whose
+    /// declared version the anchor covers, and to no other. A
+    /// deployment that declares nothing inherits the anchor; one that
+    /// declares another version runs the conservative path.
+    #[test]
+    fn an_accreditation_travels_only_to_the_version_its_anchor_covers() {
+        let bench = S3Capabilities::for_profile(S3BackendProfile::Localstack);
+        let operation = S3Operation::ConditionalPut;
+        assert!(bench.accredits(operation), "the matrix accredits the bench");
+        assert!(
+            bench.accredits_on(operation, Some("4.14")),
+            "the anchored version itself is covered"
+        );
+        assert!(
+            bench.accredits_on(operation, Some("4.14.1")),
+            "a patch of the anchored version is the same anchor: covered"
+        );
+        assert!(
+            !bench.accredits_on(operation, Some("4.13")),
+            "a version behind the anchor is another backend: nothing travels"
+        );
+        assert!(
+            !bench.accredits_on(operation, Some("5")),
+            "a version ahead of the anchor is another backend: nothing travels"
+        );
+        assert!(
+            bench.accredits_on(operation, None),
+            "a deployment that asserts nothing inherits the anchor, and the boot names it"
+        );
+        assert_eq!(bench.the_anchor().version, "4.14");
+        assert_eq!(bench.the_anchor().profile, S3BackendProfile::Localstack);
+    }
+
+    /// The audit pin IS the version anchor where the bench is pinned by
+    /// digest: a deployment declaring its build digest is covered while
+    /// the digest matches, and the same family elsewhere is not.
+    #[test]
+    fn a_digest_pinned_anchor_covers_only_its_own_digest() {
+        let bench = S3Capabilities::for_profile(S3BackendProfile::Rustfs);
+        let operation = S3Operation::DigestStamp;
+        assert_eq!(bench.the_anchor().version, "0dff1515");
+        assert!(
+            bench.accredits_on(operation, Some("0dff1515")),
+            "the pinned digest is covered"
+        );
+        assert!(
+            bench.accredits_on(operation, Some("0dff1515-extended")),
+            "a build naming the pinned digest as its base is covered"
+        );
+        assert!(
+            !bench.accredits_on(operation, Some("another-build")),
+            "another build of the same family is not covered"
+        );
+    }
+
+    /// No accreditation -- documented, observed or unknown -- is by
+    /// itself a guarantee about the bytes at rest: the matrix says what
+    /// may be sent and which verdicts may be believed, and the bytes
+    /// answer the integrity question.
+    #[test]
+    fn no_capability_is_by_itself_a_guarantee_about_the_bytes() {
+        for profile in [
+            S3BackendProfile::Aws,
+            S3BackendProfile::Localstack,
+            S3BackendProfile::Rustfs,
+            S3BackendProfile::Garage,
+            S3BackendProfile::Unknown,
+        ] {
+            let matrix = S3Capabilities::for_profile(profile);
+            for index in 0..matrix.states.len() {
+                let operation = S3Operation::from_index(index);
+                assert!(
+                    !matrix.guarantees_the_bytes(operation),
+                    "{profile} accredits {operation} and still guarantees nothing \
+                     about the bytes at rest"
+                );
+            }
+        }
     }
 }

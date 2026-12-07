@@ -299,7 +299,11 @@ impl ConditionalDouble {
         let (bucket, key) = split_path(&request.path);
         let query = Query::parse(&request.query);
         let Some(bucket) = bucket else {
-            return Some(xml_respond(400, "InvalidArgument", "the double serves bucketed paths"));
+            return Some(xml_respond(
+                400,
+                "InvalidArgument",
+                "the double serves bucketed paths",
+            ));
         };
         Some(match request.method.as_str() {
             "HEAD" if key.is_none() => respond(
@@ -376,23 +380,13 @@ impl ConditionalDouble {
     }
 
     fn put_object(&self, bucket: &str, key: &str, request: &Request) -> Option<Vec<u8>> {
-        // The armed acknowledgment loss comes before any verdict: a
-        // write whose answer dies on the wire leaves the caller unable
-        // to tell landed from refused, whatever the server decided.
-        let mut pending = self.acks_to_lose.load(std::sync::atomic::Ordering::Relaxed);
-        while pending > 0 {
-            match self.acks_to_lose.compare_exchange(
-                pending,
-                pending - 1,
-                std::sync::atomic::Ordering::Relaxed,
-                std::sync::atomic::Ordering::Relaxed,
-            ) {
-                Ok(_) => return None,
-                Err(now) => pending = now,
-            }
-        }
         let exists = self.object_exists(bucket, key);
         if let Some(decision) = self.decide_put(&request.header("if-none-match"), exists) {
+            // A refusal's answer can die on the wire too: the caller
+            // cannot tell refused from landed without looking.
+            if self.spend_an_armed_loss() {
+                return None;
+            }
             return Some(decision);
         }
         let etag = self.next_etag();
@@ -412,7 +406,30 @@ impl ConditionalDouble {
         drop(buckets);
         self.put_writes
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // The armed acknowledgment loss: the write is IN, the answer
+        // never leaves, and one armed loss is spent per silenced write.
+        if self.spend_an_armed_loss() {
+            return None;
+        }
         Some(respond(200, &[], &[("ETag", &etag)], true))
+    }
+
+    /// Spends one armed acknowledgment loss, if any is left: the work
+    /// is done and the answer never leaves.
+    fn spend_an_armed_loss(&self) -> bool {
+        let mut pending = self.acks_to_lose.load(std::sync::atomic::Ordering::Relaxed);
+        while pending > 0 {
+            match self.acks_to_lose.compare_exchange(
+                pending,
+                pending - 1,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return true,
+                Err(now) => pending = now,
+            }
+        }
+        false
     }
 
     /// The precondition verdict of a conditional write, when the

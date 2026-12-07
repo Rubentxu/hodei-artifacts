@@ -279,6 +279,14 @@ pipeline {
                                     // contenedores; el tiempo lo avanza el reloj de
                                     // prueba, no la pared.
                                     "--test hsp424_multipart_ownership",
+                                    // La publicacion CAS honesta: el doble S3 en proceso
+                                    // que ignora la condicion, conserva el stamp tras
+                                    // corrupcion del contenido y pierde el acuse de la
+                                    // escritura; el settle mira al destino, comprueba
+                                    // por bytes donde no hay evidencia autentica, no
+                                    // deriva una segunda copia y el veredicto tipado se
+                                    // lee en contadores. En proceso, sin contenedores.
+                                    "--test hsp428_cas_publication",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",

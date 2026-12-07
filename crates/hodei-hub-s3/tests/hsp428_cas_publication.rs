@@ -21,7 +21,7 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::config::Region;
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobStore, CommitExpectation};
-use hodei_hub_s3::{S3BlobConfig, S3BlobStore, S3BackendProfile};
+use hodei_hub_s3::{S3BackendProfile, S3BlobConfig, S3BlobStore};
 
 use common::conditional_double::{ConditionalDouble, Conditions};
 
@@ -31,7 +31,11 @@ const THE_BUCKET: &str = "publication-bucket";
 /// Distinguishable content, different per case through the seed.
 fn the_content(seed: u8, length: usize) -> Vec<u8> {
     (0..length)
-        .map(|offset| seed.wrapping_add(offset as u8).wrapping_mul(31).wrapping_add(7))
+        .map(|offset| {
+            seed.wrapping_add(offset as u8)
+                .wrapping_mul(31)
+                .wrapping_add(7)
+        })
         .collect()
 }
 
@@ -44,10 +48,7 @@ fn the_key_of(digest: &ContentDigest) -> String {
 
 /// A store over the double with the given profile: the profile decides
 /// what the store sends and what it believes, never the vendor name.
-async fn the_store(
-    double: &Arc<ConditionalDouble>,
-    profile: S3BackendProfile,
-) -> S3BlobStore {
+async fn the_store(double: &Arc<ConditionalDouble>, profile: S3BackendProfile) -> S3BlobStore {
     let client = double.client().await;
     S3BlobStore::new(client, S3BlobConfig::new(THE_BUCKET).with_profile(profile))
         .expect("el almacen abre sobre el doble")
@@ -71,7 +72,7 @@ async fn plant_a_foreign_occupant(double: &Arc<ConditionalDouble>, digest: &Cont
         .bucket(THE_BUCKET)
         .key(the_key_of(digest))
         .metadata("hodei-sha256", stamp.value.clone())
-        .body(aws_sdk_s3::primitives::ByteStream::from(Vec::from(other)))
+        .body(aws_sdk_s3::primitives::ByteStream::from(other))
         .send()
         .await
         .expect("el ocupacion ajena se planta");
@@ -108,6 +109,18 @@ async fn an_unproven_write_verifies_the_destination_it_lands_on() {
          {} lecturas servidas",
         double.gets_served()
     );
+    // The typed result of the publication is the written-and-verified
+    // one: the write went in without a proven-free destination, and the
+    // bytes answered before the verdict stood.
+    let settlements = store.the_settlement_snapshot();
+    assert_eq!(
+        settlements.written_verified, 1,
+        "la publicacion sin condicion se llama escrita y verificada: {settlements:?}"
+    );
+    assert_eq!(
+        settlements.written_under_condition, 0,
+        "sin condicion acreditada no hay veredicto de destino probado libre: {settlements:?}"
+    );
     let served = double
         .current_bytes(THE_BUCKET, &the_key_of(&digest))
         .expect("el contenido quedo en su clave");
@@ -143,10 +156,20 @@ async fn a_staging_publication_derives_no_second_copy_of_its_content() {
         double.copy_writes()
     );
     // The verification of the unconditioned write is a read, not a
-    // second write.
+    // second write, and the typed verdict is the written-and-verified
+    // one.
     assert!(
         double.gets_served() >= 1,
         "la escritura sin condicion verificada mira los bytes que dejo"
+    );
+    let settlements = store.the_settlement_snapshot();
+    assert_eq!(
+        settlements.written_verified, 1,
+        "la publicacion staging sin condicion se llama escrita y verificada: {settlements:?}"
+    );
+    assert_eq!(
+        settlements.settled_repaired, 0,
+        "el settle de lo propio no repara lo que no probo roto: {settlements:?}"
     );
     let served = double
         .current_bytes(THE_BUCKET, &the_key_of(&digest))
@@ -216,6 +239,22 @@ async fn a_stamp_that_survives_corruption_does_not_vouch_for_the_bytes() {
         "el settle reparo al ocupante corrupto en vez de creerle al stamp: {} escrituras",
         double.put_writes()
     );
+    // The typed result says exactly that: the first publication went in
+    // under the proven-free destination; the second was refused by the
+    // evaluated precondition and settled as a repair.
+    let settlements = store.the_settlement_snapshot();
+    assert_eq!(
+        settlements.written_under_condition, 1,
+        "la primera publicacion entro con el destino probado libre: {settlements:?}"
+    );
+    assert_eq!(
+        settlements.refused_precondition, 1,
+        "el rechazo es el 412 que el servidor evaluo: {settlements:?}"
+    );
+    assert_eq!(
+        settlements.settled_repaired, 1,
+        "el ocupante corrupto se reparo, jamas se presento como dedupe: {settlements:?}"
+    );
     let served = double
         .current_bytes(THE_BUCKET, &the_key_of(&digest))
         .expect("el contenido quedo en su clave");
@@ -251,6 +290,18 @@ async fn a_lost_acknowledgment_is_settled_by_looking_at_the_destination() {
         double.gets_served() >= 1,
         "el settle del acuse perdido miro al destino: {} lecturas",
         double.gets_served()
+    );
+    // The typed result names the lost acknowledgment as what it was --
+    // not a failure of the content -- and the settle it fed: the
+    // occupant proved to be the content, deduplicated.
+    let settlements = store.the_settlement_snapshot();
+    assert!(
+        settlements.refused_lost_acks >= 1,
+        "el acuse perdido se llama por su nombre: {settlements:?}"
+    );
+    assert_eq!(
+        settlements.settled_deduplicated, 1,
+        "lo que aterrizo se deduplica con prueba, no se reescribe: {settlements:?}"
     );
     let served = double
         .current_bytes(THE_BUCKET, &the_key_of(&digest))
@@ -297,6 +348,14 @@ async fn a_write_that_never_landed_stays_a_retryable_failure() {
         matches!(error, hodei_hub::blob::BlobError::Unavailable(_)),
         "el fallo de red es la tienda no disponible, no un veredicto de contenido: {error:?}"
     );
+    // And the typed result of THAT write is the unsettled one: the
+    // store refused to guess what happened, and nothing was retried
+    // blind on its behalf.
+    let settlements = store.the_settlement_snapshot();
+    assert_eq!(
+        settlements.settled_unsettled, 1,
+        "sin destino que mirar el veredicto es el no settled: {settlements:?}"
+    );
 }
 
 /// The refusal family the reference documents for concurrent
@@ -315,4 +374,93 @@ async fn a_conflict_refusal_settles_like_a_precondition_refusal() {
     assert_eq!(first, second, "la identidad es el contenido");
     let read_back = store.get(&digest).await.expect("el contenido se lee");
     assert_eq!(read_back, content, "lo que sale es lo que entro");
+    // The typed result names WHICH refusal the write met: the conflict
+    // the reference documents, settled as the dedupe it is.
+    let settlements = store.the_settlement_snapshot();
+    assert_eq!(
+        settlements.refused_conflict, 1,
+        "el rechazo es el 409 de los escritores concurrentes: {settlements:?}"
+    );
+    assert_eq!(
+        settlements.settled_deduplicated, 1,
+        "y el ocupante se demuestra contenido: dedupe, no reescritura: {settlements:?}"
+    );
+}
+
+/// An accreditation is its anchor's: a deployment that declares a
+/// version the declaration does not cover runs the conservative path --
+/// the store sends NO condition it cannot prove, so a backend that
+/// would accept and ignore it receives nothing to ignore, and every
+/// write it lands is settled by the bytes at the destination.
+#[tokio::test]
+async fn a_version_the_anchor_does_not_cover_sends_no_condition_and_verifies() {
+    let double = ConditionalDouble::with_conditions(Conditions::Ignored);
+    let client = double.client().await;
+    let store = S3BlobStore::new(
+        client,
+        S3BlobConfig::new(THE_BUCKET)
+            .with_profile(S3BackendProfile::Localstack)
+            .with_backend_version(Some("4.13".to_owned())),
+    )
+    .expect("el almacen abre fuera del ancla");
+    let content = the_content(47, 4096);
+    let digest = ContentDigest::of_bytes(&content);
+
+    let published = store.put(&content).await.expect("la publicacion entra");
+    assert_eq!(published, digest, "la identidad es la del contenido");
+
+    // Nothing unaccredited was sent: the withdrawn accreditation sends
+    // no condition header at all.
+    assert_eq!(
+        double.conditional_requests_seen(),
+        0,
+        "la acreditacion retirada no envia la condicion que no puede probar"
+    );
+    // And the write it landed without proof is settled by the bytes.
+    assert!(
+        double.gets_served() >= 1,
+        "la escritura sin condicion verificada mira los bytes que dejo"
+    );
+    let settlements = store.the_settlement_snapshot();
+    assert_eq!(
+        settlements.written_verified, 1,
+        "el veredicto es el de escrita y verificada: {settlements:?}"
+    );
+    assert_eq!(
+        settlements.written_under_condition, 0,
+        "fuera del ancla no hay destino probado libre: {settlements:?}"
+    );
+}
+
+/// The same deployment, back inside the anchor's coverage, may send the
+/// condition its declaration accredits again: the version gate admits
+/// exactly the anchor's own version and its patches.
+#[tokio::test]
+async fn a_version_the_anchor_covers_sends_the_accredited_condition() {
+    let double = ConditionalDouble::with_conditions(Conditions::Ignored);
+    let client = double.client().await;
+    let store = S3BlobStore::new(
+        client,
+        S3BlobConfig::new(THE_BUCKET)
+            .with_profile(S3BackendProfile::Localstack)
+            .with_backend_version(Some("4.14.1".to_owned())),
+    )
+    .expect("el almacen abre bajo el ancla");
+    let content = the_content(53, 4096);
+    store.put(&content).await.expect("la publicacion entra");
+    assert_eq!(
+        double.conditional_requests_seen(),
+        1,
+        "bajo el ancla la condicion acreditada viaja"
+    );
+    let settlements = store.the_settlement_snapshot();
+    assert_eq!(
+        settlements.written_under_condition, 1,
+        "el veredicto es el de destino probado libre por la condicion: {settlements:?}"
+    );
+    assert_eq!(
+        double.gets_served(),
+        0,
+        "el destino probado libre no se relee detras de la condicion"
+    );
 }
