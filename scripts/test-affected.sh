@@ -770,18 +770,13 @@ run_step() {
     rm -f "${usage}"
 }
 
-# Parse the cargo test log into structured counts. The old predicate only
-# fired with passed == 0, so "1 passed + 1 ignored" was accredited PASS with
-# a guarantee never executed, and so was an empty run ("0 passed; 0 failed;
-# 0 ignored"). Now the executor decides from the counts: only executed
-# guarantees (with every omission declared optional by the toolchain) may
-# be accredited PASS.
-# Output lines: "COUNTS<TAB>passed<TAB>failed<TAB>ignored<TAB>markers" and
-# one "IGNORED<TAB><test name>" per individually named ignored test.
-# With CAPTURE=1 the wrapper adds --show-output so a test that prints a
-# skip marker and returns early leaves the marker IN the log (a default
-# cargo run swallows the stdout of passing tests, which would leave a
-# skipped-but-PASS guarantee with no marker to notice).
+# Parse the cargo test log into counts (passed/failed/ignored/markers) and
+# one "IGNORED<TAB><test name>" per individually named ignored test. The
+# counts only drive the coarse branches of the gate classification
+# (contradiction, empty run); they NEVER decide a PASS: the planner's own
+# parser sees every marker the log holds -- including leading whitespace
+# this awk character class cannot match -- and its verdict accredits or
+# refuses every executed summary.
 detect_test_results() {
     local log="$1"
     awk '
@@ -821,8 +816,12 @@ detect_test_results() {
 # Sets CLASS_STATUS and CLASS_NOTE. The guarantee of a mandatory gate is
 # PASS only when tests executed AND every omission is declared optional by
 # the toolchain (#[ignore] via the binary's --list, or a ```ignore doctest
-# fence whose (file, line) matches the doctest name in the log). Anything
-# else is NOT_RUN: an omission is never a pass.
+# fence whose (file, line) matches the doctest name in the log). The
+# planner's parser is the SINGLE source of truth for omissions: the awk
+# scan above only counts summary lines, and a marker printed with leading
+# whitespace its character class cannot match would otherwise slip past an
+# awk-only decision. So every executed summary goes through
+# check-omissions, and nothing accredits a PASS without its verdict.
 classify_cargo_outcome() {
     local log="$1" gate="$2"
     local parsed line passed failed ignored markers
@@ -834,14 +833,14 @@ classify_cargo_outcome() {
     if [ -n "${line}" ]; then
         IFS=$'\t' read -r passed failed ignored markers <<< "${line}"
     fi
-    if [ "${passed}" -gt 0 ] && [ "${failed}" -gt 0 ]; then
+    if [ "${failed}" -gt 0 ]; then
         # A log claiming failures with exit code 0 is a contradiction:
         # fail closed, never accredited.
         CLASS_STATUS="FAIL"
         CLASS_NOTE="el log declara ${failed} fallos con salida 0; log: ${log}"
         return 0
     fi
-    if [ "${passed}" -eq 0 ] && [ "${failed}" -eq 0 ]; then
+    if [ "${passed}" -eq 0 ]; then
         if [ "${ignored}" -gt 0 ] || [ "${markers}" -gt 0 ]; then
             CLASS_STATUS="NOT_RUN"
             CLASS_NOTE="solo omitidas: ${ignored} ignoradas y ${markers} marcadores sin ningun test ejecutado; log: ${log}"
@@ -851,53 +850,29 @@ classify_cargo_outcome() {
         fi
         return 0
     fi
-    # A test that printed a skip marker (and returned early) but still left
-    # the summary line green is NOT a partial pass: the skipped check ran
-    # nothing. The planner's declaration check rejects these markers (only
-    # #[ignore]/doctest fences are legitimate), so the gate lands NOT_RUN
-    # with the marker itself in the note.
-    if [ "${passed}" -gt 0 ] && [ "${markers}" -gt 0 ]; then
-        local verdict
-        if verdict="$(python3 "${PLANNER}" check-omissions \
-                --plan "${RUN_DIR}/plan.json" \
-                --root "${GIT_ROOT}" \
-                --gate "${gate}" \
-                --log "${log}" \
-                --manifest "${SCHEDULE_DIR}/artifacts.tsv" \
-                --metadata-cache "${RUN_DIR}/metadata.json")"; then
-            local declared_count
-            declared_count="$(printf '%s\n' "${verdict}" | awk -F'\t' '$1 == "DECLARED" {print $2}')"
-            CLASS_STATUS="PASS"
-            CLASS_NOTE="log: ${log}; omitidas declaradas opcionales por el toolchain: ${declared_count:-0} (#[ignore]/valla doctest)"
-        else
-            local undeclared
-            undeclared="$(printf '%s\n' "${verdict}" | awk -F'\t' '$1 == "UNDECLARED" {print $2}' | paste -sd ';' -)"
-            CLASS_STATUS="NOT_RUN"
-            CLASS_NOTE="marcadores de omision no declarados en el plan (nunca son un pase): ${undeclared:-sin detalle}; log: ${log}"
-        fi
-        return 0
+    # The summary is green and tests executed: whether the guarantee may be
+    # accredited is the planner's verdict ALONE. Its parser sees every
+    # marker the log holds (whitespace the awk character class misses
+    # included), and only omissions the toolchain itself declares
+    # (#[ignore] / doctest fences) are optional; anything else lands
+    # NOT_RUN with the omission named in the note.
+    local verdict undeclared declared_count
+    if verdict="$(python3 "${PLANNER}" check-omissions \
+            --plan "${RUN_DIR}/plan.json" \
+            --root "${GIT_ROOT}" \
+            --gate "${gate}" \
+            --log "${log}" \
+            --manifest "${SCHEDULE_DIR}/artifacts.tsv" \
+            --metadata-cache "${RUN_DIR}/metadata.json")"; then
+        declared_count="$(printf '%s\n' "${verdict}" | awk -F'\t' '$1 == "DECLARED" {print $2}')"
+        CLASS_STATUS="PASS"
+        CLASS_NOTE="log: ${log}; omitidas declaradas opcionales por el toolchain: ${declared_count:-0} (#[ignore]/valla doctest)"
+    else
+        undeclared="$(printf '%s\n' "${verdict}" | awk -F'\t' '$1 == "UNDECLARED" {print $2}' | paste -sd ';' -)"
+        CLASS_STATUS="NOT_RUN"
+        CLASS_NOTE="omisiones no declaradas en el plan (nunca son un pase): ${undeclared:-sin detalle}; log: ${log}"
     fi
-    if [ "${ignored}" -gt 0 ] || [ "${markers}" -gt 0 ]; then
-        local verdict undeclared declared_count
-        if verdict="$(python3 "${PLANNER}" check-omissions \
-                --plan "${RUN_DIR}/plan.json" \
-                --root "${GIT_ROOT}" \
-                --gate "${gate}" \
-                --log "${log}" \
-                --manifest "${SCHEDULE_DIR}/artifacts.tsv" \
-                --metadata-cache "${RUN_DIR}/metadata.json")"; then
-            declared_count="$(printf '%s\n' "${verdict}" | awk -F'\t' '$1 == "DECLARED" {print $2}')"
-            CLASS_STATUS="PASS"
-            CLASS_NOTE="log: ${log}; omitidas declaradas opcionales por el toolchain: ${declared_count:-0} (#[ignore]/valla doctest)"
-        else
-            undeclared="$(printf '%s\n' "${verdict}" | awk -F'\t' '$1 == "UNDECLARED" {print $2}' | paste -sd ';' -)"
-            CLASS_STATUS="NOT_RUN"
-            CLASS_NOTE="omisiones no declaradas en el plan (nunca son un pase): ${undeclared:-sin detalle}; log: ${log}"
-        fi
-        return 0
-    fi
-    CLASS_STATUS="PASS"
-    CLASS_NOTE="log: ${log}"
+    return 0
 }
 
 # Precondition of a cargo test gate's environment: a check the guarantee
