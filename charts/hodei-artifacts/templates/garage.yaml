@@ -133,6 +133,13 @@ data:
     {{- end }}
     rpc_bind_addr = "[::]:3901"
     # rpc_public_addr is left unset: Garage advertises the address it sees.
+    {{- if gt (int $g.replicas) 1 }}
+    # HSP-426 (LSR-07): peer discovery through the headless Service. The
+    # Service publishes not-ready addresses on purpose, so the replicas
+    # find each other during the boot and the cluster can actually converge
+    # to the expected member count before the reconciler declares a layout.
+    bootstrap_peers = ["/dns/{{ $name }}.{{ .Release.Namespace }}.svc/tcp/3901"]
+    {{- end }}
 
     [s3_api]
     s3_region = "garage"
@@ -220,7 +227,11 @@ spec:
       {{- end }}
       containers:
         - name: garage
-          image: "{{ $g.image.repository }}:{{ $g.image.tag }}"
+          # HSP-426 (LSR-07): the version/digest pin is shared with
+          # Distribution & Deployment through values.yaml (the same tag the
+          # Compose files declare); a declared digest hardens the pin while
+          # the tag keeps the version readable in the pod spec.
+          image: {{ ternary (printf "%s:%s@%s" $g.image.repository $g.image.tag $g.image.digest) (printf "%s:%s" $g.image.repository $g.image.tag) (ne $g.image.digest "") | quote }}
           imagePullPolicy: {{ $g.image.pullPolicy }}
           securityContext:
             allowPrivilegeEscalation: false

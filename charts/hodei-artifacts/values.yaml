@@ -258,15 +258,24 @@ garage:
   image:
     repository: docker.io/dxflrs/garage
     tag: v2.1.0
+    # HSP-426 (LSR-07): the digest is the shared pin with Distribution &
+    # Deployment (the Compose files declare the same tag this chart
+    # watches, scripts/test-helm-chart.sh guards the divergence). Set to ""
+    # to trust the tag alone; the rendered image falls back to
+    # repository:tag.
+    digest: sha256:4c9b34c113e61358466e83fd6e7d66e6d18657ede14b776eb78a93ee8da7cf6a
     pullPolicy: IfNotPresent
   replicas: 1
   # Replication factor must not exceed the number of replicas.
   replicationFactor: 1
+  # Base zone name. The reconciler derives one zone per member from the pod
+  # ordinal (dc1-0, dc1-1, ...) whenever replicas > 1: one shared zone
+  # cannot offer the redundancy the replication factor announces.
   zone: dc1
   # Layout capacity advertised to the cluster, e.g. 50G.
   capacity: 50G
   # Existing Secret holding rpc-secret and admin-token, plus the S3 key pair
-  # imported by the bootstrap Job (keys are named under s3.* above when
+  # imported by the Garage reconciler (keys are named under s3.* above when
   # s3.existingSecret is the same Secret).
   existingSecret: ""
   rpcSecretKey: rpc-secret
@@ -329,14 +338,29 @@ garage:
   tolerations: []
   affinity: {}
   bootstrap:
+    # HSP-426 (LSR-07): the reconciler runs as an init container of the API
+    # pod (deployment.yaml), NOT as a post-install hook Job: with
+    # `helm install --wait` a post-install hook runs after the API is Ready,
+    # while the API needs the bucket the reconciler creates. There are no
+    # Job-specific values (backoffLimit, ttlSecondsAfterFinished) anymore.
     enabled: true
     # Needs a POSIX shell and curl; the Garage image has neither.
     image:
       repository: docker.io/curlimages/curl
       tag: 8.11.1
+      digest: sha256:c1fe1679c34d9784c1b0d1e5f62ac0a79fca01fb6377cdd33e90473c6f9f9a69
       pullPolicy: IfNotPresent
-    backoffLimit: 6
-    ttlSecondsAfterFinished: 3600
+    # How long the reconciler waits, in seconds, before giving up:
+    # memberWaitSeconds for the EXPECTED members of the StatefulSet to be
+    # all connected (the layout is never declared over a partial cluster),
+    # apiWaitSeconds for the admin API of garage-0 to answer, and
+    # convergeWaitSeconds (soft) for GetClusterHealth to report healthy.
+    memberWaitSeconds: 600
+    apiWaitSeconds: 120
+    convergeWaitSeconds: 60
+    resources:
+      requests: {cpu: 50m, memory: 32Mi}
+      limits: {cpu: 200m, memory: 128Mi}
     # Display name of the imported key.
     keyName: hodei-artifacts
 
