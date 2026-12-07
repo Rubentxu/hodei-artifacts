@@ -81,6 +81,18 @@ check "bootstrap: the reconciler reads the S3 key from a Secret, never inline" "
 check "bootstrap: the init container mounts the reconciler script read-only" "$([ "$(q "$rg" "$init | .volumeMounts[] | select(.name==\"garage-bootstrap-scripts\") | .readOnly")" = true ] && echo ok || echo no)"
 check "bootstrap: the declared Garage topology annotates the API pod template" "$([ -n "$(q "$rg" 'select(.kind=="Deployment") | .spec.template.metadata.annotations."hodei.io/garage-layout-declared"')" ] && echo ok || echo no)"
 check "graph+dgraph: Zero/Alpha StatefulSets with PVC templates" "$([ "$(q "$ext" 'select(.kind=="StatefulSet" and (.metadata.name|test("dgraph"))) | .spec.volumeClaimTemplates[0].metadata.name' | sort | tr "\n" ,)" = alpha-data,zero-data, ] && echo ok || echo no)"
+# --- The ACL guardian only accepts logins from the declared pod ranges ---
+check "dgraph: the alpha declares the pod ranges the ACL guardian accepts logins from" "$(grep -q -- '--security "whitelist=10.244.0.0/16"' <<<"$(q "$ext" 'select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .spec.template.spec.containers[0].args[0]')" && echo ok || echo no)"
+if helm template t "$chart" -f "$chart/values-graph.yaml" --set dgraph.securityWhitelist="" >/dev/null 2>/tmp/dgraph-whitelist-err; then
+  check "dgraph: an empty guardian whitelist fails the render" no
+else
+  check "dgraph: an empty guardian whitelist fails the render" "$(grep -q 'securityWhitelist' /tmp/dgraph-whitelist-err && echo ok || echo no)"
+fi
+if helm template t "$chart" -f "$chart/values-graph.yaml" --set dgraph.securityWhitelist=bogus >/dev/null 2>/tmp/dgraph-whitelist-err; then
+  check "dgraph: a non-CIDR guardian whitelist fails the render" no
+else
+  check "dgraph: a non-CIDR guardian whitelist fails the render" "$(grep -q 'semicolon separated list of IPs or CIDRs' /tmp/dgraph-whitelist-err && echo ok || echo no)"
+fi
 
 check "removed profile standalone fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=standalone)" = no ] && echo ok || echo no)"
 check "removed profile rocksdb-garage fails" "$([ "$(yes helm template t "$chart" "${creds[@]}" --set profile=rocksdb-garage)" = no ] && echo ok || echo no)"

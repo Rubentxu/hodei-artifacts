@@ -30,5 +30,9 @@ s3:
 dgraph:
   enabled: true
   aclSecret: hodei-dgraph-acl
+  # The pod ranges the ACL guardian accepts logins from: adjust to the pod
+  # network of the cluster this chart installs into (10.244.0.0/16 is the
+  # kind default).
+  securityWhitelist: 10.244.0.0/16
 garage:
   enabled: false
