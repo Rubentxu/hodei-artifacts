@@ -4197,6 +4197,117 @@ mod repair_config_tests {
         zero.migration_max_blob_bytes = 0;
         assert!(zero.validate().is_err());
     }
+
+    /// HSP-418: the second destination BY REFERENCE -- a directory or an
+    /// S3-compatible store named in the configuration, never both keys, never
+    /// the origin itself.
+    #[test]
+    fn the_migration_destination_by_reference_is_an_exclusive_validated_choice() {
+        let s3 = |bucket: &str, endpoint: Option<&str>, profile: Option<&str>| S3ContentConfig {
+            bucket: bucket.to_string(),
+            endpoint: endpoint.map(str::to_string),
+            region: None,
+            tls: true,
+            profile: profile.map(str::to_string),
+            part_size: None,
+            max_inflight_parts: None,
+            small_object_threshold: None,
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let cas = tmp.path().join("cas");
+        let second = tmp.path().join("second-store");
+        for dir in [&cas, &second, &cas.join("inner")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let with = |destination: MigrationDestination| ContentConfig {
+            cas_path: cas.to_string_lossy().into_owned(),
+            migration_destination: Some(destination),
+            ..Default::default()
+        };
+        // A directory by reference behaves like the path form: it must exist
+        // and stay clear of the origin.
+        with(MigrationDestination::Filesystem {
+            path: second.to_string_lossy().into_owned(),
+        })
+        .validate()
+        .expect("a separate directory by reference is valid");
+        for overlapping in [cas.clone(), cas.join("inner"), tmp.path().join("missing")] {
+            let error = with(MigrationDestination::Filesystem {
+                path: overlapping.to_string_lossy().into_owned(),
+            })
+            .validate()
+            .expect_err("the reference destination obeys the path rules");
+            assert!(
+                error.to_string().contains("migration_destination"),
+                "{error}"
+            );
+        }
+        // An S3 destination: a bucket is required, and a foreign profile is
+        // refused exactly like the origin's.
+        with(MigrationDestination::S3(s3("second-bucket", None, None)))
+            .validate()
+            .expect("an S3 destination with a bucket is valid");
+        let error = with(MigrationDestination::S3(s3("  ", None, None)))
+            .validate()
+            .expect_err("an S3 destination without a bucket is refused");
+        assert!(error.to_string().contains("bucket"), "{error}");
+        let error = with(MigrationDestination::S3(s3(
+            "second-bucket",
+            None,
+            Some("minio"),
+        )))
+        .validate()
+        .expect_err("a foreign backend family is refused");
+        assert!(error.to_string().contains("profile"), "{error}");
+        // The destination is never the origin store: the same bucket and
+        // endpoint is the store the deployment already serves.
+        let origin_store = ContentConfig {
+            cas_path: cas.to_string_lossy().into_owned(),
+            backend: ContentBackend::S3,
+            s3: Some(s3(
+                "same-bucket",
+                Some("http://garage:3900"),
+                Some("garage"),
+            )),
+            migration_destination: Some(MigrationDestination::S3(s3(
+                "same-bucket",
+                Some("http://garage:3900"),
+                Some("garage"),
+            ))),
+            ..Default::default()
+        };
+        let error = origin_store
+            .validate()
+            .expect_err("migrating a bucket onto itself is not a migration");
+        assert!(error.to_string().contains("DIFFERENT store"), "{error}");
+        // A DIFFERENT bucket on the same endpoint is the case the slice is for.
+        let s3_to_s3 = ContentConfig {
+            backend: ContentBackend::S3,
+            s3: Some(s3("origin-bucket", Some("http://garage:3900"), None)),
+            migration_destination: Some(MigrationDestination::S3(s3(
+                "second-bucket",
+                Some("http://garage:3900"),
+                None,
+            ))),
+            ..Default::default()
+        };
+        s3_to_s3
+            .validate()
+            .expect("S3 to S3 between different buckets is the case that exists for");
+        // One deployment, one destination: the two keys together are an
+        // ambiguity nobody decided.
+        let mut ambiguous = with(MigrationDestination::Filesystem {
+            path: second.to_string_lossy().into_owned(),
+        });
+        ambiguous.migration_destination_path = Some(second.to_string_lossy().into_owned());
+        let error = ambiguous
+            .validate()
+            .expect_err("both destination keys together are refused");
+        assert!(
+            error.to_string().contains("ONE migration destination"),
+            "{error}"
+        );
+    }
 }
 
 #[cfg(test)]

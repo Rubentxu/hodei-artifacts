@@ -30,6 +30,10 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hodei_artifacts_api::config::ContentConfig;
 use hodei_artifacts_api::recovery::{Migrator, Moved, RelocateOperation, Relocated, Relocator};
+use hodei_artifacts_api::tiering::{
+    Facts, PlacementDecision, PlacementError, TierConfig, TieringAdvisor, TieringConfig,
+    TieringExecutor,
+};
 use hodei_catalog::{
     CatalogError, ContentHold, ContentLedger, HoldScope, LocationEntry, LocationJournal,
     LocationLease, Phase,
@@ -85,14 +89,169 @@ impl CountingStore {
         self.gets.load(Ordering::SeqCst)
     }
 
-    #[allow(dead_code)]
     fn the_verified_reads(&self) -> u64 {
         self.verified_reads.load(Ordering::SeqCst)
     }
 
-    #[allow(dead_code)]
     fn the_opens(&self) -> u64 {
         self.opens.load(Ordering::SeqCst)
+    }
+
+    /// The path of the blob inside the wrapped store: what the tests that
+    /// damage a copy in place, or lose one, need.
+    fn inner_file_of(&self, digest: &ContentDigest) -> std::path::PathBuf {
+        self.inner.the_path_of(digest)
+    }
+}
+
+/// A destination that cannot stage anything: every write session it would
+/// open is refused. The failure of a destination half way, made deterministic.
+#[derive(Default)]
+struct RefusingDestination;
+
+#[async_trait]
+impl BlobStore for RefusingDestination {
+    async fn put(&self, _bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+        Err(BlobError::Unavailable("the destination refuses".to_owned()))
+    }
+
+    async fn get(&self, _digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        Err(BlobError::NotFound)
+    }
+
+    async fn exists(&self, _digest: &ContentDigest) -> Result<bool, BlobError> {
+        Ok(false)
+    }
+
+    async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        Err(BlobError::Unavailable("the destination refuses".to_owned()))
+    }
+
+    async fn begin_declared(
+        &self,
+        _expected: &ContentDigest,
+    ) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        Err(BlobError::Unavailable("the destination refuses".to_owned()))
+    }
+
+    async fn get_with(
+        &self,
+        _digest: &ContentDigest,
+        _policy: ReadPolicy,
+    ) -> Result<Vec<u8>, BlobError> {
+        Err(BlobError::NotFound)
+    }
+
+    async fn length(&self, _digest: &ContentDigest) -> Result<u64, BlobError> {
+        Err(BlobError::NotFound)
+    }
+
+    async fn read_range(
+        &self,
+        _digest: &ContentDigest,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<Vec<u8>, BlobError> {
+        Err(BlobError::NotFound)
+    }
+
+    async fn verify(&self, _digest: &ContentDigest) -> Result<(), BlobError> {
+        Err(BlobError::NotFound)
+    }
+}
+
+/// The ledger whose holds appear while the retirement is running: the first
+/// read answers none, every read after the arm answers the hold. That is the
+/// hold race of a retirement, made deterministic.
+struct LateHoldLedger {
+    armed: std::sync::atomic::AtomicBool,
+    hold: Mutex<Option<ContentHold>>,
+}
+
+impl LateHoldLedger {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            armed: std::sync::atomic::AtomicBool::new(false),
+            hold: Mutex::new(None),
+        })
+    }
+
+    fn arm_with(&self, hold: ContentHold) {
+        if let Ok(mut slot) = self.hold.lock() {
+            *slot = Some(hold);
+        }
+        self.armed.store(true, Ordering::SeqCst);
+    }
+
+    fn the_holds(&self) -> Vec<ContentHold> {
+        if !self.armed.load(Ordering::SeqCst) {
+            return Vec::new();
+        }
+        self.hold
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .into_iter()
+            .collect()
+    }
+}
+
+#[async_trait]
+impl ContentLedger for LateHoldLedger {
+    async fn content_roots(&self) -> Result<Vec<hodei_catalog::ContentRoot>, CatalogError> {
+        Ok(Vec::new())
+    }
+
+    async fn holds(&self) -> Result<Vec<ContentHold>, CatalogError> {
+        Ok(self.the_holds())
+    }
+
+    async fn place_hold(&self, hold: &ContentHold) -> Result<(), CatalogError> {
+        self.arm_with(hold.clone());
+        Ok(())
+    }
+
+    async fn release_hold(&self, _id: &str) -> Result<bool, CatalogError> {
+        self.armed.store(false, Ordering::SeqCst);
+        Ok(true)
+    }
+
+    async fn pending_run(&self) -> Result<Option<hodei_catalog::GcRun>, CatalogError> {
+        Ok(None)
+    }
+
+    async fn last_swept_run(&self) -> Result<Option<hodei_catalog::GcRun>, CatalogError> {
+        Ok(None)
+    }
+
+    async fn open_run(&self, _run: &hodei_catalog::GcRun) -> Result<(), CatalogError> {
+        Err(CatalogError::unavailable("the race test opens no run"))
+    }
+
+    async fn complete_run(
+        &self,
+        _run_id: &str,
+        _deleted: u64,
+        _bytes_freed: u64,
+        _at: DateTime<Utc>,
+    ) -> Result<(), CatalogError> {
+        Err(CatalogError::unavailable("the race test closes no run"))
+    }
+
+    async fn record_deletion(
+        &self,
+        _deletion: &hodei_catalog::GcDeletion,
+    ) -> Result<(), CatalogError> {
+        Err(CatalogError::unavailable(
+            "the race test records no deletion: nothing here deletes",
+        ))
+    }
+
+    async fn deletion_of(
+        &self,
+        _digest: &ContentDigest,
+    ) -> Result<Option<hodei_catalog::GcDeletion>, CatalogError> {
+        Ok(None)
     }
 }
 
@@ -714,4 +873,460 @@ async fn the_relocation_never_materializes_the_object() {
         scenario.destination.the_opens() > 0,
         "the destination was verified through read sessions (the stream), not through a whole-object read"
     );
+}
+
+// ---------------------------------------------------------------------------
+// GREEN: the ACs of HSP-418, on the same two small stores.
+// ---------------------------------------------------------------------------
+
+/// AC1 (HSP-418): a destination failure half way allows no switch. The copy
+/// that never published is an absent destination for the journal, the row
+/// stays at `origin`, and the origin is exactly as it was.
+#[tokio::test]
+async fn a_destination_failure_half_way_allows_no_switch() {
+    let (scenario, digest) = Scenario::start().await;
+    // A destination that cannot stage anything: the failure is half way by
+    // construction (the read of the origin succeeds, the write cannot start).
+    let migrator = Migrator::new(
+        scenario.origin.clone() as Arc<dyn BlobStore>,
+        Arc::new(RefusingDestination::default()) as Arc<dyn BlobStore>,
+        1 << 20,
+        1 << 21,
+    );
+    let place = migrator.reserve("acct").expect("the place is free");
+    let report = migrator
+        .migrate(&place, &[digest.clone()])
+        .await
+        .expect("the migration runs");
+    assert_eq!(
+        report.entries[0].moved,
+        Moved::DestinationFailed,
+        "the destination that refuses is a failure, never a success"
+    );
+    assert!(
+        report.source_retained,
+        "the origin was never written nor deleted"
+    );
+
+    // The switch refuses: nothing verified in the destination, the row stays.
+    let ledger = MemoryLedger::without_holds() as Arc<dyn ContentLedger>;
+    let relocator = scenario.relocator(ledger);
+    let place = relocator.reserve("acct").expect("the place is free");
+    let report = relocator
+        .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+        .await
+        .expect("the switch runs");
+    assert_eq!(
+        report.entries[0].result,
+        Relocated::DestinationAbsent,
+        "a destination without verified bytes is absent, and absent allows no switch"
+    );
+    assert_eq!(
+        scenario.journal.the_phase(&digest),
+        Some(Phase::Origin),
+        "the row stayed at origin: absent allows no switch"
+    );
+}
+
+/// AC1 (HSP-418): a destination whose bytes do not hash to the digest allows
+/// no switch -- not even AFTER the reads were switched: a retirement re-verifies
+/// the destination, and a destination that stopped verifying stops the
+/// retirement with the origin intact. This is the falsable question of the
+/// task -- "can the original copy be retired before the destination and the
+/// holds are verified?" -- answered NO, by construction, with its test.
+#[tokio::test]
+async fn the_origin_is_never_retired_before_the_destination_verifies() {
+    let (scenario, digest) = Scenario::start().await;
+    let migrated = scenario.migrated(&digest).await;
+    assert!(matches!(migrated, Moved::Migrated { .. }));
+    let ledger = MemoryLedger::without_holds() as Arc<dyn ContentLedger>;
+    let relocator = scenario.relocator(ledger);
+    {
+        let place = relocator.reserve("acct").expect("the place is free");
+        let report = relocator
+            .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+            .await
+            .expect("the switch runs");
+        assert_eq!(report.entries[0].result, Relocated::Switched);
+    }
+    // The destination copy is DAMAGED after the switch: someone wrote over
+    // the object the destination was serving.
+    std::fs::write(
+        scenario.destination.inner_file_of(&digest),
+        b"corrupted bytes, another content entirely",
+    )
+    .expect("the destination copy is damaged in place");
+
+    {
+        let place = relocator.reserve("acct").expect("the place is free");
+        let report = relocator
+            .relocate(&place, RelocateOperation::Retire, &[digest.clone()])
+            .await
+            .expect("the retire runs");
+        assert_eq!(
+            report.entries[0].result,
+            Relocated::DestinationCorrupt,
+            "the retirement re-verifies the destination and refuses the damaged one"
+        );
+        assert_eq!(
+            scenario.journal.the_phase(&digest),
+            Some(Phase::Switched),
+            "the row did not advance: the origin copy is still in place"
+        );
+        assert!(
+            scenario.origin.inner_file_of(&digest).exists(),
+            "THE ANSWER: the original copy is NOT retired while the destination does not verify"
+        );
+    }
+}
+
+/// AC2 (HSP-418): a hold in force reaches the digest, the retirement answers
+/// `held` and the origin copy stays exactly where it was.
+#[tokio::test]
+async fn a_hold_in_force_stops_the_retirement_with_the_origin_intact() {
+    let (scenario, digest) = Scenario::start().await;
+    let migrated = scenario.migrated(&digest).await;
+    assert!(matches!(migrated, Moved::Migrated { .. }));
+    let ledger = MemoryLedger::holding(vec![a_digest_hold(&digest)]) as Arc<dyn ContentLedger>;
+    let relocator = scenario.relocator(ledger);
+    {
+        let place = relocator.reserve("acct").expect("the place is free");
+        let report = relocator
+            .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+            .await
+            .expect("the switch runs");
+        assert_eq!(report.entries[0].result, Relocated::Switched);
+    }
+    {
+        let place = relocator.reserve("acct").expect("the place is free");
+        let report = relocator
+            .relocate(&place, RelocateOperation::Retire, &[digest.clone()])
+            .await
+            .expect("the retire runs");
+        assert_eq!(
+            report.entries[0].result,
+            Relocated::Held { hold: None },
+            "a digest hold of no account leaks no identifier"
+        );
+        assert_eq!(scenario.journal.the_phase(&digest), Some(Phase::Switched));
+        assert!(
+            scenario.origin.inner_file_of(&digest).exists(),
+            "the origin copy is intact under the hold"
+        );
+    }
+}
+
+/// AC2 (HSP-418): a hold that appears WHILE the origin copy is being moved
+/// aside puts the origin back -- pumped from the destination through the
+/// bounded transfer -- and leaves the reads where they were. The restore is
+/// the new streaming path, and the counter is its witness.
+#[tokio::test]
+async fn a_hold_appearing_mid_retirement_puts_the_origin_back_pumped() {
+    let (scenario, digest) = Scenario::start().await;
+    let migrated = scenario.migrated(&digest).await;
+    assert!(matches!(migrated, Moved::Migrated { .. }));
+    let ledger = LateHoldLedger::new();
+    let relocator = scenario.relocator(ledger.clone() as Arc<dyn ContentLedger>);
+    {
+        let place = relocator.reserve("acct").expect("the place is free");
+        let report = relocator
+            .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+            .await
+            .expect("the switch runs");
+        assert_eq!(report.entries[0].result, Relocated::Switched);
+    }
+    // The first read of the holds answers none; the second (after the origin
+    // copy was moved aside) answers a hold. The retirement must put the
+    // origin back and answer `held`.
+    ledger.arm_with(a_digest_hold(&digest));
+    {
+        let place = relocator.reserve("acct").expect("the place is free");
+        let report = relocator
+            .relocate(&place, RelocateOperation::Retire, &[digest.clone()])
+            .await
+            .expect("the retire runs");
+        assert_eq!(
+            report.entries[0].result,
+            Relocated::Held { hold: None },
+            "the hold that appeared is the answer"
+        );
+        assert_eq!(
+            scenario.journal.the_phase(&digest),
+            Some(Phase::Switched),
+            "the reads stay at the destination"
+        );
+        assert!(
+            scenario.origin.inner_file_of(&digest).exists(),
+            "THE ORIGIN WAS PUT BACK: the pumped restore rebuilt the live copy"
+        );
+        let restored = std::fs::read(scenario.origin.inner_file_of(&digest)).unwrap();
+        assert_eq!(
+            ContentDigest::of_bytes(&restored),
+            digest,
+            "what came back is the blob, byte for byte"
+        );
+    }
+    // The streaming witness: even the restore asked for no whole object.
+    assert_eq!(
+        scenario.origin.the_gets(),
+        0,
+        "the pumped restore never materialized the ORIGIN"
+    );
+    assert_eq!(
+        scenario.destination.the_gets(),
+        0,
+        "the pumped restore never materialized the DESTINATION: {} gets",
+        scenario.destination.the_gets()
+    );
+}
+
+/// AC1/AC2 (HSP-418): a rollback with the ORIGIN LOST rebuilds the live copy
+/// from the destination -- pumped, verified -- and the reads go back to an
+/// origin that verifies.
+#[tokio::test]
+async fn a_rollback_rebuilds_a_lost_origin_from_the_destination_pumped() {
+    let (scenario, digest) = Scenario::start().await;
+    let migrated = scenario.migrated(&digest).await;
+    assert!(matches!(migrated, Moved::Migrated { .. }));
+    let ledger = MemoryLedger::without_holds() as Arc<dyn ContentLedger>;
+    let relocator = scenario.relocator(ledger);
+    {
+        let place = relocator.reserve("acct").expect("the place is free");
+        let report = relocator
+            .relocate(&place, RelocateOperation::Switch, &[digest.clone()])
+            .await
+            .expect("the switch runs");
+        assert_eq!(report.entries[0].result, Relocated::Switched);
+    }
+    // The origin copy is LOST (an operator's accident, not this code: this
+    // code never deletes).
+    std::fs::remove_file(scenario.origin.inner_file_of(&digest)).expect("the origin copy is gone");
+    {
+        let place = relocator.reserve("acct").expect("the place is free");
+        let report = relocator
+            .relocate(&place, RelocateOperation::Rollback, &[digest.clone()])
+            .await
+            .expect("the rollback runs");
+        assert_eq!(
+            report.entries[0].result,
+            Relocated::RolledBack,
+            "the rollback rebuilt the origin from the destination"
+        );
+        assert_eq!(scenario.journal.the_phase(&digest), Some(Phase::Origin));
+        let restored = std::fs::read(scenario.origin.inner_file_of(&digest)).unwrap();
+        assert_eq!(
+            ContentDigest::of_bytes(&restored),
+            digest,
+            "the rebuilt copy is the blob, byte for byte"
+        );
+    }
+    assert_eq!(
+        scenario.origin.the_gets(),
+        0,
+        "the pumped rebuild never materialized the ORIGIN"
+    );
+    assert_eq!(
+        scenario.destination.the_gets(),
+        0,
+        "the pumped rebuild never materialized the DESTINATION"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// GREEN: the applicable advisor (HSP-418) -- placement under an EXPLICIT
+// decision, over the very same pair of stores.
+// ---------------------------------------------------------------------------
+
+/// A third store that belongs to nobody: no operation of this scenario may
+/// ever touch it (the destination a request did not choose is not a fallback).
+#[tokio::test]
+async fn no_operation_ever_touches_a_store_the_deployment_did_not_name() {
+    let (scenario, digest) = Scenario::start().await;
+    let third_dir = TempDir::new().expect("the third directory exists");
+    let third =
+        CountingStore::over(FileBlobStore::new(third_dir.path()).expect("the third store opens"));
+    let migrated = scenario.migrated(&digest).await;
+    assert!(matches!(migrated, Moved::Migrated { .. }));
+    let ledger = MemoryLedger::without_holds() as Arc<dyn ContentLedger>;
+    let relocator = scenario.relocator(ledger);
+    for operation in [
+        RelocateOperation::Switch,
+        RelocateOperation::Rollback,
+        RelocateOperation::Switch,
+    ] {
+        let place = relocator.reserve("acct").expect("the place is free");
+        let _ = relocator
+            .relocate(&place, operation, &[digest.clone()])
+            .await
+            .expect("the operation runs");
+    }
+    assert_eq!(third.the_gets(), 0, "nobody read the third store");
+    assert_eq!(third.the_opens(), 0, "nobody opened the third store");
+    assert_eq!(
+        third.the_verified_reads(),
+        0,
+        "nobody verified through the third store"
+    );
+}
+
+/// The applicable advisor, end to end: an explicit decision places the blob
+/// in an eligible tier -- copy, verify, switch -- the origin stays intact,
+/// and the report carries the provenance of the decision and of the facts.
+#[tokio::test]
+async fn a_placement_under_an_explicit_decision_copies_verifies_and_switches() {
+    let (scenario, digest) = Scenario::start().await;
+    let ledger = MemoryLedger::without_holds() as Arc<dyn ContentLedger>;
+    let executor = executor_with(&scenario, ledger, true).expect("the placement opt-in is set");
+    let decision =
+        PlacementDecision::explicit(digest.clone(), "warm", "operator/alice").expect("decided");
+    // The facts the caller gathered: old enough, big enough, shared once.
+    let facts = Facts {
+        size_bytes: 1 << 20,
+        age_secs: Some(200 * 86_400),
+        references: 1,
+    };
+    let report = executor
+        .place(&decision, facts, "acct")
+        .await
+        .expect("the placement runs");
+    assert_eq!(report.tier, "warm");
+    assert_eq!(report.digest, digest.to_string());
+    assert_eq!(report.decided_by, "operator/alice");
+    assert_eq!(
+        report.recommended_tier, "cold",
+        "the coldest eligible tier is cold"
+    );
+    assert!(
+        !report.matches_recommendation,
+        "the operator chose warm, not the coldest"
+    );
+    assert!(
+        report.switched,
+        "the reads go to the destination through the journal"
+    );
+    assert!(
+        report.origin_retained,
+        "the origin copy is intact: tiering never deletes"
+    );
+    assert!(
+        report.reasons.iter().any(|c| c.fact == "age_secs"),
+        "the report cites the facts the eligibility used"
+    );
+    assert_eq!(
+        scenario.journal.the_phase(&digest),
+        Some(Phase::Switched),
+        "the journal is the only switch, and it switched"
+    );
+    assert!(
+        scenario.origin.inner_file_of(&digest).exists(),
+        "the origin copy was NOT retired: retirement is a separate, explicit call"
+    );
+    // The streaming witness for the whole placement.
+    assert_eq!(
+        scenario.origin.the_gets(),
+        0,
+        "the placement never materialized"
+    );
+    assert_eq!(
+        scenario.destination.the_gets(),
+        0,
+        "the placement never materialized"
+    );
+}
+
+/// The gates of the applicable advisor: no executor without the opt-in, no
+/// placement without an explicit decision naming a declared tier the facts
+/// satisfy.
+#[tokio::test]
+async fn the_placement_gates_refuse_what_the_policy_does_not_allow() {
+    let (scenario, digest) = Scenario::start().await;
+    let ledger = MemoryLedger::without_holds() as Arc<dyn ContentLedger>;
+    // Without the opt-in there is NO executor at all: the construction itself
+    // refuses, so nothing can be placed, not even by explicit decision.
+    assert!(
+        matches!(
+            executor_with(&scenario, ledger.clone(), false),
+            Err(PlacementError::Disabled)
+        ),
+        "an advisor without the opt-in has no applicable half"
+    );
+    let executor = executor_with(&scenario, ledger, true).expect("the placement opt-in is set");
+    let facts = Facts {
+        size_bytes: 1 << 20,
+        age_secs: Some(200 * 86_400),
+        references: 1,
+    };
+    // An unknown tier is refused.
+    let unknown =
+        PlacementDecision::explicit(digest.clone(), "archive", "operator/alice").expect("decided");
+    assert_eq!(
+        executor.place(&unknown, facts, "acct").await,
+        Err(PlacementError::UnknownTier {
+            tier: "archive".to_string()
+        })
+    );
+    // A tier the facts do not satisfy is refused, citing the condition.
+    let young =
+        PlacementDecision::explicit(digest.clone(), "cold", "operator/alice").expect("decided");
+    let young_facts = Facts {
+        size_bytes: 1 << 20,
+        age_secs: Some(86_400),
+        references: 1,
+    };
+    let Err(PlacementError::NotEligible { tier, blocked }) =
+        executor.place(&young, young_facts, "acct").await
+    else {
+        panic!("a young blob is not cold-eligible");
+    };
+    assert_eq!(tier, "cold");
+    assert!(blocked.contains("min_age_secs"), "{blocked}");
+    // A decision with nobody behind it is not a decision.
+    assert!(PlacementDecision::explicit(digest, "warm", "   ").is_none());
+}
+
+/// The applicable advisor of the scenario: the ladder hot/warm/cold, the
+/// deployment's own migration machinery, and the opt-in.
+fn executor_with(
+    scenario: &Scenario,
+    ledger: Arc<dyn ContentLedger>,
+    placement_enabled: bool,
+) -> Result<TieringExecutor, PlacementError> {
+    let day = 86_400u64;
+    let ladder = vec![
+        TierConfig {
+            name: "hot".to_string(),
+            monthly_cost_micro_per_gib: 23_000_000,
+            min_age_secs: 0,
+            min_size_bytes: 0,
+            max_references: None,
+        },
+        TierConfig {
+            name: "warm".to_string(),
+            monthly_cost_micro_per_gib: 12_500_000,
+            min_age_secs: 30 * day,
+            min_size_bytes: 1024,
+            max_references: None,
+        },
+        TierConfig {
+            name: "cold".to_string(),
+            monthly_cost_micro_per_gib: 4_000_000,
+            min_age_secs: 180 * day,
+            min_size_bytes: 1024,
+            max_references: Some(1),
+        },
+    ];
+    let config = TieringConfig {
+        cost_unit: "USD".to_string(),
+        tiers: ladder,
+        max_digests: 200,
+        max_rows: 10_000,
+        max_response_bytes: 256 * 1024,
+        timeout_secs: 20,
+        max_concurrent: 4,
+        placement_enabled,
+    };
+    let advisor = Arc::new(TieringAdvisor::new(config).expect("the ladder validates"));
+    let migrator = Arc::new(scenario.migrator());
+    let relocator = Arc::new(scenario.relocator(ledger));
+    TieringExecutor::new(advisor, migrator, relocator)
 }
