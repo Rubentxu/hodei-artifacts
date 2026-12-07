@@ -226,6 +226,13 @@ pipeline {
                                     // pequeno es un numero y las corrupciones se rechazan antes
                                     // de emitir bytes.
                                     "--test hsp417_range_integrity_manifest",
+                                    // HSP-416: la cache caliente local de contenido
+                                    // verificado por digest (LST-13), opt-in, en proceso
+                                    // sobre el doble contable de la fuente; el oraculo es
+                                    // un numero (dos lecturas, un GET), la revocacion no
+                                    // queda anulada por un hit y la perdida de la cache
+                                    // es frio, nunca error. Sin contenedores.
+                                    "--test hsp416_hot_cache",
                                     // HSP-415: el diagnostico del coste real del data plane
                                     // (LST-12): los contadores existentes agregados en un
                                     // snapshot legible, con vocabulario de etiquetas acotado

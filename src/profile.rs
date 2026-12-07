@@ -229,6 +229,36 @@ pub async fn assemble_graph_profile(
         .as_ref()
         .map_or_else(|| content.clone(), |(_, _, served)| served.clone());
 
+    // 2c. The local hot cache of verified content (HSP-416, LST-13):
+    //     OPT-IN, off by default. When it is on, the SERVING store
+    //     becomes a cache decorator of the authority above — behind the
+    //     verified reader, which stays exactly as it is, and behind the
+    //     authorization/trust verdicts of the request, which are taken
+    //     per request before any store is touched. The GC and the scrub
+    //     keep the RAW store: they audit and reclaim the durable CAS,
+    //     and the collector never sees the cache.
+    let served: Arc<dyn hodei_hub::BlobStore> = if config.content.hot_cache.enabled {
+        let shape = config
+            .content
+            .hot_cache
+            .the_shape_of(&config.content.cas_path);
+        let cache = hodei_hub::hot_cache::HotBlobCache::open(Arc::clone(&served), shape).map_err(
+            |error| {
+                BootstrapError::Initialization(format!(
+                    "the hot cache of verified content cannot be opened: {error}"
+                ))
+            },
+        )?;
+        tracing::info!(
+            entries = cache.the_entries().0,
+            reserved_bytes = cache.the_entries().1,
+            "the hot cache of verified content is ON (opt-in): the serving reads pay the authority only on a miss"
+        );
+        Arc::new(cache)
+    } else {
+        served
+    };
+
     // 3. The catalog over the graph. The authorizer is the pass-through one:
     //    real policy decisions happen at the application boundary with Cedar
     //    (`crate::resolution::authorize_repository` for reads and
@@ -245,7 +275,10 @@ pub async fn assemble_graph_profile(
                 "the catalog cannot open on the graph at {endpoint}: {error}"
             ))
         })?
-        .with_probe(Arc::new(BlobStoreProbe::new(served.clone())))
+        // The durability probe audits the RAW store: answering from the hot
+        // cache (inside its revalidation lease) would declare a blob
+        // "present" that the durable store no longer holds.
+        .with_probe(Arc::new(BlobStoreProbe::new(content.clone())))
         // The search serves the trusted channel and the trust state of every
         // result from the same ledger the download path reads.
         .with_trust_ledger(trust_ledger.clone()),

@@ -250,6 +250,214 @@ pub struct ContentConfig {
     /// Default: 1073741824 (1 GiB).
     #[serde(default = "the_default_migration_max_request_bytes")]
     pub migration_max_request_bytes: u64,
+    // HSP-416 (LST-13): the local hot cache of verified content. It is
+    // its own section, appended at the end of the content table: the
+    // fields above belong to other lanes and are not reordered.
+    /// The local hot cache of verified content (HSP-416, LST-13): an
+    /// OPT-IN ephemeral copy of the content the serving path has
+    /// already verified, kept on a fast local disk under a byte quota,
+    /// so the second read of one digest does not reach the content
+    /// authority.
+    ///
+    /// It is OFF by default, and turning it on never moves an
+    /// authority: the cache is not a second source of truth — losing
+    /// it is turning cold, never losing content — and it sits BEHIND
+    /// the verified reader and the authorization/trust verdicts of the
+    /// request, which are resolved per request with or without it.
+    ///
+    /// Default: off.
+    #[serde(default)]
+    pub hot_cache: ContentHotCacheConfig,
+}
+
+/// The local hot cache of verified content (HSP-416, LST-13).
+///
+/// No credential field, no network: it is a directory this deployment
+/// owns. It is NOT part of the durable CAS — the garbage collector and
+/// the scrub keep reading the content authority directly — and the
+/// deployment should point it at a disk whose loss is acceptable (an
+/// NVMe mount, a Kubernetes `emptyDir`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContentHotCacheConfig {
+    /// Whether the hot cache is mounted. Off by default: without this
+    /// flag the serving path reads the content authority exactly as
+    /// before, and nothing on any disk is written for the cache.
+    ///
+    /// Default: false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The directory of the cache. When it is absent the cache lives
+    /// under the CAS directory, at `<cas_path>/hot-cache` — the same
+    /// convention as the store's own auxiliary directories, invisible
+    /// to the collector's census. A path that contains the CAS (or is
+    /// contained by it) is refused at boot: an eviction that could
+    /// reach the durable blobs would be a cache deleting content.
+    ///
+    /// Default: absent (`<cas_path>/hot-cache`).
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The byte quota of the reserve: the cache never holds more than
+    /// this. Must be greater than zero when the cache is enabled.
+    ///
+    /// Default: 4294967296 (4 GiB).
+    #[serde(default = "the_default_hot_cache_max_bytes")]
+    pub max_bytes: u64,
+    /// The entry bound of the cache. It bounds the index memory and
+    /// the inodes of the cache directory. Must be greater than zero
+    /// when the cache is enabled.
+    ///
+    /// Default: 65536.
+    #[serde(default = "the_default_hot_cache_max_entries")]
+    pub max_entries: usize,
+    /// The revalidation lease, in seconds: how long a cache hit may be
+    /// served without asking the content authority whether the content
+    /// is still there. The lease is the declared bound of how long a
+    /// deletion at the source can stay invisible to a hot digest — the
+    /// same shape as `trust.revocation_verify_secs`. `0` is the strict
+    /// profile: every hit revalidates (one metadata ask per hit), and
+    /// no hit can outlive a deletion.
+    ///
+    /// Default: 5.
+    #[serde(default = "the_default_hot_cache_entry_lease_secs")]
+    pub entry_lease_secs: u64,
+}
+
+impl ContentHotCacheConfig {
+    /// The shape the cache is built with: the directory resolved
+    /// (under the CAS when it is not named), the lease as a duration.
+    pub fn the_shape_of(&self, cas_path: &str) -> hodei_hub::hot_cache::HotCacheConfig {
+        let root = self
+            .path
+            .as_deref()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(cas_path).join("hot-cache"));
+        hodei_hub::hot_cache::HotCacheConfig {
+            root,
+            max_bytes: self.max_bytes,
+            max_entries: self.max_entries,
+            entry_lease: std::time::Duration::from_secs(self.entry_lease_secs),
+        }
+    }
+}
+
+impl Default for ContentHotCacheConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            path: None,
+            max_bytes: the_default_hot_cache_max_bytes(),
+            max_entries: the_default_hot_cache_max_entries(),
+            entry_lease_secs: the_default_hot_cache_entry_lease_secs(),
+        }
+    }
+}
+
+fn the_default_hot_cache_max_bytes() -> u64 {
+    4 * 1024 * 1024 * 1024
+}
+
+fn the_default_hot_cache_max_entries() -> usize {
+    65_536
+}
+
+fn the_default_hot_cache_entry_lease_secs() -> u64 {
+    5
+}
+
+#[cfg(test)]
+mod hot_cache_config_tests {
+    use super::*;
+
+    /// The shipped shape: the cache is OFF, and an off cache imposes
+    /// nothing. This is the opt-in guarantee of LST-13 — a deployment
+    /// that never heard of the cache boots exactly as before.
+    #[test]
+    fn the_hot_cache_is_off_by_default_and_imposes_nothing() {
+        let content = ContentConfig::default();
+        assert!(!content.hot_cache.enabled);
+        assert!(content.hot_cache.path.is_none());
+        assert!(content.validate().is_ok());
+        let config = AppConfig::default();
+        assert!(!config.content.hot_cache.enabled);
+        assert!(config.content.validate().is_ok());
+    }
+
+    /// An enabled cache without a quota (bytes or entries) stops the
+    /// boot with the corrective action named: the reserve must be
+    /// bounded, that is the whole point of the cache.
+    #[test]
+    fn an_enabled_cache_without_a_quota_stops_the_boot() {
+        let mut content = ContentConfig::default();
+        content.hot_cache.enabled = true;
+        content.hot_cache.max_bytes = 0;
+        let error = content.validate().expect_err("no quota, no cache");
+        assert!(error.to_string().contains("hot_cache.max_bytes"), "{error}");
+
+        let mut content = ContentConfig::default();
+        content.hot_cache.enabled = true;
+        content.hot_cache.max_entries = 0;
+        let error = content.validate().expect_err("no entry bound, no cache");
+        assert!(
+            error.to_string().contains("hot_cache.max_entries"),
+            "{error}"
+        );
+    }
+
+    /// A cache directory that is the CAS, lives inside it, or contains
+    /// it is refused: an eviction that could reach the durable blobs
+    /// would be a cache deleting content. The derived default location
+    /// (under the CAS, when no path is named) is the only permitted
+    /// overlap, and it is safe by construction.
+    #[test]
+    fn a_cache_directory_inside_the_cas_is_refused() {
+        let directory = tempfile::tempdir().expect("a directory");
+        let mut content = ContentConfig {
+            cas_path: directory.path().join("cas").display().to_string(),
+            ..ContentConfig::default()
+        };
+        content.hot_cache.enabled = true;
+        content.hot_cache.path = Some(directory.path().join("elsewhere").display().to_string());
+        assert!(content.validate().is_ok(), "a separate directory is fine");
+
+        // The cache inside the CAS: refused.
+        content.hot_cache.path = Some(directory.path().join("cas/hot-cache").display().to_string());
+        let error = content.validate().expect_err("inside the CAS");
+        assert!(error.to_string().contains("hot_cache.path"), "{error}");
+
+        // The CAS inside the cache: refused all the same — an eviction
+        // that could reach the durable blobs would be a cache
+        // destroying content.
+        content.hot_cache.path = Some(directory.path().display().to_string());
+        let error = content.validate().expect_err("the CAS inside the cache");
+        assert!(error.to_string().contains("hot_cache.path"), "{error}");
+
+        // The degenerate case: the same directory for both.
+        content.hot_cache.path = Some(content.cas_path.clone());
+        let error = content.validate().expect_err("the same directory");
+        assert!(error.to_string().contains("hot_cache.path"), "{error}");
+    }
+
+    /// The derived location and the shape: with no path named, the
+    /// cache lives at `<cas_path>/hot-cache`, and the shape the store
+    /// is built with carries the quota, the entry bound and the lease.
+    #[test]
+    fn the_derived_location_lives_under_the_cas_and_carries_the_shape() {
+        let mut content = ContentConfig::default();
+        content.hot_cache.enabled = true;
+        assert!(content.validate().is_ok());
+        let shape = content.hot_cache.the_shape_of(&content.cas_path);
+        assert_eq!(
+            shape.root,
+            std::path::PathBuf::from(&content.cas_path).join("hot-cache")
+        );
+        assert_eq!(shape.max_bytes, 4 * 1024 * 1024 * 1024);
+        assert_eq!(shape.max_entries, 65_536);
+        assert_eq!(shape.entry_lease, std::time::Duration::from_secs(5));
+
+        content.hot_cache.entry_lease_secs = 0;
+        let shape = content.hot_cache.the_shape_of(&content.cas_path);
+        assert_eq!(shape.entry_lease, std::time::Duration::ZERO);
+    }
 }
 
 /// Which store of content the deployment uses.
@@ -435,6 +643,48 @@ impl ContentConfig {
                 }
             }
         }
+        // The hot cache (HSP-416): an opt-in reserve with its own
+        // bounds. A cache that is off imposes nothing; a cache that is
+        // on must have a quota, and its directory must never be able
+        // to reach the durable CAS — an eviction that could delete a
+        // blob would be a cache destroying content.
+        if self.hot_cache.enabled {
+            if self.hot_cache.max_bytes == 0 {
+                return Err(ConfigError::Message(
+                    "Invalid content configuration: hot_cache.max_bytes must be greater than zero when the hot cache is enabled. Set HODEI_CONTENT__HOT_CACHE__MAX_BYTES or turn the hot cache off (HODEI_CONTENT__HOT_CACHE__ENABLED=false)".to_string(),
+                ));
+            }
+            if self.hot_cache.max_entries == 0 {
+                return Err(ConfigError::Message(
+                    "Invalid content configuration: hot_cache.max_entries must be greater than zero when the hot cache is enabled. Set HODEI_CONTENT__HOT_CACHE__MAX_ENTRIES or turn the hot cache off (HODEI_CONTENT__HOT_CACHE__ENABLED=false)".to_string(),
+                ));
+            }
+            if let Some(path) = self.hot_cache.path.as_deref() {
+                // The same comparison the repair source does: what
+                // cannot be canonicalised is compared raw, and a cache
+                // directory that is the CAS or contains it is refused.
+                // (The DEFAULT location — derived under the CAS when
+                // the path is absent — is safe by construction: the
+                // cache only ever deletes the files it indexed under
+                // its own root.)
+                let cache_root = std::path::PathBuf::from(path);
+                let cache_root =
+                    std::fs::canonicalize(&cache_root).unwrap_or_else(|_| cache_root.clone());
+                let cas_root = std::path::PathBuf::from(&self.cas_path);
+                let cas_root =
+                    std::fs::canonicalize(&cas_root).unwrap_or_else(|_| cas_root.clone());
+                if cache_root == cas_root
+                    || cache_root.starts_with(&cas_root)
+                    || cas_root.starts_with(&cache_root)
+                {
+                    return Err(ConfigError::Message(format!(
+                        "Invalid content configuration: hot_cache.path '{}' must be a different directory from cas_path '{}' (neither may contain the other)",
+                        cache_root.display(),
+                        cas_root.display()
+                    )));
+                }
+            }
+        }
         // A backend chosen is a backend that has to be configured. The
         // service does not fall back to the directory when the table is
         // missing: content split across two stores is content lost, and
@@ -549,6 +799,7 @@ impl Default for ContentConfig {
             migration_destination_path: None,
             migration_max_blob_bytes: the_default_repair_max_bytes(),
             migration_max_request_bytes: the_default_migration_max_request_bytes(),
+            hot_cache: ContentHotCacheConfig::default(),
         }
     }
 }

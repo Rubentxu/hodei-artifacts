@@ -131,6 +131,22 @@ spec:
               value: /etc/hodei/s3/ca.crt
             {{- end }}
             {{- end }}
+            {{- /* The local hot cache of verified content (HSP-416 /
+            LST-13): OPT-IN, absent from the environment when off —
+            an off cache renders NOTHING, which is the opt-in
+            guarantee. On, it is an emptyDir under a quota. */}}
+            {{- if .Values.contentHotCache.enabled }}
+            - name: HODEI_CONTENT__HOT_CACHE__ENABLED
+              value: "true"
+            - name: HODEI_CONTENT__HOT_CACHE__PATH
+              value: /var/hodei/hot-cache
+            - name: HODEI_CONTENT__HOT_CACHE__MAX_BYTES
+              value: "{{ .Values.contentHotCache.maxBytes }}"
+            - name: HODEI_CONTENT__HOT_CACHE__MAX_ENTRIES
+              value: {{ .Values.contentHotCache.maxEntries | quote }}
+            - name: HODEI_CONTENT__HOT_CACHE__ENTRY_LEASE_SECS
+              value: {{ .Values.contentHotCache.entryLeaseSecs | quote }}
+            {{- end }}
             {{- with .Values.config.publicBaseUrl }}
             - name: HODEI_PUBLIC_URL__PUBLIC_BASE_URL
               value: {{ . | quote }}
@@ -199,6 +215,13 @@ spec:
             - name: content
               mountPath: {{ $binding.casPath }}
             {{- end }}
+            {{- /* The hot cache (HSP-416): the emptyDir of the reserve.
+            Ephemeral on purpose — pod lifetime is the cache's own
+            lifecycle, and losing it is turning cold. */}}
+            {{- if .Values.contentHotCache.enabled }}
+            - name: hot-cache
+              mountPath: /var/hodei/hot-cache
+            {{- end }}
             {{- with $binding.caConfigMap }}
             - name: s3-ca
               mountPath: /etc/hodei/s3
@@ -214,6 +237,14 @@ spec:
         - name: content
           persistentVolumeClaim:
             claimName: {{ $binding.existingClaim }}
+        {{- end }}
+        {{- /* The hot cache (HSP-416): an emptyDir with a size limit,
+        so the reserve is bounded by the kubelet as well as by the
+        product's own quota. */}}
+        {{- if .Values.contentHotCache.enabled }}
+        - name: hot-cache
+          emptyDir:
+            sizeLimit: {{ .Values.contentHotCache.size }}
         {{- end }}
         {{- with $binding.caConfigMap }}
         - name: s3-ca

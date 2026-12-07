@@ -1054,7 +1054,12 @@ impl FileBlobReadSession {
     /// Opens the session over the blob's file, with the verdicts taken
     /// before the first byte: existence, total length, interval bounds
     /// and the expected length.
-    async fn open(
+    ///
+    /// Crate-visible so the store's decorators (the hot cache of
+    /// HSP-416) open sessions over their own copies with the SAME
+    /// verdicts and the SAME session type; it is not part of the
+    /// public contract.
+    pub(crate) async fn open(
         digest: &ContentDigest,
         path: PathBuf,
         request: ReadRequest,
