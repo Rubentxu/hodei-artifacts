@@ -10,6 +10,7 @@
 //! inventory aggregation and the wire parsers. The effecting half —
 //! HTTP and the catalog — lives in `crate::handlers::migration`.
 
+use hodei_evidence::domain::content::{ContentDigest, DigestAlgorithm};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -128,6 +129,40 @@ pub struct DestinationInfo {
     pub upload_allowed: bool,
 }
 
+/// The destination chosen for one origin repository.
+///
+/// The binding travels with the origin all the way: the plan, the
+/// inventory and the execution read the destination from here and
+/// never look it up again by name. An origin and a destination with
+/// different names therefore keep their correspondence.
+#[derive(Clone, Debug)]
+pub struct DestinationBinding {
+    /// The origin repository this destination receives.
+    pub source_repository: String,
+    /// The destination itself.
+    pub destination: DestinationInfo,
+}
+
+impl DestinationBinding {
+    /// A binding between an origin repository and a destination.
+    pub fn new(source_repository: impl Into<String>, destination: DestinationInfo) -> Self {
+        Self {
+            source_repository: source_repository.into(),
+            destination,
+        }
+    }
+}
+
+/// The binding an origin repository travels with, when it has one.
+pub fn the_binding<'a>(
+    bindings: &'a [DestinationBinding],
+    source_repository: &str,
+) -> Option<&'a DestinationBinding> {
+    bindings
+        .iter()
+        .find(|binding| binding.source_repository == source_repository)
+}
+
 /// The per-asset plan: which destination, or why it is skipped.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AssetPlan {
@@ -135,20 +170,21 @@ pub enum AssetPlan {
     Skip { reason: String },
 }
 
-pub fn plan_asset(asset: &SourceAsset, destination: Option<&DestinationInfo>) -> AssetPlan {
+pub fn plan_asset(asset: &SourceAsset, binding: Option<&DestinationBinding>) -> AssetPlan {
     let Some(mapped) = importable_format(&asset.format) else {
         return AssetPlan::Skip {
             reason: incompatibility_reason(&asset.format),
         };
     };
-    let Some(destination) = destination else {
+    let Some(binding) = binding else {
         return AssetPlan::Skip {
             reason: format!(
-                "the destination repository for {} does not exist in this account",
+                "the destination repository chosen for {} does not exist in this account",
                 asset.repository
             ),
         };
     };
+    let destination = &binding.destination;
     if !destination.accepts_writes {
         return AssetPlan::Skip {
             reason: format!(
@@ -175,30 +211,23 @@ pub fn plan_asset(asset: &SourceAsset, destination: Option<&DestinationInfo>) ->
     }
 }
 
-pub fn plan_assets(assets: &[SourceAsset], destinations: &[DestinationInfo]) -> Vec<AssetPlan> {
+pub fn plan_assets(assets: &[SourceAsset], bindings: &[DestinationBinding]) -> Vec<AssetPlan> {
     assets
         .iter()
-        .map(|asset| {
-            plan_asset(
-                asset,
-                destinations
-                    .iter()
-                    .find(|destination| destination.repository == asset.repository),
-            )
-        })
+        .map(|asset| plan_asset(asset, the_binding(bindings, &asset.repository)))
         .collect()
 }
 
 /// The report that answers acceptance criterion 1: totals, per
-/// repository, with the modality differences made explicit. Destinations
-/// are matched by repository key unless the request said otherwise; an
-/// origin repository whose content is not importable still appears, with
-/// the reason attached.
+/// repository, with the modality differences made explicit. The
+/// destination of an origin is the one it was bound to, not one
+/// looked up again by name; an origin repository whose content is not
+/// importable still appears, with the reason attached.
 pub fn build_inventory(
     assets: &[SourceAsset],
     plans: &[AssetPlan],
     origin_repositories: &[SourceRepository],
-    destinations: &[DestinationInfo],
+    bindings: &[DestinationBinding],
 ) -> Value {
     let mut repository: Value = Value::Object(Default::default());
     let mut incompatibilities: Vec<Value> = Vec::new();
@@ -206,6 +235,8 @@ pub fn build_inventory(
     let mut total_bytes = 0u64;
 
     for (asset, plan) in assets.iter().zip(plans) {
+        let bound = the_binding(bindings, &asset.repository)
+            .map(|binding| binding.destination.repository.clone());
         let entry = repository
             .as_object_mut()
             .expect("the accumulator is an object")
@@ -218,7 +249,7 @@ pub fn build_inventory(
                     "repository": asset.repository,
                     "format": asset.format,
                     "mode": origin.map(|origin| origin.mode.clone()).unwrap_or_default(),
-                    "destination": asset.repository,
+                    "destination": bound.clone().unwrap_or_else(|| asset.repository.clone()),
                     "assets": 0,
                     "bytes": 0,
                     "planned": 0,
@@ -268,9 +299,10 @@ pub fn build_inventory(
     }
 
     // And a destination that exists but holds nothing matched.
-    for destination in destinations {
+    for binding in bindings {
+        let destination = &binding.destination;
         if repository
-            .get(&destination.repository)
+            .get(&binding.source_repository)
             .is_some_and(|entry| entry["assets"].as_u64().unwrap_or(0) > 0)
         {
             continue;
@@ -424,6 +456,67 @@ pub fn destination_of(requested: &Option<Vec<Value>>, source_repository: &str) -
             })
         })
         .unwrap_or_else(|| source_repository.to_string())
+}
+
+/// The value a text declares, when the text declares one.
+///
+/// The text of a checksum may arrive in uppercase, with the algorithm
+/// in front of it, or padded with spaces: what the text means is the
+/// value, and only the value is comparable.
+fn the_declared_value(text: &str, algorithm: &str, length: usize) -> Option<String> {
+    let trimmed = text.trim();
+    let value = match trimmed.split_once(':') {
+        Some((prefix, value)) => {
+            if !prefix.trim().eq_ignore_ascii_case(algorithm) {
+                return None;
+            }
+            value.trim()
+        }
+        None => trimmed,
+    };
+    if value.len() != length || !value.chars().all(|character| character.is_ascii_hexdigit()) {
+        return None;
+    }
+    Some(value.to_ascii_lowercase())
+}
+
+/// The length of the hexadecimal value a checksum of that algorithm has.
+fn the_checksum_length(algorithm: &str) -> Option<usize> {
+    match algorithm {
+        "sha1" => Some(40),
+        "sha256" => Some(64),
+        "sha512" => Some(128),
+        _ => None,
+    }
+}
+
+/// Whether the checksum an origin declared is the one the bytes have.
+///
+/// The comparison is on the VALUE of the checksum, not on its text:
+/// the text is normalized before it is compared, and a text that does
+/// not declare a well formed checksum of that algorithm and length is
+/// never a match.
+pub fn the_declared_checksum(declared: &str, found: &str, algorithm: &str) -> bool {
+    let Some(length) = the_checksum_length(algorithm) else {
+        return false;
+    };
+    if found.len() != length {
+        return false;
+    }
+    the_declared_value(declared, algorithm, length)
+        .is_some_and(|value| value == found.to_ascii_lowercase())
+}
+
+/// Whether the content an origin declared is the content a destination
+/// already stores.
+///
+/// The equality is on the VALUE of the digest: the declaration is read
+/// as a digest, and the two digests are the same when they name the
+/// same algorithm and the same bytes. A declaration that is not a well
+/// formed digest accredits nothing, so it is never the same content.
+pub fn the_same_content(declared: &str, stored: &ContentDigest) -> bool {
+    stored.algorithm == DigestAlgorithm::Sha256
+        && the_declared_checksum(declared, &stored.value, "sha256")
 }
 
 // The unit tests of this module live in `tests/hsp123_migration_pure.rs`.
