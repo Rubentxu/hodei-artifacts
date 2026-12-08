@@ -1255,9 +1255,10 @@ pipeline {
         stage("report (test cost history)") {
             timestamps {
                 // Duration is the wall time since the start stamp and status
-                // is `auto`: this stage is only reached when every earlier
-                // stage passed. Per-phase compile/execution and NOT_RUN metrics
-                // are merged from `.pipeline-phases.jsonl` when present.
+                // is `auto`. Per-phase compile/execution and NOT_RUN metrics
+                // are merged from `.pipeline-phases.jsonl` when present, and
+                // the unified delivery verdict refuses accreditation if any
+                // mandatory guarantee ended as NOT_RUN or FAILED.
                 sh(
                     "python3 scripts/test-cost-history.py record " +
                         "--source-type pipeline " +
@@ -1268,11 +1269,17 @@ pipeline {
                         "--phases-file target/reports/.pipeline-phases.jsonl " +
                         "--suite 'pipeline:$pipelineMode' " +
                         "--out-dir target/reports " +
+                        "--verdict-out target/reports/delivery-verdict.json " +
                         "--render"
                 )
                 archiveArtifacts(
                     artifacts = "target/reports/index.html",
                     allowEmptyArchive = false,
+                )
+                sh(
+                    "python3 scripts/test-cost-history.py enforce-verdict " +
+                        "--out-dir target/reports " +
+                        "--input target/reports/delivery-verdict.json"
                 )
             }
         }
