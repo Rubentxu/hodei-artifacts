@@ -27,11 +27,23 @@ use hodei_hub::blob::{BlobReadSession, BlobWriteSession, ReadPolicy, ReadRequest
 use hodei_hub::reclaim::{BlobReclaim, ConditionalBlob};
 use hodei_hub::{BlobError, BlobStore};
 
+use super::transfer;
+
 /// How long a read waits for the journal by default.
 pub const DEFAULT_JOURNAL_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// How long reads skip the journal after it failed or timed out, by default.
 pub const DEFAULT_JOURNAL_COOLDOWN: Duration = Duration::from_secs(5);
+
+/// The most bytes the proof of a candidate may read, by default.
+///
+/// The proof is a verification, and a verification that declares no ceiling
+/// is a verification that may read as much as the content weighs. This is the
+/// ceiling that bounds it, and it is the same order of magnitude as the
+/// ceilings the deployment already declares for one blob (256 MiB); a
+/// deployment that serves bigger content declares its own with
+/// [`LocatedStore::with_proof_max_bytes`].
+pub const DEFAULT_PROOF_MAX_BYTES: u64 = 256 * 1024 * 1024;
 
 /// The accepted range of the journal timeout.
 pub const JOURNAL_TIMEOUT_RANGE: std::ops::RangeInclusive<Duration> =
@@ -251,6 +263,8 @@ pub struct LocatedStore {
     journal: Arc<dyn LocationJournal>,
     journal_timeout: Duration,
     cooldown: Duration,
+    /// The ceiling of the bytes a candidate's proof may read.
+    proof_max_bytes: u64,
     /// While set and in the future, reads do not ask the journal (a breaker: a
     /// hung journal costs one timeout per cooldown, not one per read).
     open_until: std::sync::Mutex<Option<std::time::Instant>>,
@@ -269,8 +283,19 @@ impl LocatedStore {
             journal,
             journal_timeout: DEFAULT_JOURNAL_TIMEOUT,
             cooldown: DEFAULT_JOURNAL_COOLDOWN,
+            proof_max_bytes: DEFAULT_PROOF_MAX_BYTES,
             open_until: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The same store with another ceiling for the proof of a candidate.
+    /// A ceiling of zero is refused, never clamped silently.
+    pub fn with_proof_max_bytes(mut self, max_bytes: u64) -> Result<Self, &'static str> {
+        if max_bytes == 0 {
+            return Err("the ceiling of the proof must be greater than zero");
+        }
+        self.proof_max_bytes = max_bytes;
+        Ok(self)
     }
 
     /// The same store with another journal timeout and breaker cooldown. Values
@@ -443,13 +468,20 @@ impl BlobStore for LocatedStore {
     /// BYTES, and a store can open one over content it does not hold well --
     /// the verdicts an open takes (existence, length, bounds) hash nothing.
     /// So when there is more than one candidate (a placed digest), the FIRST
-    /// candidate proves itself with the store's own streaming `verify` -- no
-    /// whole object is ever collected here -- and it opens the session only
-    /// when its bytes hash to the digest. A candidate that stopped holding
-    /// verified bytes pushes the open to the next store, exactly the fallback
-    /// the whole-object reads already have; that next store does not prove
-    /// itself twice, because the read's own verdict stays the last judge of
-    /// whatever it serves.
+    /// candidate proves itself BY BYTES, in ONE continuous read session hashed
+    /// incrementally, with a declared ceiling that applies while the bytes
+    /// pass: the whole object is never collected in the process, and the
+    /// proof stops at the ceiling instead of judging what is beyond it. It
+    /// opens the session only when its bytes hash to the digest. A candidate
+    /// that stopped holding verified bytes pushes the open to the next store,
+    /// exactly the fallback the whole-object reads already have; that next
+    /// store does not prove itself twice, because the read's own verdict
+    /// stays the last judge of whatever it serves.
+    ///
+    /// A candidate that does not declare read sessions is answered by its own
+    /// verdict: that is the store's contract, not ours. A candidate whose
+    /// content grows past the ceiling is the ceiling's own verdict: it is not
+    /// a good copy, not a damaged one, and it never opens a session.
     ///
     /// The fallback happens only here, while nothing has been emitted: an
     /// open that failed is an open that emitted nothing. Once the session
@@ -470,8 +502,28 @@ impl BlobStore for LocatedStore {
         let needs_proof = stores.len() > 1;
         for (index, store) in stores.iter().enumerate() {
             if needs_proof && index == 0 {
-                match store.verify(digest).await {
-                    Ok(()) => {}
+                match transfer::verify_the_stream(store.as_ref(), digest, self.proof_max_bytes)
+                    .await
+                {
+                    Ok(transfer::StreamVerdict::Sound) => {}
+                    Ok(transfer::StreamVerdict::Corrupt { found }) => {
+                        first_error.get_or_insert(BlobError::Corrupted {
+                            expected: digest.clone(),
+                            found,
+                        });
+                        continue;
+                    }
+                    Ok(transfer::StreamVerdict::Absent) => {
+                        first_error.get_or_insert(BlobError::NotFound);
+                        continue;
+                    }
+                    Ok(transfer::StreamVerdict::Above { max }) => {
+                        first_error.get_or_insert(BlobError::Unavailable(format!(
+                            "the candidate holds more content than the ceiling of the proof \
+                             ({max} bytes)"
+                        )));
+                        continue;
+                    }
                     Err(error) => {
                         first_error.get_or_insert(error);
                         continue;
@@ -492,6 +544,9 @@ impl BlobStore for LocatedStore {
         Err(first_error.unwrap_or(BlobError::NotFound))
     }
 
+    /// The store's own verdict: the contract of the stores underneath, with
+    /// no promise about the bytes they consume to reach it. The read path
+    /// does not lean on it: the proof of a candidate is made by bytes.
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         first_that_answers!(self, digest, |store| store.verify(digest))
     }

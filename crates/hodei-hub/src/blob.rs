@@ -562,8 +562,11 @@ pub trait BlobStore: Send + Sync {
     ///   which closes itself.
     ///
     /// The session does **not** promise the SHA-256 of what it serves:
-    /// it is a transport, and the reader that needs the cryptographic
-    /// verdict keeps using `get`, which stays verified as always.
+    /// it is a transport. The reader that needs the cryptographic verdict
+    /// computes it itself over the bytes as they pass -- which is what
+    /// keeps the verification bounded -- or asks the store for its own
+    /// verdict with `verify`, which is the store's answer and carries no
+    /// promise about the bytes it consumes.
     ///
     /// The default says this store does not open sessions, and it says
     /// so by its name: a store that cannot stream fails closed when
@@ -585,6 +588,19 @@ pub trait BlobStore: Send + Sync {
     /// If the content is not there, the error is `NotFound`; if it is there but does not
     /// correspond to its digest, the error is `Corrupted`. They are distinct
     /// failures and are not confused.
+    ///
+    /// This is the verdict of THE STORE, and the store answers it in its own
+    /// way: the verdict says whether the content is sound, and it promises
+    /// NOTHING about the bytes it consumes to reach it. A store may well
+    /// read the whole object to compute the digest, and no ceiling over
+    /// those bytes is declared here.
+    ///
+    /// So a caller that needs a bounded verification -- one that stops
+    /// reading when the content grows past a declared ceiling, and never
+    /// collects the object in the process -- does not use this: it opens a
+    /// read session and hashes the bytes as they pass. The two are not
+    /// interchangeable, and this one is never the answer to "how many bytes
+    /// may a verification read?".
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError>;
 
     /// Whether this store hands out native read sessions.

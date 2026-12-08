@@ -11,7 +11,9 @@
 //!   incrementally into a write session of the destination -- the temporary
 //!   staging --, never the whole object collected in process;
 //! - after the destination stored them they are verified again by re-hashing
-//!   what the destination holds; only then is the digest reported `migrated`;
+//!   what the destination holds, in ONE bounded read session under the same
+//!   ceiling (the object is never collected in the process); only then is the
+//!   digest reported `migrated`;
 //! - the origin is **never written and never deleted** by a migration. There is
 //!   no per-digest read switch in this slice, so deleting an origin copy would
 //!   take the blob away from the very store that serves it. Retiring the origin
@@ -570,13 +572,47 @@ impl Run {
                 return Moved::DestinationFailed;
             }
         }
-        // A copy that is not read back is a claim, not a fact.
-        if self.io(self.destination.verify(digest)).await.is_err() {
-            return Moved::DestinationFailed;
+        // A copy that is not read back is a claim, not a fact. The readback
+        // is bounded: the bytes are hashed as they pass and the ceiling
+        // stops the read while it runs.
+        if let Err(outcome) = self.readback(digest).await {
+            return outcome;
         }
         *copied += pumped.bytes;
         Moved::Migrated {
             bytes: pumped.bytes,
+        }
+    }
+
+    /// Reads the copy back and judges it BY BYTES: one continuous read
+    /// session, incremental hash, and the ceiling applied while the bytes
+    /// pass -- the object is never collected in the process.
+    ///
+    /// The verdicts keep their names and none of them is a success in
+    /// disguise: a copy that does not hash to the digest is damaged, a copy
+    /// that is not there is a failure, and a copy that grows past the
+    /// ceiling is the ceiling's own verdict.
+    async fn readback(&self, digest: &ContentDigest) -> Result<(), Moved> {
+        match self
+            .io(transfer::verify_the_stream(
+                self.destination.as_ref(),
+                digest,
+                self.max_blob_bytes,
+            ))
+            .await
+        {
+            Ok(transfer::StreamVerdict::Sound) => Ok(()),
+            Ok(transfer::StreamVerdict::Corrupt { .. }) => Err(Moved::DestinationDamaged),
+            Ok(transfer::StreamVerdict::Absent) => Err(Moved::DestinationFailed),
+            Ok(transfer::StreamVerdict::Above { max }) => Err(Moved::TooLarge { max }),
+            Err(BlobError::NotFound) => Err(Moved::DestinationFailed),
+            Err(BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. }) => {
+                Err(Moved::DestinationDamaged)
+            }
+            Err(error) => {
+                tracing::error!(%error, "the destination could not be read back");
+                Err(Moved::DestinationFailed)
+            }
         }
     }
 
@@ -610,9 +646,10 @@ impl Run {
                 return Moved::DestinationFailed;
             }
         }
-        // A copy that is not read back is a claim, not a fact.
-        if self.io(self.destination.verify(digest)).await.is_err() {
-            return Moved::DestinationFailed;
+        // A copy that is not read back is a claim, not a fact. The readback
+        // is bounded like every other: the bytes are hashed as they pass.
+        if let Err(outcome) = self.readback(digest).await {
+            return outcome;
         }
         *copied += bytes.len() as u64;
         Moved::Migrated {
