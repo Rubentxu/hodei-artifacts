@@ -39,25 +39,29 @@ const tokenOf = (who: Principal) =>
     'utf8'
   ).trim();
 
-/** Signs the browser in as a principal and opens the studio. */
+/**
+ * Signs the browser in as a principal, the way a person does.
+ *
+ * The credential is typed into the sign-in form and the application
+ * verifies it against the service before it opens the session: the lane
+ * exercises the path a person walks, and not a shortcut that only the
+ * test knows about.
+ */
+const signIn = async (page: Page, who: Principal) => {
+  await page.getByLabel('Access token').fill(tokenOf(who));
+  await page.getByRole('button', { name: 'Sign in' }).click();
+};
+
+/**
+ * Signs the browser in as a principal and opens the studio.
+ *
+ * The session lives in the memory of the page, so the sign-in happens
+ * after the last full load of the document.
+ */
 const openStudio = async (page: Page, who: Principal) => {
-  await page.addInitScript(
-    ([name, token]) => {
-      window.localStorage.setItem(
-        'hodei-auth-token',
-        JSON.stringify({
-          state: {
-            user: { name, role: 'admin' },
-            token,
-            isAuthenticated: true,
-          },
-          version: 0,
-        })
-      );
-    },
-    [who, tokenOf(who)]
-  );
   await page.goto('/console/policy-studio');
+  await signIn(page, who);
+  await page.waitForURL(url => url.pathname === '/console/policy-studio');
   await expect(page.getByTestId('policy-studio')).toBeVisible();
 };
 
@@ -399,6 +403,10 @@ test.describe('the Policy Studio', () => {
     await expect(readerPage.getByTestId('studio-notice')).toHaveCount(0);
 
     await readerPage.reload();
+    // The session lives in the memory of the page, so the reader has to
+    // be given the credential again after the document is loaded again.
+    await signIn(readerPage, 'viewer');
+    await expect(readerPage.getByTestId('policy-studio')).toBeVisible();
     await expect(readerPage.getByTestId('studio-history')).toHaveText(
       before ?? ''
     );

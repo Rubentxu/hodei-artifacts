@@ -22,35 +22,33 @@ import { theTokenPath } from './fixture/token.mjs';
 const theTokenOfTheFixture = () => readFileSync(theTokenPath, 'utf8').trim();
 
 /**
- * Signs the browser in.
+ * Signs the browser in, the way a person does.
  *
- * The credential goes into the store that the application reads on boot,
- * which is where a person who has signed in would have it. The console
- * asks the API with it, and the API answers as it answers for anybody.
+ * The credential is typed into the sign-in form and the application
+ * verifies it against the service before it opens the session: the lane
+ * exercises the path a person walks, and not a shortcut that only the
+ * test knows about.
  */
 const signIn = async (page: Page) => {
-  await page.addInitScript(token => {
-    window.localStorage.setItem(
-      'hodei-auth-token',
-      JSON.stringify({
-        state: {
-          user: { name: 'alice', role: 'admin' },
-          token,
-          isAuthenticated: true,
-        },
-        version: 0,
-      })
-    );
-  }, theTokenOfTheFixture());
+  await page.getByLabel('Access token').fill(theTokenOfTheFixture());
+  await page.getByRole('button', { name: 'Sign in' }).click();
+};
+
+/**
+ * Opens a page of the console, signing in on the way.
+ *
+ * The session lives in the memory of the page, so the sign-in happens
+ * after the last full load of the document.
+ */
+const openConsole = async (page: Page, path: string) => {
+  await page.goto(path);
+  await signIn(page);
+  await page.waitForURL(url => url.pathname === path);
 };
 
 test.describe('the console of the catalog', () => {
-  test.beforeEach(async ({ page }) => {
-    await signIn(page);
-  });
-
   test('names the repositories of the account', async ({ page }) => {
-    await page.goto('/console/repositories');
+    await openConsole(page, '/console/repositories');
 
     await expect(
       page.getByRole('link', { name: theRepository, exact: true })
@@ -62,25 +60,31 @@ test.describe('the console of the catalog', () => {
   test('offers only the modalities that the service serves', async ({
     page,
   }) => {
-    await page.goto('/console/repositories');
+    await openConsole(page, '/console/repositories');
     await page.getByRole('button', { name: 'New repository' }).click();
 
     // The options of a select are not visible while it is closed: what
     // is measured is that the format is offered.
     await expect(page.getByRole('option', { name: 'Raw' })).toHaveCount(1);
     await expect(page.getByRole('option', { name: 'OCI' })).toHaveCount(1);
-    // Helm is declared by the release but no surface serves it yet.
-    await expect(page.getByRole('option', { name: 'Helm' })).toHaveCount(0);
+    // The release serves the classic Helm index, so the console offers it.
+    await expect(page.getByRole('option', { name: 'Helm' })).toHaveCount(1);
 
-    // Cargo is served in a single modality, OCI in three.
+    // Cargo is served in three modalities, OCI in three.
     await page.getByRole('combobox').selectOption('cargo');
-    await expect(page.getByRole('radio')).toHaveCount(1);
+    await expect(page.getByRole('radio')).toHaveCount(3);
     await page.getByRole('combobox').selectOption('oci');
     await expect(page.getByRole('radio')).toHaveCount(3);
+
+    // Terraform declares a proxy that this deployment does not serve: the
+    // console offers the modality that is served and does not offer the
+    // other one.
+    await page.getByRole('combobox').selectOption('terraform');
+    await expect(page.getByRole('radio')).toHaveCount(1);
   });
 
   test('finds the asset of the catalog', async ({ page }) => {
-    await page.goto('/console/browse');
+    await openConsole(page, '/console/browse');
 
     await expect(
       page.getByRole('link', { name: theAssetPath, exact: true })
@@ -89,7 +93,7 @@ test.describe('the console of the catalog', () => {
   });
 
   test('says what the asset is', async ({ page }) => {
-    await page.goto('/console/browse');
+    await openConsole(page, '/console/browse');
     await page.getByRole('link', { name: theAssetPath, exact: true }).click();
 
     await expect(
@@ -105,10 +109,11 @@ test.describe('the console of the catalog', () => {
     ).toBeVisible();
   });
 
-  test('asks for a reason before it revokes a concession', async ({
-    page,
-  }) => {
-    await page.goto(`/console/packages/${theRepository}/${theAssetPath}`);
+  test('asks for a reason before it revokes a concession', async ({ page }) => {
+    await openConsole(
+      page,
+      `/console/packages/${theRepository}/${theAssetPath}`
+    );
 
     await page.getByRole('button', { name: 'Revoke' }).click();
 
@@ -120,10 +125,13 @@ test.describe('the console of the catalog', () => {
   });
 
   test('downloads the bytes of the asset', async ({ page }) => {
-    await page.goto(`/console/packages/${theRepository}/${theAssetPath}`);
+    await openConsole(
+      page,
+      `/console/packages/${theRepository}/${theAssetPath}`
+    );
 
-    const answer = page.waitForResponse(
-      response => response.url().includes('/repository/')
+    const answer = page.waitForResponse(response =>
+      response.url().includes('/repository/')
     );
     await page.getByRole('button', { name: 'Download' }).click();
 
