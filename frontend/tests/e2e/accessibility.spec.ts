@@ -24,43 +24,50 @@ import { theTokenPath } from './fixture/token.mjs';
 const theTokenOfTheFixture = () => readFileSync(theTokenPath, 'utf8').trim();
 
 /**
- * Signs the browser in.
+ * Signs the browser in, the way a person does.
+ *
+ * The credential is typed into the sign-in form and the application
+ * verifies it against the service before it opens the session: the lane
+ * exercises the path a person walks, and not a shortcut that only the
+ * test knows about.
  */
 const signIn = async (page: Page) => {
-  await page.addInitScript(token => {
-    window.localStorage.setItem(
-      'hodei-auth-token',
-      JSON.stringify({
-        state: {
-          user: { name: 'alice', role: 'admin' },
-          token,
-          isAuthenticated: true,
-        },
-        version: 0,
-      })
-    );
-  }, theTokenOfTheFixture());
+  await page.getByLabel('Access token').fill(theTokenOfTheFixture());
+  await page.getByRole('button', { name: 'Sign in' }).click();
+};
+
+/**
+ * Opens a page of the console, signing in on the way.
+ *
+ * The session lives in the memory of the page, so the sign-in happens
+ * after the last full load of the document.
+ */
+const openConsole = async (page: Page, path: string) => {
+  await page.goto(path);
+  await signIn(page);
+  await page.waitForURL(url => url.pathname === path);
 };
 
 test.describe('the console with the keyboard', () => {
-  test.beforeEach(async ({ page }) => {
-    await signIn(page);
-  });
-
   test('every field of the search has a name', async ({ page }) => {
-    await page.goto('/console/browse');
+    await openConsole(page, '/console/browse');
 
-    await expect(page.getByLabel('Repository')).toBeVisible();
-    await expect(page.getByLabel('Package')).toBeVisible();
-    await expect(page.getByLabel('Version')).toBeVisible();
-    await expect(page.getByLabel('Text')).toBeVisible();
+    // The fields are looked up by their accessible name: that is what a
+    // screen reader announces, and it is the name the fields must have.
+    await expect(
+      page.getByRole('textbox', { name: 'Repository' })
+    ).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'Package' })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'Version' })).toBeVisible();
+    await expect(page.getByRole('textbox', { name: 'Text' })).toBeVisible();
   });
 
   test('the search can be asked without a mouse', async ({ page }) => {
-    await page.goto('/console/browse');
+    await openConsole(page, '/console/browse');
 
-    await page.getByLabel('Repository').fill(theRepository);
-    await page.getByLabel('Repository').press('Enter');
+    const repository = page.getByRole('textbox', { name: 'Repository' });
+    await repository.fill(theRepository);
+    await repository.press('Enter');
 
     await expect(page).toHaveURL(/repository=console-fixture/);
   });
@@ -68,7 +75,7 @@ test.describe('the console with the keyboard', () => {
   test('the dialog takes the focus and the escape closes it', async ({
     page,
   }) => {
-    await page.goto('/console/repositories');
+    await openConsole(page, '/console/repositories');
 
     await page.getByRole('button', { name: 'New repository' }).click();
     await expect(page.getByRole('dialog')).toBeVisible();
@@ -87,7 +94,7 @@ test.describe('the console with the keyboard', () => {
     page,
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.goto('/');
+    await openConsole(page, '/');
 
     const trigger = page.getByRole('button', { name: 'Open navigation menu' });
     await trigger.click();
@@ -127,7 +134,7 @@ test.describe('the console with the keyboard', () => {
   });
 
   test('the repositories are reachable with the keyboard', async ({ page }) => {
-    await page.goto('/console/repositories');
+    await openConsole(page, '/console/repositories');
 
     const link = page.getByRole('link', { name: theRepository, exact: true });
     await link.focus();
@@ -135,6 +142,8 @@ test.describe('the console with the keyboard', () => {
 
     await page.keyboard.press('Enter');
     await expect(page).toHaveURL(/\/console\/browse\?repository=/);
-    await expect(page.getByLabel('Repository')).toHaveValue(theRepository);
+    await expect(page.getByRole('textbox', { name: 'Repository' })).toHaveValue(
+      theRepository
+    );
   });
 });
