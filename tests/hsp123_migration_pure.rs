@@ -243,3 +243,19 @@ fn the_nexus_modality_document_reads_into_name_format_and_type() {
     assert_eq!(found.len(), 2);
     assert_eq!(found[1].mode, "proxy");
 }
+
+#[test]
+fn source_config_debug_redacts_password_and_embedded_url_credentials() {
+    let sentinel = "SENTINEL-PURE-PASSWORD-8821";
+    let config = hodei_artifacts_api::migration::SourceConfig {
+        kind: hodei_artifacts_api::migration::SourceKind::Nexus,
+        base_url: format!("https://alice:{sentinel}@origin.example.com/nexus"),
+        username: Some("alice".to_string()),
+        password: Some(sentinel.to_string()),
+    };
+    let rendered = format!("{config:?}");
+    assert!(
+        !rendered.contains(sentinel),
+        "debug output must not contain credential material: {rendered}"
+    );
+}

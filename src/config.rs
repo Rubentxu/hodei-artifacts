@@ -8,6 +8,69 @@ use axum::http::HeaderValue;
 use serde::{Deserialize, Serialize};
 use std::env;
 
+/// Operator-set resource limits for one external artifact migration request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MigrationImportConfig {
+    /// Total inventory response bytes across the request.
+    pub max_inventory_bytes: u64,
+    /// Maximum inventory items.
+    pub max_items: usize,
+    /// Maximum search pages or directory listings.
+    pub max_search_pages: usize,
+    /// Total artifact download bytes across the import.
+    pub max_import_bytes: u64,
+    /// Deadline in seconds for inventory and artifact downloads.
+    pub overall_timeout_secs: u64,
+    /// Maximum redirects for each source request.
+    pub max_redirects: u8,
+}
+
+impl Default for MigrationImportConfig {
+    fn default() -> Self {
+        let budget = crate::handlers::migration::MigrationBudget::default();
+        Self {
+            max_inventory_bytes: budget.max_inventory_bytes,
+            max_items: budget.max_items,
+            max_search_pages: budget.max_search_pages,
+            max_import_bytes: budget.max_import_bytes,
+            overall_timeout_secs: budget.overall_timeout.as_secs(),
+            max_redirects: budget.max_redirects,
+        }
+    }
+}
+
+impl MigrationImportConfig {
+    /// Rejects zero or unrepresentable budgets before serving requests.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_inventory_bytes == 0
+            || self.max_items == 0
+            || self.max_search_pages == 0
+            || self.max_import_bytes == 0
+            || self.overall_timeout_secs == 0
+            || self.max_redirects == u8::MAX
+            || std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(self.overall_timeout_secs))
+                .is_none()
+        {
+            return Err(ConfigError::Message("Invalid migration_import configuration: budgets and deadline must be positive and representable".to_string()));
+        }
+        Ok(())
+    }
+
+    /// Converts the operator limits into the runtime budget.
+    pub fn the_budget(&self) -> crate::handlers::migration::MigrationBudget {
+        crate::handlers::migration::MigrationBudget {
+            max_inventory_bytes: self.max_inventory_bytes,
+            max_items: self.max_items,
+            max_search_pages: self.max_search_pages,
+            max_import_bytes: self.max_import_bytes,
+            overall_timeout: std::time::Duration::from_secs(self.overall_timeout_secs),
+            max_redirects: self.max_redirects,
+        }
+    }
+}
+
 /// The limits of the investigation surface.
 ///
 /// An investigation is a read with a cost: it reads the evidence and the
@@ -2637,6 +2700,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub proxy: ProxyConfig,
 
+    /// Resource limits for external artifact migrations.
+    #[serde(default)]
+    pub migration_import: MigrationImportConfig,
+
     /// The mirror of an upstream MCP registry (HSP-380).
     ///
     /// Absent: the deployment does not mirror any registry, and the
@@ -3118,6 +3185,7 @@ impl AppConfig {
             tiering.validate().map_err(ConfigError::Message)?;
         }
         self.investigation.validate()?;
+        self.migration_import.validate()?;
         self.quota.validate()?;
         self.upload_budget.validate(self.server.max_body_size)?;
         self.validate_data_plane()?;

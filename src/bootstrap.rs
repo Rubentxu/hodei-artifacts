@@ -87,6 +87,10 @@ pub async fn bootstrap(
         .security
         .validate_production_auth()
         .map_err(|error| BootstrapError::Security(error.to_string()))?;
+    config
+        .migration_import
+        .validate()
+        .map_err(|error| BootstrapError::Initialization(error.to_string()))?;
     info!("✅ Configuration validation passed");
     // The storage preflight is separate from the validation on purpose: the
     // validation looks at the configuration and cannot fail because of the
@@ -369,7 +373,9 @@ async fn bootstrap_graph_profile(
     // The investigation limits travel without the surface: the endpoint
     // answers with its default closed behavior and no local engine is
     // opened to give it an answer.
-    let app_state = app_state.with_investigation_limits(config.investigation.clone());
+    let app_state = app_state
+        .with_investigation_limits(config.investigation.clone())
+        .with_migration_import(config.migration_import.clone());
     let app_state = crate::public_url_wiring::wire_public_url_and_signing(app_state, config)?;
     // The packslip profile: the project the deployment publishes, the
     // repository where its releases live, and the identities it signs the

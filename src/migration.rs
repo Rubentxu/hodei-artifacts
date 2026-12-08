@@ -23,7 +23,7 @@ pub enum SourceKind {
 
 /// How to reach the origin. Credentials are optional: an anonymous read
 /// surface works too.
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct SourceConfig {
     pub kind: SourceKind,
     pub base_url: String,
@@ -31,6 +31,30 @@ pub struct SourceConfig {
     pub username: Option<String>,
     #[serde(default)]
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for SourceConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceConfig")
+            .field("kind", &self.kind)
+            .field("base_url", &redacted_url(&self.base_url))
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "***"))
+            .finish()
+    }
+}
+
+fn redacted_url(raw: &str) -> String {
+    match url::Url::parse(raw) {
+        Ok(mut parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("***");
+                let _ = parsed.set_password(Some("***"));
+            }
+            parsed.to_string()
+        }
+        Err(_) => "<invalid-url>".to_string(),
+    }
 }
 
 /// One artifact the origin serves: its repository, its format, the path

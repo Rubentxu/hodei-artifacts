@@ -169,6 +169,14 @@ arranque en lugar de ignorarse.
 Tienen valor por defecto y se pueden añadir a cualquier fichero de perfil o
 fijar con variable de entorno.
 
+### Importación desde Nexus y Artifactory
+
+La sección `[migration_import]` limita cada solicitud de inventario o importación. Sus valores predeterminados son `max_inventory_bytes = 67108864`, `max_items = 50000`, `max_search_pages = 1000`, `max_import_bytes = 1073741824`, `overall_timeout_secs = 300` y `max_redirects = 5`. El operador puede elevarlos o reducirlos, por ejemplo con `HODEI_MIGRATION_IMPORT__MAX_IMPORT_BYTES=2147483648`. Los límites de bytes, elementos, páginas y tiempo deben ser positivos; los campos desconocidos se rechazan. El límite por artefacto también está sujeto a `server.max_body_size` y `proxy.max_bytes`; el plazo HTTP general del servidor puede ser más corto.
+
+La importación verifica todos los artefactos antes de publicar en el catálogo, sin lotes ni cursor de reanudación. Si una ejecución excede el presupuesto, repetirla con los mismos límites no permite avanzar; el operador debe ajustar los límites. La publicación posterior se hace una entrada cada vez, por lo que un fallo en esa fase puede dejar entradas publicadas. Una cancelación o timeout durante el commit al almacén o la publicación en el catálogo tiene **resultado incierto**: la operación remota puede haberse completado aunque no haya respuesta. El intento de abortar el staging es de mejor esfuerzo y puede no ejecutarse si el plazo ya venció. El timeout no demuestra rollback; compruebe el almacén y el catálogo antes de reintentar. Las solicitudes al origen están sujetas a `proxy.allowed_hosts` y a sus permisos explícitos de red privada y HTTP.
+
+El permiso administrativo se comprueba antes de contactar el origen. Además, para cada destino se evalúa el permiso de subida: si el administrador no lo tiene, la operación omite sus artefactos y los incluye como `skipped`, en lugar de publicarlos o devolver necesariamente un 403 global. En Nexus, si el endpoint de modalidades responde 404, 405, 410 o 501, se continúa sin modalidades; otras respuestas erróneas o documentos inválidos o truncados fallan la solicitud.
+
 ### 5.1 `[security]`
 
 | Clave | Por defecto | Qué hace |
