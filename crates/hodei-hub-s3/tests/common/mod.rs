@@ -569,6 +569,27 @@ pub struct PartBudgetFixture {
     pub byte_cap: usize,
 }
 
+/// The facts the battery records, in the order they happen: every
+/// recorder -- the test, the bench, the budget -- writes into the same
+/// log, so the ORDER of the facts can be asserted instead of racing a
+/// window of time.
+pub type EventLog = Arc<Mutex<Vec<&'static str>>>;
+
+/// A fresh log of facts.
+pub fn the_event_log() -> EventLog {
+    Arc::new(Mutex::new(Vec::new()))
+}
+
+/// Records one fact in the shared log.
+pub fn record(log: &EventLog, fact: &'static str) {
+    log.lock().expect("the fact log is not poisoned").push(fact);
+}
+
+/// The facts recorded so far, in the order they happened.
+pub fn facts(log: &EventLog) -> Vec<&'static str> {
+    log.lock().expect("the fact log is not poisoned").clone()
+}
+
 /// A counting budget the suite drives: it implements the declared seam
 /// with the fixture's caps and records what the store reserved, so the
 /// contract is measured with deterministic counters, never with RSS.
@@ -576,6 +597,9 @@ pub struct PartBudgetFixture {
 pub struct CountingTransferBudget {
     caps: PartBudgetFixture,
     state: Arc<Mutex<CountingState>>,
+    /// Where the returning of a reservation is written down, when the
+    /// battery wants to know WHEN it happened.
+    log: Option<EventLog>,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -584,6 +608,7 @@ struct CountingState {
     held_bytes: usize,
     max_held_bytes: usize,
     byte_reservations: usize,
+    returned_reservations: usize,
     saturated_refusals: usize,
 }
 
@@ -593,6 +618,17 @@ impl CountingTransferBudget {
         Self {
             caps,
             state: Arc::new(Mutex::new(CountingState::default())),
+            log: None,
+        }
+    }
+
+    /// The counting budget that writes the returning of every reservation
+    /// into the shared log: the battery reads the ORDER of the facts.
+    pub fn watching(caps: PartBudgetFixture, log: EventLog) -> Self {
+        Self {
+            caps,
+            state: Arc::new(Mutex::new(CountingState::default())),
+            log: Some(log),
         }
     }
 
@@ -626,6 +662,15 @@ impl CountingTransferBudget {
             .lock()
             .expect("the counting lock is not poisoned")
             .byte_reservations
+    }
+
+    /// How many byte reservations came back to the class. Every
+    /// reservation asked for must be here exactly once.
+    pub fn returned_reservations(&self) -> usize {
+        self.state
+            .lock()
+            .expect("the counting lock is not poisoned")
+            .returned_reservations
     }
 
     /// How many times the budget answered saturated.
@@ -682,6 +727,17 @@ impl TransferBudget for CountingTransferBudget {
         }
         impl Drop for CountedBytes {
             fn drop(&mut self) {
+                // The reservation comes back here and only here: the
+                // fact is written down so the battery can read WHEN it
+                // happened, not only how many.
+                if let Some(log) = &self.budget.log {
+                    record(log, "reservation returned");
+                }
+                self.budget
+                    .state
+                    .lock()
+                    .expect("the counting lock is not poisoned")
+                    .returned_reservations += 1;
                 self.budget.record(0, -(self.bytes as isize), false);
             }
         }

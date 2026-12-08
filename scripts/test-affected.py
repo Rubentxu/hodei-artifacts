@@ -51,6 +51,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -354,27 +355,605 @@ def classify_suite_resources(suite_name):
     }
 
 
-def classify_target_resources(target_name, target_to_suite):
-    """Classify a single integration test target by its PipelineK suite or naming heuristic."""
+def normalize_guarantee_status(raw_status):
+    """Normalize gate or stage status values into PASS, FAIL, or NOT_RUN."""
+    upper = str(raw_status or "").strip().upper()
+    if upper in ("PASS", "PASSED", "OK", "SUCCESS", "RECEIPT"):
+        return "PASS"
+    if upper in ("FAIL", "FAILED", "ERROR"):
+        return "FAIL"
+    return "NOT_RUN"
+
+
+def evaluate_delivery_verdict(
+    guarantees,
+    *,
+    extra_failed=False,
+    mode="run",
+    strict_delivery=True,
+):
+    """Compute the unified delivery verdict shared by selective and full modes.
+
+    A mandatory guarantee that is NOT_RUN never accredits delivery. Declared
+    optional guarantees (mandatory=False) that are NOT_RUN are recorded as
+    legitimate omissions and do not block unrelated guarantees. Any explicit
+    failure always yields FAIL and exit code 1 (except in plan mode).
+    """
+    passed = []
+    failed = []
+    mandatory_not_run = []
+    optional_not_run = []
+
+    for item in guarantees:
+        name = str(item.get("name") or item.get("gate") or item.get("stage") or "unknown")
+        status = normalize_guarantee_status(item.get("status"))
+        mandatory = bool(item.get("mandatory", True))
+        if status == "FAIL":
+            failed.append(name)
+        elif status == "PASS":
+            passed.append(name)
+        elif mandatory:
+            mandatory_not_run.append(name)
+        else:
+            optional_not_run.append(name)
+
+    if failed or extra_failed:
+        result = "FAIL"
+        accredited = False
+    elif mandatory_not_run:
+        result = "NOT_RUN"
+        accredited = False
+    elif guarantees:
+        result = "PASS"
+        accredited = True
+    else:
+        result = "NOT_RUN"
+        accredited = False
+
+    if mode == "plan":
+        exit_code = 0
+    elif result == "FAIL":
+        exit_code = 1
+    elif result == "NOT_RUN" and mandatory_not_run:
+        exit_code = 1 if strict_delivery else 0
+    else:
+        exit_code = 0
+
+    return {
+        "result": result,
+        "accredited": accredited,
+        "strict_delivery": bool(strict_delivery),
+        "passed": passed,
+        "failed": failed,
+        "mandatory_not_run": mandatory_not_run,
+        "optional_not_run": optional_not_run,
+        "exit_code": exit_code,
+    }
+
+
+def parse_cargo_test_command(command):
+    """Parse package and target selectors from a cargo test command string."""
+    raw = str(command or "").strip()
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+
+    if len(tokens) < 2 or tokens[0] != "cargo" or tokens[1] != "test":
+        return {
+            "is_cargo_test": False,
+            "package": None,
+            "lib": False,
+            "bins": False,
+            "bin_targets": [],
+            "doc": False,
+            "test_targets": [],
+            "all_tests": False,
+            "all_targets": False,
+            "has_explicit_target_filter": False,
+        }
+
+    package = None
+    lib = False
+    bins = False
+    bin_targets = []
+    doc = False
+    test_targets = []
+    all_tests = False
+    all_targets = False
+
+    idx = 2
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok == "--":
+            break
+        if tok in ("-p", "--package") and idx + 1 < len(tokens):
+            package = tokens[idx + 1]
+            idx += 2
+            continue
+        if tok.startswith("--package="):
+            package = tok.split("=", 1)[1]
+            idx += 1
+            continue
+        if tok == "--lib":
+            lib = True
+            idx += 1
+            continue
+        if tok == "--bins":
+            bins = True
+            idx += 1
+            continue
+        if tok == "--bin" and idx + 1 < len(tokens):
+            bin_targets.append(tokens[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("--bin="):
+            bin_targets.append(tok.split("=", 1)[1])
+            idx += 1
+            continue
+        if tok == "--doc":
+            doc = True
+            idx += 1
+            continue
+        if tok == "--test" and idx + 1 < len(tokens):
+            test_targets.append(tokens[idx + 1])
+            idx += 2
+            continue
+        if tok.startswith("--test="):
+            test_targets.append(tok.split("=", 1)[1])
+            idx += 1
+            continue
+        if tok == "--tests":
+            all_tests = True
+            idx += 1
+            continue
+        if tok == "--all-targets":
+            all_targets = True
+            idx += 1
+            continue
+        idx += 1
+
+    has_explicit_target_filter = (
+        any((lib, bins, bin_targets, doc, test_targets))
+        and not all_tests
+        and not all_targets
+    )
+    return {
+        "is_cargo_test": True,
+        "package": package,
+        "lib": lib,
+        "bins": bins,
+        "bin_targets": bin_targets,
+        "doc": doc,
+        "test_targets": test_targets,
+        "all_tests": all_tests,
+        "all_targets": all_targets,
+        "has_explicit_target_filter": has_explicit_target_filter,
+    }
+
+
+def _source_references_env(src_path, env_var):
+    """Return True if the single target source file references env_var."""
+    if not src_path or not os.path.isfile(src_path):
+        return False
+    try:
+        with open(src_path, encoding="utf-8", errors="replace") as handle:
+            return env_var in handle.read()
+    except OSError:
+        return False
+
+
+def classify_target_requirements(target_name, target_kind, src_path, target_to_suite):
+    """Classify isolation and runtime requirements for one target of one package."""
+    if target_kind in ("lib", "bin", "doc"):
+        suite = "fast doctests" if target_kind == "doc" else "fast (unit and contract)"
+        return {
+            "target_kind": target_kind,
+            "suite": suite,
+            "isolation": "isolated",
+            "parallelizable": True,
+            "shared_resources": [],
+            "test_threads": None,
+            "pure": True,
+            "required_env": [],
+            "requires_dgraph": False,
+            "requires_podman": False,
+        }
+
     suite_name = target_to_suite.get(target_name)
     if suite_name is not None:
-        return classify_suite_resources(suite_name)
-    # Heuristic fallback when pipeline.kts is absent (e.g. minimal fixture repos).
-    lower = target_name.lower()
-    if any(token in lower for token in ("dgraph", "_it", "oci_e2e", "compose", "podman", "backup_restore", "ha_failover")):
+        base = classify_suite_resources(suite_name)
+        if suite_name in ISOLATED_SUITES:
+            return {
+                "target_kind": "test",
+                **base,
+                "pure": True,
+                "required_env": [],
+                "requires_dgraph": False,
+                "requires_podman": False,
+            }
+        if suite_name == "integration (dgraph)":
+            return {
+                "target_kind": "test",
+                **base,
+                "pure": False,
+                "required_env": ["HODEI_GRAPH_IT_ENDPOINT"],
+                "requires_dgraph": True,
+                "requires_podman": True,
+            }
+        lower = target_name.lower()
+        file_exists = bool(src_path and os.path.isfile(src_path))
+        needs_ep = (
+            _source_references_env(src_path, "HODEI_GRAPH_IT_ENDPOINT")
+            if file_exists
+            else any(tok in lower for tok in ("dgraph", "_it"))
+        )
         return {
+            "target_kind": "test",
+            **base,
+            "pure": False,
+            "required_env": ["HODEI_GRAPH_IT_ENDPOINT"] if needs_ep else [],
+            "requires_dgraph": needs_ep,
+            "requires_podman": "podman" in base.get("shared_resources", []),
+        }
+
+    # Target is not listed in pipeline.kts (e.g. fixture repos or newly added tests).
+    # Inspect only this target's own source file, never unrelated package directories.
+    lower = target_name.lower()
+    file_exists = bool(src_path and os.path.isfile(src_path))
+    src_has_ep = _source_references_env(src_path, "HODEI_GRAPH_IT_ENDPOINT") if file_exists else False
+    name_is_dgraph_it = any(tok in lower for tok in ("dgraph", "_it"))
+    name_is_podman = any(
+        tok in lower for tok in ("oci_e2e", "compose", "podman", "backup_restore", "ha_failover")
+    )
+    needs_ep = src_has_ep or (name_is_dgraph_it and not file_exists)
+
+    if needs_ep:
+        return {
+            "target_kind": "test",
             "suite": "exclusive-inferred",
             "isolation": "exclusive",
             "parallelizable": False,
             "shared_resources": ["dgraph", "podman", "ports"],
             "test_threads": 1,
+            "pure": False,
+            "required_env": ["HODEI_GRAPH_IT_ENDPOINT"],
+            "requires_dgraph": True,
+            "requires_podman": True,
+        }
+    if name_is_dgraph_it or name_is_podman:
+        return {
+            "target_kind": "test",
+            "suite": "exclusive-inferred",
+            "isolation": "exclusive",
+            "parallelizable": False,
+            "shared_resources": ["dgraph", "podman", "ports"],
+            "test_threads": 1,
+            "pure": False,
+            "required_env": [],
+            "requires_dgraph": False,
+            "requires_podman": True,
         }
     return {
+        "target_kind": "test",
         "suite": "fast (unit and contract)",
         "isolation": "isolated",
         "parallelizable": True,
         "shared_resources": [],
         "test_threads": None,
+        "pure": True,
+        "required_env": [],
+        "requires_dgraph": False,
+        "requires_podman": False,
+    }
+
+
+def resolve_gate_targets(command, pkg_obj, target_to_suite):
+    """Resolve the exact list of targets selected by a cargo test command."""
+    parsed = parse_cargo_test_command(command)
+    if not parsed["is_cargo_test"]:
+        return []
+
+    lib_targets = []
+    bin_targets = []
+    test_targets_by_name = {}
+    if pkg_obj is not None:
+        lib_targets = [
+            t
+            for t in pkg_obj.targets
+            if any(k in ("lib", "rlib", "cdylib", "dylib", "proc-macro") for k in t["kind"])
+        ]
+        bin_targets = [t for t in pkg_obj.targets if "bin" in t["kind"]]
+        test_targets_by_name = {
+            t["name"]: t for t in pkg_obj.targets if "test" in t["kind"]
+        }
+
+    resolved = []
+    if parsed["has_explicit_target_filter"]:
+        if parsed["lib"]:
+            src = lib_targets[0]["src_path"] if lib_targets else None
+            resolved.append(
+                {
+                    "target": "lib",
+                    **classify_target_requirements("lib", "lib", src, target_to_suite),
+                }
+            )
+        if parsed["bins"]:
+            if bin_targets:
+                for bt in bin_targets:
+                    resolved.append(
+                        {
+                            "target": f"bin:{bt['name']}",
+                            **classify_target_requirements(
+                                bt["name"], "bin", bt["src_path"], target_to_suite
+                            ),
+                        }
+                    )
+            else:
+                resolved.append(
+                    {
+                        "target": "bins",
+                        **classify_target_requirements("bins", "bin", None, target_to_suite),
+                    }
+                )
+        for bname in parsed["bin_targets"]:
+            bmeta = next((t for t in bin_targets if t["name"] == bname), None)
+            resolved.append(
+                {
+                    "target": f"bin:{bname}",
+                    **classify_target_requirements(
+                        bname, "bin", bmeta["src_path"] if bmeta else None, target_to_suite
+                    ),
+                }
+            )
+        if parsed["doc"]:
+            resolved.append(
+                {
+                    "target": "doc",
+                    **classify_target_requirements("doc", "doc", None, target_to_suite),
+                }
+            )
+        for tname in parsed["test_targets"]:
+            tmeta = test_targets_by_name.get(tname)
+            src = tmeta["src_path"] if tmeta else None
+            resolved.append(
+                {
+                    "target": tname,
+                    **classify_target_requirements(tname, "test", src, target_to_suite),
+                }
+            )
+        return resolved
+
+    if pkg_obj is None:
+        return []
+
+    if lib_targets:
+        resolved.append(
+            {
+                "target": "lib",
+                **classify_target_requirements(
+                    "lib", "lib", lib_targets[0]["src_path"], target_to_suite
+                ),
+            }
+        )
+    for tname in sorted(test_targets_by_name):
+        src = test_targets_by_name[tname]["src_path"]
+        resolved.append(
+            {
+                "target": tname,
+                **classify_target_requirements(tname, "test", src, target_to_suite),
+            }
+        )
+    if not resolved and bin_targets:
+        for bt in bin_targets:
+            resolved.append(
+                {
+                    "target": f"bin:{bt['name']}",
+                    **classify_target_requirements(
+                        bt["name"], "bin", bt["src_path"], target_to_suite
+                    ),
+                }
+            )
+    return resolved
+
+
+def _build_target_command(package_name, targets):
+    """Build a cargo test command targeting a specific list of resolved targets."""
+    args = ["cargo", "test", "-p", package_name]
+    has_lib = any(t["target_kind"] == "lib" for t in targets)
+    bin_names = [
+        t["target"].split(":", 1)[1]
+        for t in targets
+        if t["target_kind"] == "bin" and ":" in t["target"]
+    ]
+    test_names = sorted(t["target"] for t in targets if t["target_kind"] == "test")
+    if has_lib:
+        args.append("--lib")
+    for bname in sorted(set(bin_names)):
+        args.extend(["--bin", bname])
+    for tname in test_names:
+        args.extend(["--test", tname])
+    return " ".join(args)
+
+
+def compute_gate_requirements(gate, pkg_obj, target_to_suite, command_override=None):
+    """Declare explicit target-scoped runtime requirements for a gate."""
+    kind = gate.get("kind") or ""
+    command = command_override if command_override is not None else (gate.get("command") or "")
+    existing_req = gate.get("requirements") if isinstance(gate.get("requirements"), dict) else {}
+    strict_require_it = bool(existing_req.get("strict_require_it", False))
+
+    parsed = parse_cargo_test_command(command)
+    if parsed["is_cargo_test"]:
+        targets = resolve_gate_targets(command, pkg_obj, target_to_suite)
+        pure_targets = [t["target"] for t in targets if t["pure"]]
+        integration_targets = [t["target"] for t in targets if not t["pure"]]
+        gated_targets = [t["target"] for t in targets if t["required_env"]]
+        required_env = sorted({var for t in targets for var in t["required_env"]})
+        requires_dgraph = any(t["requires_dgraph"] for t in targets)
+        requires_podman = any(t["requires_podman"] for t in targets)
+        pure = not integration_targets and not required_env
+
+        if parsed["has_explicit_target_filter"]:
+            if (
+                parsed["lib"]
+                and not parsed["test_targets"]
+                and not parsed["bins"]
+                and not parsed["bin_targets"]
+                and not parsed["doc"]
+            ):
+                scope = "lib"
+            elif (
+                parsed["doc"]
+                and not parsed["test_targets"]
+                and not parsed["lib"]
+                and not parsed["bins"]
+                and not parsed["bin_targets"]
+            ):
+                scope = "doc"
+            elif (
+                (parsed["bins"] or parsed["bin_targets"])
+                and not parsed["test_targets"]
+                and not parsed["lib"]
+                and not parsed["doc"]
+            ):
+                scope = "bin"
+            else:
+                scope = "target"
+        else:
+            scope = "package"
+
+        result = {
+            "scope": scope,
+            "pure": pure,
+            "required_env": required_env,
+            "requires_dgraph": requires_dgraph,
+            "requires_podman": requires_podman,
+            "strict_require_it": strict_require_it,
+            "pure_targets": pure_targets,
+            "integration_targets": integration_targets,
+            "gated_targets": gated_targets,
+        }
+        pkg_name = parsed["package"] or gate.get("package")
+        if pkg_name and pure_targets and integration_targets:
+            pure_objs = [t for t in targets if t["pure"]]
+            int_objs = [t for t in targets if not t["pure"]]
+            result["pure_command"] = _build_target_command(pkg_name, pure_objs)
+            result["integration_command"] = _build_target_command(pkg_name, int_objs)
+        return result
+
+    if kind == "compose":
+        return {
+            "scope": "script",
+            "pure": False,
+            "required_env": [],
+            "requires_dgraph": False,
+            "requires_podman": True,
+            "strict_require_it": strict_require_it,
+            "pure_targets": [],
+            "integration_targets": [],
+            "gated_targets": [],
+        }
+    if kind == "helm":
+        return {
+            "scope": "script",
+            "pure": False,
+            "required_env": [],
+            "requires_dgraph": False,
+            "requires_podman": False,
+            "strict_require_it": strict_require_it,
+            "pure_targets": [],
+            "integration_targets": [],
+            "gated_targets": [],
+        }
+    return {
+        "scope": "none",
+        "pure": True,
+        "required_env": [],
+        "requires_dgraph": False,
+        "requires_podman": False,
+        "strict_require_it": strict_require_it,
+        "pure_targets": [],
+        "integration_targets": [],
+        "gated_targets": [],
+    }
+
+
+def evaluate_gate_precondition(
+    gate,
+    *,
+    by_name=None,
+    target_to_suite=None,
+    command_override=None,
+    env=None,
+):
+    """Evaluate target-scoped precondition for a gate before compilation or execution.
+
+    Returns (status, note) where status is one of OK, NOT_RUN, or FAIL.
+    Pure targets (such as --lib or isolated integration tests of a mixed package)
+    always evaluate to OK without requiring Dgraph or HODEI_REQUIRE_IT.
+    When an integration target requires an absent environment variable (such as
+    HODEI_GRAPH_IT_ENDPOINT), returns FAIL if HODEI_REQUIRE_IT=1 is set in the
+    environment or strict_require_it is declared on the gate, and NOT_RUN otherwise.
+    """
+    env = os.environ if env is None else env
+    by_name = by_name or {}
+    target_to_suite = target_to_suite or {}
+
+    base_command = gate.get("command") or ""
+    effective_command = command_override if command_override is not None else base_command
+    parsed = parse_cargo_test_command(effective_command)
+    if not parsed["is_cargo_test"]:
+        return ("OK", "")
+
+    use_declared = (
+        (command_override is None or command_override == base_command)
+        and isinstance(gate.get("requirements"), dict)
+        and "required_env" in gate["requirements"]
+    )
+    if use_declared:
+        reqs = gate["requirements"]
+    else:
+        pkg_name = parsed["package"] or gate.get("package")
+        pkg_obj = by_name.get(pkg_name) if pkg_name else None
+        reqs = compute_gate_requirements(
+            gate, pkg_obj, target_to_suite, command_override=effective_command
+        )
+
+    required_env = list(reqs.get("required_env") or [])
+    missing_env = [var for var in required_env if not str(env.get(var) or "").strip()]
+    if not missing_env:
+        return ("OK", "")
+
+    strict_require_it = (
+        str(env.get("HODEI_REQUIRE_IT") or "").strip() == "1"
+        or bool(reqs.get("strict_require_it", False))
+    )
+    missing_str = ", ".join(missing_env)
+    pkg_label = parsed["package"] or gate.get("package") or gate.get("gate") or "unknown"
+    gated = reqs.get("gated_targets") or reqs.get("integration_targets") or ["*_it"]
+    targets_label = ", ".join(gated)
+
+    if strict_require_it:
+        return (
+            "FAIL",
+            f"HODEI_REQUIRE_IT=1 activo para {pkg_label} ({targets_label}) pero {missing_str} no esta definida",
+        )
+    return (
+        "NOT_RUN",
+        f"{missing_str} no esta definida: los targets de integracion ({targets_label}) de {pkg_label} se saltan a si mismos y no prueban nada",
+    )
+
+
+def classify_target_resources(target_name, target_to_suite):
+    """Classify a single integration test target by its PipelineK suite or naming heuristic."""
+    info = classify_target_requirements(target_name, "test", None, target_to_suite)
+    return {
+        "suite": info["suite"],
+        "isolation": info["isolation"],
+        "parallelizable": info["parallelizable"],
+        "shared_resources": info["shared_resources"],
+        "test_threads": info["test_threads"],
     }
 
 
@@ -404,13 +983,26 @@ def deduplicate_targets(target_entries):
                 )
                 existing["shared_resources"] = merged_res
                 existing["test_threads"] = 1
+            merged_env = sorted(
+                set(existing.get("required_env") or [])
+                | set(item.get("required_env") or [])
+            )
+            if merged_env:
+                existing["required_env"] = merged_env
+                existing["pure"] = False
+            if item.get("requires_dgraph"):
+                existing["requires_dgraph"] = True
+                existing["pure"] = False
+            if item.get("requires_podman"):
+                existing["requires_podman"] = True
+                existing["pure"] = False
     for entry in ordered:
         entry["reason"] = "; ".join(entry["reasons"])
     return ordered
 
 
 def deduplicate_gates(gates):
-    """Deduplicate gates and subsume narrow test-target gates already covered by test:<pkg>."""
+    """Deduplicate gates and subsume narrow test-target gates already covered by wider gates."""
     deduped = []
     by_name = {}
     subsumed = []
@@ -427,21 +1019,39 @@ def deduplicate_gates(gates):
         by_name[name] = copy
         deduped.append(copy)
 
-    # Identify packages whose full test suite (`cargo test -p <pkg>`) is already scheduled.
-    full_test_packages = {
-        gate["package"]: gate
-        for gate in deduped
-        if gate["kind"] == "test" and gate.get("package") and "--test " not in gate.get("command", "")
-    }
+    # Identify packages whose full test suite (`cargo test -p <pkg>`) is already scheduled,
+    # as well as multi-target gates (e.g. split pure/it gates) covering specific targets.
+    full_test_packages = {}
+    target_coverers = {}
+    for gate in deduped:
+        if gate["kind"] != "test":
+            continue
+        parsed = parse_cargo_test_command(gate.get("command", ""))
+        pkg_name = parsed["package"] or gate.get("package")
+        if not parsed["is_cargo_test"] or not pkg_name:
+            continue
+        if not parsed["has_explicit_target_filter"]:
+            full_test_packages[pkg_name] = gate
+        elif len(parsed["test_targets"]) > 1 or parsed["lib"]:
+            for tname in parsed["test_targets"]:
+                target_coverers[(pkg_name, tname)] = gate
 
-    # Second pass: drop narrow `--test <target>` gates already executed by `test:<pkg>`.
+    # Second pass: drop narrow `--test <target>` gates already executed by a covering gate.
     final_gates = []
     for gate in deduped:
-        cmd = gate.get("command", "")
-        match = re.match(r"^cargo test -p (\S+) --test (\S+)$", cmd)
-        if match:
-            pkg_name, target_name = match.group(1), match.group(2)
-            covering = full_test_packages.get(pkg_name)
+        parsed = parse_cargo_test_command(gate.get("command", ""))
+        if (
+            parsed["is_cargo_test"]
+            and parsed["package"]
+            and len(parsed["test_targets"]) == 1
+            and not parsed["lib"]
+            and not parsed["bins"]
+            and not parsed["bin_targets"]
+            and not parsed["doc"]
+        ):
+            pkg_name = parsed["package"]
+            target_name = parsed["test_targets"][0]
+            covering = full_test_packages.get(pkg_name) or target_coverers.get((pkg_name, target_name))
             if covering is not None and covering is not gate:
                 if gate["reason"] and gate["reason"] not in covering["reason"]:
                     covering["reason"] = f"{covering['reason']}; {gate['reason']}"
@@ -734,20 +1344,14 @@ def detect_causes(files, packages, root):
 # ───────────────────────── el plan ─────────────────────────
 
 
-def _package_isolation(package, target_to_suite):
-    """Determine if a package's test targets are all isolated or require exclusive serialization."""
-    test_targets = [
-        target["name"]
-        for target in package.targets
-        if "test" in target["kind"]
-    ]
+def _isolation_from_targets(targets):
+    """Aggregate isolation metadata from resolved target requirement entries."""
     shared_resources = set()
     exclusive = False
-    for target_name in test_targets:
-        info = classify_target_resources(target_name, target_to_suite)
-        if not info["parallelizable"]:
+    for info in targets:
+        if not info.get("parallelizable", False):
             exclusive = True
-            shared_resources.update(info["shared_resources"])
+            shared_resources.update(info.get("shared_resources") or [])
     if exclusive:
         return {
             "isolation": "exclusive",
@@ -763,7 +1367,23 @@ def _package_isolation(package, target_to_suite):
     }
 
 
-def _gate_isolation(kind, package_obj, target_name, target_to_suite):
+def _package_isolation(package, target_to_suite):
+    """Determine if a package's test targets are all isolated or require exclusive serialization."""
+    test_targets = [
+        target
+        for target in package.targets
+        if "test" in target["kind"]
+    ]
+    resolved = [
+        classify_target_requirements(
+            target["name"], "test", target.get("src_path"), target_to_suite
+        )
+        for target in test_targets
+    ]
+    return _isolation_from_targets(resolved)
+
+
+def _gate_isolation(kind, package_obj, target_name, target_to_suite, command=None):
     """Return resource-isolation metadata for a gate."""
     if kind in ("fmt", "clippy", "openapi", "scripts", "frontend"):
         return {
@@ -786,8 +1406,22 @@ def _gate_isolation(kind, package_obj, target_name, target_to_suite):
             "shared_resources": ["helm", "ports"],
             "test_threads": 1,
         }
+    if command:
+        parsed = parse_cargo_test_command(command)
+        if parsed["is_cargo_test"] and parsed["has_explicit_target_filter"]:
+            targets = resolve_gate_targets(command, package_obj, target_to_suite)
+            if targets:
+                return _isolation_from_targets(targets)
     if target_name:
-        info = classify_target_resources(target_name, target_to_suite)
+        src_path = None
+        if package_obj is not None:
+            tmeta = next(
+                (t for t in package_obj.targets if t["name"] == target_name and "test" in t["kind"]),
+                None,
+            )
+            if tmeta is not None:
+                src_path = tmeta.get("src_path")
+        info = classify_target_requirements(target_name, "test", src_path, target_to_suite)
         return {
             "isolation": info["isolation"],
             "parallelizable": info["parallelizable"],
@@ -804,49 +1438,186 @@ def _gate_isolation(kind, package_obj, target_name, target_to_suite):
     }
 
 
-def _build_compile_plan(gates):
-    """Group cargo test gates sharing the default profile/features into one compile-once step."""
-    packages = []
-    narrow_targets = []
-    covered_gates = []
+def _compile_command_for_filtered_gates(gates):
+    """Build a single `cargo test --no-run --message-format=json` command for target-filtered gates."""
+    lib_packages = set()
+    bins_packages = set()
+    bin_targets = set()
+    test_targets = set()
+    covered = []
 
     for gate in gates:
-        cmd = gate.get("command", "")
-        if not cmd.startswith("cargo test "):
+        parsed = parse_cargo_test_command(gate.get("command", ""))
+        if not parsed["is_cargo_test"]:
             continue
-        covered_gates.append(gate["gate"])
-        narrow = re.match(r"^cargo test -p (\S+) --test (\S+)$", cmd)
-        if narrow:
-            narrow_targets.append((narrow.group(1), narrow.group(2)))
-        elif gate.get("package"):
-            if gate["package"] not in packages:
-                packages.append(gate["package"])
+        pkg = parsed["package"] or gate.get("package")
+        if not pkg:
+            continue
+        added_any = False
+        if parsed["lib"]:
+            lib_packages.add(pkg)
+            added_any = True
+        if parsed["bins"]:
+            bins_packages.add(pkg)
+            added_any = True
+        for bname in parsed["bin_targets"]:
+            bin_targets.add((pkg, bname))
+            added_any = True
+        for tname in parsed["test_targets"]:
+            test_targets.add((pkg, tname))
+            added_any = True
+        if added_any:
+            covered.append(gate["gate"])
 
-    if not covered_gates:
+    if not covered:
+        return None, []
+
+    args = ["cargo", "test", "--no-run", "--message-format=json"]
+    pkgs_with_flags = sorted(
+        lib_packages
+        | bins_packages
+        | {pkg for pkg, _ in bin_targets}
+        | {pkg for pkg, _ in test_targets}
+    )
+    for pkg in pkgs_with_flags:
+        args.extend(["-p", pkg])
+    if lib_packages:
+        args.append("--lib")
+    if bins_packages:
+        args.append("--bins")
+    for _pkg, bname in sorted(bin_targets):
+        args.extend(["--bin", bname])
+    for _pkg, tname in sorted(test_targets):
+        args.extend(["--test", tname])
+    return " ".join(args), covered
+
+
+def _build_compile_command_for_gates(gates):
+    """Build a single cargo test --no-run command covering a homogeneous set of gates."""
+    full_packages = set()
+    full_gates = []
+    filtered_gates = []
+
+    for gate in gates:
+        parsed = parse_cargo_test_command(gate.get("command", ""))
+        if not parsed["is_cargo_test"]:
+            continue
+        pkg = parsed["package"] or gate.get("package")
+        if not pkg:
+            continue
+        if parsed["has_explicit_target_filter"]:
+            filtered_gates.append(gate)
+        else:
+            full_packages.add(pkg)
+            full_gates.append(gate["gate"])
+
+    if full_packages and not filtered_gates:
+        args = ["cargo", "test", "--no-run", "--message-format=json"]
+        for pkg in sorted(full_packages):
+            args.extend(["-p", pkg])
+        return " ".join(args), full_gates
+
+    if filtered_gates and not full_packages:
+        return _compile_command_for_filtered_gates(filtered_gates)
+
+    if full_packages and filtered_gates:
+        # Filtered gates whose package is already in full_packages are covered by full_packages;
+        # otherwise fall back to compiling all referenced packages without narrowing flags so
+        # Cargo still compiles full_packages integration targets.
+        all_pkgs = set(full_packages)
+        covered = list(full_gates)
+        for gate in filtered_gates:
+            parsed = parse_cargo_test_command(gate.get("command", ""))
+            pkg = parsed["package"] or gate.get("package")
+            if pkg:
+                all_pkgs.add(pkg)
+                covered.append(gate["gate"])
+        args = ["cargo", "test", "--no-run", "--message-format=json"]
+        for pkg in sorted(all_pkgs):
+            args.extend(["-p", pkg])
+        return " ".join(args), covered
+
+    return None, []
+
+
+def _build_compile_plan(gates):
+    """Group cargo test gates sharing the default profile/features into compile-once steps."""
+    full_packages = set()
+    full_gates = []
+    filtered_gates = []
+
+    for gate in gates:
+        parsed = parse_cargo_test_command(gate.get("command", ""))
+        if not parsed["is_cargo_test"]:
+            continue
+        pkg = parsed["package"] or gate.get("package")
+        if not pkg:
+            continue
+        if parsed["has_explicit_target_filter"]:
+            # Pure --doc gates have no compiled test executable for --no-run.
+            if (
+                parsed["doc"]
+                and not parsed["lib"]
+                and not parsed["bins"]
+                and not parsed["bin_targets"]
+                and not parsed["test_targets"]
+            ):
+                gate["compile_group"] = None
+                continue
+            filtered_gates.append((pkg, gate))
+        else:
+            full_packages.add(pkg)
+            full_gates.append(gate)
+
+    if not full_gates and not filtered_gates:
         return []
 
-    # --message-format=json: the compile log then carries one
-    # `compiler-artifact` message per built unit -- including FRESH units
-    # -- with the executable path. The executor turns those into the
-    # artifact manifest that binds every execution receipt to the compiled
-    # SHA (HSP-398 F15): a receipt is only reusable while the artifact it
-    # was recorded against is byte-identical to the current build.
-    args = ["cargo", "test", "--no-run", "--message-format=json"]
-    for pkg in sorted(packages):
-        args.extend(["-p", pkg])
-    for pkg, target in sorted(set(narrow_targets)):
-        if pkg not in packages:
-            args.extend(["-p", pkg, "--test", target])
+    # Narrow gates whose package is already built in full share the default-profile build.
+    covered_by_full = []
+    standalone_filtered = []
+    for pkg, gate in filtered_gates:
+        if pkg in full_packages:
+            covered_by_full.append(gate)
+        else:
+            standalone_filtered.append(gate)
 
-    return [
-        {
-            "group": "default-profile",
-            "features": "default",
-            "profile": "test",
-            "command": " ".join(args),
-            "gates": covered_gates,
-        }
-    ]
+    groups = []
+
+    if full_gates:
+        args = ["cargo", "test", "--no-run", "--message-format=json"]
+        for pkg in sorted(full_packages):
+            args.extend(["-p", pkg])
+        default_gate_names = [g["gate"] for g in full_gates] + [g["gate"] for g in covered_by_full]
+        for g in full_gates + covered_by_full:
+            g["compile_group"] = "default-profile"
+        groups.append(
+            {
+                "group": "default-profile",
+                "features": "default",
+                "profile": "test",
+                "command": " ".join(args),
+                "gates": default_gate_names,
+            }
+        )
+
+    if standalone_filtered:
+        cmd, covered = _compile_command_for_filtered_gates(standalone_filtered)
+        if cmd and covered:
+            group_name = "default-profile" if not groups else "target-filtered"
+            for g in standalone_filtered:
+                if g["gate"] in covered:
+                    g["compile_group"] = group_name
+            groups.append(
+                {
+                    "group": group_name,
+                    "features": "default",
+                    "profile": "test",
+                    "command": cmd,
+                    "gates": covered,
+                }
+            )
+
+    return groups
 
 
 def build_plan(args, files):
@@ -958,31 +1729,32 @@ def build_plan(args, files):
     # ── gates ──
 
     gates = []
+    # A package that mixes pure targets with shared-resource targets is
+    # split by default: the pure half runs without the external resources,
+    # and the shared half declares what it needs. Keeping both in one gate
+    # would make the pure half hostage to an endpoint it never uses, and
+    # would compile the shared targets even when they cannot run.
+    split_targets = not bool(getattr(args, "no_split_targets", False))
 
-    def add_gate(gate, kind, package, command, reason, target_name=None):
+    def add_gate(gate, kind, package, command, reason, target_name=None, mandatory=True):
         pkg_obj = by_name.get(package) if package else None
-        isolation = _gate_isolation(kind, pkg_obj, target_name, target_to_suite)
-        gates.append(
-            {
-                "gate": gate,
-                "kind": kind,
-                "package": package,
-                "command": command,
-                "reason": reason,
-                # HSP-398 F14: everything this planner selects because
-                # something relevant changed is a MANDATORY guarantee. A
-                # mandatory guarantee without an executed result forces
-                # NOT_RUN of the report and a non-zero exit; a legitimate
-                # skip is only ever an omission declared optional (the
-                # declared-skips machinery of the executor validates each
-                # omission against the declaration the toolchain itself
-                # produces). The field is the declaration point of the
-                # plan: an external plan may declare `mandatory: false`.
-                "mandatory": True,
-                "compile_group": "default-profile" if command.startswith("cargo test ") else None,
-                **isolation,
-            }
+        isolation = _gate_isolation(
+            kind, pkg_obj, target_name, target_to_suite, command=command
         )
+        gate_entry = {
+            "gate": gate,
+            "kind": kind,
+            "package": package,
+            "command": command,
+            "reason": reason,
+            "mandatory": bool(mandatory),
+            "compile_group": "default-profile" if command.startswith("cargo test ") else None,
+            **isolation,
+        }
+        gate_entry["requirements"] = compute_gate_requirements(
+            gate_entry, pkg_obj, target_to_suite
+        )
+        gates.append(gate_entry)
 
     for package_name in sorted(scope):
         package = by_name.get(package_name)
@@ -1038,13 +1810,34 @@ def build_plan(args, files):
                 )
 
         if args.tests and (reasons or entry["graph"]):
-            add_gate(
-                f"test:{package_name}",
-                "test",
-                package_name,
-                f"cargo test -p {package_name}",
-                f"{test_reason}: sus pruebas pueden cambiar de resultado",
+            pkg_targets = resolve_gate_targets(
+                f"cargo test -p {package_name}", package, target_to_suite
             )
+            pure_objs = [t for t in pkg_targets if t["pure"]]
+            non_pure_objs = [t for t in pkg_targets if not t["pure"]]
+            if split_targets and pure_objs and non_pure_objs:
+                add_gate(
+                    f"test:{package_name}:pure",
+                    "test",
+                    package_name,
+                    _build_target_command(package_name, pure_objs),
+                    f"{test_reason}: targets puros del paquete sin dependencias externas",
+                )
+                add_gate(
+                    f"test:{package_name}:it",
+                    "test",
+                    package_name,
+                    _build_target_command(package_name, non_pure_objs),
+                    f"{test_reason}: targets de integracion con recursos compartidos",
+                )
+            else:
+                add_gate(
+                    f"test:{package_name}",
+                    "test",
+                    package_name,
+                    f"cargo test -p {package_name}",
+                    f"{test_reason}: sus pruebas pueden cambiar de resultado",
+                )
 
     # Repository-level gates.
     if "openapi" in cause_names or args.force_openapi:
@@ -1146,55 +1939,24 @@ def build_plan(args, files):
         if gate["gate"] == CI_SUITES_GATE and gate["kind"] == "ci_suites":
             gate["package"] = None
 
-    # Build deduplicated target inventory across all scheduled test gates.
+    # Build deduplicated target inventory with explicit per-target requirements.
     raw_targets = []
     for gate in gates:
         cmd = gate.get("command", "")
-        if not cmd.startswith("cargo test "):
+        parsed = parse_cargo_test_command(cmd)
+        if not parsed["is_cargo_test"]:
             continue
-        narrow = re.match(r"^cargo test -p (\S+) --test (\S+)$", cmd)
-        if narrow:
-            pkg_name, target_name = narrow.group(1), narrow.group(2)
-            info = classify_target_resources(target_name, target_to_suite)
+        pkg_name = parsed["package"] or gate.get("package")
+        pkg_obj = by_name.get(pkg_name) if pkg_name else None
+        for info in resolve_gate_targets(cmd, pkg_obj, target_to_suite):
             raw_targets.append(
                 {
                     "package": pkg_name,
-                    "target": target_name,
                     "gate": gate["gate"],
                     "reason": gate["reason"],
                     **info,
                 }
             )
-        elif gate.get("package") and gate["package"] in by_name:
-            pkg = by_name[gate["package"]]
-            pkg_test_targets = sorted(
-                t["name"] for t in pkg.targets if "test" in t["kind"]
-            )
-            if not pkg_test_targets:
-                raw_targets.append(
-                    {
-                        "package": pkg.name,
-                        "target": "lib",
-                        "gate": gate["gate"],
-                        "reason": gate["reason"],
-                        "suite": "fast (unit and contract)",
-                        "isolation": "isolated",
-                        "parallelizable": True,
-                        "shared_resources": [],
-                        "test_threads": None,
-                    }
-                )
-            for target_name in pkg_test_targets:
-                info = classify_target_resources(target_name, target_to_suite)
-                raw_targets.append(
-                    {
-                        "package": pkg.name,
-                        "target": target_name,
-                        "gate": gate["gate"],
-                        "reason": gate["reason"],
-                        **info,
-                    }
-                )
     selected_targets = deduplicate_targets(raw_targets)
     compile_plan = _build_compile_plan(gates)
 
@@ -1369,7 +2131,7 @@ def _load_artifact_manifest(path):
 
 
 def _artifact_digest_for_gate(gate, manifest):
-    """SHA256 over the compiled test artifacts of the gate's package."""
+    """SHA256 over the compiled test artifacts of the gate's selected targets."""
     compile_group = gate.get("compile_group")
     package = gate.get("package")
     if not compile_group or not package:
@@ -1377,6 +2139,16 @@ def _artifact_digest_for_gate(gate, manifest):
     rows = manifest.get(compile_group, {}).get(package, [])
     if not rows:
         return "-"
+    parsed = parse_cargo_test_command(gate.get("command", ""))
+    if parsed["is_cargo_test"] and parsed["has_explicit_target_filter"]:
+        wanted = set(parsed["test_targets"]) | set(parsed["bin_targets"])
+        if parsed["lib"]:
+            wanted.add(package)
+            wanted.add(package.replace("-", "_"))
+        if wanted:
+            matched = [row for row in rows if row[0] in wanted]
+            if matched:
+                rows = matched
     digest = hashlib.sha256()
     for target, executable, sha in sorted(rows):
         digest.update(target.encode("utf-8"))
@@ -1481,13 +2253,16 @@ def safe_receipt_name(gate_name):
 def relevant_env_for_gate(gate):
     """The non-secret environment variables the gate's kind can answer to.
 
-    Declared per kind, never collected from the whole environment: only
-    inputs a guarantee genuinely reads (integration endpoints, toolchain
-    selectors, container runtimes) enter receipt identity; the rest of the
-    host stays out of it on purpose.
+    Declared per kind and augmented with any target-scoped required_env from
+    the gate's requirements, never collected from the whole environment.
     """
     kind = gate.get("kind") or ""
-    return RELEVANT_ENV_BY_KIND.get(kind, ())
+    base = list(RELEVANT_ENV_BY_KIND.get(kind, ()))
+    reqs = gate.get("requirements") if isinstance(gate.get("requirements"), dict) else {}
+    for var in reqs.get("required_env") or ():
+        if var not in base:
+            base.append(var)
+    return tuple(base)
 
 
 def compute_relevant_environment(gate):
@@ -2326,6 +3101,156 @@ def gate_resources(phases):
     }
 
 
+def _clean_sep_field(value, fallback="-"):
+    sep = "\x1f"
+    if value is None or value == "":
+        return fallback
+    return str(value).replace("\r", " ").replace("\n", " ").replace(sep, " ")
+
+
+def _load_target_context(args, root):
+    """Load pipeline suite map and workspace packages when needed for preflight."""
+    target_to_suite = {}
+    for suite_name, targets in parse_pipeline_suites(root).items():
+        for target_name in targets:
+            target_to_suite[target_name] = suite_name
+    by_name = {}
+    try:
+        metadata = _load_metadata_cached(args, root)
+        by_name = {pkg.name: pkg for pkg in build_packages(metadata)}
+    except (SystemExit, Exception):
+        by_name = {}
+    return by_name, target_to_suite
+
+
+def cmd_preflight(args):
+    """Evaluate target-scoped precondition for a single gate and command."""
+    root = os.path.abspath(args.root)
+    gate = {"gate": args.gate, "kind": "test", "command": args.command or ""}
+    if args.plan and os.path.isfile(args.plan):
+        try:
+            with open(args.plan, encoding="utf-8") as handle:
+                plan = json.load(handle)
+            found = next((g for g in plan.get("gates", []) if g.get("gate") == args.gate), None)
+            if found is not None:
+                gate = found
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    effective_command = args.command if args.command else gate.get("command", "")
+    needs_context = not (
+        effective_command == gate.get("command", "")
+        and isinstance(gate.get("requirements"), dict)
+        and "required_env" in gate["requirements"]
+    )
+    by_name = {}
+    target_to_suite = {}
+    if needs_context and parse_cargo_test_command(effective_command)["is_cargo_test"]:
+        by_name, target_to_suite = _load_target_context(args, root)
+
+    status, note = evaluate_gate_precondition(
+        gate,
+        by_name=by_name,
+        target_to_suite=target_to_suite,
+        command_override=effective_command,
+    )
+    print(f"STATUS\t{status}")
+    print(f"NOTE\t{note}")
+    return 0
+
+
+def cmd_preflight_plan(args):
+    """Evaluate preconditions for all plan gates before compilation and filter compile_plan."""
+    with open(args.plan, encoding="utf-8") as handle:
+        plan = json.load(handle)
+    root = os.path.abspath(args.root)
+    gates = plan.get("gates") or []
+    gates_by_name = {g["gate"]: g for g in gates}
+
+    needs_context = any(
+        parse_cargo_test_command(g.get("command", ""))["is_cargo_test"]
+        and not (
+            isinstance(g.get("requirements"), dict)
+            and "required_env" in g["requirements"]
+        )
+        for g in gates
+    )
+    by_name = {}
+    target_to_suite = {}
+    if needs_context:
+        by_name, target_to_suite = _load_target_context(args, root)
+
+    sep = "\x1f"
+    preflight_status = {}
+    preflight_rows = []
+    for gate in gates:
+        status, note = evaluate_gate_precondition(
+            gate,
+            by_name=by_name,
+            target_to_suite=target_to_suite,
+        )
+        preflight_status[gate["gate"]] = status
+        preflight_rows.append(
+            sep.join(
+                [
+                    _clean_sep_field(gate["gate"]),
+                    _clean_sep_field(status, "OK"),
+                    _clean_sep_field(note, ""),
+                    _clean_sep_field(gate.get("command"), ""),
+                ]
+            )
+        )
+
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    with open(args.out, "w", encoding="utf-8") as handle:
+        for row in preflight_rows:
+            handle.write(row + "\n")
+
+    if args.compile_out:
+        selected = {
+            item.strip() for item in (args.only_gates or "").split(",") if item.strip()
+        }
+        compile_rows = []
+        for idx, group in enumerate(plan.get("compile_plan") or [], start=1):
+            group_name = _clean_sep_field(group.get("group"), f"group-{idx}")
+            orig_cmd = _clean_sep_field(group.get("command"), "")
+            if not orig_cmd:
+                continue
+            group_gates = [
+                gates_by_name[name]
+                for name in (group.get("gates") or [])
+                if name in gates_by_name
+            ]
+            active_gates = [
+                g for g in group_gates if not selected or g["gate"] in selected
+            ]
+            runnable = [
+                g for g in active_gates if preflight_status.get(g["gate"], "OK") == "OK"
+            ]
+            blocked = [
+                g for g in active_gates if preflight_status.get(g["gate"], "OK") != "OK"
+            ]
+
+            action = "RUN"
+            cmd = orig_cmd
+            if active_gates and not runnable:
+                action = "SKIP_PREFLIGHT"
+            elif blocked and runnable:
+                rebuilt, _covered = _build_compile_command_for_gates(runnable)
+                if rebuilt:
+                    cmd = _clean_sep_field(rebuilt, orig_cmd)
+                else:
+                    action = "SKIP_PREFLIGHT"
+            compile_rows.append(sep.join([f"{idx:04d}", group_name, cmd, action]))
+
+        os.makedirs(os.path.dirname(os.path.abspath(args.compile_out)), exist_ok=True)
+        with open(args.compile_out, "w", encoding="utf-8") as handle:
+            for row in compile_rows:
+                handle.write(row + "\n")
+
+    return 0
+
+
 def cmd_report(args):
     with open(args.plan, encoding="utf-8") as handle:
         plan = json.load(handle)
@@ -2386,10 +3311,6 @@ def cmd_report(args):
             note = result["note"]
         total_duration += duration
         entry = dict(gate)
-        # HSP-398 F15: RECEIPT is a reused execution receipt. The gate is
-        # accredited PASS by its receipt (identical inputs, identical
-        # compiled artifact), but the accreditation is explicit and
-        # separate from an execution of THIS run.
         accreditation = "executed"
         if status == "RECEIPT":
             status = "PASS"
@@ -2397,8 +3318,6 @@ def cmd_report(args):
         elif status != "PASS":
             accreditation = "none"
         if not entry.get("mandatory", True) and status == "NOT_RUN":
-            # A legitimate skip: the plan declared this guarantee optional,
-            # so its omission never blocks the report (F14).
             entry["skip_legitimate"] = True
         entry["accreditation"] = accreditation
         entry["status"] = status
@@ -2412,26 +3331,20 @@ def cmd_report(args):
             entry.update(gate_resources(measured))
         gates.append(entry)
 
-    if any(gate["status"] == "FAIL" for gate in gates) or any(
-        cp.get("status") == "FAIL" for cp in compile_plan_entries
-    ):
-        result = "FAIL"
-    elif any(
-        gate.get("mandatory", True) and gate["status"] != "PASS" for gate in gates
-    ):
-        # HSP-398 F14: a MANDATORY guarantee without an executed (or
-        # receipt-accredited) result forces NOT_RUN of the whole report,
-        # whatever its reason: never executed, skip-only, cancelled or
-        # undeclared omissions. A legitimate skip is only ever an OPTIONAL
-        # guarantee declared in the plan, and it does not block here.
-        # A compile_plan NOT_RUN does not block by itself: the gates it
-        # covers carry the verdict, and an unaccredited gate is already
-        # NOT_RUN above.
-        result = "NOT_RUN"
-    elif gates:
-        result = "PASS"
-    else:
-        result = "NOT_RUN"
+    verdict = evaluate_delivery_verdict(
+        [
+            {
+                "name": gate["gate"],
+                "status": gate["status"],
+                "mandatory": gate.get("mandatory", True),
+            }
+            for gate in gates
+        ],
+        extra_failed=any(cp.get("status") == "FAIL" for cp in compile_plan_entries),
+        mode=args.mode,
+        strict_delivery=True,
+    )
+    result = verdict["result"]
 
     report = {
         "schema": SCHEMA,
@@ -2439,6 +3352,7 @@ def cmd_report(args):
         "execution_mode": plan.get("execution_mode", "selective"),
         "escalation_reasons": plan.get("escalation_reasons", []),
         "result": result,
+        "delivery_verdict": verdict,
         "duration_ms": total_duration,
         "limits": args.limits,
         "repository": plan["repository"],
@@ -2466,21 +3380,17 @@ def cmd_report(args):
     print(f"  informe: {args.out}")
 
     if args.mode == "plan":
-        # Un plan no ejecuta nada: sus NOT_RUN son por construccion y no un
-        # fallo. Contrato deliberado: el modo plan sale con 0.
         return 0
     if result == "PASS":
         return 0
     if result == "FAIL":
         print("  hay gates que han fallado: lo afectado NO esta en verde", file=sys.stderr)
-        return 1
+        return verdict["exit_code"]
     if not gates:
-        # No habia nada que correr: no es un resultado, y no se ha afirma
-        # ninguna vez que lo este.
         print("  no habia gates que correr: no se ha ejecutado ninguna prueba", file=sys.stderr)
-        return 0
+        return verdict["exit_code"]
     print("  hay gates que NO se han ejecutado: un NOT_RUN no es un PASS", file=sys.stderr)
-    return 1
+    return verdict["exit_code"]
 
 
 def main():
@@ -2498,6 +3408,11 @@ def main():
     plan.add_argument("--clippy", type=int, default=1)
     plan.add_argument("--tests", type=int, default=1)
     plan.add_argument("--force-openapi", type=int, default=0)
+    plan.add_argument(
+        "--no-split-targets",
+        action="store_true",
+        help="keep a mixed package in one gate instead of separating its pure and shared targets",
+    )
     plan.add_argument("--mode", choices=("selective", "full"), default="selective")
     plan.add_argument("--out", required=True)
     plan.add_argument("--tsv", required=True)
@@ -2506,6 +3421,29 @@ def main():
     explain = subparsers.add_parser("explain", help="imprime el plan")
     explain.add_argument("--plan", required=True)
     explain.set_defaults(handler=cmd_explain)
+
+    preflight = subparsers.add_parser(
+        "preflight",
+        help="evaluate target-scoped precondition for a single gate",
+    )
+    preflight.add_argument("--plan", default="")
+    preflight.add_argument("--root", required=True)
+    preflight.add_argument("--gate", required=True)
+    preflight.add_argument("--command", default="")
+    preflight.add_argument("--metadata-cache", default="")
+    preflight.set_defaults(handler=cmd_preflight)
+
+    preflight_plan = subparsers.add_parser(
+        "preflight-plan",
+        help="evaluate target-scoped preconditions for all plan gates before compilation",
+    )
+    preflight_plan.add_argument("--plan", required=True)
+    preflight_plan.add_argument("--root", required=True)
+    preflight_plan.add_argument("--metadata-cache", default="")
+    preflight_plan.add_argument("--only-gates", default="")
+    preflight_plan.add_argument("--out", required=True)
+    preflight_plan.add_argument("--compile-out", default="")
+    preflight_plan.set_defaults(handler=cmd_preflight_plan)
 
     report = subparsers.add_parser("report", help="escribe el informe JSON")
     report.add_argument("--plan", required=True)

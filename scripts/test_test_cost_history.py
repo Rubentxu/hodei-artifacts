@@ -1063,5 +1063,349 @@ class PhaseMetricsAndSkipAccountingTests(unittest.TestCase):
         self.assertIn("--test-threads=1", e2e_stage)
 
 
+class UnifiedDeliveryVerdictTests(unittest.TestCase):
+    """Contract tests for the unified delivery verdict shared across full and selective modes."""
+
+    @staticmethod
+    def _load_planner():
+        planner_path = Path(__file__).resolve().parent / "test-affected.py"
+        spec = importlib.util.spec_from_file_location("test_affected_verdict_peer", planner_path)
+        assert spec is not None and spec.loader is not None
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _cli(self, args, cwd, extra_env=None):
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in ("HODEI_STRICT_DELIVERY", "HODEI_REQUIRE_IT")
+        }
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [sys.executable, str(SCRIPT_PATH), *args],
+            capture_output=True,
+            text=True,
+            cwd=cwd,
+            env=env,
+        )
+
+    def test_shared_verdict_table_matches_across_full_and_selective(self):
+        planner = self._load_planner()
+        cases = [
+            (
+                "all mandatory pass",
+                [
+                    {"name": "unit", "status": "PASS", "mandatory": True},
+                    {"name": "contract", "status": "PASSED", "mandatory": True},
+                ],
+                {},
+                ("PASS", True, 0),
+            ),
+            (
+                "receipt and executed mandatory pass",
+                [
+                    {"name": "cached", "status": "RECEIPT", "mandatory": True},
+                    {"name": "fresh", "status": "PASS", "mandatory": True},
+                ],
+                {},
+                ("PASS", True, 0),
+            ),
+            (
+                "mandatory pass with declared optional NOT_RUN",
+                [
+                    {"name": "unit", "status": "PASS", "mandatory": True},
+                    {"name": "optional-lab", "status": "NOT_RUN", "mandatory": False},
+                ],
+                {},
+                ("PASS", True, 0),
+            ),
+            (
+                "mandatory pass with mandatory NOT_RUN refuses accreditation",
+                [
+                    {"name": "unit", "status": "PASS", "mandatory": True},
+                    {"name": "integration-dgraph", "status": "NOT_RUN", "mandatory": True},
+                ],
+                {},
+                ("NOT_RUN", False, 1),
+            ),
+            (
+                "optional pass cannot launder mandatory NOT_RUN",
+                [
+                    {"name": "optional-ok", "status": "PASS", "mandatory": False},
+                    {"name": "mandatory-skipped", "status": "NOT_RUN", "mandatory": True},
+                ],
+                {},
+                ("NOT_RUN", False, 1),
+            ),
+            (
+                "explicit failure on optional guarantee still fails",
+                [
+                    {"name": "unit", "status": "PASS", "mandatory": True},
+                    {"name": "optional-broken", "status": "FAIL", "mandatory": False},
+                ],
+                {},
+                ("FAIL", False, 1),
+            ),
+            (
+                "compile failure via extra_failed refuses accreditation",
+                [{"name": "unit", "status": "PASS", "mandatory": True}],
+                {"extra_failed": True},
+                ("FAIL", False, 1),
+            ),
+            (
+                "empty guarantees are NOT_RUN and unaccredited with exit 0",
+                [],
+                {},
+                ("NOT_RUN", False, 0),
+            ),
+            (
+                "plan mode stays honest NOT_RUN with exit 0",
+                [{"name": "unit", "status": "NOT_RUN", "mandatory": True}],
+                {"mode": "plan"},
+                ("NOT_RUN", False, 0),
+            ),
+        ]
+
+        for label, guarantees, kwargs, (exp_result, exp_accredited, exp_code) in cases:
+            with self.subTest(case=label):
+                full_verdict = tch.evaluate_delivery_verdict(guarantees, **kwargs)
+                selective_verdict = planner.evaluate_delivery_verdict(guarantees, **kwargs)
+                self.assertEqual(full_verdict, selective_verdict, label)
+                self.assertEqual(full_verdict["result"], exp_result, label)
+                self.assertEqual(full_verdict["accredited"], exp_accredited, label)
+                self.assertEqual(full_verdict["exit_code"], exp_code, label)
+
+    def test_full_mode_mandatory_not_run_refuses_accreditation_and_optional_does_not_block(self):
+        # 1) Mandatory stage skipped via skip-status-file (child exits 0):
+        #    refuses accreditation in strict measure AND in pipeline record/enforce-verdict.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reports = root / "target" / "reports"
+            reports.mkdir(parents=True)
+            skip_file = root / "dgraph-status.txt"
+            skip_file.write_text("NOT_RUN: HODEI_GRAPH_IT_ENDPOINT is not set.\n", encoding="utf-8")
+
+            # Strict measure immediately refuses exit 0 on mandatory NOT_RUN.
+            strict_meas = self._cli(
+                [
+                    "measure",
+                    "--out-dir",
+                    str(reports),
+                    "--stage",
+                    "integration (dgraph):core",
+                    "--phase",
+                    "execution",
+                    "--skip-status-file",
+                    str(skip_file),
+                    "--strict-verdict",
+                    "--",
+                    sys.executable,
+                    "-c",
+                    "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')",
+                ],
+                root,
+            )
+            self.assertEqual(strict_meas.returncode, 1, strict_meas.stdout + strict_meas.stderr)
+            self.assertIn("refuses delivery accreditation", strict_meas.stderr)
+
+            # Full pipeline run: fast passes, mandatory dgraph stage skips via file ->
+            # timings are still recorded, HTML is rendered, and unified verdict refuses exit 0.
+            self.assertEqual(
+                self._cli(["pipeline-start", "--out-dir", str(reports), "--now-ms", "1000000"], root).returncode,
+                0,
+            )
+            self.assertEqual(
+                self._cli(
+                    [
+                        "measure",
+                        "--out-dir",
+                        str(reports),
+                        "--stage",
+                        "fast (unit and contract)",
+                        "--phase",
+                        "execution",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "print('test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')",
+                    ],
+                    root,
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                self._cli(
+                    [
+                        "measure",
+                        "--out-dir",
+                        str(reports),
+                        "--stage",
+                        "integration (dgraph):core",
+                        "--phase",
+                        "execution",
+                        "--skip-status-file",
+                        str(skip_file),
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "print('test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')",
+                    ],
+                    root,
+                ).returncode,
+                0,
+            )
+
+            verdict_path = reports / "delivery-verdict.json"
+            rec = self._cli(
+                [
+                    "record",
+                    "--source-type",
+                    "pipeline",
+                    "--stage",
+                    "pipeline",
+                    "--phase",
+                    "execution",
+                    "--status",
+                    "auto",
+                    "--started-at-file",
+                    str(reports / ".pipeline-start.json"),
+                    "--phases-file",
+                    str(reports / ".pipeline-phases.jsonl"),
+                    "--suite",
+                    "pipeline:full",
+                    "--out-dir",
+                    str(reports),
+                    "--verdict-out",
+                    str(verdict_path),
+                    "--now-ms",
+                    "1004000",
+                    "--recorded-at",
+                    "2026-12-08T10:00:00Z",
+                    "--render",
+                    "--enforce-verdict",
+                ],
+                root,
+            )
+            self.assertEqual(rec.returncode, 1, rec.stdout + rec.stderr)
+            self.assertTrue((reports / "index.html").is_file())
+            verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+            self.assertEqual(verdict["result"], "NOT_RUN")
+            self.assertFalse(verdict["accredited"])
+            self.assertEqual(verdict["mandatory_not_run"], ["integration (dgraph):core"])
+
+            enf = self._cli(
+                ["enforce-verdict", "--out-dir", str(reports), "--input", str(verdict_path)],
+                root,
+            )
+            self.assertEqual(enf.returncode, 1)
+
+        # 2) Declared optional stage skipped does NOT block unrelated passing guarantees.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reports = root / "target" / "reports"
+            reports.mkdir(parents=True)
+            skip_file = root / "opt-status.txt"
+            skip_file.write_text("NOT_RUN: optional lab unavailable\n", encoding="utf-8")
+
+            self.assertEqual(
+                self._cli(["pipeline-start", "--out-dir", str(reports), "--now-ms", "2000000"], root).returncode,
+                0,
+            )
+            self.assertEqual(
+                self._cli(
+                    [
+                        "measure",
+                        "--out-dir",
+                        str(reports),
+                        "--stage",
+                        "fast (unit and contract)",
+                        "--phase",
+                        "execution",
+                        "--strict-verdict",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "print('test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')",
+                    ],
+                    root,
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                self._cli(
+                    [
+                        "measure",
+                        "--out-dir",
+                        str(reports),
+                        "--stage",
+                        "optional-external-lab",
+                        "--phase",
+                        "execution",
+                        "--skip-status-file",
+                        str(skip_file),
+                        "--optional",
+                        "--strict-verdict",
+                        "--",
+                        sys.executable,
+                        "-c",
+                        "import sys; print('NOT_RUN: optional lab unavailable'); sys.exit(77)",
+                    ],
+                    root,
+                ).returncode,
+                0,
+            )
+            verdict_path = reports / "delivery-verdict.json"
+            rec = self._cli(
+                [
+                    "record",
+                    "--source-type",
+                    "pipeline",
+                    "--stage",
+                    "pipeline",
+                    "--phase",
+                    "execution",
+                    "--status",
+                    "auto",
+                    "--started-at-file",
+                    str(reports / ".pipeline-start.json"),
+                    "--phases-file",
+                    str(reports / ".pipeline-phases.jsonl"),
+                    "--suite",
+                    "pipeline:full",
+                    "--out-dir",
+                    str(reports),
+                    "--verdict-out",
+                    str(verdict_path),
+                    "--now-ms",
+                    "2002000",
+                    "--recorded-at",
+                    "2026-12-08T10:05:00Z",
+                    "--render",
+                    "--enforce-verdict",
+                ],
+                root,
+            )
+            self.assertEqual(rec.returncode, 0, rec.stdout + rec.stderr)
+            verdict = json.loads(verdict_path.read_text(encoding="utf-8"))
+            self.assertEqual(verdict["result"], "PASS")
+            self.assertTrue(verdict["accredited"])
+            self.assertEqual(verdict["optional_not_run"], ["optional-external-lab"])
+            self.assertEqual(verdict["mandatory_not_run"], [])
+
+            enf = self._cli(
+                ["enforce-verdict", "--out-dir", str(reports), "--input", str(verdict_path)],
+                root,
+            )
+            self.assertEqual(enf.returncode, 0)
+
+    def test_pipeline_kts_enforces_unified_delivery_verdict_in_report_stage(self):
+        text = (Path(__file__).resolve().parent.parent / "pipeline.kts").read_text(encoding="utf-8")
+        report_stage = text[text.index('stage("report (test cost history)")'):]
+        self.assertIn("--verdict-out target/reports/delivery-verdict.json", report_stage)
+        self.assertIn("enforce-verdict", report_stage)
+
+
 if __name__ == "__main__":
     unittest.main()

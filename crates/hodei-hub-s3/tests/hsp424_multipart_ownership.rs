@@ -1,7 +1,7 @@
 //! The multipart write owns its work: a part in flight is somebody's
 //! bytes for as long as somebody is writing them.
 //!
-//! The battery holds two properties of the multipart session, offline
+//! The battery holds three properties of the multipart session, offline
 //! and deterministic, against an in-process loopback bench that speaks
 //! the S3 wire:
 //!
@@ -13,7 +13,11 @@
 //!   lost -- the wait's time expired -- the part's task does not keep
 //!   flying detached: it is stopped, and only then does its bytes
 //!   reservation return. The bench hangs the part upload on a real
-//!   connection and watches who closes it first.
+//!   connection and watches who closes it first;
+//! - the **reservation belongs to the work**: while the worker of a part
+//!   lives, its bytes stay counted -- a cancelled wait and a discarded
+//!   session both ask the worker to stop instead of orphaning it, and
+//!   the reservation comes back with the work, exactly once.
 //!
 //! The time the wait needs is advanced by the test clock, not by the
 //! wall: the battery runs in seconds.
@@ -53,31 +57,44 @@ struct TheHangingBench {
     address: SocketAddr,
     hung_opened: Arc<AtomicUsize>,
     hung_closed: Arc<AtomicUsize>,
+    completes: Arc<AtomicUsize>,
 }
 
 impl TheHangingBench {
     /// Starts the bench; `hang_parts` decides whether part uploads are
     /// answered or held forever.
     async fn serving(hang_parts: bool) -> Self {
+        Self::serving_watching(hang_parts, None).await
+    }
+
+    /// The bench that also writes the closing of a hung connection into
+    /// the shared log: the battery reads the ORDER of the facts.
+    async fn serving_watching(hang_parts: bool, log: Option<common::EventLog>) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("el banco abre su puerto de loopback");
         let address = listener.local_addr().expect("el banco sabe su direccion");
         let hung_opened = Arc::new(AtomicUsize::new(0));
         let hung_closed = Arc::new(AtomicUsize::new(0));
+        let completes = Arc::new(AtomicUsize::new(0));
         let opened = Arc::clone(&hung_opened);
         let closed = Arc::clone(&hung_closed);
+        let counted = Arc::clone(&completes);
+        let watched = log.clone();
         tokio::spawn(async move {
             while let Ok((socket, _)) = listener.accept().await {
                 let opened = Arc::clone(&opened);
                 let closed = Arc::clone(&closed);
-                tokio::spawn(serve_one(socket, hang_parts, opened, closed));
+                let counted = Arc::clone(&counted);
+                let log = watched.clone();
+                tokio::spawn(serve_one(socket, hang_parts, opened, closed, counted, log));
             }
         });
         Self {
             address,
             hung_opened,
             hung_closed,
+            completes,
         }
     }
 
@@ -87,6 +104,13 @@ impl TheHangingBench {
 
     fn hung_opened(&self) -> usize {
         self.hung_opened.load(Ordering::SeqCst)
+    }
+
+    /// How many publications the bench was asked for: a complete claims
+    /// the parts it names, so a part that was never confirmed must never
+    /// reach one.
+    fn completes(&self) -> usize {
+        self.completes.load(Ordering::SeqCst)
     }
 
     /// Waits, within a bounded window, until the named number of part
@@ -133,6 +157,8 @@ async fn serve_one(
     hang_parts: bool,
     opened: Arc<AtomicUsize>,
     closed: Arc<AtomicUsize>,
+    completes: Arc<AtomicUsize>,
+    log: Option<common::EventLog>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut received: Vec<u8> = Vec::new();
@@ -176,6 +202,12 @@ async fn serve_one(
         received.extend_from_slice(&buffer[..read]);
     }
     let is_upload_part = target.contains("partNumber=") && target.contains("uploadId=");
+    // A complete is the publication: it claims the parts it names, so
+    // the bench counts them. A part that was never confirmed must never
+    // reach one.
+    if method == "POST" && target.contains("uploadId=") && !is_upload_part {
+        completes.fetch_add(1, Ordering::SeqCst);
+    }
     if is_upload_part && hang_parts {
         opened.fetch_add(1, Ordering::SeqCst);
         // Held forever: the next read parks until the writer dies and
@@ -186,6 +218,12 @@ async fn serve_one(
             }
         }
         closed.fetch_add(1, Ordering::SeqCst);
+        // The writer is gone: nobody writes against this connection
+        // anymore. The fact is written down so the battery can read
+        // the ORDER of what happened.
+        if let Some(log) = &log {
+            common::record(log, "worker closed");
+        }
         return;
     }
     // The answered shapes, exactly the wire the SDK parses: a part is
@@ -243,6 +281,24 @@ fn the_store(client: Client, counting: &CountingTransferBudget) -> S3BlobStore {
             .with_budget(Arc::new(counting.clone())),
     )
     .expect("el almacen abre")
+}
+
+/// Waits, within a bounded window, until the class holds exactly the
+/// given bytes: the reservations that came back are the ones the
+/// battery expects, and the wait is a condition, never a window of time
+/// to race.
+async fn until_held_bytes(counting: &CountingTransferBudget, expected: usize) {
+    for _ in 0..400 {
+        if counting.held_bytes() == expected {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    panic!(
+        "las reservas no llegaron al conteo esperado: {} bytes contados de {} esperados",
+        counting.held_bytes(),
+        expected,
+    );
 }
 
 /// The harness speaks the store's own dialect: with nobody hanging, a
@@ -520,4 +576,204 @@ async fn a_commit_that_gives_up_a_part_stops_its_worker_too() {
 
     // The collected-but-lost part's worker did not survive the commit.
     bench.until_hung_parts_closed(1).await;
+}
+
+/// A wait that is cancelled does not orphan the worker it was waiting
+/// for: the worker is asked to stop, and the reservation it carried is
+/// STILL accounted while it lives -- it comes back when the worker
+/// really ends, and exactly once.
+///
+/// The facts are written into a shared log and read by their ORDER, not
+/// by racing a window of time: the cancellation, the worker's death and
+/// the returning of the reservation happen in that order, and the
+/// reservation is not returned with the cancellation itself.
+#[tokio::test(start_paused = true)]
+async fn a_cancelled_wait_stops_its_worker_and_keeps_its_reservation() {
+    let log = common::the_event_log();
+    let bench = TheHangingBench::serving_watching(true, Some(Arc::clone(&log))).await;
+    let counting = CountingTransferBudget::watching(
+        PartBudgetFixture {
+            session_slots: 2,
+            byte_cap: 4 * THE_PART,
+        },
+        Arc::clone(&log),
+    );
+    let store = the_store(the_client(bench.the_address()).await, &counting);
+    let mut session = store.begin().await.expect("the session opens");
+
+    // The first part flies and the bench holds it.
+    let first = the_part_bytes(41);
+    session
+        .append(&first)
+        .await
+        .expect("the first part flies and the bench hangs it");
+    bench.until_hung_parts_opened(1).await;
+    assert_eq!(bench.hung_opened(), 1, "the first part is hung");
+
+    // The part in flight and the part being built are both accounted.
+    let held_before = counting.held_bytes();
+    assert_eq!(
+        held_before,
+        2 * THE_PART,
+        "the part in flight and the part being built are reserved"
+    );
+
+    // The second part's flush waits for the hung one, and that wait is
+    // the one that gets cancelled.
+    let second = the_part_bytes(43);
+    let cancelled = tokio::time::timeout(Duration::from_millis(50), session.append(&second)).await;
+    assert!(cancelled.is_err(), "the wait of the hung part is cancelled");
+    common::record(&log, "cancelled");
+
+    // The reservation of the part in flight is STILL accounted: the
+    // worker still holds those bytes, so the class still counts them.
+    assert_eq!(
+        counting.held_bytes(),
+        held_before,
+        "the reservation of the cancelled wait's part is still accounted"
+    );
+
+    // The worker was asked to stop, and it stopped: the hung connection
+    // closed, so nobody writes against the session that is gone.
+    bench.until_hung_parts_closed(1).await;
+
+    // The reservation came back when the worker ended -- and only then:
+    // what is left accounted is the part being built.
+    until_held_bytes(&counting, THE_PART).await;
+
+    // Nothing was published: the part that hung was never confirmed.
+    let error = session
+        .commit(CommitExpectation::of(&first))
+        .await
+        .expect_err("the commit cannot confirm a part that hung");
+    let BlobError::Unavailable(reason) = &error else {
+        panic!("la rendicion se llama por su nombre: {error:?}");
+    };
+    assert!(
+        reason.contains("timeout"),
+        "la rendicion nombra su tiempo: {reason}"
+    );
+    assert_eq!(
+        bench.completes(),
+        0,
+        "ninguna parte sin confirmar llega a una publicacion"
+    );
+
+    drop(session);
+    assert_eq!(counting.held_bytes(), 0, "sin bytes reservados al final");
+    assert_eq!(
+        counting.returned_reservations(),
+        counting.byte_reservations(),
+        "cada reserva vuelve exactamente una vez"
+    );
+
+    // The ORDER of the facts: the cancellation, then the worker's death,
+    // then the reservation back to the class.
+    let facts = common::facts(&log);
+    let cancelled_at = facts
+        .iter()
+        .position(|fact| *fact == "cancelled")
+        .expect("the cancellation is recorded");
+    let worker_closed_at = facts
+        .iter()
+        .position(|fact| *fact == "worker closed")
+        .expect("the worker closed");
+    let first_return_at = facts
+        .iter()
+        .position(|fact| *fact == "reservation returned")
+        .expect("the reservation came back");
+    assert!(
+        cancelled_at < first_return_at,
+        "the reservation comes back after the cancellation, not with it: {facts:?}"
+    );
+    assert!(
+        cancelled_at < worker_closed_at,
+        "the worker dies after the cancellation: {facts:?}"
+    );
+}
+
+/// A session discarded with a part in flight does not return that part's
+/// reservation while the worker still holds the bytes: the reservation
+/// dies with the work, and the work is asked to stop.
+///
+/// The facts are read by their ORDER: the reservation of the part in
+/// flight comes back AFTER the session died, and the worker is dead by
+/// then too.
+#[tokio::test(start_paused = true)]
+async fn a_discarded_session_keeps_the_reservation_of_its_live_worker() {
+    let log = common::the_event_log();
+    let bench = TheHangingBench::serving_watching(true, Some(Arc::clone(&log))).await;
+    let counting = CountingTransferBudget::watching(
+        PartBudgetFixture {
+            session_slots: 2,
+            byte_cap: 4 * THE_PART,
+        },
+        Arc::clone(&log),
+    );
+    let store = the_store(the_client(bench.the_address()).await, &counting);
+    let mut session = store.begin().await.expect("the session opens");
+
+    // The first part flies and the bench holds it.
+    let first = the_part_bytes(47);
+    session
+        .append(&first)
+        .await
+        .expect("the first part flies and the bench hangs it");
+    bench.until_hung_parts_opened(1).await;
+    assert_eq!(bench.hung_opened(), 1, "the first part is hung");
+
+    let held_before = counting.held_bytes();
+    assert_eq!(
+        held_before,
+        2 * THE_PART,
+        "the part in flight and the part being built are reserved"
+    );
+
+    // The session dies with the part in flight.
+    drop(session);
+    common::record(&log, "session dropped");
+
+    // The reservation of the part in flight is STILL accounted: the
+    // worker is still alive, so the class still counts its bytes.
+    assert_eq!(
+        counting.held_bytes(),
+        THE_PART,
+        "the reservation of the part in flight is still accounted"
+    );
+
+    // The worker was asked to stop, and it stopped: the hung connection
+    // closed, so nobody writes against the session that is gone.
+    bench.until_hung_parts_closed(1).await;
+
+    // And only then the reservation came back.
+    until_held_bytes(&counting, 0).await;
+    assert_eq!(
+        counting.returned_reservations(),
+        counting.byte_reservations(),
+        "cada reserva vuelve exactamente una vez"
+    );
+
+    // The ORDER of the facts: the reservation of the part in flight --
+    // the LAST one to come back -- does so after the session died.
+    let facts = common::facts(&log);
+    let dropped_at = facts
+        .iter()
+        .position(|fact| *fact == "session dropped")
+        .expect("the session's death is recorded");
+    let worker_closed_at = facts
+        .iter()
+        .position(|fact| *fact == "worker closed")
+        .expect("the worker closed");
+    let last_return_at = facts
+        .iter()
+        .rposition(|fact| *fact == "reservation returned")
+        .expect("the reservation came back");
+    assert!(
+        last_return_at > dropped_at,
+        "the reservation of the part in flight comes back after the session died: {facts:?}"
+    );
+    assert!(
+        dropped_at < worker_closed_at,
+        "the worker dies after the session died: {facts:?}"
+    );
 }
