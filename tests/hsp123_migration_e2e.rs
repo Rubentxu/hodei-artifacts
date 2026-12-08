@@ -578,7 +578,11 @@ fn the_import_verifies_publishes_and_is_incrementally_idempotent() {
     );
     assert_eq!(again.status, 200);
     let second = body_of(&again);
-    assert_eq!(second["totals"]["already_present"], 2, "{second}");
+    // The two artifacts the origin declares a digest for are recognized
+    // without moving a byte, and the pom is downloaded again and found
+    // already there: three contents that were present, none imported.
+    assert_eq!(second["totals"]["already_present"], 3, "{second}");
+    assert_eq!(second["totals"]["imported"], 0, "{second}");
     let moved = content_gets(&log, "nexus") - gets_before;
     assert_eq!(moved, 1, "only the sha1-only pom must be fetched again");
     assert!(

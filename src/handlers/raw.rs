@@ -2344,9 +2344,10 @@ pub(super) async fn publish_system_asset(
         .await
     {
         Ok(_) => Ok(()),
-        Err(CatalogError::Conflict { .. }) => Err(RawApiError::Conflict(Box::leak(
-            conflict_message.to_string().into_boxed_str(),
-        ))),
+        Err(CatalogError::Conflict { .. }) => Err(RawApiError::runtime(
+            StatusCode::CONFLICT,
+            conflict_message.to_string(),
+        )),
         Err(error) => Err(the_publication_error(&error)),
     }
 }
@@ -2361,6 +2362,132 @@ pub(super) fn epoch_moment() -> chrono::DateTime<chrono::Utc> {
 mod tests {
     use super::*;
     use base64::Engine as _;
+
+    use async_trait::async_trait;
+    use axum::body::to_bytes;
+    use hodei_authz::{
+        AccountId, AuthenticationError, Credentials, PrincipalAuthenticator, PrincipalClaims,
+        PrincipalId, VerifiedContext, verify_principal,
+    };
+    use hodei_catalog::{
+        DigestScope, PackageCoordinates, Publication, RepositoryConfig, RepositoryDescriptor,
+        RepositoryFormat, RepositoryMode,
+    };
+    use kernel::Hrn as CanonicalHrn;
+
+    struct StaticAuth;
+    #[async_trait]
+    impl PrincipalAuthenticator for StaticAuth {
+        async fn authenticate(
+            &self,
+            _credentials: &Credentials,
+        ) -> Result<PrincipalClaims, AuthenticationError> {
+            Ok(PrincipalClaims::new(
+                PrincipalId::new("hrn:hodei:iam::acme:User/alice").unwrap(),
+                AccountId::new("acme").unwrap(),
+            ))
+        }
+    }
+
+    /// A context of a caller of the account.
+    async fn the_context() -> VerifiedContext {
+        VerifiedContext::from_principal(
+            verify_principal(&StaticAuth, &Credentials::bearer("token"))
+                .await
+                .expect("a principal"),
+        )
+    }
+
+    /// A repository of the account.
+    fn the_repository() -> RepositoryDescriptor {
+        let now = chrono::Utc::now();
+        RepositoryDescriptor {
+            repo_key: "raw-hosted".to_string(),
+            account: "acme".to_string(),
+            hrn: CanonicalHrn::from_string("hrn:hodei:artifacts:eu:acme:repository/raw-hosted")
+                .unwrap(),
+            format: RepositoryFormat::Raw,
+            mode: RepositoryMode::Hosted,
+            config: RepositoryConfig {
+                version: 1,
+                digest_scope: DigestScope::Global,
+                config_settings: serde_json::json!({}),
+            },
+            created_at: now,
+            updated_at: now,
+        }
+    }
+
+    /// The conflict of a publication answers with its own message, and
+    /// the message travels with the error instead of being leaked.
+    #[tokio::test]
+    async fn hsp434_the_publication_conflict_answers_with_its_own_message() {
+        let catalog =
+            std::sync::Arc::new(crate::upload_budget::test_support::InMemoryCatalog::default());
+        catalog.add_repository(
+            "acme",
+            "raw-hosted",
+            RepositoryFormat::Raw,
+            serde_json::json!({}),
+        );
+        let coordinates = PackageCoordinates {
+            package_name: "demo".to_string(),
+            package_version: "1.0.0".to_string(),
+        };
+        let first = ContentDigest::of_bytes(b"the first bytes");
+        catalog
+            .publish(
+                "acme",
+                Publication {
+                    repository: "raw-hosted".to_string(),
+                    asset_path: "tools/hello.bin".to_string(),
+                    coordinates: coordinates.clone(),
+                    digest: first.clone(),
+                    size_bytes: 14,
+                    tags: Vec::new(),
+                    actor: "alice".to_string(),
+                    correlation_id: "hsp434".to_string(),
+                    overwrite: false,
+                    precondition: None,
+                    subject: None,
+                },
+            )
+            .await
+            .expect("the path is occupied");
+
+        let error = publish_system_asset(
+            &the_context().await,
+            catalog.as_ref(),
+            &the_repository(),
+            "tools/hello.bin",
+            coordinates,
+            ContentDigest::of_bytes(b"other bytes"),
+            10,
+            "demo is already published; a published version is immutable",
+            "hsp434",
+        )
+        .await
+        .expect_err("the publication is refused");
+        match &error {
+            RawApiError::Runtime { status, message } => {
+                assert_eq!(*status, StatusCode::CONFLICT);
+                assert!(
+                    matches!(message, std::borrow::Cow::Owned(_)),
+                    "the message is owned by the error and dies with it: {message:?}"
+                );
+            }
+            other => panic!("a conflict is a conflict: {other:?}"),
+        }
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the body of the answer");
+        assert_eq!(
+            String::from_utf8_lossy(&bytes),
+            "demo is already published; a published version is immutable"
+        );
+    }
 
     /// The `Authorization` header of a header map, if there is one.
     fn the_authorization(headers: &HeaderMap) -> Option<String> {
