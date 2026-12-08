@@ -57,9 +57,7 @@ use hodei_catalog::{
 };
 use hodei_catalog_storage::DgraphCatalogStore;
 use hodei_evidence::ContentDigest;
-use hodei_graph_client::{
-    GraphClient, GraphClientConfig, GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction,
-};
+use hodei_graph_client::{GraphClient, GraphClientConfig};
 use hodei_hub::blob::{
     BlobError, BlobStore, FileBlobStore, ReadPolicy, ReadRequest, ReadSessionInfo,
 };
@@ -67,6 +65,9 @@ use hodei_hub::reclaim::{BlobReclaim, ConditionalBlob};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
+
+#[path = "support/graph_profile.rs"]
+mod graph_profile;
 
 fn nonce() -> String {
     SystemTime::now()
@@ -446,6 +447,8 @@ struct Vertical {
     d: &'static [u8],
     e: &'static [u8],
     #[allow(dead_code)]
+    graph_tenant: graph_profile::GraphTenant,
+    #[allow(dead_code)]
     tmp: TempDir,
 }
 
@@ -460,10 +463,13 @@ fn unique_blob(text: &str) -> &'static [u8] {
 
 /// `lease`: the lease of one digest; `None` mounts no destination at all.
 async fn mount(account: &str, other: &str, lease: Option<Duration>) -> Option<Vertical> {
-    let Some(graph) = config_from_env() else {
+    if config_from_env().is_none() {
         skip_or_fail();
         return None;
-    };
+    }
+    let graph_tenant = graph_profile::GraphTenant::create();
+    let graph = GraphClientConfig::from_toml_str(&graph_tenant.graph_toml())
+        .expect("the isolated IT configuration validates");
     let mut client = GraphClient::connect(graph.clone())
         .await
         .expect("Dgraph connects");
@@ -478,7 +484,7 @@ async fn mount(account: &str, other: &str, lease: Option<Duration>) -> Option<Ve
     let mut config = AppConfig::default();
     config.security.raw_api_enabled = true;
     config.security.admin_api_enabled = true;
-    config.graph = Some(graph);
+    config.graph = Some(graph.clone());
     config.content.cas_path = tmp
         .path()
         .join("bootstrap-cas")
@@ -559,6 +565,7 @@ async fn mount(account: &str, other: &str, lease: Option<Duration>) -> Option<Ve
         c: unique_blob("C, the third"),
         d: unique_blob("D, the fourth, held by nobody"),
         e: unique_blob("E, the fifth, held while it is being retired"),
+        graph_tenant,
         tmp,
     })
 }
@@ -1628,35 +1635,13 @@ async fn without_a_destination_there_is_no_relocation() {
 /// destination: no test injection of the relocator or the content store.
 #[tokio::test]
 async fn the_graph_profile_wires_the_journal_from_the_configured_destination() {
-    let Some(graph) = config_from_env() else {
+    if config_from_env().is_none() {
         skip_or_fail();
         return;
-    };
-    // The lab's graph carries the journal the other ephemeral deployments of
-    // the run left behind: rows still reading from destinations that no
-    // longer exist, and a binding no boot of THIS configuration ever wrote.
-    // The profile refuses to serve such a journal (a placed row belongs to
-    // the destination that wrote it, and a boot that cannot prove it names
-    // the same place must not reinterpret it), so this fixture hands the
-    // profile a journal it can own: the journal is the deployment's own
-    // state, and this test mounts the only deployment of the run that
-    // declares its destination through the configuration.
-    {
-        let mut cleaner = GraphClient::connect(graph.clone()).await.unwrap();
-        cleaner.login().await.unwrap();
-        cleaner
-            .upsert(GraphUpsertTransaction {
-                query: "{ lr as var(func: has(hodei.loc.key)) }".to_string(),
-                blocks: vec![GraphMutationBlock {
-                    cond: None,
-                    set_nquads: String::new(),
-                    delete_nquads: "uid(lr) * * .".to_string(),
-                }],
-                commit_now: true,
-            })
-            .await
-            .expect("the journal of the lab is left to the deployment under test");
     }
+    let graph_tenant = graph_profile::GraphTenant::create();
+    let graph = GraphClientConfig::from_toml_str(&graph_tenant.graph_toml())
+        .expect("the isolated IT configuration validates");
     let account = unique_account();
     let a = unique_blob("A, the profile artifact");
     let tmp = tempfile::tempdir().expect("temp dir");
@@ -1666,7 +1651,7 @@ async fn the_graph_profile_wires_the_journal_from_the_configured_destination() {
     let mut config = AppConfig::default();
     config.security.raw_api_enabled = true;
     config.security.admin_api_enabled = true;
-    config.graph = Some(graph);
+    config.graph = Some(graph.clone());
     config.content.cas_path = cas_dir.to_string_lossy().into_owned();
     config.content.migration_destination_path = Some(dest_dir.to_string_lossy().into_owned());
     let state = bootstrap(
@@ -1684,9 +1669,7 @@ async fn the_graph_profile_wires_the_journal_from_the_configured_destination() {
     let app = build_router(state, &config);
     let alice = format!("alice@{account}");
     let client = Arc::new({
-        let mut c = GraphClient::connect(config_from_env().unwrap())
-            .await
-            .unwrap();
+        let mut c = GraphClient::connect(graph).await.unwrap();
         c.login().await.unwrap();
         c
     });

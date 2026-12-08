@@ -61,6 +61,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[path = "support/graph_profile.rs"]
+mod graph_profile;
+
 fn nonce() -> String {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -294,15 +297,20 @@ struct Vertical {
     gc: Arc<GcService>,
     audit: Arc<hodei_artifacts_api::audit::InMemoryAuditSink>,
     #[allow(dead_code)]
+    graph_tenant: graph_profile::GraphTenant,
+    #[allow(dead_code)]
     tmp: TempDir,
 }
 
 /// `caps`: the migration ceilings; `None` mounts no destination.
 async fn mount(account: &str, other: &str, caps: Option<Caps>) -> Option<Vertical> {
-    let Some(graph) = config_from_env() else {
+    if config_from_env().is_none() {
         skip_or_fail();
         return None;
-    };
+    }
+    let graph_tenant = graph_profile::GraphTenant::create();
+    let graph = GraphClientConfig::from_toml_str(&graph_tenant.graph_toml())
+        .expect("the isolated IT configuration validates");
     let mut client = GraphClient::connect(graph.clone())
         .await
         .expect("Dgraph connects");
@@ -346,7 +354,7 @@ async fn mount(account: &str, other: &str, caps: Option<Caps>) -> Option<Vertica
     let origin_view: Arc<dyn BlobStore> = origin.clone();
     let mut state = state
         .with_catalog(reader, writer)
-        .with_content_store(origin_view.clone())
+        .with_content_store(cas.clone())
         .with_gc(gc.clone())
         .with_audit_sink(audit.clone())
         .with_authenticator(Arc::new(TokenAuthenticator))
@@ -373,6 +381,7 @@ async fn mount(account: &str, other: &str, caps: Option<Caps>) -> Option<Vertica
         replica,
         gc,
         audit,
+        graph_tenant,
         tmp,
     })
 }

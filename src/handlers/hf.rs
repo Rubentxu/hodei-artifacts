@@ -245,6 +245,9 @@ pub async fn handle(
             // a write on it is a method the route does not accept, not a
             // path that does not exist.
             if hf::parse(&rest).is_some() {
+                let context = the_context(&state, &headers).await?;
+                the_repository_in(&state, &context, &repository_key, &[RepositoryFormat::Hf])
+                    .await?;
                 return Err(Failure::the_failure(
                     StatusCode::METHOD_NOT_ALLOWED,
                     "this route of the surface is read-only",

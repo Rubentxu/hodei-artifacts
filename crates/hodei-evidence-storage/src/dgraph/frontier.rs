@@ -52,6 +52,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -63,11 +64,13 @@ use hodei_evidence::domain::delta::RelationDelta;
 use hodei_evidence::domain::graph::GraphChangeSet;
 use hodei_evidence::ports::graph::GraphError;
 use hodei_graph_client::{
-    GraphClient, GraphMutationBlock, GuardError, GuardKind, GuardScope, GuardStore, GuardedEffect,
-    OperationId, RevisionDemand, Tenant, dql_string,
+    GUARD_TYPE, GraphClient, GraphClientError, GraphMutationBlock, GraphMutationPort,
+    GraphUpsertTransaction, GuardError, GuardKind, GuardScope, GuardStore, GuardedEffect,
+    OperationId, RevisionDemand, Tenant, dql_string, guard_key,
 };
 use kernel::Hrn;
 use sha2::{Digest, Sha256};
+use tokio::time::sleep;
 
 use super::graph::{ACTIVE_PROJECTION, DgraphGraphStore};
 
@@ -75,6 +78,21 @@ use super::graph::{ACTIVE_PROJECTION, DgraphGraphStore};
 pub const CHECKPOINT_TYPE: &str = "HodeiCheckpoint";
 /// The type tag of delta nodes in the graph.
 pub const DELTA_TYPE: &str = "HodeiDelta";
+
+/// How many server-forced conflicts one reconciliation commit may lose
+/// before it reports the failure. The bound is deliberately small: the
+/// contenders of one page are few, and every loser revalidates the
+/// durable state first, so exhaustion means the checkpoint is genuinely
+/// contested, never guessed.
+const MAX_RECONCILE_CAS_ATTEMPTS: usize = 5;
+
+/// Base delay of the reconciliation conflict backoff; it doubles per
+/// attempt, the same schedule the schema boot runs.
+const RECONCILE_RETRY_BASE: Duration = Duration::from_millis(10);
+
+/// The backoff ceiling: a wide race must not outgrow the caller's
+/// patience, so the delay stops growing here.
+const RECONCILE_RETRY_CAP: Duration = Duration::from_millis(100);
 
 /// Why the frontier could not do its job. Every variant is closed: the
 /// caller knows whether the write was refused, whether it lost every
@@ -373,6 +391,196 @@ impl DgraphProjectionFrontier {
             stopped = stopped.max(row.seq);
         }
         Ok((wanted, stopped))
+    }
+
+    /// Reads the cursor and revision from the same checkpoint row.
+    pub async fn reconciliation_position(&self) -> Result<(u64, String), FrontierError> {
+        Ok(self
+            .checkpoint_row("impact-reconciler", "all")
+            .await?
+            .map(|row| (row.next_position, row.last_event))
+            .unwrap_or_default())
+    }
+
+    /// Reads a page using a total order; an empty page wraps the next pass.
+    pub async fn reconciliation_page(
+        &self,
+        position: &str,
+        quota: usize,
+    ) -> Result<(Vec<RelationDelta>, String), FrontierError> {
+        if quota == 0 {
+            return Err(FrontierError::Rejected(
+                "reconciliation quota must be positive".into(),
+            ));
+        }
+        let filter = if position.is_empty() {
+            String::new()
+        } else {
+            let (tenant, seq, key): (String, u64, String) = serde_json::from_str(position)
+                .map_err(|error| {
+                    FrontierError::Rejected(format!("invalid reconciliation cursor: {error}"))
+                })?;
+            let tenant = dql_string(&tenant);
+            let key = dql_string(&key);
+            format!(
+                "@filter(gt(hodei.delta.tenant, {tenant}) OR (eq(hodei.delta.tenant, {tenant}) AND (gt(hodei.delta.seq, {seq}) OR (eq(hodei.delta.seq, {seq}) AND gt(hodei.delta.key, {key})))))"
+            )
+        };
+        let query = format!(
+            "{{ q(func: type({DELTA_TYPE}), orderasc: hodei.delta.tenant, orderasc: hodei.delta.seq, orderasc: hodei.delta.key, first: {quota}) {filter} {{ {DELTA_FIELDS} }} }}"
+        );
+        let response = self
+            .client
+            .execute_dql(&query)
+            .await
+            .map_err(|error| FrontierError::Unavailable(error.to_string()))?;
+        let nodes = response
+            .json
+            .get("q")
+            .and_then(serde_json::Value::as_array)
+            .ok_or_else(|| FrontierError::Rejected("missing reconciliation page".into()))?;
+        let mut deltas = Vec::with_capacity(nodes.len());
+        let mut next = String::new();
+        for node in nodes {
+            let row = DeltaRow::from_node(node)?;
+            let key = node
+                .get("hodei.delta.key")
+                .and_then(serde_json::Value::as_str)
+                .filter(|key| !key.is_empty())
+                .ok_or_else(|| FrontierError::Rejected("delta has no reconciliation key".into()))?;
+            next = serde_json::to_string(&(row.raw.tenant.as_str(), row.seq, key))
+                .map_err(|error| FrontierError::Rejected(error.to_string()))?;
+            deltas.push(
+                row.try_delta().ok_or_else(|| {
+                    FrontierError::Rejected("invalid reconciliation delta".into())
+                })?,
+            );
+        }
+        Ok((deltas, next))
+    }
+
+    /// Commits a processed page if the checkpoint still has the expected
+    /// revision.
+    ///
+    /// The commit is ONE upsert with two roles kept apart by their own
+    /// type: the `HodeiCheckpoint` row carries only the predicates its
+    /// type declares, and the conflict anchor lives on the ONE
+    /// `HodeiGuard` node of the reconciliation scope
+    /// (`checkpoint|tenant|impact-reconciler/all`), exactly as the
+    /// guarded writers do. Both contenders write the same indexed
+    /// next-revision token on that guard (`hodei.guard.token`, exact and
+    /// `@upsert`), so the server itself aborts one transaction even
+    /// under snapshot isolation. A fresh scope creates the checkpoint
+    /// and the guard together; an existing one advances them in the
+    /// same blocks, creating the guard when an older checkpoint row
+    /// pre-dated it. No operation marker and no other node is ever
+    /// written: the state of the namespace stays O(1) bounded.
+    pub async fn advance_reconciliation(
+        &self,
+        revision: u64,
+        position: &str,
+    ) -> Result<(), FrontierError> {
+        let next = revision
+            .checked_add(1)
+            .ok_or_else(|| FrontierError::Rejected("reconciliation revision overflow".into()))?;
+        let key = Self::checkpoint_key(self.tenant.as_str(), "impact-reconciler", "all");
+        let key_literal = dql_string(&key);
+        let scope = GuardScope::new(GuardKind::Checkpoint, &self.tenant, "impact-reconciler/all")
+            .map_err(|error| FrontierError::InvalidDelivery(error.to_string()))?;
+        let guard_key_literal = dql_string(&guard_key(&scope));
+        let token = dql_string(&format!("reconciliation#{key}#{next}"));
+        let now = Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
+        let (query, blocks) = if revision == 0 {
+            // Fresh scope: the checkpoint and its guard are born
+            // together, and both contenders write the same first token
+            // on their blank guard node, so the `@upsert` index aborts
+            // one of them.
+            let query = format!(
+                "{{ ck as var(func: eq(hodei.checkpoint.key, {key_literal}))\n \
+                 g as var(func: eq(hodei.guard.key, {guard_key_literal}))\n}}"
+            );
+            let mut nquads = checkpoint_create_nquads(
+                &key,
+                self.tenant.as_str(),
+                "impact-reconciler",
+                "all",
+                next,
+                position,
+                "",
+                &now,
+            );
+            nquads.push_str(&guard_create_nquads(&guard_key(&scope), next, &token, &now));
+            (
+                query,
+                vec![GraphMutationBlock::set_if(
+                    "eq(len(ck), 0) AND eq(len(g), 0)",
+                    nquads,
+                )],
+            )
+        } else {
+            // Existing scope: the checkpoint row is bound only while it
+            // still sits at the expected revision, and the guard node is
+            // bound by its scope key. The two blocks cover the guard
+            // being there and the guard not having been born yet (an
+            // older checkpoint row that pre-dated the guard node); both
+            // write the same next-revision token, which is what forces
+            // the conflict.
+            let query = format!(
+                "{{ ckb as var(func: eq(hodei.checkpoint.key, {key_literal})) \
+                 @filter(eq(hodei.checkpoint.next_position, {revision}))\n \
+                 gb as var(func: eq(hodei.guard.key, {guard_key_literal}))\n}}"
+            );
+            let checkpoint = checkpoint_update_nquads(next, position, "", &now);
+            (
+                query,
+                vec![
+                    GraphMutationBlock::set_if(
+                        "eq(len(ckb), 1) AND eq(len(gb), 1)",
+                        format!(
+                            "{checkpoint}{}",
+                            guard_update_nquads("gb", next, &token, &now)
+                        ),
+                    ),
+                    GraphMutationBlock::set_if(
+                        "eq(len(ckb), 1) AND eq(len(gb), 0)",
+                        format!(
+                            "{checkpoint}{}",
+                            guard_create_nquads(&guard_key(&scope), next, &token, &now)
+                        ),
+                    ),
+                ],
+            )
+        };
+        let mut attempt = 0;
+        loop {
+            let transaction = GraphUpsertTransaction {
+                query: query.clone(),
+                blocks: blocks.clone(),
+                commit_now: true,
+            };
+            match self.client.upsert(transaction).await {
+                Ok(_) => return Ok(()),
+                Err(GraphClientError::UpsertConflict { .. }) => {
+                    // The concurrent winner may already have advanced
+                    // past this revision: the durable state decides on
+                    // EVERY conflict, the last one included.
+                    if self.reconciliation_position().await?.0 != revision {
+                        return Ok(());
+                    }
+                    attempt += 1;
+                    if attempt < MAX_RECONCILE_CAS_ATTEMPTS {
+                        let exponential = RECONCILE_RETRY_BASE * (1u32 << (attempt - 1));
+                        sleep(exponential.min(RECONCILE_RETRY_CAP)).await;
+                        continue;
+                    }
+                    return Err(FrontierError::Unavailable(format!(
+                        "the reconciliation checkpoint did not commit after \
+                         {MAX_RECONCILE_CAS_ATTEMPTS} attempts"
+                    )));
+                }
+                Err(error) => return Err(FrontierError::Unavailable(error.to_string())),
+            }
+        }
     }
 
     /// The deltas of EVERY tenant, ordered by tenant and then by
@@ -920,6 +1128,34 @@ fn checkpoint_update_nquads(next: u64, event_id: &str, fingerprint: &str, now: &
          uid(ckb) <hodei.checkpoint.updated_at> {} .\n",
         dql_string(event_id),
         dql_string(fingerprint),
+        dql_string(now),
+    )
+}
+
+/// The N-Quads that create the ONE guard node of the reconciliation
+/// scope: the type, the scope conflict key, the revision it is born at
+/// and the next-revision token that anchors the write conflict. The
+/// token is the same text every contender of the revision writes, so
+/// the `@upsert` index of `hodei.guard.token` aborts all but one.
+fn guard_create_nquads(key: &str, next: u64, token: &str, now: &str) -> String {
+    format!(
+        "_:g <dgraph.type> \"{GUARD_TYPE}\" .\n\
+         _:g <hodei.guard.key> {} .\n\
+         _:g <hodei.guard.revision> \"{next}\" .\n\
+         _:g <hodei.guard.token> {token} .\n\
+         _:g <hodei.guard.updated_at> {} .\n",
+        dql_string(key),
+        dql_string(now),
+    )
+}
+
+/// The N-Quads that advance the ONE guard node of the reconciliation
+/// scope, by the uid the scope key bound.
+fn guard_update_nquads(binding: &str, next: u64, token: &str, now: &str) -> String {
+    format!(
+        "uid({binding}) <hodei.guard.revision> \"{next}\" .\n\
+         uid({binding}) <hodei.guard.token> {token} .\n\
+         uid({binding}) <hodei.guard.updated_at> {} .\n",
         dql_string(now),
     )
 }

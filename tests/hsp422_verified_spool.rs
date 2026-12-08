@@ -307,6 +307,127 @@ fn the_configuration_refuses_a_spool_path_inside_the_cas() {
         .expect("a separate absolute place is the declared shape");
 }
 
+#[test]
+fn a_missing_relative_cas_cannot_be_inside_an_existing_spool() {
+    let cwd = std::env::current_dir().expect("working directory");
+    let root = tempfile::tempdir_in(&cwd).expect("test directory");
+    let relative_root = root.path().strip_prefix(&cwd).expect("relative directory");
+    std::fs::write(root.path().join("keep"), b"test").expect("sentinel");
+    let mut config = AppConfig::default();
+    config.content.cas_path = relative_root.join("missing-cas").display().to_string();
+    config.content.verified_spool_path = relative_root.display().to_string();
+    config
+        .content
+        .validate()
+        .expect_err("existing spool must not contain missing CAS");
+    config
+        .content
+        .preflight_verified_spool()
+        .expect_err("preflight must reject the same coupling");
+    assert!(root.path().exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_missing_path_with_excess_parent_dirs_past_root_is_clamped_and_rejected() {
+    let root = tempfile::tempdir().expect("test root");
+    let spool = root.path().join("spool");
+    std::fs::create_dir_all(&spool).expect("spool directory");
+    std::fs::write(spool.join("keep"), b"sentinel").expect("sentinel file");
+    let canonical_spool = std::fs::canonicalize(&spool).expect("canonical spool");
+    let spool_from_root = canonical_spool
+        .strip_prefix("/")
+        .expect("canonical path starts at root");
+
+    // Absolute form with excess parent segments past root must clamp at `/`.
+    let abs_escape = format!("/../{}/missing-cas", spool_from_root.display());
+    let mut config = AppConfig::default();
+    config.content.cas_path = abs_escape;
+    config.content.verified_spool_path = spool.display().to_string();
+    let error = config
+        .content
+        .validate()
+        .expect_err("absolute missing CAS with /.. past root must be rejected");
+    assert!(
+        error.to_string().contains("verified_spool_path"),
+        "refusal names verified_spool_path: {error}"
+    );
+    config
+        .content
+        .preflight_verified_spool()
+        .expect_err("preflight must reject absolute missing CAS with /.. past root");
+
+    // Relative form climbing past root by an odd number of extra `..` segments
+    // must also clamp at `/` rather than retaining a literal `..` segment.
+    let cwd = std::env::current_dir().expect("working directory");
+    let depth = cwd
+        .components()
+        .filter(|component| matches!(component, std::path::Component::Normal(_)))
+        .count();
+    let mut rel_escape = PathBuf::new();
+    for _ in 0..=depth {
+        rel_escape.push("..");
+    }
+    rel_escape.push(spool_from_root);
+    rel_escape.push("missing-cas");
+    let mut config = AppConfig::default();
+    config.content.cas_path = rel_escape.display().to_string();
+    config.content.verified_spool_path = spool.display().to_string();
+    let error = config
+        .content
+        .validate()
+        .expect_err("relative missing CAS climbing past root must be rejected");
+    assert!(
+        error.to_string().contains("verified_spool_path"),
+        "refusal names verified_spool_path: {error}"
+    );
+    config
+        .content
+        .preflight_verified_spool()
+        .expect_err("preflight must reject relative missing CAS climbing past root");
+    assert!(spool.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn hot_cache_path_resolves_relative_and_root_clamped_missing_paths() {
+    let cwd = std::env::current_dir().expect("working directory");
+    let root = tempfile::tempdir_in(&cwd).expect("test directory");
+    let relative_root = root.path().strip_prefix(&cwd).expect("relative directory");
+
+    // Existing relative hot_cache.path containing a missing relative cas_path.
+    let mut config = AppConfig::default();
+    config.content.cas_path = relative_root.join("missing-cas").display().to_string();
+    config.content.hot_cache.enabled = true;
+    config.content.hot_cache.path = Some(relative_root.display().to_string());
+    let error = config
+        .content
+        .validate()
+        .expect_err("existing hot_cache.path must not contain missing relative CAS");
+    assert!(
+        error.to_string().contains("hot_cache.path"),
+        "refusal names hot_cache.path: {error}"
+    );
+
+    // Missing hot_cache.path targeting an existing CAS via `/..` past root.
+    let canonical_cas = std::fs::canonicalize(root.path()).expect("canonical cas");
+    let cas_from_root = canonical_cas
+        .strip_prefix("/")
+        .expect("canonical path starts at root");
+    let mut config = AppConfig::default();
+    config.content.cas_path = canonical_cas.display().to_string();
+    config.content.hot_cache.enabled = true;
+    config.content.hot_cache.path = Some(format!("/../{}/missing-cache", cas_from_root.display()));
+    let error = config
+        .content
+        .validate()
+        .expect_err("missing hot_cache.path with /.. past root inside CAS must be rejected");
+    assert!(
+        error.to_string().contains("hot_cache.path"),
+        "refusal names hot_cache.path: {error}"
+    );
+}
+
 /// A declared ceiling is only refused when no single admission
 /// could ever convert it to permits; everything the deployment can name
 /// below that bound is accepted, and the undeclared default resolves to

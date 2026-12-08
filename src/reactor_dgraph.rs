@@ -34,8 +34,8 @@ use crate::trust::reaction::{DgraphReactorParts, VulnerabilityReactor};
 ///   `apply_and_checkpoint` does); the view is kept current by the
 ///   immediate `rebuild_advisory` of the advisory entry, and the
 ///   reconciliation pass reads whatever deltas the frontier holds.
-/// - The reconciliation reads at most 512 deltas per pass with no cursor,
-///   and the validity sweep at most 4096 rows (see the HSP-314 notes).
+/// - The reconciliation reads at most 512 deltas per pass, and the
+///   validity sweep reads at most 4096 rows per pass.
 pub async fn wire_graph_reactor(
     state: AppState,
     config: &AppConfig,

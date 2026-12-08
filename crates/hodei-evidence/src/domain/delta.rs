@@ -141,8 +141,8 @@ pub trait RelationDeltaLedger: Send + Sync {
 /// which is right for a consumer of one account. A reconciler of the
 /// whole store has to see every tenant's story, and it does not know
 /// the tenants beforehand: this port is that question and nothing more.
-/// It is a read: it never moves a cursor, and the deltas it answers are
-/// applied by the consumer idempotently.
+/// The reconciler acknowledges a page only after applying it, and cycles
+/// through the ordered history to revisit entries inserted behind the cursor.
 #[async_trait]
 pub trait RelationDeltaScan: Send + Sync {
     /// Up to `quota` deltas of any tenant, ordered by tenant and then by
@@ -150,6 +150,21 @@ pub trait RelationDeltaScan: Send + Sync {
     /// the reconciliation converges, and one unreadable row of a long
     /// pass must not stop the others.
     async fn scan(&self, quota: usize) -> Result<Vec<RelationDelta>, String>;
+
+    /// Loads the durable scan revision and opaque position.
+    async fn reconciliation_position(&self) -> Result<(u64, String), String>;
+
+    /// Reads a bounded page after the position. An empty next position wraps
+    /// the next pass to the beginning.
+    async fn reconciliation_page(
+        &self,
+        position: &str,
+        quota: usize,
+    ) -> Result<(Vec<RelationDelta>, String), String>;
+
+    /// Advances only from the revision that supplied the processed page.
+    /// A concurrent winner may make this a harmless no-op.
+    async fn advance_reconciliation(&self, revision: u64, position: &str) -> Result<(), String>;
 }
 
 /// The ledger of the deltas, in memory.

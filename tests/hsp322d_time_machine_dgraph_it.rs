@@ -59,6 +59,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[path = "support/graph_profile.rs"]
+mod graph_profile;
+
 fn nonce() -> String {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -160,6 +163,8 @@ struct Vertical {
     /// While set, the content store the router sees fails every `exists`.
     broken: Arc<AtomicBool>,
     #[allow(dead_code)]
+    graph_tenant: graph_profile::GraphTenant,
+    #[allow(dead_code)]
     tmp: TempDir,
 }
 
@@ -211,10 +216,13 @@ impl BlobStore for FlakyStore {
 }
 
 async fn mount(account: &str, other: &str) -> Option<Vertical> {
-    let Some(graph) = config_from_env() else {
+    if config_from_env().is_none() {
         skip_or_fail();
         return None;
-    };
+    }
+    let graph_tenant = graph_profile::GraphTenant::create();
+    let graph = GraphClientConfig::from_toml_str(&graph_tenant.graph_toml())
+        .expect("the isolated IT configuration validates");
     let mut client = GraphClient::connect(graph.clone())
         .await
         .expect("Dgraph connects");
@@ -279,6 +287,7 @@ async fn mount(account: &str, other: &str) -> Option<Vertical> {
         gc,
         trust,
         broken,
+        graph_tenant,
         tmp,
     })
 }
