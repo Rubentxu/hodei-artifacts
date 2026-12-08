@@ -226,6 +226,24 @@ pipeline {
                                     // con contador de materializaciones, holds y decision
                                     // explicita de tiering, sin contenedores.
                                     "--test hsp418_storage_migration_tiering",
+                                    // El journal de ubicaciones y la identidad del destino
+                                    // declarado: el arranque prueba que las filas colocadas
+                                    // pertenecen al destino que va a servir, y una
+                                    // reconfiguracion que nombrara otro lugar se rechaza
+                                    // nombrando la razon, con el origen intacto. Tres stores
+                                    // pequenos en proceso y el journal en memoria; sin
+                                    // contenedores.
+                                    "--test hsp425_journal_identity",
+                                    // El mantenimiento con limites reales y una
+                                    // transferencia comun: una apertura rota como se
+                                    // rompe una red nunca degrada a lectura
+                                    // materializada (el get completo prohibido es un
+                                    // numero), el techo va antes que la verificacion
+                                    // del destino y vive durante la lectura, la
+                                    // restauracion sin re-ruta y los turnos de la
+                                    // clase de mantenimiento compartidos. En proceso,
+                                    // sin contenedores.
+                                    "--test hsp429_maintenance_limits",
                                     // HSP-417: el manifiesto autenticado de integridad por
                                     // fragmentos para Range (LST-14), en proceso sobre el doble
                                     // contable de la fuente; la amplificacion acotada de un Range
@@ -279,6 +297,14 @@ pipeline {
                                     // contenedores; el tiempo lo avanza el reloj de
                                     // prueba, no la pared.
                                     "--test hsp424_multipart_ownership",
+                                    // La publicacion CAS honesta: el doble S3 en proceso
+                                    // que ignora la condicion, conserva el stamp tras
+                                    // corrupcion del contenido y pierde el acuse de la
+                                    // escritura; el settle mira al destino, comprueba
+                                    // por bytes donde no hay evidencia autentica, no
+                                    // deriva una segunda copia y el veredicto tipado se
+                                    // lee en contadores. En proceso, sin contenedores.
+                                    "--test hsp428_cas_publication",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",

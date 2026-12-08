@@ -51,14 +51,15 @@ mod store;
 
 pub use budget::{BytesGuard, SessionGuard, TransferBudget};
 pub use capabilities::{
-    CapabilityState, DECLARATION_DATE, S3BackendProfile, S3Capabilities, S3Operation,
+    CapabilityState, DECLARATION_DATE, DeclarationAnchor, S3BackendProfile, S3Capabilities,
+    S3Operation,
 };
 pub use observability::{
     Advice, AdviceCode, BackendProvenance, GateReading, OperationLabel, RangeReading, ReadReading,
     THE_ADVICE_CODES, THE_LABELS, THE_MEASURED_FIELDS, WriteRouteDiagnostic,
 };
 pub use store::{
-    ReadRouteCounters, ReadRouteSnapshot, S3BlobConfig, S3BlobConfigError, S3BlobStore,
-    SMALL_OBJECT_THRESHOLD, UPLOAD_TIMEOUT, WriteRouteCounters, WriteRouteLimits,
+    PublicationSettlements, ReadRouteCounters, ReadRouteSnapshot, S3BlobConfig, S3BlobConfigError,
+    S3BlobStore, SMALL_OBJECT_THRESHOLD, UPLOAD_TIMEOUT, WriteRouteCounters, WriteRouteLimits,
     WriteRouteSnapshot,
 };

@@ -196,6 +196,17 @@ impl BlobStore for FlakyStore {
     ) -> Result<Vec<u8>, BlobError> {
         self.inner.read_range(digest, offset, length).await
     }
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: hodei_hub::blob::ReadRequest,
+    ) -> Result<Box<dyn hodei_hub::blob::BlobReadSession>, BlobError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.inner.open_read(digest, request).await
+    }
+    fn opens_read_sessions(&self) -> bool {
+        self.inner.opens_read_sessions()
+    }
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         self.reads.fetch_add(1, Ordering::SeqCst);
         self.inner.verify(digest).await
@@ -549,7 +560,12 @@ async fn a_corrupt_blob_is_repaired_from_the_source_and_the_registry_serves_the_
 
     assert_eq!(on_disk(&v, CONTENT).as_deref(), Some(CONTENT));
     let (status, served) = download(&v, &alice, "reg", "release.bin").await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&served)
+    );
     assert_eq!(
         served, CONTENT,
         "the registry serves the right digest again"

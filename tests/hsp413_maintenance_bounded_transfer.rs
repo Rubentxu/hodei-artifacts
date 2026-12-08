@@ -157,6 +157,10 @@ impl BlobStore for CountingStore {
         self.inner.open_read(digest, request).await
     }
 
+    fn opens_read_sessions(&self) -> bool {
+        true
+    }
+
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         self.inner.verify(digest).await
     }
@@ -277,6 +281,10 @@ impl BlobStore for LyingSource {
         }))
     }
 
+    fn opens_read_sessions(&self) -> bool {
+        true
+    }
+
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         self.inner.verify(digest).await
     }
@@ -367,6 +375,10 @@ impl BlobStore for StallingSource {
     ) -> Result<Box<dyn BlobReadSession>, BlobError> {
         self.maybe_stall(digest).await;
         self.inner.open_read(digest, request).await
+    }
+
+    fn opens_read_sessions(&self) -> bool {
+        true
     }
 
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {

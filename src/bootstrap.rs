@@ -87,6 +87,10 @@ pub async fn bootstrap(
         .security
         .validate_production_auth()
         .map_err(|error| BootstrapError::Security(error.to_string()))?;
+    config
+        .migration_import
+        .validate()
+        .map_err(|error| BootstrapError::Initialization(error.to_string()))?;
     info!("✅ Configuration validation passed");
     // The storage preflight is separate from the validation on purpose: the
     // validation looks at the configuration and cannot fail because of the
@@ -327,9 +331,14 @@ async fn bootstrap_graph_profile(
         );
 
     // Step 4: the vertical stores, all over the same client, with the
-    // failure of any of them stopping the boot.
+    // failure of any of them stopping the boot. The joint budget travels
+    // with the profile: the maintenance of the graph profile draws the
+    // same classes the embedded one does, and a second S3 destination
+    // shares the budget of the first client instead of doubling the
+    // admission.
     let app_state =
-        crate::profile::assemble_graph_profile(app_state, config, &graph, content).await?;
+        crate::profile::assemble_graph_profile(app_state, config, &graph, content, &upload_budget)
+            .await?;
 
     // The tail: the body limit, the quotas (the
     // in-memory ledger; the durable
@@ -364,7 +373,9 @@ async fn bootstrap_graph_profile(
     // The investigation limits travel without the surface: the endpoint
     // answers with its default closed behavior and no local engine is
     // opened to give it an answer.
-    let app_state = app_state.with_investigation_limits(config.investigation.clone());
+    let app_state = app_state
+        .with_investigation_limits(config.investigation.clone())
+        .with_migration_import(config.migration_import.clone());
     let app_state = crate::public_url_wiring::wire_public_url_and_signing(app_state, config)?;
     // The packslip profile: the project the deployment publishes, the
     // repository where its releases live, and the identities it signs the
@@ -556,6 +567,14 @@ async fn the_content_store(
             // share.
             let mut s3_config =
                 hodei_hub_s3::S3BlobConfig::new(table.bucket.clone()).with_profile(profile);
+            // The endpoint version is a DECLARATION of the deployment,
+            // never a probe: the store binds the capability matrix's
+            // accreditations to the version it declares it runs, and a
+            // version the declaration's anchor does not cover runs the
+            // conservative path.
+            if table.backend_version.is_some() {
+                s3_config = s3_config.with_backend_version(table.backend_version.clone());
+            }
             if let Some(part_size) = table.part_size {
                 s3_config = s3_config.with_part_size(part_size as usize);
             }
@@ -598,6 +617,52 @@ async fn the_content_store(
                 Ok(Ok(_response)) => {
                     let capabilities = store.capabilities();
                     let limits = capabilities.the_limits();
+                    // The version story, said once at boot: what the
+                    // deployment declared it runs, and what the
+                    // declaration's anchor makes of it. Nothing here
+                    // probes the backend -- the declaration rules.
+                    let anchor = capabilities.the_anchor();
+                    match table.backend_version.as_deref() {
+                        Some(declared) if !capabilities.the_version_covers(Some(declared)) => {
+                            warn!(
+                                bucket = %table.bucket,
+                                profile = %profile,
+                                declared_version = %declared,
+                                anchor_version = %anchor.version,
+                                "content store runs a declared version its declaration \
+                                 does not cover: every accreditation is withdrawn and \
+                                 the conservative path runs -- the declaration speaks \
+                                 for its version and for no other",
+                            );
+                        }
+                        Some(declared) => {
+                            info!(
+                                bucket = %table.bucket,
+                                profile = %profile,
+                                declared_version = %declared,
+                                anchor_version = %anchor.version,
+                                "content store runs the declared version its \
+                                 declaration covers",
+                            );
+                        }
+                        // No version declared: the anchor's assumption is
+                        // inherited, and this is where the boot names
+                        // that inheritance, so the accreditation's reach
+                        // is said out loud instead of assumed.
+                        None => {
+                            info!(
+                                bucket = %table.bucket,
+                                profile = %profile,
+                                anchor_version = %anchor.version,
+                                "content store runs without a declared endpoint \
+                                 version: the declaration's anchor is inherited \
+                                 as the deployment asserts nothing -- declare \
+                                 [content.s3].backend_version to have the \
+                                 accreditation answer for the version actually \
+                                 serving the bytes",
+                            );
+                        }
+                    }
                     if limits.is_empty() {
                         info!(
                             bucket = %table.bucket,

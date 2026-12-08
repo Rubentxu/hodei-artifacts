@@ -270,6 +270,26 @@ pub struct NotModified {
     pub last_modified: Option<String>,
 }
 
+/// Options for an origin-bound read-only `GET` through [`ProxyFetcher`].
+#[derive(Debug, Clone, Copy)]
+pub struct OriginGetOptions<'a> {
+    /// Exact authorized origin (`scheme://host:port`) that may receive credentials.
+    pub credential_origin: &'a str,
+    /// Optional Basic credentials sent only to `credential_origin`.
+    pub basic_credentials: Option<(&'a str, &'a Secret)>,
+    /// Optional `Accept` header value.
+    pub accept: Option<&'a str>,
+    /// Maximum redirect hops followed for this request.
+    pub max_redirects: u8,
+    /// Whether redirects to another origin are permitted (still subject to the
+    /// egress policy, and without credentials).
+    pub allow_cross_origin_redirects: bool,
+    /// Caller deadline, further capped by [`FetchLimits::total_timeout`].
+    pub deadline: tokio::time::Instant,
+    /// Caller response byte ceiling, further capped by [`FetchLimits::max_bytes`].
+    pub max_bytes: u64,
+}
+
 /// The service's egress client.
 #[derive(Clone)]
 pub struct ProxyFetcher {
@@ -568,6 +588,80 @@ impl ProxyFetcher {
         self.open_token_request(upstream, url, None).await
     }
 
+    /// Opens a read-only `GET` against an operator-allowed host, enforcing the
+    /// egress policy, pinned DNS resolution, manual redirect checks, deadline,
+    /// and byte budget on every hop.
+    ///
+    /// Optional Basic credentials travel only to `options.credential_origin`.
+    /// If the initial URL or any redirect hop targets another origin, credentials
+    /// are cleared permanently for the remainder of the redirect chain.
+    pub async fn open_origin_get(
+        &self,
+        mut url: Url,
+        options: OriginGetOptions<'_>,
+    ) -> Result<Opened, FetchError> {
+        if self.offline {
+            return Err(FetchError::Offline);
+        }
+        let permit = self
+            .permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| FetchError::Busy)?;
+        let effective_deadline = options
+            .deadline
+            .min(tokio::time::Instant::now() + self.limits.total_timeout);
+        if effective_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .is_zero()
+        {
+            return Err(FetchError::Timeout);
+        }
+        let budget = options.max_bytes.min(self.limits.max_bytes);
+        let mut active_credential = options.basic_credentials.and_then(|(user, password)| {
+            (origin_of(&url) == options.credential_origin).then_some(TheCredential {
+                kind: TheCredentialKind::Basic { user, password },
+                origin: options.credential_origin,
+            })
+        });
+        let mut redirects: u8 = 0;
+
+        loop {
+            let response = self
+                .hop(
+                    options.credential_origin,
+                    &url,
+                    effective_deadline,
+                    options.accept,
+                    None,
+                    active_credential.as_ref(),
+                )
+                .await?;
+            match response.status().as_u16() {
+                200 => {
+                    return Self::accept(response, url, redirects, budget, permit);
+                }
+                301 | 302 | 303 | 307 | 308 => {
+                    redirects += 1;
+                    if redirects > options.max_redirects {
+                        return Err(FetchError::Redirect("too many redirects"));
+                    }
+                    let next = Self::redirect_target_checked(
+                        &response,
+                        &url,
+                        options.allow_cross_origin_redirects,
+                    )?;
+                    if origin_of(&next) != options.credential_origin {
+                        active_credential = None;
+                    }
+                    url = next;
+                }
+                404 | 410 => return Err(FetchError::NotFound),
+                other => return Err(FetchError::Status(other)),
+            }
+        }
+    }
+
     async fn open_token_request(
         &self,
         upstream: &UpstreamConfig,
@@ -671,22 +765,25 @@ impl ProxyFetcher {
             }
         }
 
-        request.send().await.map_err(|error| {
-            let timed_out = error.is_timeout();
-            // The reqwest error text carries the URL: it is stripped before
-            // leaving it in the trace.
-            tracing::warn!(
-                target: "hodei_artifacts::proxy",
-                host = url.host_str().unwrap_or(""),
-                error = %error.without_url(),
-                "the upstream could not be reached"
-            );
-            if timed_out {
-                FetchError::Timeout
-            } else {
-                FetchError::Unreachable
-            }
-        })
+        tokio::time::timeout_at(deadline, request.send())
+            .await
+            .map_err(|_| FetchError::Timeout)?
+            .map_err(|error| {
+                let timed_out = error.is_timeout();
+                // The reqwest error text carries the URL: it is stripped before
+                // leaving it in the trace.
+                tracing::warn!(
+                    target: "hodei_artifacts::proxy",
+                    host = url.host_str().unwrap_or(""),
+                    error = %error.without_url(),
+                    "the upstream could not be reached"
+                );
+                if timed_out {
+                    FetchError::Timeout
+                } else {
+                    FetchError::Unreachable
+                }
+            })
     }
 
     /// A client bound to the destination the egress policy admitted for `url`.
@@ -706,15 +803,14 @@ impl ProxyFetcher {
 
         // A name is resolved here, validated and pinned. A literal IP
         // was already validated in `check_url`.
+        let connect_timeout = self.limits.connect_timeout.min(timeout);
         let pinned: Option<(String, Vec<SocketAddr>)> = match url.host() {
             Some(Host::Domain(domain)) => {
-                let addresses = tokio::time::timeout(
-                    self.limits.connect_timeout,
-                    self.resolver.resolve(domain, port),
-                )
-                .await
-                .map_err(|_| FetchError::Timeout)?
-                .map_err(|_| EgressDenied::Unresolved)?;
+                let addresses =
+                    tokio::time::timeout(connect_timeout, self.resolver.resolve(domain, port))
+                        .await
+                        .map_err(|_| FetchError::Timeout)?
+                        .map_err(|_| EgressDenied::Unresolved)?;
                 EgressPolicy::validate_addresses(entry, &addresses)?;
                 Some((
                     domain.to_string(),
@@ -730,7 +826,7 @@ impl ProxyFetcher {
         let mut builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
-            .connect_timeout(self.limits.connect_timeout)
+            .connect_timeout(connect_timeout)
             .timeout(timeout)
             .pool_max_idle_per_host(0)
             .user_agent(concat!("hodei-artifacts-proxy/", env!("CARGO_PKG_VERSION")));
@@ -844,6 +940,14 @@ impl ProxyFetcher {
         from: &Url,
         upstream: &UpstreamConfig,
     ) -> Result<Url, FetchError> {
+        Self::redirect_target_checked(response, from, upstream.cross_origin_redirects)
+    }
+
+    fn redirect_target_checked(
+        response: &reqwest::Response,
+        from: &Url,
+        allow_cross_origin: bool,
+    ) -> Result<Url, FetchError> {
         let location = response
             .headers()
             .get(LOCATION)
@@ -856,7 +960,7 @@ impl ProxyFetcher {
         if from.scheme() == "https" && next.scheme() != "https" {
             return Err(FetchError::Redirect("a redirect cannot downgrade to http"));
         }
-        if !upstream.cross_origin_redirects && origin_of(&next) != origin_of(from) {
+        if !allow_cross_origin && origin_of(&next) != origin_of(from) {
             return Err(FetchError::Redirect(
                 "a redirect to another origin is not allowed",
             ));

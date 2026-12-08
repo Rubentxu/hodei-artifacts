@@ -178,6 +178,7 @@ async fn a_part_size_below_the_s3_minimum_is_refused_at_construction() {
         part_size: 1024,
         max_inflight_parts: 2,
         profile: S3BackendProfile::Localstack,
+        backend_version: None,
         budget: None,
         small_object_threshold: hodei_hub_s3::SMALL_OBJECT_THRESHOLD,
         the_part_timeout: hodei_hub_s3::UPLOAD_TIMEOUT,

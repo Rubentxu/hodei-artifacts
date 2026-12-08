@@ -412,7 +412,11 @@ fn the_inventory_reports_everything_and_spells_out_every_difference() {
     let deployment = admin_deployment();
     deployment.seed_with(&["raw-hosted"]);
     deployment.seed_maven(&[("maven-releases", Value::Null)]);
-    let mut service = deployment.start(&[("HODEI_SECURITY__ADMIN_API_ENABLED", "true")]);
+    let allowed = format!("127.0.0.1:{origin};private;http");
+    let mut service = deployment.start(&[
+        ("HODEI_SECURITY__ADMIN_API_ENABLED", "true"),
+        ("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str()),
+    ]);
     let port = service.port;
     let alice = support::token(support::FIRST_ACCOUNT, "alice");
     let bob = support::token(support::FIRST_ACCOUNT, "bob");
@@ -498,7 +502,11 @@ fn the_import_verifies_publishes_and_is_incrementally_idempotent() {
     let deployment = admin_deployment();
     deployment.seed_with(&["raw-hosted"]);
     deployment.seed_maven(&[("maven-releases", Value::Null)]);
-    let mut service = deployment.start(&[("HODEI_SECURITY__ADMIN_API_ENABLED", "true")]);
+    let allowed = format!("127.0.0.1:{origin};private;http");
+    let mut service = deployment.start(&[
+        ("HODEI_SECURITY__ADMIN_API_ENABLED", "true"),
+        ("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str()),
+    ]);
     let port = service.port;
     let token = support::token(support::FIRST_ACCOUNT, "alice");
 
@@ -595,7 +603,11 @@ fn a_corrupted_artifact_stops_the_run_and_publishes_nothing() {
     let deployment = admin_deployment();
     deployment.seed_with(&["raw-hosted"]);
     deployment.seed_maven(&[("maven-releases", Value::Null)]);
-    let mut service = deployment.start(&[("HODEI_SECURITY__ADMIN_API_ENABLED", "true")]);
+    let allowed = format!("127.0.0.1:{origin};private;http");
+    let mut service = deployment.start(&[
+        ("HODEI_SECURITY__ADMIN_API_ENABLED", "true"),
+        ("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str()),
+    ]);
     let port = service.port;
     let token = support::token(support::FIRST_ACCOUNT, "alice");
 
@@ -657,7 +669,11 @@ fn the_artifactory_surface_is_inventoried_and_imported_too() {
     let deployment = admin_deployment();
     deployment.seed_maven(&[("libs", Value::Null)]);
     deployment.seed();
-    let mut service = deployment.start(&[("HODEI_SECURITY__ADMIN_API_ENABLED", "true")]);
+    let allowed = format!("127.0.0.1:{origin};private;http");
+    let mut service = deployment.start(&[
+        ("HODEI_SECURITY__ADMIN_API_ENABLED", "true"),
+        ("HODEI_PROXY__ALLOWED_HOSTS", allowed.as_str()),
+    ]);
     let port = service.port;
     let token = support::token(support::FIRST_ACCOUNT, "alice");
 

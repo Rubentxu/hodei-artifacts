@@ -160,6 +160,7 @@ pub async fn assemble_graph_profile(
     config: &AppConfig,
     graph: &GraphAuthority,
     content: Arc<dyn hodei_hub::blob::BlobStore>,
+    budget: &crate::upload_budget::UploadBudget,
 ) -> Result<AppState, BootstrapError> {
     let client = graph.client.clone();
     let endpoint = config
@@ -202,11 +203,18 @@ pub async fn assemble_graph_profile(
     //    also be declared BY REFERENCE -- a directory or another S3-compatible
     //    store, named in the configuration; the two keys are mutually exclusive
     //    and `ContentConfig::validate` refuses the ambiguity.
+    //
+    //    The destination is also reduced to its stable identity (the
+    //    normalized, secret-free reference of the PLACE): the gate that runs
+    //    once the journal is plugged proves that the placed rows of the
+    //    journal belong to this very place, and refuses the boot when they do
+    //    not -- a relocated configuration must never reinterpret them.
     let relocation = match (
         &config.content.migration_destination,
         config.content.migration_destination_path.as_deref(),
     ) {
         (Some(destination), _) => {
+            let identity = destination.the_stable_identity();
             let destination: Arc<dyn hodei_hub::BlobStore> = match destination {
                 crate::config::MigrationDestination::Filesystem { path } => {
                     let directory = std::path::Path::new(path);
@@ -224,7 +232,9 @@ pub async fn assemble_graph_profile(
                         })?,
                     )
                 }
-                crate::config::MigrationDestination::S3(table) => the_s3_destination(table).await?,
+                crate::config::MigrationDestination::S3(table) => {
+                    the_s3_destination(table, budget).await?
+                }
             };
             let journal = Arc::new(crate::recovery::located::DeferredJournal::default());
             let served: Arc<dyn hodei_hub::BlobStore> =
@@ -233,7 +243,7 @@ pub async fn assemble_graph_profile(
                     destination.clone(),
                     journal.clone(),
                 ));
-            Some((destination, journal, served))
+            Some((destination, journal, served, identity))
         }
         (None, Some(path)) => {
             let directory = std::path::Path::new(path);
@@ -249,6 +259,7 @@ pub async fn assemble_graph_profile(
                 ))
             })?;
             let destination: Arc<dyn hodei_hub::BlobStore> = Arc::new(destination);
+            let identity = crate::config::the_stable_identity_of_path(path);
             let journal = Arc::new(crate::recovery::located::DeferredJournal::default());
             let served: Arc<dyn hodei_hub::BlobStore> =
                 Arc::new(crate::recovery::LocatedStore::new(
@@ -256,13 +267,13 @@ pub async fn assemble_graph_profile(
                     destination.clone(),
                     journal.clone(),
                 ));
-            Some((destination, journal, served))
+            Some((destination, journal, served, identity))
         }
         (None, None) => None,
     };
     let served: Arc<dyn hodei_hub::BlobStore> = relocation
         .as_ref()
-        .map_or_else(|| content.clone(), |(_, _, served)| served.clone());
+        .map_or_else(|| content.clone(), |(_, _, served, _)| served.clone());
 
     // 2c. The local hot cache of verified content (HSP-416, LST-13):
     //     OPT-IN, off by default. When it is on, the SERVING store
@@ -329,8 +340,19 @@ pub async fn assemble_graph_profile(
         // result from the same ledger the download path reads.
         .with_trust_ledger(trust_ledger.clone()),
     );
-    if let Some((_, journal, _)) = &relocation {
+    if let Some((_, journal, _, identity)) = &relocation {
         journal.plug(catalog.clone());
+        // The gate: the placed rows of the journal belong to one destination,
+        // and a boot may only serve them with the destination they were
+        // written for. A configuration that names another place (or a state
+        // that predates the record) cannot prove where its rows point, so the
+        // boot refuses and NOTHING is served or moved: the origin stays
+        // exactly as it is, and so does every phase of the journal.
+        if let Err(refusal) =
+            crate::recovery::located::the_placement_gate(journal.as_ref(), identity).await
+        {
+            return Err(BootstrapError::Initialization(refusal.to_string()));
+        }
     }
     let reader: Arc<dyn hodei_catalog::CatalogReader> = catalog.clone();
     let writer: Arc<dyn hodei_catalog::CatalogWriter> = catalog.clone();
@@ -455,7 +477,8 @@ pub async fn assemble_graph_profile(
         ledger.clone(),
         content.clone(),
         std::time::Duration::from_secs(config.content.gc_grace_secs),
-    );
+    )
+    .map(|scrubber| scrubber.with_maintenance_budget(budget.clone()));
     let gc = crate::gc::GcService::new(
         ledger.clone(),
         content.clone(),
@@ -552,31 +575,44 @@ pub async fn assemble_graph_profile(
                     "the repair source '{path}' cannot be opened: {error}"
                 ))
             })?;
-            state.with_repairer(Arc::new(crate::recovery::Repairer::new(
-                content.clone(),
-                Arc::new(source),
-                config.content.repair_max_bytes,
-            )))
+            state.with_repairer(Arc::new(
+                crate::recovery::Repairer::new(
+                    content.clone(),
+                    Arc::new(source),
+                    config.content.repair_max_bytes,
+                )
+                // The repair draws the joint budget's maintenance class:
+                // its turns and its share, never the whole pool.
+                .with_maintenance_budget(budget.clone()),
+            ))
         }
         None => state,
     };
     // Migration and relocation open only when the deployment names a
     // destination: where the copies go is never decided by a request.
     let state = match relocation {
-        Some((destination, journal, _)) => state
-            .with_migrator(Arc::new(crate::recovery::Migrator::new(
-                content.clone(),
-                destination.clone(),
-                config.content.migration_max_blob_bytes,
-                config.content.migration_max_request_bytes,
-            )))
-            .with_relocator(Arc::new(crate::recovery::Relocator::new(
-                content.clone(),
-                destination,
-                journal,
-                ledger.clone(),
-                config.content.migration_max_blob_bytes,
-            ))),
+        Some((destination, journal, _, _)) => state
+            .with_migrator(Arc::new(
+                crate::recovery::Migrator::new(
+                    content.clone(),
+                    destination.clone(),
+                    config.content.migration_max_blob_bytes,
+                    config.content.migration_max_request_bytes,
+                )
+                // The same maintenance class: migration and repair spend
+                // the same turns of the same replica.
+                .with_maintenance_budget(budget.clone()),
+            ))
+            .with_relocator(Arc::new(
+                crate::recovery::Relocator::new(
+                    content.clone(),
+                    destination,
+                    journal,
+                    ledger.clone(),
+                    config.content.migration_max_blob_bytes,
+                )
+                .with_maintenance_budget(budget.clone()),
+            )),
         None => state,
     };
     // The roots of the passport verification are the operator's file or
@@ -621,8 +657,16 @@ pub async fn assemble_graph_profile(
 /// that does not answer fails that migration closed, and never touches the
 /// origin), which is why the boot does not head_bucket it: a destination down
 /// at boot must not keep a healthy origin from serving.
+///
+/// The budget travels to the destination as the origin's does: when the
+/// deployment runs the joint budget, the destination's write sessions draw
+/// the SAME joint pool the origin's sessions draw, so the two clients of a
+/// migration share one admission instead of doubling the traffic. The
+/// sharing is of the budget only: the client keeps its own credential chain
+/// from this very declaration, and no credential changes hands.
 async fn the_s3_destination(
     table: &crate::config::S3ContentConfig,
+    budget: &crate::upload_budget::UploadBudget,
 ) -> Result<Arc<dyn hodei_hub::BlobStore>, BootstrapError> {
     let mut loader = aws_config::defaults(aws_config::BehaviorVersion::latest());
     if let Some(region) = table.region.as_deref() {
@@ -641,6 +685,26 @@ async fn the_s3_destination(
         builder = builder.endpoint_url(url).force_path_style(true);
     }
     let client = aws_sdk_s3::Client::from_conf(builder.build());
+    let s3_config = the_destination_s3_config(table, Some(budget));
+    let store = hodei_hub_s3::S3BlobStore::new(client, s3_config).map_err(|error| {
+        BootstrapError::Initialization(format!(
+            "the migration destination of bucket {:?} was declared with values it cannot serve: {error:?}",
+            table.bucket
+        ))
+    })?;
+    Ok(Arc::new(store))
+}
+
+/// The configuration of the destination's S3 client: the same shape the
+/// origin assembles in the bootstrap, and -- when the deployment runs the
+/// joint budget -- the SAME budget the origin's client draws from, so the
+/// two S3 clients of a maintenance move share one admission. Nothing
+/// credential-shaped lives in the configuration: the sharing is of the
+/// budget, never of the keys.
+fn the_destination_s3_config(
+    table: &crate::config::S3ContentConfig,
+    budget: Option<&crate::upload_budget::UploadBudget>,
+) -> hodei_hub_s3::S3BlobConfig {
     // The capability profile is a decision of the configuration, exactly as
     // for the origin; validation refused a foreign name already.
     let profile = table
@@ -658,13 +722,12 @@ async fn the_s3_destination(
     if let Some(threshold) = table.small_object_threshold {
         s3_config = s3_config.with_small_object_threshold(threshold as usize);
     }
-    let store = hodei_hub_s3::S3BlobStore::new(client, s3_config).map_err(|error| {
-        BootstrapError::Initialization(format!(
-            "the migration destination of bucket {:?} was declared with values it cannot serve: {error:?}",
-            table.bucket
-        ))
-    })?;
-    Ok(Arc::new(store))
+    if let Some(shared) = budget.filter(|budget| budget.is_joint()) {
+        s3_config = s3_config.with_budget(Arc::new(
+            crate::upload_budget::MultipartBudgetAdapter::new(shared.clone()),
+        ));
+    }
+    s3_config
 }
 
 /// The profile's graph also carries the IAM policies: the composition
@@ -694,9 +757,13 @@ pub const REFUSAL_MESSAGE: &str = crate::config::REFUSED_DATABASE_TYPE;
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use crate::config::DatabaseConfig;
+    use crate::upload_budget::{BudgetProfile, DataPlaneLimits, UploadBudget, UploadBudgetLimits};
 
     use super::REFUSAL_MESSAGE;
+    use super::the_destination_s3_config;
 
     #[test]
     fn the_refusal_names_the_backend_it_refuses() {
@@ -721,5 +788,94 @@ mod tests {
         }
         .validate()
         .expect("the graph is the supported backend");
+    }
+
+    /// A small deterministic joint budget: two staging sessions, and a
+    /// wait of zero so a saturation refuses at once.
+    fn a_joint_budget() -> UploadBudget {
+        UploadBudget::the_joint_budget(
+            UploadBudgetLimits {
+                max_metadata_bytes: 1024,
+                max_payload_bytes: 4096,
+                max_in_flight_bytes: 64 * 1024 * 4,
+                max_concurrent_uploads: 2,
+                acquire_timeout: Duration::ZERO,
+                retry_after_secs: 1,
+            },
+            DataPlaneLimits {
+                profile: BudgetProfile::Balanced,
+                max_concurrent_validations: 1,
+                max_multipart_sessions: 2,
+                max_multipart_bytes: 1024 * 1024,
+                max_maintenance_transfers: 1,
+                max_maintenance_bytes: 256 * 1024,
+                max_concurrent_per_account: 0,
+                max_spool_bytes: 0,
+                replicas: 1,
+                per_replica_bytes: 64 * 1024 * 4,
+            },
+        )
+    }
+
+    /// The table of a destination, exactly as a configuration declares it.
+    fn a_destination_table() -> crate::config::S3ContentConfig {
+        crate::config::S3ContentConfig {
+            bucket: "the-second-place".to_string(),
+            endpoint: Some("localhost:9000".to_string()),
+            region: None,
+            tls: false,
+            profile: Some("garage".to_string()),
+            backend_version: None,
+            part_size: Some(8 * 1024 * 1024),
+            max_inflight_parts: Some(2),
+            small_object_threshold: None,
+        }
+    }
+
+    /// The destination's client carries the deployment's joint budget: the
+    /// budget the origin's client already draws. Saturating the sessions
+    /// class THROUGH the budget saturates the destination's admission --
+    /// the two clients share one budget, and no credential travels in the
+    /// configuration the sharing is made with.
+    #[test]
+    fn the_destination_shares_the_joint_budget_of_the_deployment() {
+        let budget = a_joint_budget();
+        let table = a_destination_table();
+        let config = the_destination_s3_config(&table, Some(&budget));
+
+        let injected = config
+            .budget
+            .clone()
+            .expect("the joint budget travels to the destination's client");
+        // Both staging sessions of the shared class are taken THROUGH the
+        // deployment's budget...
+        let first = budget.try_multipart_session();
+        let second = budget.try_multipart_session();
+        assert!(first.is_ok() && second.is_ok(), "the class admits its own");
+        // ...and the destination's admission, built from the same budget,
+        // finds the class saturated: one admission, two clients.
+        assert!(
+            injected.try_open_session().is_none(),
+            "the destination draws the same saturated sessions class: the budget is shared"
+        );
+    }
+
+    /// A deployment that does not run the joint budget shares nothing:
+    /// the destination keeps the standalone shape, its sessions bounded
+    /// only by its own parts-in-flight, exactly as before.
+    #[test]
+    fn a_standalone_budget_is_never_injected_into_the_destination() {
+        let budget = UploadBudget::for_body_limit(1024 * 1024);
+        let table = a_destination_table();
+        let config = the_destination_s3_config(&table, Some(&budget));
+        assert!(
+            config.budget.is_none(),
+            "the standalone budget is not a joint one: the destination keeps its own shape"
+        );
+        let config = the_destination_s3_config(&table, None);
+        assert!(config.budget.is_none(), "no budget, no injection");
+        assert_eq!(config.bucket, "the-second-place");
+        assert_eq!(config.part_size, 8 * 1024 * 1024);
+        assert_eq!(config.max_inflight_parts, 2);
     }
 }

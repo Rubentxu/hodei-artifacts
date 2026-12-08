@@ -55,6 +55,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use tower::ServiceExt;
 
+#[path = "support/graph_profile.rs"]
+mod graph_profile;
+
 fn nonce() -> String {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -147,6 +150,8 @@ struct Vertical {
     trust: Arc<DgraphTrustStore>,
     #[allow(dead_code)]
     tmp: TempDir,
+    #[allow(dead_code)]
+    graph_tenant: graph_profile::GraphTenant,
 }
 
 /// A ledger that delegates to the real one but fails the `n`-th placement of a
@@ -231,10 +236,13 @@ async fn mount(account: &str) -> Option<Vertical> {
 
 /// `fail_at`: the `n`-th hold placement of the GC service's ledger fails.
 async fn mount_failing(account: &str, fail_at: Option<usize>) -> Option<Vertical> {
-    let Some(graph) = config_from_env() else {
+    if config_from_env().is_none() {
         skip_or_fail();
         return None;
-    };
+    }
+    let graph_tenant = graph_profile::GraphTenant::create();
+    let graph = GraphClientConfig::from_toml_str(&graph_tenant.graph_toml())
+        .expect("the isolated graph configuration validates");
     let mut client = GraphClient::connect(graph.clone())
         .await
         .expect("Dgraph connects");
@@ -304,6 +312,7 @@ async fn mount_failing(account: &str, fail_at: Option<usize>) -> Option<Vertical
         gc,
         trust,
         tmp,
+        graph_tenant,
     })
 }
 

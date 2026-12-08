@@ -1224,23 +1224,23 @@ impl VulnerabilityReactor {
         Ok(())
     }
 
-    /// Materializes the impact view from the deltas the live projections
-    /// have said (HSP-134 left the view without a consumer in the
-    /// service). A delta is applied through the view's own machinery,
-    /// which is idempotent per (route, delta): the pass converges no
-    /// matter where it resumed from, and a crash in the middle just
-    /// leaves deltas for the next pass.
+    /// Reconciles a bounded page and acknowledges it only after every
+    /// affected route has been applied successfully.
     pub async fn reconcile_impact_view(&self) -> Result<usize, ReactorError> {
-        // The ledger's own reading port is per subscription and per
-        // tenant, and a reconciler of the whole store has to see every
-        // tenant's story: the scan port is that question. The quota
-        // bounds the pass; the deltas beyond it are the next pass's, and
-        // applying one twice is a no-op by the view's own watermark.
-        let deltas = self
+        let (revision, position) = self
             .deltas
-            .scan(MAX_RECONCILE_DELTAS)
+            .reconciliation_position()
             .await
             .map_err(ReactorError::Unavailable)?;
+        let (deltas, next) = self
+            .deltas
+            .reconciliation_page(&position, MAX_RECONCILE_DELTAS)
+            .await
+            .map_err(ReactorError::Unavailable)?;
+
+        if deltas.is_empty() && position.is_empty() {
+            return Ok(0);
+        }
 
         let mut done = 0;
         for delta in deltas {
@@ -1261,6 +1261,10 @@ impl VulnerabilityReactor {
                 .map_err(|error| ReactorError::Unavailable(error.to_string()))?;
             done += touched.len();
         }
+        self.deltas
+            .advance_reconciliation(revision, &next)
+            .await
+            .map_err(ReactorError::Unavailable)?;
         Ok(done)
     }
 

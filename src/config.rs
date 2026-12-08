@@ -8,6 +8,69 @@ use axum::http::HeaderValue;
 use serde::{Deserialize, Serialize};
 use std::env;
 
+/// Operator-set resource limits for one external artifact migration request.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MigrationImportConfig {
+    /// Total inventory response bytes across the request.
+    pub max_inventory_bytes: u64,
+    /// Maximum inventory items.
+    pub max_items: usize,
+    /// Maximum search pages or directory listings.
+    pub max_search_pages: usize,
+    /// Total artifact download bytes across the import.
+    pub max_import_bytes: u64,
+    /// Deadline in seconds for inventory and artifact downloads.
+    pub overall_timeout_secs: u64,
+    /// Maximum redirects for each source request.
+    pub max_redirects: u8,
+}
+
+impl Default for MigrationImportConfig {
+    fn default() -> Self {
+        let budget = crate::handlers::migration::MigrationBudget::default();
+        Self {
+            max_inventory_bytes: budget.max_inventory_bytes,
+            max_items: budget.max_items,
+            max_search_pages: budget.max_search_pages,
+            max_import_bytes: budget.max_import_bytes,
+            overall_timeout_secs: budget.overall_timeout.as_secs(),
+            max_redirects: budget.max_redirects,
+        }
+    }
+}
+
+impl MigrationImportConfig {
+    /// Rejects zero or unrepresentable budgets before serving requests.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        if self.max_inventory_bytes == 0
+            || self.max_items == 0
+            || self.max_search_pages == 0
+            || self.max_import_bytes == 0
+            || self.overall_timeout_secs == 0
+            || self.max_redirects == u8::MAX
+            || std::time::Instant::now()
+                .checked_add(std::time::Duration::from_secs(self.overall_timeout_secs))
+                .is_none()
+        {
+            return Err(ConfigError::Message("Invalid migration_import configuration: budgets and deadline must be positive and representable".to_string()));
+        }
+        Ok(())
+    }
+
+    /// Converts the operator limits into the runtime budget.
+    pub fn the_budget(&self) -> crate::handlers::migration::MigrationBudget {
+        crate::handlers::migration::MigrationBudget {
+            max_inventory_bytes: self.max_inventory_bytes,
+            max_items: self.max_items,
+            max_search_pages: self.max_search_pages,
+            max_import_bytes: self.max_import_bytes,
+            overall_timeout: std::time::Duration::from_secs(self.overall_timeout_secs),
+            max_redirects: self.max_redirects,
+        }
+    }
+}
+
 /// The limits of the investigation surface.
 ///
 /// An investigation is a read with a cost: it reads the evidence and the
@@ -559,6 +622,20 @@ pub struct S3ContentConfig {
     /// Default: absent (conservative).
     #[serde(default)]
     pub profile: Option<String>,
+    /// The version the deployment declares the endpoint runs, so the
+    /// capability declaration answers for what actually serves the
+    /// bytes: the declaration is anchored to the version its states
+    /// were fixed against, and an accreditation only travels to a
+    /// deployment whose declared version the anchor covers. A version
+    /// outside the anchor runs the conservative path -- the declaration
+    /// speaks for its version and for no other -- and the boot says
+    /// so. Absent, the anchor's assumption is inherited and the boot
+    /// names it. Declared, never probed: no write is ever spent to
+    /// learn the version.
+    ///
+    /// Default: absent (the anchor's assumption is inherited).
+    #[serde(default)]
+    pub backend_version: Option<String>,
     /// The part size of the multipart upload, in bytes (HSP-403): the
     /// in-flight memory of one write session is bounded by
     /// `part_size * max_inflight_parts`, and the parts pending plus the
@@ -664,6 +741,94 @@ fn validate_s3_destination(table: &S3ContentConfig) -> Result<(), ConfigError> {
 
 fn the_default_s3_tls() -> bool {
     true
+}
+
+impl MigrationDestination {
+    /// The stable, secret-free identity of the place this declaration names:
+    /// the reference the location journal binds its placed rows to, so a boot
+    /// can prove that the destination it is about to serve is the destination
+    /// those rows were written for.
+    ///
+    /// Stable means the same place spelled twice answers the same identity:
+    /// an endpoint with or without its scheme, with or without its default
+    /// port, in either case, and a tuning of the transfer (part sizes, flight
+    /// windows, thresholds, capability profiles) never moves it. It is the
+    /// PLACE that is identified, never the way one talk to it. Secret-free by
+    /// construction: this configuration carries no credential fields, and the
+    /// identity reads none.
+    pub fn the_stable_identity(&self) -> String {
+        match self {
+            Self::Filesystem { path } => the_stable_identity_of_path(path),
+            Self::S3(table) => the_stable_identity_of_s3(table),
+        }
+    }
+}
+
+/// The identity of a destination declared by plain path
+/// (`content.migration_destination_path`): the same reference the
+/// by-reference declaration carries for a directory, so the two spellings of
+/// one directory bind the journal to one identity.
+pub fn the_stable_identity_of_path(path: &str) -> String {
+    let canonical = std::fs::canonicalize(path).ok().unwrap_or_else(|| {
+        // A path that cannot be resolved today still needs a stable answer:
+        // make it absolute and walk it lexically. The validation of the
+        // configuration requires the directory to exist, so this is the
+        // fallback, never the usual road.
+        let walked = std::path::Path::new(path);
+        let mut absolute = if walked.is_absolute() {
+            std::path::PathBuf::from("/")
+        } else {
+            std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("/"))
+        };
+        for part in walked.components() {
+            match part {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    absolute.pop();
+                }
+                other => absolute.push(other.as_os_str()),
+            }
+        }
+        absolute
+    });
+    format!("fs://{}", canonical.to_string_lossy())
+}
+
+/// The identity of an S3-compatible destination: the bucket, on the host the
+/// endpoint names. The host is lowercased and freed of any path or query an
+/// endpoint may carry, and the port is always explicit (the channel's default
+/// when the endpoint names none, from the TLS flag). Without a declared
+/// endpoint the store is AWS S3 itself: one host, because a bucket of AWS S3
+/// is reachable over the regional endpoints and the region is a routing
+/// decision, not a different place.
+fn the_stable_identity_of_s3(table: &S3ContentConfig) -> String {
+    let default_port = if table.tls { "443" } else { "80" };
+    let authority = match table.endpoint.as_deref() {
+        Some(endpoint) => {
+            // The scheme is spelled in any case; the authority of an endpoint
+            // is case-insensitive by its own rules, so everything goes down
+            // before the parts are picked.
+            let lowered = endpoint.to_ascii_lowercase();
+            let stripped = lowered
+                .strip_prefix("https://")
+                .or_else(|| lowered.strip_prefix("http://"))
+                .unwrap_or(&lowered);
+            // Only the authority survives: a path or a query an endpoint
+            // carries says nothing about the place.
+            let authority = stripped
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or(stripped)
+                .trim_end_matches('.');
+            if authority.contains(':') {
+                authority.to_string()
+            } else {
+                format!("{authority}:{default_port}")
+            }
+        }
+        None => format!("s3.amazonaws.com:{default_port}"),
+    };
+    format!("s3://{authority}/{}", table.bucket)
 }
 
 impl ContentConfig {
@@ -783,19 +948,19 @@ impl ContentConfig {
                 ));
             }
             if let Some(path) = self.hot_cache.path.as_deref() {
-                // The same comparison the repair source does: what
-                // cannot be canonicalised is compared raw, and a cache
-                // directory that is the CAS or contains it is refused.
-                // (The DEFAULT location — derived under the CAS when
-                // the path is absent — is safe by construction: the
-                // cache only ever deletes the files it indexed under
-                // its own root.)
+                // Paths that cannot be canonicalized yet are resolved lexically
+                // against the working directory so relative and traversal forms
+                // cannot bypass containment checks against the durable CAS.
                 let cache_root = std::path::PathBuf::from(path);
-                let cache_root =
-                    std::fs::canonicalize(&cache_root).unwrap_or_else(|_| cache_root.clone());
+                let cache_root = match std::fs::canonicalize(&cache_root) {
+                    Ok(path) => path,
+                    Err(_) => the_lexically_resolved(&cache_root)?,
+                };
                 let cas_root = std::path::PathBuf::from(&self.cas_path);
-                let cas_root =
-                    std::fs::canonicalize(&cas_root).unwrap_or_else(|_| cas_root.clone());
+                let cas_root = match std::fs::canonicalize(&cas_root) {
+                    Ok(path) => path,
+                    Err(_) => the_lexically_resolved(&cas_root)?,
+                };
                 if cache_root == cas_root
                     || cache_root.starts_with(&cas_root)
                     || cas_root.starts_with(&cache_root)
@@ -832,12 +997,12 @@ impl ContentConfig {
             let spool_root = std::path::PathBuf::from(self.verified_spool_path.trim());
             let spool_root = match std::fs::canonicalize(&spool_root) {
                 Ok(path) => path,
-                Err(_) => the_lexically_resolved(&spool_root),
+                Err(_) => the_lexically_resolved(&spool_root)?,
             };
             let cas_root = std::path::PathBuf::from(&self.cas_path);
             let cas_root = match std::fs::canonicalize(&cas_root) {
                 Ok(path) => path,
-                Err(_) => the_lexically_resolved(&cas_root),
+                Err(_) => the_lexically_resolved(&cas_root)?,
             };
             if spool_root == cas_root
                 || spool_root.starts_with(&cas_root)
@@ -1066,12 +1231,14 @@ impl ContentConfig {
             )));
         }
         {
-            let spool_root =
-                std::fs::canonicalize(&path).unwrap_or_else(|_| the_lexically_resolved(&path));
+            let spool_root = match std::fs::canonicalize(&path) {
+                Ok(path) => path,
+                Err(_) => the_lexically_resolved(&path)?,
+            };
             let cas_root = std::path::PathBuf::from(&self.cas_path);
             let cas_root = match std::fs::canonicalize(&cas_root) {
                 Ok(path) => path,
-                Err(_) => the_lexically_resolved(&cas_root),
+                Err(_) => the_lexically_resolved(&cas_root)?,
             };
             if spool_root == cas_root
                 || spool_root.starts_with(&cas_root)
@@ -1142,24 +1309,32 @@ fn is_a_verified_spool_leftover(name: &str) -> bool {
 /// compare the traversal verbatim — `Path::starts_with` never resolves
 /// `..` — and `a/cas/../cas/spool` would slip past a `starts_with`
 /// against `a/cas`, only for the OS to resolve the traversal later and
-/// land the spool inside the CAS. A `..` climbing past the root of a
-/// relative path is kept as it stands: it cannot be resolved without the
-/// filesystem's truth, and the preflight re-judges the containment
-/// against that truth once the directory exists.
-fn the_lexically_resolved(path: &std::path::Path) -> std::path::PathBuf {
+/// land the spool inside the CAS. The path is first anchored to the
+/// current directory so it can be compared with canonical absolute
+/// paths, and a `..` climbing past the root clamps at the root.
+fn the_lexically_resolved(path: &std::path::Path) -> Result<std::path::PathBuf, ConfigError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| {
+                ConfigError::Message(format!("Cannot resolve relative path: {error}"))
+            })?
+            .join(path)
+    };
     let mut resolved = std::path::PathBuf::new();
-    for component in path.components() {
+    for component in absolute.components() {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if !resolved.pop() {
-                    resolved.push(component.as_os_str());
-                }
+                // `absolute` is anchored at the root, so `..` at root clamps at
+                // root instead of pushing a literal `..` segment.
+                let _ = resolved.pop();
             }
             other => resolved.push(other.as_os_str()),
         }
     }
-    resolved
+    Ok(resolved)
 }
 
 /// Removes the verified spool files a previous life of this replica left
@@ -2525,6 +2700,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub proxy: ProxyConfig,
 
+    /// Resource limits for external artifact migrations.
+    #[serde(default)]
+    pub migration_import: MigrationImportConfig,
+
     /// The mirror of an upstream MCP registry (HSP-380).
     ///
     /// Absent: the deployment does not mirror any registry, and the
@@ -3006,6 +3185,7 @@ impl AppConfig {
             tiering.validate().map_err(ConfigError::Message)?;
         }
         self.investigation.validate()?;
+        self.migration_import.validate()?;
         self.quota.validate()?;
         self.upload_budget.validate(self.server.max_body_size)?;
         self.validate_data_plane()?;
@@ -4481,6 +4661,7 @@ mod repair_config_tests {
             region: None,
             tls: true,
             profile: profile.map(str::to_string),
+            backend_version: None,
             part_size: None,
             max_inflight_parts: None,
             small_object_threshold: None,
@@ -4578,6 +4759,132 @@ mod repair_config_tests {
         assert!(
             error.to_string().contains("ONE migration destination"),
             "{error}"
+        );
+    }
+
+    /// The identity of a destination is the identity of the PLACE: the same
+    /// place spelled twice answers the same reference, whatever the transfer
+    /// tuning or the spelling of the endpoint, and two different places never
+    /// share one.
+    #[test]
+    fn the_destination_identity_is_stable_across_spellings_and_tuning() {
+        let s3 = |bucket: &str,
+                  endpoint: Option<&str>,
+                  tls: bool,
+                  part_size: Option<u64>|
+         -> MigrationDestination {
+            MigrationDestination::S3(S3ContentConfig {
+                bucket: bucket.to_string(),
+                endpoint: endpoint.map(str::to_string),
+                region: None,
+                tls,
+                profile: None,
+                backend_version: None,
+                part_size,
+                max_inflight_parts: None,
+                small_object_threshold: None,
+            })
+        };
+        // The endpoint with or without its scheme, with or without the
+        // explicit default port, in any case: the same place.
+        let plain = s3("vault", Some("minio.internal"), true, None).the_stable_identity();
+        for spelled in [
+            "minio.internal",
+            "HTTPS://MINIO.INTERNAL",
+            "https://minio.internal",
+            "https://minio.internal:443",
+            "https://minio.internal/",
+            "https://minio.internal/prefix?x=1",
+        ] {
+            assert_eq!(
+                s3("vault", Some(spelled), true, None).the_stable_identity(),
+                plain,
+                "the endpoint spelled '{spelled}' names the same place"
+            );
+        }
+        // The transfer tuning never moves the place.
+        assert_eq!(
+            s3("vault", Some("minio.internal"), true, Some(16 << 20)).the_stable_identity(),
+            plain,
+            "a transfer tuning is not a different place"
+        );
+        // A different bucket, host, or port is a different place.
+        let others = [
+            s3("other", Some("minio.internal"), true, None).the_stable_identity(),
+            s3("vault", Some("minio.other"), true, None).the_stable_identity(),
+            s3("vault", Some("minio.internal:9000"), true, None).the_stable_identity(),
+        ];
+        for other in &others {
+            assert_ne!(
+                &plain, other,
+                "a different authority or bucket is another place"
+            );
+        }
+        // A channel whose default port differs names another authority too.
+        assert_ne!(
+            s3("vault", Some("minio.internal"), false, None).the_stable_identity(),
+            plain,
+            "the default port of the other channel is another authority"
+        );
+        // Without a declared endpoint the place is AWS S3 itself, whatever the
+        // region: a bucket of AWS S3 is reachable over the regional endpoints.
+        let aws = |region: Option<&str>| {
+            MigrationDestination::S3(S3ContentConfig {
+                bucket: "vault".to_string(),
+                endpoint: None,
+                region: region.map(str::to_string),
+                tls: true,
+                profile: None,
+                backend_version: None,
+                part_size: None,
+                max_inflight_parts: None,
+                small_object_threshold: None,
+            })
+            .the_stable_identity()
+        };
+        assert_eq!(
+            aws(None),
+            aws(Some("eu-west-1")),
+            "the region of AWS S3 is a routing decision, not a different place"
+        );
+        assert!(
+            aws(None).starts_with("s3://s3.amazonaws.com:443/vault"),
+            "{}",
+            aws(None)
+        );
+        assert!(
+            plain.starts_with("s3://minio.internal:443/vault"),
+            "{plain}"
+        );
+    }
+
+    /// A directory declared by path and by reference answer the same
+    /// identity: the two spellings of one directory bind the journal to one
+    /// reference. The identity reads nothing but the path itself.
+    #[test]
+    fn the_path_destination_identity_is_the_canonical_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inner = tmp.path().join("vault");
+        std::fs::create_dir_all(&inner).unwrap();
+        let canonical = std::fs::canonicalize(&inner).unwrap();
+        let by_path = the_stable_identity_of_path(&inner.to_string_lossy());
+        assert_eq!(
+            by_path,
+            format!("fs://{}", canonical.to_string_lossy()),
+            "the identity of an existing directory is its canonical path"
+        );
+        // The winding spelling of the same directory resolves to the same
+        // canonical place.
+        let winding =
+            the_stable_identity_of_path(&inner.join(".").join("sub").join("..").to_string_lossy());
+        assert_eq!(winding, by_path, "a lexical detour is the same directory");
+        // A directory that cannot be resolved still answers a stable,
+        // absolute reference.
+        let missing = the_stable_identity_of_path("/definitely/not/here/vault");
+        assert!(missing.starts_with("fs:///"), "{missing}");
+        assert_eq!(
+            missing,
+            the_stable_identity_of_path("/definitely/not/here/vault")
         );
     }
 }

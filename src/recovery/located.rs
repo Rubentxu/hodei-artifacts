@@ -103,6 +103,145 @@ impl LocationJournal for DeferredJournal {
     ) -> Result<Vec<(String, String)>, CatalogError> {
         self.journal()?.digest_owners(digest).await
     }
+
+    async fn destination_of(&self) -> Result<Option<String>, CatalogError> {
+        self.journal()?.destination_of().await
+    }
+
+    async fn bind_destination(
+        &self,
+        expected: Option<&str>,
+        identity: &str,
+    ) -> Result<(), CatalogError> {
+        self.journal()?.bind_destination(expected, identity).await
+    }
+
+    async fn has_live_placements(&self) -> Result<bool, CatalogError> {
+        self.journal()?.has_live_placements().await
+    }
+}
+
+/// Why a boot refuses to serve with the destination its configuration names.
+///
+/// The journal's placed rows (phase `switched` or `retired`) belong to one
+/// destination: the one they were written for. A boot whose declared
+/// destination is not provably that one must not serve those rows as if the
+/// declared one held the bytes -- the reads would be reinterpreted onto a
+/// store that was never written, turning placed blobs invisible or
+/// advancing the phases of a place that never wrote them. The refusal names
+/// the reason and keeps the origin exactly as it is.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PlacementRefusal {
+    /// The journal carries placed rows no boot ever attributed to a
+    /// destination: which store they point to cannot be proven, so none may
+    /// be declared over them.
+    #[error(
+        "the location journal holds placed rows written before any destination was recorded, \
+         so no destination can be declared over them: keep serving without one (the origin \
+         stays exactly as it is) or declare again the destination those rows were written \
+         for once it can be proven"
+    )]
+    Unidentified,
+    /// The journal's placed rows were written for another destination.
+    #[error(
+        "the location journal holds placed rows written for the destination '{bound}', not \
+         for the declared '{declared}': declaring another destination would reinterpret \
+         those rows onto a store that never received them, so the boot refuses and the \
+         origin stays exactly as it is -- declare '{bound}' again, or empty its rows \
+         (rollback each placement) before naming another destination"
+    )]
+    Mismatched {
+        /// The destination the rows were written for.
+        bound: String,
+        /// The destination this boot declared.
+        declared: String,
+    },
+    /// The journal cannot prove which destination its rows belong to (it does
+    /// not record one, or the record cannot be read): the boot does not guess.
+    #[error(
+        "the location journal cannot prove which destination its placed rows were written \
+         for ({detail}), and a boot with a declared destination does not guess: the origin \
+         stays exactly as it is"
+    )]
+    Unprovable {
+        /// What the journal answered.
+        detail: String,
+    },
+    /// The binding moved while the verdict was being applied: another boot
+    /// changed it in between, and this boot's verdict is stale.
+    #[error(
+        "the destination binding of the location journal moved while this boot was \
+         deciding: {detail}"
+    )]
+    Raced {
+        /// What the bind answered.
+        detail: String,
+    },
+}
+
+/// Decides whether a boot with `declared` as its destination may serve the
+/// journal's placed rows, and binds the journal when the decision allows it.
+///
+/// - a journal bound to exactly `declared` serves: the rows belong to the
+///   destination this boot names;
+/// - a journal bound elsewhere with placed rows refuses: serving would
+///   reinterpret them ([`PlacementRefusal::Mismatched`]);
+/// - a journal bound elsewhere with NO placed rows re-binds: nothing is left
+///   to reinterpret, the change of destination is safe;
+/// - an unbound journal with placed rows refuses: the rows predate the
+///   record, nobody can prove which store they point at
+///   ([`PlacementRefusal::Unidentified`]);
+/// - an unbound journal without placed rows binds for the first time.
+///
+/// A journal that does not record the destination at all refuses too: the
+/// default answers of the trait are errors, and the boot does not guess.
+pub async fn the_placement_gate(
+    journal: &dyn LocationJournal,
+    declared: &str,
+) -> Result<(), PlacementRefusal> {
+    let bound = journal
+        .destination_of()
+        .await
+        .map_err(|error| PlacementRefusal::Unprovable {
+            detail: error.to_string(),
+        })?;
+    let live =
+        journal
+            .has_live_placements()
+            .await
+            .map_err(|error| PlacementRefusal::Unprovable {
+                detail: error.to_string(),
+            })?;
+    match bound.as_deref() {
+        Some(bound) if bound == declared => Ok(()),
+        Some(bound) => {
+            if live {
+                Err(PlacementRefusal::Mismatched {
+                    bound: bound.to_string(),
+                    declared: declared.to_string(),
+                })
+            } else {
+                journal
+                    .bind_destination(Some(bound), declared)
+                    .await
+                    .map_err(|error| PlacementRefusal::Raced {
+                        detail: error.to_string(),
+                    })
+            }
+        }
+        None => {
+            if live {
+                Err(PlacementRefusal::Unidentified)
+            } else {
+                journal
+                    .bind_destination(None, declared)
+                    .await
+                    .map_err(|error| PlacementRefusal::Raced {
+                        detail: error.to_string(),
+                    })
+            }
+        }
+    }
 }
 
 /// A content store that reads where the journal says.
@@ -296,8 +435,21 @@ impl BlobStore for LocatedStore {
     }
 
     /// The native read session, resolved like every other read: the journal
-    /// is consulted **once**, at open, and the first store that opens the
-    /// session is the only source it has (HSP-401, AC3).
+    /// is consulted **once**, at open, and the first store whose content
+    /// VERIFIES is the only source the session has.
+    ///
+    /// "Whose content verifies" is the promise every serving read carries (a
+    /// fallback can never serve other bytes): a native session is a source of
+    /// BYTES, and a store can open one over content it does not hold well --
+    /// the verdicts an open takes (existence, length, bounds) hash nothing.
+    /// So when there is more than one candidate (a placed digest), the FIRST
+    /// candidate proves itself with the store's own streaming `verify` -- no
+    /// whole object is ever collected here -- and it opens the session only
+    /// when its bytes hash to the digest. A candidate that stopped holding
+    /// verified bytes pushes the open to the next store, exactly the fallback
+    /// the whole-object reads already have; that next store does not prove
+    /// itself twice, because the read's own verdict stays the last judge of
+    /// whatever it serves.
     ///
     /// The fallback happens only here, while nothing has been emitted: an
     /// open that failed is an open that emitted nothing. Once the session
@@ -311,11 +463,41 @@ impl BlobStore for LocatedStore {
         digest: &ContentDigest,
         request: ReadRequest,
     ) -> Result<Box<dyn BlobReadSession>, BlobError> {
-        first_that_answers!(self, digest, |store| store.open_read(digest, request))
+        let stores = self.order(digest).await;
+        let mut first_error = None;
+        // A digest without a placement has ONE candidate: the read's own
+        // verdict is its proof, and no store is ever read twice for it.
+        let needs_proof = stores.len() > 1;
+        for (index, store) in stores.iter().enumerate() {
+            if needs_proof && index == 0 {
+                match store.verify(digest).await {
+                    Ok(()) => {}
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                        continue;
+                    }
+                }
+            }
+            match store.open_read(digest, request).await {
+                Ok(session) => return Ok(session),
+                Err(error) => {
+                    let again = may_fall_back(&error);
+                    first_error.get_or_insert(error);
+                    if !again {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(first_error.unwrap_or(BlobError::NotFound))
     }
 
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         first_that_answers!(self, digest, |store| store.verify(digest))
+    }
+
+    fn opens_read_sessions(&self) -> bool {
+        self.origin.opens_read_sessions() || self.destination.opens_read_sessions()
     }
 
     fn reclaimer(&self) -> Option<&dyn BlobReclaim> {
@@ -465,6 +647,10 @@ mod tests {
             self.inner.verify(digest).await
         }
 
+        fn opens_read_sessions(&self) -> bool {
+            self.inner.opens_read_sessions()
+        }
+
         async fn open_read(
             &self,
             digest: &ContentDigest,
@@ -542,7 +728,7 @@ mod tests {
         drained
     }
 
-    /// HSP-401, AC3: the session is resolved once, at open, and one source
+    /// The session is resolved once, at open, and one source
     /// serves it whole. The journal is not asked per frame, and the origin
     /// --which does not hold the content at all-- is never consulted: if
     /// the reads had followed the journal per frame or mixed sources, the
@@ -573,7 +759,7 @@ mod tests {
         );
     }
 
-    /// HSP-401, AC3: the fallback belongs to the open, while nothing has
+    /// The fallback belongs to the open, while nothing has
     /// been emitted, and it is only the fallback the journal authorizes:
     /// the row says `switched`, the destination holds nothing, the origin
     /// holds the content -- the open falls back to the origin and the
@@ -600,7 +786,7 @@ mod tests {
         assert_eq!(journal.the_asked(), 1, "una apertura, una consulta");
     }
 
-    /// HSP-401, AC3: once the session lives, its source is fixed. The
+    /// Once the session lives, its source is fixed. The
     /// destination's transfer dies **mid-stream**: the session aborts with
     /// the source's own error, and it never continues from the origin nor
     /// concatenates the two -- even though the origin holds the very same
@@ -637,7 +823,7 @@ mod tests {
         );
     }
 
-    /// HSP-401: the range of a session is the store's own range verdict,
+    /// The range of a session is the store's own range verdict,
     /// delivered through the pinned source.
     #[tokio::test]
     async fn a_read_session_by_interval_serves_exactly_the_interval() {

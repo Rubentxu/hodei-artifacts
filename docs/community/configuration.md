@@ -169,6 +169,14 @@ arranque en lugar de ignorarse.
 Tienen valor por defecto y se pueden añadir a cualquier fichero de perfil o
 fijar con variable de entorno.
 
+### Importación desde Nexus y Artifactory
+
+La sección `[migration_import]` limita cada solicitud de inventario o importación. Sus valores predeterminados son `max_inventory_bytes = 67108864`, `max_items = 50000`, `max_search_pages = 1000`, `max_import_bytes = 1073741824`, `overall_timeout_secs = 300` y `max_redirects = 5`. El operador puede elevarlos o reducirlos, por ejemplo con `HODEI_MIGRATION_IMPORT__MAX_IMPORT_BYTES=2147483648`. Los límites de bytes, elementos, páginas y tiempo deben ser positivos; los campos desconocidos se rechazan. El límite por artefacto también está sujeto a `server.max_body_size` y `proxy.max_bytes`; el plazo HTTP general del servidor puede ser más corto.
+
+La importación verifica todos los artefactos antes de publicar en el catálogo, sin lotes ni cursor de reanudación. Si una ejecución excede el presupuesto, repetirla con los mismos límites no permite avanzar; el operador debe ajustar los límites. La publicación posterior se hace una entrada cada vez, por lo que un fallo en esa fase puede dejar entradas publicadas. Una cancelación o timeout durante el commit al almacén o la publicación en el catálogo tiene **resultado incierto**: la operación remota puede haberse completado aunque no haya respuesta. El intento de abortar el staging es de mejor esfuerzo y puede no ejecutarse si el plazo ya venció. El timeout no demuestra rollback; compruebe el almacén y el catálogo antes de reintentar. Las solicitudes al origen están sujetas a `proxy.allowed_hosts` y a sus permisos explícitos de red privada y HTTP.
+
+El permiso administrativo se comprueba antes de contactar el origen. Además, para cada destino se evalúa el permiso de subida: si el administrador no lo tiene, la operación omite sus artefactos y los incluye como `skipped`, en lugar de publicarlos o devolver necesariamente un 403 global. En Nexus, si el endpoint de modalidades responde 404, 405, 410 o 501, se continúa sin modalidades; otras respuestas erróneas o documentos inválidos o truncados fallan la solicitud.
+
 ### 5.1 `[security]`
 
 | Clave | Por defecto | Qué hace |
@@ -219,6 +227,57 @@ el patrón `HODEI_SECURITY__<CLAVE>` en mayúsculas (sección 2.1):
 | `content.hot_cache.max_entries` | `65536` | Tope de entradas: acota la memoria del índice y los inodos del directorio. Debe ser > 0 si la caché está encendida. |
 | `content.hot_cache.entry_lease_secs` | `5` | Lease de revalidación: cuánto tiempo se puede servir un acierto sin preguntar a la autoridad si el contenido sigue ahí. Es el límite declarado de cuánto puede quedar invisible un borrado en la fuente para un digest caliente (misma forma que `trust.revocation_verify_secs`). `0` es el perfil estricto: cada acierto revalida (una consulta de existencia por lectura) y ningún acierto sobrevive a un borrado. |
 | `schema.version` | ninguna | Versión concreta del esquema (opcional). |
+
+#### Recuperación de temporales de la caché caliente
+
+Si un reinicio encuentra algún elemento en el directorio `tmp` de la caché,
+conserva su ocupación y no admite nuevas copias; las lecturas siguen recurriendo
+al origen cuando no hay un acierto. También se bloquean las admisiones si el
+inventario de entradas no se puede leer o contiene elementos inesperados en los
+directorios de contenido: no se presupone que ocupen cero bytes. Corrige el
+problema de acceso o investiga esos elementos antes de reiniciar; no los borres
+sin acreditar su propiedad. La antigüedad o el nombre de un fichero no bastan
+para demostrar que está abandonado. Para recuperar la admisión en Linux:
+
+1. Identifica la ruta efectiva de `content.hot_cache.path` del despliegue y
+   confirma que es el directorio de caché, **no el CAS durable**. Detén todas
+   las instancias que puedan usarlo e impide sus reinicios automáticos durante
+   la operación. Confirma también que no hay usuarios de versiones antiguas u
+   otros programas que escriban allí sin respetar el bloqueo.
+2. En el mismo sistema de archivos y espacio de nombres de montaje que usa el
+   servicio, comprueba que existe el fichero regular `.cache.lock` de esa raíz y
+   que no es un enlace simbólico. No lo borres ni lo sustituyas. Define
+   `CACHE_ROOT` con la ruta absoluta confirmada y entra en una shell protegida:
+
+   ```bash
+   export CACHE_ROOT=/ruta/absoluta/de/la/cache
+   flock -n -x "$CACHE_ROOT/.cache.lock" bash
+   ```
+
+   Se necesita `flock` de util-linux. Si el comando falla, **no limpies**:
+   puede quedar una sesión o escritura activa, o el sistema de archivos puede
+   no admitir el bloqueo. Mantén abierta la shell protegida durante toda la
+   inspección y limpieza; no arranques el servicio desde ella.
+3. Dentro de esa shell inspecciona `"$CACHE_ROOT/tmp"` y determina la propiedad
+   de cada elemento con la información del despliegue. Retira **solo archivos
+   concretos cuya pertenencia y abandono hayas confirmado**, sin comodines ni
+   borrados recursivos; no sigas enlaces ni toques entradas desconocidas,
+   `.cache.lock`, el CAS ni otros directorios. Si no puedes acreditar la
+   propiedad, detente y conserva el elemento. La caché seguirá sin admitir
+   copias mientras quede cualquier elemento en `tmp`.
+4. Comprueba que `tmp` está vacío, sal de la shell protegida para liberar el
+   bloqueo y arranca de nuevo el servicio con la configuración prevista.
+   Verifica que la lectura desde el origen funciona y, tras una lectura de un
+   objeto elegible, que aparece su copia por digest en la raíz de la caché. La
+   existencia de esa copia no demuestra por sí sola que la siguiente lectura
+   haya sido un acierto. Si la limpieza falla o quedan elementos sin identificar,
+   no declares recuperada la admisión.
+
+El bloqueo es **consultivo**: protege solo frente a participantes que usan el
+mismo fichero y respetan el mismo protocolo. No acredita exclusión frente a
+programas ajenos ni en sistemas de archivos distribuidos sin soporte de bloqueo
+validado. En esos casos no apliques el procedimiento hasta asegurar el acceso
+exclusivo por otros medios.
 
 ### 5.3 `[investigation]`
 

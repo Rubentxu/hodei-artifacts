@@ -27,9 +27,7 @@ use super::frontier::DgraphProjectionFrontier;
 
 /// The delta history of the frontier, behind the port of the readers.
 ///
-/// It is a reader only: the version of the story and the deltas after
-/// a cursor, the same two questions the Surreal ledger answers for the
-/// freshness check and the reactions.
+/// Reads committed deltas and maintains the reconciliation checkpoint.
 pub struct DgraphDeltaLedger {
     frontier: Arc<DgraphProjectionFrontier>,
 }
@@ -78,6 +76,31 @@ impl RelationDeltaScan for DgraphDeltaLedger {
     async fn scan(&self, quota: usize) -> Result<Vec<RelationDelta>, String> {
         self.frontier
             .all_deltas(quota)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn reconciliation_position(&self) -> Result<(u64, String), String> {
+        self.frontier
+            .reconciliation_position()
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn reconciliation_page(
+        &self,
+        position: &str,
+        quota: usize,
+    ) -> Result<(Vec<RelationDelta>, String), String> {
+        self.frontier
+            .reconciliation_page(position, quota)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn advance_reconciliation(&self, revision: u64, position: &str) -> Result<(), String> {
+        self.frontier
+            .advance_reconciliation(revision, position)
             .await
             .map_err(|error| error.to_string())
     }

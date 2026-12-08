@@ -23,20 +23,24 @@
 //! the test cuts: no shared container is stopped.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use chrono::{Duration, Utc};
 use hodei_artifacts_api::config::InvestigationConfig;
 use hodei_artifacts_api::evidence_dgraph::DgraphEvidenceReader;
 use hodei_artifacts_api::trust::hrn::artifact_hrn;
 use hodei_artifacts_api::trust::promotion::TrustPlane;
 use hodei_artifacts_api::trust::reaction::{
-    DgraphReactorParts, PerTenantCaseSink, ReactorError, VulnerabilityReactor,
+    DgraphReactorParts, PerTenantCaseSink, ReactorError, ReactorPorts, VulnerabilityReactor,
 };
 use hodei_catalog::{TrustGrant, TrustLedger};
 use hodei_evidence::application::capsule::CapsuleAssembler;
 use hodei_evidence::application::projection::{ProjectionDelivery, ProjectionFrontier};
+use hodei_evidence::domain::delta::RelationDelta;
 use hodei_evidence::domain::graph::{NodeKind, RelationType};
+use hodei_evidence::ports::graph::{GraphReadLimits, GraphWriter};
 use hodei_evidence::{ContentDigest, EvidenceId, GraphChangeSet, GraphNode, GraphRelation};
 use hodei_evidence_storage::{DgraphEvidenceStore, DgraphGraphStore, DgraphProjectionFrontier};
 use hodei_graph_client::schema::ensure_ready;
@@ -45,7 +49,8 @@ use hodei_reactive::reactions::{ImpactedSubject, SecurityCaseSink};
 use hodei_risk::case::SecurityCase;
 use hodei_risk::projection::vulnerability_hrn;
 use hodei_risk_storage::dgraph_cases::DgraphSecurityCaseStore;
-use hodei_risk_storage::dgraph_view::DgraphImpactView;
+use hodei_risk_storage::dgraph_view::{DgraphBlastRadius, DgraphImpactView};
+use hodei_risk_storage::impact_view::{ImpactMaterializer, ImpactSnapshot};
 use hodei_risk_storage::subject_risk::{
     AdvisoryCatalog, AdvisorySeverity, DgraphRiskFacts, MemoryCatalog, RiskFactsReader,
 };
@@ -54,10 +59,13 @@ use hodei_trust_policy::{
     AuthorizationResult, DecisionId, DecisionStore, Outcome, PolicyRegistry, PromotionOutcome,
     PromotionRequest, Requirement, RequirementKind, TrustPolicy,
 };
-use hodei_trust_policy_storage::{DgraphDecisionStore, DgraphTrustStore};
+use hodei_trust_policy_storage::{DgraphDecisionStore, DgraphIntentStore, DgraphTrustStore};
 use kernel::Hrn;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinSet;
+
+#[path = "support/graph_profile.rs"]
+mod graph_profile;
 
 const REGION: &str = "eu";
 const POLICY_ID: &str = "default";
@@ -743,11 +751,594 @@ async fn the_sweep_renews_the_lapsed_and_the_superseded_and_leaves_the_healthy_a
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_reconciliation_brings_the_view_up_to_the_deltas_of_the_graph() {
-    let Some(endpoint) = endpoint() else {
+async fn reconciliation_reaches_deltas_after_the_first_page() {
+    use hodei_evidence::RelationDeltaScan;
+    use hodei_evidence_storage::DgraphDeltaLedger;
+    use hodei_risk_storage::impact_view::Freshness;
+
+    if endpoint().is_none() {
+        assert_ne!(std::env::var("HODEI_REQUIRE_IT").as_deref(), Ok("1"));
         return;
-    };
-    let stack = stack(connect_to(&endpoint).await, "rec").await;
+    }
+    let graph_tenant = graph_profile::GraphTenant::create();
+    let graph = GraphClientConfig::from_toml_str(&graph_tenant.graph_toml())
+        .expect("isolated graph configuration");
+    let mut client = GraphClient::connect(graph).await.expect("connect");
+    client.login().await.expect("login");
+    ensure_ready(&client).await.expect("schema");
+    let stack = stack(Arc::new(client), "page").await;
+    let tenant = &stack.tenant;
+    let mut filler = GraphChangeSet::empty()
+        .with_cause("filler")
+        .with_node(a_node(
+            tenant,
+            NodeKind::Component,
+            "Component",
+            "unrelated",
+        ))
+        .with_node(a_node(tenant, NodeKind::Evidence, "Evidence", "filler"));
+    for index in 0..513 {
+        let name = format!("filler-{index}");
+        filler = filler
+            .with_node(a_node(tenant, NodeKind::Artifact, "Artifact", &name))
+            .with_relation(GraphRelation::new(
+                RelationType::Contains,
+                hrn_of(tenant, "Artifact", &name),
+                hrn_of(tenant, "Component", "unrelated"),
+                tenant.clone(),
+                EvidenceId::new("filler"),
+                Utc::now(),
+            ));
+    }
+    stack
+        .frontier
+        .apply_and_checkpoint(filler, &delivery_of(&stack, 0, "filler"))
+        .await
+        .expect("filler deltas");
+    stack
+        .frontier
+        .apply_and_checkpoint(
+            the_contains(&stack, "initial", 0),
+            &delivery_of(&stack, 513, "initial"),
+        )
+        .await
+        .expect("initial route");
+    stack
+        .view
+        .rebuild_advisory(tenant, &stack.advisory)
+        .await
+        .expect("materialize route");
+    let late = hrn_of(tenant, "Artifact", "app-1");
+    stack
+        .frontier
+        .apply_and_checkpoint(
+            the_contains(&stack, "late", 1),
+            &delivery_of(&stack, 514, "late"),
+        )
+        .await
+        .expect("late delta");
+    let ledger = DgraphDeltaLedger::new(stack.frontier.clone());
+    let all = ledger.scan(1024).await.expect("all deltas");
+    assert!(
+        all.len() > 512,
+        "expected more than one page: {}",
+        all.len()
+    );
+    assert!(
+        all.iter().any(|delta| delta.cause == "late"),
+        "late delta exists"
+    );
+    let first = ledger.scan(512).await.expect("first page");
+    assert_eq!(first.len(), 512, "the first page is full");
+    assert!(
+        first.iter().all(|delta| delta.cause == "filler"),
+        "late and initial deltas must be outside the first page"
+    );
+    assert!(
+        stack
+            .view
+            .rows_reaching(tenant, &late)
+            .await
+            .expect("view before pass")
+            .is_empty(),
+        "the view starts behind"
+    );
+    // Pass 1: ONE call, no concurrency. The bounded first page digests
+    // the fillers and stops there: the checkpoint moves exactly once,
+    // the cursor names where the page stopped, and the view of the
+    // late route is STILL behind — a page never jumps ahead of itself.
+    stack
+        .reactor
+        .reconcile_impact_view()
+        .await
+        .expect("first reconciliation");
+    let (revision, cursor) = stack
+        .frontier
+        .reconciliation_position()
+        .await
+        .expect("durable cursor");
+    assert_eq!(revision, 1, "one committed page moves the checkpoint once");
+    assert!(
+        !cursor.is_empty(),
+        "the cursor names where the page stopped"
+    );
+    assert!(
+        stack
+            .view
+            .rows_reaching(tenant, &late)
+            .await
+            .expect("view after the first pass")
+            .is_empty(),
+        "the bounded first page must not jump ahead of the late delta"
+    );
+
+    // Pass 2: a reactor reconstructed from NOTHING but the graph reads
+    // the same durable cursor and converges from it.
+    let evidence = Arc::new(DgraphEvidenceReader::new(Arc::new(
+        DgraphEvidenceStore::open(stack.client.clone())
+            .await
+            .expect("evidence store"),
+    )));
+    let catalog: Arc<dyn AdvisoryCatalog> = Arc::new(MemoryCatalog::new([(
+        stack.advisory.to_string(),
+        AdvisorySeverity::Critical,
+    )]));
+    let restarted = VulnerabilityReactor::over_dgraph(DgraphReactorParts {
+        client: stack.client.clone(),
+        namespace: format!("f3b2-{}", stack.account),
+        trust: stack.trust.clone(),
+        decisions: stack.decisions.clone(),
+        plane: stack.plane.clone(),
+        evidence,
+        risk_facts: Arc::new(DgraphRiskFacts::new(stack.view.clone(), catalog)),
+        limits: InvestigationConfig::default(),
+    })
+    .await
+    .expect("reconstruct reactor");
+    restarted
+        .reconcile_impact_view()
+        .await
+        .expect("reconcile after reconstruction");
+
+    // The full impact view contract of the converged subject.
+    let rows = stack.view.rows_reaching(tenant, &late).await.expect("view");
+    assert_eq!(
+        rows.len(),
+        1,
+        "the late delta must eventually update the view: {rows:?}"
+    );
+    assert_eq!(rows[0].advisory, stack.advisory.to_string());
+    assert_eq!(rows[0].depth, 1);
+    assert!(
+        stack
+            .view
+            .is_current(tenant)
+            .await
+            .expect("the freshness answers"),
+        "the view of the tenant is current with the ledger"
+    );
+    let answer = stack
+        .view
+        .serve_impact(tenant, &stack.advisory)
+        .await
+        .expect("the impact answer");
+    assert_eq!(
+        answer.freshness,
+        Freshness::Current,
+        "a converged view serves as current: {:?}",
+        answer.freshness
+    );
+    for (subject, depth) in [
+        (hrn_of(tenant, "Artifact", "app-0").to_string(), 1usize),
+        (hrn_of(tenant, "Artifact", "app-1").to_string(), 1),
+    ] {
+        let matched: Vec<usize> = answer
+            .subjects
+            .iter()
+            .enumerate()
+            .filter_map(|(index, path)| (path.subject == subject).then_some(index))
+            .collect();
+        assert_eq!(
+            matched.len(),
+            1,
+            "the subject {subject} is answered exactly once: {:?}",
+            answer.subjects
+        );
+        assert_eq!(
+            answer.subjects[matched[0]].depth, depth,
+            "the depth of {subject} is the walked one"
+        );
+    }
+    let mut seen: Vec<&str> = answer
+        .subjects
+        .iter()
+        .map(|path| path.subject.as_str())
+        .collect();
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(
+        seen.len(),
+        answer.subjects.len(),
+        "no subject is answered twice: {:?}",
+        answer.subjects
+    );
+    let facts = stack
+        .facts
+        .risk_facts(tenant, &late)
+        .await
+        .expect("the facts answer");
+    assert!(
+        facts.established && facts.critical_reachable == 1,
+        "the facts of the converged subject are measured: {facts:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reconciliation_cursor_retries_ties_and_wraps_for_earlier_inserts() {
+    use hodei_evidence::RelationDeltaScan;
+    use hodei_evidence_storage::DgraphDeltaLedger;
+
+    if let Ok(graph) = std::env::var("HODEI_TEST_RECONCILE_GRAPH") {
+        let graph = GraphClientConfig::from_toml_str(&graph).expect("child graph config");
+        let mut client = GraphClient::connect(graph).await.expect("child connect");
+        client.login().await.expect("child login");
+        let namespace = std::env::var("HODEI_TEST_RECONCILE_NAMESPACE").expect("child namespace");
+        let frontier = DgraphProjectionFrontier::open(Arc::new(client), &namespace)
+            .await
+            .expect("child frontier");
+        let ledger = DgraphDeltaLedger::new(Arc::new(frontier));
+        let expected: (u64, String) = serde_json::from_str(
+            &std::env::var("HODEI_TEST_RECONCILE_EXPECTED").expect("child expected cursor"),
+        )
+        .expect("child cursor");
+        assert_eq!(
+            ledger
+                .reconciliation_position()
+                .await
+                .expect("child durable cursor"),
+            expected
+        );
+        // The restored cursor is not just readable: it serves the real
+        // next step of the story, the delta that follows where the
+        // previous process stopped, and the same step twice — a retry
+        // without an ACK re-reads what it stopped at.
+        let (page, next) = ledger
+            .reconciliation_page(&expected.1, 1)
+            .await
+            .expect("child page from the restored cursor");
+        assert_eq!(page.len(), 1, "the restored cursor serves one delta");
+        assert!(
+            page[0].cause == "first" || page[0].cause == "second",
+            "the restored cursor serves the seeded story: {}",
+            page[0].cause
+        );
+        let (again, again_next) = ledger
+            .reconciliation_page(&expected.1, 1)
+            .await
+            .expect("child page retry");
+        assert_eq!(page[0].cause, again[0].cause, "the same step twice");
+        assert_eq!(next, again_next, "the same continuation twice");
+        let (_, saved_seq, _): (String, u64, String) =
+            serde_json::from_str(&expected.1).expect("child saved cursor fields");
+        let (_, seq, _): (String, u64, String) =
+            serde_json::from_str(&next).expect("child cursor fields");
+        assert!(
+            seq >= saved_seq,
+            "the served step is past the committed page: {next}"
+        );
+        return;
+    }
+    if endpoint().is_none() {
+        assert_ne!(std::env::var("HODEI_REQUIRE_IT").as_deref(), Ok("1"));
+        return;
+    }
+    let graph_tenant = graph_profile::GraphTenant::create();
+    let graph = GraphClientConfig::from_toml_str(&graph_tenant.graph_toml()).expect("graph config");
+    let mut client = GraphClient::connect(graph).await.expect("connect");
+    client.login().await.expect("login");
+    ensure_ready(&client).await.expect("schema");
+    let stack = stack(Arc::new(client), "cursor").await;
+    for _ in 0..2 {
+        assert_eq!(
+            stack
+                .reactor
+                .reconcile_impact_view()
+                .await
+                .expect("empty pass"),
+            0
+        );
+    }
+    assert_eq!(
+        stack
+            .frontier
+            .reconciliation_position()
+            .await
+            .expect("empty cursor"),
+        (0, String::new()),
+        "empty passes must not advance the checkpoint"
+    );
+    for (position, cause, index) in [(0, "first", 0), (1, "second", 1)] {
+        stack
+            .frontier
+            .apply_and_checkpoint(
+                the_contains(&stack, cause, index),
+                &delivery_of(&stack, position, cause),
+            )
+            .await
+            .expect("seed delta");
+    }
+    let ledger = DgraphDeltaLedger::new(stack.frontier.clone());
+    let (revision, position) = ledger
+        .reconciliation_position()
+        .await
+        .expect("initial position");
+    let first = ledger
+        .reconciliation_page(&position, 1)
+        .await
+        .expect("first page");
+    assert_eq!(first.0.len(), 1);
+    assert_eq!(
+        ledger
+            .reconciliation_page(&position, 1)
+            .await
+            .expect("retry without ack"),
+        first
+    );
+    assert!(
+        ledger
+            .reconciliation_page("invalid cursor", 1)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        ledger
+            .reconciliation_position()
+            .await
+            .expect("position after failure"),
+        (revision, position)
+    );
+    ledger
+        .advance_reconciliation(revision, &first.1)
+        .await
+        .expect("commit first page");
+    let mut saved = ledger
+        .reconciliation_position()
+        .await
+        .expect("saved position");
+    ledger
+        .advance_reconciliation(revision, "stale")
+        .await
+        .expect("stale ack is harmless");
+    assert_eq!(
+        ledger
+            .reconciliation_position()
+            .await
+            .expect("unchanged position"),
+        saved
+    );
+    let (_, mut seq, _): (String, u64, String) =
+        serde_json::from_str(&saved.1).expect("first cursor");
+    while seq < 2 {
+        let (_, next) = ledger
+            .reconciliation_page(&saved.1, 1)
+            .await
+            .expect("advance page");
+        assert!(!next.is_empty());
+        ledger
+            .advance_reconciliation(saved.0, &next)
+            .await
+            .expect("advance cursor");
+        saved = ledger
+            .reconciliation_position()
+            .await
+            .expect("advanced cursor");
+        (_, seq, _) = serde_json::from_str::<(String, u64, String)>(&saved.1)
+            .expect("advanced cursor fields");
+    }
+    let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+        .args([
+            "--exact",
+            "reconciliation_cursor_retries_ties_and_wraps_for_earlier_inserts",
+            "--nocapture",
+        ])
+        .env("HODEI_TEST_RECONCILE_GRAPH", graph_tenant.graph_toml())
+        .env(
+            "HODEI_TEST_RECONCILE_NAMESPACE",
+            format!("f3b2-{}", stack.account),
+        )
+        .env(
+            "HODEI_TEST_RECONCILE_EXPECTED",
+            serde_json::to_string(&saved).expect("serialize cursor"),
+        )
+        .output()
+        .expect("run child process");
+    assert!(
+        child.status.success(),
+        "a new process must recover the committed cursor"
+    );
+    assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+    let mut inserted_delivery = delivery_of(&stack, 0, "inserted");
+    inserted_delivery.stream_id.push_str("-other");
+    stack
+        .frontier
+        .apply_and_checkpoint(the_contains(&stack, "inserted", 2), &inserted_delivery)
+        .await
+        .expect("insert earlier delta");
+    let (ahead, _) = ledger
+        .reconciliation_page(&saved.1, 512)
+        .await
+        .expect("remaining page");
+    assert!(
+        ahead.iter().all(|delta| delta.cause != "inserted"),
+        "inserted delta must be behind the cursor"
+    );
+    let reopened = DgraphDeltaLedger::new(Arc::new(
+        DgraphProjectionFrontier::open(stack.client.clone(), &format!("f3b2-{}", stack.account))
+            .await
+            .expect("reopen frontier"),
+    ));
+    assert_eq!(
+        reopened
+            .reconciliation_position()
+            .await
+            .expect("durable cursor"),
+        saved
+    );
+    let before = stack
+        .client
+        .execute_dql("{ q(func: type(HodeiOperation)) { uid } }")
+        .await
+        .expect("read operation records")
+        .json["q"]
+        .as_array()
+        .expect("operation rows")
+        .len();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut seqs = Vec::new();
+    for _ in 0..12 {
+        let (revision, position) = reopened.reconciliation_position().await.expect("position");
+        let (page, next) = reopened
+            .reconciliation_page(&position, 1)
+            .await
+            .expect("page");
+        if let Some(delta) = page.first() {
+            seen.insert(delta.cause.clone());
+            let (_, seq, _): (String, u64, String) = serde_json::from_str(&next).expect("cursor");
+            seqs.push(seq);
+        }
+        reopened
+            .advance_reconciliation(revision, &next)
+            .await
+            .expect("commit page");
+        if seen.contains("first")
+            && seen.contains("second")
+            && seen.contains("inserted")
+            && next.is_empty()
+        {
+            break;
+        }
+    }
+    assert!(
+        seen.contains("first") && seen.contains("second") && seen.contains("inserted"),
+        "all deltas are revisited: {seen:?}"
+    );
+    assert!(
+        seqs.windows(2).any(|window| window[0] == window[1]),
+        "equal sequence values are not skipped: {seqs:?}"
+    );
+    let after = stack
+        .client
+        .execute_dql("{ q(func: type(HodeiOperation)) { uid } }")
+        .await
+        .expect("read operation records")
+        .json["q"]
+        .as_array()
+        .expect("operation rows")
+        .len();
+    assert_eq!(
+        before, after,
+        "revisiting pages must not add operation records"
+    );
+    let scope = format!("checkpoint|f3b2-{}|impact-reconciler/all", stack.account);
+    let response = stack
+        .client
+        .execute_dql(&format!(
+            "{{ q(func: eq(hodei.operation.scope, {})) {{ uid }} }}",
+            hodei_graph_client::dql_string(&scope)
+        ))
+        .await
+        .expect("read reconciliation markers");
+    assert!(
+        response.json["q"]
+            .as_array()
+            .expect("marker rows")
+            .is_empty(),
+        "revisiting history must not accumulate operation markers"
+    );
+    let namespace = format!("race-{}", stack.account);
+    let left = DgraphProjectionFrontier::open(stack.client.clone(), &namespace)
+        .await
+        .expect("left frontier");
+    let right = DgraphProjectionFrontier::open(stack.client.clone(), &namespace)
+        .await
+        .expect("right frontier");
+    for revision in 0..20 {
+        let a = format!("left-{revision}");
+        let b = format!("right-{revision}");
+        let (one, two) = tokio::join!(
+            left.advance_reconciliation(revision, &a),
+            right.advance_reconciliation(revision, &b)
+        );
+        one.expect("left confirmation");
+        two.expect("right confirmation");
+        let (observed, cursor) = left
+            .reconciliation_position()
+            .await
+            .expect("raced checkpoint");
+        assert_eq!(observed, revision + 1);
+        assert!(cursor == a || cursor == b, "only one contender can commit");
+    }
+
+    // Schema purity and boundedness, after every wrap, revisit and
+    // raced advance: a checkpoint node carries ONLY the predicates its
+    // type declares, the reconciliation scope holds exactly ONE guard
+    // node, and the raced advances added no operation markers.
+    let checkpoints = stack
+        .client
+        .execute_dql("{ q(func: type(HodeiCheckpoint)) { hodei.guard.token } }")
+        .await
+        .expect("read checkpoint nodes");
+    for node in checkpoints.json["q"].as_array().expect("checkpoint rows") {
+        assert!(
+            node.get("hodei.guard.token").is_none(),
+            "a checkpoint node carries a guard token: {node}"
+        );
+    }
+    let guard_key = format!("checkpoint|f3b2-{}|impact-reconciler/all", stack.account);
+    let guards = stack
+        .client
+        .execute_dql(&format!(
+            "{{ q(func: eq(hodei.guard.key, {})) {{ uid }} }}",
+            hodei_graph_client::dql_string(&guard_key)
+        ))
+        .await
+        .expect("read the reconciliation guard")
+        .json["q"]
+        .as_array()
+        .expect("guard rows")
+        .len();
+    assert_eq!(
+        guards, 1,
+        "the reconciliation scope holds exactly one guard node"
+    );
+    let final_operations = stack
+        .client
+        .execute_dql("{ q(func: type(HodeiOperation)) { uid } }")
+        .await
+        .expect("read operation records")
+        .json["q"]
+        .as_array()
+        .expect("operation rows")
+        .len();
+    assert_eq!(
+        final_operations, after,
+        "the raced advances add no operation markers"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_reconciliation_brings_the_view_up_to_the_deltas_of_the_graph() {
+    if endpoint().is_none() {
+        assert_ne!(std::env::var("HODEI_REQUIRE_IT").as_deref(), Ok("1"));
+        return;
+    }
+    let graph_tenant = graph_profile::GraphTenant::create();
+    let graph = GraphClientConfig::from_toml_str(&graph_tenant.graph_toml())
+        .expect("isolated graph configuration");
+    let mut client = GraphClient::connect(graph).await.expect("connect");
+    client.login().await.expect("login");
+    ensure_ready(&client).await.expect("schema");
+    let stack = stack(Arc::new(client), "rec").await;
     stack
         .frontier
         .apply_and_checkpoint(
@@ -1056,4 +1647,661 @@ async fn the_sweep_drifts_only_the_grants_of_the_account_whose_policy_changed() 
     assert_eq!(untouched.len(), 1, "no second grant: {untouched:?}");
     assert_eq!(untouched[0].decision_id, on_other.grant.decision_id);
     assert_eq!(untouched[0].policy_version.as_deref(), Some("1"));
+}
+
+/// One artifact that holds the shared vulnerable component, with its
+/// cause: the same shape the suite seeds for a stack's own tenant,
+/// parameterized for any tenant of the test.
+fn contains_change(tenant: &Hrn, advisory: &Hrn, cause: &str, index: usize) -> GraphChangeSet {
+    let evidence = EvidenceId::new(format!("ev-{cause}-{index}"));
+    let shared = EvidenceId::new(format!("ev-shared-{cause}-{index}"));
+    GraphChangeSet::empty()
+        .with_cause(cause)
+        .with_node(a_node(
+            tenant,
+            NodeKind::Component,
+            "Component",
+            "lib-shared",
+        ))
+        .with_node(GraphNode::new(
+            advisory.clone(),
+            tenant.clone(),
+            NodeKind::Vulnerability,
+            Utc::now(),
+        ))
+        .with_node(a_node(
+            tenant,
+            NodeKind::Artifact,
+            "Artifact",
+            &format!("app-{index}"),
+        ))
+        .with_node(a_node(
+            tenant,
+            NodeKind::Evidence,
+            "Evidence",
+            &format!("ev-{cause}-{index}"),
+        ))
+        .with_node(a_node(
+            tenant,
+            NodeKind::Evidence,
+            "Evidence",
+            &format!("ev-shared-{cause}-{index}"),
+        ))
+        .with_relation(GraphRelation::new(
+            RelationType::Contains,
+            hrn_of(tenant, "Artifact", &format!("app-{index}")),
+            hrn_of(tenant, "Component", "lib-shared"),
+            tenant.clone(),
+            evidence,
+            Utc::now(),
+        ))
+        .with_relation(GraphRelation::new(
+            RelationType::AffectedBy,
+            hrn_of(tenant, "Component", "lib-shared"),
+            advisory.clone(),
+            tenant.clone(),
+            shared,
+            Utc::now(),
+        ))
+}
+
+/// The ports of the cycle over the Dgraph adapters, with the view and
+/// the risk facts a test wants to substitute: the real deltas, grants,
+/// decisions and outbox of the stack stay in place.
+async fn reactor_ports(
+    stack: &Stack,
+    view: Arc<dyn ImpactMaterializer>,
+    risk_facts: Arc<dyn RiskFactsReader>,
+) -> ReactorPorts {
+    let graph: Arc<dyn GraphWriter> = Arc::new(DgraphGraphStore::new(stack.client.clone()));
+    let intents = Arc::new(
+        DgraphIntentStore::open(stack.client.clone())
+            .await
+            .expect("the intent store opens"),
+    );
+    let limits = InvestigationConfig::default();
+    let case_client = stack.client.clone();
+    ReactorPorts {
+        graph,
+        blast_radius: Arc::new(DgraphBlastRadius::new(
+            Arc::new(DgraphGraphStore::new(stack.client.clone())),
+            GraphReadLimits::probe(),
+        )),
+        view,
+        deltas: Arc::new(hodei_evidence_storage::DgraphDeltaLedger::new(
+            stack.frontier.clone(),
+        )),
+        grants: stack.trust.clone(),
+        execution: intents.clone(),
+        outbox: intents,
+        cases: Arc::new(PerTenantCaseSink::new(limits.clone(), move |tenant| {
+            Arc::new(DgraphSecurityCaseStore::new(
+                case_client.clone(),
+                tenant.clone(),
+            ))
+        })),
+        decisions: stack.decisions.clone(),
+        plane: stack.plane.clone(),
+        ledger: stack.trust.clone(),
+        evidence: Arc::new(DgraphEvidenceReader::new(Arc::new(
+            DgraphEvidenceStore::open(stack.client.clone())
+                .await
+                .expect("the evidence store opens"),
+        ))),
+        risk_facts,
+        limits,
+    }
+}
+
+/// The view that can fail ONCE and stall each apply a little: a
+/// fault-injection wrapper around the REAL impact adapter. Everything
+/// delegates, so the test measures the cycle over the real engine, not
+/// over a toy.
+struct FaultyMaterializer {
+    inner: Arc<DgraphImpactView>,
+    /// The 1-based `apply_delta` call that fails; zero disarms.
+    fail_on: AtomicUsize,
+    calls: AtomicUsize,
+    /// The stall every `apply_delta` runs before delegating, so a
+    /// concurrent race holds both contenders on the same pre-read.
+    stall: Option<std::time::Duration>,
+}
+
+impl FaultyMaterializer {
+    fn armed(inner: Arc<DgraphImpactView>, fail_on: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_on: AtomicUsize::new(fail_on),
+            calls: AtomicUsize::new(0),
+            stall: None,
+        })
+    }
+
+    fn stalled(inner: Arc<DgraphImpactView>, stall: std::time::Duration) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            fail_on: AtomicUsize::new(0),
+            calls: AtomicUsize::new(0),
+            stall: Some(stall),
+        })
+    }
+
+    fn disarm(&self) {
+        self.fail_on.store(0, Ordering::SeqCst);
+    }
+}
+
+#[async_trait]
+impl ImpactMaterializer for FaultyMaterializer {
+    async fn rebuild_advisory(
+        &self,
+        tenant: &Hrn,
+        advisory: &Hrn,
+    ) -> Result<ImpactSnapshot, String> {
+        self.inner.rebuild_advisory(tenant, advisory).await
+    }
+
+    async fn invalidated_by(&self, delta: &RelationDelta) -> Result<Vec<Hrn>, String> {
+        self.inner.invalidated_by(delta).await
+    }
+
+    async fn apply_delta(&self, delta: &RelationDelta) -> Result<Vec<Hrn>, String> {
+        if let Some(stall) = self.stall {
+            tokio::time::sleep(stall).await;
+        }
+        let call = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.fail_on.load(Ordering::SeqCst) == call {
+            return Err(format!(
+                "injected failure on the apply of the '{}' delta",
+                delta.cause
+            ));
+        }
+        self.inner.apply_delta(delta).await
+    }
+}
+
+/// AC of the reconciliation across tenants: TWO distinct tenants share
+/// one namespace, the passes walk the stored order ACROSS the tenant
+/// boundary, a delta inserted behind the cursor is visited by the wrap,
+/// and both impact views converge with strict isolation.
+#[tokio::test(flavor = "multi_thread")]
+async fn reconciliation_walks_across_tenants_wraps_and_stays_isolated() {
+    use hodei_evidence::RelationDeltaScan;
+    use hodei_evidence_storage::DgraphDeltaLedger;
+    use hodei_risk_storage::impact_view::{Freshness, ImpactReadError};
+
+    if endpoint().is_none() {
+        assert_ne!(std::env::var("HODEI_REQUIRE_IT").as_deref(), Ok("1"));
+        return;
+    }
+    let graph_tenant = graph_profile::GraphTenant::create();
+    let graph = GraphClientConfig::from_toml_str(&graph_tenant.graph_toml())
+        .expect("isolated graph configuration");
+    let mut client = GraphClient::connect(graph).await.expect("connect");
+    client.login().await.expect("login");
+    ensure_ready(&client).await.expect("schema");
+    let stack = stack(Arc::new(client), "mult").await;
+    let tenant_a = stack.tenant.clone();
+    let advisory_a = stack.advisory.clone();
+    // The second tenant of the SAME namespace: an account that sorts
+    // strictly after the stack's own, so the stored delta order is
+    // tenant-a first and tenant-b second.
+    let tenant_b = Hrn::from_string(&format!(
+        "hrn:hodei:artifacts:{REGION}:{}z:artifact/{}z",
+        stack.account, stack.account
+    ))
+    .expect("a tenant HRN");
+    assert!(
+        tenant_a.to_string() < tenant_b.to_string(),
+        "the test needs the ordered tenants: {} vs {}",
+        tenant_a,
+        tenant_b
+    );
+    let advisory_b = vulnerability_hrn(&tenant_b, &format!("GHSA-f3b2-{}z", stack.account));
+
+    let delivery = |stream: String, position: u64, event: &str| ProjectionDelivery {
+        consumer: "graph-projector".to_owned(),
+        stream_id: stream,
+        position,
+        event_id: event.to_owned(),
+    };
+    let stream_a = format!("tenant-{}-a", stack.account);
+    let stream_b = format!("tenant-{}-b", stack.account);
+    stack
+        .frontier
+        .apply_and_checkpoint(
+            contains_change(&tenant_a, &advisory_a, "a-initial", 0),
+            &delivery(stream_a.clone(), 0, "a-initial"),
+        )
+        .await
+        .expect("tenant-a route deltas");
+    stack
+        .frontier
+        .apply_and_checkpoint(
+            contains_change(&tenant_b, &advisory_b, "b-initial", 0),
+            &delivery(stream_b.clone(), 0, "b-initial"),
+        )
+        .await
+        .expect("tenant-b route deltas");
+    stack
+        .view
+        .rebuild_advisory(&tenant_a, &advisory_a)
+        .await
+        .expect("the route of tenant-a is materialized");
+    stack
+        .view
+        .rebuild_advisory(&tenant_b, &advisory_b)
+        .await
+        .expect("the route of tenant-b is materialized");
+
+    // Page by page, quota one, across the tenant boundary: the stored
+    // order walks tenant-a's story first and then crosses into
+    // tenant-b's, which is the `gt(hodei.delta.tenant, ...)` half of
+    // the cursor proven against the real server.
+    let ledger = DgraphDeltaLedger::new(stack.frontier.clone());
+    let mut cursor = String::new();
+    let mut walked: Vec<(String, String)> = Vec::new();
+    for _ in 0..4 {
+        let (revision, position) = ledger
+            .reconciliation_position()
+            .await
+            .expect("the durable position");
+        let (page, next) = ledger
+            .reconciliation_page(&position, 1)
+            .await
+            .expect("one-delta page");
+        assert_eq!(page.len(), 1, "quota one serves exactly one delta");
+        walked.push((page[0].tenant.to_string(), page[0].cause.clone()));
+        ledger
+            .advance_reconciliation(revision, &next)
+            .await
+            .expect("commit the page");
+        cursor = next;
+    }
+    assert_eq!(walked.len(), 4, "both stories were walked: {walked:?}");
+    assert!(
+        walked[..2]
+            .iter()
+            .all(|(tenant, _)| *tenant == tenant_a.to_string()),
+        "the first deltas are tenant-a's: {walked:?}"
+    );
+    assert!(
+        walked[2..]
+            .iter()
+            .all(|(tenant, _)| *tenant == tenant_b.to_string()),
+        "the pass crossed the tenant boundary on the stored order: {walked:?}"
+    );
+
+    // A new tenant-a delta lands BEHIND the cursor: the cursor sits on
+    // tenant-b, and the total order cannot jump back to tenant-a.
+    let late_a = hrn_of(&tenant_a, "Artifact", "app-1");
+    stack
+        .frontier
+        .apply_and_checkpoint(
+            contains_change(&tenant_a, &advisory_a, "a-late", 1),
+            &delivery(stream_a.clone(), 1, "a-late"),
+        )
+        .await
+        .expect("late tenant-a delta");
+    let (ahead, _) = ledger
+        .reconciliation_page(&cursor, 512)
+        .await
+        .expect("the page after the boundary");
+    assert!(
+        ahead.iter().all(|delta| delta.cause != "a-late"),
+        "the tenant-a insert is behind the cursor on tenant-b: {ahead:?}"
+    );
+    assert!(
+        ledger
+            .scan(512)
+            .await
+            .expect("the whole story")
+            .iter()
+            .any(|delta| delta.cause == "a-late"),
+        "the late delta is part of the story"
+    );
+
+    // Bounded passes: the empty page wraps the cursor, and the wrapped
+    // pass visits tenant-a again and converges its impact view.
+    for _ in 0..5 {
+        stack
+            .reactor
+            .reconcile_impact_view()
+            .await
+            .expect("the wrap passes reconcile");
+        if stack
+            .view
+            .rows_reaching(&tenant_a, &late_a)
+            .await
+            .expect("the view of tenant-a")
+            .len()
+            == 1
+        {
+            break;
+        }
+    }
+    let subject_b = hrn_of(&tenant_b, "Artifact", "app-0");
+    assert_eq!(
+        stack
+            .view
+            .rows_reaching(&tenant_a, &late_a)
+            .await
+            .expect("the view of tenant-a")
+            .len(),
+        1,
+        "the wrapped pass converged the behind insert"
+    );
+    assert_eq!(
+        stack
+            .view
+            .rows_reaching(&tenant_b, &subject_b)
+            .await
+            .expect("the view of tenant-b")
+            .len(),
+        1,
+        "tenant-b converged cleanly, exactly one row"
+    );
+    assert!(
+        stack
+            .view
+            .is_current(&tenant_a)
+            .await
+            .expect("the freshness of tenant-a"),
+        "the view of tenant-a is current with its ledger"
+    );
+    assert!(
+        stack
+            .view
+            .is_current(&tenant_b)
+            .await
+            .expect("the freshness of tenant-b"),
+        "the view of tenant-b is current with its ledger"
+    );
+    let answer_a = stack
+        .view
+        .serve_impact(&tenant_a, &advisory_a)
+        .await
+        .expect("the answer of tenant-a");
+    assert_eq!(
+        answer_a.freshness,
+        Freshness::Current,
+        "a converged view serves as current: {:?}",
+        answer_a.freshness
+    );
+    assert!(
+        answer_a
+            .subjects
+            .iter()
+            .any(|path| path.subject == late_a.to_string() && path.depth == 1),
+        "the late subject is answered at its walked depth: {:?}",
+        answer_a.subjects
+    );
+    let answer_b = stack
+        .view
+        .serve_impact(&tenant_b, &advisory_b)
+        .await
+        .expect("the answer of tenant-b");
+    assert_eq!(
+        answer_b.freshness,
+        Freshness::Current,
+        "tenant-b's view serves as current: {:?}",
+        answer_b.freshness
+    );
+    // Strict isolation: a reached subject of tenant-b answers EMPTY
+    // through tenant-a, and tenant-b's advisory is a closed door there.
+    assert!(
+        stack
+            .view
+            .rows_reaching(&tenant_a, &subject_b)
+            .await
+            .expect("the isolated answer")
+            .is_empty(),
+        "a subject of tenant-b is never answered through tenant-a"
+    );
+    assert!(
+        matches!(
+            stack.view.serve_impact(&tenant_a, &advisory_b).await,
+            Err(ImpactReadError::TenantMismatch { .. })
+        ),
+        "the advisory of tenant-b does not serve through tenant-a"
+    );
+}
+
+/// AC of the cycle: an error in the middle of a page fails closed, the
+/// durable progress does NOT move, and the retry converges the page.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mid_page_apply_error_leaves_the_progress_and_the_retry_converges() {
+    use hodei_evidence::RelationDeltaScan;
+    use hodei_evidence_storage::DgraphDeltaLedger;
+
+    if endpoint().is_none() {
+        assert_ne!(std::env::var("HODEI_REQUIRE_IT").as_deref(), Ok("1"));
+        return;
+    }
+    let graph_tenant = graph_profile::GraphTenant::create();
+    let graph = GraphClientConfig::from_toml_str(&graph_tenant.graph_toml())
+        .expect("isolated graph configuration");
+    let mut client = GraphClient::connect(graph).await.expect("connect");
+    client.login().await.expect("login");
+    ensure_ready(&client).await.expect("schema");
+    let stack = stack(Arc::new(client), "fault").await;
+    let tenant = &stack.tenant;
+    stack
+        .frontier
+        .apply_and_checkpoint(
+            contains_change(tenant, &stack.advisory, "evt-first", 0),
+            &delivery_of(&stack, 0, "evt-first"),
+        )
+        .await
+        .expect("the first delivery");
+    stack
+        .view
+        .rebuild_advisory(tenant, &stack.advisory)
+        .await
+        .expect("the route is materialized");
+    let late = hrn_of(tenant, "Artifact", "app-1");
+    stack
+        .frontier
+        .apply_and_checkpoint(
+            contains_change(tenant, &stack.advisory, "evt-late", 1),
+            &delivery_of(&stack, 1, "evt-late"),
+        )
+        .await
+        .expect("the late delivery");
+    let ledger = DgraphDeltaLedger::new(stack.frontier.clone());
+    let seeded = ledger.scan(512).await.expect("the seeded deltas");
+    assert!(
+        seeded.len() >= 4,
+        "two route-relevant deliveries seed four deltas: {}",
+        seeded.len()
+    );
+
+    // The REAL adapter, failing on the SECOND apply of the page: every
+    // seeded delta invalidates the route, so one page invokes the view
+    // at least twice before it advances anything.
+    let view = FaultyMaterializer::armed(stack.view.clone(), 2);
+    let catalog: Arc<dyn AdvisoryCatalog> = Arc::new(MemoryCatalog::new([(
+        stack.advisory.to_string(),
+        AdvisorySeverity::Critical,
+    )]));
+    let facts: Arc<dyn RiskFactsReader> =
+        Arc::new(DgraphRiskFacts::new(stack.view.clone(), catalog));
+    let reactor =
+        VulnerabilityReactor::from_ports(reactor_ports(&stack, view.clone(), facts).await);
+
+    let failed = reactor.reconcile_impact_view().await;
+    assert!(
+        matches!(failed, Err(ReactorError::Unavailable(_))),
+        "a mid-page apply error fails closed: {failed:?}"
+    );
+    // The durable progress is what an error must not move: whatever the
+    // applies before the fault recomputed (an apply walks the graph's
+    // CURRENT truth), the page that carried the error never committed,
+    // so the checkpoint stays exactly where the pass found it.
+    assert_eq!(
+        stack
+            .frontier
+            .reconciliation_position()
+            .await
+            .expect("the position after the failure"),
+        (0, String::new()),
+        "an error in the middle of a page must NOT advance the progress"
+    );
+
+    // The fault is gone: the SAME durable cursor serves the retry, and
+    // the page commits as one advance with exact convergence.
+    view.disarm();
+    let applied = reactor
+        .reconcile_impact_view()
+        .await
+        .expect("the retry converges");
+    assert!(
+        applied >= 1,
+        "the retry applied the affected routes: {applied}"
+    );
+    let (revision, cursor) = stack
+        .frontier
+        .reconciliation_position()
+        .await
+        .expect("the position after the retry");
+    assert_eq!(revision, 1, "the whole page commits as one advance");
+    assert!(!cursor.is_empty(), "the retry leaves a durable cursor");
+    let rows = stack
+        .view
+        .rows_reaching(tenant, &late)
+        .await
+        .expect("the converged view");
+    assert_eq!(
+        rows.len(),
+        1,
+        "exactly one advisory reaches the subject, no duplicates: {rows:?}"
+    );
+    assert_eq!(rows[0].advisory, stack.advisory.to_string());
+    let facts = stack
+        .facts
+        .risk_facts(tenant, &late)
+        .await
+        .expect("the facts answer");
+    assert!(
+        facts.established && facts.critical_reachable == 1,
+        "the subject is measured after the retry: {facts:?}"
+    );
+}
+
+/// AC of the cycle: TWO reactors reconciling the same page at once both
+/// succeed, the page advances exactly once, and the affected routes
+/// converge with exact subjects and zero duplicates.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_reactors_reconciling_one_page_converge_exactly_once() {
+    use hodei_evidence::RelationDeltaScan;
+    use hodei_evidence_storage::DgraphDeltaLedger;
+
+    if endpoint().is_none() {
+        assert_ne!(std::env::var("HODEI_REQUIRE_IT").as_deref(), Ok("1"));
+        return;
+    }
+    let graph_tenant = graph_profile::GraphTenant::create();
+    let graph = GraphClientConfig::from_toml_str(&graph_tenant.graph_toml())
+        .expect("isolated graph configuration");
+    let mut client = GraphClient::connect(graph).await.expect("connect");
+    client.login().await.expect("login");
+    ensure_ready(&client).await.expect("schema");
+    let stack = stack(Arc::new(client), "pace").await;
+    let tenant = &stack.tenant;
+    stack
+        .frontier
+        .apply_and_checkpoint(
+            contains_change(tenant, &stack.advisory, "evt-first", 0),
+            &delivery_of(&stack, 0, "evt-first"),
+        )
+        .await
+        .expect("the first delivery");
+    stack
+        .view
+        .rebuild_advisory(tenant, &stack.advisory)
+        .await
+        .expect("the route is materialized");
+    let late = hrn_of(tenant, "Artifact", "app-1");
+    stack
+        .frontier
+        .apply_and_checkpoint(
+            contains_change(tenant, &stack.advisory, "evt-late", 1),
+            &delivery_of(&stack, 1, "evt-late"),
+        )
+        .await
+        .expect("the late delivery");
+    let ledger = DgraphDeltaLedger::new(stack.frontier.clone());
+    assert!(
+        ledger.scan(512).await.expect("the seeded deltas").len() >= 4,
+        "the page carries route-relevant deltas"
+    );
+
+    // A small stall on every apply keeps both contenders on the SAME
+    // pre-read revision until the advance: the race is decided by the
+    // server at the token, not by who started first.
+    let view =
+        FaultyMaterializer::stalled(stack.view.clone(), std::time::Duration::from_millis(50));
+    let catalog: Arc<dyn AdvisoryCatalog> = Arc::new(MemoryCatalog::new([(
+        stack.advisory.to_string(),
+        AdvisorySeverity::Critical,
+    )]));
+    let facts_for = || {
+        Arc::new(DgraphRiskFacts::new(stack.view.clone(), catalog.clone()))
+            as Arc<dyn RiskFactsReader>
+    };
+    let left =
+        VulnerabilityReactor::from_ports(reactor_ports(&stack, view.clone(), facts_for()).await);
+    let right =
+        VulnerabilityReactor::from_ports(reactor_ports(&stack, view.clone(), facts_for()).await);
+    let (one, two) = tokio::join!(left.reconcile_impact_view(), right.reconcile_impact_view());
+    one.expect("the left reconciliation");
+    two.expect("the right reconciliation");
+    let (revision, cursor) = stack
+        .frontier
+        .reconciliation_position()
+        .await
+        .expect("the durable position");
+    assert_eq!(revision, 1, "the page advanced the checkpoint exactly once");
+    assert!(!cursor.is_empty(), "the winner's cursor is the durable one");
+    let rows = stack
+        .view
+        .rows_reaching(tenant, &late)
+        .await
+        .expect("the converged view");
+    assert_eq!(
+        rows.len(),
+        1,
+        "the route converged once, zero duplicate rows: {rows:?}"
+    );
+    assert_eq!(rows[0].advisory, stack.advisory.to_string());
+    assert_eq!(rows[0].depth, 1);
+    let answer = stack
+        .view
+        .serve_impact(tenant, &stack.advisory)
+        .await
+        .expect("the impact answer");
+    for subject in [
+        hrn_of(tenant, "Artifact", "app-0").to_string(),
+        late.to_string(),
+    ] {
+        assert_eq!(
+            answer
+                .subjects
+                .iter()
+                .filter(|path| path.subject == subject)
+                .count(),
+            1,
+            "the subject {subject} is answered exactly once: {:?}",
+            answer.subjects
+        );
+    }
+    let facts = stack
+        .facts
+        .risk_facts(tenant, &late)
+        .await
+        .expect("the facts answer");
+    assert!(
+        facts.established && facts.critical_reachable == 1,
+        "the subject is measured after the race: {facts:?}"
+    );
 }
