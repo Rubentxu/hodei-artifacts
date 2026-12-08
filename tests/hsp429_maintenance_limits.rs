@@ -23,16 +23,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hodei_artifacts_api::recovery::{
-    Migrator, Moved, RecoveryError, RelocateOperation, Relocated, Relocator, RepairError,
-    RepairOutcome, Repairer, Scrubber, Was,
+    LocatedStore, Migrator, Moved, RecoveryError, RelocateOperation, Relocated, Relocator,
+    RepairError, RepairOutcome, Repairer, Scrubber, Was,
 };
 use hodei_catalog::{
     CatalogError, ContentHold, ContentLedger, LocationEntry, LocationJournal, LocationLease, Phase,
 };
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{
-    BlobError, BlobReadSession, BlobStore, BlobWriteSession, FileBlobStore, ReadPolicy,
-    ReadRequest, ReadSessionInfo,
+    BlobError, BlobReadSession, BlobStore, BlobWriteSession, CommitExpectation, FileBlobStore,
+    READ_CHUNK_BYTES, ReadPolicy, ReadRequest, ReadSessionInfo,
 };
 use hodei_hub::reclaim::{BlobReclaim, ConditionalBlob};
 use tempfile::TempDir;
@@ -635,6 +635,22 @@ impl MemoryJournal {
             .lock()
             .ok()
             .and_then(|rows| rows.get(&digest.to_string()).map(|row| row.phase))
+    }
+
+    /// Deja una fila en una fase, sin claim vivo: el escenario que necesita
+    /// encontrar la fila donde una operación anterior la dejó.
+    fn place_at(&self, digest: &ContentDigest, phase: Phase) {
+        let mut rows = self.rows.lock().expect("las filas no están envenenadas");
+        rows.insert(
+            digest.to_string(),
+            JournalRow {
+                phase,
+                fence: 1,
+                owner: None,
+                token: None,
+                lease_until: Utc::now() + chrono::Duration::hours(1),
+            },
+        );
     }
 }
 
@@ -1530,4 +1546,985 @@ async fn the_relocation_draws_the_maintenance_class_and_defers_when_it_is_satura
         "no phase advanced while the class was saturated: the row waits where it was"
     );
     drop(held);
+}
+
+// ---------------------------------------------------------------------------
+// Toda verificación de mantenimiento es acotada: los bytes se hashean al
+// pasar, el techo se aplica DURANTE la lectura, y el veredicto no se
+// degrada.
+// ---------------------------------------------------------------------------
+
+/// La sesión que cuenta los bytes que sirve: una lectura por sesión no
+/// materializa nada, y el contador lo deja dicho.
+struct CountingSession {
+    inner: Box<dyn BlobReadSession>,
+    served: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl BlobReadSession for CountingSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        self.inner.the_info()
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+        let chunk = self.inner.next_chunk().await?;
+        if let Some(chunk) = &chunk {
+            self.served.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+        }
+        Ok(chunk)
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.inner.bytes_read()
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.inner.close().await
+    }
+}
+
+/// Un almacén que CUENTA lo que el mantenimiento le pide: los bytes que
+/// materializa (una lectura del objeto entero) y las verificaciones por el
+/// camino genérico (el `verify` del almacén, que no promete ningún techo).
+/// Una lectura por sesión no materializa nada: los bytes se hashean al pasar.
+struct CountingStore {
+    inner: FileBlobStore,
+    materialized: AtomicU64,
+    verifies: AtomicU64,
+    served: Arc<AtomicU64>,
+}
+
+impl CountingStore {
+    fn over(inner: FileBlobStore) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            materialized: AtomicU64::new(0),
+            verifies: AtomicU64::new(0),
+            served: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// Los bytes que el mantenimiento trajo a memoria.
+    fn the_materialized(&self) -> u64 {
+        self.materialized.load(Ordering::SeqCst)
+    }
+
+    /// Las veces que se le pidió el veredicto genérico del almacén.
+    fn the_verifies(&self) -> u64 {
+        self.verifies.load(Ordering::SeqCst)
+    }
+
+    /// Los bytes que salieron por las sesiones de lectura.
+    fn the_served(&self) -> u64 {
+        self.served.load(Ordering::SeqCst)
+    }
+
+    /// El objeto entero, traído a memoria y contado: es lo que hace el
+    /// veredicto genérico de un almacén, y lo que la prueba tiene que ver.
+    async fn the_whole_object(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        let bytes = self.inner.get_with(digest, ReadPolicy::Trust).await?;
+        self.materialized
+            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        Ok(bytes)
+    }
+}
+
+#[async_trait]
+impl BlobStore for CountingStore {
+    async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+        self.inner.put(bytes).await
+    }
+
+    async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        let bytes = self.the_whole_object(digest).await?;
+        let found = ContentDigest::of_bytes(&bytes);
+        if &found == digest {
+            Ok(bytes)
+        } else {
+            Err(BlobError::Corrupted {
+                expected: digest.clone(),
+                found,
+            })
+        }
+    }
+
+    async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+        self.inner.exists(digest).await
+    }
+
+    async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.begin().await
+    }
+
+    async fn begin_declared(
+        &self,
+        expected: &ContentDigest,
+    ) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.begin_declared(expected).await
+    }
+
+    async fn get_with(
+        &self,
+        digest: &ContentDigest,
+        policy: ReadPolicy,
+    ) -> Result<Vec<u8>, BlobError> {
+        let bytes = self.the_whole_object(digest).await?;
+        if policy == ReadPolicy::Verify {
+            let found = ContentDigest::of_bytes(&bytes);
+            if &found != digest {
+                return Err(BlobError::Corrupted {
+                    expected: digest.clone(),
+                    found,
+                });
+            }
+        }
+        Ok(bytes)
+    }
+
+    async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+        self.inner.length(digest).await
+    }
+
+    async fn read_range(
+        &self,
+        digest: &ContentDigest,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.read_range(digest, offset, length).await
+    }
+
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        let inner = self.inner.open_read(digest, request).await?;
+        Ok(Box::new(CountingSession {
+            inner,
+            served: Arc::clone(&self.served),
+        }))
+    }
+
+    fn opens_read_sessions(&self) -> bool {
+        true
+    }
+
+    /// El veredicto genérico del almacén: trae el objeto entero a memoria y
+    /// lo cuenta, que es exactamente lo que la prueba tiene que observar.
+    async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+        self.verifies.fetch_add(1, Ordering::SeqCst);
+        let bytes = self.the_whole_object(digest).await?;
+        let found = ContentDigest::of_bytes(&bytes);
+        if &found == digest {
+            Ok(())
+        } else {
+            Err(BlobError::Corrupted {
+                expected: digest.clone(),
+                found,
+            })
+        }
+    }
+
+    fn reclaimer(&self) -> Option<&dyn BlobReclaim> {
+        self.inner.reclaimer()
+    }
+
+    fn conditional(&self) -> Option<&dyn ConditionalBlob> {
+        self.inner.conditional()
+    }
+}
+
+/// La sesión que publica bytes que NO son los del digest: el destino
+/// guarda el contenido bueno y lo sustituye por otro. Un destino así es
+/// el que una verificación de readback existe para detectar.
+struct DamagingSession {
+    inner: Box<dyn BlobWriteSession>,
+    path: std::path::PathBuf,
+    written: Vec<u8>,
+}
+
+#[async_trait]
+impl BlobWriteSession for DamagingSession {
+    async fn append(&mut self, chunk: &[u8]) -> Result<(), BlobError> {
+        self.written.extend_from_slice(chunk);
+        self.inner.append(chunk).await
+    }
+
+    async fn commit(&mut self, expectation: CommitExpectation) -> Result<ContentDigest, BlobError> {
+        let stored = self.inner.commit(expectation).await?;
+        let damaged: Vec<u8> = self.written.iter().map(|byte| byte ^ 0xFF).collect();
+        std::fs::write(&self.path, damaged)
+            .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        Ok(stored)
+    }
+
+    async fn abort(&mut self) -> Result<(), BlobError> {
+        self.inner.abort().await
+    }
+
+    fn bytes_written(&self) -> u64 {
+        self.inner.bytes_written()
+    }
+
+    fn the_digest(&self) -> ContentDigest {
+        self.inner.the_digest()
+    }
+
+    fn the_staging_path(&self) -> Option<&std::path::Path> {
+        self.inner.the_staging_path()
+    }
+}
+
+/// Un destino que PUBLICA bytes dañados: el commit escribe el contenido
+/// bueno y luego lo sustituye por otro que no tiene su digest. Cuenta los
+/// bytes que materializa y las verificaciones genéricas que le piden.
+struct DamagingPublisher {
+    inner: FileBlobStore,
+    materialized: AtomicU64,
+    verifies: AtomicU64,
+}
+
+impl DamagingPublisher {
+    fn over(inner: FileBlobStore) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            materialized: AtomicU64::new(0),
+            verifies: AtomicU64::new(0),
+        })
+    }
+
+    fn the_materialized(&self) -> u64 {
+        self.materialized.load(Ordering::SeqCst)
+    }
+
+    /// El objeto entero, traído a memoria y contado.
+    async fn the_whole_object(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        let bytes = self.inner.get_with(digest, ReadPolicy::Trust).await?;
+        self.materialized
+            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        Ok(bytes)
+    }
+}
+
+#[async_trait]
+impl BlobStore for DamagingPublisher {
+    async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+        self.inner.put(bytes).await
+    }
+
+    async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        let bytes = self.inner.get(digest).await?;
+        self.materialized
+            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        Ok(bytes)
+    }
+
+    async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+        self.inner.exists(digest).await
+    }
+
+    async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.begin().await
+    }
+
+    async fn begin_declared(
+        &self,
+        expected: &ContentDigest,
+    ) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        let inner = self.inner.begin_declared(expected).await?;
+        Ok(Box::new(DamagingSession {
+            inner,
+            path: self.inner.the_path_of(expected),
+            written: Vec::new(),
+        }))
+    }
+
+    async fn get_with(
+        &self,
+        digest: &ContentDigest,
+        policy: ReadPolicy,
+    ) -> Result<Vec<u8>, BlobError> {
+        let bytes = self.inner.get_with(digest, policy).await?;
+        self.materialized
+            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        Ok(bytes)
+    }
+
+    async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+        self.inner.length(digest).await
+    }
+
+    async fn read_range(
+        &self,
+        digest: &ContentDigest,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.read_range(digest, offset, length).await
+    }
+
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        self.inner.open_read(digest, request).await
+    }
+
+    fn opens_read_sessions(&self) -> bool {
+        true
+    }
+
+    async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+        self.verifies.fetch_add(1, Ordering::SeqCst);
+        let bytes = self.the_whole_object(digest).await?;
+        let found = ContentDigest::of_bytes(&bytes);
+        if &found == digest {
+            Ok(())
+        } else {
+            Err(BlobError::Corrupted {
+                expected: digest.clone(),
+                found,
+            })
+        }
+    }
+
+    fn reclaimer(&self) -> Option<&dyn BlobReclaim> {
+        self.inner.reclaimer()
+    }
+
+    fn conditional(&self) -> Option<&dyn ConditionalBlob> {
+        self.inner.conditional()
+    }
+}
+
+/// Un destino que SIRVE más bytes de los que guarda: el cuerpo de una
+/// sesión es el contenido guardado más un relleno. Una verificación con
+/// techo tiene que pararse en el techo, sin leer el cuerpo entero.
+struct OversizedBodyStore {
+    inner: FileBlobStore,
+    padding: usize,
+    materialized: AtomicU64,
+    served: Arc<AtomicU64>,
+}
+
+impl OversizedBodyStore {
+    fn over(inner: FileBlobStore, padding: usize) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            padding,
+            materialized: AtomicU64::new(0),
+            served: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    fn the_materialized(&self) -> u64 {
+        self.materialized.load(Ordering::SeqCst)
+    }
+
+    fn the_served(&self) -> u64 {
+        self.served.load(Ordering::SeqCst)
+    }
+
+    /// El objeto entero, traído a memoria y contado.
+    async fn the_whole_object(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        let bytes = self.inner.get_with(digest, ReadPolicy::Trust).await?;
+        self.materialized
+            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        Ok(bytes)
+    }
+}
+
+/// La sesión que sirve el cuerpo con relleno, contando los bytes que
+/// salen.
+struct OversizedSession {
+    info: ReadSessionInfo,
+    body: Vec<u8>,
+    served: usize,
+    counter: Arc<AtomicU64>,
+}
+
+#[async_trait]
+impl BlobReadSession for OversizedSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        &self.info
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+        if self.served >= self.body.len() {
+            return Ok(None);
+        }
+        let end = (self.served + READ_CHUNK_BYTES).min(self.body.len());
+        let chunk = bytes::Bytes::copy_from_slice(&self.body[self.served..end]);
+        self.served = end;
+        self.counter.fetch_add(chunk.len() as u64, Ordering::SeqCst);
+        Ok(Some(chunk))
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.served as u64
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl BlobStore for OversizedBodyStore {
+    async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+        self.inner.put(bytes).await
+    }
+
+    async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        let bytes = self.the_whole_object(digest).await?;
+        let found = ContentDigest::of_bytes(&bytes);
+        if &found == digest {
+            Ok(bytes)
+        } else {
+            Err(BlobError::Corrupted {
+                expected: digest.clone(),
+                found,
+            })
+        }
+    }
+
+    async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+        self.inner.exists(digest).await
+    }
+
+    async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.begin().await
+    }
+
+    async fn begin_declared(
+        &self,
+        expected: &ContentDigest,
+    ) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        self.inner.begin_declared(expected).await
+    }
+
+    async fn get_with(
+        &self,
+        digest: &ContentDigest,
+        policy: ReadPolicy,
+    ) -> Result<Vec<u8>, BlobError> {
+        let bytes = self.the_whole_object(digest).await?;
+        if policy == ReadPolicy::Verify {
+            let found = ContentDigest::of_bytes(&bytes);
+            if &found != digest {
+                return Err(BlobError::Corrupted {
+                    expected: digest.clone(),
+                    found,
+                });
+            }
+        }
+        Ok(bytes)
+    }
+
+    async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+        self.inner.length(digest).await
+    }
+
+    async fn read_range(
+        &self,
+        digest: &ContentDigest,
+        offset: u64,
+        length: u64,
+    ) -> Result<Vec<u8>, BlobError> {
+        self.inner.read_range(digest, offset, length).await
+    }
+
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        _request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        let stored = self.inner.get(digest).await?;
+        let mut body = stored.clone();
+        body.resize(stored.len() + self.padding, 0);
+        let total = body.len() as u64;
+        Ok(Box::new(OversizedSession {
+            info: ReadSessionInfo {
+                digest: digest.clone(),
+                total_length: total,
+                offset: 0,
+                length: total,
+            },
+            body,
+            served: 0,
+            counter: Arc::clone(&self.served),
+        }))
+    }
+
+    fn opens_read_sessions(&self) -> bool {
+        true
+    }
+
+    async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+        let bytes = self.inner.get(digest).await?;
+        self.materialized
+            .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+        let found = ContentDigest::of_bytes(&bytes);
+        if &found == digest {
+            Ok(())
+        } else {
+            Err(BlobError::Corrupted {
+                expected: digest.clone(),
+                found,
+            })
+        }
+    }
+
+    fn reclaimer(&self) -> Option<&dyn BlobReclaim> {
+        self.inner.reclaimer()
+    }
+
+    fn conditional(&self) -> Option<&dyn ConditionalBlob> {
+        self.inner.conditional()
+    }
+}
+
+/// La verificación de readback de una migración NO trae el objeto entero a
+/// memoria: los bytes se hashean al pasar por la sesión de lectura. El
+/// almacén que lo cuenta lo dice, y el contador no crece.
+#[tokio::test]
+async fn the_readback_of_a_migration_never_materializes_the_object() {
+    let content = the_content(64 * 1024);
+    let digest = ContentDigest::of_bytes(&content);
+    let tmp = TempDir::new().expect("the temp dir");
+    let source = FileBlobStore::new(tmp.path().join("source")).expect("the source");
+    source
+        .put(&content)
+        .await
+        .expect("the origin holds the content");
+    let destination = CountingStore::over(
+        FileBlobStore::new(tmp.path().join("destination")).expect("the destination"),
+    );
+
+    let migrator = Migrator::new(
+        Arc::new(source),
+        destination.clone() as Arc<dyn BlobStore>,
+        1 << 20,
+        4 << 20,
+    );
+    let place = migrator.reserve("acme").expect("a place for the migration");
+    let report = migrator
+        .migrate(&place, std::slice::from_ref(&digest))
+        .await
+        .expect("the migration runs");
+
+    assert_eq!(
+        report.entries[0].moved,
+        Moved::Migrated {
+            bytes: content.len() as u64
+        },
+        "the copy was published and verified"
+    );
+    assert_eq!(
+        destination.the_materialized(),
+        0,
+        "the readback materialized the object: {} bytes came to memory",
+        destination.the_materialized()
+    );
+    assert_eq!(
+        destination.the_verifies(),
+        0,
+        "the readback asked the store for its own verdict instead of reading the bytes"
+    );
+    assert!(
+        destination.the_served() >= content.len() as u64,
+        "the bytes were read through the session"
+    );
+}
+
+/// Un destino que publica bytes que no son los del digest se queda con el
+/// veredicto de DAÑADO: la migración no se da por buena, y la verificación
+/// tampoco trajo el objeto entero a memoria.
+#[tokio::test]
+async fn a_damaged_destination_is_still_damaged_and_the_migration_is_not_given_as_good() {
+    let content = the_content(64 * 1024);
+    let digest = ContentDigest::of_bytes(&content);
+    let tmp = TempDir::new().expect("the temp dir");
+    let source = FileBlobStore::new(tmp.path().join("source")).expect("the source");
+    source
+        .put(&content)
+        .await
+        .expect("the origin holds the content");
+    let destination = DamagingPublisher::over(
+        FileBlobStore::new(tmp.path().join("destination")).expect("the destination"),
+    );
+
+    let migrator = Migrator::new(
+        Arc::new(source),
+        destination.clone() as Arc<dyn BlobStore>,
+        1 << 20,
+        4 << 20,
+    );
+    let place = migrator.reserve("acme").expect("a place for the migration");
+    let report = migrator
+        .migrate(&place, std::slice::from_ref(&digest))
+        .await
+        .expect("the migration runs");
+
+    assert_eq!(
+        report.entries[0].moved,
+        Moved::DestinationDamaged,
+        "the copy the destination published does not hash to the digest: the verdict stays damaged"
+    );
+    assert!(
+        !report.entries[0].moved.is_verified(),
+        "a damaged copy is never a verified one"
+    );
+    assert_eq!(
+        destination.the_materialized(),
+        0,
+        "the readback materialized the object: {} bytes came to memory",
+        destination.the_materialized()
+    );
+}
+
+/// Una copia por ENCIMA del techo se para con el veredicto del techo: la
+/// lectura se detiene mientras los bytes pasan, y la vía no lo confunde con
+/// «correcto».
+#[tokio::test]
+async fn a_copy_above_the_ceiling_stops_the_readback_with_the_ceiling_verdict() {
+    let content = the_content(64 * 1024);
+    let digest = ContentDigest::of_bytes(&content);
+    let tmp = TempDir::new().expect("the temp dir");
+    let source = FileBlobStore::new(tmp.path().join("source")).expect("the source");
+    source
+        .put(&content)
+        .await
+        .expect("the origin holds the content");
+    // El destino sirve el contenido guardado MÁS un relleno: el cuerpo que
+    // se lee es mayor que el techo, y el techo tiene que parar la lectura.
+    let destination = OversizedBodyStore::over(
+        FileBlobStore::new(tmp.path().join("destination")).expect("the destination"),
+        2 * 1024 * 1024,
+    );
+
+    let migrator = Migrator::new(
+        Arc::new(source),
+        destination.clone() as Arc<dyn BlobStore>,
+        1 << 20,
+        4 << 20,
+    );
+    let place = migrator.reserve("acme").expect("a place for the migration");
+    let report = migrator
+        .migrate(&place, std::slice::from_ref(&digest))
+        .await
+        .expect("the migration runs");
+
+    assert_eq!(
+        report.entries[0].moved,
+        Moved::TooLarge { max: 1 << 20 },
+        "the ceiling is the verdict of a copy above it: never a good copy, never a corrupt one"
+    );
+    assert!(
+        !report.entries[0].moved.is_verified(),
+        "a copy above the ceiling is never a verified one"
+    );
+    assert_eq!(
+        destination.the_materialized(),
+        0,
+        "the readback materialized the object: {} bytes came to memory",
+        destination.the_materialized()
+    );
+    assert!(
+        destination.the_served() <= (1 << 20) + READ_CHUNK_BYTES as u64,
+        "the read stopped at the ceiling: {} bytes were served",
+        destination.the_served()
+    );
+}
+
+/// La reparación lee su copia de vuelta por bytes: el almacén que lo cuenta
+/// no ve ni un byte materializado, y la reparación se publica verificada.
+#[tokio::test]
+async fn the_readback_of_a_repair_never_materializes_the_object() {
+    let content = the_content(64 * 1024);
+    let digest = ContentDigest::of_bytes(&content);
+    let tmp = TempDir::new().expect("the temp dir");
+    let cas = CountingStore::over(FileBlobStore::new(tmp.path().join("cas")).expect("the CAS"));
+    let source = FileBlobStore::new(tmp.path().join("source")).expect("the source");
+    source
+        .put(&content)
+        .await
+        .expect("the source holds the content");
+    cas.put(&content).await.expect("the CAS holds the content");
+    let damaged = b"rot that is not the content".to_vec();
+    std::fs::write(cas.inner.the_path_of(&digest), &damaged).expect("the blob is damaged");
+
+    let repairer = Repairer::new(cas.clone() as Arc<dyn BlobStore>, Arc::new(source), 1 << 20)
+        .with_io_timeout(Duration::from_secs(30));
+    let outcome = repairer.repair(&digest).await.expect("the repair succeeds");
+
+    assert!(
+        matches!(outcome, RepairOutcome::Repaired { .. }),
+        "the repair published verified bytes: {outcome:?}"
+    );
+    assert_eq!(
+        cas.the_materialized(),
+        0,
+        "the readback materialized the object: {} bytes came to memory",
+        cas.the_materialized()
+    );
+    assert_eq!(
+        cas.the_verifies(),
+        0,
+        "the readback asked the store for its own verdict instead of reading the bytes"
+    );
+}
+
+/// Una reparación que publica bytes que NO son los del digest no se da por
+/// buena: el veredicto sigue siendo el de un almacén que no tiene lo que
+/// dice tener.
+#[tokio::test]
+async fn a_repair_that_publishes_damaged_bytes_is_not_given_as_good() {
+    let content = the_content(64 * 1024);
+    let digest = ContentDigest::of_bytes(&content);
+    let tmp = TempDir::new().expect("the temp dir");
+    let cas = DamagingPublisher::over(FileBlobStore::new(tmp.path().join("cas")).expect("the CAS"));
+    let source = FileBlobStore::new(tmp.path().join("source")).expect("the source");
+    source
+        .put(&content)
+        .await
+        .expect("the source holds the content");
+    cas.put(&content).await.expect("the CAS holds the content");
+    let damaged = b"rot that is not the content".to_vec();
+    std::fs::write(cas.inner.the_path_of(&digest), &damaged).expect("the blob is damaged");
+
+    let repairer = Repairer::new(cas.clone() as Arc<dyn BlobStore>, Arc::new(source), 1 << 20)
+        .with_io_timeout(Duration::from_secs(30));
+    let outcome = repairer.repair(&digest).await;
+
+    assert!(
+        !matches!(outcome, Ok(RepairOutcome::Repaired { .. })),
+        "a repair that publishes bytes that do not hash to the digest is never a repair: {outcome:?}"
+    );
+    assert_eq!(
+        cas.the_materialized(),
+        0,
+        "the readback materialized the object: {} bytes came to memory",
+        cas.the_materialized()
+    );
+}
+
+/// El rollback decide si las lecturas vuelven al origen según lo que el
+/// origen Holds: la decisión se toma por bytes, con el techo de por medio, y
+/// el origen no se materializa para tomarla.
+#[tokio::test]
+async fn the_rollback_judges_the_origin_by_bytes_and_never_materializes_it() {
+    let content = the_content(64 * 1024);
+    let digest = ContentDigest::of_bytes(&content);
+    let tmp = TempDir::new().expect("the temp dir");
+    let origin =
+        CountingStore::over(FileBlobStore::new(tmp.path().join("origin")).expect("the origin"));
+    origin
+        .put(&content)
+        .await
+        .expect("the origin holds the content");
+    let destination = FileBlobStore::new(tmp.path().join("destination")).expect("the destination");
+    destination
+        .put(&content)
+        .await
+        .expect("the destination holds the content");
+
+    let journal = MemoryJournal::with_owners(&digest, &[("acme", "repo")]);
+    journal.place_at(&digest, Phase::Switched);
+    let ledger = MemoryLedger::without_holds();
+    let relocator = Relocator::new(
+        origin.clone() as Arc<dyn BlobStore>,
+        Arc::new(destination),
+        journal.clone() as Arc<dyn LocationJournal>,
+        ledger as Arc<dyn ContentLedger>,
+        1 << 20,
+    )
+    .with_lease(Duration::from_secs(90));
+
+    let place = relocator.reserve("acme").expect("a place");
+    let report = relocator
+        .relocate(
+            &place,
+            RelocateOperation::Rollback,
+            std::slice::from_ref(&digest),
+        )
+        .await
+        .expect("the rollback runs");
+
+    assert_eq!(
+        report.entries[0].result,
+        Relocated::RolledBack,
+        "the origin holds the bytes: the reads go back to it"
+    );
+    assert_eq!(
+        origin.the_materialized(),
+        0,
+        "the rollback materialized the origin: {} bytes came to memory",
+        origin.the_materialized()
+    );
+    assert_eq!(
+        origin.the_verifies(),
+        0,
+        "the rollback asked the store for its own verdict instead of reading the bytes"
+    );
+}
+
+/// Un origen por ENCIMA del techo no es un origen bueno ni uno dañado: es el
+/// veredicto del techo, y el rollback no procede con él.
+#[tokio::test]
+async fn a_rollback_over_an_origin_above_the_ceiling_is_the_ceiling_verdict() {
+    let content = the_content(2 * 1024 * 1024);
+    let digest = ContentDigest::of_bytes(&content);
+    let tmp = TempDir::new().expect("the temp dir");
+    let origin = FileBlobStore::new(tmp.path().join("origin")).expect("the origin");
+    origin
+        .put(&content)
+        .await
+        .expect("the origin holds the content");
+    let destination = FileBlobStore::new(tmp.path().join("destination")).expect("the destination");
+    destination
+        .put(&content)
+        .await
+        .expect("the destination holds the content");
+
+    let journal = MemoryJournal::with_owners(&digest, &[("acme", "repo")]);
+    journal.place_at(&digest, Phase::Switched);
+    let ledger = MemoryLedger::without_holds();
+    let relocator = Relocator::new(
+        Arc::new(origin),
+        Arc::new(destination),
+        journal.clone() as Arc<dyn LocationJournal>,
+        ledger as Arc<dyn ContentLedger>,
+        1 << 20,
+    )
+    .with_lease(Duration::from_secs(90));
+
+    let place = relocator.reserve("acme").expect("a place");
+    let report = relocator
+        .relocate(
+            &place,
+            RelocateOperation::Rollback,
+            std::slice::from_ref(&digest),
+        )
+        .await
+        .expect("the rollback runs");
+
+    assert_eq!(
+        report.entries[0].result,
+        Relocated::TooLarge { max: 1 << 20 },
+        "an origin above the ceiling is the ceiling's own verdict, never a rollback"
+    );
+    assert_eq!(
+        journal.the_phase(&digest),
+        Some(Phase::Switched),
+        "the reads stay where they were: no phase advanced over a copy above the ceiling"
+    );
+}
+
+/// La restauración del rollback lee la copia de vuelta del origen por bytes:
+/// el origen no se materializa para comprobar lo que el mismo acaba de
+/// publicar.
+#[tokio::test]
+async fn the_restored_copy_is_read_back_without_materializing_the_origin() {
+    let content = the_content(64 * 1024);
+    let digest = ContentDigest::of_bytes(&content);
+    let tmp = TempDir::new().expect("the temp dir");
+    let origin =
+        CountingStore::over(FileBlobStore::new(tmp.path().join("origin")).expect("the origin"));
+    let destination = FileBlobStore::new(tmp.path().join("destination")).expect("the destination");
+    destination
+        .put(&content)
+        .await
+        .expect("the destination holds the content");
+
+    let journal = MemoryJournal::with_owners(&digest, &[("acme", "repo")]);
+    journal.place_at(&digest, Phase::Switched);
+    let ledger = MemoryLedger::without_holds();
+    let relocator = Relocator::new(
+        origin.clone() as Arc<dyn BlobStore>,
+        Arc::new(destination),
+        journal.clone() as Arc<dyn LocationJournal>,
+        ledger as Arc<dyn ContentLedger>,
+        1 << 20,
+    )
+    .with_lease(Duration::from_secs(90));
+
+    let place = relocator.reserve("acme").expect("a place");
+    let report = relocator
+        .relocate(
+            &place,
+            RelocateOperation::Rollback,
+            std::slice::from_ref(&digest),
+        )
+        .await
+        .expect("the rollback runs");
+
+    assert_eq!(
+        report.entries[0].result,
+        Relocated::RolledBack,
+        "the copy came back and the reads went back to the origin"
+    );
+    assert_eq!(
+        origin.the_materialized(),
+        0,
+        "the restored copy was materialized to be checked: {} bytes came to memory",
+        origin.the_materialized()
+    );
+    assert_eq!(
+        origin.the_verifies(),
+        0,
+        "the restored copy was checked with the store's own verdict instead of reading the bytes"
+    );
+}
+
+/// La prueba que `LocatedStore::open_read` hace del primer candidato NO es
+/// el veredicto genérico del almacén: los bytes se hashean al pasar por la
+/// sesión, con un techo declarado.
+#[tokio::test]
+async fn the_proof_of_the_first_candidate_does_not_use_the_generic_verdict() {
+    let content = the_content(64 * 1024);
+    let digest = ContentDigest::of_bytes(&content);
+    let tmp = TempDir::new().expect("the temp dir");
+    let origin = FileBlobStore::new(tmp.path().join("origin")).expect("the origin");
+    let destination = CountingStore::over(
+        FileBlobStore::new(tmp.path().join("destination")).expect("the destination"),
+    );
+    destination
+        .put(&content)
+        .await
+        .expect("the destination holds the content");
+
+    let journal = MemoryJournal::with_owners(&digest, &[("acme", "repo")]);
+    journal.place_at(&digest, Phase::Switched);
+    let store = LocatedStore::new(
+        Arc::new(origin),
+        destination.clone() as Arc<dyn BlobStore>,
+        journal.clone() as Arc<dyn LocationJournal>,
+    )
+    .with_proof_max_bytes(1 << 20)
+    .expect("the ceiling of the proof");
+
+    let mut session = store
+        .open_read(&digest, ReadRequest::default())
+        .await
+        .expect("the read opens where the journal says");
+    let mut served = Vec::new();
+    while let Some(chunk) = session.next_chunk().await.expect("the chunk comes out") {
+        served.extend_from_slice(&chunk);
+    }
+    assert_eq!(served, content, "the session serves the whole content");
+    assert_eq!(
+        destination.the_verifies(),
+        0,
+        "the proof asked the store for its own verdict instead of reading the bytes"
+    );
+    assert_eq!(
+        destination.the_materialized(),
+        0,
+        "the proof materialized the object: {} bytes came to memory",
+        destination.the_materialized()
+    );
 }
