@@ -133,9 +133,17 @@ class FailClosedGlobalAndUnclassifiedTests(unittest.TestCase):
                 affected = {c["name"] for c in plan["affected_crates"]}
                 self.assertEqual(affected, {"kernel", "hodei-policies", "hodei-artifacts-api"}, global_file)
                 test_gates = {g["gate"] for g in plan["gates"] if g["kind"] == "test"}
+                # A mixed package contributes one gate per half: the pure half
+                # runs without the external resources, the shared half
+                # declares them. Escalation still reaches every crate.
                 self.assertEqual(
                     test_gates,
-                    {"test:kernel", "test:hodei-policies", "test:hodei-artifacts-api"},
+                    {
+                        "test:kernel",
+                        "test:hodei-policies",
+                        "test:hodei-artifacts-api:pure",
+                        "test:hodei-artifacts-api:it",
+                    },
                     global_file,
                 )
 
@@ -143,7 +151,9 @@ class FailClosedGlobalAndUnclassifiedTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             lib_plan = _plan_for(root, ["src/lib.rs"])
-            self.assertIn("test:hodei-artifacts-api", {g["gate"] for g in lib_plan["gates"]})
+            lib_gates = {g["gate"] for g in lib_plan["gates"]}
+            self.assertIn("test:hodei-artifacts-api:pure", lib_gates)
+            self.assertIn("test:hodei-artifacts-api:it", lib_gates)
 
             pipe_plan = _plan_for(root, ["pipeline.kts"])
             self.assertEqual({g["gate"] for g in pipe_plan["gates"]}, {"ci_suites"})
@@ -190,15 +200,16 @@ class StrictDeduplicationAndCompileOnceTests(unittest.TestCase):
             gate_names = [g["gate"] for g in plan["gates"]]
             # No duplicate gate names
             self.assertEqual(len(gate_names), len(set(gate_names)))
-            # Narrow gates already covered by test:hodei-artifacts-api are subsumed, not run twice.
-            self.assertIn("test:hodei-artifacts-api", gate_names)
+            # Narrow gates already covered by the package gate are subsumed, not run twice.
+            self.assertIn("test:hodei-artifacts-api:pure", gate_names)
+            self.assertIn("test:hodei-artifacts-api:it", gate_names)
             self.assertNotIn("ci_suites", gate_names)
             self.assertNotIn("test_affected_selection", gate_names)
             self.assertIn("scripts:python", gate_names)
 
             subsumed = {item["gate"]: item["subsumed_by"] for item in plan["deduplicated_gates"]}
-            self.assertEqual(subsumed["ci_suites"], "test:hodei-artifacts-api")
-            self.assertEqual(subsumed["test_affected_selection"], "test:hodei-artifacts-api")
+            self.assertEqual(subsumed["ci_suites"], "test:hodei-artifacts-api:pure")
+            self.assertEqual(subsumed["test_affected_selection"], "test:hodei-artifacts-api:pure")
 
             # Every selected target appears exactly once.
             target_keys = [(t["package"], t["target"]) for t in plan["selected_targets"]]
@@ -248,11 +259,26 @@ class StrictDeduplicationAndCompileOnceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             plan = _plan_for(root, ["crates/kernel/src/lib.rs"])
-            self.assertEqual(len(plan["compile_plan"]), 1)
-            cmd = plan["compile_plan"][0]["command"]
-            self.assertTrue(cmd.startswith("cargo test --no-run "))
-            self.assertIn("-p kernel", cmd)
-            self.assertIn("-p hodei-artifacts-api", cmd)
+            groups = plan["compile_plan"]
+            for group in groups:
+                self.assertTrue(group["command"].startswith("cargo test --no-run "))
+
+            # Every gate is compiled by exactly one group: nothing is built twice.
+            compiled_gates = [name for group in groups for name in group["gates"]]
+            self.assertEqual(len(compiled_gates), len(set(compiled_gates)))
+
+            # The two halves of a mixed package are compatible targets of the
+            # same package, so they share a single no-run command.
+            api_groups = [g for g in groups if "-p hodei-artifacts-api" in g["command"]]
+            self.assertEqual(len(api_groups), 1)
+            self.assertEqual(
+                set(api_groups[0]["gates"]),
+                {"test:hodei-artifacts-api:pure", "test:hodei-artifacts-api:it"},
+            )
+
+            kernel_groups = [g for g in groups if "-p kernel" in g["command"]]
+            self.assertEqual(len(kernel_groups), 1)
+            self.assertIn("-p kernel", kernel_groups[0]["command"])
 
 
 class ResourceIsolationTests(unittest.TestCase):
@@ -291,11 +317,17 @@ class ResourceIsolationTests(unittest.TestCase):
             self.assertTrue(by_gate["test:kernel"]["parallelizable"])
             self.assertIn("test:kernel", plan["lanes"]["parallel_isolated"])
 
-            # hodei-artifacts-api includes hsp189_dgraph_graph_it -> forced serial exclusive
-            self.assertEqual(by_gate["test:hodei-artifacts-api"]["isolation"], "exclusive")
-            self.assertFalse(by_gate["test:hodei-artifacts-api"]["parallelizable"])
-            self.assertIn("dgraph", by_gate["test:hodei-artifacts-api"]["shared_resources"])
-            self.assertIn("test:hodei-artifacts-api", plan["lanes"]["serial_exclusive"])
+            # The pure half of hodei-artifacts-api needs no shared resource,
+            # so it stays in the parallel lane.
+            self.assertEqual(by_gate["test:hodei-artifacts-api:pure"]["isolation"], "isolated")
+            self.assertTrue(by_gate["test:hodei-artifacts-api:pure"]["parallelizable"])
+            self.assertIn("test:hodei-artifacts-api:pure", plan["lanes"]["parallel_isolated"])
+
+            # The shared half includes hsp189_dgraph_graph_it -> forced serial exclusive
+            self.assertEqual(by_gate["test:hodei-artifacts-api:it"]["isolation"], "exclusive")
+            self.assertFalse(by_gate["test:hodei-artifacts-api:it"]["parallelizable"])
+            self.assertIn("dgraph", by_gate["test:hodei-artifacts-api:it"]["shared_resources"])
+            self.assertIn("test:hodei-artifacts-api:it", plan["lanes"]["serial_exclusive"])
 
             # compose-smoke uses Podman + ports -> forced serial exclusive
             self.assertEqual(by_gate["compose-smoke"]["isolation"], "exclusive")
@@ -3103,6 +3135,620 @@ class AtomicReceiptPublicationTests(unittest.TestCase):
             self.assertEqual(target.read_bytes(), b"evidence bytes\n")
             leftovers = [p for p in store.iterdir() if p.suffix == ".tmp"]
             self.assertEqual(leftovers, [], "the temp log must be renamed away")
+
+
+class TargetScopedPreflightAndVerdictTests(unittest.TestCase):
+    """Contract tests for target-scoped requirements, pre-compile preflight, and shared verdict."""
+
+    @staticmethod
+    def _extract_shell_function(script_path: Path, func_name: str) -> str:
+        """Extract a top-level bash function definition by name from a script."""
+        lines = script_path.read_text(encoding="utf-8").splitlines()
+        start = None
+        for idx, line in enumerate(lines):
+            if line.startswith(f"{func_name}() {{"):
+                start = idx
+                break
+        if start is None:
+            raise AssertionError(f"function {func_name} not found in {script_path}")
+        body = []
+        for line in lines[start:]:
+            body.append(line)
+            if line == "}":
+                break
+        return "\n".join(body) + "\n"
+
+    @staticmethod
+    def _write_mixed_workspace_files(root: Path) -> dict:
+        """Create a mixed workspace with pure kernel, mixed storage, and root API with Dgraph IT."""
+        files = {
+            "Cargo.toml": "[workspace]\nmembers = [\"crates/kernel\", \"crates/mixed-storage\"]\n",
+            "src/lib.rs": "pub fn api() -> u32 { 1 }\n",
+            "tests/root_dgraph_it.rs": (
+                "#[test]\n"
+                "fn root_it() {\n"
+                "    if std::env::var(\"HODEI_GRAPH_IT_ENDPOINT\").is_err() {\n"
+                "        if std::env::var(\"HODEI_REQUIRE_IT\").as_deref() == Ok(\"1\") { panic!(); }\n"
+                "        return;\n"
+                "    }\n"
+                "}\n"
+            ),
+            "crates/kernel/Cargo.toml": "[package]\nname = \"kernel\"\nversion = \"0.1.0\"\n",
+            "crates/kernel/src/lib.rs": "pub fn kernel() -> u32 { 1 }\n",
+            "crates/kernel/tests/kernel_contract.rs": "#[test]\nfn pure_kernel() { assert_eq!(1, 1); }\n",
+            "crates/mixed-storage/Cargo.toml": "[package]\nname = \"mixed-storage\"\nversion = \"0.1.0\"\n",
+            "crates/mixed-storage/src/lib.rs": "pub fn storage() -> u32 { 1 }\n",
+            "crates/mixed-storage/tests/pure_contract.rs": "#[test]\nfn pure_storage() { assert_eq!(1, 1); }\n",
+            "crates/mixed-storage/tests/dgraph_store_it.rs": (
+                "#[test]\n"
+                "fn store_it() {\n"
+                "    if std::env::var(\"HODEI_GRAPH_IT_ENDPOINT\").is_err() {\n"
+                "        if std::env::var(\"HODEI_REQUIRE_IT\").as_deref() == Ok(\"1\") { panic!(); }\n"
+                "        return;\n"
+                "    }\n"
+                "}\n"
+            ),
+        }
+        for rel, content in files.items():
+            full = root / rel
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text(content, encoding="utf-8")
+
+        return {
+            "packages": [
+                {
+                    "name": "kernel",
+                    "manifest_path": str(root / "crates" / "kernel" / "Cargo.toml"),
+                    "targets": [
+                        {"name": "kernel", "kind": ["lib"], "src_path": str(root / "crates" / "kernel" / "src" / "lib.rs")},
+                        {
+                            "name": "kernel_contract",
+                            "kind": ["test"],
+                            "src_path": str(root / "crates" / "kernel" / "tests" / "kernel_contract.rs"),
+                        },
+                    ],
+                    "dependencies": [],
+                },
+                {
+                    "name": "mixed-storage",
+                    "manifest_path": str(root / "crates" / "mixed-storage" / "Cargo.toml"),
+                    "targets": [
+                        {
+                            "name": "mixed_storage",
+                            "kind": ["lib"],
+                            "src_path": str(root / "crates" / "mixed-storage" / "src" / "lib.rs"),
+                        },
+                        {
+                            "name": "pure_contract",
+                            "kind": ["test"],
+                            "src_path": str(root / "crates" / "mixed-storage" / "tests" / "pure_contract.rs"),
+                        },
+                        {
+                            "name": "dgraph_store_it",
+                            "kind": ["test"],
+                            "src_path": str(root / "crates" / "mixed-storage" / "tests" / "dgraph_store_it.rs"),
+                        },
+                    ],
+                    "dependencies": [{"name": "kernel", "path": str(root / "crates" / "kernel")}],
+                },
+                {
+                    "name": "hodei-artifacts-api",
+                    "manifest_path": str(root / "Cargo.toml"),
+                    "targets": [
+                        {"name": "hodei_artifacts_api", "kind": ["lib"], "src_path": str(root / "src" / "lib.rs")},
+                        {
+                            "name": "root_dgraph_it",
+                            "kind": ["test"],
+                            "src_path": str(root / "tests" / "root_dgraph_it.rs"),
+                        },
+                    ],
+                    "dependencies": [
+                        {"name": "kernel", "path": str(root / "crates" / "kernel")},
+                        {"name": "mixed-storage", "path": str(root / "crates" / "mixed-storage")},
+                    ],
+                },
+            ]
+        }
+
+    def test_table_driven_target_scoped_preconditions_never_poisoned_by_root_tests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meta = self._write_mixed_workspace_files(root)
+            packages = planner.build_packages(meta)
+            by_name = {pkg.name: pkg for pkg in packages}
+
+            run_dir = root / "run"
+            run_dir.mkdir()
+            (run_dir / "metadata.json").write_text(json.dumps(meta), encoding="utf-8")
+
+            cases = [
+                (
+                    "kernel --lib without dgraph or require-it",
+                    {
+                        "gate": "test:kernel",
+                        "kind": "test",
+                        "package": "kernel",
+                        "command": "cargo test -p kernel --lib",
+                    },
+                    {},
+                    "OK",
+                ),
+                (
+                    "kernel full package without dgraph or require-it",
+                    {
+                        "gate": "test:kernel",
+                        "kind": "test",
+                        "package": "kernel",
+                        "command": "cargo test -p kernel",
+                    },
+                    {},
+                    "OK",
+                ),
+                (
+                    "mixed package --lib without dgraph or require-it",
+                    {
+                        "gate": "test:mixed-storage:lib",
+                        "kind": "test",
+                        "package": "mixed-storage",
+                        "command": "cargo test -p mixed-storage --lib",
+                    },
+                    {},
+                    "OK",
+                ),
+                (
+                    "mixed package pure --test without dgraph or require-it",
+                    {
+                        "gate": "test:mixed-storage:pure",
+                        "kind": "test",
+                        "package": "mixed-storage",
+                        "command": "cargo test -p mixed-storage --test pure_contract",
+                    },
+                    {},
+                    "OK",
+                ),
+                (
+                    "root mixed package --lib without dgraph",
+                    {
+                        "gate": "test:hodei-artifacts-api:lib",
+                        "kind": "test",
+                        "package": "hodei-artifacts-api",
+                        "command": "cargo test -p hodei-artifacts-api --lib",
+                    },
+                    {},
+                    "OK",
+                ),
+                (
+                    "mixed package IT target without endpoint and without require-it",
+                    {
+                        "gate": "test:mixed-storage:it",
+                        "kind": "test",
+                        "package": "mixed-storage",
+                        "command": "cargo test -p mixed-storage --test dgraph_store_it",
+                    },
+                    {},
+                    "NOT_RUN",
+                ),
+                (
+                    "mixed package IT target without endpoint WITH HODEI_REQUIRE_IT=1",
+                    {
+                        "gate": "test:mixed-storage:it",
+                        "kind": "test",
+                        "package": "mixed-storage",
+                        "command": "cargo test -p mixed-storage --test dgraph_store_it",
+                    },
+                    {"HODEI_REQUIRE_IT": "1"},
+                    "FAIL",
+                ),
+                (
+                    "mixed package IT target without endpoint WITH strict_require_it declared",
+                    {
+                        "gate": "test:mixed-storage:it",
+                        "kind": "test",
+                        "package": "mixed-storage",
+                        "command": "cargo test -p mixed-storage --test dgraph_store_it",
+                        "requirements": {
+                            "scope": "target",
+                            "pure": False,
+                            "required_env": ["HODEI_GRAPH_IT_ENDPOINT"],
+                            "requires_dgraph": True,
+                            "requires_podman": True,
+                            "strict_require_it": True,
+                            "pure_targets": [],
+                            "integration_targets": ["dgraph_store_it"],
+                            "gated_targets": ["dgraph_store_it"],
+                        },
+                    },
+                    {},
+                    "FAIL",
+                ),
+                (
+                    "mixed package IT target WITH endpoint set",
+                    {
+                        "gate": "test:mixed-storage:it",
+                        "kind": "test",
+                        "package": "mixed-storage",
+                        "command": "cargo test -p mixed-storage --test dgraph_store_it",
+                    },
+                    {"HODEI_GRAPH_IT_ENDPOINT": "http://127.0.0.1:9080"},
+                    "OK",
+                ),
+            ]
+
+            func_src = self._extract_shell_function(SHELL_SCRIPT_PATH, "cargo_precondition_status")
+
+            for label, gate_def, env_overrides, expected_status in cases:
+                with self.subTest(case=label):
+                    # 1) Direct planner evaluation
+                    py_status, py_note = planner.evaluate_gate_precondition(
+                        gate_def,
+                        by_name=by_name,
+                        target_to_suite={},
+                        env=env_overrides,
+                    )
+                    self.assertEqual(py_status, expected_status, f"{label}: note={py_note}")
+                    if expected_status != "OK":
+                        self.assertIn("HODEI_GRAPH_IT_ENDPOINT", py_note)
+
+                    # 2) Real shell cargo_precondition_status evaluation
+                    plan_path = run_dir / "plan.json"
+                    plan_path.write_text(json.dumps({"gates": [gate_def]}), encoding="utf-8")
+                    shell_env = {
+                        k: v
+                        for k, v in os.environ.items()
+                        if k not in ("HODEI_GRAPH_IT_ENDPOINT", "HODEI_REQUIRE_IT")
+                    }
+                    shell_env.update(env_overrides)
+                    driver = (
+                        "set -euo pipefail\n"
+                        f"GIT_ROOT={str(root)!r}\n"
+                        f"RUN_DIR={str(run_dir)!r}\n"
+                        f"PLANNER={str(SCRIPT_PATH)!r}\n"
+                        "cd \"${GIT_ROOT}\"\n"
+                        + func_src
+                        + f"cargo_precondition_status {gate_def['gate']!r} {gate_def['command']!r}\n"
+                        + "printf '%s\\t%s\\n' \"${PRECOND_STATUS}\" \"${PRECOND_NOTE}\"\n"
+                    )
+                    proc = subprocess.run(
+                        ["bash", "-c", driver],
+                        capture_output=True,
+                        text=True,
+                        cwd=root,
+                        env=shell_env,
+                        check=True,
+                    )
+                    sh_status = proc.stdout.rstrip("\n").split("\t", 1)[0]
+                    self.assertEqual(sh_status, expected_status, f"shell {label}: {proc.stdout}{proc.stderr}")
+
+    def test_preflight_that_cannot_be_evaluated_never_accredits_a_gate(self):
+        # A precondition that could not be evaluated is not an OK: the gate
+        # stays NOT_RUN, nothing is compiled and nothing is credited.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gate = {
+                "gate": "test:mixed-storage:it",
+                "kind": "test",
+                "package": "mixed-storage",
+                "command": "cargo test -p mixed-storage --test dgraph_store_it",
+                "reason": "dgraph IT target",
+                "mandatory": True,
+                "compile_group": "default-profile",
+                "isolation": "exclusive",
+                "parallelizable": False,
+                "shared_resources": ["dgraph", "podman", "ports"],
+                "test_threads": 1,
+                "requirements": {
+                    "scope": "target",
+                    "pure": False,
+                    "required_env": ["HODEI_GRAPH_IT_ENDPOINT"],
+                    "requires_dgraph": True,
+                    "requires_podman": True,
+                    "strict_require_it": False,
+                    "pure_targets": [],
+                    "integration_targets": ["dgraph_store_it"],
+                    "gated_targets": ["dgraph_store_it"],
+                },
+            }
+            plan = {
+                "affected_crates": [{"name": "mixed-storage"}],
+                "gates": [gate],
+                "compile_plan": [
+                    {
+                        "group": "default-profile",
+                        "features": "default",
+                        "profile": "test",
+                        "command": "cargo test --no-run --message-format=json -p mixed-storage --test dgraph_store_it",
+                        "gates": ["test:mixed-storage:it"],
+                    }
+                ],
+                "lanes": {"parallel_isolated": [], "serial_exclusive": ["test:mixed-storage:it"]},
+            }
+            tracing_cargo = (
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "trace = os.environ.get('TRACE_DIR')\n"
+                "if trace:\n"
+                "    kind = 'compile_no_run' if '--no-run' in args else 'run'\n"
+                "    with open(os.path.join(trace, 'events.jsonl'), 'a', encoding='utf-8') as h:\n"
+                "        h.write(json.dumps({'kind': kind, 'args': args}) + '\\n')\n"
+                "print('test result: ok. 1 passed; 0 failed')\n"
+                "sys.exit(0)\n"
+            )
+            bin_dir, trace_dir = _make_executor_repo(root, plan, tracing_cargo)
+            # The planner cannot answer: its preflight subcommands fail.
+            planner_path = root / "scripts" / "test-affected.py"
+            stub_source = planner_path.read_text(encoding="utf-8")
+            marker = "else:\n    sys.argv = ['real-planner.py']"
+            self.assertIn(marker, stub_source)
+            planner_path.write_text(
+                stub_source.replace(
+                    marker,
+                    "elif cmd in ('preflight', 'preflight-plan'):\n    sys.exit(3)\n" + marker,
+                ),
+                encoding="utf-8",
+            )
+            env = _affected_sh_env(root, bin_dir, trace_dir)
+            env.pop("HODEI_GRAPH_IT_ENDPOINT", None)
+            env.pop("HODEI_REQUIRE_IT", None)
+
+            proc = subprocess.run(
+                _affected_sh_cmd(root), capture_output=True, text=True, cwd=root, env=env
+            )
+            report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            by_gate = {g["gate"]: g for g in report["gates"]}
+            self.assertEqual(by_gate["test:mixed-storage:it"]["status"], "NOT_RUN")
+            self.assertEqual(report["result"], "NOT_RUN")
+            self.assertFalse(report["delivery_verdict"]["accredited"])
+            events_file = trace_dir / "events.jsonl"
+            events = (
+                [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
+                if events_file.exists()
+                else []
+            )
+            self.assertEqual(
+                [e for e in events if e["kind"] in ("compile_no_run", "run")],
+                [],
+                f"nothing may compile or run without a preflight verdict: {events}",
+            )
+
+    def test_preflight_blocks_it_gate_before_compile_and_preserves_pure_receipt_reuse(self):
+        # Sub-case A & B: IT gate requiring Dgraph without endpoint is decided BEFORE compile.
+        it_gate = {
+            "gate": "test:mixed-storage:it",
+            "kind": "test",
+            "package": "mixed-storage",
+            "command": "cargo test -p mixed-storage --test dgraph_store_it",
+            "reason": "dgraph IT target",
+            "mandatory": True,
+            "compile_group": "default-profile",
+            "isolation": "exclusive",
+            "parallelizable": False,
+            "shared_resources": ["dgraph", "podman", "ports"],
+            "test_threads": 1,
+            "requirements": {
+                "scope": "target",
+                "pure": False,
+                "required_env": ["HODEI_GRAPH_IT_ENDPOINT"],
+                "requires_dgraph": True,
+                "requires_podman": True,
+                "strict_require_it": False,
+                "pure_targets": [],
+                "integration_targets": ["dgraph_store_it"],
+                "gated_targets": ["dgraph_store_it"],
+            },
+        }
+        it_only_plan = {
+            "affected_crates": [{"name": "mixed-storage"}],
+            "gates": [it_gate],
+            "compile_plan": [
+                {
+                    "group": "default-profile",
+                    "features": "default",
+                    "profile": "test",
+                    "command": "cargo test --no-run --message-format=json -p mixed-storage --test dgraph_store_it",
+                    "gates": ["test:mixed-storage:it"],
+                }
+            ],
+            "lanes": {"parallel_isolated": [], "serial_exclusive": ["test:mixed-storage:it"]},
+        }
+        tracing_cargo = (
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "trace = os.environ.get('TRACE_DIR')\n"
+            "if trace:\n"
+            "    kind = 'compile_no_run' if '--no-run' in args else 'run'\n"
+            "    with open(os.path.join(trace, 'events.jsonl'), 'a', encoding='utf-8') as h:\n"
+            "        h.write(json.dumps({'kind': kind, 'args': args}) + '\\n')\n"
+            "if '--no-run' in args:\n"
+            "    stub = os.environ.get('STUB_BIN', '')\n"
+            "    if stub:\n"
+            "        print(json.dumps({\n"
+            "            'reason': 'compiler-artifact',\n"
+            "            'package_id': 'path+file:///fixture/kernel#0.1.0',\n"
+            "            'target': {'name': 'kernel'},\n"
+            "            'profile': {'test': True},\n"
+            "            'executable': stub,\n"
+            "            'fresh': False,\n"
+            "        }))\n"
+            "    sys.exit(0)\n"
+            "print('running 1 test')\n"
+            "print('test pure_unit ... ok')\n"
+            "print('test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out')\n"
+            "sys.exit(0)\n"
+        )
+
+        for label, extra_env, expected_gate_status, expected_report_result in (
+            ("without HODEI_REQUIRE_IT -> NOT_RUN before compile", {}, "NOT_RUN", "NOT_RUN"),
+            ("with HODEI_REQUIRE_IT=1 -> FAIL before compile", {"HODEI_REQUIRE_IT": "1"}, "FAIL", "FAIL"),
+        ):
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    bin_dir, trace_dir = _make_executor_repo(root, it_only_plan, tracing_cargo)
+                    env = _affected_sh_env(root, bin_dir, trace_dir)
+                    env.pop("HODEI_GRAPH_IT_ENDPOINT", None)
+                    env.pop("HODEI_REQUIRE_IT", None)
+                    env.update(extra_env)
+                    proc = subprocess.run(
+                        _affected_sh_cmd(root), capture_output=True, text=True, cwd=root, env=env
+                    )
+                    report = json.loads(_only_report(root).read_text(encoding="utf-8"))
+                    events_file = trace_dir / "events.jsonl"
+                    events = (
+                        [json.loads(line) for line in events_file.read_text(encoding="utf-8").splitlines() if line]
+                        if events_file.exists()
+                        else []
+                    )
+                    compile_events = [e for e in events if e["kind"] == "compile_no_run"]
+                    self.assertEqual(compile_events, [], f"IT target must not compile when blocked by preflight: {events}")
+                    self.assertEqual(report["compile_plan"][0]["status"], "NOT_RUN")
+                    self.assertEqual(report["gates"][0]["status"], expected_gate_status)
+                    self.assertEqual(report["result"], expected_report_result)
+                    self.assertFalse(report["delivery_verdict"]["accredited"])
+                    self.assertEqual(proc.returncode, 1)
+
+        # Sub-case C: Mixed run with pure kernel --lib + optional IT gate in same compile group,
+        # poisoned root tests/ present, plus second run proving receipt reuse is preserved.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pure_gate = {
+                "gate": "test:kernel:lib",
+                "kind": "test",
+                "package": "kernel",
+                "command": "cargo test -p kernel --lib",
+                "reason": "kernel unit tests",
+                "mandatory": True,
+                "compile_group": "default-profile",
+                "isolation": "isolated",
+                "parallelizable": True,
+                "shared_resources": [],
+                "test_threads": None,
+                "requirements": {
+                    "scope": "lib",
+                    "pure": True,
+                    "required_env": [],
+                    "requires_dgraph": False,
+                    "requires_podman": False,
+                    "strict_require_it": False,
+                    "pure_targets": ["lib"],
+                    "integration_targets": [],
+                    "gated_targets": [],
+                },
+            }
+            optional_it_gate = dict(it_gate, mandatory=False)
+            mixed_plan = {
+                "affected_crates": [{"name": "kernel"}, {"name": "mixed-storage"}],
+                "gates": [pure_gate, optional_it_gate],
+                "compile_plan": [
+                    {
+                        "group": "default-profile",
+                        "features": "default",
+                        "profile": "test",
+                        "command": "cargo test --no-run --message-format=json -p kernel --lib -p mixed-storage --test dgraph_store_it",
+                        "gates": ["test:kernel:lib", "test:mixed-storage:it"],
+                    }
+                ],
+                "lanes": {
+                    "parallel_isolated": ["test:kernel:lib"],
+                    "serial_exclusive": ["test:mixed-storage:it"],
+                },
+            }
+            poisoned_root_test = {
+                "tests/root_dgraph_it.rs": (
+                    "fn poisoned() { let _ = (std::env::var(\"HODEI_GRAPH_IT_ENDPOINT\"), "
+                    "std::env::var(\"HODEI_REQUIRE_IT\")); }\n"
+                ),
+            }
+            bin_dir, trace_dir = _make_executor_repo(
+                root, mixed_plan, tracing_cargo, extra_files=poisoned_root_test
+            )
+            stub_bin = root / "bin" / "kernel_stub"
+            stub_bin.write_text("#!/usr/bin/env bash\necho 'pure_unit: test'\n", encoding="utf-8")
+            stub_bin.chmod(0o755)
+
+            env = _affected_sh_env(root, bin_dir, trace_dir)
+            env.pop("HODEI_GRAPH_IT_ENDPOINT", None)
+            env.pop("HODEI_REQUIRE_IT", None)
+            env["STUB_BIN"] = str(stub_bin)
+
+            # First run: compiles ONLY kernel --lib, executes pure gate, skips optional IT gate.
+            proc1 = subprocess.run(_affected_sh_cmd(root), capture_output=True, text=True, cwd=root, env=env)
+            self.assertEqual(proc1.returncode, 0, proc1.stdout + proc1.stderr)
+            report1 = json.loads(_only_report(root).read_text(encoding="utf-8"))
+            by_gate1 = {g["gate"]: g for g in report1["gates"]}
+            self.assertEqual(by_gate1["test:kernel:lib"]["status"], "PASS")
+            self.assertEqual(by_gate1["test:kernel:lib"]["accreditation"], "executed")
+            self.assertEqual(by_gate1["test:mixed-storage:it"]["status"], "NOT_RUN")
+            self.assertTrue(by_gate1["test:mixed-storage:it"].get("skip_legitimate"))
+            self.assertEqual(report1["result"], "PASS")
+            self.assertTrue(report1["delivery_verdict"]["accredited"])
+
+            events1 = [
+                json.loads(line)
+                for line in (trace_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                if line
+            ]
+            compile1 = [e for e in events1 if e["kind"] == "compile_no_run"]
+            self.assertEqual(len(compile1), 1)
+            self.assertIn("kernel", compile1[0]["args"])
+            self.assertNotIn("dgraph_store_it", compile1[0]["args"])
+            self.assertEqual(len([e for e in events1 if e["kind"] == "run"]), 1)
+
+            # Second run with identical inputs: pure gate reuses its receipt without re-running.
+            (trace_dir / "events.jsonl").unlink()
+            proc2 = subprocess.run(_affected_sh_cmd(root), capture_output=True, text=True, cwd=root, env=env)
+            self.assertEqual(proc2.returncode, 0, proc2.stdout + proc2.stderr)
+            reports_all = sorted((root / "target" / "test-affected").glob("run.*/report.json"))
+            report2 = json.loads(reports_all[-1].read_text(encoding="utf-8"))
+            by_gate2 = {g["gate"]: g for g in report2["gates"]}
+            self.assertEqual(by_gate2["test:kernel:lib"]["status"], "PASS")
+            self.assertEqual(by_gate2["test:kernel:lib"]["accreditation"], "receipt")
+            self.assertEqual(report2["result"], "PASS")
+            self.assertTrue(report2["delivery_verdict"]["accredited"])
+            events2 = [
+                json.loads(line)
+                for line in (trace_dir / "events.jsonl").read_text(encoding="utf-8").splitlines()
+                if line
+            ]
+            self.assertEqual([e for e in events2 if e["kind"] == "run"], [])
+
+    def test_planner_declares_explicit_requirements_and_splits_mixed_packages(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            meta = self._write_mixed_workspace_files(root)
+
+            # Default mode separates a mixed package into its pure and shared
+            # targets: the pure half runs without the external resources.
+            args_default = _make_args(root)
+            with mock.patch.object(planner, "load_metadata", return_value=meta):
+                plan_default = planner.build_plan(args_default, ["crates/mixed-storage/src/lib.rs"])
+            by_gate_default = {g["gate"]: g for g in plan_default["gates"]}
+            self.assertIn("test:mixed-storage:pure", by_gate_default)
+            self.assertIn("test:mixed-storage:it", by_gate_default)
+            pure_req = by_gate_default["test:mixed-storage:pure"]["requirements"]
+            self.assertEqual(pure_req["pure_targets"], ["lib", "pure_contract"])
+            self.assertEqual(pure_req["required_env"], [])
+            self.assertTrue(pure_req["pure"])
+            it_req = by_gate_default["test:mixed-storage:it"]["requirements"]
+            self.assertEqual(it_req["gated_targets"], ["dgraph_store_it"])
+            self.assertEqual(it_req["required_env"], ["HODEI_GRAPH_IT_ENDPOINT"])
+            self.assertFalse(it_req["pure"])
+            self.assertIn("test:mixed-storage:pure", plan_default["lanes"]["parallel_isolated"])
+            self.assertIn("test:mixed-storage:it", plan_default["lanes"]["serial_exclusive"])
+
+            # Opting out keeps the package in one gate and declares what the
+            # whole gate would need.
+            args_joined = _make_args(root)
+            args_joined.no_split_targets = True
+            with mock.patch.object(planner, "load_metadata", return_value=meta):
+                plan_joined = planner.build_plan(args_joined, ["crates/mixed-storage/src/lib.rs"])
+            by_gate_joined = {g["gate"]: g for g in plan_joined["gates"]}
+            self.assertIn("test:mixed-storage", by_gate_joined)
+            mixed_req = by_gate_joined["test:mixed-storage"]["requirements"]
+            self.assertEqual(mixed_req["pure_targets"], ["lib", "pure_contract"])
+            self.assertEqual(mixed_req["gated_targets"], ["dgraph_store_it"])
+            self.assertEqual(mixed_req["required_env"], ["HODEI_GRAPH_IT_ENDPOINT"])
+            self.assertIn("pure_command", mixed_req)
+            self.assertIn("--lib", mixed_req["pure_command"])
 
 
 def _rmtree(path: Path) -> None:

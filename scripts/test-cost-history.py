@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timezone
 import html
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -25,6 +26,35 @@ try:
     import fcntl
 except ImportError:  # pragma: no cover - non-POSIX fallback
     fcntl = None  # type: ignore[assignment]
+
+
+def _load_shared_verdict_helper():
+    """Load the unified delivery verdict helper from the sibling planner module."""
+    here = Path(__file__).resolve().parent
+    for name in ("real-planner.py", "test-affected.py"):
+        candidate = here / name
+        if not candidate.is_file():
+            continue
+        try:
+            source = candidate.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        if "def evaluate_delivery_verdict" not in source:
+            continue
+        spec = importlib.util.spec_from_file_location("_hodei_shared_verdict", candidate)
+        if spec is None or spec.loader is None:
+            continue
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        helper = getattr(module, "evaluate_delivery_verdict", None)
+        if callable(helper):
+            return helper
+    raise RuntimeError(
+        "unable to load shared evaluate_delivery_verdict helper from sibling test-affected.py"
+    )
+
+
+evaluate_delivery_verdict = _load_shared_verdict_helper()
 
 SCHEMA = "hodei.test-cost-history/v1"
 UNKNOWN = "UNKNOWN"
@@ -233,6 +263,8 @@ def _make_phase(
     max_rss_kib: Any = UNKNOWN,
     counted_in_total: bool = True,
     duration_measured: bool = True,
+    mandatory: bool = True,
+    skip_legitimate: bool = False,
 ) -> dict[str, Any]:
     duration = max(0, int(duration_ms))
     cpu_user = _resource_or_unknown(cpu_user_ms, int)
@@ -241,18 +273,22 @@ def _make_phase(
     if cpu_pct_value == UNKNOWN and UNKNOWN not in (cpu_user, cpu_sys) and duration > 0:
         # CPU time over wall time of the same step: above 100 means parallel cores.
         cpu_pct_value = round((cpu_user + cpu_sys) * 100.0 / duration, 1)
-    return {
+    phase_dict: dict[str, Any] = {
         "name": _normalize_phase(name),
         "stage": redact_text(stage),
         "duration_ms": duration,
         "duration_measured": bool(duration_measured),
         "counted_in_total": bool(counted_in_total),
+        "mandatory": bool(mandatory),
         "status": _normalize_status(status),
         "cpu_user_ms": cpu_user,
         "cpu_sys_ms": cpu_sys,
         "cpu_pct": cpu_pct_value,
         "max_rss_kib": _resource_or_unknown(max_rss_kib, int),
     }
+    if skip_legitimate:
+        phase_dict["skip_legitimate"] = True
+    return phase_dict
 
 
 def compute_percentile(values: list[int | float], percentile: float) -> float | None:
@@ -446,6 +482,7 @@ def build_run_from_test_affected(
     total_failed = 0
     total_ignored = 0
     gate_counts = {"PASSED": 0, "FAILED": 0, "NOT_RUN": 0}
+    gate_guarantees: list[dict[str, Any]] = []
 
     # Grouped compile-once phases (HSP-348): recorded once per compile_plan
     # group so compile/link cost is never double-counted across dependent gates.
@@ -510,6 +547,14 @@ def build_run_from_test_affected(
                 status = "NOT_RUN"
 
         gate_counts[status] += 1
+        gate_mandatory = bool(gate.get("mandatory", True))
+        gate_guarantees.append(
+            {
+                "name": gate_name,
+                "status": status,
+                "mandatory": gate_mandatory,
+            }
+        )
 
         measured = gate.get("phases")
         if isinstance(measured, list) and measured:
@@ -528,6 +573,8 @@ def build_run_from_test_affected(
                         cpu_user_ms=item.get("cpu_user_ms", UNKNOWN),
                         cpu_sys_ms=item.get("cpu_sys_ms", UNKNOWN),
                         max_rss_kib=item.get("max_rss_kib", UNKNOWN),
+                        mandatory=gate_mandatory,
+                        skip_legitimate=(not gate_mandatory and item_status == "NOT_RUN"),
                     )
                 )
             if status == "FAILED" and gate.get("compile_group") in failed_compile_groups:
@@ -548,6 +595,8 @@ def build_run_from_test_affected(
                     cpu_sys_ms=gate.get("cpu_sys_ms", UNKNOWN),
                     cpu_pct=gate.get("cpu_pct", UNKNOWN),
                     max_rss_kib=gate.get("max_rss_kib", UNKNOWN),
+                    mandatory=gate_mandatory,
+                    skip_legitimate=(not gate_mandatory and status == "NOT_RUN"),
                 )
             )
 
@@ -579,6 +628,13 @@ def build_run_from_test_affected(
     run_id = f"{ts.replace(':', '').replace('-', '')}-{sha[:7]}"
     resources = initial_resources or collect_initial_resources(limits=str(data.get("limits") or UNKNOWN))
 
+    verdict = evaluate_delivery_verdict(
+        gate_guarantees,
+        extra_failed=bool(failed_compile_groups),
+        mode=str(data.get("mode") or "run"),
+        strict_delivery=True,
+    )
+
     payload: dict[str, Any] = {
         "schema": SCHEMA,
         "run_id": run_id,
@@ -591,6 +647,7 @@ def build_run_from_test_affected(
             "base_commit": str(base.get("commit") or ""),
         },
         "selected_suite": selected_suite,
+        "delivery_verdict": verdict,
         "phases": phases,
         "phase_summary": summarize_run_phases(phases),
         "total_duration_ms": comparable_total_ms(phases),
@@ -803,8 +860,10 @@ def measure_command(
     skip_status_file: Path | None = None,
     cwd: Path | None = None,
     stream_output: bool = True,
+    mandatory: bool = True,
+    strict_delivery: bool = False,
 ) -> tuple[int, dict[str, Any]]:
-    """Run a command, measure wall time + CPU/RSS via wait4, and classify skips as NOT_RUN."""
+    """Run a command, measure wall time + CPU/RSS via wait4, and apply the unified verdict."""
     start = time.monotonic()
     proc = subprocess.Popen(
         command,
@@ -854,6 +913,19 @@ def measure_command(
     else:
         status = "PASSED"
 
+    verdict = evaluate_delivery_verdict(
+        [{"name": stage, "status": status, "mandatory": mandatory}],
+        strict_delivery=strict_delivery,
+    )
+    skip_legitimate = (not mandatory) and (status == "NOT_RUN")
+
+    effective_exit = exit_code
+    if status == "NOT_RUN":
+        if not mandatory and exit_code in (0, 77):
+            effective_exit = 0
+        elif strict_delivery and verdict["exit_code"] != 0:
+            effective_exit = exit_code if exit_code != 0 else verdict["exit_code"]
+
     phase_entry = _make_phase(
         name=_normalize_phase(phase),
         stage=stage,
@@ -863,10 +935,13 @@ def measure_command(
         cpu_sys_ms=cpu_sys_ms,
         max_rss_kib=max_rss_kib,
         duration_measured=True,
+        mandatory=mandatory,
+        skip_legitimate=skip_legitimate,
     )
     record: dict[str, Any] = {
         **phase_entry,
         "exit_code": exit_code,
+        "delivery_verdict": verdict,
         "counts": {
             "PASSED": passed,
             "FAILED": failed,
@@ -874,7 +949,7 @@ def measure_command(
         },
         "failure_summary": "; ".join(failure_lines) if status == "FAILED" and failure_lines else "",
     }
-    return exit_code, sanitize_value(record)
+    return effective_exit, sanitize_value(record)
 
 
 def build_run_from_pipeline_args(
@@ -907,17 +982,21 @@ def build_run_from_pipeline_args(
 
     if recorded_phases:
         for item in recorded_phases:
+            item_status = _normalize_status(str(item.get("status") or "NOT_RUN"))
+            item_mandatory = bool(item.get("mandatory", True))
             phase_obj = _make_phase(
                 name=str(item.get("name") or item.get("phase") or "execution"),
                 stage=str(item.get("stage") or args.stage),
                 duration_ms=int(item.get("duration_ms") or 0),
-                status=str(item.get("status") or "NOT_RUN"),
+                status=item_status,
                 cpu_user_ms=item.get("cpu_user_ms", UNKNOWN),
                 cpu_sys_ms=item.get("cpu_sys_ms", UNKNOWN),
                 cpu_pct=item.get("cpu_pct", UNKNOWN),
                 max_rss_kib=item.get("max_rss_kib", UNKNOWN),
                 counted_in_total=bool(item.get("counted_in_total", True)),
                 duration_measured=bool(item.get("duration_measured", True)),
+                mandatory=item_mandatory,
+                skip_legitimate=(not item_mandatory and item_status == "NOT_RUN"),
             )
             phases.append(phase_obj)
             item_counts = item.get("counts")
@@ -965,6 +1044,7 @@ def build_run_from_pipeline_args(
             cpu_pct=args.cpu_pct,
             max_rss_kib=args.max_rss_kib,
             duration_measured=measured,
+            mandatory=True,
         )
         phases = [phase]
 
@@ -982,6 +1062,19 @@ def build_run_from_pipeline_args(
         failed = args.failed if args.failed is not None else (1 if status == "FAILED" else 0)
         not_run = args.not_run if args.not_run is not None else (1 if status == "NOT_RUN" else 0)
 
+    verdict = evaluate_delivery_verdict(
+        [
+            {
+                "name": p["stage"],
+                "status": p["status"],
+                "mandatory": bool(p.get("mandatory", True)),
+            }
+            for p in phases
+        ],
+        mode="run",
+        strict_delivery=True,
+    )
+
     run_id = f"{ts.replace(':', '').replace('-', '')}-{sha[:7]}"
     payload: dict[str, Any] = {
         "schema": SCHEMA,
@@ -995,6 +1088,7 @@ def build_run_from_pipeline_args(
             "base_commit": "",
         },
         "selected_suite": args.suite or f"pipeline:{args.stage}",
+        "delivery_verdict": verdict,
         "phases": phases,
         "phase_summary": summarize_run_phases(phases),
         "total_duration_ms": comparable_total_ms(phases),
@@ -1542,6 +1636,23 @@ def _write_run(run: dict[str, Any], out_dir: Path, root: Path, render: bool) -> 
     return 0
 
 
+def _print_verdict_diagnostics(verdict: dict[str, Any]) -> None:
+    result = verdict.get("result", "NOT_RUN")
+    accredited = bool(verdict.get("accredited", False))
+    print(f"delivery_verdict: result={result} accredited={str(accredited).lower()}")
+    if verdict.get("failed"):
+        print(
+            "delivery_verdict: failed guarantees: " + ", ".join(verdict["failed"]),
+            file=sys.stderr,
+        )
+    if verdict.get("mandatory_not_run"):
+        print(
+            "delivery_verdict: mandatory NOT_RUN guarantees refuse accreditation: "
+            + ", ".join(verdict["mandatory_not_run"]),
+            file=sys.stderr,
+        )
+
+
 def cmd_record(args: argparse.Namespace) -> int:
     try:
         root = reports_root(args.out_dir)
@@ -1549,6 +1660,8 @@ def cmd_record(args: argparse.Namespace) -> int:
         stamp_path = confine(args.started_at_file, root, "--started-at-file") if args.started_at_file else None
         phases_file_arg = getattr(args, "phases_file", "")
         phases_path = confine(phases_file_arg, root, "--phases-file") if phases_file_arg else (root / PHASES_LOG_NAME)
+        verdict_out_arg = getattr(args, "verdict_out", "")
+        verdict_out_path = confine(verdict_out_arg, root, "--verdict-out") if verdict_out_arg else None
         if args.source_type == "test-affected":
             input_path = confine(args.input, root, "--input")
             logs_dir = confine(args.logs_dir, root, "--logs-dir") if args.logs_dir else None
@@ -1567,11 +1680,55 @@ def cmd_record(args: argparse.Namespace) -> int:
     except ConfinementError as error:
         print(f"refused: {error}", file=sys.stderr)
         return 2
-    return _write_run(run, out_dir, root, args.render)
+
+    rc = _write_run(run, out_dir, root, args.render)
+    if rc != 0:
+        return rc
+
+    verdict = run.get("delivery_verdict")
+    if isinstance(verdict, dict):
+        if verdict_out_path is not None:
+            verdict_out_path.parent.mkdir(parents=True, exist_ok=True)
+            verdict_out_path.write_text(
+                json.dumps(sanitize_value(verdict), indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            print(f"verdict: {verdict_out_path}")
+        enforce = bool(getattr(args, "enforce_verdict", False)) or (
+            os.environ.get("HODEI_STRICT_DELIVERY", "").strip() == "1"
+        )
+        if enforce:
+            _print_verdict_diagnostics(verdict)
+            return int(verdict.get("exit_code", 0 if verdict.get("accredited") else 1))
+    return 0
+
+
+def cmd_enforce_verdict(args: argparse.Namespace) -> int:
+    """Enforce a previously computed unified delivery verdict JSON file."""
+    try:
+        root = reports_root(args.out_dir)
+        input_path = confine(args.input, root, "--input")
+    except ConfinementError as error:
+        print(f"refused: {error}", file=sys.stderr)
+        return 2
+    if not input_path.is_file():
+        print(f"verdict file not found: {redact_text(str(input_path))}", file=sys.stderr)
+        return 1
+    try:
+        raw = json.loads(input_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        print(f"invalid verdict JSON: {error}", file=sys.stderr)
+        return 1
+    verdict = raw.get("delivery_verdict") if isinstance(raw, dict) and "delivery_verdict" in raw else raw
+    if not isinstance(verdict, dict) or "result" not in verdict:
+        print("missing delivery_verdict object", file=sys.stderr)
+        return 1
+    _print_verdict_diagnostics(verdict)
+    return int(verdict.get("exit_code", 0 if verdict.get("accredited") else 1))
 
 
 def cmd_measure(args: argparse.Namespace) -> int:
-    """Execute one pipeline command, record phase wall/CPU/RSS metrics, and preserve exit code."""
+    """Execute one pipeline command, record phase wall/CPU/RSS metrics, and apply verdict rules."""
     try:
         root = reports_root(args.out_dir)
         phases_path = (
@@ -1595,15 +1752,29 @@ def cmd_measure(args: argparse.Namespace) -> int:
         command = cmd
 
     skip_file = Path(args.skip_status_file) if args.skip_status_file else None
+    mandatory = not bool(getattr(args, "optional", False))
+    strict_delivery = (
+        bool(getattr(args, "strict_verdict", False))
+        or os.environ.get("HODEI_STRICT_DELIVERY", "").strip() == "1"
+        or os.environ.get("HODEI_REQUIRE_IT", "").strip() == "1"
+    )
     exit_code, record = measure_command(
         command=command,
         stage=args.stage,
         phase=args.phase,
         skip_status_file=skip_file,
         stream_output=True,
+        mandatory=mandatory,
+        strict_delivery=strict_delivery,
     )
     _append_recorded_phase(phases_path, record)
-    if args.allow_not_run_exit and exit_code == 77:
+    if strict_delivery and record.get("status") == "NOT_RUN" and mandatory:
+        print(
+            f"NOT_RUN: mandatory guarantee '{args.stage}' did not execute and refuses delivery accreditation",
+            file=sys.stderr,
+        )
+        return exit_code if exit_code != 0 else 1
+    if args.allow_not_run_exit and exit_code == 77 and not strict_delivery:
         return 0
     return exit_code
 
@@ -1730,6 +1901,8 @@ def main() -> int:
     rec.add_argument("--out-dir", default="target/reports", help="reports output directory")
     rec.add_argument("--recorded-at", default=None, help="override ISO-8601 UTC timestamp")
     rec.add_argument("--render", action="store_true", help="also render index.html")
+    rec.add_argument("--verdict-out", default="", help="optional path inside target/reports for delivery verdict JSON")
+    rec.add_argument("--enforce-verdict", action="store_true", help="exit non-zero when delivery verdict refuses accreditation")
     rec.add_argument("--stage", default="pipeline")
     rec.add_argument("--phase", default="execution", choices=(*VALID_PHASES, "build"))
     rec.add_argument("--status", default="PASSED", help="PASSED, FAILED, NOT_RUN or auto (stage reached)")
@@ -1775,10 +1948,17 @@ def main() -> int:
     meas.add_argument("--stage", required=True)
     meas.add_argument("--phase", required=True, choices=(*VALID_PHASES, "build"))
     meas.add_argument("--skip-status-file", default="")
+    meas.add_argument("--optional", action="store_true", help="mark this guarantee optional so NOT_RUN does not block delivery")
+    meas.add_argument("--strict-verdict", action="store_true", help="exit non-zero when a mandatory guarantee resolves to NOT_RUN")
     meas.add_argument("--allow-not-run-exit", action="store_true", help="exit 0 when child exits 77 (still recorded as NOT_RUN)")
     meas.add_argument("--shell", default="", help="shell command string executed via bash -c")
     meas.add_argument("cmd", nargs=argparse.REMAINDER)
     meas.set_defaults(handler=cmd_measure)
+
+    enf = subparsers.add_parser("enforce-verdict", help="exit non-zero when a recorded delivery verdict refuses accreditation")
+    enf.add_argument("--out-dir", default="target/reports")
+    enf.add_argument("--input", required=True, help="path inside target/reports to verdict or run JSON")
+    enf.set_defaults(handler=cmd_enforce_verdict)
 
     summ = subparsers.add_parser("summary", help="print per-phase p50/p95 and CPU/RSS JSON summary")
     summ.add_argument("--out-dir", default="target/reports")
