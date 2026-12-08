@@ -48,18 +48,22 @@ spec:
         {{- include "hodei.selectorLabels" . | nindent 8 }}
         hodei.io/profile: {{ $profile }}
         hodei.io/storage-provider: {{ $binding.provider }}
-      {{- if and .Values.garage.enabled .Values.garage.bootstrap.enabled }}
-      annotations:
-        # The declared Garage topology tuple (members / replication factor /
-        # zone / capacity / bucket). It annotates the pod template so a
-        # Garage scale-up or re-declaration rolls the API and the
-        # garage-bootstrap init container reconciles the new member into the
-        # layout on the next rollout.
-        hodei.io/garage-layout-declared: "{{ .Values.garage.replicas }}/{{ .Values.garage.replicationFactor }}/{{ .Values.garage.zone }}/{{ include "hodei.bytes" .Values.garage.capacity }}/{{ .Values.s3.bucket }}"
-      {{- end }}
+      {{- $podAnnotations := dict }}
       {{- with .Values.podAnnotations }}
+      {{- $podAnnotations = merge $podAnnotations . }}
+      {{- end }}
+      {{- if and .Values.garage.enabled .Values.garage.bootstrap.enabled }}
+      {{- /* The declared Garage topology tuple (members / replication factor /
+      zone / capacity / bucket). It annotates the pod template so a Garage
+      scale-up or re-declaration rolls the API and the garage-bootstrap init
+      container reconciles the new member into the layout on the next rollout.
+      Chart-managed precedence ensures user podAnnotations cannot silently mask
+      this rollout signal. */}}
+      {{- $_ := set $podAnnotations "hodei.io/garage-layout-declared" (printf "%v/%v/%v/%s/%v" .Values.garage.replicas .Values.garage.replicationFactor .Values.garage.zone (include "hodei.bytes" .Values.garage.capacity) .Values.s3.bucket) }}
+      {{- end }}
+      {{- if $podAnnotations }}
       annotations:
-        {{- toYaml . | nindent 8 }}
+        {{- toYaml $podAnnotations | nindent 8 }}
       {{- end }}
     spec:
       serviceAccountName: {{ include "hodei.serviceAccountName" . }}

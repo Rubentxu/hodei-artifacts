@@ -80,6 +80,26 @@ init='select(.kind=="Deployment") | .spec.template.spec.initContainers[] | selec
 check "bootstrap: the reconciler reads the S3 key from a Secret, never inline" "$([ "$(q "$rg" "$init | .env[] | select(.name==\"SECRET_ACCESS_KEY\") | .valueFrom.secretKeyRef.name")" = hodei-s3 ] && echo ok || echo no)"
 check "bootstrap: the init container mounts the reconciler script read-only" "$([ "$(q "$rg" "$init | .volumeMounts[] | select(.name==\"garage-bootstrap-scripts\") | .readOnly")" = true ] && echo ok || echo no)"
 check "bootstrap: the declared Garage topology annotates the API pod template" "$([ -n "$(q "$rg" 'select(.kind=="Deployment") | .spec.template.metadata.annotations."hodei.io/garage-layout-declared"')" ] && echo ok || echo no)"
+# --- Merged pod annotations: single YAML key with chart-managed precedence ---
+rg_annot=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080 \
+  --set storageBinding.provider=garage --set storageBinding.profile=balanced \
+  --set storageBinding.capacity.declared=50G --set storageBinding.credentialMode=secretRef \
+  --set storageBinding.redundancy.storeReplicas=2 \
+  --set garage.enabled=true --set garage.existingSecret=hodei-s3 --set s3.existingSecret=hodei-s3 \
+  --set s3.tls=false --set garage.replicas=2 --set garage.replicationFactor=2 \
+  --set 'podAnnotations.example\.com/team=sec' \
+  --set 'podAnnotations.hodei\.io/garage-layout-declared=user-override')
+annot_key_count=$(python3 -c '
+import sys, re
+docs = sys.stdin.read().split("\n---")
+dep = next(d for d in docs if re.search(r"(?m)^kind:\s*Deployment\b", d))
+m = re.search(r"(?ms)^  template:\n    metadata:\n(.*?)(?=^    spec:)", dep)
+meta = m.group(1) if m else ""
+print(len(re.findall(r"(?m)^      annotations:\s*$", meta)))
+' <<<"$rg_annot")
+check "deployment: podAnnotations and Garage topology emit exactly one annotations key" "$([ "$annot_key_count" = 1 ] && echo ok || echo no)"
+check "deployment: custom podAnnotations coexist with chart-managed Garage topology" "$([ "$(q "$rg_annot" 'select(.kind=="Deployment") | .spec.template.metadata.annotations."example.com/team"')" = sec ] && [ "$(q "$rg_annot" 'select(.kind=="Deployment") | .spec.template.metadata.annotations."hodei.io/garage-layout-declared"')" != user-override ] && [ -n "$(q "$rg_annot" 'select(.kind=="Deployment") | .spec.template.metadata.annotations."hodei.io/garage-layout-declared"')" ] && echo ok || echo no)"
+check "deployment: annotations omitted cleanly when neither podAnnotations nor Garage bootstrap is active" "$([ "$(q "$base" 'select(.kind=="Deployment") | .spec.template.metadata.annotations')" = null ] && echo ok || echo no)"
 check "graph+dgraph: Zero/Alpha StatefulSets with PVC templates" "$([ "$(q "$ext" 'select(.kind=="StatefulSet" and (.metadata.name|test("dgraph"))) | .spec.volumeClaimTemplates[0].metadata.name' | sort | tr "\n" ,)" = alpha-data,zero-data, ] && echo ok || echo no)"
 # --- The ACL guardian only accepts logins from the declared pod ranges ---
 check "dgraph: the alpha declares the pod ranges the ACL guardian accepts logins from" "$(grep -q -- '--security "whitelist=10.244.0.0/16"' <<<"$(q "$ext" 'select(.kind=="StatefulSet" and .metadata.name=="t-hodei-artifacts-dgraph-alpha") | .spec.template.spec.containers[0].args[0]')" && echo ok || echo no)"
@@ -215,7 +235,9 @@ check "signing: a ring of two keys keeps the order (index 0 signs)" "$([ "$(q "$
 # Without it the archive embeds the mtime of every file, so two checkouts differ.
 work=$(mktemp -d)
 double_pid=""
+proxy_pid=""
 cleanup() {
+  [ -z "$proxy_pid" ] || kill "$proxy_pid" 2>/dev/null || true
   [ -z "$double_pid" ] || kill "$double_pid" 2>/dev/null || true
   rm -rf "$work"
 }
@@ -235,6 +257,18 @@ check "helm package: identical sha256 across copies with different mtimes (SOURC
 # --- bootstrap.sh against a local double of the Garage admin API v2 (HSP-269) ---
 script="$work/bootstrap.sh"
 q "$rg" "$job" > "$script"
+python3 -I -c '
+import pathlib, sys
+script, body, output = map(pathlib.Path, sys.argv[1:])
+function = script.read_text().split("health_status() {", 1)[1].split("\n}", 1)[0]
+output.write_text("health_status() {" + function.replace("/tmp/body", str(body)) + "\n}\nhealth_status\n")
+' "$script" "$work/body" "$work/health-check.sh"
+printf '{\r\n\t"status"\t:\t"healthy"\r\n}\r\n' > "$work/body"
+check "health parser: valid JSON whitespace remains accepted" "$([ "$(sh "$work/health-check.sh")" = healthy ] && echo ok || echo no)"
+for whitespace in '\013' '\014'; do
+  printf '{\n%b"status": "healthy"\n}\n' "$whitespace" > "$work/body"
+  check "health parser: invalid whitespace $whitespace is rejected" "$(if sh "$work/health-check.sh" >/dev/null; then echo no; else echo ok; fi)"
+done
 double="$root/scripts/garage-admin-double.py"
 run_bootstrap() { # label, double args... -> sets rc and leaves the request log in $work/log
   local label=$1; shift
@@ -268,6 +302,13 @@ rc2=$(boot)
 check "bootstrap: first pass exits 0 and creates layout, bucket and key" "$([ "$rc1" = 0 ] && [ "$mut1" = 4 ] && echo ok || echo no)"
 check "bootstrap: 404 on bucket creates it, 404 on key imports it" "$([ "$(grep -c -E 'GET /v2/GetBucketInfo' "$work/log1")" = 1 ] && grep -q 'POST /v2/CreateBucket' "$work/log1" && grep -q 'GET /v2/GetKeyInfo' "$work/log1" && grep -q 'POST /v2/ImportKey' "$work/log1" && echo ok || echo no)"
 check "bootstrap: second pass exits 0 without UpdateClusterLayout, CreateBucket or ImportKey" "$([ "$rc2" = 0 ] && [ "$(count -E 'UpdateClusterLayout|ApplyClusterLayout|CreateBucket|ImportKey')" = 0 ] && grep -q 'layout already applied' "$work/out" && echo ok || echo no)"
+stop_double
+
+# A complete degraded health response allows synchronization to continue while
+# bucket and key provisioning still has to succeed.
+run_bootstrap "degraded health" --roles 1
+rc=$(boot_env CONVERGE_WAIT_SECS=2)
+check "bootstrap: complete degraded health remains a soft timeout and provisioning completes" "$([ "$rc" = 0 ] && grep -q "warning: stage 'layout convergence' timed out" "$work/out" && grep -q 'bootstrap complete' "$work/out" && grep -q 'GET /v2/GetClusterHealth' "$work/log" && grep -q 'POST /v2/AllowBucketKey' "$work/log" && echo ok || echo no)"
 stop_double
 
 # The fresh double answers 404 to GetBucketInfo and GetKeyInfo: the first pass must react to both.
@@ -330,5 +371,133 @@ run_bootstrap "malformed key id"
 rc=$(boot_env ACCESS_KEY_ID=GKSMOKE0123456789abcdef01 SECRET_ACCESS_KEY=s3cret)
 check "bootstrap: a malformed Secret key id fails naming the reason" "$([ "$rc" != 0 ] && grep -q 'Invalid key format' "$work/out" && echo ok || echo no)"
 stop_double
+
+# --- Hung-HTTP wall-clock deadline test ---
+# A TCP server that accepts connections and never replies must be cut short by
+# curl --max-time and the stage wall-clock deadline, failing non-zero and naming
+# the timed-out stage rather than hanging indefinitely.
+rm -f "$work/hang_port"
+python3 -c '
+import socket, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("127.0.0.1", 0))
+s.listen(5)
+with open(sys.argv[1], "w") as f:
+    f.write(str(s.getsockname()[1]))
+conns = []
+try:
+    while True:
+        c, _ = s.accept()
+        conns.append(c)
+except KeyboardInterrupt:
+    pass
+finally:
+    for c in conns:
+        c.close()
+    s.close()
+' "$work/hang_port" &
+double_pid=$!
+for _ in $(seq 100); do [ -s "$work/hang_port" ] && break; sleep 0.1; done
+sed -e "s#^\( *API_BASE=\).*#\1\"http://127.0.0.1:$(cat "$work/hang_port")\"#" \
+    -e "s#/tmp/#$work/#g" "$script" > "$work/run-hang.sh"
+t0=$(date +%s)
+rc=0
+timeout 10 env GARAGE_ADMIN_TOKEN=tok BUCKET=hodei KEY_NAME=hodei LAYOUT_ZONE=dc1 LAYOUT_CAPACITY_BYTES=1000 \
+  EXPECTED_MEMBERS=1 REPLICATION_FACTOR=1 API_WAIT_SECS=3 MEMBER_WAIT_SECS=3 CONVERGE_WAIT_SECS=2 \
+  CURL_CONNECT_TIMEOUT_SECS=2 CURL_MAX_TIME_SECS=2 \
+  ACCESS_KEY_ID=GK0123456789abcdef01234567 SECRET_ACCESS_KEY=s3cret \
+  sh "$work/run-hang.sh" >"$work/out" 2>&1 || rc=$?
+elapsed=$(( $(date +%s) - t0 ))
+stop_double
+check "bootstrap: hung HTTP hits wall-clock deadline promptly and names the stage" "$([ "$rc" != 0 ] && [ "$rc" != 124 ] && [ "$elapsed" -le 7 ] && grep -q "admin API readiness" "$work/out" && echo ok || echo no)"
+
+# The proxy injects incomplete or syntactically invalid responses while the
+# real double handles the rest of the requests.
+for scenario in 'GetClusterStatus:2:member registration' 'UpdateClusterLayout:1:layout convergence' 'ApplyClusterLayout:1:layout convergence' 'GetClusterHealth:1:layout convergence' 'GetClusterHealth:2:layout convergence' 'GetClusterHealth:1:layout convergence:healthy' 'GetClusterHealth:1:layout convergence:degraded' 'GetBucketInfo:1:bucket/key bootstrap' 'CreateBucket:1:bucket/key bootstrap' 'GetKeyInfo:1:bucket/key bootstrap' 'ImportKey:1:bucket/key bootstrap' 'AllowBucketKey:1:bucket/key bootstrap'; do
+  IFS=: read -r endpoint occurrence stage malformed <<<"$scenario"
+  if [ "$endpoint" = GetClusterHealth ] && [ "$occurrence" = 2 ]; then
+    run_bootstrap "partial response after degraded health" --roles 1
+  else
+    run_bootstrap "partial response $endpoint"
+  fi
+  rm -f "$work/proxy-port" "$work/proxy-log"
+  python3 -c '
+import http.client, http.server, sys, time
+portfile, logfile, upstream, target, occurrence, malformed = sys.argv[1:]
+seen = 0
+class Proxy(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args): pass
+    def handle_request(self):
+        global seen
+        endpoint = self.path.split("?")[0].rsplit("/", 1)[-1]
+        body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        with open(logfile, "a") as f: f.write(endpoint + "\n")
+        if endpoint == target:
+            seen += 1
+            if seen >= int(occurrence):
+                self.send_response(200)
+                if malformed:
+                    data = ("{\n  \"status\": \"" + malformed + "\",\n}").encode()
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                self.send_header("Content-Length", "1000")
+                self.end_headers()
+                self.wfile.write(b"{\"status\": \"healthy\"}")
+                self.wfile.flush()
+                time.sleep(10)
+                return
+        if (target, endpoint) in (("ApplyClusterLayout", "UpdateClusterLayout"), ("CreateBucket", "GetBucketInfo")):
+            time.sleep(1.2)
+        conn = http.client.HTTPConnection("127.0.0.1", int(upstream), timeout=5)
+        conn.request(self.command, self.path, body, {"Authorization": "Bearer tok", "Content-Type": "application/json"})
+        response = conn.getresponse()
+        data = response.read()
+        self.send_response(response.status)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+        conn.close()
+    do_GET = handle_request
+    do_POST = handle_request
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Proxy)
+server.daemon_threads = True
+with open(portfile, "w") as f: f.write(str(server.server_port))
+server.serve_forever()
+' "$work/proxy-port" "$work/proxy-log" "$(cat "$work/port")" "$endpoint" "$occurrence" "$malformed" &
+  proxy_pid=$!
+  for _ in $(seq 100); do [ -s "$work/proxy-port" ] && break; sleep 0.1; done
+  [ -s "$work/proxy-port" ] || { check "proxy started" no; kill "$proxy_pid" 2>/dev/null || true; proxy_pid=""; stop_double; continue; }
+  sed -e "s#^\( *API_BASE=\).*#\1\"http://127.0.0.1:$(cat "$work/proxy-port")\"#" \
+      -e "s#/tmp/#$work/#g" "$script" > "$work/run-proxy.sh"
+  t0=$(date +%s)
+  rc=0
+  curl_limit=1
+  case "$endpoint" in ApplyClusterLayout|CreateBucket) curl_limit=10 ;; esac
+  timeout 9 env GARAGE_ADMIN_TOKEN=tok BUCKET=hodei KEY_NAME=hodei LAYOUT_ZONE=dc1 LAYOUT_CAPACITY_BYTES=1000 \
+    EXPECTED_MEMBERS=1 REPLICATION_FACTOR=1 API_WAIT_SECS=3 MEMBER_WAIT_SECS=3 CONVERGE_WAIT_SECS=3 \
+    BOOTSTRAP_WAIT_SECS=3 CURL_CONNECT_TIMEOUT_SECS=2 CURL_MAX_TIME_SECS="$curl_limit" \
+    ACCESS_KEY_ID=GK0123456789abcdef01234567 SECRET_ACCESS_KEY=s3cret \
+    sh "$work/run-proxy.sh" >"$work/out" 2>&1 || rc=$?
+  elapsed=$(( $(date +%s) - t0 ))
+  kill "$proxy_pid" 2>/dev/null || true
+  wait "$proxy_pid" 2>/dev/null || true
+  proxy_pid=""
+  stop_double
+  case "$endpoint" in
+    GetClusterStatus) forbidden=UpdateClusterLayout ;;
+    UpdateClusterLayout) forbidden=ApplyClusterLayout ;;
+    ApplyClusterLayout) forbidden=GetClusterHealth ;;
+    GetClusterHealth) forbidden=GetBucketInfo ;;
+    GetBucketInfo|CreateBucket) forbidden=GetKeyInfo ;;
+    GetKeyInfo|ImportKey) forbidden=AllowBucketKey ;;
+    AllowBucketKey) forbidden=never-requested ;;
+  esac
+  response_type=incomplete
+  [ -z "$malformed" ] || response_type="malformed $malformed"
+  check "bootstrap: $response_type 200 at $endpoint request $occurrence fails within $stage deadline" "$([ "$rc" != 0 ] && [ "$rc" != 124 ] && [ "$elapsed" -le 4 ] && [ "$(grep -cx "$endpoint" "$work/proxy-log" || true)" -ge "$occurrence" ] && grep -q "stage '$stage'" "$work/out" && ! grep -qx "$forbidden" "$work/proxy-log" && ! grep -q 'bootstrap complete' "$work/out" && echo ok || echo no)"
+done
 
 exit "$fail"

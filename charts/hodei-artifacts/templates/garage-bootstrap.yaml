@@ -34,22 +34,89 @@ data:
     MEMBER_WAIT_SECS="${MEMBER_WAIT_SECS:-600}"
     API_WAIT_SECS="${API_WAIT_SECS:-120}"
     CONVERGE_WAIT_SECS="${CONVERGE_WAIT_SECS:-60}"
-    api() { # method path [json-body] -> body on stdout, status in $CODE_FILE
+    CURL_CONNECT_TIMEOUT_SECS="${CURL_CONNECT_TIMEOUT_SECS:-5}"
+    CURL_MAX_TIME_SECS="${CURL_MAX_TIME_SECS:-10}"
+    BOOTSTRAP_WAIT_SECS="${BOOTSTRAP_WAIT_SECS:-60}"
+    LAYOUT_WAIT_SECS="${LAYOUT_WAIT_SECS:-$CONVERGE_WAIT_SECS}"
+    for value in "$API_WAIT_SECS" "$MEMBER_WAIT_SECS" "$CONVERGE_WAIT_SECS" "$LAYOUT_WAIT_SECS" "$BOOTSTRAP_WAIT_SECS" "$CURL_CONNECT_TIMEOUT_SECS" "$CURL_MAX_TIME_SECS"; do
+      case "$value" in ''|*[!0-9]*) echo "timeout budgets must be integer seconds" >&2; exit 1 ;; esac
+    done
+    for value in "$API_WAIT_SECS" "$MEMBER_WAIT_SECS" "$BOOTSTRAP_WAIT_SECS" "$CURL_CONNECT_TIMEOUT_SECS" "$CURL_MAX_TIME_SECS"; do
+      [ "$value" -gt 0 ] || { echo "timeout budgets must be positive" >&2; exit 1; }
+    done
+    [ "$LAYOUT_WAIT_SECS" -gt 0 ] || LAYOUT_WAIT_SECS=60
+    STAGE_DEADLINE=""
+    STAGE_NAME=""
+    # Linux proc uptime is monotonic across wall-clock adjustments; without it
+    # the reconciler fails closed instead of silently using an adjustable clock.
+    now_secs() {
+      read -r uptime ignored < /proc/uptime || return 1
+      case "$uptime" in *[!0-9.]*|'') return 1 ;; esac
+      printf '%s\n' "${uptime%%.*}"
+    }
+    set_stage_deadline() {
+      current=$(now_secs) || { echo "monotonic clock unavailable" >&2; exit 1; }
+      STAGE_DEADLINE=$(( current + $1 ))
+      STAGE_NAME=$2
+    }
+    clear_stage_deadline() { STAGE_DEADLINE=""; STAGE_NAME=""; }
+    remaining_secs() { # -> remaining whole seconds before STAGE_DEADLINE (0 if expired)
+      if [ -z "$STAGE_DEADLINE" ]; then
+        printf '%s' "$CURL_MAX_TIME_SECS"
+        return
+      fi
+      current=$(now_secs) || { echo "monotonic clock unavailable" >&2; return 1; }
+      rem=$(( STAGE_DEADLINE - current ))
+      if [ "$rem" -lt 0 ]; then rem=0; fi
+      printf '%s' "$rem"
+    }
+    api() { # method path [json-body] -> body on stdout, status in /tmp/code
+      : > /tmp/body
+      printf '000' > /tmp/code
+      max_t="$CURL_MAX_TIME_SECS"
+      if [ -n "$STAGE_DEADLINE" ]; then
+        rem=$(remaining_secs) || return 1
+        if [ "$rem" -le 0 ]; then
+          echo "stage '$STAGE_NAME' timed out" >&2
+          return 124
+        fi
+        if [ "$rem" -lt "$max_t" ]; then
+          max_t="$rem"
+        fi
+      fi
+      conn_t="$CURL_CONNECT_TIMEOUT_SECS"
+      if [ "$max_t" -lt "$conn_t" ]; then
+        conn_t="$max_t"
+      fi
+      curl_rc=0
       if [ $# -ge 3 ]; then
-        curl -sS -o /tmp/body -w '%{http_code}' -X "$1" -H "$AUTH" -H 'Content-Type: application/json' -d "$3" "${API_BASE}$2" > /tmp/code
+        curl -sS --connect-timeout "$conn_t" --max-time "$max_t" -o /tmp/body -w '%{http_code}' -X "$1" -H "$AUTH" -H 'Content-Type: application/json' -d "$3" "${API_BASE}$2" > /tmp/code || curl_rc=$?
       else
-        curl -sS -o /tmp/body -w '%{http_code}' -X "$1" -H "$AUTH" "${API_BASE}$2" > /tmp/code
+        curl -sS --connect-timeout "$conn_t" --max-time "$max_t" -o /tmp/body -w '%{http_code}' -X "$1" -H "$AUTH" "${API_BASE}$2" > /tmp/code || curl_rc=$?
+      fi
+      if [ "$curl_rc" -ne 0 ]; then
+        printf '000' > /tmp/code
+        if [ -n "$STAGE_DEADLINE" ]; then
+          rem=$(remaining_secs) || return 1
+          [ "$rem" -gt 0 ] || echo "stage '$STAGE_NAME' timed out" >&2
+        fi
+        return "$curl_rc"
       fi
       cat /tmp/body
     }
     code() { cat /tmp/code; }
 
     echo "waiting for the Garage admin API"
-    i=0
+    set_stage_deadline "$API_WAIT_SECS" "admin API readiness"
     until api GET /v2/GetClusterStatus >/dev/null 2>&1 && [ "$(code)" = 200 ]; do
-      i=$((i + 2)); [ "$i" -le "$API_WAIT_SECS" ] || { echo "admin API not ready" >&2; exit 1; }
-      sleep 2
+      rem=$(remaining_secs)
+      if [ "$rem" -le 0 ]; then
+        echo "stage 'admin API readiness' timed out after ${API_WAIT_SECS}s: admin API not ready" >&2
+        exit 1
+      fi
+      if [ "$rem" -ge 2 ]; then sleep 2; else sleep "$rem"; fi
     done
+    clear_stage_deadline
 
     # The admin API emits PRETTY-PRINTED JSON (serde_json to_string_pretty):
     # "isUp": true, one field per line. The parser walks the nodes array
@@ -79,8 +146,9 @@ data:
         in_node && /"role"[[:space:]]*:/   { roleless = ($0 ~ /null/) }
       '
     }
-    i=0
+    set_stage_deadline "$MEMBER_WAIT_SECS" "member registration"
     recognized=""
+    up=0
     while :; do
       # A transport failure (the API still not listening) is a wait
       # iteration, never an abort: curl then reports code 000.
@@ -93,17 +161,18 @@ data:
       else
         up=0
       fi
-      i=$((i + 2))
-      [ "$i" -le "$MEMBER_WAIT_SECS" ] || {
+      rem=$(remaining_secs)
+      if [ "$rem" -le 0 ]; then
         if [ "$recognized" = no ]; then
-          echo "the status payload was not recognized as a cluster status after ${MEMBER_WAIT_SECS}s: refusing to declare a layout over an unreadable cluster" >&2
+          echo "stage 'member registration' timed out after ${MEMBER_WAIT_SECS}s: the status payload was not recognized as a cluster status: refusing to declare a layout over an unreadable cluster" >&2
         else
-          echo "only ${up:-0} of $EXPECTED_MEMBERS expected members connected after ${MEMBER_WAIT_SECS}s: refusing to declare a layout over a partial cluster" >&2
+          echo "stage 'member registration' timed out after ${MEMBER_WAIT_SECS}s: only ${up:-0} of $EXPECTED_MEMBERS expected members connected: refusing to declare a layout over a partial cluster" >&2
         fi
         exit 1
-      }
-      sleep 2
+      fi
+      if [ "$rem" -ge 2 ]; then sleep 2; else sleep "$rem"; fi
     done
+    clear_stage_deadline
 
     # 2. Layout: incremental and additive. Only connected members WITHOUT a
     # role are staged; roles already assigned are never rewritten (a
@@ -135,14 +204,15 @@ data:
         printf '%s' "$out"
       }
     }
+    set_stage_deadline "$LAYOUT_WAIT_SECS" "layout convergence"
     staged=$(staged_from_records "$records")
     if [ -n "$staged" ]; then
       version=$(printf '%s' "$status" | sed -n 's/.*"layoutVersion":[[:space:]]*\([0-9]*\).*/\1/p')
       attempt=0
       while :; do
-        api POST /v2/UpdateClusterLayout "{\"roles\":[${staged}]}" >/dev/null
+        api POST /v2/UpdateClusterLayout "{\"roles\":[${staged}]}" >/dev/null || true
         if [ "$(code)" = 200 ]; then
-          api POST /v2/ApplyClusterLayout "{\"version\":$((version + 1))}" >/dev/null
+          api POST /v2/ApplyClusterLayout "{\"version\":$((version + 1))}" >/dev/null || true
           if [ "$(code)" = 200 ]; then
             break
           fi
@@ -151,9 +221,9 @@ data:
         # re-read the status, re-stage only what is still missing, retry
         # a bounded number of times.
         attempt=$((attempt + 1))
-        [ "$attempt" -le 5 ] || { echo "UpdateClusterLayout/ApplyClusterLayout failed after $attempt attempts: $(cat /tmp/body)" >&2; exit 1; }
+        [ "$attempt" -le 5 ] || { echo "stage 'layout convergence': UpdateClusterLayout/ApplyClusterLayout failed after $attempt attempts: $(cat /tmp/body)" >&2; exit 1; }
         status=$(api GET /v2/GetClusterStatus) || true
-        [ "$(code)" = 200 ] || { echo "GetClusterStatus failed during retry: $(code)" >&2; exit 1; }
+        [ "$(code)" = 200 ] || { echo "stage 'layout convergence': GetClusterStatus failed during retry: $(code)" >&2; exit 1; }
         version=$(printf '%s' "$status" | sed -n 's/.*"layoutVersion":[[:space:]]*\([0-9]*\).*/\1/p')
         staged=$(staged_from_records "$(nodes_of "$status")")
         [ -n "$staged" ] || break
@@ -163,47 +233,100 @@ data:
       echo "layout already applied"
     fi
 
-    # 3. Convergence: wait until the cluster reports itself healthy (every
-    # storage member connected, quorum on every partition) before the API
-    # starts writing. Soft on purpose: the data sync continues in the
-    # background, and the S3 calls below fail visibly if the cluster is not
-    # usable yet.
-    if [ "$CONVERGE_WAIT_SECS" -gt 0 ]; then
-      i=0
-      while :; do
-        api GET /v2/GetClusterHealth >/dev/null
-        if [ "$(code)" = 200 ] && grep -q '"status":[[:space:]]*"healthy"' /tmp/body; then
-          echo "cluster healthy"
-          break
-        fi
-        i=$((i + 2))
-        [ "$i" -le "$CONVERGE_WAIT_SECS" ] || {
-          echo "warning: the cluster did not report healthy within ${CONVERGE_WAIT_SECS}s; the data sync continues in background" >&2
-          break
+    # Accept only the flat, pretty-printed health object shape. Reject unknown
+    # JSON shapes rather than infer health from a fragment of a broken body.
+    health_status() {
+      LC_ALL=C awk '
+        function bad() { invalid = 1; exit 1 }
+        {
+          line = $0
+          sub(/^[ \t\r]*/, "", line)
+          sub(/[ \t\r]*$/, "", line)
+          if (line == "") next
+          if (state == 0) {
+            if (line != "{") bad()
+            state = 1
+            next
+          }
+          if (state == 2) bad()
+          if (line == "}") {
+            if (fields == 0 || comma || statuses != 1) bad()
+            state = 2
+            next
+          }
+          if (fields && !comma) bad()
+          comma = (line ~ /,$/)
+          if (comma) sub(/,$/, "", line)
+          if (line !~ /^"[A-Za-z][A-Za-z0-9_]*"[ \t\r]*:[ \t\r]*/) bad()
+          key = line
+          sub(/^"/, "", key)
+          sub(/".*/, "", key)
+          sub(/^"[A-Za-z][A-Za-z0-9_]*"[ \t\r]*:[ \t\r]*/, "", line)
+          if (line !~ /^"[A-Za-z0-9_.\/ -]*"$/ && line !~ /^-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?$/ && line !~ /^(true|false|null)$/) bad()
+          if (key == "status") {
+            statuses++
+            if (line !~ /^"(healthy|degraded|unavailable)"$/) bad()
+            result = substr(line, 2, length(line) - 2)
+          }
+          fields++
         }
-        sleep 2
+        END {
+          if (invalid || state != 2 || statuses != 1) exit 1
+          print result
+        }
+      ' /tmp/body
+    }
+
+    # A complete, explicitly unhealthy response permits background sync after
+    # the budget; a failed or unreadable last response must not be trusted.
+    if [ "$CONVERGE_WAIT_SECS" -gt 0 ]; then
+      health_observed=no
+      while :; do
+        rem=$(remaining_secs)
+        if [ "$rem" -le 0 ]; then
+          if [ "$health_observed" = yes ]; then
+            echo "warning: stage 'layout convergence' timed out after ${LAYOUT_WAIT_SECS}s: cluster is not healthy; data sync continues in background" >&2
+            break
+          fi
+          echo "stage 'layout convergence' timed out after ${LAYOUT_WAIT_SECS}s: cluster health is unknown" >&2
+          exit 1
+        fi
+        health_observed=no
+        if api GET /v2/GetClusterHealth >/dev/null && [ "$(code)" = 200 ]; then
+          health=$(health_status) || health=""
+          case "$health" in
+            healthy) echo "cluster healthy"; break ;;
+            degraded|unavailable) health_observed=yes ;;
+          esac
+        fi
+        rem=$(remaining_secs)
+        if [ "$rem" -gt 0 ]; then
+          if [ "$rem" -ge 2 ]; then sleep 2; else sleep "$rem"; fi
+        fi
       done
     fi
+    clear_stage_deadline
 
     # 4. Bucket: create when the alias does not exist. A create that comes
     # back with a conflict is accepted only when the bucket answers
     # afterwards (a sibling reconciler created it in between); any other
     # failure names the reason the API gave.
-    info=$(api GET "/v2/GetBucketInfo?globalAlias=${BUCKET}")
+    set_stage_deadline "$BOOTSTRAP_WAIT_SECS" "bucket/key bootstrap"
+    info=$(api GET "/v2/GetBucketInfo?globalAlias=${BUCKET}") || true
     if [ "$(code)" = 404 ]; then
-      info=$(api POST /v2/CreateBucket "{\"globalAlias\":\"${BUCKET}\"}")
+      info=$(api POST /v2/CreateBucket "{\"globalAlias\":\"${BUCKET}\"}") || true
       if [ "$(code)" = 200 ]; then
         echo "bucket created"
       else
         err=$(cat /tmp/body)
-        info=$(api GET "/v2/GetBucketInfo?globalAlias=${BUCKET}")
-        [ "$(code)" = 200 ] || { echo "CreateBucket failed: $err" >&2; exit 1; }
+        info=$(api GET "/v2/GetBucketInfo?globalAlias=${BUCKET}") || true
+        [ "$(code)" = 200 ] || { echo "stage 'bucket/key bootstrap': CreateBucket failed: $err" >&2; exit 1; }
         echo "bucket already present"
       fi
     elif [ "$(code)" = 200 ]; then
       echo "bucket already present"
     else
-      echo "GetBucketInfo failed: $(code): $(cat /tmp/body)" >&2
+      echo "stage 'bucket/key bootstrap': GetBucketInfo failed: $(code): $(cat /tmp/body)" >&2
       exit 1
     fi
     bucket_id=$(echo "$info" | sed -n 's/.*"id":[[:space:]]*"\([0-9a-f]\{64\}\)".*/\1/p' | head -n 1)
@@ -214,28 +337,28 @@ data:
     # conflict is settled by the key answering the pre-check afterwards; a
     # key that still does not answer is a named failure (an invalid id in
     # the Secret, for one, reports its own reason).
-    api GET "/v2/GetKeyInfo?id=${ACCESS_KEY_ID}" >/dev/null
+    api GET "/v2/GetKeyInfo?id=${ACCESS_KEY_ID}" >/dev/null || true
     if [ "$(code)" = 404 ]; then
-      api POST /v2/ImportKey "{\"accessKeyId\":\"${ACCESS_KEY_ID}\",\"secretAccessKey\":\"${SECRET_ACCESS_KEY}\",\"name\":\"${KEY_NAME}\"}" >/dev/null
+      api POST /v2/ImportKey "{\"accessKeyId\":\"${ACCESS_KEY_ID}\",\"secretAccessKey\":\"${SECRET_ACCESS_KEY}\",\"name\":\"${KEY_NAME}\"}" >/dev/null || true
       if [ "$(code)" = 200 ]; then
         echo "key imported"
       else
         err=$(cat /tmp/body)
-        api GET "/v2/GetKeyInfo?id=${ACCESS_KEY_ID}" >/dev/null
-        [ "$(code)" = 200 ] || { echo "ImportKey failed: $err" >&2; exit 1; }
+        api GET "/v2/GetKeyInfo?id=${ACCESS_KEY_ID}" >/dev/null || true
+        [ "$(code)" = 200 ] || { echo "stage 'bucket/key bootstrap': ImportKey failed: $err" >&2; exit 1; }
         echo "key already present"
       fi
     elif [ "$(code)" = 200 ]; then
       echo "key already present"
     else
-      echo "GetKeyInfo failed: $(code): $(cat /tmp/body)" >&2
+      echo "stage 'bucket/key bootstrap': GetKeyInfo failed: $(code): $(cat /tmp/body)" >&2
       exit 1
     fi
 
     # 6. Grant the key read/write on the bucket. Always re-asserted: the
     # grant is an absolute permission set, so repeating it is a no-op on an
     # already converged cluster and repairs a partially granted one.
-    api POST /v2/AllowBucketKey "{\"bucketId\":\"${bucket_id}\",\"accessKeyId\":\"${ACCESS_KEY_ID}\",\"permissions\":{\"read\":true,\"write\":true,\"owner\":false}}" >/dev/null
-    [ "$(code)" = 200 ] || { echo "AllowBucketKey failed: $(code): $(cat /tmp/body)" >&2; exit 1; }
+    api POST /v2/AllowBucketKey "{\"bucketId\":\"${bucket_id}\",\"accessKeyId\":\"${ACCESS_KEY_ID}\",\"permissions\":{\"read\":true,\"write\":true,\"owner\":false}}" >/dev/null || true
+    [ "$(code)" = 200 ] || { echo "stage 'bucket/key bootstrap': AllowBucketKey failed: $(code): $(cat /tmp/body)" >&2; exit 1; }
     echo "bootstrap complete"
 {{- end }}
