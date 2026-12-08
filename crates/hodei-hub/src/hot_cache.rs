@@ -703,9 +703,17 @@ impl PullThroughSession {
         let _ = std::fs::remove_file(&self.temp_path);
     }
 
-    fn the_finish(&mut self) {
+    async fn the_finish(&mut self) {
         if self.finished {
             return;
+        }
+        if let Some(file) = self.temp_file.as_mut() {
+            use tokio::io::AsyncWriteExt;
+            if file.flush().await.is_err() {
+                self.finished = true;
+                self.the_abandon();
+                return;
+            }
         }
         self.finished = true;
         self.temp_file = None;
@@ -766,7 +774,7 @@ impl BlobReadSession for PullThroughSession {
                 Ok(Some(chunk))
             }
             Ok(None) => {
-                self.the_finish();
+                self.the_finish().await;
                 Ok(None)
             }
             Err(error) => {
