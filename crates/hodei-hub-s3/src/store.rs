@@ -39,10 +39,11 @@ const STAGING_PREFIX: &str = "staging";
 /// rules, when a serious decision must be made, are the bytes.
 const DIGEST_METADATA: &str = "hodei-sha256";
 
-/// How far it is worth re-reading a pre-existing object without a stamp to
-/// check whether it is the content: above this, reading it whole
-/// costs more than the copy being avoided, and it is repaired by writing.
-const MAX_VERIFY_ON_STAMP_MISS: u64 = 64 * 1024 * 1024;
+/// How far it is worth reading a pre-existing object WHOLE to check
+/// whether it is the content: above this, reading it whole costs more
+/// than the copy being avoided, and it is streamed instead -- or
+/// repaired by writing.
+const MAX_WHOLE_VERIFY: u64 = 64 * 1024 * 1024;
 
 /// The default small-object threshold (HSP-412): content of up to one
 /// mebibyte publishes with ONE conditional PUT to the CAS key, and no
@@ -251,6 +252,27 @@ pub struct WriteRouteCounters {
     /// what actually happened at the destination, counted where it was
     /// proven, so the honest outcome is read and never inferred.
     settlements: SettlementCounters,
+    /// The staging objects the publications dropped after their
+    /// terminal verdict, and the drops that failed: the cleanup is a
+    /// result of its own, counted apart from the publication it
+    /// followed.
+    staging_drops: AtomicU64,
+    staging_drop_failures: AtomicU64,
+}
+
+/// One instant of the staging cleanups: what the drops of the staging
+/// objects did. The cleanup of a publication is a result of its OWN,
+/// and it is counted apart from the publication it followed: a
+/// publication that completed stays completed, whatever became of its
+/// staging, and a staging that stayed is the reaper's business.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct StagingCleanupSnapshot {
+    /// The staging objects dropped after their publication reached a
+    /// terminal verdict.
+    pub dropped: u64,
+    /// The drops that failed: the staging stayed, and nobody was told
+    /// so through the publication's verdict.
+    pub failed: u64,
 }
 
 /// The counters of the publication settlements: one counter per typed
@@ -458,6 +480,17 @@ impl WriteRouteCounters {
             .fetch_add(1, Ordering::Relaxed);
     }
 
+    /// The staging object was dropped after a terminal publication.
+    fn the_staging_dropped(&self) {
+        self.staging_drops.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// The staging object could not be dropped: the cleanup failed on
+    /// its own, and the publication's verdict is untouched by it.
+    fn the_staging_drop_failed(&self) {
+        self.staging_drop_failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     /// The instant of the counters.
     pub fn the_snapshot(&self) -> WriteRouteSnapshot {
         let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
@@ -472,6 +505,17 @@ impl WriteRouteCounters {
             hashers_started: self.hash_ledger.the_started(),
             gate_lock_waits: of(&self.gate_waits),
             gate_lock_wait_nanos: of(&self.gate_wait_nanos),
+        }
+    }
+
+    /// The instant of the staging cleanups: the drops that happened and
+    /// the drops that failed, counted apart from the publications they
+    /// followed.
+    pub fn the_staging_cleanup_snapshot(&self) -> StagingCleanupSnapshot {
+        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        StagingCleanupSnapshot {
+            dropped: of(&self.staging_drops),
+            failed: of(&self.staging_drop_failures),
         }
     }
 
@@ -632,6 +676,13 @@ impl S3BlobStore {
         self.counters.the_settlements()
     }
 
+    /// The instant of the staging cleanups: the drops that happened and
+    /// the drops that failed, counted apart from the publications they
+    /// followed.
+    pub fn the_staging_cleanup_snapshot(&self) -> StagingCleanupSnapshot {
+        self.counters.the_staging_cleanup_snapshot()
+    }
+
     /// Whether THIS store may send the operation and believe its
     /// verdict: the matrix's accreditation, bound to the version the
     /// deployment declares it runs. The declaration is anchored; an
@@ -754,31 +805,22 @@ impl S3BlobStore {
     ///
     /// The order of the evidence is fixed and single, for every route:
     /// the head's own facts first -- a length that disagrees with the
-    /// content's declared length voids every shortcut --; then the
-    /// metadata stamp, **only** where the declaration accredits it and
-    /// every other fact in the head agrees: the stamp is the shortcut
-    /// of whoever verified before writing, never a proof of the SHA-256
-    /// by itself, and it never vetoes bytes that are within reach to
-    /// read. Where the publication holds the content and the occupant
-    /// sits under the `MAX_VERIFY_ON_STAMP_MISS` ceiling, the bytes
-    /// answer by a whole compare; everywhere else -- no stamp, no bytes
-    /// in hand, or an occupant above the ceiling -- they answer by one
-    /// streamed pass whose buffers never hold the object whole. A
-    /// pre-existing object verified good and without a stamp is renewed
-    /// with a stamp where the declaration accredits it: the next
-    /// publication deduplicates by HEAD, not by reading.
+    /// content's declared length settles the occupant without reading
+    /// it --; then the BYTES, and only the bytes: whole when the
+    /// publication holds the content and the occupant sits under the
+    /// `MAX_WHOLE_VERIFY` ceiling, streamed when it does not. The
+    /// metadata stamp the server left is **not** evidence of the
+    /// content: it is what the server wrote about the object, not the
+    /// hash of the object, and a backend that keeps it across a silent
+    /// content change keeps a lie. So a stamp never settles a
+    /// collision and never settles an unanswered write: only the bytes
+    /// do, and the verdict says so.
     ///
-    /// The trust precondition of the stamp must be spelled out in
-    /// full: **the stamp is valid because it is stamped by whoever
-    /// verified before writing**, and only the stores of this crate
-    /// guarantee that. A bucket shared with hands that write metadata
-    /// at will (another service, an `aws s3 cp` with `--metadata`, an
-    /// operator with access) can plant a lying stamp and this decision
-    /// would accept it. The supported topology is the exclusive bucket
-    /// of this service (the one Hodei deploys); if one day a
-    /// multi-tenant backend enters the contract, the stamp becomes a
-    /// suspect optimization and this requires reading always (the
-    /// deployer decides that, not a refactor).
+    /// The stamp is still worth writing: a pre-existing object verified
+    /// good by its bytes and carrying no stamp is renewed with one
+    /// where the declaration accredits it, so the next publication can
+    /// read the head and know what to expect. What the stamp may never
+    /// do is stand in for the reading.
     async fn the_occupant_verdict(
         &self,
         digest: &ContentDigest,
@@ -787,43 +829,21 @@ impl S3BlobStore {
         bytes_in_hand: Option<&[u8]>,
     ) -> Result<TheOccupant, BlobError> {
         let served = head.content_length.map(|length| length.max(0) as u64);
-        let length_agrees = match (the_length, served) {
-            (Some(expected), Some(served)) => expected == served,
-            _ => true,
-        };
+        // The head's length against the content's own length: an
+        // occupant of another length is not this content, whatever its
+        // bytes say, and it is settled without spending a read.
+        if let (Some(expected), Some(served)) = (the_length, served)
+            && expected != served
+        {
+            return Ok(TheOccupant::IsOther { found: None });
+        }
         let affordable = |served: Option<u64>| {
             served
-                .map(|length| length <= MAX_VERIFY_ON_STAMP_MISS)
+                .map(|length| length <= MAX_WHOLE_VERIFY)
                 .unwrap_or(false)
         };
-        if length_agrees && self.accredits(S3Operation::DigestStamp) {
-            match the_stamp_of(&head) {
-                // The stamp names this digest and the head's facts
-                // agree: the accredited shortcut stands -- unless the
-                // bytes are in hand and cheap to answer, in which case
-                // the bytes answer and the stamp never vouches for what
-                // it cannot see.
-                Some(stamped) if stamped == *digest => {
-                    if let Some(bytes) = bytes_in_hand.filter(|_| affordable(served)) {
-                        return self.the_bytes_verdict(digest, bytes).await;
-                    }
-                    return Ok(TheOccupant::IsTheContent {
-                        proof: TheContentProof::Stamp,
-                    });
-                }
-                // It carries the stamp of ANOTHER digest under this
-                // one's key: the key and the content disagree by the
-                // occupant's own word.
-                Some(stamped) => {
-                    return Ok(TheOccupant::IsOther {
-                        found: Some(stamped),
-                    });
-                }
-                None => {}
-            }
-        }
-        // No shortcut stands: the bytes answer. Whole when the ceiling
-        // makes it cheap, streamed when it does not.
+        // The bytes answer. Whole when the ceiling makes it cheap,
+        // streamed when it does not.
         if let Some(bytes) = bytes_in_hand.filter(|_| affordable(served)) {
             return self.the_bytes_verdict(digest, bytes).await;
         }
@@ -1533,15 +1553,10 @@ enum TheWrite {
 }
 
 /// The evidence a settlement accepted, named so a stamp is never
-/// mistaken for the hash it shortcuts: the stamp is the declaration's
-/// accredited shortcut; the bytes -- in hand or streamed -- are the
-/// answer everywhere else.
+/// mistaken for the hash it stands next to: the bytes -- in hand or
+/// streamed -- are the answer, and only they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TheContentProof {
-    /// The metadata stamp this service's own writes leave, where the
-    /// declaration accredits it and every other fact in the head
-    /// agrees. A shortcut, not a hash.
-    Stamp,
     /// The occupant's bytes, streamed and hashed in one pass.
     StreamedHash,
     /// The bytes the publication itself held, compared whole.
@@ -2262,8 +2277,19 @@ impl BlobStore for S3BlobStore {
         }
     }
 
+    /// Checks the content against its digest **by its bytes**, in one
+    /// streamed pass: the GET's own body is consumed chunk by chunk,
+    /// the SHA-256 is computed inside that pass and the length is
+    /// settled against the content-length the response declared. The
+    /// object is never brought whole into the process: what the caller
+    /// gets is the verdict, not the content.
+    ///
+    /// The verdict is the store's own vocabulary: a content that is not
+    /// there is `NotFound`, a body whose length lied is a
+    /// `LengthMismatch`, and a body whose bytes do not hash to the
+    /// declared digest is a `Corrupted` with both digests named.
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
-        self.get_with(digest, ReadPolicy::Verify).await.map(|_| ())
+        self.verify_the_content_by_stream(digest).await
     }
 
     fn opens_read_sessions(&self) -> bool {
@@ -2709,6 +2735,71 @@ impl S3BlobStore {
             }
             Err(error) => Err(Self::unavailable("read the content", error)),
         }
+    }
+
+    /// The digest of the content at its own key, proven over ONE
+    /// streamed GET: the transport's own buffers, never the object
+    /// whole. The body is consumed chunk by chunk, the SHA-256 is
+    /// computed inside that pass and the length is settled against the
+    /// content-length the response declared -- a body that ends short
+    /// or runs long is a length lie, and the content's verdict is not
+    /// taken from it.
+    ///
+    /// This is the verification the store offers: it settles the
+    /// content by its BYTES, never by what the server wrote about it.
+    /// The verification starts a hasher, and the start is counted like
+    /// every other one.
+    async fn verify_the_content_by_stream(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+        let key = self.the_key_of(digest);
+        // The GET is counted at the attempt, whatever its verdict.
+        self.read_counters.the_get();
+        let got = match self
+            .client
+            .get_object()
+            .bucket(&self.config.bucket)
+            .key(&key)
+            .send()
+            .await
+        {
+            Ok(got) => got,
+            Err(error) if is_not_found(&error) => return Err(BlobError::NotFound),
+            Err(error) => return Err(Self::unavailable("read the content", error)),
+        };
+        let declared = got.content_length.map(|length| length.max(0) as u64);
+        self.counters.hash_ledger.one_more_hasher();
+        let mut hasher = Sha256::new();
+        let mut streamed = 0u64;
+        let mut body = got.body;
+        loop {
+            match body.try_next().await {
+                Ok(Some(chunk)) => {
+                    hasher.update(&chunk);
+                    streamed += chunk.len() as u64;
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(Self::unavailable("stream the content", error));
+                }
+            }
+        }
+        if let Some(declared) = declared
+            && streamed != declared
+        {
+            self.read_counters.the_integrity_failure();
+            return Err(BlobError::LengthMismatch {
+                expected: declared,
+                found: streamed,
+            });
+        }
+        let found = ContentDigest::sha256(hex_of(&hasher.finalize()));
+        if found != *digest {
+            self.read_counters.the_integrity_failure();
+            return Err(BlobError::Corrupted {
+                expected: digest.clone(),
+                found,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -3505,19 +3596,41 @@ impl S3BlobWriteSession {
             }
         };
         drop(barrier);
-        // PHASE THREE, OFF THE BARRIER: the staging dies. The settle
+        // PHASE THREE, OFF THE BARRIER: the staging dies -- but only
+        // when the publication has a TERMINAL verdict. A publication
+        // whose fate is not settled -- the answer lost, the settlement
+        // unable to look, the repair that did not land -- keeps its
+        // staging: it is the material the reconciliation needs, and
+        // the reaper closes it when nobody reconciles it. The settle
         // already copied from it if a repair had to, and the staging
         // key is the collector's blind spot either way.
-        let staging_cleanup = self
-            .client
-            .delete_object()
-            .bucket(&self.config.bucket)
-            .key(&self.upload_key)
-            .send()
-            .await
-            .map_err(|error| S3BlobStore::unavailable("drop the staging object", error));
-        copied?;
-        staging_cleanup.map(|_| ())
+        match copied {
+            Ok(()) => {
+                // The cleanup is a result of its OWN: the publication's
+                // verdict does not change because the staging was not
+                // dropped, and a failure to drop it is counted, not
+                // turned into the publication's failure.
+                match self
+                    .client
+                    .delete_object()
+                    .bucket(&self.config.bucket)
+                    .key(&self.upload_key)
+                    .send()
+                    .await
+                {
+                    Ok(_) => {
+                        self.counters.the_staging_dropped();
+                    }
+                    Err(_error) => {
+                        self.counters.the_staging_drop_failed();
+                    }
+                }
+                Ok(())
+            }
+            // The publication has no terminal verdict: its own error
+            // travels, and the staging stays for the reconciliation.
+            Err(error) => Err(error),
+        }
     }
 
     /// The SMALL route's publication (HSP-412 AC1): the whole content is
