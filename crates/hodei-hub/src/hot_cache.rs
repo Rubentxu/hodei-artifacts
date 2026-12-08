@@ -66,9 +66,9 @@
 //!   fits; a single object larger than the quota is never cached.
 //! - Entry bound (`max_entries`): the same eviction, counted by entry.
 //! - Every admission is staged under the cache's own `tmp/` directory
-//!   and published by rename: no partial entry is ever visible, a
-//!   cancelled pull-through leaves nothing behind, and a boot cleans
-//!   the temporaries of processes that died.
+//!   and published by rename: no partial entry is ever visible. Surviving
+//!   temporaries are counted on startup and prevent new admissions until
+//!   they are safely removed and the cache is reopened.
 //!
 //! # Failure behavior
 //!
@@ -79,7 +79,7 @@
 //! source can still answer, and never serves by itself what the source
 //! says is not there.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -91,19 +91,14 @@ use sha2::{Digest as DigestTrait, Sha256};
 use tokio::sync::OnceCell;
 
 use crate::blob::{
-    BlobError, BlobReadSession, BlobStore, BlobWriteSession, FileBlobReadSession, ReadPolicy,
-    ReadRequest, ReadSessionInfo, WriteHashLedger,
+    BlobError, BlobReadSession, BlobStore, BlobWriteSession, ReadPolicy, ReadRequest,
+    ReadSessionInfo, WriteHashLedger,
 };
 use crate::reclaim::{BlobReclaim, ConditionalBlob};
 
 /// The directory, inside the cache root, where admissions in progress
 /// live. It is the cache's own staging: nothing here is ever an entry.
 const TMP_DIR: &str = "tmp";
-
-/// The age past which a boot may remove a temporary of the cache. A
-/// write in progress belongs to a live process; the temporaries of a
-/// process that died are the ones this margin is for.
-const TEMP_MARGIN: Duration = Duration::from_secs(3600);
 
 /// The shape of the cache: where it lives and how much it may take.
 ///
@@ -165,6 +160,10 @@ struct CacheState {
     pending: HashMap<String, u64>,
     /// The bytes held by those reservations.
     pending_bytes: u64,
+    /// Existing temporaries without a reservation in this process.
+    orphaned_bytes: u64,
+    orphaned_entries: usize,
+    staging_blocked: bool,
 }
 
 /// The shared core of the cache: the index, the quota and the
@@ -178,6 +177,7 @@ struct CacheCore {
     state: Mutex<CacheState>,
     /// The misses in flight, by digest value: the singleflight.
     inflight: Mutex<HashMap<String, Arc<CacheFlightState>>>,
+    _root_lock: Option<std::fs::File>,
 }
 
 struct CacheFlightState {
@@ -210,59 +210,51 @@ impl Drop for CacheFlight {
 
 impl CacheCore {
     /// The index and the disk after the boot scan: what a previous
-    /// life of the cache left on disk becomes entries again, the quota
-    /// is re-applied, and the abandoned temporaries are removed.
+    /// life of the cache left on disk becomes entries again, and surviving
+    /// temporaries count against the quota without assuming they are abandoned.
     fn the_scan_of_boot(&self) {
         let now = tokio::time::Instant::now();
         let root = &self.config.root;
-        let Ok(shards) = std::fs::read_dir(root) else {
-            return;
-        };
-        for shard in shards.flatten() {
-            if !is_a_shard_name(&shard.file_name().to_string_lossy()) {
-                continue;
-            }
-            let Ok(shards_two) = std::fs::read_dir(shard.path()) else {
-                continue;
-            };
-            for shard_two in shards_two.flatten() {
-                if !is_a_shard_name(&shard_two.file_name().to_string_lossy()) {
-                    continue;
-                }
-                let Ok(files) = std::fs::read_dir(shard_two.path()) else {
-                    continue;
-                };
-                for file in files.flatten() {
-                    let name = file.file_name().to_string_lossy().to_string();
-                    if !is_a_digest_name(&name) {
-                        continue;
-                    }
-                    let Ok(metadata) = file.metadata() else {
-                        continue;
+        let mut state = self.state.lock().expect("the cache index is not poisoned");
+        match std::fs::read_dir(the_tmp_dir(root)) {
+            Ok(temps) => {
+                for temp in temps {
+                    let Ok(temp) = temp else {
+                        state.staging_blocked = true;
+                        state.orphaned_bytes = u64::MAX;
+                        state.orphaned_entries = usize::MAX;
+                        break;
                     };
-                    {
-                        let mut state = self.state.lock().expect("the cache index is not poisoned");
-                        state.entries.insert(
-                            name.clone(),
-                            EntryMeta {
-                                size: metadata.len(),
-                                admitted: now,
-                                last_access: now,
-                                active_readers: 0,
-                                evicted: false,
-                            },
-                        );
-                        state.total_bytes += metadata.len();
-                    }
+                    let metadata = temp.metadata();
+                    state.staging_blocked = true;
+                    state.orphaned_bytes = state.orphaned_bytes.saturating_add(
+                        metadata
+                            .ok()
+                            .filter(|meta| meta.is_file())
+                            .map_or(u64::MAX, |meta| meta.len()),
+                    );
+                    state.orphaned_entries = state.orphaned_entries.saturating_add(1);
                 }
             }
+            Err(_) => {
+                state.staging_blocked = true;
+                state.orphaned_bytes = u64::MAX;
+                state.orphaned_entries = usize::MAX;
+            }
+        }
+        drop(state);
+        if self.the_scan_entries(now).is_err() {
+            let mut state = self.state.lock().expect("the cache index is not poisoned");
+            state.staging_blocked = true;
+            return;
         }
         // The reserve of a previous life may be over the quota this
         // life declares: the same eviction as always, oldest first.
         loop {
             let mut state = self.state.lock().expect("the cache index is not poisoned");
-            if state.total_bytes <= self.config.max_bytes
-                && state.entries.len() <= self.config.max_entries
+            if state.total_bytes.saturating_add(state.orphaned_bytes) <= self.config.max_bytes
+                && state.entries.len().saturating_add(state.orphaned_entries)
+                    <= self.config.max_entries
             {
                 break;
             }
@@ -274,30 +266,77 @@ impl CacheCore {
             else {
                 break;
             };
-            let meta = state.entries.remove(&victim_key);
-            if let Some(meta) = meta {
+            if let Err(error) = std::fs::remove_file(self.the_entry_path_of(&victim_key))
+                && error.kind() != std::io::ErrorKind::NotFound
+            {
+                state.staging_blocked = true;
+                break;
+            }
+            if let Some(meta) = state.entries.remove(&victim_key) {
                 state.total_bytes = state.total_bytes.saturating_sub(meta.size);
             }
-            let _ = std::fs::remove_file(self.the_entry_path_of(&victim_key));
         }
-        // The temporaries of a process that died: older than the margin
-        // is nobody's write in progress.
-        if let Ok(temps) = std::fs::read_dir(the_tmp_dir(root)) {
-            for temp in temps.flatten() {
-                let Ok(metadata) = temp.metadata() else {
-                    continue;
-                };
-                let Ok(modified) = metadata.modified() else {
-                    continue;
-                };
-                let age = std::time::SystemTime::now()
-                    .duration_since(modified)
-                    .unwrap_or(Duration::ZERO);
-                if age > TEMP_MARGIN {
-                    let _ = std::fs::remove_file(temp.path());
+    }
+
+    fn the_scan_entries(&self, now: tokio::time::Instant) -> std::io::Result<()> {
+        let root = &self.config.root;
+        let mut entries = HashMap::new();
+        let mut total_bytes = 0u64;
+        for shard in std::fs::read_dir(root)? {
+            let shard = shard?;
+            let name = shard.file_name();
+            if name == TMP_DIR || name == ".cache.lock" {
+                continue;
+            }
+            if !is_a_shard_name(&name.to_string_lossy()) {
+                return Err(std::io::Error::other("unexpected cache root entry"));
+            }
+            if !shard.file_type()?.is_dir() {
+                return Err(std::io::Error::other("invalid cache shard"));
+            }
+            for shard_two in std::fs::read_dir(shard.path())? {
+                let shard_two = shard_two?;
+                if !is_a_shard_name(&shard_two.file_name().to_string_lossy()) {
+                    return Err(std::io::Error::other("unexpected cache shard entry"));
+                }
+                if !shard_two.file_type()?.is_dir() {
+                    return Err(std::io::Error::other("invalid cache shard"));
+                }
+                for file in std::fs::read_dir(shard_two.path())? {
+                    let file = file?;
+                    let name = file.file_name().to_string_lossy().to_string();
+                    if !is_a_digest_name(&name)
+                        || file.path() != self.the_entry_path_of(&name)
+                        || !file.file_type()?.is_file()
+                    {
+                        return Err(std::io::Error::other("invalid cached entry"));
+                    }
+                    let size = file.metadata()?.len();
+                    total_bytes = total_bytes
+                        .checked_add(size)
+                        .ok_or_else(|| std::io::Error::other("cache size overflow"))?;
+                    if entries
+                        .insert(
+                            name,
+                            EntryMeta {
+                                size,
+                                admitted: now,
+                                last_access: now,
+                                active_readers: 0,
+                                evicted: false,
+                            },
+                        )
+                        .is_some()
+                    {
+                        return Err(std::io::Error::other("duplicate cached entry"));
+                    }
                 }
             }
         }
+        let mut state = self.state.lock().expect("the cache index is not poisoned");
+        state.entries = entries;
+        state.total_bytes = total_bytes;
+        Ok(())
     }
 
     /// Where the entry of a digest value lives, in the cache's own
@@ -328,7 +367,7 @@ impl CacheCore {
     fn the_cache_is_clean(&self) -> bool {
         std::fs::read_dir(the_tmp_dir(&self.config.root))
             .map(|mut entries| entries.next().is_none())
-            .unwrap_or(true)
+            .unwrap_or(false)
     }
 
     /// Whether the entry is present and inside its revalidation lease.
@@ -370,59 +409,58 @@ impl CacheCore {
 
     /// Releases an entry pin and its quota once the last reader closes.
     fn the_unpin(&self, value: &str) {
-        let removed = {
-            let mut state = self.state.lock().expect("the cache index is not poisoned");
-            let Some(meta) = state.entries.get_mut(value) else {
-                return;
-            };
-            meta.active_readers = meta.active_readers.saturating_sub(1);
-            if meta.active_readers == 0 && meta.evicted {
-                let size = meta.size;
-                state.entries.remove(value);
-                state.total_bytes = state.total_bytes.saturating_sub(size);
-                true
-            } else {
-                false
-            }
+        let mut state = self.state.lock().expect("the cache index is not poisoned");
+        let Some(meta) = state.entries.get_mut(value) else {
+            return;
         };
-        if removed {
-            let _ = std::fs::remove_file(self.the_entry_path_of(value));
+        meta.active_readers = meta.active_readers.saturating_sub(1);
+        if meta.active_readers == 0 && meta.evicted && self.the_remove_entry(value) {
+            let meta = state.entries.remove(value).expect("entry is indexed");
+            state.total_bytes = state.total_bytes.saturating_sub(meta.size);
         }
     }
 
     /// Removes an entry from the cache. Open readers keep its charge until
     /// their file handles close.
     fn the_evict(&self, value: &str) {
-        let unlink = {
-            let mut state = self.state.lock().expect("the cache index is not poisoned");
-            let Some(meta) = state.entries.get_mut(value) else {
-                return;
-            };
-            if meta.evicted {
-                false
-            } else if meta.active_readers > 0 {
-                meta.evicted = true;
-                true
-            } else {
-                let size = meta.size;
-                state.entries.remove(value);
-                state.total_bytes = state.total_bytes.saturating_sub(size);
-                true
-            }
+        let mut state = self.state.lock().expect("the cache index is not poisoned");
+        let Some(meta) = state.entries.get_mut(value) else {
+            return;
         };
-        if unlink {
-            let _ = std::fs::remove_file(self.the_entry_path_of(value));
+        meta.evicted = true;
+        if self.the_remove_entry(value) && meta.active_readers == 0 {
+            let meta = state.entries.remove(value).expect("entry is indexed");
+            state.total_bytes = state.total_bytes.saturating_sub(meta.size);
+        }
+    }
+
+    fn the_remove_entry(&self, value: &str) -> bool {
+        match std::fs::remove_file(self.the_entry_path_of(value)) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         }
     }
 
     /// Reserves quota before an admission creates or writes a temporary.
     fn the_reserve(self: &Arc<Self>, value: &str, size: u64) -> Option<CacheAdmission> {
-        let mut victims = VecDeque::new();
+        self.the_reserve_with(value, size, |key| self.the_remove_entry(key))
+    }
+
+    fn the_reserve_with<F>(
+        self: &Arc<Self>,
+        value: &str,
+        size: u64,
+        mut remove: F,
+    ) -> Option<CacheAdmission>
+    where
+        F: FnMut(&str) -> bool,
+    {
         {
             let mut state = self.state.lock().expect("the cache index is not poisoned");
             let max_bytes = self.config.max_bytes;
             let max_entries = self.config.max_entries;
-            if max_bytes == 0
+            if state.staging_blocked
+                || max_bytes == 0
                 || max_entries == 0
                 || size > max_bytes
                 || state.entries.contains_key(value)
@@ -443,7 +481,7 @@ impl CacheCore {
             let mut candidates: Vec<(String, EntryMeta)> = state
                 .entries
                 .iter()
-                .filter(|(_, meta)| meta.active_readers == 0 && !meta.evicted)
+                .filter(|(_, meta)| meta.active_readers == 0)
                 .map(|(key, meta)| (key.clone(), *meta))
                 .collect();
             candidates.sort_by_key(|(key, meta)| (meta.last_access, key.clone()));
@@ -457,21 +495,22 @@ impl CacheCore {
                 return None;
             }
 
-            let mut freed_bytes = 0u64;
             for (key, meta) in candidates {
-                if freed_bytes >= bytes_to_free && victims.len() >= entries_to_free {
+                if state.total_bytes <= available_bytes && state.entries.len() <= available_entries
+                {
                     break;
+                }
+                if !remove(&key) {
+                    continue;
                 }
                 state.entries.remove(&key);
                 state.total_bytes = state.total_bytes.saturating_sub(meta.size);
-                freed_bytes = freed_bytes.saturating_add(meta.size);
-                victims.push_back(key);
+            }
+            if state.total_bytes > available_bytes || state.entries.len() > available_entries {
+                return None;
             }
             state.pending.insert(value.to_owned(), size);
             state.pending_bytes += size;
-        }
-        for victim in victims {
-            let _ = std::fs::remove_file(self.the_entry_path_of(&victim));
         }
         Some(CacheAdmission {
             core: Arc::clone(self),
@@ -501,6 +540,21 @@ impl CacheCore {
             },
         );
         state.total_bytes += size;
+    }
+
+    /// Removes a completed flight from the singleflight map if the slot
+    /// still points to this flight instance.
+    fn the_finish_flight(&self, value: &str, flight: &Arc<CacheFlightState>) {
+        let mut inflight = self
+            .inflight
+            .lock()
+            .expect("the singleflight is not poisoned");
+        if inflight
+            .get(value)
+            .is_some_and(|current| Arc::ptr_eq(current, flight))
+        {
+            inflight.remove(value);
+        }
     }
 
     /// Releases a reservation that did not become an entry.
@@ -536,33 +590,62 @@ impl Drop for CacheAdmission {
 
 struct CacheStaging {
     temp_path: PathBuf,
+    file: Option<std::fs::File>,
     reservation: Option<CacheAdmission>,
-    active: bool,
-}
-
-impl CacheStaging {
-    fn the_into_parts(mut self) -> (PathBuf, CacheAdmission) {
-        self.active = false;
-        let reservation = self
-            .reservation
-            .take()
-            .expect("staging owns its cache reservation");
-        (self.temp_path.clone(), reservation)
-    }
+    written: u64,
+    #[cfg(test)]
+    before_write: Option<Box<dyn FnOnce() + Send>>,
 }
 
 impl Drop for CacheStaging {
     fn drop(&mut self) {
-        if self.active {
-            let _ = std::fs::remove_file(&self.temp_path);
+        self.file.take();
+        if let Err(error) = std::fs::remove_file(&self.temp_path)
+            && error.kind() != std::io::ErrorKind::NotFound
+            && let Some(reservation) = self.reservation.as_mut()
+        {
+            // Keep the charge if the temporary could not be removed.
+            reservation.active = false;
         }
     }
+}
+
+async fn the_write_staging<F>(mut staging: CacheStaging, write: F) -> Option<CacheStaging>
+where
+    F: FnOnce(&mut std::fs::File) -> std::io::Result<()> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(before_write) = staging.before_write.take() {
+            before_write();
+        }
+        let file = staging.file.as_mut()?;
+        write(file).ok()?;
+        Some(staging)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 struct CacheEntryPin {
     core: Arc<CacheCore>,
     value: String,
     size: u64,
+}
+
+async fn the_read_with_pin<F>(
+    pin: CacheEntryPin,
+    read: F,
+) -> Result<(CacheEntryPin, std::io::Result<Vec<u8>>), tokio::task::JoinError>
+where
+    F: FnOnce() -> std::io::Result<Vec<u8>> + Send + 'static,
+{
+    tokio::task::spawn_blocking(move || {
+        let result = read();
+        (pin, result)
+    })
+    .await
 }
 
 impl Drop for CacheEntryPin {
@@ -623,12 +706,191 @@ fn the_temp_id() -> String {
 /// over. It changes nothing about the bytes: the session is a
 /// transport, as the contract says, and the strict reader above keeps
 /// its own verdict.
+struct CachedFile {
+    file: std::fs::File,
+    _pin: CacheEntryPin,
+    #[cfg(test)]
+    before_read: Option<Box<dyn FnOnce() + Send>>,
+}
+
+struct CachedFileSession {
+    info: ReadSessionInfo,
+    file: Option<CachedFile>,
+    read: u64,
+    open: bool,
+}
+
+impl CachedFileSession {
+    async fn open(
+        digest: ContentDigest,
+        path: PathBuf,
+        request: ReadRequest,
+        pin: CacheEntryPin,
+    ) -> Result<Self, BlobError> {
+        Self::open_with(digest, path, request, pin, || {}).await
+    }
+
+    async fn open_with<F>(
+        digest: ContentDigest,
+        path: PathBuf,
+        request: ReadRequest,
+        pin: CacheEntryPin,
+        opened: F,
+    ) -> Result<Self, BlobError>
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        tokio::task::spawn_blocking(move || {
+            use std::io::{Read, Seek};
+            let mut file = std::fs::File::open(path).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::NotFound {
+                    BlobError::NotFound
+                } else {
+                    BlobError::Unavailable(error.to_string())
+                }
+            })?;
+            opened();
+            let size = file
+                .metadata()
+                .map_err(|error| BlobError::Unavailable(error.to_string()))?
+                .len();
+            if size != pin.size {
+                return Err(BlobError::Unavailable("cached length changed".into()));
+            }
+            if let Some(expected) = request.expected_length
+                && expected != size
+            {
+                return Err(BlobError::LengthMismatch {
+                    expected,
+                    found: size,
+                });
+            }
+            let (offset, length) = match request.range {
+                Some(range) => {
+                    let available = size.saturating_sub(range.offset);
+                    if range.offset > size || range.length > available {
+                        return Err(BlobError::LengthMismatch {
+                            expected: range.length,
+                            found: available,
+                        });
+                    }
+                    (range.offset, range.length)
+                }
+                None => (0, size),
+            };
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0u8; crate::blob::READ_CHUNK_BYTES];
+            let mut hashed = 0u64;
+            loop {
+                let count = file
+                    .read(&mut buffer)
+                    .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+                if count == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..count]);
+                hashed = hashed.saturating_add(count as u64);
+            }
+            let found = the_hex_of(&hasher.finalize()[..]);
+            if hashed != size || found != digest.value {
+                let core = Arc::clone(&pin.core);
+                let value = pin.value.clone();
+                drop(file);
+                drop(pin);
+                core.the_evict(&value);
+                return Err(BlobError::Corrupted {
+                    expected: digest,
+                    found: ContentDigest::sha256(found),
+                });
+            }
+            file.seek(std::io::SeekFrom::Start(offset))
+                .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+            Ok(Self {
+                info: ReadSessionInfo {
+                    digest,
+                    total_length: size,
+                    offset,
+                    length,
+                },
+                file: Some(CachedFile {
+                    file,
+                    _pin: pin,
+                    #[cfg(test)]
+                    before_read: None,
+                }),
+                read: 0,
+                open: true,
+            })
+        })
+        .await
+        .map_err(|error| BlobError::Unavailable(error.to_string()))?
+    }
+}
+
+#[async_trait::async_trait]
+impl BlobReadSession for CachedFileSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        &self.info
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<Bytes>, BlobError> {
+        if !self.open {
+            return Err(BlobError::SessionClosed);
+        }
+        if self.read == self.info.length {
+            return Ok(None);
+        }
+        let Some(mut file) = self.file.take() else {
+            self.open = false;
+            return Err(BlobError::SessionClosed);
+        };
+        let wanted =
+            (self.info.length - self.read).min(crate::blob::READ_CHUNK_BYTES as u64) as usize;
+        let result = tokio::task::spawn_blocking(move || {
+            use std::io::Read;
+            #[cfg(test)]
+            if let Some(before_read) = file.before_read.take() {
+                before_read();
+            }
+            let mut buffer = vec![0; wanted];
+            let result = file.file.read_exact(&mut buffer);
+            (file, buffer, result)
+        })
+        .await
+        .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        let (file, buffer, result) = result;
+        if let Err(error) = result {
+            self.open = false;
+            return Err(if error.kind() == std::io::ErrorKind::UnexpectedEof {
+                BlobError::LengthMismatch {
+                    expected: self.info.length,
+                    found: self.read,
+                }
+            } else {
+                BlobError::Unavailable(error.to_string())
+            });
+        }
+        self.read += buffer.len() as u64;
+        self.file = Some(file);
+        Ok(Some(Bytes::from(buffer)))
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.read
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        self.open = false;
+        self.file.take();
+        Ok(())
+    }
+}
+
 struct SelfHealingSession {
-    inner: FileBlobReadSession,
+    inner: CachedFileSession,
     value: String,
     hasher: Sha256,
     core: Arc<CacheCore>,
-    pin: Option<CacheEntryPin>,
     /// Whether the stream reached its natural end: the moment the
     /// verdict is taken.
     finished: bool,
@@ -653,7 +915,10 @@ impl BlobReadSession for SelfHealingSession {
                     // does not verify is evicted, so the next read
                     // refetches through the verified path.
                     let found = the_hex_of(&std::mem::take(&mut self.hasher).finalize()[..]);
-                    if found != self.value {
+                    if self.inner.info.offset == 0
+                        && self.inner.info.length == self.inner.info.total_length
+                        && found != self.value
+                    {
                         self.core.the_evict(&self.value);
                     }
                 }
@@ -673,9 +938,7 @@ impl BlobReadSession for SelfHealingSession {
     }
 
     async fn close(&mut self) -> Result<(), BlobError> {
-        let result = self.inner.close().await;
-        self.pin.take();
-        result
+        self.inner.close().await
     }
 }
 
@@ -688,9 +951,7 @@ struct PullThroughSession {
     inner: Box<dyn BlobReadSession>,
     value: String,
     hasher: Sha256,
-    temp_path: PathBuf,
-    temp_file: Option<tokio::fs::File>,
-    reservation: Option<CacheAdmission>,
+    staging: Option<CacheStaging>,
     /// Whether the stream reached its natural end and the staging was
     /// decided (published or removed).
     finished: bool,
@@ -698,56 +959,39 @@ struct PullThroughSession {
 
 impl PullThroughSession {
     fn the_abandon(&mut self) {
-        self.temp_file = None;
-        self.reservation = None;
-        let _ = std::fs::remove_file(&self.temp_path);
+        self.staging.take();
     }
 
-    async fn the_finish(&mut self) {
+    fn the_finish(&mut self) {
         if self.finished {
             return;
         }
-        if let Some(file) = self.temp_file.as_mut() {
-            use tokio::io::AsyncWriteExt;
-            if file.flush().await.is_err() {
-                self.finished = true;
-                self.the_abandon();
-                return;
-            }
-        }
         self.finished = true;
-        self.temp_file = None;
-        let Some(reservation) = self.reservation.take() else {
-            let _ = std::fs::remove_file(&self.temp_path);
+        let Some(mut staging) = self.staging.take() else {
+            return;
+        };
+        staging.file.take();
+        let Some(reservation) = staging.reservation.as_ref() else {
             return;
         };
         let found = the_hex_of(&std::mem::take(&mut self.hasher).finalize()[..]);
-        let size = std::fs::metadata(&self.temp_path)
+        let size = std::fs::metadata(&staging.temp_path)
             .map(|meta| meta.len())
             .unwrap_or(0);
         if found != self.value || size != reservation.size {
-            let _ = std::fs::remove_file(&self.temp_path);
             return;
         }
         let entry_path = reservation.core.the_entry_path_of(&self.value);
-        if let Some(parent) = entry_path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if std::fs::rename(&self.temp_path, &entry_path).is_err() {
-            let _ = std::fs::remove_file(&self.temp_path);
+        if let Some(parent) = entry_path.parent()
+            && std::fs::create_dir_all(parent).is_err()
+        {
             return;
         }
-        reservation.the_publish();
-    }
-}
-
-impl Drop for PullThroughSession {
-    fn drop(&mut self) {
-        // Cancelled before the end: the staging dies with the session,
-        // and the index was never charged with a half admission.
-        self.temp_file = None;
-        if !self.finished {
-            let _ = std::fs::remove_file(&self.temp_path);
+        if std::fs::rename(&staging.temp_path, &entry_path).is_err() {
+            return;
+        }
+        if let Some(reservation) = staging.reservation.take() {
+            reservation.the_publish();
         }
     }
 }
@@ -762,19 +1006,24 @@ impl BlobReadSession for PullThroughSession {
         match self.inner.next_chunk().await {
             Ok(Some(chunk)) => {
                 self.hasher.update(&chunk);
-                let write_failed = if let Some(file) = self.temp_file.as_mut() {
-                    use tokio::io::AsyncWriteExt;
-                    file.write_all(&chunk).await.is_err()
-                } else {
-                    false
-                };
-                if write_failed {
-                    self.the_abandon();
+                if let Some(mut staging) = self.staging.take() {
+                    let next = staging.written.checked_add(chunk.len() as u64);
+                    if next.is_some_and(|size| {
+                        staging.reservation.as_ref().is_some_and(|r| size <= r.size)
+                    }) {
+                        staging.written = next.expect("checked staging length");
+                        let bytes = chunk.clone();
+                        self.staging = the_write_staging(staging, move |file| {
+                            use std::io::Write;
+                            file.write_all(&bytes)
+                        })
+                        .await;
+                    }
                 }
                 Ok(Some(chunk))
             }
             Ok(None) => {
-                self.the_finish().await;
+                self.the_finish();
                 Ok(None)
             }
             Err(error) => {
@@ -817,21 +1066,32 @@ impl HotBlobCache {
     /// Opens the cache over a content authority and a directory.
     ///
     /// The boot scan re-indexes what a previous life of the cache left
-    /// on disk (a warm restart pays the source only past the lease),
-    /// clamps the reserve back under its quota, and cleans the
-    /// temporaries old enough to be nobody's write in progress. A
-    /// directory that cannot be created is an `Unavailable`: the cache
-    /// is opt-in, and a deployment that asked for it asked for a disk
-    /// that must exist.
+    /// on disk (a warm restart pays the source only past the lease) and
+    /// counts surviving temporaries. New admissions remain disabled until
+    /// the temporaries are safely removed and the cache is reopened. A
+    /// directory that cannot be created or exclusively locked is an
+    /// `Unavailable`. The lock is advisory and requires all users of the
+    /// directory to cooperate; its lock file must not be removed or replaced
+    /// while the cache or its sessions are alive.
     pub fn open(inner: Arc<dyn BlobStore>, config: HotCacheConfig) -> Result<Self, BlobError> {
         std::fs::create_dir_all(&config.root)
             .map_err(|error| BlobError::Unavailable(error.to_string()))?;
+        let root_lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(config.root.join(".cache.lock"))
+            .map_err(|error| BlobError::Unavailable(format!("cache lock: {error}")))?;
+        root_lock
+            .try_lock()
+            .map_err(|error| BlobError::Unavailable(format!("cache lock: {error}")))?;
         std::fs::create_dir_all(the_tmp_dir(&config.root))
             .map_err(|error| BlobError::Unavailable(error.to_string()))?;
         let core = Arc::new(CacheCore {
             config,
             state: Mutex::new(CacheState::default()),
             inflight: Mutex::new(HashMap::new()),
+            _root_lock: Some(root_lock),
         });
         core.the_scan_of_boot();
         Ok(Self { inner, core })
@@ -864,11 +1124,23 @@ impl HotBlobCache {
         digest.algorithm == DigestAlgorithm::Sha256 && digest.is_well_formed()
     }
 
+    /// Whether the digest is admissible and present in the local index,
+    /// along with whether its revalidation lease is still fresh.
+    fn the_entry_freshness(&self, digest: &ContentDigest) -> Option<bool> {
+        if !Self::the_digest_is_admissible(digest) {
+            return None;
+        }
+        self.core.the_entry_is_fresh(&digest.value)
+    }
+
     /// The revalidation of a stale entry: one metadata ask to the
     /// source. The source's `false` evicts the entry; its `true`
     /// restarts the lease. This is how the cache learns that the
     /// content was deleted or revoked at the level above it.
     async fn the_revalidate(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+        if !Self::the_digest_is_admissible(digest) {
+            return self.inner.exists(digest).await;
+        }
         match self.inner.exists(digest).await {
             Ok(false) => {
                 self.core.the_evict(&digest.value);
@@ -886,8 +1158,15 @@ impl HotBlobCache {
     /// recomputed. `None` says the copy is not servable (rotten,
     /// vanished, unreadable) and was evicted: the caller goes cold.
     async fn the_local_verified(&self, digest: &ContentDigest) -> Option<Vec<u8>> {
-        let _pin = self.core.the_pin(&digest.value)?;
-        match tokio::fs::read(self.the_entry_path(digest)).await {
+        if !Self::the_digest_is_admissible(digest) {
+            return None;
+        }
+        let pin = self.core.the_pin(&digest.value)?;
+        let path = self.the_entry_path(digest);
+        let (_pin, result) = the_read_with_pin(pin, move || std::fs::read(path))
+            .await
+            .ok()?;
+        match result {
             Ok(bytes) if ContentDigest::of_bytes(&bytes) == *digest => {
                 self.core.the_touch(&digest.value, false);
                 Some(bytes)
@@ -903,6 +1182,9 @@ impl HotBlobCache {
     /// singleflight, and admit what comes back verified. A failure of
     /// the fetch is the source's own verdict; nothing is admitted.
     async fn the_fetch(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        if !Self::the_digest_is_admissible(digest) {
+            return self.inner.get_with(digest, ReadPolicy::Verify).await;
+        }
         let flight = {
             let mut inflight = self
                 .core
@@ -923,15 +1205,23 @@ impl HotBlobCache {
             value: digest.value.clone(),
             flight: Arc::clone(&flight),
         };
-        flight
+        let result = flight
             .cell
             .get_or_try_init(|| async {
-                let bytes = self.inner.get_with(digest, ReadPolicy::Verify).await?;
-                self.the_admit(digest, &bytes);
-                Ok(bytes)
+                let outcome = match self.inner.get_with(digest, ReadPolicy::Verify).await {
+                    Ok(bytes) => {
+                        self.the_admit(digest, &bytes);
+                        Ok(bytes)
+                    }
+                    Err(error) => Err(error),
+                };
+                self.core.the_finish_flight(&digest.value, &flight);
+                outcome
             })
             .await
-            .cloned()
+            .cloned();
+        self.core.the_finish_flight(&digest.value, &flight);
+        result
     }
 
     /// Admits verified bytes into the reserve: staged under `tmp/`,
@@ -939,6 +1229,16 @@ impl HotBlobCache {
     /// failure of the cache's own disk is swallowed into cold:
     /// admission is a favor, never a duty.
     fn the_admit(&self, digest: &ContentDigest, bytes: &[u8]) {
+        self.the_admit_with(digest, bytes, |file, _| {
+            use std::io::Write;
+            file.write_all(bytes)
+        });
+    }
+
+    fn the_admit_with<F>(&self, digest: &ContentDigest, bytes: &[u8], write: F)
+    where
+        F: FnOnce(&mut std::fs::File, &Path) -> std::io::Result<()>,
+    {
         if !Self::the_digest_is_admissible(digest) {
             return;
         }
@@ -951,22 +1251,43 @@ impl HotBlobCache {
         let Some(reservation) = self.core.the_reserve(&digest.value, bytes.len() as u64) else {
             return;
         };
-        let temp = the_tmp_dir(&self.core.config.root).join(format!("{}.part", the_temp_id()));
-        if std::fs::write(&temp, bytes).is_err() {
+        let temp_path = the_tmp_dir(&self.core.config.root).join(format!("{}.part", the_temp_id()));
+        let Ok(file) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+        else {
+            return;
+        };
+        let mut staging = CacheStaging {
+            temp_path,
+            file: Some(file),
+            reservation: Some(reservation),
+            written: 0,
+            #[cfg(test)]
+            before_write: None,
+        };
+        if write(
+            staging.file.as_mut().expect("staging file"),
+            &staging.temp_path,
+        )
+        .is_err()
+        {
             return;
         }
+        staging.file.take();
         let entry_path = self.the_entry_path(digest);
         if let Some(parent) = entry_path.parent()
             && std::fs::create_dir_all(parent).is_err()
         {
-            let _ = std::fs::remove_file(&temp);
             return;
         }
-        if std::fs::rename(&temp, &entry_path).is_err() {
-            let _ = std::fs::remove_file(&temp);
+        if std::fs::rename(&staging.temp_path, &entry_path).is_err() {
             return;
         }
-        reservation.the_publish();
+        if let Some(reservation) = staging.reservation.take() {
+            reservation.the_publish();
+        }
     }
 
     /// The serving body of the verified read: the lease decides whether
@@ -974,7 +1295,10 @@ impl HotBlobCache {
     /// digest-checked, and everything the local copy cannot answer goes
     /// to the source.
     async fn the_verified_read(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
-        match self.core.the_entry_is_fresh(&digest.value) {
+        if !Self::the_digest_is_admissible(digest) {
+            return self.inner.get_with(digest, ReadPolicy::Verify).await;
+        }
+        match self.the_entry_freshness(digest) {
             Some(true) => {
                 if let Some(bytes) = self.the_local_verified(digest).await {
                     return Ok(bytes);
@@ -1008,6 +1332,9 @@ impl HotBlobCache {
         offset: u64,
         length: u64,
     ) -> Option<Result<Vec<u8>, BlobError>> {
+        if !Self::the_digest_is_admissible(digest) {
+            return None;
+        }
         let pin = self.core.the_pin(&digest.value)?;
         let size = pin.size;
         let available = size.saturating_sub(offset);
@@ -1017,53 +1344,50 @@ impl HotBlobCache {
                 found: available,
             }));
         }
-        let mut file = match tokio::fs::File::open(self.the_entry_path(digest)).await {
-            Ok(file) => file,
+        let path = self.the_entry_path(digest);
+        let expected = digest.value.clone();
+        let Ok(length) = usize::try_from(length) else {
+            return Some(Err(BlobError::LengthMismatch {
+                expected: length,
+                found: available,
+            }));
+        };
+        let result = the_read_with_pin(pin, move || {
+            use std::io::{Read, Seek};
+            let mut file = std::fs::File::open(path)?;
+            let mut hasher = Sha256::new();
+            let mut buffer = vec![0u8; crate::blob::READ_CHUNK_BYTES];
+            let mut hashed = 0u64;
+            loop {
+                let read = file.read(&mut buffer)?;
+                if read == 0 {
+                    break;
+                }
+                hasher.update(&buffer[..read]);
+                hashed += read as u64;
+            }
+            if hashed != size || the_hex_of(&hasher.finalize()[..]) != expected {
+                return Err(std::io::Error::other(
+                    "cached content does not match digest",
+                ));
+            }
+            file.seek(std::io::SeekFrom::Start(offset))?;
+            let mut bytes = vec![0u8; length];
+            file.read_exact(&mut bytes)?;
+            Ok(bytes)
+        })
+        .await
+        .ok()?;
+        let (_pin, result) = result;
+        match result {
+            Ok(bytes) => {
+                self.core.the_touch(&digest.value, false);
+                Some(Ok(bytes))
+            }
             Err(_) => {
                 self.core.the_evict(&digest.value);
-                return None;
+                None
             }
-        };
-        let mut hasher = Sha256::new();
-        let mut buffer = vec![0u8; crate::blob::READ_CHUNK_BYTES];
-        let mut hashed = 0u64;
-        loop {
-            use tokio::io::AsyncReadExt;
-            match file.read(&mut buffer).await {
-                Ok(0) => break,
-                Ok(read) => {
-                    hasher.update(&buffer[..read]);
-                    hashed += read as u64;
-                }
-                Err(_) => {
-                    self.core.the_evict(&digest.value);
-                    return None;
-                }
-            }
-        }
-        if hashed != size || the_hex_of(&hasher.finalize()[..]) != digest.value {
-            self.core.the_evict(&digest.value);
-            return None;
-        }
-        {
-            use tokio::io::{AsyncReadExt, AsyncSeekExt};
-            if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
-                self.core.the_evict(&digest.value);
-                return None;
-            }
-            let Ok(length) = usize::try_from(length) else {
-                return Some(Err(BlobError::LengthMismatch {
-                    expected: length,
-                    found: available,
-                }));
-            };
-            let mut bytes = vec![0u8; length];
-            if file.read_exact(&mut bytes).await.is_err() {
-                self.core.the_evict(&digest.value);
-                return None;
-            }
-            self.core.the_touch(&digest.value, false);
-            Some(Ok(bytes))
         }
     }
 
@@ -1075,11 +1399,16 @@ impl HotBlobCache {
         digest: &ContentDigest,
         request: ReadRequest,
     ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        if !Self::the_digest_is_admissible(digest) {
+            return Err(BlobError::NotFound);
+        }
         let pin = self
             .core
             .the_pin(&digest.value)
             .ok_or(BlobError::NotFound)?;
-        match FileBlobReadSession::open(digest, self.the_entry_path(digest), request).await {
+        match CachedFileSession::open(digest.clone(), self.the_entry_path(digest), request, pin)
+            .await
+        {
             Ok(session) => {
                 self.core.the_touch(&digest.value, false);
                 Ok(Box::new(SelfHealingSession {
@@ -1087,12 +1416,13 @@ impl HotBlobCache {
                     value: digest.value.clone(),
                     hasher: Sha256::new(),
                     core: Arc::clone(&self.core),
-                    pin: Some(pin),
                     finished: false,
                 }))
             }
             Err(error) => {
-                self.core.the_evict(&digest.value);
+                if !matches!(error, BlobError::LengthMismatch { .. }) {
+                    self.core.the_evict(&digest.value);
+                }
                 Err(error)
             }
         }
@@ -1121,7 +1451,7 @@ impl BlobStore for HotBlobCache {
     /// `false` evicts. The cache never claims a presence the source
     /// would deny once the lease gives it a chance to answer.
     async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
-        match self.core.the_entry_is_fresh(&digest.value) {
+        match self.the_entry_freshness(digest) {
             Some(true) => Ok(true),
             Some(false) => self.the_revalidate(digest).await,
             None => self.inner.exists(digest).await,
@@ -1168,7 +1498,7 @@ impl BlobStore for HotBlobCache {
     /// The length of the content: local metadata for a fresh entry,
     /// the source's metadata past the lease or on a miss.
     async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
-        match self.core.the_entry_is_fresh(&digest.value) {
+        match self.the_entry_freshness(digest) {
             Some(true) => match self.core.the_entry_size(&digest.value) {
                 Some(size) => {
                     self.core.the_touch(&digest.value, false);
@@ -1205,7 +1535,7 @@ impl BlobStore for HotBlobCache {
         offset: u64,
         length: u64,
     ) -> Result<Vec<u8>, BlobError> {
-        match self.core.the_entry_is_fresh(&digest.value) {
+        match self.the_entry_freshness(digest) {
             Some(true) => match self.the_local_range(digest, offset, length).await {
                 Some(served) => served,
                 // The copy is gone or short: cold.
@@ -1223,20 +1553,20 @@ impl BlobStore for HotBlobCache {
         }
     }
 
-    /// Opens a native read session (HSP-401).
+    /// Opens a native read session.
     ///
-    /// A hit is served by a session over the local file — one that
-    /// hashes what it serves and evicts a copy that does not verify. A
-    /// miss of the WHOLE content is a pull-through: the source streams
-    /// once, the stream is hashed while it flies, and only a stream
-    /// that verifies is published. A range miss is a pass-through: a
+    /// A hit verifies the complete cached object against its digest before
+    /// serving bytes and wraps the local file in a self-healing session as
+    /// defense-in-depth. A miss of the whole content is a pull-through: the
+    /// source streams once, the stream is hashed while it flies, and only a
+    /// stream that verifies is published. A range miss is a pass-through: a
     /// range is never admitted.
     async fn open_read(
         &self,
         digest: &ContentDigest,
         request: ReadRequest,
     ) -> Result<Box<dyn BlobReadSession>, BlobError> {
-        match self.core.the_entry_is_fresh(&digest.value) {
+        match self.the_entry_freshness(digest) {
             Some(true) => {}
             Some(false) => {
                 match self.the_revalidate(digest).await {
@@ -1250,12 +1580,13 @@ impl BlobStore for HotBlobCache {
             }
             None => {}
         }
-        if self.core.the_entry_is_fresh(&digest.value).is_some() {
+        if self.the_entry_freshness(digest).is_some() {
             match self.the_cached_session(digest, request).await {
                 Ok(session) => return Ok(session),
+                Err(error @ BlobError::LengthMismatch { .. }) => return Err(error),
                 Err(_) => {
-                    // The copy vanished between the index and the
-                    // open: fall through, exactly as a miss would.
+                    // The copy vanished or failed verification between the
+                    // index and the open: fall through, as a miss would.
                 }
             }
         }
@@ -1268,21 +1599,25 @@ impl BlobStore for HotBlobCache {
             };
             let temp_path =
                 the_tmp_dir(&self.core.config.root).join(format!("{}.part", the_temp_id()));
-            let staging = CacheStaging {
-                temp_path,
-                reservation: Some(reservation),
-                active: true,
-            };
-            match std::fs::File::create(&staging.temp_path).map(tokio::fs::File::from_std) {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+            {
                 Ok(file) => {
-                    let (temp_path, reservation) = staging.the_into_parts();
+                    let staging = CacheStaging {
+                        temp_path,
+                        file: Some(file),
+                        reservation: Some(reservation),
+                        written: 0,
+                        #[cfg(test)]
+                        before_write: None,
+                    };
                     Ok(Box::new(PullThroughSession {
                         inner,
                         value: digest.value.clone(),
                         hasher: Sha256::new(),
-                        temp_path,
-                        temp_file: Some(file),
-                        reservation: Some(reservation),
+                        staging: Some(staging),
                         finished: false,
                     }))
                 }
@@ -1299,7 +1634,7 @@ impl BlobStore for HotBlobCache {
     /// verify is evicted and the DURABLE verdict is reported — the
     /// scrub must learn the truth of the authority, not of the cache.
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
-        match self.core.the_entry_is_fresh(&digest.value) {
+        match self.the_entry_freshness(digest) {
             Some(true) => {}
             Some(false) => match self.the_revalidate(digest).await {
                 Ok(true) => {}
@@ -1308,18 +1643,10 @@ impl BlobStore for HotBlobCache {
             },
             None => return self.inner.verify(digest).await,
         }
-        let Some(_pin) = self.core.the_pin(&digest.value) else {
-            return self.inner.verify(digest).await;
-        };
-        match tokio::fs::read(self.the_entry_path(digest)).await {
-            Ok(bytes) if ContentDigest::of_bytes(&bytes) == *digest => {
-                self.core.the_touch(&digest.value, false);
-                Ok(())
-            }
-            _ => {
-                self.core.the_evict(&digest.value);
-                self.inner.verify(digest).await
-            }
+        if self.the_local_verified(digest).await.is_some() {
+            Ok(())
+        } else {
+            self.inner.verify(digest).await
         }
     }
 
@@ -1360,5 +1687,1192 @@ impl BlobStore for HotBlobCache {
 
     async fn remove_sidecar(&self, name: &str) -> Result<(), BlobError> {
         self.inner.remove_sidecar(name).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cached_range_session_keeps_verified_whole_entry() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let digest = source.put(b"12345678").await.expect("source bytes");
+        let cache = HotBlobCache::open(source, HotCacheConfig::over(root.path().to_path_buf()))
+            .expect("cache");
+        cache.get(&digest).await.expect("warm cache");
+        let mut session = cache
+            .open_read(&digest, ReadRequest::the_range(2, 3))
+            .await
+            .expect("range session");
+        assert_eq!(
+            session.next_chunk().await.expect("read"),
+            Some(Bytes::from_static(b"345"))
+        );
+        assert_eq!(session.next_chunk().await.expect("end"), None);
+        drop(session);
+        assert_eq!(cache.the_entries(), (1, 8));
+    }
+
+    #[tokio::test]
+    async fn corrupt_cached_range_session_falls_back_to_source() {
+        for bytes in [b"12X45678".as_slice(), b"1234567X".as_slice()] {
+            let root = tempfile::tempdir().expect("cache directory");
+            let source_root = tempfile::tempdir().expect("source directory");
+            let source =
+                Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+            let digest = source.put(b"12345678").await.expect("source bytes");
+            let cache = HotBlobCache::open(source, HotCacheConfig::over(root.path().to_path_buf()))
+                .expect("cache");
+            cache.get(&digest).await.expect("warm cache");
+            std::fs::write(cache.the_entry_path(&digest), bytes).expect("corrupt cache");
+            let mut session = cache
+                .open_read(&digest, ReadRequest::the_range(2, 3))
+                .await
+                .expect("source session");
+            assert_eq!(
+                session.next_chunk().await.expect("read"),
+                Some(Bytes::from_static(b"345"))
+            );
+            assert_eq!(session.next_chunk().await.expect("end"), None);
+            assert_eq!(cache.the_entries(), (0, 0));
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_cached_session_request_preserves_entry() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let digest = source.put(b"12345678").await.expect("source bytes");
+        let cache = HotBlobCache::open(source, HotCacheConfig::over(root.path().to_path_buf()))
+            .expect("cache");
+        cache.get(&digest).await.expect("warm cache");
+        let wrong_length = ReadRequest {
+            expected_length: Some(9),
+            ..ReadRequest::default()
+        };
+        for request in [ReadRequest::the_range(7, 2), wrong_length] {
+            assert!(matches!(
+                cache.open_read(&digest, request).await,
+                Err(BlobError::LengthMismatch { .. })
+            ));
+            assert_eq!(cache.the_entries(), (1, 8));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_session_open_keeps_quota_until_file_closes() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let digest = source.put(b"12345678").await.expect("source bytes");
+        let cache = HotBlobCache::open(
+            source,
+            HotCacheConfig {
+                max_bytes: 8,
+                max_entries: 1,
+                ..HotCacheConfig::over(root.path().to_path_buf())
+            },
+        )
+        .expect("cache");
+        cache.get(&digest).await.expect("warm cache");
+        let pin = cache.core.the_pin(&digest.value).expect("pin");
+        let path = cache.the_entry_path(&digest);
+        let value = digest.value.clone();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(CachedFileSession::open_with(
+            digest,
+            path,
+            ReadRequest::the_range(2, 3),
+            pin,
+            move || {
+                started_tx.send(()).expect("open started");
+                release_rx.recv().expect("release open");
+            },
+        ));
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("open timeout")
+            .expect("open started");
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        cache.core.the_evict(&value);
+        assert_eq!(cache.the_entries(), (1, 8));
+        assert!(cache.core.the_reserve("other", 8).is_none());
+        release_tx.send(()).expect("release open");
+        let reservation = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(reservation) = cache.core.the_reserve("other", 8) {
+                    break reservation;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("open releases quota");
+        drop(reservation);
+    }
+
+    #[tokio::test]
+    async fn cancelled_cached_session_keeps_quota_until_read_finishes() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let digest = source.put(b"12345678").await.expect("source bytes");
+        let cache = HotBlobCache::open(
+            source,
+            HotCacheConfig {
+                max_bytes: 8,
+                max_entries: 1,
+                ..HotCacheConfig::over(root.path().to_path_buf())
+            },
+        )
+        .expect("cache");
+        cache.get(&digest).await.expect("warm cache");
+        let pin = cache.core.the_pin(&digest.value).expect("pin");
+        let mut inner = CachedFileSession::open(
+            digest.clone(),
+            cache.the_entry_path(&digest),
+            ReadRequest::default(),
+            pin,
+        )
+        .await
+        .expect("cached session");
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        inner.file.as_mut().expect("file").before_read = Some(Box::new(move || {
+            started_tx.send(()).expect("reader started");
+            release_rx.recv().expect("release reader");
+        }));
+        let mut session = SelfHealingSession {
+            inner,
+            value: digest.value.clone(),
+            hasher: Sha256::new(),
+            core: Arc::clone(&cache.core),
+            finished: false,
+        };
+        let task = tokio::spawn(async move { session.next_chunk().await });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("reader timeout")
+            .expect("reader started");
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        cache.core.the_evict(&digest.value);
+        assert_eq!(cache.the_entries(), (1, 8));
+        assert!(cache.core.the_reserve("other", 8).is_none());
+        release_tx.send(()).expect("release reader");
+        let reservation = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(reservation) = cache.core.the_reserve("other", 8) {
+                    break reservation;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader releases quota");
+        drop(reservation);
+    }
+
+    #[tokio::test]
+    async fn cancelled_local_read_keeps_pin_until_worker_closes_file() {
+        use std::io::Read;
+
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let digest = source.put(b"12345678").await.expect("source bytes");
+        let cache = HotBlobCache::open(
+            source,
+            HotCacheConfig {
+                max_bytes: 8,
+                max_entries: 1,
+                ..HotCacheConfig::over(root.path().to_path_buf())
+            },
+        )
+        .expect("cache");
+        cache.get(&digest).await.expect("warm cache");
+        let pin = cache.core.the_pin(&digest.value).expect("pin");
+        let path = cache.the_entry_path(&digest);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let task = tokio::spawn(the_read_with_pin(pin, move || {
+            let mut file = std::fs::File::open(path)?;
+            started_tx.send(()).expect("reader started");
+            release_rx.recv().expect("release reader");
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        }));
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("reader timeout")
+            .expect("reader started");
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        cache.core.the_evict(&digest.value);
+        assert!(cache.core.the_reserve("other", 8).is_none());
+        assert_eq!(cache.the_entries(), (1, 8));
+        release_tx.send(()).expect("release reader");
+        let reservation = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(reservation) = cache.core.the_reserve("other", 8) {
+                    break reservation;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reader releases quota");
+        drop(reservation);
+    }
+
+    #[tokio::test]
+    async fn cache_root_lock_excludes_other_instances_and_processes() {
+        const CHILD_ROOT: &str = "HODEI_TEST_HOT_CACHE_LOCK_CHILD";
+        if let Some(root) = std::env::var_os(CHILD_ROOT) {
+            let source_root = tempfile::tempdir().expect("source directory");
+            let source =
+                Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+            assert!(matches!(
+                HotBlobCache::open(source, HotCacheConfig::over(root.into())),
+                Err(BlobError::Unavailable(_))
+            ));
+            return;
+        }
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let digest = source.put(b"12345678").await.expect("source bytes");
+        let config = HotCacheConfig::over(root.path().to_path_buf());
+        let cache = HotBlobCache::open(source.clone(), config.clone()).expect("first cache");
+        assert!(matches!(
+            HotBlobCache::open(source.clone(), config.clone()),
+            Err(BlobError::Unavailable(_))
+        ));
+        let child = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "hot_cache::tests::cache_root_lock_excludes_other_instances_and_processes",
+                "--nocapture",
+            ])
+            .env(CHILD_ROOT, root.path())
+            .output()
+            .expect("run child test");
+        assert!(
+            child.status.success(),
+            "child failed: {}",
+            String::from_utf8_lossy(&child.stderr)
+        );
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        cache.get(&digest).await.expect("warm cache");
+        let session = cache
+            .open_read(&digest, ReadRequest::default())
+            .await
+            .expect("cached session");
+        drop(cache);
+        assert!(matches!(
+            HotBlobCache::open(source.clone(), config.clone()),
+            Err(BlobError::Unavailable(_))
+        ));
+        drop(session);
+        assert!(HotBlobCache::open(source, config).is_ok());
+    }
+
+    #[tokio::test]
+    async fn cache_root_lock_outlives_cancelled_write_worker() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let config = HotCacheConfig::over(root.path().to_path_buf());
+        let cache = HotBlobCache::open(source.clone(), config.clone()).expect("cache");
+        let path = the_tmp_dir(root.path()).join("worker.part");
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let staging = CacheStaging {
+            temp_path: path.clone(),
+            file: Some(std::fs::File::create(&path).expect("staging file")),
+            reservation: cache.core.the_reserve("first", 8),
+            written: 0,
+            before_write: Some(Box::new(move || {
+                started_tx.send(()).expect("worker started");
+                release_rx.recv().expect("release worker");
+            })),
+        };
+        assert!(staging.reservation.is_some());
+        let task = tokio::spawn(the_write_staging(staging, |_| Ok(())));
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("worker timeout")
+            .expect("worker started");
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        drop(cache);
+        assert!(matches!(
+            HotBlobCache::open(source.clone(), config.clone()),
+            Err(BlobError::Unavailable(_))
+        ));
+        release_tx.send(()).expect("release worker");
+        let reopened = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(cache) = HotBlobCache::open(source.clone(), config.clone()) {
+                    break cache;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker releases lock");
+        assert!(!path.exists());
+        drop(reopened);
+    }
+
+    #[tokio::test]
+    async fn cancelled_write_keeps_quota_until_the_worker_closes_the_file() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let core = Arc::new(CacheCore {
+            config: HotCacheConfig {
+                max_bytes: 8,
+                max_entries: 1,
+                ..HotCacheConfig::over(root.path().to_path_buf())
+            },
+            state: Mutex::new(CacheState::default()),
+            inflight: Mutex::new(HashMap::new()),
+            _root_lock: None,
+        });
+        let path = root.path().join("staging");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = crate::blob::FileBlobStore::new(source_root.path()).expect("source store");
+        let digest = source.put(b"12345678").await.expect("source bytes");
+        let inner = source
+            .open_read(&digest, ReadRequest::default())
+            .await
+            .expect("source session");
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let staging = CacheStaging {
+            file: Some(std::fs::File::create(&path).expect("staging file")),
+            temp_path: path.clone(),
+            reservation: core.the_reserve("first", 8),
+            written: 0,
+            before_write: Some(Box::new(move || {
+                let _ = started_tx.send(());
+                release_rx.recv().expect("release worker");
+            })),
+        };
+        assert!(staging.reservation.is_some());
+        let mut session = PullThroughSession {
+            inner,
+            value: digest.value,
+            hasher: Sha256::new(),
+            staging: Some(staging),
+            finished: false,
+        };
+        let task = tokio::spawn(async move { session.next_chunk().await });
+        tokio::time::timeout(Duration::from_secs(5), started_rx)
+            .await
+            .expect("worker starts in time")
+            .expect("worker started");
+        task.abort();
+        assert!(matches!(task.await, Err(error) if error.is_cancelled()));
+        assert!(path.exists());
+        assert!(core.the_reserve("second", 8).is_none());
+
+        release_tx.send(()).expect("release worker");
+        let reservation = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(reservation) = core.the_reserve("second", 8) {
+                    break reservation;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("worker releases quota");
+        assert!(!path.exists());
+        drop(reservation);
+    }
+
+    #[tokio::test]
+    async fn a_chunk_larger_than_its_reservation_is_not_staged() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = crate::blob::FileBlobStore::new(source_root.path()).expect("source store");
+        let digest = source.put(b"12345678").await.expect("source bytes");
+        let inner = source
+            .open_read(&digest, ReadRequest::default())
+            .await
+            .expect("source session");
+        let core = Arc::new(CacheCore {
+            config: HotCacheConfig {
+                max_bytes: 4,
+                max_entries: 1,
+                ..HotCacheConfig::over(root.path().to_path_buf())
+            },
+            state: Mutex::new(CacheState::default()),
+            inflight: Mutex::new(HashMap::new()),
+            _root_lock: None,
+        });
+        let path = root.path().join("staging");
+        let staging = CacheStaging {
+            file: Some(std::fs::File::create(&path).expect("staging file")),
+            temp_path: path.clone(),
+            reservation: core.the_reserve("first", 4),
+            written: 0,
+            before_write: None,
+        };
+        let mut session = PullThroughSession {
+            inner,
+            value: digest.value,
+            hasher: Sha256::new(),
+            staging: Some(staging),
+            finished: false,
+        };
+        assert_eq!(
+            session.next_chunk().await.expect("source read"),
+            Some(Bytes::from_static(b"12345678"))
+        );
+        assert!(!path.exists());
+        assert!(core.the_reserve("second", 4).is_some());
+    }
+
+    #[tokio::test]
+    async fn surviving_staging_is_counted_and_blocks_new_admissions_after_restart() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let first = source.put(b"123456").await.expect("first object");
+        let second = source.put(b"abcdef").await.expect("second object");
+        let config = HotCacheConfig {
+            max_bytes: 8,
+            max_entries: 2,
+            ..HotCacheConfig::over(root.path().to_path_buf())
+        };
+        let cache = HotBlobCache::open(source.clone(), config.clone()).expect("cache");
+        assert_eq!(cache.get(&first).await.expect("warm"), b"123456");
+        assert_eq!(cache.the_entries(), (1, 6));
+        drop(cache);
+        let temp = the_tmp_dir(root.path()).join("survivor.part");
+        std::fs::write(&temp, b"1234").expect("surviving temporary");
+
+        let cache = HotBlobCache::open(source.clone(), config.clone()).expect("restart");
+        {
+            let state = cache.core.state.lock().expect("cache state");
+            assert_eq!(state.orphaned_bytes, 4);
+            assert_eq!(state.orphaned_entries, 1);
+            assert!(state.staging_blocked);
+        }
+        assert_eq!(cache.the_entries(), (0, 0));
+        assert_eq!(
+            cache.get(&second).await.expect("source fallback"),
+            b"abcdef"
+        );
+        assert_eq!(cache.the_entries(), (0, 0));
+        assert!(temp.exists());
+        let lock_path = root.path().join(".cache.lock");
+        let recovery_lock = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&lock_path)
+            .expect("open recovery lock");
+        assert!(recovery_lock.try_lock().is_err());
+        assert!(temp.exists());
+        drop(cache);
+        recovery_lock.try_lock().expect("lock for recovery");
+        assert!(matches!(
+            HotBlobCache::open(source.clone(), config.clone()),
+            Err(BlobError::Unavailable(_))
+        ));
+        std::fs::remove_file(&temp).expect("remove identified test temporary");
+        drop(recovery_lock);
+
+        let cache = HotBlobCache::open(source, config).expect("restart after cleanup");
+        assert_eq!(cache.get(&second).await.expect("warm again"), b"abcdef");
+        assert_eq!(cache.the_entries(), (1, 6));
+    }
+
+    #[tokio::test]
+    async fn uninspectable_cache_entries_block_admission_without_deleting_them() {
+        for case in 0..5 {
+            let root = tempfile::tempdir().expect("cache directory");
+            let source_root = tempfile::tempdir().expect("source directory");
+            let source =
+                Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+            let digest = source.put(b"12345678").await.expect("source bytes");
+            let shard = root.path().join("aa");
+            let nested = shard.join("bb");
+            let problem = match case {
+                0 => {
+                    std::fs::write(&shard, b"unaccounted").expect("invalid first shard");
+                    shard
+                }
+                1 => {
+                    std::fs::create_dir(&shard).expect("first shard");
+                    std::fs::write(&nested, b"unaccounted").expect("invalid second shard");
+                    nested
+                }
+                2 => {
+                    std::fs::create_dir_all(&nested).expect("shards");
+                    let path = nested.join("a".repeat(64));
+                    std::fs::create_dir(&path).expect("invalid entry type");
+                    path
+                }
+                3 => {
+                    std::fs::create_dir_all(&nested).expect("shards");
+                    let path = nested.join("unexpected");
+                    std::fs::write(&path, b"unaccounted").expect("unknown entry");
+                    path
+                }
+                _ => {
+                    let path = root.path().join("unexpected");
+                    std::fs::write(&path, b"unaccounted").expect("unknown root entry");
+                    path
+                }
+            };
+            let cache = HotBlobCache::open(
+                source,
+                HotCacheConfig {
+                    max_bytes: 8,
+                    max_entries: 1,
+                    ..HotCacheConfig::over(root.path().to_path_buf())
+                },
+            )
+            .expect("cache opens conservatively");
+            assert!(cache.core.state.lock().expect("state").staging_blocked);
+            assert_eq!(
+                cache.get(&digest).await.expect("source fallback"),
+                b"12345678"
+            );
+            assert_eq!(cache.the_entries(), (0, 0));
+            assert!(problem.exists());
+            assert!(cache.core.the_reserve("other", 8).is_none());
+        }
+    }
+
+    #[test]
+    fn unreadable_temporary_directory_is_not_reported_clean() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let cache = HotBlobCache::open(source, HotCacheConfig::over(root.path().to_path_buf()))
+            .expect("cache");
+        std::fs::remove_dir(the_tmp_dir(root.path())).expect("remove empty test directory");
+        assert!(!cache.the_cache_is_clean());
+    }
+
+    #[test]
+    fn unknown_staging_occupancy_blocks_admission() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        std::fs::create_dir_all(the_tmp_dir(root.path()).join("unknown"))
+            .expect("unknown staging entry");
+        let cache = HotBlobCache::open(source, HotCacheConfig::over(root.path().to_path_buf()))
+            .expect("cache");
+        let state = cache.core.state.lock().expect("cache state");
+        assert!(state.staging_blocked);
+        assert_eq!(state.orphaned_bytes, u64::MAX);
+    }
+
+    #[tokio::test]
+    async fn failed_entry_removal_keeps_quota_until_removal_succeeds() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let digest = source.put(b"12345678").await.expect("source bytes");
+        let cache = HotBlobCache::open(
+            source,
+            HotCacheConfig {
+                max_bytes: 8,
+                max_entries: 1,
+                ..HotCacheConfig::over(root.path().to_path_buf())
+            },
+        )
+        .expect("cache");
+        cache.get(&digest).await.expect("warm cache");
+        let path = cache.the_entry_path(&digest);
+        std::fs::remove_file(&path).expect("replace cached file");
+        std::fs::create_dir(&path).expect("make removal fail");
+        assert!(cache.core.the_reserve("second", 8).is_none());
+        assert_eq!(cache.the_entries(), (1, 8));
+        let pin = cache.core.the_pin(&digest.value).expect("entry pin");
+        cache.core.the_evict(&digest.value);
+        assert_eq!(cache.the_entries(), (1, 8));
+        drop(pin);
+        assert_eq!(cache.the_entries(), (1, 8));
+        assert!(cache.core.the_reserve("second", 8).is_none());
+        std::fs::remove_dir(&path).expect("restore removable path");
+        assert!(cache.core.the_reserve("second", 8).is_some());
+        assert_eq!(cache.the_entries(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn quota_is_not_reused_while_entry_removal_is_running() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+        let digest = source.put(b"12345678").await.expect("source bytes");
+        let cache = HotBlobCache::open(
+            source,
+            HotCacheConfig {
+                max_bytes: 8,
+                max_entries: 1,
+                ..HotCacheConfig::over(root.path().to_path_buf())
+            },
+        )
+        .expect("cache");
+        cache.get(&digest).await.expect("warm cache");
+        let core = Arc::clone(&cache.core);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            core.the_reserve_with("second", 8, |key| {
+                started_tx.send(()).expect("signal removal");
+                release_rx.recv().expect("release removal");
+                core.the_remove_entry(key)
+            })
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("removal started");
+        assert!(cache.core.state.try_lock().is_err());
+        assert!(cache.the_entry_path(&digest).exists());
+        release_tx.send(()).expect("release removal");
+        let admission = worker.join().expect("worker").expect("reservation");
+        assert!(!cache.the_entry_path(&digest).exists());
+        assert!(cache.core.the_reserve("third", 8).is_none());
+        drop(admission);
+        assert!(cache.core.the_reserve("third", 8).is_some());
+    }
+
+    #[tokio::test]
+    async fn partial_admission_write_retains_quota_if_cleanup_fails() {
+        use std::io::Write;
+
+        for cleanup_fails in [false, true] {
+            let root = tempfile::tempdir().expect("cache directory");
+            let source_root = tempfile::tempdir().expect("source directory");
+            let source =
+                Arc::new(crate::blob::FileBlobStore::new(source_root.path()).expect("source"));
+            let bytes = b"12345678";
+            let digest = source.put(bytes).await.expect("source bytes");
+            let cache = HotBlobCache::open(
+                source,
+                HotCacheConfig {
+                    max_bytes: 8,
+                    max_entries: 1,
+                    ..HotCacheConfig::over(root.path().to_path_buf())
+                },
+            )
+            .expect("cache");
+            let mut leftover = None;
+            cache.the_admit_with(&digest, bytes, |file, path| {
+                file.write_all(&bytes[..4])?;
+                assert!(cache.core.the_reserve("other", 8).is_none());
+                if cleanup_fails {
+                    let moved = path.with_extension("moved");
+                    std::fs::rename(path, &moved)?;
+                    std::fs::create_dir(path)?;
+                    std::fs::rename(moved, path.join("partial"))?;
+                    leftover = Some(path.to_path_buf());
+                }
+                Err(std::io::Error::other("injected partial write failure"))
+            });
+            assert_eq!(cache.the_entries(), (0, 0));
+            assert!(!cache.the_entry_path(&digest).exists());
+            if let Some(path) = leftover {
+                assert_eq!(
+                    std::fs::read(path.join("partial")).expect("partial bytes"),
+                    &bytes[..4]
+                );
+                assert!(cache.core.the_reserve("other", 8).is_none());
+                assert_eq!(cache.get(&digest).await.expect("source fallback"), bytes);
+                assert_eq!(cache.the_entries(), (0, 0));
+            } else {
+                assert!(cache.the_cache_is_clean());
+                assert!(cache.core.the_reserve("other", 8).is_some());
+                assert_eq!(
+                    cache.get(&digest).await.expect("source and admission"),
+                    bytes
+                );
+                assert_eq!(cache.the_entries(), (1, 8));
+            }
+        }
+    }
+
+    #[test]
+    fn failed_staging_removal_keeps_its_quota_charged() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let core = Arc::new(CacheCore {
+            config: HotCacheConfig {
+                max_bytes: 8,
+                max_entries: 1,
+                ..HotCacheConfig::over(root.path().to_path_buf())
+            },
+            state: Mutex::new(CacheState::default()),
+            inflight: Mutex::new(HashMap::new()),
+            _root_lock: None,
+        });
+        let staging = CacheStaging {
+            temp_path: root.path().to_path_buf(),
+            file: None,
+            reservation: core.the_reserve("first", 8),
+            written: 0,
+            before_write: None,
+        };
+        assert!(staging.reservation.is_some());
+        drop(staging);
+        assert!(core.the_reserve("second", 8).is_none());
+    }
+
+    struct GatedGetSource {
+        inner: crate::blob::FileBlobStore,
+        calls: AtomicUsize,
+        gates: Mutex<HashMap<usize, FlightGate>>,
+    }
+
+    /// A started signal and a release notify, one per gated source call.
+    struct FlightGate {
+        started: Option<tokio::sync::oneshot::Sender<()>>,
+        release: Arc<tokio::sync::Notify>,
+    }
+
+    impl GatedGetSource {
+        fn new(inner: crate::blob::FileBlobStore) -> Arc<Self> {
+            Arc::new(Self {
+                inner,
+                calls: AtomicUsize::new(0),
+                gates: Mutex::new(HashMap::new()),
+            })
+        }
+
+        fn gate_call(
+            &self,
+            call_index: usize,
+        ) -> (tokio::sync::oneshot::Receiver<()>, Arc<tokio::sync::Notify>) {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+            let release = Arc::new(tokio::sync::Notify::new());
+            self.gates.lock().expect("gates lock").insert(
+                call_index,
+                FlightGate {
+                    started: Some(started_tx),
+                    release: Arc::clone(&release),
+                },
+            );
+            (started_rx, release)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl BlobStore for GatedGetSource {
+        async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+            self.inner.put(bytes).await
+        }
+
+        async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+            self.get_with(digest, ReadPolicy::Verify).await
+        }
+
+        async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+            self.inner.exists(digest).await
+        }
+
+        async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+            self.inner.begin().await
+        }
+
+        async fn get_with(
+            &self,
+            digest: &ContentDigest,
+            policy: ReadPolicy,
+        ) -> Result<Vec<u8>, BlobError> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let gate = self.gates.lock().expect("gates lock").remove(&call);
+            if let Some(gate) = gate {
+                if let Some(started) = gate.started {
+                    let _ = started.send(());
+                }
+                gate.release.notified().await;
+            }
+            self.inner.get_with(digest, policy).await
+        }
+
+        async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+            self.inner.length(digest).await
+        }
+
+        async fn read_range(
+            &self,
+            digest: &ContentDigest,
+            offset: u64,
+            length: u64,
+        ) -> Result<Vec<u8>, BlobError> {
+            self.inner.read_range(digest, offset, length).await
+        }
+
+        async fn open_read(
+            &self,
+            digest: &ContentDigest,
+            request: ReadRequest,
+        ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+            self.inner.open_read(digest, request).await
+        }
+
+        async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+            self.inner.verify(digest).await
+        }
+    }
+
+    #[tokio::test]
+    async fn singleflight_leader_cancellation_recovers_queued_waiter_and_cleans_inflight() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = GatedGetSource::new(
+            crate::blob::FileBlobStore::new(source_root.path()).expect("source"),
+        );
+        let bytes = b"singleflight-leader-cancel-payload".to_vec();
+        let digest = source.put(&bytes).await.expect("source bytes");
+        let (first_started, _never_release) = source.gate_call(0);
+        let cache = Arc::new(
+            HotBlobCache::open(
+                Arc::clone(&source) as Arc<dyn BlobStore>,
+                HotCacheConfig::over(root.path().to_path_buf()),
+            )
+            .expect("cache"),
+        );
+
+        let leader_cache = Arc::clone(&cache);
+        let leader_digest = digest.clone();
+        let leader = tokio::spawn(async move { leader_cache.get(&leader_digest).await });
+        tokio::time::timeout(Duration::from_secs(5), first_started)
+            .await
+            .expect("leader start timeout")
+            .expect("leader started");
+
+        let waiter_cache = Arc::clone(&cache);
+        let waiter_digest = digest.clone();
+        let waiter = tokio::spawn(async move { waiter_cache.get(&waiter_digest).await });
+
+        // Wait until the queued waiter has joined the singleflight entry.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let waiters = cache
+                    .core
+                    .inflight
+                    .lock()
+                    .expect("inflight lock")
+                    .get(&digest.value)
+                    .map(|flight| flight.waiters.load(Ordering::SeqCst));
+                if waiters == Some(2) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter joined singleflight");
+        tokio::task::yield_now().await;
+
+        leader.abort();
+        assert!(matches!(leader.await, Err(error) if error.is_cancelled()));
+
+        let served = tokio::time::timeout(Duration::from_secs(5), waiter)
+            .await
+            .expect("waiter timeout")
+            .expect("waiter task")
+            .expect("waiter recovers cleanly");
+        assert_eq!(served, bytes);
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+        assert!(
+            cache
+                .core
+                .inflight
+                .lock()
+                .expect("inflight lock")
+                .is_empty(),
+            "inflight map must be empty after waiter completes"
+        );
+        assert_eq!(cache.the_entries(), (1, bytes.len() as u64));
+
+        // Subsequent read hits cache without touching origin again.
+        assert_eq!(cache.get(&digest).await.expect("cached hit"), bytes);
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn completed_singleflight_removes_inflight_immediately_under_zero_lease() {
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = GatedGetSource::new(
+            crate::blob::FileBlobStore::new(source_root.path()).expect("source"),
+        );
+        let bytes = vec![0x42u8; 64];
+        let digest = source.put(&bytes).await.expect("source bytes");
+        let (first_started, release_first) = source.gate_call(0);
+        let cache = Arc::new(
+            HotBlobCache::open(
+                Arc::clone(&source) as Arc<dyn BlobStore>,
+                HotCacheConfig {
+                    max_bytes: 16,
+                    max_entries: 4,
+                    entry_lease: Duration::ZERO,
+                    ..HotCacheConfig::over(root.path().to_path_buf())
+                },
+            )
+            .expect("cache"),
+        );
+
+        let leader_cache = Arc::clone(&cache);
+        let leader_digest = digest.clone();
+        let leader = tokio::spawn(async move { leader_cache.get(&leader_digest).await });
+        tokio::time::timeout(Duration::from_secs(5), first_started)
+            .await
+            .expect("leader start timeout")
+            .expect("leader started");
+
+        // Hold an extra flight guard simulating a queued waiter that has not
+        // yet dropped its guard after the leader finishes.
+        let pinned_waiter = {
+            let inflight = cache.core.inflight.lock().expect("inflight lock");
+            let flight = Arc::clone(inflight.get(&digest.value).expect("active flight"));
+            flight.waiters.fetch_add(1, Ordering::Relaxed);
+            CacheFlight {
+                core: Arc::clone(&cache.core),
+                value: digest.value.clone(),
+                flight,
+            }
+        };
+
+        release_first.notify_one();
+        let served = tokio::time::timeout(Duration::from_secs(5), leader)
+            .await
+            .expect("leader finish timeout")
+            .expect("leader task")
+            .expect("leader succeeds");
+        assert_eq!(served, bytes);
+        assert_eq!(
+            cache.the_entries(),
+            (0, 0),
+            "oversized object is uncacheable"
+        );
+        assert!(
+            cache
+                .core
+                .inflight
+                .lock()
+                .expect("inflight lock")
+                .is_empty(),
+            "completed flight must be removed immediately even while an earlier guard lives"
+        );
+
+        // Delete object at origin while the earlier guard is still alive:
+        // a new caller must hit origin and observe NotFound, never stale bytes.
+        std::fs::remove_file(source.inner.the_path_of(&digest)).expect("delete origin blob");
+        assert!(matches!(cache.get(&digest).await, Err(BlobError::NotFound)));
+        assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+
+        // Restore object and start a brand new flight, then drop the stale guard:
+        // Arc::ptr_eq must prevent the stale drop from removing the newer flight.
+        source.put(&bytes).await.expect("restore origin blob");
+        let (third_started, release_third) = source.gate_call(2);
+        let next_cache = Arc::clone(&cache);
+        let next_digest = digest.clone();
+        let next_flight = tokio::spawn(async move { next_cache.get(&next_digest).await });
+        tokio::time::timeout(Duration::from_secs(5), third_started)
+            .await
+            .expect("third call start timeout")
+            .expect("third call started");
+
+        drop(pinned_waiter);
+        assert!(
+            cache
+                .core
+                .inflight
+                .lock()
+                .expect("inflight lock")
+                .contains_key(&digest.value),
+            "dropping a stale flight guard must not remove a newer flight"
+        );
+
+        release_third.notify_one();
+        let next_served = tokio::time::timeout(Duration::from_secs(5), next_flight)
+            .await
+            .expect("third call finish timeout")
+            .expect("third task")
+            .expect("third call succeeds");
+        assert_eq!(next_served, bytes);
+        assert!(
+            cache
+                .core
+                .inflight
+                .lock()
+                .expect("inflight lock")
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn non_sha256_digests_never_collide_with_cached_sha256_entries() {
+        struct AlgorithmSpySource {
+            inner: crate::blob::FileBlobStore,
+            non_sha256_calls: AtomicUsize,
+            sha256_gets: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl BlobStore for AlgorithmSpySource {
+            async fn put(&self, bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+                self.inner.put(bytes).await
+            }
+
+            async fn get(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+                self.get_with(digest, ReadPolicy::Verify).await
+            }
+
+            async fn exists(&self, digest: &ContentDigest) -> Result<bool, BlobError> {
+                if digest.algorithm != DigestAlgorithm::Sha256 {
+                    self.non_sha256_calls.fetch_add(1, Ordering::SeqCst);
+                    return Err(BlobError::UnsupportedAlgorithm(
+                        digest.algorithm.to_string(),
+                    ));
+                }
+                self.inner.exists(digest).await
+            }
+
+            async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+                self.inner.begin().await
+            }
+
+            async fn get_with(
+                &self,
+                digest: &ContentDigest,
+                policy: ReadPolicy,
+            ) -> Result<Vec<u8>, BlobError> {
+                if digest.algorithm != DigestAlgorithm::Sha256 {
+                    self.non_sha256_calls.fetch_add(1, Ordering::SeqCst);
+                    return Err(BlobError::UnsupportedAlgorithm(
+                        digest.algorithm.to_string(),
+                    ));
+                }
+                self.sha256_gets.fetch_add(1, Ordering::SeqCst);
+                self.inner.get_with(digest, policy).await
+            }
+
+            async fn length(&self, digest: &ContentDigest) -> Result<u64, BlobError> {
+                if digest.algorithm != DigestAlgorithm::Sha256 {
+                    self.non_sha256_calls.fetch_add(1, Ordering::SeqCst);
+                    return Err(BlobError::UnsupportedAlgorithm(
+                        digest.algorithm.to_string(),
+                    ));
+                }
+                self.inner.length(digest).await
+            }
+
+            async fn read_range(
+                &self,
+                digest: &ContentDigest,
+                offset: u64,
+                length: u64,
+            ) -> Result<Vec<u8>, BlobError> {
+                if digest.algorithm != DigestAlgorithm::Sha256 {
+                    self.non_sha256_calls.fetch_add(1, Ordering::SeqCst);
+                    return Err(BlobError::UnsupportedAlgorithm(
+                        digest.algorithm.to_string(),
+                    ));
+                }
+                self.inner.read_range(digest, offset, length).await
+            }
+
+            async fn open_read(
+                &self,
+                digest: &ContentDigest,
+                request: ReadRequest,
+            ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+                if digest.algorithm != DigestAlgorithm::Sha256 {
+                    self.non_sha256_calls.fetch_add(1, Ordering::SeqCst);
+                    return Err(BlobError::UnsupportedAlgorithm(
+                        digest.algorithm.to_string(),
+                    ));
+                }
+                self.inner.open_read(digest, request).await
+            }
+
+            async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
+                if digest.algorithm != DigestAlgorithm::Sha256 {
+                    self.non_sha256_calls.fetch_add(1, Ordering::SeqCst);
+                    return Err(BlobError::UnsupportedAlgorithm(
+                        digest.algorithm.to_string(),
+                    ));
+                }
+                self.inner.verify(digest).await
+            }
+        }
+
+        let root = tempfile::tempdir().expect("cache directory");
+        let source_root = tempfile::tempdir().expect("source directory");
+        let source = Arc::new(AlgorithmSpySource {
+            inner: crate::blob::FileBlobStore::new(source_root.path()).expect("source"),
+            non_sha256_calls: AtomicUsize::new(0),
+            sha256_gets: AtomicUsize::new(0),
+        });
+        let bytes = b"12345678".to_vec();
+        let sha256_digest = source.put(&bytes).await.expect("source bytes");
+        let cache = HotBlobCache::open(
+            Arc::clone(&source) as Arc<dyn BlobStore>,
+            HotCacheConfig::over(root.path().to_path_buf()),
+        )
+        .expect("cache");
+
+        assert_eq!(cache.get(&sha256_digest).await.expect("warm sha256"), bytes);
+        assert_eq!(cache.the_entries(), (1, 8));
+        assert_eq!(source.sha256_gets.load(Ordering::SeqCst), 1);
+
+        // Same hex value string, different algorithm: every lookup must bypass
+        // the cache without hitting or evicting the cached SHA-256 entry.
+        let colliding = ContentDigest {
+            algorithm: DigestAlgorithm::Sha512,
+            value: sha256_digest.value.clone(),
+        };
+        assert!(matches!(
+            cache.exists(&colliding).await,
+            Err(BlobError::UnsupportedAlgorithm(_))
+        ));
+        assert!(matches!(
+            cache.length(&colliding).await,
+            Err(BlobError::UnsupportedAlgorithm(_))
+        ));
+        assert!(matches!(
+            cache.read_range(&colliding, 0, 4).await,
+            Err(BlobError::UnsupportedAlgorithm(_))
+        ));
+        assert!(matches!(
+            cache.open_read(&colliding, ReadRequest::default()).await,
+            Err(BlobError::UnsupportedAlgorithm(_))
+        ));
+        assert!(matches!(
+            cache.get(&colliding).await,
+            Err(BlobError::UnsupportedAlgorithm(_))
+        ));
+        assert!(matches!(
+            cache.verify(&colliding).await,
+            Err(BlobError::UnsupportedAlgorithm(_))
+        ));
+        assert_eq!(
+            source.non_sha256_calls.load(Ordering::SeqCst),
+            6,
+            "all six non-SHA-256 operations must bypass the cache to the source"
+        );
+
+        // The SHA-256 entry remains cached and serves locally.
+        assert_eq!(cache.the_entries(), (1, 8));
+        assert_eq!(
+            cache.get(&sha256_digest).await.expect("sha256 still hot"),
+            bytes
+        );
+        assert_eq!(source.sha256_gets.load(Ordering::SeqCst), 1);
     }
 }

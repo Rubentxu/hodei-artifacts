@@ -885,19 +885,19 @@ impl ContentConfig {
                 ));
             }
             if let Some(path) = self.hot_cache.path.as_deref() {
-                // The same comparison the repair source does: what
-                // cannot be canonicalised is compared raw, and a cache
-                // directory that is the CAS or contains it is refused.
-                // (The DEFAULT location — derived under the CAS when
-                // the path is absent — is safe by construction: the
-                // cache only ever deletes the files it indexed under
-                // its own root.)
+                // Paths that cannot be canonicalized yet are resolved lexically
+                // against the working directory so relative and traversal forms
+                // cannot bypass containment checks against the durable CAS.
                 let cache_root = std::path::PathBuf::from(path);
-                let cache_root =
-                    std::fs::canonicalize(&cache_root).unwrap_or_else(|_| cache_root.clone());
+                let cache_root = match std::fs::canonicalize(&cache_root) {
+                    Ok(path) => path,
+                    Err(_) => the_lexically_resolved(&cache_root)?,
+                };
                 let cas_root = std::path::PathBuf::from(&self.cas_path);
-                let cas_root =
-                    std::fs::canonicalize(&cas_root).unwrap_or_else(|_| cas_root.clone());
+                let cas_root = match std::fs::canonicalize(&cas_root) {
+                    Ok(path) => path,
+                    Err(_) => the_lexically_resolved(&cas_root)?,
+                };
                 if cache_root == cas_root
                     || cache_root.starts_with(&cas_root)
                     || cas_root.starts_with(&cache_root)
@@ -934,12 +934,12 @@ impl ContentConfig {
             let spool_root = std::path::PathBuf::from(self.verified_spool_path.trim());
             let spool_root = match std::fs::canonicalize(&spool_root) {
                 Ok(path) => path,
-                Err(_) => the_lexically_resolved(&spool_root),
+                Err(_) => the_lexically_resolved(&spool_root)?,
             };
             let cas_root = std::path::PathBuf::from(&self.cas_path);
             let cas_root = match std::fs::canonicalize(&cas_root) {
                 Ok(path) => path,
-                Err(_) => the_lexically_resolved(&cas_root),
+                Err(_) => the_lexically_resolved(&cas_root)?,
             };
             if spool_root == cas_root
                 || spool_root.starts_with(&cas_root)
@@ -1168,12 +1168,14 @@ impl ContentConfig {
             )));
         }
         {
-            let spool_root =
-                std::fs::canonicalize(&path).unwrap_or_else(|_| the_lexically_resolved(&path));
+            let spool_root = match std::fs::canonicalize(&path) {
+                Ok(path) => path,
+                Err(_) => the_lexically_resolved(&path)?,
+            };
             let cas_root = std::path::PathBuf::from(&self.cas_path);
             let cas_root = match std::fs::canonicalize(&cas_root) {
                 Ok(path) => path,
-                Err(_) => the_lexically_resolved(&cas_root),
+                Err(_) => the_lexically_resolved(&cas_root)?,
             };
             if spool_root == cas_root
                 || spool_root.starts_with(&cas_root)
@@ -1244,24 +1246,32 @@ fn is_a_verified_spool_leftover(name: &str) -> bool {
 /// compare the traversal verbatim — `Path::starts_with` never resolves
 /// `..` — and `a/cas/../cas/spool` would slip past a `starts_with`
 /// against `a/cas`, only for the OS to resolve the traversal later and
-/// land the spool inside the CAS. A `..` climbing past the root of a
-/// relative path is kept as it stands: it cannot be resolved without the
-/// filesystem's truth, and the preflight re-judges the containment
-/// against that truth once the directory exists.
-fn the_lexically_resolved(path: &std::path::Path) -> std::path::PathBuf {
+/// land the spool inside the CAS. The path is first anchored to the
+/// current directory so it can be compared with canonical absolute
+/// paths, and a `..` climbing past the root clamps at the root.
+fn the_lexically_resolved(path: &std::path::Path) -> Result<std::path::PathBuf, ConfigError> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| {
+                ConfigError::Message(format!("Cannot resolve relative path: {error}"))
+            })?
+            .join(path)
+    };
     let mut resolved = std::path::PathBuf::new();
-    for component in path.components() {
+    for component in absolute.components() {
         match component {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                if !resolved.pop() {
-                    resolved.push(component.as_os_str());
-                }
+                // `absolute` is anchored at the root, so `..` at root clamps at
+                // root instead of pushing a literal `..` segment.
+                let _ = resolved.pop();
             }
             other => resolved.push(other.as_os_str()),
         }
     }
-    resolved
+    Ok(resolved)
 }
 
 /// Removes the verified spool files a previous life of this replica left
