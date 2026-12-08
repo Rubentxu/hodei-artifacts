@@ -133,7 +133,7 @@ fn the_equality_of_a_digest_is_on_its_value_and_not_on_its_text() {
         "a truncated digest is not the digest it pretends to be"
     );
     assert!(
-        !the_same_content(&value, &ContentDigest::sha256(&"c".repeat(64))),
+        !the_same_content(&value, &ContentDigest::sha256("c".repeat(64))),
         "two digests of the same text and different values are not the same content"
     );
 }

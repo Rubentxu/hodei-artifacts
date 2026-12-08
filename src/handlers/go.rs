@@ -1103,26 +1103,6 @@ fn body_response(
     response
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The detail of a catalog failure does not travel in the body: the
-    /// answer says what the catalog refused and nothing else.
-    #[test]
-    fn hsp434_the_catalog_detail_does_not_travel_in_the_body() {
-        let error = super::the_publication_error_ref(&CatalogError::InvalidRequest {
-            detail: "the storage said: dgraph query failed under /var/lib/dgraph".to_string(),
-        });
-        let (status, message) = error.the_verdict();
-        assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(
-            !message.contains("dgraph") && !message.contains("/var/lib"),
-            "the internal detail does not travel in the body: {message}"
-        );
-    }
-}
-
 /// The catalog error of a read: a read does not cause conflicts,
 /// but the translator knows what each variant means.
 ///
@@ -1144,5 +1124,25 @@ fn the_publication_error_ref(error: &CatalogError) -> RawApiError {
         CatalogError::InvalidRequest { .. } => {
             RawApiError::BadRequest("the publication is not well formed")
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The detail of a catalog failure does not travel in the body: the
+    /// answer says what the catalog refused and nothing else.
+    #[test]
+    fn hsp434_the_catalog_detail_does_not_travel_in_the_body() {
+        let error = super::the_publication_error_ref(&CatalogError::InvalidRequest {
+            detail: "the storage said: dgraph query failed under /var/lib/dgraph".to_string(),
+        });
+        let (status, message) = error.the_verdict();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            !message.contains("dgraph") && !message.contains("/var/lib"),
+            "the internal detail does not travel in the body: {message}"
+        );
     }
 }

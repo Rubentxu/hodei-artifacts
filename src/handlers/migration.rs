@@ -8,6 +8,12 @@
 //! resumable: the next run re-plans, skips by digest what is already
 //! present without moving bytes, and picks up where this one stopped.
 //!
+//! The answer of an import says what happened to every asset of the
+//! plan: what was imported, what was already there, what was skipped
+//! and what conflicts with another content. A conflict is never
+//! reported as something that is present, and the digest the origin
+//! asked for is never presented as the one that is stored.
+//!
 //! The origin only ever sees `GET`s — there is no code path here that
 //! could write to it — so "rollback does not modify the source" is a
 //! structural property, not a promise.
@@ -948,7 +954,7 @@ pub async fn import(
             Err(CatalogError::Conflict { .. }) => {
                 let stored = tokio::time::timeout_at(
                     client.deadline,
-                    the_current_asset(&state, &context, &destination, &asset.path),
+                    the_current_asset(&state, &context, destination, &asset.path),
                 )
                 .await
                 .map_err(|_| RawApiError::GatewayTimeout)
