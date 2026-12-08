@@ -19,7 +19,7 @@
 //! - The rest pin the contract that must survive the adoption: ETag,
 //!   If-Match, If-None-Match, 206 with its Content-Range and exact
 //!   bytes, 416, the lengths of HEAD, the group member that wins and
-//!   the budget a cancelled body leaves clean.
+//!   the lifetime of the budget lease after a body is cancelled.
 //!
 //! The router is driven in process, through `tower::ServiceExt::oneshot`:
 //! no port is bound, no graph is needed, and the catalog is the memory
@@ -848,13 +848,12 @@ async fn a_range_of_the_group_serves_the_member_bytes_with_its_provenance() {
     assert_eq!(&served, &SMALL_CONTENT[4..12], "the member's exact bytes");
 }
 
-/// A body cancelled before it is drained leaves no lease behind: the
-/// spool ceiling admits a second read after the first was abandoned.
+/// An emitted frame retains the spool lease after cancellation until its
+/// last owner is dropped, then the ceiling admits another complete read.
 #[tokio::test]
-async fn a_cancelled_body_leaves_no_lease_behind() {
+async fn a_cancelled_body_keeps_the_lease_until_the_last_frame_owner_is_dropped() {
     let content = the_large_content();
-    // The spool ceiling fits ONE large read: a lease that leaked on the
-    // cancelled body would refuse the second one (fail closed at once).
+    // The ceiling fits one large read, so another is refused while the lease lives.
     let lab = Laboratory::new(3 * 1024 * 1024, 4 * 1024 * 1024).await;
     lab.publish(PATH, &content).await;
 
@@ -866,16 +865,25 @@ async fn a_cancelled_body_leaves_no_lease_behind() {
         .expect("the first frame of the body")
         .expect("the first frame is not an error");
     assert!(!first.is_empty(), "a frame arrived");
-    // The client goes away: the body (and its lease with it) dies here.
+    let last_owner = first.clone();
     drop(stream);
 
     let response = lab.send(lab.a_member_get(PATH, None)).await;
-    let status = response.status();
-    let served = the_body(response).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(response);
+    drop(first);
+
+    let response = lab.send(lab.a_member_get(PATH, None)).await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    drop(response);
+    drop(last_owner);
+
+    let response = lab.send(lab.a_member_get(PATH, None)).await;
     assert_eq!(
-        status,
+        response.status(),
         StatusCode::OK,
-        "the budget admitted the second read"
+        "the budget admitted the next read"
     );
-    assert_eq!(served, content, "the second read serves the whole content");
+    let served = the_body(response).await;
+    assert_eq!(served, content, "the next read serves the whole content");
 }
