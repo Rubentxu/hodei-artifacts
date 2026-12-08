@@ -82,6 +82,7 @@ BASE_REF="main"
 RUN_CLIPPY=1
 RUN_TESTS=1
 RUN_OPENAPI=0
+SPLIT_TARGETS=1
 PLAN_ONLY=0
 USE_BOUNDED="auto"
 REPORT_PATH=""
@@ -93,6 +94,7 @@ while [ $# -gt 0 ]; do
         --no-clippy) RUN_CLIPPY=0 ;;
         --no-tests) RUN_TESTS=0 ;;
         --openapi) RUN_OPENAPI=1 ;;
+        --no-split-targets) SPLIT_TARGETS=0 ;;
         --plan) PLAN_ONLY=1 ;;
         --no-bounded) USE_BOUNDED="0" ;;
         --budget-seconds)
@@ -216,6 +218,11 @@ elif [ "${REPORT_PATH#/}" = "${REPORT_PATH}" ]; then
     REPORT_PATH="${GIT_ROOT}/${REPORT_PATH}"
 fi
 
+PLAN_EXTRA_ARGS=()
+if [ "${SPLIT_TARGETS}" = "0" ]; then
+    PLAN_EXTRA_ARGS+=(--no-split-targets)
+fi
+
 if ! printf '%s\n' "${FILES}" | python3 "${PLANNER}" plan \
         --root "${GIT_ROOT}" \
         --base-requested "${BASE_REF}" \
@@ -227,6 +234,7 @@ if ! printf '%s\n' "${FILES}" | python3 "${PLANNER}" plan \
         --fmt "${RUN_CLIPPY}" \
         --tests "${RUN_TESTS}" \
         --force-openapi "${RUN_OPENAPI}" \
+        "${PLAN_EXTRA_ARGS[@]}" \
         --out "${RUN_DIR}/plan.json" \
         --tsv "${RUN_DIR}/plan.tsv"; then
     echo "no se pudo calcular el plan de lo afectado: no se ejecuta ninguna prueba" >&2
@@ -539,6 +547,10 @@ write_result_file() {
 declare -A RECEIPT_DECISION=()
 declare -A RECEIPT_ID=()
 declare -A RECEIPT_LOG=()
+declare -A PREFLIGHT_STATUS=()
+declare -A PREFLIGHT_NOTE=()
+declare -A PREFLIGHT_CMD=()
+PREFLIGHT_FAILED=0
 RECEIPTS_STORE="${PLAN_DIR}/receipts"
 
 write_receipt_result() {
@@ -556,11 +568,13 @@ write_receipt_result() {
 }
 
 # Whether a gate outside the --only-gates selection may be credited from
-# its receipt: a cargo test gate needs its compile group to have PASSED
-# this run (freshness of the artifact is proven per run); a gate without a
-# compile group binds to file inputs and needs no build.
+# its receipt: preflight must pass, and a cargo test gate needs its compile
+# group to have PASSED this run (freshness of the artifact is proven per run);
+# a gate without a compile group binds to file inputs and needs no build.
 receipt_credit_ok() {
     local gate="$1" compile_group="$2"
+    [ "${PREFLIGHT_FAILED}" -eq 0 ] || return 1
+    [ "${PREFLIGHT_STATUS[${gate}]:-OK}" = "OK" ] || return 1
     [ "${RECEIPT_DECISION[${gate}]:-}" = "reuse" ] || return 1
     if [ "${compile_group}" = "-" ] || [ -z "${compile_group}" ]; then
         return 0
@@ -875,14 +889,15 @@ classify_cargo_outcome() {
     return 0
 }
 
-# Precondition of a cargo test gate's environment: a check the guarantee
-# would refuse to answer (a missing integration endpoint the suite skips
-# itself over, or an explicit require-it demand left unsatisfied) is
-# evaluated BEFORE the gate runs or its receipt is consumed, so neither the
-# execution nor the reuse can miss it. Sets PRECOND_STATUS to one of:
-#   OK        nothing demands attention: run or reuse as usual
-#   NOT_RUN   the suite would skip itself: the gate is declared NOT_RUN
-#   FAIL      an explicit require-it demand is unsatisfied: strict failure
+# Evaluate target-scoped precondition of a cargo test gate using the planner's
+# declared target requirements. Never scans root tests/ for a non-root package
+# or pure --lib target, and checks HODEI_REQUIRE_IT=1 from the environment
+# rather than grepping source text.
+# Sets PRECOND_STATUS to one of:
+#   OK        nothing demands attention: compile, run, or reuse as usual
+#   NOT_RUN   a required integration endpoint is absent without strict require-it
+#   FAIL      a required integration endpoint is absent with HODEI_REQUIRE_IT=1
+#             (or explicit strict_require_it)
 # PRECOND_NOTE carries the reason either way.
 cargo_precondition_status() {
     local gate="$1"
@@ -891,44 +906,81 @@ cargo_precondition_status() {
     PRECOND_NOTE=""
     case "${command}" in
         cargo\ test*)
-            if [ -n "${HODEI_GRAPH_IT_ENDPOINT:-}" ]; then
+            if declare -p PREFLIGHT_STATUS >/dev/null 2>&1 \
+                && [[ "$(declare -p PREFLIGHT_STATUS 2>/dev/null)" == *"declare -A"* ]] \
+                && [ -n "${PREFLIGHT_STATUS[${gate}]:-}" ] \
+                && [ "${PREFLIGHT_CMD[${gate}]:-}" = "${command}" ]; then
+                PRECOND_STATUS="${PREFLIGHT_STATUS[${gate}]}"
+                PRECOND_NOTE="${PREFLIGHT_NOTE[${gate}]:-}"
                 return 0
             fi
-            # Only a package that actually hosts gated IT suites (a *_it
-            # target reading the endpoint) would skip itself over the
-            # missing endpoint; anything else runs normally.
-            local package
-            package="$(python3 - "${RUN_DIR}/plan.json" "${gate}" <<'PYPKG'
-import json, sys
-with open(sys.argv[1], encoding="utf-8") as handle:
-    plan = json.load(handle)
-for gate in plan.get("gates", []):
-    if gate.get("gate") == sys.argv[2]:
-        print(gate.get("package") or "-")
-        break
-PYPKG
-)"
-            [ "${package}" != "-" ] || return 0
-            local search_paths=()
-            if [ -d "crates/${package}/tests" ]; then
-                search_paths+=("crates/${package}/tests")
+            local output key val
+            local -a preflight_args=(
+                "${PLANNER}" preflight
+                --root "${GIT_ROOT}"
+                --gate "${gate}"
+                --command "${command}"
+            )
+            if [ -n "${RUN_DIR:-}" ] && [ -f "${RUN_DIR}/plan.json" ]; then
+                preflight_args+=(--plan "${RUN_DIR}/plan.json")
             fi
-            if [ -d "${GIT_ROOT}/tests" ]; then
-                search_paths+=("${GIT_ROOT}/tests")
+            if [ -n "${RUN_DIR:-}" ]; then
+                preflight_args+=(--metadata-cache "${RUN_DIR}/metadata.json")
             fi
-            [ "${#search_paths[@]}" -gt 0 ] || return 0
-            local gated_sources
-            gated_sources="$(grep -rls --include='*.rs' "HODEI_GRAPH_IT_ENDPOINT" "${search_paths[@]}" 2>/dev/null || true)"
-            [ -n "${gated_sources}" ] || return 0
-            if printf '%s\n' "${gated_sources}" | xargs grep -lqs "HODEI_REQUIRE_IT" 2>/dev/null; then
-                PRECOND_STATUS="FAIL"
-                PRECOND_NOTE="HODEI_REQUIRE_IT declarado en los tests de ${package} pero HODEI_GRAPH_IT_ENDPOINT no esta definida"
+            if output="$(python3 "${preflight_args[@]}" 2>/dev/null)"; then
+                local seen_status=0
+                while IFS=$'\t' read -r key val; do
+                    case "${key}" in
+                        STATUS) PRECOND_STATUS="${val:-OK}"; seen_status=1 ;;
+                        NOTE) PRECOND_NOTE="${val:-}" ;;
+                    esac
+                done <<< "${output}"
+                if [ "${seen_status}" -eq 0 ]; then
+                    PRECOND_STATUS="NOT_RUN"
+                    PRECOND_NOTE="la precondicion del gate no se pudo evaluar: el planificador no devolvio un veredicto"
+                fi
             else
+                # Fail closed: a precondition that could not be evaluated is
+                # not an answer. Treating it as OK would compile and run a
+                # gate whose guarantee was never checked, which is exactly
+                # the false PASS this guard exists to prevent.
                 PRECOND_STATUS="NOT_RUN"
-                PRECOND_NOTE="HODEI_GRAPH_IT_ENDPOINT no esta definida: los targets *_it de ${package} se saltan a si mismos y no prueban nada"
+                PRECOND_NOTE="la precondicion del gate no se pudo evaluar: el planificador fallo (log: ${log:-sin log})"
             fi
             ;;
     esac
+}
+
+# Phase 0: evaluate target-scoped preconditions BEFORE compiling any group.
+# Populates PREFLIGHT_STATUS/PREFLIGHT_NOTE/PREFLIGHT_CMD and filters
+# compile_plan.tsv so groups with no runnable gates are not compiled at all.
+run_preflight() {
+    local preflight_tsv="${SCHEDULE_DIR}/preflight.tsv"
+    local -a pf_args=(
+        "${PLANNER}" preflight-plan
+        --plan "${RUN_DIR}/plan.json"
+        --root "${GIT_ROOT}"
+        --metadata-cache "${RUN_DIR}/metadata.json"
+        --out "${preflight_tsv}"
+        --compile-out "${SCHEDULE_DIR}/compile_plan.tsv"
+    )
+    if [ -n "${ONLY_GATES}" ]; then
+        pf_args+=(--only-gates "${ONLY_GATES}")
+    fi
+    if python3 "${pf_args[@]}"; then
+        local pf_gate pf_status pf_note pf_cmd
+        while IFS=$'\x1f' read -r pf_gate pf_status pf_note pf_cmd; do
+            [ -n "${pf_gate}" ] || continue
+            PREFLIGHT_STATUS["${pf_gate}"]="${pf_status:-OK}"
+            PREFLIGHT_NOTE["${pf_gate}"]="${pf_note:-}"
+            PREFLIGHT_CMD["${pf_gate}"]="${pf_cmd:-}"
+        done < "${preflight_tsv}"
+    else
+        # Fail closed: without a preflight verdict no group may be compiled
+        # and no gate may be credited. A missing evaluation is not an OK.
+        PREFLIGHT_FAILED=1
+        echo "aviso: no se pudo evaluar el preflight previo a la compilacion: no se compila ni se acredita ningun gate" >&2
+    fi
 }
 
 # Phase 1: execute grouped compile_plan steps once before any test lane runs.
@@ -945,9 +997,10 @@ run_compile_plan() {
     fi
 
     echo "── compile_plan ──"
-    local cp_idx group command safe_group compile_key compile_log result_file phase_file status_file status note
+    local cp_idx group command preflight_action safe_group compile_key compile_log result_file phase_file status_file status note
     for row in "${cp_rows[@]}"; do
-        IFS=$'\x1f' read -r cp_idx group command <<< "${row}"
+        preflight_action="RUN"
+        IFS=$'\x1f' read -r cp_idx group command preflight_action <<< "${row}"
         safe_group="$(sanitize_key "${group}")"
         compile_key="compile_plan:${group}"
         compile_log="${RUN_DIR}/logs/compile_plan_${safe_group}.log"
@@ -963,6 +1016,22 @@ run_compile_plan() {
                 "sin gates en la seleccion --only-gates"
             append_phase_file "${phase_file}" "${compile_key}" compile NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
             printf '  %-28s %-8s %s\n' "${compile_key}" "NOT_RUN" "fuera de la seleccion --only-gates"
+            continue
+        fi
+        if [ "${PREFLIGHT_FAILED}" -eq 1 ]; then
+            write_result_file "${result_file}" "${compile_key}" "NOT_RUN" 0 0 \
+                "omitido: el preflight previo a la compilacion no se pudo evaluar"
+            append_phase_file "${phase_file}" "${compile_key}" compile NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+            printf '%s\x1f%s\x1f%s\x1f%s\n' "NOT_RUN" "0" "0" "" > "${status_file}"
+            printf '  %-28s %-8s %s\n' "${compile_key}" "NOT_RUN" "omitido (preflight no evaluable)"
+            continue
+        fi
+        if [ "${preflight_action}" = "SKIP_PREFLIGHT" ]; then
+            write_result_file "${result_file}" "${compile_key}" "NOT_RUN" 0 0 \
+                "omitido tras preflight: ningun gate ejecutable en el grupo"
+            append_phase_file "${phase_file}" "${compile_key}" compile NOT_RUN 0 UNKNOWN UNKNOWN UNKNOWN
+            printf '%s\x1f%s\x1f%s\x1f%s\n' "NOT_RUN" "0" "0" "" > "${status_file}"
+            printf '  %-28s %-8s %s\n' "${compile_key}" "NOT_RUN" "omitido tras preflight (sin gates ejecutables)"
             continue
         fi
         if budget_expired; then
@@ -1511,6 +1580,7 @@ if [ "${BUDGET_SECONDS}" -gt 0 ]; then
     trap 'exit 130' INT
     echo "  presupuesto: ${BUDGET_SECONDS} s de pared; al agotarse se paran solo los grupos propios (fencing)"
 fi
+run_preflight
 run_compile_plan
 
 # ───────── manifiesto de artefactos y decisiones de recibo (HSP-398) ─────────

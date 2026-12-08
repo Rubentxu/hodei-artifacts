@@ -214,6 +214,31 @@ pub enum SpoolRefusal {
 /// response body, whose streams cross the runtime's workers.
 pub trait VerifiedLease: Send + Sync + fmt::Debug {}
 
+/// A shareable handle of one reservation.
+///
+/// The bytes of a verified read may outlive the thing that served
+/// them: a frame can be cloned by the executor or copied into a
+/// connection buffer while the spool it came from is already gone.
+/// The handle is how the reservation says so -- it shares the
+/// ownership of the reservation, and the reservation dies with the
+/// LAST holder of a handle, never before.
+#[derive(Clone, Debug)]
+pub struct VerifiedLeaseHandle {
+    /// Held for its RAII: the reservation dies when the last handle of
+    /// it dies, and it holds no readable facts.
+    #[allow(dead_code)]
+    lease: Arc<dyn VerifiedLease>,
+}
+
+impl VerifiedLeaseHandle {
+    /// A handle of a reservation the gate lent.
+    pub fn of(lease: Box<dyn VerifiedLease>) -> Self {
+        Self {
+            lease: Arc::from(lease),
+        }
+    }
+}
+
 /// What a verified read hands out: **only verified content**.
 #[derive(Debug)]
 pub enum VerifiedContent {
@@ -298,8 +323,9 @@ pub struct VerifiedSpool {
     identity: SpoolIdentity,
     /// The verified length of the content.
     pub length: u64,
-    /// The spool reservation; dies with the spool.
-    lease: Box<dyn VerifiedLease>,
+    /// The spool reservation; dies with the spool and with the last
+    /// handle of it.
+    lease: Arc<dyn VerifiedLease>,
     /// How many descriptors the servings of this spool have opened: a
     /// streaming serving opens ONE proved descriptor for its whole
     /// transfer, so the number measures the reopenings the deliveries
@@ -312,6 +338,20 @@ impl VerifiedSpool {
     /// the spool, on any exit.
     pub fn the_reservation(&self) -> &dyn VerifiedLease {
         self.lease.as_ref()
+    }
+
+    /// A handle of the reservation this spool holds, shareable with
+    /// whoever carries its bytes.
+    ///
+    /// The bytes of a spooled serving can outlive the spool that served
+    /// them: the frame may be cloned or copied into a connection
+    /// buffer while the spool is already gone. The handle says so, and
+    /// the reservation dies with the LAST holder of it -- the spool
+    /// included -- and not before.
+    pub fn the_lease_handle(&self) -> VerifiedLeaseHandle {
+        VerifiedLeaseHandle {
+            lease: Arc::clone(&self.lease),
+        }
     }
 
     /// The verified length of the content the spool holds.
@@ -904,7 +944,7 @@ impl VerifiedReader {
             path,
             identity,
             length: declared,
-            lease: Box::new(OwnedLease(lease)),
+            lease: Arc::new(OwnedLease(lease)),
             serving_opens: std::sync::atomic::AtomicU64::new(0),
         }))
     }

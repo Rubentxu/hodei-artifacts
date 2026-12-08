@@ -22,6 +22,7 @@
 #![allow(dead_code)]
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use aws_credential_types::Credentials;
 use aws_sdk_s3::Client;
@@ -45,10 +46,27 @@ pub enum Conditions {
     Conflict409,
 }
 
+/// What the double answers: a whole response, or a response whose body
+/// is written in chunks -- the object is streamed from the store it
+/// lives in, never copied whole into the answer.
+enum TheAnswer {
+    /// The whole response, head and body.
+    Whole(Vec<u8>),
+    /// The head of the response and the body to write in chunks.
+    Streamed { head: Vec<u8>, body: Arc<Vec<u8>> },
+}
+
+/// The size of the chunks a streamed body goes out in: small enough
+/// that the reader never holds the object, big enough that the answer
+/// is not a request per kilobyte.
+const THE_CHUNK: usize = 64 * 1024;
+
 /// One stored version of one key: bytes, its ETag and the metadata map.
 struct Version {
     etag: String,
-    bytes: Vec<u8>,
+    /// The bytes, shared: a GET streams them from here without copying
+    /// the object whole into the answering connection.
+    bytes: Arc<Vec<u8>>,
     metadata: BTreeMap<String, String>,
 }
 
@@ -94,6 +112,17 @@ pub struct ConditionalDouble {
     acks_to_lose: std::sync::atomic::AtomicU64,
     /// How many acknowledgments were lost so far.
     lost_acks: std::sync::atomic::AtomicU64,
+    /// How many reads are still to be refused: the next `HeadObject` or
+    /// `GetObject` that arrives is answered `403`, the code no client
+    /// retries, so the store learns that it cannot look.
+    reads_to_refuse: std::sync::atomic::AtomicU64,
+    /// How many deletions are still to be refused: the next
+    /// `DeleteObject` that arrives is answered `403`.
+    deletes_to_refuse: std::sync::atomic::AtomicU64,
+    /// How many reads were refused so far.
+    refused_reads: std::sync::atomic::AtomicU64,
+    /// How many deletions were refused so far.
+    refused_deletes: std::sync::atomic::AtomicU64,
 }
 
 impl ConditionalDouble {
@@ -110,6 +139,10 @@ impl ConditionalDouble {
             gets_served: std::sync::atomic::AtomicU64::new(0),
             acks_to_lose: std::sync::atomic::AtomicU64::new(0),
             lost_acks: std::sync::atomic::AtomicU64::new(0),
+            reads_to_refuse: std::sync::atomic::AtomicU64::new(0),
+            deletes_to_refuse: std::sync::atomic::AtomicU64::new(0),
+            refused_reads: std::sync::atomic::AtomicU64::new(0),
+            refused_deletes: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -163,7 +196,8 @@ impl ConditionalDouble {
         let Some(current) = versions.last_mut() else {
             return false;
         };
-        let Some(last) = current.bytes.last_mut() else {
+        let bytes = Arc::make_mut(&mut current.bytes);
+        let Some(last) = bytes.last_mut() else {
             return false;
         };
         *last = last.wrapping_add(0x5A);
@@ -174,6 +208,53 @@ impl ConditionalDouble {
     pub fn conditional_requests_seen(&self) -> u64 {
         self.conditional_requests
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Arms the refusal of the next `count` reads: every `HeadObject`
+    /// and every `GetObject` that arrives is answered `403 AccessDenied`,
+    /// the code no client retries. The store learns that it cannot
+    /// look, and the look it needed never happens.
+    pub fn refuse_the_next_reads(&self, count: u64) {
+        self.reads_to_refuse
+            .store(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Arms the refusal of the next `count` deletions: every
+    /// `DeleteObject` that arrives is answered `403 AccessDenied`. The
+    /// deletion never happens, and the caller is told so.
+    pub fn refuse_the_next_deletes(&self, count: u64) {
+        self.deletes_to_refuse
+            .store(count, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// How many reads were refused so far.
+    pub fn refused_reads(&self) -> u64 {
+        self.refused_reads
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many deletions were refused so far.
+    pub fn refused_deletes(&self) -> u64 {
+        self.refused_deletes
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The keys the bucket holds under the staging prefix: the
+    /// leftovers a publication left behind, whether it is still there
+    /// or not.
+    pub fn staging_objects(&self, bucket: &str) -> Vec<String> {
+        let buckets = self.buckets.lock().unwrap();
+        let Some(bucket) = buckets.get(bucket) else {
+            return Vec::new();
+        };
+        let mut keys: Vec<String> = bucket
+            .objects
+            .keys()
+            .filter(|key| key.starts_with("staging/"))
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
     }
 
     /// How many requests carried a `Content-MD5` so far.
@@ -232,7 +313,7 @@ impl ConditionalDouble {
             .objects
             .get(key)
             .and_then(|versions| versions.last())
-            .map(|version| version.bytes.clone())
+            .map(|version| version.bytes.as_ref().clone())
     }
 
     /// The HTTP endpoint the SDK client is pointed at.
@@ -290,22 +371,36 @@ impl ConditionalDouble {
             let _ = stream.shutdown().await;
             return;
         };
-        let _ = stream.write_all(&answer).await;
+        match answer {
+            TheAnswer::Whole(bytes) => {
+                let _ = stream.write_all(&bytes).await;
+            }
+            TheAnswer::Streamed { head, body } => {
+                // The body goes out in chunks: the stored object is
+                // never copied whole into the answering connection, so
+                // a reader that streams it does not pay for a copy it
+                // never asked for.
+                let _ = stream.write_all(&head).await;
+                for chunk in body.chunks(THE_CHUNK) {
+                    let _ = stream.write_all(chunk).await;
+                }
+            }
+        }
         let _ = stream.flush().await;
         let _ = stream.shutdown().await;
     }
 
-    async fn route(&self, request: &Request) -> Option<Vec<u8>> {
+    async fn route(&self, request: &Request) -> Option<TheAnswer> {
         let (bucket, key) = split_path(&request.path);
         let query = Query::parse(&request.query);
         let Some(bucket) = bucket else {
-            return Some(xml_respond(
+            return Some(TheAnswer::Whole(xml_respond(
                 400,
                 "InvalidArgument",
                 "the double serves bucketed paths",
-            ));
+            )));
         };
-        Some(match request.method.as_str() {
+        Some(TheAnswer::Whole(match request.method.as_str() {
             "HEAD" if key.is_none() => respond(
                 200,
                 &[],
@@ -315,7 +410,13 @@ impl ConditionalDouble {
                 ],
                 true,
             ),
-            "HEAD" => self.head_object(bucket, key.expect("the object key")),
+            "HEAD" => {
+                if self.refuse_a_read() {
+                    xml_respond(403, "AccessDenied", "the read was refused")
+                } else {
+                    self.head_object(bucket, key.expect("the object key"))
+                }
+            }
             "PUT" if key.is_none() => respond(200, &[], &[("Content-Length", "0")], true),
             "PUT" if query.has("partNumber") => self.upload_part(bucket, &query, &request.body),
             "PUT" => {
@@ -338,13 +439,58 @@ impl ConditionalDouble {
                 self.complete_upload(bucket, key.expect("the object key"), &query, request)
             }
             "DELETE" if query.has("uploadId") => respond(204, &[], &[], true),
-            "DELETE" => self.delete_object(bucket, key.expect("the object key"), request),
+            "DELETE" => {
+                if self.refuse_a_delete() {
+                    xml_respond(403, "AccessDenied", "the deletion was refused")
+                } else {
+                    self.delete_object(bucket, key.expect("the object key"), request)
+                }
+            }
             "GET" if key.is_none() && query.has("uploads") => self.list_uploads(bucket),
             "GET" if key.is_none() => self.list_objects(bucket),
             "GET" if query.has("uploadId") => self.list_parts(bucket, &query),
-            "GET" => self.get_object(bucket, key.expect("the object key"), request),
+            "GET" => {
+                if self.refuse_a_read() {
+                    xml_respond(403, "AccessDenied", "the read was refused")
+                } else {
+                    return Some(self.get_object(bucket, key.expect("the object key"), request));
+                }
+            }
             _ => xml_respond(405, "MethodNotAllowed", "the double does not serve this"),
-        })
+        }))
+    }
+
+    /// Spends one armed read refusal, if any is left: the read is
+    /// answered with a refusal nobody retries.
+    fn refuse_a_read(&self) -> bool {
+        if self
+            .reads_to_refuse
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            return false;
+        }
+        self.reads_to_refuse
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.refused_reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    }
+
+    /// Spends one armed deletion refusal, if any is left.
+    fn refuse_a_delete(&self) -> bool {
+        if self
+            .deletes_to_refuse
+            .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
+        {
+            return false;
+        }
+        self.deletes_to_refuse
+            .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        self.refused_deletes
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
     }
 
     /// The HEAD of an object: the metadata a `head_marker` or a stamp
@@ -400,7 +546,7 @@ impl ConditionalDouble {
             .or_default()
             .push(Version {
                 etag: etag.clone(),
-                bytes: request.body.clone(),
+                bytes: Arc::new(request.body.clone()),
                 metadata,
             });
         drop(buckets);
@@ -467,7 +613,7 @@ impl ConditionalDouble {
                 .get(source_bucket)
                 .and_then(|bucket| bucket.objects.get(source_key))
                 .and_then(|versions| versions.last())
-                .map(|version| (version.bytes.clone(), version.etag.clone()))
+                .map(|version| (Arc::clone(&version.bytes), version.etag.clone()))
         };
         let Some((bytes, source_etag)) = current else {
             return xml_respond(404, "NoSuchKey", "the copy source does not exist");
@@ -544,7 +690,7 @@ impl ConditionalDouble {
         respond(204, &[], &[], true)
     }
 
-    fn get_object(&self, bucket: &str, key: &str, request: &Request) -> Vec<u8> {
+    fn get_object(&self, bucket: &str, key: &str, request: &Request) -> TheAnswer {
         let wanted_range = request.header("range");
         let current = {
             let buckets = self.buckets.lock().unwrap();
@@ -552,10 +698,10 @@ impl ConditionalDouble {
                 .get(bucket)
                 .and_then(|bucket| bucket.objects.get(key))
                 .and_then(|versions| versions.last())
-                .map(|version| (version.bytes.clone(), version.etag.clone()))
+                .map(|version| (Arc::clone(&version.bytes), version.etag.clone()))
         };
         let Some((bytes, etag)) = current else {
-            return xml_respond(404, "NoSuchKey", "the key does not exist");
+            return TheAnswer::Whole(xml_respond(404, "NoSuchKey", "the key does not exist"));
         };
         if wanted_range.is_none() {
             self.gets_served
@@ -566,14 +712,18 @@ impl ConditionalDouble {
         {
             let window = bytes[first as usize..(last + 1) as usize].to_vec();
             let content_range = format!("bytes {first}-{last}/{}", bytes.len());
-            return respond(
+            return TheAnswer::Whole(respond(
                 206,
                 &window,
                 &[("ETag", &etag), ("Content-Range", &content_range)],
                 false,
-            );
+            ));
         }
-        respond(200, &bytes, &[("ETag", &etag)], false)
+        // The whole object, streamed: the head declares its length and
+        // the body goes out in chunks, so the reader decides what it
+        // holds and the double never copies the object whole.
+        let head = the_head(200, &[("ETag", &etag)], false, bytes.len());
+        TheAnswer::Streamed { head, body: bytes }
     }
 
     fn create_upload(&self, bucket: &str, key: &str) -> Vec<u8> {
@@ -658,7 +808,7 @@ impl ConditionalDouble {
             .or_default()
             .push(Version {
                 etag: etag.clone(),
-                bytes,
+                bytes: Arc::new(bytes),
                 metadata: BTreeMap::new(),
             });
         let body = format!(
@@ -910,6 +1060,17 @@ fn xml_respond(status: u16, code: &str, message: &str) -> Vec<u8> {
 /// One HTTP/1.1 response. A bodyless answer (HEAD, 204) carries no
 /// auto Content-Length: its headers name whatever lengths are honest.
 fn respond(status: u16, body: &[u8], headers: &[(&str, &str)], bodyless: bool) -> Vec<u8> {
+    let mut bytes = the_head(status, headers, bodyless, body.len());
+    if !bodyless {
+        bytes.extend_from_slice(body);
+    }
+    bytes
+}
+
+/// The head of one HTTP/1.1 response, with the length of the body it
+/// announces: a bodyless answer (HEAD, 204) carries no auto
+/// Content-Length, and its headers name whatever lengths are honest.
+fn the_head(status: u16, headers: &[(&str, &str)], bodyless: bool, body_length: usize) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         204 => "No Content",
@@ -934,12 +1095,8 @@ fn respond(status: u16, body: &[u8], headers: &[(&str, &str)], bodyless: bool) -
     if bodyless {
         out.push_str("Connection: close\r\n\r\n");
     } else {
-        out.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        out.push_str(&format!("Content-Length: {body_length}\r\n"));
         out.push_str("Content-Type: application/xml\r\nConnection: close\r\n\r\n");
     }
-    let mut bytes = out.into_bytes();
-    if !bodyless {
-        bytes.extend_from_slice(body);
-    }
-    bytes
+    out.into_bytes()
 }
