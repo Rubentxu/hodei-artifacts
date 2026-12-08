@@ -2278,12 +2278,81 @@ fn new_staging_key() -> String {
 /// store returned, with which the commit claims it.
 type UploadedPart = Result<CompletedPart, BlobError>;
 
-/// A part in flight and the bytes reservation it carries (HSP-403): the
-/// reservation lives exactly as long as the part's bytes do, and dies
-/// when the part is collected -- collected, failed, aborted or dropped.
-struct PendingPart {
-    handle: tokio::task::JoinHandle<UploadedPart>,
-    _budget: Option<Box<dyn BytesGuard>>,
+/// A part in flight: the worker that uploads it.
+///
+/// The reservation that names the part's bytes lives INSIDE the worker,
+/// not beside it: the reservation's life is the work's life. It returns
+/// exactly once, when the work really ends -- uploaded, failed, or
+/// collected by the runtime after the abort -- and never before.
+///
+/// The handle's drop REQUESTS the task's termination, so a wait that is
+/// cancelled -- or a session that dies -- asks the worker to stop
+/// instead of leaving it writing against a session that no longer
+/// exists. The request is delivered by the runtime, which collects the
+/// task; the reservation the task carries returns with it.
+struct PartWorker {
+    handle: Option<tokio::task::JoinHandle<UploadedPart>>,
+}
+
+impl PartWorker {
+    /// The worker of the given task.
+    fn of(handle: tokio::task::JoinHandle<UploadedPart>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    /// Waits for the worker within the given window. When the window
+    /// expires, the worker is stopped AND joined before the verdict
+    /// travels: the part's bytes reservation returns only then, and no
+    /// part that was given up for lost is ever recorded.
+    async fn wait_for(&mut self, within: Duration) -> Result<CompletedPart, BlobError> {
+        let outcome = {
+            let handle = self
+                .handle
+                .as_mut()
+                .expect("the worker of the part is still waiting");
+            tokio::time::timeout(within, handle).await
+        };
+        match outcome {
+            Ok(Ok(Ok(part))) => Ok(part),
+            Ok(Ok(Err(error))) => Err(error),
+            Ok(Err(joined)) => Err(S3BlobStore::unavailable("join the part upload", joined)),
+            Err(_elapsed) => {
+                // The wait is over and the verdict is the timeout; the
+                // worker dies here, joined, before the verdict travels.
+                // The part it may have written on the server is not
+                // recorded, so no complete ever claims it: the
+                // session's own abort -- or the reaper at worst --
+                // closes the upload it belonged to.
+                self.stop().await;
+                Err(S3BlobStore::unavailable(
+                    "upload a part",
+                    "the object store did not answer within the timeout",
+                ))
+            }
+        }
+    }
+
+    /// Stops the worker and waits until it is really gone.
+    async fn stop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+            let _ = handle.await;
+        }
+    }
+}
+
+impl Drop for PartWorker {
+    fn drop(&mut self) {
+        // The worker does not outlive whoever held it: the request to
+        // stop travels to the runtime, which collects the task. The
+        // reservation the task carries returns with that collection --
+        // not before, and not twice.
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
 }
 
 /// The write route a session was opened for (HSP-412). The route is
@@ -2358,7 +2427,7 @@ pub struct S3BlobWriteSession {
     /// The bytes reservation of the part BEING BUILT, up to `part_size`.
     buffer_budget: Option<Box<dyn BytesGuard>>,
     buffer: Vec<u8>,
-    pending: VecDeque<PendingPart>,
+    pending: VecDeque<PartWorker>,
     completed: Vec<CompletedPart>,
     part_number: i32,
     hasher: Sha256,
@@ -2473,11 +2542,11 @@ impl S3BlobWriteSession {
         // The session's own memory shape is enforced by waiting, not by
         // accumulating.
         while self.pending.len() >= self.config.max_inflight_parts {
-            let PendingPart { handle, _budget } = self
+            let worker = self
                 .pending
                 .pop_front()
                 .expect("habia trozos en vuelo para esperar");
-            self.collect_a_part(handle, _budget, self.config.the_part_timeout)
+            self.collect_a_part(worker, self.config.the_part_timeout)
                 .await?;
         }
         // The upload materializes HERE, the first time a part flies --
@@ -2531,6 +2600,11 @@ impl S3BlobWriteSession {
         // route's witness does not lose it.
         self.counters.the_part_uploaded();
         let handle = tokio::spawn(async move {
+            // The reservation the part carries belongs to the WORK, not
+            // to whoever holds the handle: it travels inside the task
+            // and returns when the task really ends -- uploaded, failed
+            // or collected by the runtime -- never before.
+            let _reservation = flying_budget;
             let mut request = client
                 .upload_part()
                 .bucket(&bucket)
@@ -2550,69 +2624,37 @@ impl S3BlobWriteSession {
                 .set_e_tag(sent.e_tag().map(|etag| etag.to_string()))
                 .build())
         });
-        // The flying part keeps its bytes reservation until it is
-        // collected (HSP-403).
-        self.pending.push_back(PendingPart {
-            handle,
-            _budget: flying_budget,
-        });
+        // The flying part keeps its bytes reservation until its work
+        // ends.
+        self.pending.push_back(PartWorker::of(handle));
         Ok(())
     }
 
     /// Collects a finished part and records it for the commit. The wait
-    /// owns the part's worker: the handle stays here the whole time, so
+    /// owns the part's worker: the worker stays here the whole time, so
     /// an expired wait is not a detach -- the task is aborted and joined
     /// BEFORE the verdict travels, and the part's bytes reservation is
     /// released only then. A part given up for lost never keeps writing
     /// with its bytes already returned to the budget.
     async fn collect_a_part(
         &mut self,
-        mut handle: tokio::task::JoinHandle<UploadedPart>,
-        budget: Option<Box<dyn BytesGuard>>,
+        mut worker: PartWorker,
         within: Duration,
     ) -> Result<(), BlobError> {
-        let part = match tokio::time::timeout(within, &mut handle).await {
-            Ok(Ok(Ok(part))) => {
-                // The part's bytes left this process: its reservation too.
-                drop(budget);
-                part
-            }
-            Ok(Ok(Err(error))) => {
-                drop(budget);
-                return Err(error);
-            }
-            Ok(Err(joined)) => {
-                drop(budget);
-                return Err(S3BlobStore::unavailable("join the part upload", joined));
-            }
-            Err(_elapsed) => {
-                // The wait is over and the verdict is the timeout; the
-                // worker dies here, joined, before its reservation goes
-                // back. The part it may have written on the server is
-                // not recorded, so no complete ever claims it: the
-                // session's own abort -- or the reaper at worst --
-                // closes the upload it belonged to.
-                handle.abort();
-                let _ = handle.await;
-                drop(budget);
-                return Err(S3BlobStore::unavailable(
-                    "upload a part",
-                    "the object store did not answer within the timeout",
-                ));
-            }
-        };
+        let part = worker.wait_for(within).await?;
         self.completed.push(part);
         Ok(())
     }
 
     /// Discards the in-progress write: aborts the upload -- if it ever
-    /// materialized -- and publishes nothing.
+    /// materialized -- and publishes nothing. The parts in flight are
+    /// stopped AND joined before the discard returns, so no worker
+    /// writes against a session that is already gone.
     async fn discard(&mut self) {
         self.open = false;
         self.buffer.clear();
-        for PendingPart { handle, _budget } in self.pending.drain(..) {
-            handle.abort();
-            drop(_budget);
+        while let Some(mut worker) = self.pending.pop_front() {
+            worker.stop().await;
         }
         self.drop_the_upload().await;
     }
@@ -3469,8 +3511,8 @@ impl BlobWriteSession for S3BlobWriteSession {
             // final part is the only one that may be shorter than the
             // budget.
             self.flush_part(true).await?;
-            while let Some(PendingPart { handle, _budget }) = self.pending.pop_front() {
-                self.collect_a_part(handle, _budget, self.config.the_part_timeout)
+            while let Some(worker) = self.pending.pop_front() {
+                self.collect_a_part(worker, self.config.the_part_timeout)
                     .await?;
             }
         }
@@ -3566,9 +3608,12 @@ impl BlobWriteSession for S3BlobWriteSession {
         // returns, and with it the sessions-class slot (HSP-403).
         drop(self.buffer_budget.take());
         drop(self._session_slot.take());
-        for PendingPart { handle, _budget } in self.pending.drain(..) {
-            handle.abort();
-            drop(_budget);
+        // The parts in flight are stopped AND joined before the abort
+        // returns: the verdict travels only after every worker is dead,
+        // and the reservation each of them carried comes back with its
+        // own end.
+        while let Some(mut worker) = self.pending.pop_front() {
+            worker.stop().await;
         }
         // Nothing ever materialized: there is also nothing to abort in
         // the store (HSP-412). A materialized upload dies here even with
@@ -3661,10 +3706,10 @@ impl BlobWriteSession for S3BlobWriteSession {
             ));
         }
         self.open = false;
-        for PendingPart { handle, _budget } in self.pending.drain(..) {
-            handle.abort();
-            drop(_budget);
-        }
+        // The writer is released, not waited for: the workers in flight
+        // are asked to stop, and the reservation each of them carried
+        // comes back when the runtime collects the task.
+        self.pending.clear();
         Ok(())
     }
 
@@ -3687,8 +3732,8 @@ impl BlobWriteSession for S3BlobWriteSession {
     /// buffer does not leave the process, and the client resends it against the
     /// `Range` that the authority declares.
     async fn flush_durable(&mut self) -> Result<u64, BlobError> {
-        while let Some(PendingPart { handle, _budget }) = self.pending.pop_front() {
-            self.collect_a_part(handle, _budget, self.config.the_part_timeout)
+        while let Some(worker) = self.pending.pop_front() {
+            self.collect_a_part(worker, self.config.the_part_timeout)
                 .await?;
         }
         Ok(self.written - self.buffer.len() as u64)
@@ -3705,10 +3750,12 @@ impl Drop for S3BlobWriteSession {
         // runtime; if there is no runtime, the bucket lifecycle (or the
         // staging lifecycle policy) collects it.
         self.open = false;
-        for PendingPart { handle, _budget } in self.pending.drain(..) {
-            handle.abort();
-            drop(_budget);
-        }
+        // The workers in flight are asked to stop. The drop cannot wait
+        // for them -- it is synchronous -- but it does not need to: the
+        // reservation each worker carried lives inside the work, so it
+        // comes back when the runtime collects the task, and never
+        // before the work is really over.
+        self.pending.clear();
         // With a journal, the multipart's destination is decided by the authority:
         // a local handle that dies (evicted cache, replica that continues)
         // does NOT abort another replica's upload.
