@@ -84,6 +84,7 @@ use hodei_catalog::{
     cargo::{self, CargoError, CompositionError, OfferedLine, Route},
 };
 use hodei_evidence::ContentDigest;
+use hodei_hub::blob::BlobError;
 use serde_json::{Value, json};
 use url::Url;
 
@@ -1224,6 +1225,22 @@ async fn the_upstream_target(
         .map_err(|_| Failure::plain(StatusCode::BAD_GATEWAY, "the upstream dl is not a URL"))
 }
 
+/// The verdict of a blob the proxy route could not read.
+///
+/// The bytes the store holds are not the bytes the digest names: that
+/// is a verdict about the CONTENT, never an internal fault of this
+/// service. The client is told the upstream is not to be trusted (a
+/// bad gateway), and whoever composes across origins stops here
+/// instead of walking past to another member.
+fn the_proxy_blob_error(error: &BlobError) -> RawApiError {
+    match error {
+        BlobError::Corrupted { .. } | BlobError::DigestMismatch { .. } => {
+            RawApiError::Untrustworthy("the cached content does not match the expected digest")
+        }
+        other => the_blob_error(other),
+    }
+}
+
 /// The bytes of a document served by the proxy; a HEAD does not read them.
 async fn proxy_bytes(
     state: &AppState,
@@ -1237,7 +1254,7 @@ async fn proxy_bytes(
     Ok(store
         .get(&asset.digest)
         .await
-        .map_err(|error| the_blob_error(&error))?
+        .map_err(|error| the_proxy_blob_error(&error))?
         .to_vec())
 }
 
@@ -1941,6 +1958,51 @@ mod tests {
                 first: a,
                 second: b
             }
+        );
+    }
+
+    /// The proxy route refuses the bytes that are not the bytes their
+    /// digest names with an integrity verdict: the client is told the
+    /// upstream is not to be trusted, and whoever composes across
+    /// origins stops here instead of walking past it to another member.
+    #[test]
+    fn hsp423_the_proxy_route_refuses_corrupted_bytes_with_a_bad_gateway() {
+        let expected = ContentDigest::of_bytes(b"the bytes the digest names");
+        let found = ContentDigest::of_bytes(b"the bytes that are there");
+
+        let corrupted = super::the_proxy_blob_error(&BlobError::Corrupted {
+            expected: expected.clone(),
+            found: found.clone(),
+        });
+        assert_eq!(
+            corrupted.the_verdict().0,
+            StatusCode::BAD_GATEWAY,
+            "corrupted bytes are a verdict about the content, never an \
+             internal fault: {corrupted:?}"
+        );
+
+        let mismatch = super::the_proxy_blob_error(&BlobError::DigestMismatch { expected, found });
+        assert_eq!(
+            mismatch.the_verdict().0,
+            StatusCode::BAD_GATEWAY,
+            "a digest that does not match the bytes is a verdict about the \
+             content, never an internal fault: {mismatch:?}"
+        );
+
+        // The other verdicts of the route are untouched: a missing
+        // document is still a miss and an unavailable store is still an
+        // outage.
+        assert_eq!(
+            super::the_proxy_blob_error(&BlobError::NotFound)
+                .the_verdict()
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            super::the_proxy_blob_error(&BlobError::Unavailable("the store is down".to_owned()))
+                .the_verdict()
+                .0,
+            StatusCode::SERVICE_UNAVAILABLE
         );
     }
 }

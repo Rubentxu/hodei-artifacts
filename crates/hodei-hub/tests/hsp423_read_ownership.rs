@@ -23,7 +23,10 @@ use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{
     BlobError, BlobReadSession, BlobStore, FileBlobStore, ReadPolicy, ReadRequest, ReadSessionInfo,
 };
-use hodei_hub::verified_read::{VerifiedContent, VerifiedReadError, VerifiedReader};
+use hodei_hub::verified_read::{
+    SpoolRefusal, VerifiedContent, VerifiedLease, VerifiedReadError, VerifiedReadGate,
+    VerifiedReader,
+};
 use tempfile::TempDir;
 
 /// One transport frame, the way the native sessions serve.
@@ -526,5 +529,122 @@ async fn a_serving_refuses_a_name_that_stopped_proving_the_verified_file() {
             .count(),
         0,
         "the refused serving cleaned the private file"
+    );
+}
+
+/// The gate of the lease witness: it lends one reservation and counts
+/// the moment it is handed back.
+struct TheCountingGate {
+    live: Arc<AtomicU64>,
+    deaths: Arc<AtomicU64>,
+}
+
+#[async_trait::async_trait]
+impl VerifiedReadGate for TheCountingGate {
+    async fn acquire_buffer(&self, _bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal> {
+        Ok(Box::new(self.the_lease()))
+    }
+
+    async fn acquire_spool(&self, _bytes: u64) -> Result<Box<dyn VerifiedLease>, SpoolRefusal> {
+        Ok(Box::new(self.the_lease()))
+    }
+}
+
+impl TheCountingGate {
+    /// The lease the gate lends: alive from now, and counted once when
+    /// it is handed back.
+    fn the_lease(&self) -> TheDyingLease {
+        self.live.fetch_add(1, Ordering::SeqCst);
+        TheDyingLease {
+            live: Arc::clone(&self.live),
+            deaths: Arc::clone(&self.deaths),
+        }
+    }
+}
+
+/// The lease of the gate: it counts itself alive while it is held, and
+/// counts its own death exactly once.
+#[derive(Debug)]
+struct TheDyingLease {
+    live: Arc<AtomicU64>,
+    deaths: Arc<AtomicU64>,
+}
+
+impl VerifiedLease for TheDyingLease {}
+
+impl Drop for TheDyingLease {
+    fn drop(&mut self) {
+        self.live.fetch_sub(1, Ordering::SeqCst);
+        self.deaths.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// The reservation of a spool outlives the spool that lent it when a
+/// handle of it travels with the bytes: the handle shares the
+/// ownership of the reservation, and the reservation is handed back
+/// exactly once -- when the last holder lets it go, never before.
+#[tokio::test]
+async fn hsp423_the_spool_reservation_survives_the_spool_that_lent_it() {
+    let directory = TempDir::new().expect("the cas directory");
+    let store = FileBlobStore::new(directory.path()).expect("the cas store");
+    let content = the_spooled_content();
+    let digest = store.put(&content).await.expect("the blob is stored");
+
+    let spool_place = TempDir::new().expect("the spool directory");
+    let live = Arc::new(AtomicU64::new(0));
+    let deaths = Arc::new(AtomicU64::new(0));
+    let gate = Arc::new(TheCountingGate {
+        live: Arc::clone(&live),
+        deaths: Arc::clone(&deaths),
+    });
+    let reader = VerifiedReader::strict(
+        Arc::new(store),
+        Some(gate),
+        spool_place.path(),
+        FRAME as u64,
+    );
+    let content = reader
+        .the_whole(&digest, Some(the_spooled_content().len() as u64))
+        .await
+        .expect("the verified spool");
+    let VerifiedContent::OnSpool(spool) = content else {
+        panic!("the content is above the small limit: the spool carries it")
+    };
+
+    // The handle of the reservation travels with the bytes that carry
+    // it: it shares the ownership of the reservation the spool holds.
+    let handle = spool.the_lease_handle();
+    let mut serving = spool.the_serving().await.expect("the proved serving");
+    let bytes = serving
+        .the_interval(0, FRAME as u64)
+        .await
+        .expect("the chunk of the proved serving");
+    assert_eq!(bytes.len(), FRAME, "the serving reads the verified bytes");
+
+    // The spool and its serving are gone; the reservation is not.
+    drop(serving);
+    assert_eq!(
+        live.load(Ordering::SeqCst),
+        1,
+        "the reservation survives the spool that lent it: the bytes that \
+         carry it are still held"
+    );
+    assert_eq!(
+        deaths.load(Ordering::SeqCst),
+        0,
+        "the reservation has not been handed back while a holder of it \
+         lives"
+    );
+
+    drop(handle);
+    assert_eq!(
+        live.load(Ordering::SeqCst),
+        0,
+        "the reservation dies with the last holder of the handle"
+    );
+    assert_eq!(
+        deaths.load(Ordering::SeqCst),
+        1,
+        "the reservation is handed back exactly once"
     );
 }
