@@ -14,7 +14,10 @@
 //!   verification travels through ONE continuous read session, hashed as it
 //!   passes (the bounded transfer, consumed here): the
 //!   whole object is never collected in the process, and a restore pumps the
-//!   destination into the origin the same way;
+//!   destination into the origin the same way. The restored copy is read back
+//!   under the same ceiling, and the origin of a rollback is judged by bytes
+//!   under it too: a copy above the ceiling is the ceiling's own verdict, and
+//!   it is never a rollback;
 //! - **the origin is never deleted.** "Retiring" moves the exact version that
 //!   was observed aside (the store's versioned quarantine), which is reversible:
 //!   a rollback puts verified bytes back and flips the reads. Anything that
@@ -185,6 +188,25 @@ impl Relocated {
                 | Self::HoldsUnreadable
         )
     }
+}
+
+/// What the origin holds of a digest, judged by bytes under a ceiling. The
+/// ceiling is a verdict of its own: a copy above it is neither a good copy
+/// nor a damaged one.
+enum OriginHolds {
+    /// The bytes hash to the digest.
+    Yes,
+    /// The origin holds no copy.
+    Nothing,
+    /// The bytes hash to another digest.
+    Damaged,
+    /// The bytes grew past the ceiling while the verdict was being made.
+    Above {
+        /// The ceiling that stopped the read.
+        max: u64,
+    },
+    /// The origin could not be read.
+    Failed,
 }
 
 /// One entry of the report.
@@ -606,6 +628,54 @@ impl Relocator {
         .await
     }
 
+    /// What the origin holds of a digest, judged BY BYTES with a ceiling
+    /// that applies DURING the read: the size is measured first (the one
+    /// call that bounds the rest), and the verdict comes from ONE continuous
+    /// read session hashed incrementally. The whole object never passes
+    /// through the process.
+    ///
+    /// The verdicts keep their names: a copy that does not hash to the
+    /// digest is damaged, a copy that is not there is nothing, and a copy
+    /// that grows past the ceiling is the ceiling's own verdict.
+    async fn the_origin_holds(&self, digest: &ContentDigest, deadline: Instant) -> OriginHolds {
+        match self.blob(deadline, self.origin.length(digest)).await {
+            Ok(length) if length > self.max_blob_bytes => {
+                return OriginHolds::Above {
+                    max: self.max_blob_bytes,
+                };
+            }
+            Ok(_) => {}
+            Err(BlobError::NotFound) => return OriginHolds::Nothing,
+            Err(BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. }) => {
+                return OriginHolds::Damaged;
+            }
+            Err(error) => {
+                tracing::error!(%error, "the origin could not be measured");
+                return OriginHolds::Failed;
+            }
+        }
+        match self
+            .blob(
+                deadline,
+                transfer::verify_the_stream(self.origin.as_ref(), digest, self.max_blob_bytes),
+            )
+            .await
+        {
+            Ok(transfer::StreamVerdict::Sound) => OriginHolds::Yes,
+            Ok(transfer::StreamVerdict::Corrupt { .. }) => OriginHolds::Damaged,
+            Ok(transfer::StreamVerdict::Absent) => OriginHolds::Nothing,
+            Ok(transfer::StreamVerdict::Above { max }) => OriginHolds::Above { max },
+            Err(BlobError::NotFound) => OriginHolds::Nothing,
+            Err(BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. }) => {
+                OriginHolds::Damaged
+            }
+            Err(error) => {
+                tracing::error!(%error, "the origin could not be checked");
+                OriginHolds::Failed
+            }
+        }
+    }
+
     /// Puts verified bytes back in the origin, read from `source` THROUGH THE
     /// BOUNDED TRANSFER: one continuous read session pumped into a
     /// write session of the origin, hashed as they pass, published only by a
@@ -687,10 +757,47 @@ impl Relocator {
         }
         let stored = self.blob(deadline, self.origin.put(&bytes)).await;
         matches!(&stored, Ok(d) if d == digest)
-            && self
-                .blob(deadline, self.origin.verify(digest))
-                .await
-                .is_ok()
+            && self.the_origin_publishes_verified(digest, deadline).await
+    }
+
+    /// Reads the restored copy back from the origin and judges it BY BYTES:
+    /// one continuous read session, incremental hash, and the ceiling applied
+    /// while the bytes pass -- the object is never collected in the process.
+    ///
+    /// The verdicts keep their names and none of them is a published copy: a
+    /// copy that does not hash to the digest is not published, a copy that is
+    /// not there is not published, and a copy that grows past the ceiling is
+    /// the ceiling's own verdict.
+    async fn the_origin_publishes_verified(
+        &self,
+        digest: &ContentDigest,
+        deadline: Instant,
+    ) -> bool {
+        match self
+            .blob(
+                deadline,
+                transfer::verify_the_stream(self.origin.as_ref(), digest, self.max_blob_bytes),
+            )
+            .await
+        {
+            Ok(transfer::StreamVerdict::Sound) => true,
+            Ok(transfer::StreamVerdict::Corrupt { .. }) => {
+                tracing::error!(%digest, "the restored copy does not hash to its digest");
+                false
+            }
+            Ok(transfer::StreamVerdict::Absent) => {
+                tracing::error!(%digest, "the restored copy is not there");
+                false
+            }
+            Ok(transfer::StreamVerdict::Above { max }) => {
+                tracing::error!(%digest, max, "the restored copy is above the ceiling");
+                false
+            }
+            Err(error) => {
+                tracing::error!(%error, "the restored copy could not be read back");
+                false
+            }
+        }
     }
 
     /// The pumped half of a restore: one continuous read session into a write
@@ -726,10 +833,7 @@ impl Relocator {
                     )
                     .await;
                 let published = matches!(&committed, Ok(stored) if stored == digest)
-                    && self
-                        .blob(deadline, self.origin.verify(digest))
-                        .await
-                        .is_ok();
+                    && self.the_origin_publishes_verified(digest, deadline).await;
                 if !published {
                     let _ = write.abort().await;
                     tracing::error!(%digest, "the restored copy did not publish verified");
@@ -964,13 +1068,16 @@ impl Relocator {
         if entry.phase == Phase::Origin {
             return Relocated::Unchanged;
         }
-        // Reads only go back to an origin that verifies now.
-        match self.blob(deadline, self.origin.verify(digest)).await {
-            Ok(()) => {}
-            Err(BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. }) => {
-                return Relocated::OriginCorrupt;
-            }
-            Err(BlobError::NotFound) => {
+        // Reads only go back to an origin that verifies now. The verdict is
+        // made BY BYTES, in one bounded read session under the ceiling: the
+        // object is never collected in the process, and a copy that grows past
+        // the ceiling is the ceiling's own verdict -- never a rollback.
+        match self.the_origin_holds(digest, deadline).await {
+            OriginHolds::Yes => {}
+            OriginHolds::Damaged => return Relocated::OriginCorrupt,
+            OriginHolds::Above { max } => return Relocated::TooLarge { max },
+            OriginHolds::Failed => return Relocated::OriginFailed,
+            OriginHolds::Nothing => {
                 // The origin copy is gone: the rollback puts the destination's
                 // verified copy back, pumped through the bounded transfer. The
                 // outcomes keep their names: an absent or corrupt destination
@@ -985,10 +1092,6 @@ impl Relocator {
                 if !self.restore_origin(digest, deadline).await {
                     return Relocated::OriginFailed;
                 }
-            }
-            Err(error) => {
-                tracing::error!(%error, "the origin could not be checked");
-                return Relocated::OriginFailed;
             }
         }
         match self

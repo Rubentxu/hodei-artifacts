@@ -505,16 +505,51 @@ impl Inner {
                 return Err(RepairError::StoreFailed);
             }
         }
-        // A repair that is not read back is a claim, not a fact.
-        if !matches!(self.io(self.store.verify(digest)).await?, Ok(())) {
-            return Err(RepairError::StoreFailed);
-        }
+        // A repair that is not read back is a claim, not a fact. The readback
+        // is bounded: the bytes are hashed as they pass and the ceiling stops
+        // the read while it runs.
+        self.the_store_publishes_verified(digest).await?;
         Ok(RepairOutcome::Repaired {
             was,
             bytes_written: pumped.bytes,
             quarantined,
             elapsed_ms: elapsed_ms(started.elapsed()),
         })
+    }
+
+    /// Reads the repaired copy back and judges it BY BYTES: one continuous
+    /// read session, incremental hash, and the ceiling applied while the
+    /// bytes pass -- the object is never collected in the process.
+    ///
+    /// The verdicts keep their names and none of them is a repair in
+    /// disguise: a copy that does not hash to the digest is not published,
+    /// a copy that is not there is not published, and a copy that grows past
+    /// the ceiling is the ceiling's own verdict.
+    async fn the_store_publishes_verified(
+        &self,
+        digest: &ContentDigest,
+    ) -> Result<(), RepairError> {
+        match self
+            .io(transfer::verify_the_stream(
+                self.store.as_ref(),
+                digest,
+                self.max_bytes,
+            ))
+            .await?
+        {
+            Ok(StreamVerdict::Sound) => Ok(()),
+            Ok(StreamVerdict::Corrupt { .. }) => Err(RepairError::StoreFailed),
+            Ok(StreamVerdict::Absent) => Err(RepairError::StoreFailed),
+            Ok(StreamVerdict::Above { max }) => Err(RepairError::TooLarge { max }),
+            Err(BlobError::NotFound) => Err(RepairError::StoreFailed),
+            Err(BlobError::Corrupted { .. } | BlobError::LengthMismatch { .. }) => {
+                Err(RepairError::StoreFailed)
+            }
+            Err(error) => {
+                tracing::error!(%error, "the repaired copy could not be read back");
+                Err(RepairError::StoreFailed)
+            }
+        }
     }
 
     /// The materialized transfer: the source's own verified read takes over
@@ -579,10 +614,9 @@ impl Inner {
                 return Err(RepairError::StoreFailed);
             }
         }
-        // A repair that is not read back is a claim, not a fact.
-        if !matches!(self.io(self.store.verify(digest)).await?, Ok(())) {
-            return Err(RepairError::StoreFailed);
-        }
+        // A repair that is not read back is a claim, not a fact. The readback
+        // is bounded like every other: the bytes are hashed as they pass.
+        self.the_store_publishes_verified(digest).await?;
         Ok(RepairOutcome::Repaired {
             was,
             bytes_written: bytes.len() as u64,
