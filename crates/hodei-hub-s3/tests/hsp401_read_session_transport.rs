@@ -48,6 +48,7 @@ enum Bend {
     WrongStart,
     WrongLength,
     ExactChunked,
+    NoEnd,
     ExtraChunk,
     IgnoreRange,
 }
@@ -106,16 +107,25 @@ impl TheDouble {
     /// The client of the store, pointed at the double with path-style
     /// addressing, exactly as a deployment points at its endpoint.
     async fn a_client(&self) -> Client {
+        self.a_client_with_stall_protection(true).await
+    }
+
+    async fn a_client_with_stall_protection(&self, enabled: bool) -> Client {
         let credentials = Credentials::from_keys("test", "test", None);
         let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
             .credentials_provider(credentials)
             .load()
             .await;
-        let s3_config = aws_sdk_s3::config::Builder::from(&sdk)
+        let mut builder = aws_sdk_s3::config::Builder::from(&sdk)
             .endpoint_url(&self.endpoint)
-            .force_path_style(true)
-            .build();
+            .force_path_style(true);
+        if !enabled {
+            builder = builder.stalled_stream_protection(
+                aws_sdk_s3::config::StalledStreamProtectionConfig::disabled(),
+            );
+        }
+        let s3_config = builder.build();
         Client::from_conf(s3_config)
     }
 
@@ -228,7 +238,7 @@ async fn serve(
                 source_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
             }
         }
-        (Bend::ExactChunked | Bend::ExtraChunk, Some(asked)) => {
+        (Bend::ExactChunked | Bend::ExtraChunk | Bend::NoEnd, Some(asked)) => {
             let Some((start, end)) = the_range_bounds_of(asked) else {
                 return;
             };
@@ -244,6 +254,12 @@ async fn serve(
                 return;
             }
             source_bytes.fetch_add(end - start + 1, Ordering::SeqCst);
+            if bend_now == Bend::NoEnd {
+                let mut buffer = [0; 1];
+                let _ = stream.read(&mut buffer).await;
+                source_stopped.store(true, Ordering::SeqCst);
+                return;
+            }
             if bend_now == Bend::ExactChunked {
                 let _ = stream.write_all(b"0\r\n\r\n").await;
                 return;
@@ -584,6 +600,45 @@ async fn session_refuses_extra_chunk_after_the_range() {
     assert!(double.source_bytes.load(Ordering::SeqCst) < THE_SIZE);
     assert_eq!(double.the_gets(), 1);
     assert_eq!(double.the_heads(), 0);
+}
+
+#[tokio::test]
+async fn missing_body_end_is_bounded_even_without_sdk_stall_protection() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::NoEnd).await;
+    let client = double.a_client_with_stall_protection(false).await;
+    assert!(
+        !client
+            .config()
+            .stalled_stream_protection()
+            .unwrap()
+            .download_enabled()
+    );
+    let store = S3BlobStore::new(client, S3BlobConfig::new("range-test")).unwrap();
+    let digest = ContentDigest::of_bytes(&body);
+    let handle = tokio::spawn(async move { store.read_range(&digest, 4096, 1024).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while double.source_bytes.load(Ordering::SeqCst) != 1024 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the source sends the requested bytes");
+    let grace = aws_sdk_s3::config::StalledStreamProtectionConfig::enabled()
+        .build()
+        .grace_period();
+    let error = tokio::time::timeout(grace + std::time::Duration::from_secs(5), handle)
+        .await
+        .expect("the read must not wait forever for the end of the body")
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        matches!(&error, BlobError::Unavailable(message) if message.contains("did not end within the stalled-stream grace period"))
+    );
+    assert_eq!(double.the_gets(), 1);
+    assert_eq!(double.the_heads(), 0);
+    assert_eq!(double.source_bytes.load(Ordering::SeqCst), 1024);
+    double.wait_until_source_stops().await;
 }
 
 /// The empty interval spends the only HEAD the contract allows, and no

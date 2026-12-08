@@ -2850,26 +2850,43 @@ impl BlobReadSession for S3BlobReadSession {
                     return Err(error);
                 }
                 if next_read == self.info.length {
-                    // The declared interval is complete only at the end of
-                    // the response body. Stop on the first extra buffer.
-                    loop {
-                        match stream.try_next().await {
-                            Ok(None) => break,
-                            Ok(Some(extra)) if extra.is_empty() => continue,
-                            Ok(Some(extra)) => {
-                                self.counters.the_integrity_failure();
-                                self.open = false;
-                                self.stream = None;
-                                return Err(BlobError::LengthMismatch {
-                                    expected: self.info.length,
-                                    found: next_read.saturating_add(extra.len() as u64),
-                                });
+                    // Use the SDK's default stalled-stream grace period even
+                    // when the injected client disables its own protection.
+                    let grace = aws_sdk_s3::config::StalledStreamProtectionConfig::enabled()
+                        .build()
+                        .grace_period();
+                    let end = tokio::time::timeout(grace, async {
+                        loop {
+                            match stream.try_next().await {
+                                Ok(Some(extra)) if extra.is_empty() => continue,
+                                result => break result,
                             }
-                            Err(error) => {
-                                self.open = false;
-                                self.stream = None;
-                                return Err(S3BlobStore::unavailable("stream the content", error));
-                            }
+                        }
+                    })
+                    .await;
+                    match end {
+                        Ok(Ok(None)) => {}
+                        Ok(Ok(Some(extra))) => {
+                            self.counters.the_integrity_failure();
+                            self.open = false;
+                            self.stream = None;
+                            return Err(BlobError::LengthMismatch {
+                                expected: self.info.length,
+                                found: next_read.saturating_add(extra.len() as u64),
+                            });
+                        }
+                        Ok(Err(error)) => {
+                            self.open = false;
+                            self.stream = None;
+                            return Err(S3BlobStore::unavailable("stream the content", error));
+                        }
+                        Err(_) => {
+                            self.open = false;
+                            self.stream = None;
+                            return Err(S3BlobStore::unavailable(
+                                "finish the content",
+                                "the response body did not end within the stalled-stream grace period",
+                            ));
                         }
                     }
                     self.stream = None;
