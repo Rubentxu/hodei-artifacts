@@ -544,6 +544,9 @@ impl BlobStore for LocatedStore {
         Err(first_error.unwrap_or(BlobError::NotFound))
     }
 
+    /// The store's own verdict: the contract of the stores underneath, with
+    /// no promise about the bytes they consume to reach it. The read path
+    /// does not lean on it: the proof of a candidate is made by bytes.
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         first_that_answers!(self, digest, |store| store.verify(digest))
     }
