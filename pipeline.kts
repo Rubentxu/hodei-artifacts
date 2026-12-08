@@ -305,6 +305,20 @@ pipeline {
                                     // deriva una segunda copia y el veredicto tipado se
                                     // lee en contadores. En proceso, sin contenedores.
                                     "--test hsp428_cas_publication",
+                                    // La evidencia y el staging de la publicacion: la
+                                    // verificacion hashea en vuelo (el objeto nunca entra
+                                    // entero en el proceso), el sello del proveedor deja
+                                    // de decidir el veredicto y el staging vive hasta
+                                    // que la publicacion tiene veredicto terminal; la
+                                    // limpieza se cuenta como un resultado distinto.
+                                    // En proceso, sin contenedores.
+                                    "--test hsp428_evidence_and_staging",
+                                    "--test hsp428_staging_cleanup_accounting",
+                                    "--test hsp428_verification_by_bytes",
+                                    // El mapeo del origen sobre el destino que la
+                                    // peticion eligio y la igualdad acreditada de un
+                                    // digest: en proceso, sin grafo ni contenedores.
+                                    "--test hsp434_migration_mapping",
                                     "--test hsp123_migration_pure",
                                     "--test hsp124_quota_pure",
                                     "--test hsp134_risk_facts",
