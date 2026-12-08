@@ -5,9 +5,10 @@
 use serde_json::json;
 
 use hodei_artifacts_api::migration::{
-    AssetPlan, DestinationInfo, SourceAsset, SourceRepository, artifactory_info_to_asset,
-    artifactory_repositories_to_modalities, build_inventory, destination_of, importable_format,
-    mode_accepts_migration, nexus_items_to_assets, nexus_repositories_to_modalities, plan_assets,
+    AssetPlan, DestinationBinding, DestinationInfo, SourceAsset, SourceRepository,
+    artifactory_info_to_asset, artifactory_repositories_to_modalities, build_inventory,
+    destination_of, importable_format, mode_accepts_migration, nexus_items_to_assets,
+    nexus_repositories_to_modalities, plan_assets,
 };
 
 fn asset(repository: &str, format: &str, path: &str, sha256: Option<&str>) -> SourceAsset {
@@ -22,14 +23,18 @@ fn asset(repository: &str, format: &str, path: &str, sha256: Option<&str>) -> So
     }
 }
 
-fn destination(repository: &str, format: &str, mode: &str, allowed: bool) -> DestinationInfo {
-    DestinationInfo {
-        repository: repository.to_string(),
-        format: format.to_string(),
-        mode: mode.to_string(),
-        accepts_writes: mode == "hosted",
-        upload_allowed: allowed,
-    }
+/// A destination bound to the origin repository of the same name.
+fn destination(repository: &str, format: &str, mode: &str, allowed: bool) -> DestinationBinding {
+    DestinationBinding::new(
+        repository,
+        DestinationInfo {
+            repository: repository.to_string(),
+            format: format.to_string(),
+            mode: mode.to_string(),
+            accepts_writes: mode == "hosted",
+            upload_allowed: allowed,
+        },
+    )
 }
 
 #[test]

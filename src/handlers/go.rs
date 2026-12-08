@@ -1103,13 +1103,46 @@ fn body_response(
     response
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The detail of a catalog failure does not travel in the body: the
+    /// answer says what the catalog refused and nothing else.
+    #[test]
+    fn hsp434_the_catalog_detail_does_not_travel_in_the_body() {
+        let error = super::the_publication_error_ref(&CatalogError::InvalidRequest {
+            detail: "the storage said: dgraph query failed under /var/lib/dgraph".to_string(),
+        });
+        let (status, message) = error.the_verdict();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(
+            !message.contains("dgraph") && !message.contains("/var/lib"),
+            "the internal detail does not travel in the body: {message}"
+        );
+    }
+}
+
 /// The catalog error of a read: a read does not cause conflicts,
 /// but the translator knows what each variant means.
+///
+/// The answer says what the catalog refused and never what the
+/// catalog said about it: the detail of a storage failure is not the
+/// client's business, and it does not travel in the body.
 fn the_publication_error_ref(error: &CatalogError) -> RawApiError {
     match error {
         CatalogError::Denied { .. } => RawApiError::Forbidden,
         CatalogError::Missing { .. } => RawApiError::NotFound,
-        CatalogError::Unavailable { .. } | CatalogError::Corrupt { .. } => RawApiError::Internal,
-        other => RawApiError::BadRequest(Box::leak(other.to_string().into_boxed_str())),
+        CatalogError::Unavailable { .. }
+        | CatalogError::Corrupt { .. }
+        | CatalogError::SchemaMismatch { .. } => RawApiError::Internal,
+        CatalogError::Conflict { .. } => {
+            RawApiError::Conflict("the path already holds another content")
+        }
+        CatalogError::PreconditionFailed { .. } => RawApiError::PreconditionFailed,
+        CatalogError::ModeNotImplemented { .. } => RawApiError::NotFound,
+        CatalogError::InvalidRequest { .. } => {
+            RawApiError::BadRequest("the publication is not well formed")
+        }
     }
 }

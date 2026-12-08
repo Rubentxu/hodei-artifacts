@@ -42,8 +42,8 @@ use crate::handlers::{
     },
 };
 use crate::migration::{
-    self, AssetPlan, DestinationInfo, SourceAsset, SourceConfig, SourceKind, SourceRepository,
-    plan_assets,
+    self, AssetPlan, DestinationBinding, DestinationInfo, SourceAsset, SourceConfig, SourceKind,
+    SourceRepository, plan_assets,
 };
 use crate::proxy::fetch::{FetchError, OriginGetOptions, ProxyFetcher, Secret};
 
@@ -668,15 +668,11 @@ impl TheOrigin {
                 "the origin did not serve the artifact",
             ));
         }
-        if asset
-            .sha256
-            .as_deref()
-            .is_some_and(|declared| !declared.eq_ignore_ascii_case(&found_sha256))
-            || asset
-                .sha1
-                .as_deref()
-                .is_some_and(|declared| !declared.eq_ignore_ascii_case(&found_sha1))
-        {
+        if asset.sha256.as_deref().is_some_and(|declared| {
+            !migration::the_declared_checksum(declared, &found_sha256, "sha256")
+        }) || asset.sha1.as_deref().is_some_and(|declared| {
+            !migration::the_declared_checksum(declared, &found_sha1, "sha1")
+        }) {
             let _ = tokio::time::timeout_at(self.deadline, session.abort()).await;
             return Err(RawApiError::BadGateway(
                 "the content does not match the checksum the origin declared",
@@ -755,14 +751,14 @@ pub async fn inventory(
     let context = the_context(&state, &headers).await?;
     let client = TheOrigin::open(&state, &request.source)?;
     let (assets, modalities) = client.inventory_snapshot().await?;
-    let (destinations, _descriptors) = tokio::time::timeout_at(
+    let (bindings, _descriptors) = tokio::time::timeout_at(
         client.deadline,
         the_destinations(&state, &context, &assets, &request.destinations),
     )
     .await
     .map_err(|_| RawApiError::GatewayTimeout)??;
-    let plans = plan_assets(&assets, &destinations);
-    let report = migration::build_inventory(&assets, &plans, &modalities, &destinations);
+    let plans = plan_assets(&assets, &bindings);
+    let report = migration::build_inventory(&assets, &plans, &modalities, &bindings);
     Ok(Json(report).into_response())
 }
 
@@ -779,13 +775,13 @@ pub async fn import(
     let context = the_context(&state, &headers).await?;
     let client = TheOrigin::open(&state, &request.source)?;
     let assets = client.assets().await?;
-    let (destinations, descriptors) = tokio::time::timeout_at(
+    let (bindings, descriptors) = tokio::time::timeout_at(
         client.deadline,
         the_destinations(&state, &context, &assets, &request.destinations),
     )
     .await
     .map_err(|_| RawApiError::GatewayTimeout)??;
-    let plans = plan_assets(&assets, &destinations);
+    let plans = plan_assets(&assets, &bindings);
     // Migration publishes straight to the catalog and does not run the
     // admission gate (HSP-153). A destination that declares admission would
     // look gated and not be, so the run is refused before anything is read or
@@ -818,6 +814,7 @@ pub async fn import(
 
     let mut skipped: Vec<serde_json::Value> = Vec::new();
     let mut already_present: Vec<serde_json::Value> = Vec::new();
+    let mut conflicts: Vec<serde_json::Value> = Vec::new();
     let mut staged: Vec<(String, SourceAsset, ContentDigest, u64)> = Vec::new();
     let mut planned = 0usize;
 
@@ -845,11 +842,13 @@ pub async fn import(
         )
         .await
         .map_err(|_| RawApiError::GatewayTimeout)??;
-        // The incremental fast path: the origin declared a sha256, the
+        // The incremental fast path: the origin declared a digest, the
         // destination already holds exactly that content, and nothing
-        // needs to move.
+        // needs to move. The equality is on the value of the digest:
+        // a declaration that is not a well formed digest accredits
+        // nothing, and nothing is called present without proof.
         if let (Some(current), Some(declared)) = (current.as_ref(), asset.sha256.as_ref())
-            && declared.eq_ignore_ascii_case(&current.digest.value)
+            && migration::the_same_content(declared, &current.digest)
         {
             already_present.push(serde_json::json!({
                 "repository": destination,
@@ -866,16 +865,17 @@ pub async fn import(
             && current.digest != digest
         {
             // The destination holds other bytes under this path. The
-            // migration never replaces published content, and because
-            // this is found **before** any publish, the run can still
-            // stop clean.
-            return Err(RawApiError::Conflict(Box::leak(
-                format!(
-                    "the destination path {destination}/{} already holds another content",
-                    asset.path
-                )
-                .into_boxed_str(),
-            )));
+            // migration never replaces published content, so the path
+            // is left alone and the conflict is reported as a
+            // conflict: the digest the report carries is the one the
+            // destination stores, never the one the origin offered.
+            conflicts.push(serde_json::json!({
+                "repository": destination,
+                "path": asset.path,
+                "digest": current.digest.to_string(),
+                "reason": "the destination holds another content under this path",
+            }));
+            continue;
         }
         staged.push((destination, asset.clone(), digest, length));
     }
@@ -924,6 +924,16 @@ pub async fn import(
         .await
         .map_err(|_| RawApiError::GatewayTimeout)?
         {
+            // The catalog says the row was already there with this
+            // content: the equality is accredited by the catalog
+            // itself, so the asset is present and not imported.
+            Ok(outcome) if outcome.disposition == AssetDisposition::Unchanged => {
+                already_present.push(serde_json::json!({
+                    "repository": destination,
+                    "path": asset.path,
+                    "digest": outcome.reference.digest.to_string(),
+                }));
+            }
             Ok(outcome) => imported.push(serde_json::json!({
                 "repository": destination,
                 "path": asset.path,
@@ -931,25 +941,49 @@ pub async fn import(
                 "size_bytes": outcome.reference.size_bytes,
                 "created": matches!(outcome.disposition, AssetDisposition::Created),
             })),
-            Err(CatalogError::Conflict { .. }) => already_present.push(serde_json::json!({
-                "repository": destination,
-                "path": asset.path,
-                "digest": digest.to_string(),
-                "note": "a concurrent publication beat this run to the path",
-            })),
+            // The catalog refused the publication because the path
+            // holds another content. It is a conflict and it is
+            // reported as one: the digest the origin asked for is
+            // never presented as the one that is stored.
+            Err(CatalogError::Conflict { .. }) => {
+                let stored = tokio::time::timeout_at(
+                    client.deadline,
+                    the_current_asset(&state, &context, &destination, &asset.path),
+                )
+                .await
+                .map_err(|_| RawApiError::GatewayTimeout)
+                .ok()
+                .and_then(Result::ok)
+                .flatten();
+                let mut entry = serde_json::json!({
+                    "repository": destination,
+                    "path": asset.path,
+                    "reason": "the destination holds another content under this path",
+                });
+                if let Some(stored) = stored {
+                    entry["digest"] = serde_json::Value::String(stored.digest.to_string());
+                }
+                conflicts.push(entry);
+            }
             Err(error) => return Err(crate::handlers::raw::the_publication_error(&error)),
         }
     }
 
+    let imported_count = imported.len();
+    let already_present_count = already_present.len();
+    let conflicts_count = conflicts.len();
+    let skipped_count = skipped.len();
     Ok(Json(serde_json::json!({
         "imported": imported,
         "already_present": already_present,
+        "conflicts": conflicts,
         "skipped": skipped,
         "totals": {
             "planned": planned,
-            "imported": imported.len(),
-            "already_present": already_present.len(),
-            "skipped": skipped.len(),
+            "imported": imported_count,
+            "already_present": already_present_count,
+            "conflicts": conflicts_count,
+            "skipped": skipped_count,
         },
     }))
     .into_response())
@@ -961,37 +995,70 @@ pub async fn import(
 /// permission answer (`upload_allowed`) is **not** a failure here: it
 /// belongs to the report, because the inventory has to show a missing
 /// permission without throwing.
+///
+/// The answer is a binding per origin repository: the destination the
+/// request chose for an origin travels with that origin, so a
+/// destination with a different name is not lost and is not looked up
+/// again by name further down.
 async fn the_destinations(
     state: &AppState,
     context: &VerifiedContext,
     assets: &[SourceAsset],
     requested: &Option<Vec<serde_json::Value>>,
-) -> Result<(Vec<DestinationInfo>, HashMap<String, RepositoryDescriptor>), RawApiError> {
-    let mut names: Vec<String> = Vec::new();
+) -> Result<
+    (
+        Vec<DestinationBinding>,
+        HashMap<String, RepositoryDescriptor>,
+    ),
+    RawApiError,
+> {
+    let mut sources: Vec<String> = Vec::new();
     for asset in assets {
-        let destination = migration::destination_of(requested, &asset.repository);
-        if !names.contains(&destination) {
-            names.push(destination);
+        if !sources.contains(&asset.repository) {
+            sources.push(asset.repository.clone());
         }
     }
-    let mut infos = Vec::new();
+    let mut resolved: HashMap<String, Option<(RepositoryDescriptor, bool)>> = HashMap::new();
+    let mut bindings = Vec::new();
     let mut descriptors = HashMap::new();
-    for name in names {
-        let Ok(descriptor) = the_repository_in(state, context, &name, SERVED).await else {
+    for source in sources {
+        let name = migration::destination_of(requested, &source);
+        let entry = match resolved.get(&name) {
+            Some(entry) => entry.clone(),
+            None => {
+                let looked_up = match the_repository_in(state, context, &name, SERVED).await {
+                    Ok(descriptor) => {
+                        let upload_allowed = the_decision(
+                            state,
+                            context,
+                            crate::actions::upload_asset(),
+                            &descriptor,
+                        )
+                        .is_ok();
+                        Some((descriptor, upload_allowed))
+                    }
+                    Err(_) => None,
+                };
+                resolved.insert(name.clone(), looked_up.clone());
+                looked_up
+            }
+        };
+        let Some((descriptor, upload_allowed)) = entry else {
             continue;
         };
-        let upload_allowed =
-            the_decision(state, context, crate::actions::upload_asset(), &descriptor).is_ok();
-        infos.push(DestinationInfo {
-            repository: name.clone(),
-            format: descriptor.format.as_str().to_string(),
-            mode: descriptor.mode.as_str().to_string(),
-            accepts_writes: descriptor.mode.accepts_client_writes(),
-            upload_allowed,
-        });
+        bindings.push(DestinationBinding::new(
+            source,
+            DestinationInfo {
+                repository: name.clone(),
+                format: descriptor.format.as_str().to_string(),
+                mode: descriptor.mode.as_str().to_string(),
+                accepts_writes: descriptor.mode.accepts_client_writes(),
+                upload_allowed,
+            },
+        ));
         descriptors.insert(name, descriptor);
     }
-    Ok((infos, descriptors))
+    Ok((bindings, descriptors))
 }
 
 #[cfg(test)]
@@ -1003,7 +1070,10 @@ mod tests {
     use axum::body::{Body, to_bytes};
     use axum::http::{Method, Request, StatusCode};
     use base64::Engine as _;
-    use hodei_catalog::{CatalogError, ProvenanceLedger, ProvenanceReceipt, RepositoryFormat};
+    use hodei_catalog::{
+        CatalogError, CatalogReader as _, CatalogWriter as _, ProvenanceLedger, ProvenanceReceipt,
+        RepositoryConfig, RepositoryFormat,
+    };
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt as _;
@@ -1020,7 +1090,7 @@ mod tests {
     const SENTINEL_USER: &str = "sentinel-user-74291";
     const SENTINEL_PASS: &str = "SENTINEL-MIGRATION-PASSWORD-74291";
 
-    #[derive(Clone)]
+    #[derive(Clone, Debug)]
     struct RecordedRequest {
         method: String,
         path: String,
@@ -2800,6 +2870,504 @@ mod tests {
         assert!(
             reqs.iter().all(|req| req.method == "GET"),
             "origin must only receive GET requests"
+        );
+    }
+
+    // -------------------------------------------------------------------
+    // The destination the request chose, the equality that is accredited
+    // and the conflict that is reported as a conflict.
+    // -------------------------------------------------------------------
+
+    /// What the destination writer answers to a publication.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum PublicationAnswer {
+        /// The catalog says the row was already there with this content.
+        Unchanged,
+        /// The catalog refuses: the path holds another content.
+        Conflict,
+    }
+
+    /// A writer that answers what the test says, so the outcome of a
+    /// publication can be told apart from one another.
+    struct ScriptedWriter {
+        inner: Arc<crate::upload_budget::test_support::InMemoryCatalog>,
+        answer: Arc<Mutex<PublicationAnswer>>,
+    }
+
+    #[async_trait::async_trait]
+    impl hodei_catalog::CatalogWriter for ScriptedWriter {
+        async fn publish(
+            &self,
+            account: &str,
+            publication: Publication,
+        ) -> Result<hodei_catalog::PublishOutcome, CatalogError> {
+            let answer = *self.answer.lock().expect("the answer");
+            match answer {
+                PublicationAnswer::Unchanged => {
+                    let mut outcome = self.inner.publish(account, publication).await?;
+                    outcome.disposition = AssetDisposition::Unchanged;
+                    outcome.created = false;
+                    Ok(outcome)
+                }
+                PublicationAnswer::Conflict => Err(CatalogError::Conflict {
+                    kind: "asset",
+                    key: publication.asset_path.clone(),
+                    detail: "the path holds another content".to_string(),
+                }),
+            }
+        }
+        async fn create_repository(
+            &self,
+            account: &str,
+            descriptor: RepositoryDescriptor,
+        ) -> Result<RepositoryDescriptor, CatalogError> {
+            self.inner.create_repository(account, descriptor).await
+        }
+        async fn update_config(
+            &self,
+            account: &str,
+            repo_key: &str,
+            config: RepositoryConfig,
+        ) -> Result<RepositoryDescriptor, CatalogError> {
+            self.inner.update_config(account, repo_key, config).await
+        }
+        async fn move_tag(
+            &self,
+            account: &str,
+            repo_key: &str,
+            tag_name: &str,
+            coordinates: PackageCoordinates,
+        ) -> Result<hodei_catalog::MutableTag, CatalogError> {
+            self.inner
+                .move_tag(account, repo_key, tag_name, coordinates)
+                .await
+        }
+        async fn move_asset(
+            &self,
+            account: &str,
+            repo_key: &str,
+            asset_path: &str,
+            coordinates: PackageCoordinates,
+        ) -> Result<hodei_catalog::AssetRecord, CatalogError> {
+            self.inner
+                .move_asset(account, repo_key, asset_path, coordinates)
+                .await
+        }
+        async fn delete_asset(
+            &self,
+            account: &str,
+            repo_key: &str,
+            asset_path: &str,
+            actor: &str,
+            correlation_id: &str,
+        ) -> Result<hodei_catalog::AssetDeletion, CatalogError> {
+            self.inner
+                .delete_asset(account, repo_key, asset_path, actor, correlation_id)
+                .await
+        }
+    }
+
+    /// The application the migration surface answers through.
+    fn the_migration_app(state: AppState) -> axum::Router {
+        let mut config = AppConfig::default();
+        config.security.raw_api_enabled = true;
+        config.security.admin_api_enabled = true;
+        build_router(state, &config)
+    }
+
+    /// The body of an answer, read as JSON.
+    async fn the_json_body(response: axum::response::Response) -> serde_json::Value {
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("the body of the answer");
+        serde_json::from_slice(&bytes).expect("a JSON body")
+    }
+
+    /// The request that migrates an origin into the destinations it names.
+    fn the_import_request(port: u16, destinations: Option<serde_json::Value>) -> serde_json::Value {
+        json!({
+            "source": {
+                "kind": "nexus",
+                "base_url": format!("http://127.0.0.1:{port}"),
+            },
+            "destinations": destinations,
+        })
+    }
+
+    /// The mapping that sends the origin repository into the destination.
+    fn the_mapping(source: &str, destination: &str) -> serde_json::Value {
+        json!([{"source_repository": source, "repository": destination}])
+    }
+
+    /// A Nexus-like origin that serves one asset of one repository.
+    async fn spawn_nexus_origin(
+        repository: &'static str,
+        path: &'static str,
+        payload: Vec<u8>,
+        declared_sha256: Option<String>,
+    ) -> (u16, Arc<Mutex<Vec<RecordedRequest>>>) {
+        let port_cell = Arc::new(std::sync::atomic::AtomicU16::new(0));
+        let port_server = port_cell.clone();
+        let (port, seen) = spawn_http_double(move |request_path, _| {
+            let port = port_server.load(Ordering::Relaxed);
+            match request_path {
+                "/service/rest/v1/search?pageSize=1000" => http_200(
+                    "application/json",
+                    &json!({
+                        "items": [{
+                            "repository": repository,
+                            "format": "raw",
+                            "assets": [{
+                                "path": path,
+                                "downloadUrl": format!("http://127.0.0.1:{port}/repository/{repository}/{path}"),
+                                "checksum": {"sha256": declared_sha256},
+                                "size": payload.len(),
+                            }]
+                        }]
+                    })
+                    .to_string()
+                    .into_bytes(),
+                ),
+                "/service/rest/v1/repositories" => http_200(
+                    "application/json",
+                    &json!([{"name": repository, "format": "raw", "type": "hosted"}])
+                        .to_string()
+                        .into_bytes(),
+                ),
+                _ => http_200("application/octet-stream", &payload),
+            }
+        })
+        .await;
+        port_cell.store(port, Ordering::Relaxed);
+        (port, seen)
+    }
+
+    /// The publication of one content in one repository.
+    fn the_publication(
+        repository: &str,
+        path: &str,
+        digest: &ContentDigest,
+        size_bytes: u64,
+    ) -> Publication {
+        Publication {
+            repository: repository.to_string(),
+            asset_path: path.to_string(),
+            coordinates: PackageCoordinates {
+                package_name: path.to_string(),
+                package_version: digest.value.clone(),
+            },
+            digest: digest.clone(),
+            size_bytes,
+            tags: Vec::new(),
+            actor: "alice".to_string(),
+            correlation_id: "hsp434".to_string(),
+            overwrite: false,
+            precondition: None,
+            subject: None,
+        }
+    }
+
+    /// The migration imports into the destination the request chose, even
+    /// when the origin and the destination do not share a name.
+    #[tokio::test]
+    async fn hsp434_the_import_writes_into_the_destination_the_request_chose() {
+        let payload = b"the bytes the origin serves".to_vec();
+        let sha256 = hex_of(&Sha256::digest(&payload));
+        let (port, _seen) = spawn_nexus_origin(
+            "upstream",
+            "tools/hello.bin",
+            payload.clone(),
+            Some(sha256.clone()),
+        )
+        .await;
+        let harness = harness_with_fetcher(Some(fetcher_allowing_ports(&[port])));
+        harness
+            .catalog
+            .add_repository("acme", "mirror", RepositoryFormat::Raw, json!({}));
+        let app = the_migration_app(harness.state.clone());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/migrations/import")
+                    .header("authorization", "Bearer alice")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        the_import_request(port, Some(the_mapping("upstream", "mirror")))
+                            .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let report = the_json_body(response).await;
+        assert_eq!(report["totals"]["imported"], 1, "{report}");
+        assert_eq!(report["totals"]["skipped"], 0, "{report}");
+        assert_eq!(report["imported"][0]["repository"], "mirror", "{report}");
+        assert_eq!(report["imported"][0]["path"], "tools/hello.bin", "{report}");
+
+        // The content landed in the destination the request chose, and
+        // nowhere else.
+        let record = harness
+            .catalog
+            .asset("acme", "mirror", "tools/hello.bin")
+            .await
+            .expect("the content is in the destination");
+        assert_eq!(record.digest.value, sha256);
+        assert!(
+            harness
+                .catalog
+                .asset("acme", "upstream", "tools/hello.bin")
+                .await
+                .is_err(),
+            "the origin repository is not a destination"
+        );
+    }
+
+    /// The content the destination already holds is reported as present
+    /// without moving a byte, and the equality is accredited on the value
+    /// of the digest and not on its text.
+    #[tokio::test]
+    async fn hsp434_the_content_the_destination_already_holds_is_reported_as_present() {
+        let payload = b"the bytes the origin serves".to_vec();
+        let sha256 = hex_of(&Sha256::digest(&payload));
+        // The origin declares the digest the way a registry writes it:
+        // with the algorithm in front of the value.
+        let (port, seen) = spawn_nexus_origin(
+            "upstream",
+            "tools/hello.bin",
+            payload.clone(),
+            Some(format!("sha256:{sha256}")),
+        )
+        .await;
+        let harness = harness_with_fetcher(Some(fetcher_allowing_ports(&[port])));
+        harness
+            .catalog
+            .add_repository("acme", "mirror", RepositoryFormat::Raw, json!({}));
+        let stored = ContentDigest::sha256(&sha256);
+        harness
+            .catalog
+            .publish(
+                "acme",
+                the_publication("mirror", "tools/hello.bin", &stored, payload.len() as u64),
+            )
+            .await
+            .expect("the destination holds the content");
+        let app = the_migration_app(harness.state.clone());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/migrations/import")
+                    .header("authorization", "Bearer alice")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        the_import_request(port, Some(the_mapping("upstream", "mirror")))
+                            .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let report = the_json_body(response).await;
+        assert_eq!(report["totals"]["already_present"], 1, "{report}");
+        assert_eq!(report["totals"]["imported"], 0, "{report}");
+        assert_eq!(
+            report["already_present"][0]["digest"],
+            stored.to_string(),
+            "the report names the digest that is stored: {report}"
+        );
+
+        let requests = seen.lock().expect("log").clone();
+        assert!(
+            !requests
+                .iter()
+                .any(|request| request.path.contains("/repository/upstream/")),
+            "the content did not move again: {requests:?}"
+        );
+    }
+
+    /// A destination that holds another content is a conflict, and it is
+    /// reported as one: never as present, and never with the digest the
+    /// origin asked for.
+    #[tokio::test]
+    async fn hsp434_the_conflict_is_reported_as_a_conflict() {
+        let stored_bytes = b"the bytes the destination holds".to_vec();
+        let offered_bytes = b"the bytes the origin offers".to_vec();
+        let stored_digest = hex_of(&Sha256::digest(&stored_bytes));
+        let offered_digest = hex_of(&Sha256::digest(&offered_bytes));
+        let (port, _seen) = spawn_nexus_origin(
+            "upstream",
+            "tools/hello.bin",
+            offered_bytes.clone(),
+            Some(offered_digest.clone()),
+        )
+        .await;
+        let harness = harness_with_fetcher(Some(fetcher_allowing_ports(&[port])));
+        harness
+            .catalog
+            .add_repository("acme", "mirror", RepositoryFormat::Raw, json!({}));
+        harness
+            .catalog
+            .publish(
+                "acme",
+                the_publication(
+                    "mirror",
+                    "tools/hello.bin",
+                    &ContentDigest::sha256(&stored_digest),
+                    stored_bytes.len() as u64,
+                ),
+            )
+            .await
+            .expect("the destination holds another content");
+        let app = the_migration_app(harness.state.clone());
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/migrations/import")
+                    .header("authorization", "Bearer alice")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        the_import_request(port, Some(the_mapping("upstream", "mirror")))
+                            .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let report = the_json_body(response).await;
+        assert_eq!(report["totals"]["conflicts"], 1, "{report}");
+        assert_eq!(report["totals"]["already_present"], 0, "{report}");
+        assert_eq!(report["totals"]["imported"], 0, "{report}");
+        assert_eq!(
+            report["conflicts"][0]["path"], "tools/hello.bin",
+            "{report}"
+        );
+        assert_eq!(
+            report["conflicts"][0]["digest"],
+            ContentDigest::sha256(&stored_digest).to_string(),
+            "the conflict names the digest that is stored: {report}"
+        );
+        let body = report.to_string();
+        assert!(
+            !body.contains(&offered_digest),
+            "the digest the origin asked for is never presented as stored: {report}"
+        );
+    }
+
+    /// A publication the catalog reports as unchanged is present, not
+    /// imported: the catalog itself accredited the equality.
+    #[tokio::test]
+    async fn hsp434_the_publication_that_changed_nothing_is_reported_as_present() {
+        let payload = b"the bytes the origin serves".to_vec();
+        let sha256 = hex_of(&Sha256::digest(&payload));
+        let (port, _seen) =
+            spawn_nexus_origin("upstream", "tools/hello.bin", payload.clone(), None).await;
+        let harness = harness_with_fetcher(Some(fetcher_allowing_ports(&[port])));
+        harness
+            .catalog
+            .add_repository("acme", "mirror", RepositoryFormat::Raw, json!({}));
+        let answer = Arc::new(Mutex::new(PublicationAnswer::Unchanged));
+        let writer = Arc::new(ScriptedWriter {
+            inner: harness.catalog.clone(),
+            answer: Arc::clone(&answer),
+        });
+        let state = harness
+            .state
+            .clone()
+            .with_catalog(harness.catalog.clone(), writer);
+        let app = the_migration_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/migrations/import")
+                    .header("authorization", "Bearer alice")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        the_import_request(port, Some(the_mapping("upstream", "mirror")))
+                            .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let report = the_json_body(response).await;
+        assert_eq!(report["totals"]["already_present"], 1, "{report}");
+        assert_eq!(report["totals"]["imported"], 0, "{report}");
+        assert_eq!(
+            report["already_present"][0]["digest"],
+            ContentDigest::sha256(&sha256).to_string(),
+            "the report names the digest that is stored: {report}"
+        );
+    }
+
+    /// A publication the catalog refuses is a conflict, and it is
+    /// reported as one: the digest the origin asked for is never
+    /// presented as the one that is stored.
+    #[tokio::test]
+    async fn hsp434_the_publication_the_catalog_refuses_is_reported_as_a_conflict() {
+        let payload = b"the bytes the origin serves".to_vec();
+        let sha256 = hex_of(&Sha256::digest(&payload));
+        let (port, _seen) =
+            spawn_nexus_origin("upstream", "tools/hello.bin", payload.clone(), None).await;
+        let harness = harness_with_fetcher(Some(fetcher_allowing_ports(&[port])));
+        harness
+            .catalog
+            .add_repository("acme", "mirror", RepositoryFormat::Raw, json!({}));
+        let answer = Arc::new(Mutex::new(PublicationAnswer::Conflict));
+        let writer = Arc::new(ScriptedWriter {
+            inner: harness.catalog.clone(),
+            answer: Arc::clone(&answer),
+        });
+        let state = harness
+            .state
+            .clone()
+            .with_catalog(harness.catalog.clone(), writer);
+        let app = the_migration_app(state);
+
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/v1/migrations/import")
+                    .header("authorization", "Bearer alice")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        the_import_request(port, Some(the_mapping("upstream", "mirror")))
+                            .to_string(),
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(response.status(), StatusCode::OK);
+        let report = the_json_body(response).await;
+        assert_eq!(report["totals"]["conflicts"], 1, "{report}");
+        assert_eq!(report["totals"]["already_present"], 0, "{report}");
+        assert_eq!(report["totals"]["imported"], 0, "{report}");
+        assert_eq!(
+            report["conflicts"][0]["path"], "tools/hello.bin",
+            "{report}"
+        );
+        let body = report.to_string();
+        assert!(
+            !body.contains(&sha256),
+            "the digest the origin asked for is never presented as stored: {report}"
         );
     }
 }

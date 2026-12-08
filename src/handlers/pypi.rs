@@ -200,6 +200,9 @@ impl Failure {
                 RawApiError::Offline(reason) => (StatusCode::SERVICE_UNAVAILABLE, (*reason).into()),
                 RawApiError::ReservedNamespace(reason) => (StatusCode::FORBIDDEN, reason.clone()),
                 RawApiError::Admission(_) => error.the_verdict(),
+                // A message that was only known at runtime travels with
+                // the error and says what it says.
+                RawApiError::Runtime { status, message } => (*status, message.to_string()),
                 // The named verdicts of the verified read speak for
                 // themselves (HSP-405): unwired spool and spool
                 // saturation are the 503s they are named to be.

@@ -15,6 +15,7 @@
 //! Each protocol retains its own route parsing, response serialization, and
 //! protocol-specific semantics.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use axum::{
@@ -99,6 +100,18 @@ pub enum ResolutionError {
     ReservedNamespace(String),
     /// The admission pipeline refused to publish the digest (HSP-153).
     Admission(AdmissionRefusal),
+    /// An answer whose message was only known at runtime.
+    ///
+    /// The status and the message travel with the error and the
+    /// message dies with it: a message built at runtime is never
+    /// leaked for the life of the process, and it never carries the
+    /// internal detail of the layer that produced it.
+    Runtime {
+        /// The status the answer carries.
+        status: StatusCode,
+        /// The message the client reads.
+        message: Cow<'static, str>,
+    },
     /// Unexpected internal failure.
     Internal,
 }
@@ -121,6 +134,17 @@ pub struct AdmissionRefusal {
 const ADMISSION_RETRY_AFTER_SECS: u64 = 30;
 
 impl ResolutionError {
+    /// An answer whose message was only known at runtime.
+    ///
+    /// The message travels with the error and dies with it: nothing is
+    /// leaked for the life of the process.
+    pub fn runtime(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
+        Self::Runtime {
+            status,
+            message: message.into(),
+        }
+    }
+
     /// Returns the canonical HTTP status code and plain message for this error.
     pub(crate) fn the_verdict(&self) -> (StatusCode, String) {
         match self {
@@ -183,6 +207,7 @@ impl ResolutionError {
                 },
                 format!("admission {}: {}", refusal.state, refusal.reasons),
             ),
+            Self::Runtime { status, message } => (*status, message.to_string()),
             Self::Internal => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "internal error".to_string(),
