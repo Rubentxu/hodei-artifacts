@@ -2798,9 +2798,9 @@ fn the_content_range_of(header: &str) -> Option<(u64, u64, u64)> {
 ///
 /// The session owns the body of the **one** GET its store spent at open:
 /// the transport's own stream, consumed part by part, so the process
-/// never holds the blob whole. Every verdict about lengths and ranges was
-/// taken from the response headers, before the first byte; what the
-/// session does afterwards is serve what it declared or fail closed.
+/// never holds the blob whole. Response headers establish the requested
+/// range before the first byte; body length is checked through its end.
+/// These transport checks do not verify the digest.
 pub struct S3BlobReadSession {
     info: ReadSessionInfo,
     stream: Option<ByteStream>,
@@ -2836,23 +2836,45 @@ impl BlobReadSession for S3BlobReadSession {
         };
         match stream.try_next().await {
             Ok(Some(chunk)) => {
-                self.read = self.read.saturating_add(chunk.len() as u64);
-                if self.read > self.info.length {
+                let next_read = self.read.saturating_add(chunk.len() as u64);
+                if next_read > self.info.length {
                     // The transport served more than the interval it
                     // declared: a length lie. It is not served.
                     self.counters.the_integrity_failure();
                     let error = BlobError::LengthMismatch {
                         expected: self.info.length,
-                        found: self.read,
+                        found: next_read,
                     };
                     self.open = false;
+                    self.stream = None;
                     return Err(error);
                 }
-                if self.read == self.info.length {
-                    // The interval is served whole: the body is released
-                    // and the session stays open, answering `None`.
+                if next_read == self.info.length {
+                    // The declared interval is complete only at the end of
+                    // the response body. Stop on the first extra buffer.
+                    loop {
+                        match stream.try_next().await {
+                            Ok(None) => break,
+                            Ok(Some(extra)) if extra.is_empty() => continue,
+                            Ok(Some(extra)) => {
+                                self.counters.the_integrity_failure();
+                                self.open = false;
+                                self.stream = None;
+                                return Err(BlobError::LengthMismatch {
+                                    expected: self.info.length,
+                                    found: next_read.saturating_add(extra.len() as u64),
+                                });
+                            }
+                            Err(error) => {
+                                self.open = false;
+                                self.stream = None;
+                                return Err(S3BlobStore::unavailable("stream the content", error));
+                            }
+                        }
+                    }
                     self.stream = None;
                 }
+                self.read = next_read;
                 // The bytes the caller receives are the served bytes
                 // (HSP-415 AC#1).
                 self.counters.the_bytes_served(chunk.len() as u64);

@@ -10,7 +10,7 @@
 //! and it does not measure the server. It measures **the store's own
 //! behavior on the wire**, call by call.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aws_credential_types::Credentials;
@@ -47,6 +47,8 @@ enum Bend {
     /// A content-range whose start is not the asked one.
     WrongStart,
     WrongLength,
+    ExactChunked,
+    ExtraChunk,
     IgnoreRange,
 }
 
@@ -55,6 +57,7 @@ struct TheDouble {
     gets: Arc<AtomicUsize>,
     heads: Arc<AtomicUsize>,
     source_bytes: Arc<AtomicUsize>,
+    source_stopped: Arc<AtomicBool>,
 }
 
 impl TheDouble {
@@ -67,6 +70,8 @@ impl TheDouble {
         let gets = Arc::new(AtomicUsize::new(0));
         let heads = Arc::new(AtomicUsize::new(0));
         let source_bytes = Arc::new(AtomicUsize::new(0));
+        let source_stopped = Arc::new(AtomicBool::new(false));
+        let loop_source_stopped = Arc::clone(&source_stopped);
         let loop_source_bytes = Arc::clone(&source_bytes);
         let loop_body = Arc::clone(&body);
         let loop_gets = Arc::clone(&gets);
@@ -84,6 +89,7 @@ impl TheDouble {
                     &loop_heads,
                     &loop_bend,
                     &loop_source_bytes,
+                    &loop_source_stopped,
                 )
                 .await;
             }
@@ -93,6 +99,7 @@ impl TheDouble {
             gets,
             heads,
             source_bytes,
+            source_stopped,
         }
     }
 
@@ -121,6 +128,16 @@ impl TheDouble {
         self.gets.load(Ordering::SeqCst)
     }
 
+    async fn wait_until_source_stops(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !self.source_stopped.load(Ordering::SeqCst) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the source observes cancellation");
+    }
+
     fn the_heads(&self) -> usize {
         self.heads.load(Ordering::SeqCst)
     }
@@ -136,6 +153,7 @@ async fn serve(
     heads: &AtomicUsize,
     bend: &Mutex<Bend>,
     source_bytes: &AtomicUsize,
+    source_stopped: &AtomicBool,
 ) {
     let mut head = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -208,6 +226,44 @@ async fn serve(
                     return;
                 }
                 source_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
+            }
+        }
+        (Bend::ExactChunked | Bend::ExtraChunk, Some(asked)) => {
+            let Some((start, end)) = the_range_bounds_of(asked) else {
+                return;
+            };
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                body.len(),
+                end - start + 1
+            );
+            if stream.write_all(head.as_bytes()).await.is_err()
+                || stream.write_all(&body[start..=end]).await.is_err()
+                || stream.write_all(b"\r\n").await.is_err()
+            {
+                return;
+            }
+            source_bytes.fetch_add(end - start + 1, Ordering::SeqCst);
+            if bend_now == Bend::ExactChunked {
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if stream.write_all(b"1\r\nx\r\n").await.is_err() {
+                source_stopped.store(true, Ordering::SeqCst);
+                return;
+            }
+            source_bytes.fetch_add(1, Ordering::SeqCst);
+            let extra = [b'x'; 64 * 1024];
+            loop {
+                if stream.write_all(b"10000\r\n").await.is_err()
+                    || stream.write_all(&extra).await.is_err()
+                    || stream.write_all(b"\r\n").await.is_err()
+                {
+                    source_stopped.store(true, Ordering::SeqCst);
+                    return;
+                }
+                source_bytes.fetch_add(extra.len(), Ordering::SeqCst);
             }
         }
         (Bend::None, Some(asked)) => {
@@ -470,6 +526,64 @@ async fn incorrect_partial_content_length_is_refused_before_delivery() {
         })
     ));
     assert_eq!(store.the_read_route_snapshot().bytes_served, 0);
+}
+
+#[tokio::test]
+async fn extra_chunk_after_the_range_is_rejected_without_draining_the_origin() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::ExtraChunk).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+    let error = store.read_range(&digest, 4096, 1024).await.unwrap_err();
+    assert!(matches!(error, BlobError::LengthMismatch { expected: 1024, found } if found > 1024));
+    assert_eq!(double.the_gets(), 1);
+    assert_eq!(double.the_heads(), 0);
+    double.wait_until_source_stops().await;
+    assert!(double.source_bytes.load(Ordering::SeqCst) < THE_SIZE);
+    let counts = store.the_read_route_snapshot();
+    assert_eq!(counts.range_gets, 1);
+    assert_eq!(counts.integrity_failures, 1);
+}
+
+#[tokio::test]
+async fn exact_chunked_range_is_accepted_at_body_end() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::ExactChunked).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+    assert_eq!(
+        store.read_range(&digest, 4096, 1024).await.unwrap(),
+        body[4096..5120]
+    );
+    assert_eq!(double.source_bytes.load(Ordering::SeqCst), 1024);
+    assert_eq!(double.the_gets(), 1);
+    assert_eq!(double.the_heads(), 0);
+}
+
+#[tokio::test]
+async fn session_refuses_extra_chunk_after_the_range() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::ExtraChunk).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+    let mut session = store
+        .open_read(&digest, ReadRequest::the_range(4096, 1024))
+        .await
+        .unwrap();
+    let mut delivered = 0;
+    let error = loop {
+        match session.next_chunk().await {
+            Ok(Some(chunk)) => delivered += chunk.len(),
+            Err(error) => break error,
+            Ok(None) => panic!("the extra chunk must not be accepted"),
+        }
+    };
+    assert!(matches!(error, BlobError::LengthMismatch { expected: 1024, found } if found > 1024));
+    assert!(delivered < 1024);
+    double.wait_until_source_stops().await;
+    assert!(double.source_bytes.load(Ordering::SeqCst) < THE_SIZE);
+    assert_eq!(double.the_gets(), 1);
+    assert_eq!(double.the_heads(), 0);
 }
 
 /// The empty interval spends the only HEAD the contract allows, and no
