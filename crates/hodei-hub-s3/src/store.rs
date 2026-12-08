@@ -82,8 +82,8 @@ pub struct S3BlobConfig {
     /// The backend family the endpoint belongs to: the key of the
     /// declared capability matrix. The default is [`S3BackendProfile::Unknown`]
     /// -- the conservative path for every operation nothing accredits.
-    /// A deployment that declares its family enables exactly what the
-    /// declaration accredits, and never more.
+    /// A deployment that declares its family enables the operations the
+    /// declaration accredits. Ranged reads instead validate each response.
     pub profile: S3BackendProfile,
     /// The version the deployment declares the endpoint runs, as the
     /// configuration states it -- never probed: no write is ever spent
@@ -2062,53 +2062,12 @@ impl BlobStore for S3BlobStore {
         offset: u64,
         length: u64,
     ) -> Result<Vec<u8>, BlobError> {
-        // The range is sent only where the declaration accredits it.
-        // Unaccredited (unknown or unsupported), the window is served by
-        // reading the whole object and slicing it in process: slower on
-        // big blobs, and never a window the backend decided to
-        // truncate.
-        let size = self.length(digest).await?;
-        if length == 0 {
-            return Ok(Vec::new());
-        }
-        if offset > size {
-            self.read_counters.the_integrity_failure();
-            return Err(BlobError::LengthMismatch {
-                expected: length,
-                found: 0,
-            });
-        }
-        let available = size - offset;
-        if length > available {
-            self.read_counters.the_integrity_failure();
-            return Err(BlobError::LengthMismatch {
-                expected: length,
-                found: available,
-            });
-        }
-        if !self.accredits(S3Operation::RangeRead) {
-            let whole = self.read(digest, None).await?;
-            let start = offset as usize;
-            let end = start + length as usize;
-            return whole.get(start..end).map(<[u8]>::to_vec).ok_or_else(|| {
-                self.read_counters.the_integrity_failure();
-                BlobError::LengthMismatch {
-                    expected: length,
-                    found: whole.len() as u64,
-                }
-            });
-        }
-        let range = format!("bytes={}-{}", offset, offset + length - 1);
-        let bytes = self.read(digest, Some(&range)).await?;
-        if bytes.len() as u64 != length {
-            // The object changed size between the HEAD and the GET: the requested
-            // range is no longer what is there. It says how much there is, it does not
-            // return a half range.
-            self.read_counters.the_integrity_failure();
-            return Err(BlobError::LengthMismatch {
-                expected: length,
-                found: bytes.len() as u64,
-            });
+        let mut session = self
+            .open_read(digest, ReadRequest::the_range(offset, length))
+            .await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = session.next_chunk().await? {
+            bytes.extend_from_slice(&chunk);
         }
         Ok(bytes)
     }
@@ -2202,9 +2161,15 @@ impl BlobStore for S3BlobStore {
                 }))
             }
             Some(the_range) => {
-                let asked_end = the_range
-                    .offset
-                    .saturating_add(the_range.length.saturating_sub(1));
+                // The response must establish this interval on every request,
+                // regardless of the backend's advertised capability or version.
+                // This checks transport metadata, not the content digest.
+                let asked_end = the_range.offset.checked_add(the_range.length - 1).ok_or(
+                    BlobError::LengthMismatch {
+                        expected: the_range.length,
+                        found: 0,
+                    },
+                )?;
                 let asked = format!("bytes={}-{}", the_range.offset, asked_end);
                 let got = self
                     .get_the_object(digest, Some(&asked), Some(the_range.length))
@@ -2249,6 +2214,15 @@ impl BlobStore for S3BlobStore {
                             "the object store served the range {served_start}-{served_end} for the asked {asked}"
                         ),
                     ));
+                }
+                if let Some(length) = got.content_length
+                    && (length < 0 || length as u64 != the_range.length)
+                {
+                    self.read_counters.the_integrity_failure();
+                    return Err(BlobError::LengthMismatch {
+                        expected: the_range.length,
+                        found: length.max(0) as u64,
+                    });
                 }
                 // The expected length is settled against the total the
                 // content-range declares, still before the first byte.

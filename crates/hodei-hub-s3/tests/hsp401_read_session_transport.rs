@@ -18,7 +18,7 @@ use aws_sdk_s3::Client;
 use aws_sdk_s3::config::Region;
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobError, BlobStore, ReadRange, ReadRequest};
-use hodei_hub_s3::{S3BlobConfig, S3BlobStore};
+use hodei_hub_s3::{S3BackendProfile, S3BlobConfig, S3BlobStore};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -46,12 +46,15 @@ enum Bend {
     ShortRange,
     /// A content-range whose start is not the asked one.
     WrongStart,
+    WrongLength,
+    IgnoreRange,
 }
 
 struct TheDouble {
     endpoint: String,
     gets: Arc<AtomicUsize>,
     heads: Arc<AtomicUsize>,
+    source_bytes: Arc<AtomicUsize>,
 }
 
 impl TheDouble {
@@ -63,6 +66,8 @@ impl TheDouble {
         let endpoint = format!("http://{}", listener.local_addr().expect("la direccion"));
         let gets = Arc::new(AtomicUsize::new(0));
         let heads = Arc::new(AtomicUsize::new(0));
+        let source_bytes = Arc::new(AtomicUsize::new(0));
+        let loop_source_bytes = Arc::clone(&source_bytes);
         let loop_body = Arc::clone(&body);
         let loop_gets = Arc::clone(&gets);
         let loop_heads = Arc::clone(&heads);
@@ -72,13 +77,22 @@ impl TheDouble {
                 let Ok((stream, _)) = listener.accept().await else {
                     break;
                 };
-                serve(stream, &loop_body, &loop_gets, &loop_heads, &loop_bend).await;
+                serve(
+                    stream,
+                    &loop_body,
+                    &loop_gets,
+                    &loop_heads,
+                    &loop_bend,
+                    &loop_source_bytes,
+                )
+                .await;
             }
         });
         Self {
             endpoint,
             gets,
             heads,
+            source_bytes,
         }
     }
 
@@ -121,6 +135,7 @@ async fn serve(
     gets: &AtomicUsize,
     heads: &AtomicUsize,
     bend: &Mutex<Bend>,
+    source_bytes: &AtomicUsize,
 ) {
     let mut head = Vec::new();
     let mut buffer = [0u8; 4096];
@@ -179,7 +194,21 @@ async fn serve(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            stream_the_body(&mut stream, head, body).await;
+            stream_the_body(&mut stream, head, body, source_bytes).await;
+        }
+        (Bend::IgnoreRange, Some(_)) => {
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Length: 68719476736\r\nConnection: close\r\n\r\n";
+            if stream.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let chunk = [7u8; 64 * 1024];
+            loop {
+                if stream.write_all(&chunk).await.is_err() {
+                    return;
+                }
+                source_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
+            }
         }
         (Bend::None, Some(asked)) => {
             // The straight serve, with the bounds a real S3 serves: an
@@ -203,7 +232,7 @@ async fn serve(
                 body.len(),
                 end - start + 1
             );
-            stream_the_body(&mut stream, head, &body[start..=end]).await;
+            stream_the_body(&mut stream, head, &body[start..=end], source_bytes).await;
         }
         (Bend::ShortRange, Some(asked)) => {
             // Two bytes of the asked interval: a shorter serve, declared
@@ -217,34 +246,57 @@ async fn serve(
                  Content-Length: 2\r\nConnection: close\r\n\r\n",
                 body.len()
             );
-            stream_the_body(&mut stream, head, &body[start..=served_end]).await;
+            stream_the_body(&mut stream, head, &body[start..=served_end], source_bytes).await;
+        }
+        (Bend::WrongLength, Some(asked)) => {
+            let Some((start, end)) = the_range_bounds_of(asked) else {
+                return;
+            };
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: 2\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            stream_the_body(&mut stream, head, &body[start..start + 2], source_bytes).await;
         }
         (Bend::WrongStart, Some(asked)) => {
             // The asked length, at the wrong offset: the content-range
             // names a range the caller did not ask for.
-            let Some((_start, end)) = the_range_bounds_of(asked) else {
+            let Some((start, end)) = the_range_bounds_of(asked) else {
                 return;
             };
-            let wrong_start = 20.min(body.len() - 1);
+            let wrong_start = start + 1;
+            let wrong_end = end + 1;
             let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {wrong_start}-{end}/{}\r\n\
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {wrong_start}-{wrong_end}/{}\r\n\
                  Content-Length: {}\r\nConnection: close\r\n\r\n",
                 body.len(),
-                end - wrong_start + 1
+                wrong_end - wrong_start + 1
             );
-            stream_the_body(&mut stream, head, &body[wrong_start..=end]).await;
+            stream_the_body(
+                &mut stream,
+                head,
+                &body[wrong_start..=wrong_end],
+                source_bytes,
+            )
+            .await;
         }
     }
 }
 
 /// The answer's head and its body, the body in bounded parts, the way a
 /// real server streams it.
-async fn stream_the_body(stream: &mut TcpStream, head: String, slice: &[u8]) {
+async fn stream_the_body(
+    stream: &mut TcpStream,
+    head: String,
+    slice: &[u8],
+    source_bytes: &AtomicUsize,
+) {
     let _ = stream.write_all(head.as_bytes()).await;
     for part in slice.chunks(256 * 1024) {
         if stream.write_all(part).await.is_err() {
             return;
         }
+        source_bytes.fetch_add(part.len(), Ordering::SeqCst);
     }
     let _ = stream.shutdown().await;
 }
@@ -311,6 +363,113 @@ async fn a_range_read_is_one_range_get_and_no_head() {
     assert_eq!(drained, body[4096..5120], "exactamente el tramo pedido");
     assert_eq!(double.the_gets(), 1, "un tramo, un Range GET");
     assert_eq!(double.the_heads(), 0, "un tramo no mira antes");
+}
+
+#[tokio::test]
+async fn buffered_range_uses_only_the_requested_interval() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::None).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+    let window = store.read_range(&digest, 4096, 1024).await.unwrap();
+    assert_eq!(window, body[4096..5120]);
+    assert_eq!(double.the_gets(), 1);
+    assert_eq!(double.the_heads(), 0);
+    let counts = store.the_read_route_snapshot();
+    assert_eq!(counts.range_gets, 1);
+    assert_eq!(counts.bytes_served, 1024);
+    assert_eq!(double.source_bytes.load(Ordering::SeqCst), 1024);
+    assert!(window.capacity() < 2048);
+}
+
+#[tokio::test]
+async fn ignored_range_is_refused_by_both_read_paths() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::IgnoreRange).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+    assert!(matches!(
+        store.read_range(&digest, 4096, 1024).await,
+        Err(BlobError::Unavailable(_))
+    ));
+    assert!(matches!(
+        store
+            .open_read(&digest, ReadRequest::the_range(4096, 1024))
+            .await,
+        Err(BlobError::Unavailable(_))
+    ));
+    let counts = store.the_read_route_snapshot();
+    assert_eq!(counts.range_gets, 2);
+    assert_eq!(counts.bytes_served, 0);
+    assert!(double.source_bytes.load(Ordering::SeqCst) < THE_SIZE);
+    assert_eq!(double.the_gets(), 2);
+    assert_eq!(double.the_heads(), 0);
+}
+
+#[tokio::test]
+async fn range_response_is_checked_for_each_backend_version() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::None).await;
+    let digest = ContentDigest::of_bytes(&body);
+    for version in [None, Some("unrecognized-version".to_string())] {
+        let config = S3BlobConfig::new("range-test")
+            .with_profile(S3BackendProfile::Garage)
+            .with_backend_version(version);
+        let store = S3BlobStore::new(double.a_client().await, config).unwrap();
+        assert_eq!(
+            store.read_range(&digest, 10, 5).await.unwrap(),
+            body[10..15]
+        );
+        let error = match store
+            .open_read(
+                &digest,
+                ReadRequest {
+                    range: Some(ReadRange {
+                        offset: 10,
+                        length: 5,
+                    }),
+                    expected_length: Some(THE_SIZE as u64 - 1),
+                },
+            )
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("a wrong total must be refused"),
+        };
+        assert_eq!(
+            error,
+            BlobError::LengthMismatch {
+                expected: THE_SIZE as u64 - 1,
+                found: THE_SIZE as u64
+            }
+        );
+    }
+}
+
+#[tokio::test]
+async fn incorrect_partial_content_length_is_refused_before_delivery() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::WrongLength).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+    assert_eq!(
+        store.read_range(&digest, 10, 5).await.unwrap_err(),
+        BlobError::LengthMismatch {
+            expected: 5,
+            found: 2
+        }
+    );
+    let result = store
+        .open_read(&digest, ReadRequest::the_range(10, 5))
+        .await;
+    assert!(matches!(
+        result,
+        Err(BlobError::LengthMismatch {
+            expected: 5,
+            found: 2
+        })
+    ));
+    assert_eq!(store.the_read_route_snapshot().bytes_served, 0);
 }
 
 /// The empty interval spends the only HEAD the contract allows, and no
@@ -416,6 +575,13 @@ async fn a_range_past_the_end_is_refused_with_what_there_was() {
             expected: 1,
             found: 0
         }
+    );
+    assert_eq!(
+        store
+            .read_range(&digest, THE_SIZE as u64 + 1, 1)
+            .await
+            .unwrap_err(),
+        error
     );
 
     // The range that overruns the end: the server clamps it, and the
