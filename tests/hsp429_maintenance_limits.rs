@@ -637,10 +637,10 @@ impl MemoryJournal {
             .and_then(|rows| rows.get(&digest.to_string()).map(|row| row.phase))
     }
 
-    /// Deja una fila en una fase, sin claim vivo: el escenario que necesita
-    /// encontrar la fila donde una operación anterior la dejó.
+    /// Places a row in a phase, with no live claim: the scenario that needs
+    /// to find the row where a previous operation left it.
     fn place_at(&self, digest: &ContentDigest, phase: Phase) {
-        let mut rows = self.rows.lock().expect("las filas no están envenenadas");
+        let mut rows = self.rows.lock().expect("the rows are not poisoned");
         rows.insert(
             digest.to_string(),
             JournalRow {
@@ -1549,13 +1549,13 @@ async fn the_relocation_draws_the_maintenance_class_and_defers_when_it_is_satura
 }
 
 // ---------------------------------------------------------------------------
-// Toda verificación de mantenimiento es acotada: los bytes se hashean al
-// pasar, el techo se aplica DURANTE la lectura, y el veredicto no se
-// degrada.
+// Every maintenance verification is bounded: the bytes are hashed as they
+// pass, the ceiling applies DURING the read, and the verdict is not
+// degraded.
 // ---------------------------------------------------------------------------
 
-/// La sesión que cuenta los bytes que sirve: una lectura por sesión no
-/// materializa nada, y el contador lo deja dicho.
+/// The session that counts the bytes it serves: a read session materializes
+/// nothing, and the counter says so.
 struct CountingSession {
     inner: Box<dyn BlobReadSession>,
     served: Arc<AtomicU64>,
@@ -1584,10 +1584,10 @@ impl BlobReadSession for CountingSession {
     }
 }
 
-/// Un almacén que CUENTA lo que el mantenimiento le pide: los bytes que
-/// materializa (una lectura del objeto entero) y las verificaciones por el
-/// camino genérico (el `verify` del almacén, que no promete ningún techo).
-/// Una lectura por sesión no materializa nada: los bytes se hashean al pasar.
+/// A store that COUNTS what the maintenance asks of it: the bytes it
+/// materializes (a whole-object read) and the verifications taken through
+/// the generic route (the store's own `verify`, which promises no ceiling).
+/// A read session materializes nothing: the bytes are hashed as they pass.
 struct CountingStore {
     inner: FileBlobStore,
     materialized: AtomicU64,
@@ -1605,23 +1605,23 @@ impl CountingStore {
         })
     }
 
-    /// Los bytes que el mantenimiento trajo a memoria.
+    /// The bytes the maintenance brought to memory.
     fn the_materialized(&self) -> u64 {
         self.materialized.load(Ordering::SeqCst)
     }
 
-    /// Las veces que se le pidió el veredicto genérico del almacén.
+    /// The times the store's own generic verdict was asked for.
     fn the_verifies(&self) -> u64 {
         self.verifies.load(Ordering::SeqCst)
     }
 
-    /// Los bytes que salieron por las sesiones de lectura.
+    /// The bytes that came out through the read sessions.
     fn the_served(&self) -> u64 {
         self.served.load(Ordering::SeqCst)
     }
 
-    /// El objeto entero, traído a memoria y contado: es lo que hace el
-    /// veredicto genérico de un almacén, y lo que la prueba tiene que ver.
+    /// The whole object, brought to memory and counted: what the generic
+    /// verdict of a store does, and what the test has to see.
     async fn the_whole_object(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
         let bytes = self.inner.get_with(digest, ReadPolicy::Trust).await?;
         self.materialized
@@ -1711,8 +1711,8 @@ impl BlobStore for CountingStore {
         true
     }
 
-    /// El veredicto genérico del almacén: trae el objeto entero a memoria y
-    /// lo cuenta, que es exactamente lo que la prueba tiene que observar.
+    /// The store's own generic verdict: it brings the whole object to memory
+    /// and counts it, which is exactly what the test has to observe.
     async fn verify(&self, digest: &ContentDigest) -> Result<(), BlobError> {
         self.verifies.fetch_add(1, Ordering::SeqCst);
         let bytes = self.the_whole_object(digest).await?;
@@ -1736,9 +1736,9 @@ impl BlobStore for CountingStore {
     }
 }
 
-/// La sesión que publica bytes que NO son los del digest: el destino
-/// guarda el contenido bueno y lo sustituye por otro. Un destino así es
-/// el que una verificación de readback existe para detectar.
+/// The session that publishes bytes that are NOT the ones of the digest: the
+/// destination keeps the good content and replaces it with another one. A
+/// destination like this is what a readback verification exists to catch.
 struct DamagingSession {
     inner: Box<dyn BlobWriteSession>,
     path: std::path::PathBuf,
@@ -1777,9 +1777,10 @@ impl BlobWriteSession for DamagingSession {
     }
 }
 
-/// Un destino que PUBLICA bytes dañados: el commit escribe el contenido
-/// bueno y luego lo sustituye por otro que no tiene su digest. Cuenta los
-/// bytes que materializa y las verificaciones genéricas que le piden.
+/// A destination that PUBLISHES damaged bytes: the commit writes the good
+/// content and then replaces it with one that does not hash to its digest.
+/// It counts the bytes it materializes and the generic verifications it is
+/// asked for.
 struct DamagingPublisher {
     inner: FileBlobStore,
     materialized: AtomicU64,
@@ -1799,7 +1800,7 @@ impl DamagingPublisher {
         self.materialized.load(Ordering::SeqCst)
     }
 
-    /// El objeto entero, traído a memoria y contado.
+    /// The whole object, brought to memory and counted.
     async fn the_whole_object(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
         let bytes = self.inner.get_with(digest, ReadPolicy::Trust).await?;
         self.materialized
@@ -1900,9 +1901,9 @@ impl BlobStore for DamagingPublisher {
     }
 }
 
-/// Un destino que SIRVE más bytes de los que guarda: el cuerpo de una
-/// sesión es el contenido guardado más un relleno. Una verificación con
-/// techo tiene que pararse en el techo, sin leer el cuerpo entero.
+/// A destination that SERVES more bytes than it holds: the body of a session
+/// is the stored content plus a padding. A verification with a ceiling has
+/// to stop at the ceiling, without reading the whole body.
 struct OversizedBodyStore {
     inner: FileBlobStore,
     padding: usize,
@@ -1928,7 +1929,7 @@ impl OversizedBodyStore {
         self.served.load(Ordering::SeqCst)
     }
 
-    /// El objeto entero, traído a memoria y contado.
+    /// The whole object, brought to memory and counted.
     async fn the_whole_object(&self, digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
         let bytes = self.inner.get_with(digest, ReadPolicy::Trust).await?;
         self.materialized
@@ -1937,8 +1938,8 @@ impl OversizedBodyStore {
     }
 }
 
-/// La sesión que sirve el cuerpo con relleno, contando los bytes que
-/// salen.
+/// The session that serves the padded body, counting the bytes that come
+/// out.
 struct OversizedSession {
     info: ReadSessionInfo,
     body: Vec<u8>,
@@ -2087,9 +2088,9 @@ impl BlobStore for OversizedBodyStore {
     }
 }
 
-/// La verificación de readback de una migración NO trae el objeto entero a
-/// memoria: los bytes se hashean al pasar por la sesión de lectura. El
-/// almacén que lo cuenta lo dice, y el contador no crece.
+/// The readback of a migration does NOT bring the whole object to memory:
+/// the bytes are hashed as they pass through the read session. The store
+/// that counts them says so, and the counter does not grow.
 #[tokio::test]
 async fn the_readback_of_a_migration_never_materializes_the_object() {
     let content = the_content(64 * 1024);
@@ -2140,9 +2141,9 @@ async fn the_readback_of_a_migration_never_materializes_the_object() {
     );
 }
 
-/// Un destino que publica bytes que no son los del digest se queda con el
-/// veredicto de DAÑADO: la migración no se da por buena, y la verificación
-/// tampoco trajo el objeto entero a memoria.
+/// A destination that publishes bytes that are not the ones of its digest
+/// keeps the DAMAGED verdict: the migration is not given as good, and the
+/// verification did not bring the whole object to memory either.
 #[tokio::test]
 async fn a_damaged_destination_is_still_damaged_and_the_migration_is_not_given_as_good() {
     let content = the_content(64 * 1024);
@@ -2186,9 +2187,9 @@ async fn a_damaged_destination_is_still_damaged_and_the_migration_is_not_given_a
     );
 }
 
-/// Una copia por ENCIMA del techo se para con el veredicto del techo: la
-/// lectura se detiene mientras los bytes pasan, y la vía no lo confunde con
-/// «correcto».
+/// A copy ABOVE the ceiling stops with the verdict of the ceiling: the read
+/// stops while the bytes pass, and the path does not mistake it for
+/// "correct".
 #[tokio::test]
 async fn a_copy_above_the_ceiling_stops_the_readback_with_the_ceiling_verdict() {
     let content = the_content(64 * 1024);
@@ -2199,8 +2200,9 @@ async fn a_copy_above_the_ceiling_stops_the_readback_with_the_ceiling_verdict() 
         .put(&content)
         .await
         .expect("the origin holds the content");
-    // El destino sirve el contenido guardado MÁS un relleno: el cuerpo que
-    // se lee es mayor que el techo, y el techo tiene que parar la lectura.
+    // The destination serves the stored content PLUS a padding: the body
+    // that is read is bigger than the ceiling, and the ceiling has to stop
+    // the read.
     let destination = OversizedBodyStore::over(
         FileBlobStore::new(tmp.path().join("destination")).expect("the destination"),
         2 * 1024 * 1024,
@@ -2240,8 +2242,8 @@ async fn a_copy_above_the_ceiling_stops_the_readback_with_the_ceiling_verdict() 
     );
 }
 
-/// La reparación lee su copia de vuelta por bytes: el almacén que lo cuenta
-/// no ve ni un byte materializado, y la reparación se publica verificada.
+/// The repair reads its copy back by bytes: the store that counts it sees
+/// not a single materialized byte, and the repair is published verified.
 #[tokio::test]
 async fn the_readback_of_a_repair_never_materializes_the_object() {
     let content = the_content(64 * 1024);
@@ -2278,9 +2280,9 @@ async fn the_readback_of_a_repair_never_materializes_the_object() {
     );
 }
 
-/// Una reparación que publica bytes que NO son los del digest no se da por
-/// buena: el veredicto sigue siendo el de un almacén que no tiene lo que
-/// dice tener.
+/// A repair that publishes bytes that are NOT the ones of the digest is not
+/// given as good: the verdict stays the one of a store that does not hold
+/// what it says it holds.
 #[tokio::test]
 async fn a_repair_that_publishes_damaged_bytes_is_not_given_as_good() {
     let content = the_content(64 * 1024);
@@ -2312,9 +2314,9 @@ async fn a_repair_that_publishes_damaged_bytes_is_not_given_as_good() {
     );
 }
 
-/// El rollback decide si las lecturas vuelven al origen según lo que el
-/// origen Holds: la decisión se toma por bytes, con el techo de por medio, y
-/// el origen no se materializa para tomarla.
+/// The rollback decides whether the reads go back to the origin by what the
+/// origin holds: the decision is made by bytes, with the ceiling in the
+/// middle, and the origin is not materialized to take it.
 #[tokio::test]
 async fn the_rollback_judges_the_origin_by_bytes_and_never_materializes_it() {
     let content = the_content(64 * 1024);
@@ -2372,8 +2374,9 @@ async fn the_rollback_judges_the_origin_by_bytes_and_never_materializes_it() {
     );
 }
 
-/// Un origen por ENCIMA del techo no es un origen bueno ni uno dañado: es el
-/// veredicto del techo, y el rollback no procede con él.
+/// An origin ABOVE the ceiling is neither a good origin nor a damaged one:
+/// it is the verdict of the ceiling, and the rollback does not proceed with
+/// it.
 #[tokio::test]
 async fn a_rollback_over_an_origin_above_the_ceiling_is_the_ceiling_verdict() {
     let content = the_content(2 * 1024 * 1024);
@@ -2424,9 +2427,8 @@ async fn a_rollback_over_an_origin_above_the_ceiling_is_the_ceiling_verdict() {
     );
 }
 
-/// La restauración del rollback lee la copia de vuelta del origen por bytes:
-/// el origen no se materializa para comprobar lo que el mismo acaba de
-/// publicar.
+/// The restore of the rollback reads the copy back from the origin by bytes:
+/// the origin is not materialized to check what it has just published.
 #[tokio::test]
 async fn the_restored_copy_is_read_back_without_materializing_the_origin() {
     let content = the_content(64 * 1024);
@@ -2480,9 +2482,9 @@ async fn the_restored_copy_is_read_back_without_materializing_the_origin() {
     );
 }
 
-/// La prueba que `LocatedStore::open_read` hace del primer candidato NO es
-/// el veredicto genérico del almacén: los bytes se hashean al pasar por la
-/// sesión, con un techo declarado.
+/// The proof `LocatedStore::open_read` takes of the first candidate is NOT
+/// the store's generic verdict: the bytes are hashed as they pass through
+/// the session, under a declared ceiling.
 #[tokio::test]
 async fn the_proof_of_the_first_candidate_does_not_use_the_generic_verdict() {
     let content = the_content(64 * 1024);
