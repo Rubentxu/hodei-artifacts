@@ -32,6 +32,7 @@ use hodei_catalog::{
 };
 use hodei_evidence::domain::content::ContentDigest;
 use hodei_hub::blob::{BlobError, BlobStore, CommitExpectation};
+use hodei_hub::verified_read::VerifiedLeaseHandle;
 use sha2::{Digest, Sha256};
 use url::Url;
 
@@ -1406,7 +1407,7 @@ pub(crate) fn the_verified_window_body(
             bytes.truncate(length as usize);
             let frame = TheOwnedFrame {
                 bytes,
-                lease: Some(lease),
+                lease: Some(VerifiedLeaseHandle::of(lease)),
             };
             let stream = futures_util::stream::once(async move {
                 Ok::<Bytes, std::io::Error>(Bytes::from_owner(frame))
@@ -1418,55 +1419,74 @@ pub(crate) fn the_verified_window_body(
             // origin to its end, one in flight, read from ONE descriptor
             // the serving opened by the private name and proved once
             // against the verification's identity: no per-fragment
-            // reopening, and the lease dies with the serving.
+            // reopening.
+            //
+            // The reservation travels INSIDE every frame, exactly as it
+            // does on the small route: the bytes of a frame can outlive
+            // the serving that read them -- a clone, a connection buffer
+            // -- so the reservation must die with the last owner of the
+            // bytes, and not with the spool.
+            let lease = spool.the_lease_handle();
             let end = offset + length;
             let stream = futures_util::stream::try_unfold(
                 TheSpoolWindow::Closed(spool, offset, end),
-                |state: TheSpoolWindow| async move {
-                    match state {
-                        TheSpoolWindow::Closed(spool, offset, end) => {
-                            if offset >= end {
-                                return Ok(None);
+                move |state: TheSpoolWindow| {
+                    // One handle of the reservation per frame: the
+                    // handle is cloned here, so the closure stays
+                    // callable as many times as the transfer needs.
+                    let lease = lease.clone();
+                    async move {
+                        match state {
+                            TheSpoolWindow::Closed(spool, offset, end) => {
+                                if offset >= end {
+                                    return Ok(None);
+                                }
+                                let mut serving = spool
+                                    .the_serving()
+                                    .await
+                                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+                                let wanted = VerifiedSpool::the_chunk_bytes().min(end - offset);
+                                let bytes = serving
+                                    .the_interval(offset, wanted)
+                                    .await
+                                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+                                if bytes.is_empty() {
+                                    return Err(std::io::Error::other(
+                                        "the verified spool ended before its verified length",
+                                    ));
+                                }
+                                let served = bytes.len() as u64;
+                                Ok(Some((
+                                    Bytes::from_owner(TheOwnedFrame {
+                                        bytes,
+                                        lease: Some(lease.clone()),
+                                    }),
+                                    TheSpoolWindow::Open(serving, offset + served, end),
+                                )))
                             }
-                            let mut serving = spool
-                                .the_serving()
-                                .await
-                                .map_err(|error| std::io::Error::other(error.to_string()))?;
-                            let wanted = VerifiedSpool::the_chunk_bytes().min(end - offset);
-                            let bytes = serving
-                                .the_interval(offset, wanted)
-                                .await
-                                .map_err(|error| std::io::Error::other(error.to_string()))?;
-                            if bytes.is_empty() {
-                                return Err(std::io::Error::other(
-                                    "the verified spool ended before its verified length",
-                                ));
+                            TheSpoolWindow::Open(mut serving, offset, end) => {
+                                if offset >= end {
+                                    return Ok(None);
+                                }
+                                let wanted = VerifiedSpool::the_chunk_bytes().min(end - offset);
+                                let bytes = serving
+                                    .the_interval(offset, wanted)
+                                    .await
+                                    .map_err(|error| std::io::Error::other(error.to_string()))?;
+                                if bytes.is_empty() {
+                                    return Err(std::io::Error::other(
+                                        "the verified spool ended before its verified length",
+                                    ));
+                                }
+                                let served = bytes.len() as u64;
+                                Ok(Some((
+                                    Bytes::from_owner(TheOwnedFrame {
+                                        bytes,
+                                        lease: Some(lease.clone()),
+                                    }),
+                                    TheSpoolWindow::Open(serving, offset + served, end),
+                                )))
                             }
-                            let served = bytes.len() as u64;
-                            Ok(Some((
-                                Bytes::from(bytes),
-                                TheSpoolWindow::Open(serving, offset + served, end),
-                            )))
-                        }
-                        TheSpoolWindow::Open(mut serving, offset, end) => {
-                            if offset >= end {
-                                return Ok(None);
-                            }
-                            let wanted = VerifiedSpool::the_chunk_bytes().min(end - offset);
-                            let bytes = serving
-                                .the_interval(offset, wanted)
-                                .await
-                                .map_err(|error| std::io::Error::other(error.to_string()))?;
-                            if bytes.is_empty() {
-                                return Err(std::io::Error::other(
-                                    "the verified spool ended before its verified length",
-                                ));
-                            }
-                            let served = bytes.len() as u64;
-                            Ok(Some((
-                                Bytes::from(bytes),
-                                TheSpoolWindow::Open(serving, offset + served, end),
-                            )))
                         }
                     }
                 },
@@ -1478,8 +1498,8 @@ pub(crate) fn the_verified_window_body(
 
 /// The serving state of one spool window: the spool until its ONE
 /// descriptor is opened, and the descriptor from then on -- whatever
-/// the exit, the dropped state takes the private file and the
-/// reservation with it.
+/// the exit, the dropped state takes the private file with it, and the
+/// reservation only when the last frame that carries it dies too.
 enum TheSpoolWindow {
     /// The verified spool, not yet opened for serving.
     Closed(hodei_hub::verified_read::VerifiedSpool, u64, u64),
@@ -1487,17 +1507,16 @@ enum TheSpoolWindow {
     Open(hodei_hub::verified_read::VerifiedSpoolServing, u64, u64),
 }
 
-/// The owner of one response frame of the small route: the verified
-/// bytes and the reservation that names them, dying together -- with
-/// the LAST owner of the bytes, however many clones the connection
-/// takes and however long the frame outlives the stream that emitted
-/// it.
+/// The owner of one response frame: the verified bytes and the
+/// reservation that names them, dying together -- with the LAST owner
+/// of the bytes, however many clones the connection takes and however
+/// long the frame outlives the stream that emitted it.
 struct TheOwnedFrame {
     bytes: Vec<u8>,
     /// Held for its RAII -- the reservation dies when the last clone of
     /// the frame dies -- and holds no readable facts.
     #[allow(dead_code)]
-    lease: Option<Box<dyn hodei_hub::verified_read::VerifiedLease>>,
+    lease: Option<VerifiedLeaseHandle>,
 }
 
 impl AsRef<[u8]> for TheOwnedFrame {
@@ -2600,6 +2619,132 @@ mod tests {
                 live.load(std::sync::atomic::Ordering::SeqCst),
                 0,
                 "the reservation dies when the last owner of the bytes dies"
+            );
+        }
+
+        /// The gate of the spool witness: it lends one reservation and
+        /// counts the moment it is handed back.
+        struct TheCountingGate {
+            live: Arc<AtomicU64>,
+            deaths: Arc<AtomicU64>,
+        }
+
+        #[async_trait::async_trait]
+        impl hodei_hub::verified_read::VerifiedReadGate for TheCountingGate {
+            async fn acquire_buffer(
+                &self,
+                _bytes: u64,
+            ) -> Result<
+                Box<dyn hodei_hub::verified_read::VerifiedLease>,
+                hodei_hub::verified_read::SpoolRefusal,
+            > {
+                Ok(Box::new(self.the_lease()))
+            }
+
+            async fn acquire_spool(
+                &self,
+                _bytes: u64,
+            ) -> Result<
+                Box<dyn hodei_hub::verified_read::VerifiedLease>,
+                hodei_hub::verified_read::SpoolRefusal,
+            > {
+                Ok(Box::new(self.the_lease()))
+            }
+        }
+
+        impl TheCountingGate {
+            /// The lease the gate lends: alive from now, and counted
+            /// once when it is returned.
+            fn the_lease(&self) -> TheDyingLease {
+                self.live.fetch_add(1, Ordering::SeqCst);
+                TheDyingLease {
+                    live: Arc::clone(&self.live),
+                    deaths: Arc::clone(&self.deaths),
+                }
+            }
+        }
+
+        /// The lease of the gate: it counts itself alive while it is
+        /// held, and counts its own death exactly once.
+        #[derive(Debug)]
+        struct TheDyingLease {
+            live: Arc<AtomicU64>,
+            deaths: Arc<AtomicU64>,
+        }
+
+        impl hodei_hub::verified_read::VerifiedLease for TheDyingLease {}
+
+        impl Drop for TheDyingLease {
+            fn drop(&mut self) {
+                self.live.fetch_sub(1, Ordering::SeqCst);
+                self.deaths.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        /// The reservation of the spool route travels with the frames
+        /// that carry its bytes: the spool and its serving die with the
+        /// stream that read them, but the reservation lives as long as
+        /// the bytes live -- a frame can be cloned or copied into a
+        /// connection buffer -- and it is handed back exactly once.
+        #[tokio::test]
+        async fn hsp423_the_spool_reservation_lives_with_the_frames_that_carry_its_bytes() {
+            let content = the_large_content();
+            let (store, _directory, digest) = a_store_with(&content).await;
+            let live = Arc::new(AtomicU64::new(0));
+            let deaths = Arc::new(AtomicU64::new(0));
+            let gate = Arc::new(TheCountingGate {
+                live: Arc::clone(&live),
+                deaths: Arc::clone(&deaths),
+            });
+            let spool = TempDir::new().expect("the spool directory");
+            let reader =
+                VerifiedReader::strict(store, Some(gate), spool.path(), THE_VERIFIED_SMALL_BYTES);
+            let verified = reader
+                .the_whole(&digest, Some(content.len() as u64))
+                .await
+                .expect("the verified spool");
+            assert!(
+                matches!(
+                    verified,
+                    hodei_hub::verified_read::VerifiedContent::OnSpool(_)
+                ),
+                "the content is above the small limit: the spool carries it"
+            );
+
+            let body = the_verified_body(verified);
+            let mut stream = body.into_data_stream();
+            let mut frames: Vec<bytes::Bytes> = Vec::new();
+            while let Some(frame) = futures_util::StreamExt::next(&mut stream).await {
+                frames.push(frame.expect("the frame of the verified spool"));
+            }
+            drop(stream);
+            let served: Vec<u8> = frames.iter().flat_map(|frame| frame.to_vec()).collect();
+            assert_eq!(served, content, "the frames carry the verified bytes");
+
+            assert_eq!(
+                live.load(Ordering::SeqCst),
+                1,
+                "the stream is gone and the frames are alive: the \
+                 reservation lives with its bytes, not with the spool that \
+                 served them"
+            );
+            assert_eq!(
+                deaths.load(Ordering::SeqCst),
+                0,
+                "the reservation has not been handed back while its bytes \
+                 are still held"
+            );
+
+            drop(frames);
+            assert_eq!(
+                live.load(Ordering::SeqCst),
+                0,
+                "the reservation dies when the last owner of the bytes dies"
+            );
+            assert_eq!(
+                deaths.load(Ordering::SeqCst),
+                1,
+                "the reservation is handed back exactly once"
             );
         }
     }
