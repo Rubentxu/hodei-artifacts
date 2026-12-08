@@ -284,6 +284,10 @@ async fn mount(account: &str) -> Option<Vertical> {
 
 /// `tamper`: the content store says every blob fails its integrity check.
 async fn mount_with(account: &str, tamper: bool) -> Option<Vertical> {
+    mount_with_origin(account, tamper, None).await
+}
+
+async fn mount_with_origin(account: &str, tamper: bool, origin: Option<u16>) -> Option<Vertical> {
     let store = open_store().await?;
     let (provider, port) = start_provider().await;
     let tmp = tempfile::tempdir().expect("temp dir");
@@ -303,6 +307,14 @@ async fn mount_with(account: &str, tamper: bool) -> Option<Vertical> {
         allow_private: true,
         allow_http: true,
     }];
+    if let Some(origin) = origin {
+        config.proxy.allowed_hosts.push(AllowedHost {
+            host: "127.0.0.1".to_string(),
+            port: Some(origin),
+            allow_private: true,
+            allow_http: true,
+        });
+    }
     let state = bootstrap(
         &config,
         BootstrapConfig {
@@ -768,11 +780,11 @@ async fn start_origin() -> u16 {
 #[tokio::test]
 async fn migration_import_refuses_a_destination_that_declares_admission_and_publishes_nothing() {
     let account = format!("h{}a", &nonce()[8..]);
-    let Some(v) = mount(&account).await else {
+    let origin = start_origin().await;
+    let Some(v) = mount_with_origin(&account, false, Some(origin)).await else {
         return;
     };
     let alice = format!("alice@{account}");
-    let origin = start_origin().await;
     seed_gated(
         &v,
         &account,
@@ -827,7 +839,7 @@ async fn migration_import_refuses_a_destination_that_declares_admission_and_publ
     // Control: the very same import into a same-named repository WITHOUT the
     // declaration works (another account, so the name is free).
     let control = format!("h{}c", &nonce()[8..]);
-    let Some(w) = mount(&control).await else {
+    let Some(w) = mount_with_origin(&control, false, Some(origin)).await else {
         return;
     };
     seed(&w.store, &control, "raw-hosted", json!({})).await;

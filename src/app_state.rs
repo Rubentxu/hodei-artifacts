@@ -250,6 +250,8 @@ pub struct AppState {
     ///
     /// They are the deployment's, and a request can only narrow them.
     pub(crate) investigation_limits: crate::config::InvestigationConfig,
+    /// Deployment limits for external artifact migrations.
+    pub(crate) migration_import: crate::config::MigrationImportConfig,
     /// The public address of the deployment.
     ///
     /// It is what the registry tells its clients: the absolute URL of a
@@ -452,6 +454,7 @@ impl AppState {
             admin_authorizer_configured: true,
             investigation: None,
             investigation_limits: crate::config::InvestigationConfig::default(),
+            migration_import: crate::config::MigrationImportConfig::default(),
             public_url: crate::public_url::PublicUrl::default(),
             packslip: crate::packslip::Profile::disabled(),
             signed_urls: crate::signed_url::SignedUrls::unconfigured(),
@@ -551,6 +554,7 @@ impl AppState {
             admin_authorizer_configured: false,
             investigation: None,
             investigation_limits: crate::config::InvestigationConfig::default(),
+            migration_import: crate::config::MigrationImportConfig::default(),
             public_url: crate::public_url::PublicUrl::default(),
             packslip: crate::packslip::Profile::disabled(),
             signed_urls: crate::signed_url::SignedUrls::unconfigured(),
@@ -615,6 +619,12 @@ impl AppState {
         investigation: Arc<dyn crate::investigation::InvestigationPort>,
     ) -> Self {
         self.investigation = Some(investigation);
+        self
+    }
+
+    /// Set operator limits for external artifact migrations.
+    pub fn with_migration_import(mut self, limits: crate::config::MigrationImportConfig) -> Self {
+        self.migration_import = limits;
         self
     }
 
