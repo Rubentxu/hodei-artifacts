@@ -196,14 +196,14 @@ describe('shared api client session isolation & error handling', () => {
     let caughtError: unknown;
     try {
       await apiService.post(
-        '/auth/login',
-        { email: 'a@b.com', password: 'bad' },
+        '/catalog/repositories',
+        { name: 'repo-alpha' },
         {
           adapter: config =>
             Promise.reject(
               makeHttpError(config, 401, {
-                code: 'INVALID_CREDENTIALS',
-                message: 'Invalid email or password',
+                code: 'UNAUTHORIZED',
+                message: 'Authentication required',
               })
             ),
         }
@@ -214,8 +214,8 @@ describe('shared api client session isolation & error handling', () => {
 
     expect(caughtError).toMatchObject<ApiError>({
       status: 401,
-      code: 'INVALID_CREDENTIALS',
-      message: 'Invalid email or password',
+      code: 'UNAUTHORIZED',
+      message: 'Authentication required',
     });
     expect(redirectSpy).not.toHaveBeenCalled();
   });

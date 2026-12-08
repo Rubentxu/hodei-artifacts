@@ -88,48 +88,6 @@ export const handlers = [
     return HttpResponse.json({ success: true });
   }),
 
-  // Authentication endpoints
-  http.post('/api/auth/login', async ({ request }) => {
-    const { username, password } = (await request.json()) as any;
-
-    if (username === 'testuser' && password === 'password') {
-      return HttpResponse.json({
-        user: mockUsers[0],
-        token: 'mock-jwt-token',
-        expiresIn: 3600,
-      });
-    }
-
-    return HttpResponse.json({ error: 'Invalid credentials' }, { status: 401 });
-  }),
-
-  http.post('/api/auth/register', async ({ request }) => {
-    const { username, email } = (await request.json()) as any;
-
-    const newUser = {
-      id: (mockUsers.length + 1).toString(),
-      username,
-      email,
-      role: 'user',
-      createdAt: new Date().toISOString(),
-    };
-
-    mockUsers.push(newUser);
-
-    return HttpResponse.json(
-      {
-        user: newUser,
-        token: 'mock-jwt-token',
-        expiresIn: 3600,
-      },
-      { status: 201 }
-    );
-  }),
-
-  http.get('/api/auth/me', () => {
-    return HttpResponse.json(mockUsers[0]);
-  }),
-
   // User endpoints
   http.get('/api/users', () => {
     return HttpResponse.json({
