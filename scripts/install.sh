@@ -13,6 +13,11 @@
 # the bundle, not the identity of the publisher. Pin the publisher with
 # --fingerprint to close that gap.
 #
+# The console travels with the package: it is the interface of the service,
+# and a distribution that ships the API alone ships a server that nobody can
+# look at. It is installed next to the configuration and the service is told
+# where it is.
+#
 # Usage:
 #   install.sh --bundle-dir DIR [options]       read a local bundle (no network)
 #   install.sh --version X.Y.Z [options]        download from the release URL
@@ -25,6 +30,8 @@
 #   --bin-dir DIR        install directory (default: ~/.local/bin, or
 #                        /usr/local/bin when run as root)
 #   --config-dir DIR     where to initialise config (default: ~/.config/hodei-artifacts)
+#   --console-dir DIR    where to install the console (default: the share
+#                        directory of the install, ../share/hodei-artifacts/console)
 #   --fingerprint FPR    require the bundled key to have this OpenPGP fingerprint
 #   --no-init            do not initialise the configuration
 #   -h, --help           show this help
@@ -40,6 +47,7 @@ BASE_URL=""
 TARGET=""
 BIN_DIR=""
 CONFIG_DIR=""
+CONSOLE_DIR=""
 FINGERPRINT=""
 INIT_CONFIG=1
 
@@ -55,6 +63,7 @@ while [ $# -gt 0 ]; do
     --target) TARGET="${2:?--target needs a value}"; shift 2 ;;
     --bin-dir) BIN_DIR="${2:?--bin-dir needs a value}"; shift 2 ;;
     --config-dir) CONFIG_DIR="${2:?--config-dir needs a value}"; shift 2 ;;
+    --console-dir) CONSOLE_DIR="${2:?--console-dir needs a value}"; shift 2 ;;
     --fingerprint) FINGERPRINT="${2:?--fingerprint needs a value}"; shift 2 ;;
     --no-init) INIT_CONFIG=0; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -111,6 +120,10 @@ if [ -z "$BIN_DIR" ]; then
   fi
 fi
 [ -n "$CONFIG_DIR" ] || CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/hodei-artifacts"
+# The console is an asset of the program, not a setting of the operator: it
+# goes to the share directory of the installation, next to the binaries and
+# apart from the configuration area, which --no-init promises to leave alone.
+[ -n "$CONSOLE_DIR" ] || CONSOLE_DIR="$(dirname "$BIN_DIR")/share/hodei-artifacts/console"
 
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
@@ -232,16 +245,48 @@ for f in "$SRC"/bin/*; do
 done
 echo "==> installed to $BIN_DIR: $(cd "$SRC/bin" && echo *)"
 
+# The console travels with the package and is installed here: the service
+# serves it from its own origin, so a distribution that installs the API
+# without the console installs a server that nobody can look at.
+CONSOLE_INSTALLED=""
+if [ -f "$SRC/web/index.html" ]; then
+  mkdir -p "$CONSOLE_DIR"
+  cp -R "$SRC/web/." "$CONSOLE_DIR/"
+  CONSOLE_INSTALLED="$CONSOLE_DIR"
+  echo "==> console installed to $CONSOLE_DIR"
+else
+  echo "note: this package does not carry the console; it was published before the console was part of the distribution"
+fi
+
 if [ "$INIT_CONFIG" -eq 1 ]; then
   mkdir -p "$CONFIG_DIR"
+  config_written=0
   for f in default.toml release.toml; do
     if [ -f "$SRC/config/$f" ] && [ ! -e "$CONFIG_DIR/$f" ]; then
       install -m 0644 "$SRC/config/$f" "$CONFIG_DIR/$f"
+      if [ "$f" = default.toml ]; then
+        config_written=1
+      fi
     fi
   done
+  # The service reads the console from the directory the configuration
+  # declares, and it refuses to boot when that directory is declared and is
+  # not there. The declaration is therefore written where the operator will
+  # copy the configuration from, pointing at the console that was installed.
+  # A configuration that already exists is the operator's own and is left
+  # untouched: the export line below says how to serve the console with it.
+  if [ -n "$CONSOLE_INSTALLED" ] && [ "$config_written" -eq 1 ] \
+     && ! grep -q '^\[console\]' "$CONFIG_DIR/default.toml"; then
+    printf '\n[console]\nroot = "%s"\n' "$CONSOLE_INSTALLED" >> "$CONFIG_DIR/default.toml"
+  fi
   echo "==> configuration initialised in $CONFIG_DIR (existing files are kept)"
   echo "    the service reads config/default.toml relative to its working directory;"
   echo "    run it from a directory that contains a config/ folder (e.g. copy $CONFIG_DIR to ./config)."
+fi
+
+if [ -n "$CONSOLE_INSTALLED" ]; then
+  echo "    the console is served by the service at the root of its origin;"
+  echo "    a configuration that does not declare it needs: export HODEI_CONSOLE__ROOT=\"$CONSOLE_INSTALLED\""
 fi
 
 case ":$PATH:" in
