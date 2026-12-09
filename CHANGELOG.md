@@ -36,8 +36,16 @@ etiqueta existente.
   operación que el servicio sí sirve, y solo si el servicio la acepta se abre la sesión.
 - La **migración** conserva el destino que la petición eligió, y un conflicto del catálogo se
   informa como conflicto, nunca como contenido ya presente.
+- La **consola web React se sirve desde el propio binario** y llega en el paquete de
+  distribución: la dirección de la API se escribe en el documento en tiempo de ejecución,
+  nunca compilada dentro del build de la consola; los assets se sirven con su cache y las
+  rutas de la API nunca son capturadas por el documento.
 - La **CI local** declara en su segmentación los targets de prueba que las entregas añaden, para
   que ninguna prueba se quede sin ejecutar.
+- La **evidencia del UAT** ya no se borra con la corrida que la produce: cada corrida tiene su
+  propia raíz, la evidencia de las corridas previas se archiva en vez de destruirse, y el
+  informe que la pipeline comprueba es el de la corrida en curso —una copia de otra corrida ya
+  no la engaña.
 
 ### Changed
 
