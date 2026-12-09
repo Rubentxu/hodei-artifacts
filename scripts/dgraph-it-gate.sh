@@ -7,6 +7,11 @@
 # HODEI_LAB_RUN_ID / HODEI_LAB_MANIFEST_DIR / HODEI_LAB_MANIFEST_PATH para
 # trazabilidad con lab-doctor.sh.
 #
+# El estado se queda en `target/uat`: su ruta es parte del contrato de la
+# pipeline, que lo lee como fichero de salto. Lo que si es de la corrida es
+# quien lo escribe, y por eso el estado dice a que corrida de UAT
+# pertenece (HODEI_UAT_RUN_ID).
+#
 # Contrato de identidad raiz/hijo:
 #   - Si HODEI_LAB_RUN_ID viene definido se valida ([A-Za-z0-9._:-]+) y se
 #     exporta tal cual; es la identidad RAIZ de la ejecucion.
@@ -62,6 +67,14 @@ emit_lab_ownership_metadata() {
     echo "HODEI_LAB_MANIFEST_DIR=${HODEI_LAB_MANIFEST_DIR}"
     if [ -n "${HODEI_LAB_MANIFEST_PATH:-}" ]; then
         echo "HODEI_LAB_MANIFEST_PATH=${HODEI_LAB_MANIFEST_PATH}"
+    fi
+    # La corrida de UAT a la que pertenece este estado. El fichero de
+    # estado se queda en el sitio de siempre --su ruta es parte del
+    # contrato de la pipeline--, pero la corrida a la que pertenece se
+    # escribe aqui: un estado sin dueño no se puede atribuir a ninguna
+    # corrida.
+    if [ -n "${HODEI_UAT_RUN_ID:-}" ]; then
+        echo "HODEI_UAT_RUN_ID=${HODEI_UAT_RUN_ID}"
     fi
 }
 

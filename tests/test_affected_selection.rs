@@ -20,6 +20,19 @@ use std::process::Command;
 
 use serde_json::Value;
 
+/// The harness of the conformance: it knows where the evidence of a run of
+/// the UAT is written.
+mod support;
+
+/// The isolation of the UAT evidence between runs.
+///
+/// It lives here because this target runs in the fast suite, without
+/// containers and without ports: the guard of the evidence can be run in
+/// seconds, and a guard that needs a laboratory is a guard that is not
+/// run.
+#[path = "support/uat_run.rs"]
+mod uat_run;
+
 /// A change and the gates it has to select.
 struct Case {
     /// The name of the case, used for the branch and for the report.

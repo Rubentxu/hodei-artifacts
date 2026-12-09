@@ -67,6 +67,66 @@ pub fn graph_profile() -> bool {
     true
 }
 
+/// The root of the UAT evidence of the run that is running now.
+///
+/// The pipeline gives every run its own root, so the producers of a run
+/// write inside it and the consumers of the same run read from it: two
+/// runs do not write over each other, and the evidence of a run is still
+/// there when the next one starts.
+///
+/// Without the variable of the environment the root is the historic
+/// `target/uat` of the repository, and a run started by hand writes
+/// where it always wrote.
+pub fn the_uat_root() -> PathBuf {
+    the_uat_root_of(std::env::var_os("HODEI_UAT_ROOT"))
+}
+
+/// The root of the UAT evidence for a given value of the environment.
+///
+/// A relative root is relative to the root of the workspace, and not to
+/// the crate that is running: the evidence of a run has to land in the
+/// same place no matter which crate writes it.
+pub fn the_uat_root_of(configured: Option<std::ffi::OsString>) -> PathBuf {
+    match configured {
+        Some(configured) => {
+            let configured = PathBuf::from(configured);
+            if configured.is_absolute() {
+                configured
+            } else {
+                the_workspace_root().join(configured)
+            }
+        }
+        None => the_workspace_root().join("target").join("uat"),
+    }
+}
+
+/// The root of the workspace: the directory of the `Cargo.toml` that
+/// declares the workspace.
+///
+/// The evidence of a run has to land in the same place no matter which
+/// crate of the workspace writes it, and the crate that is running does
+/// not know the root of the workspace: it knows its own manifest.
+pub fn the_workspace_root() -> PathBuf {
+    let mut candidate = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    loop {
+        let manifest = candidate.join("Cargo.toml");
+        if manifest.is_file() && declares_the_workspace(&manifest) {
+            return candidate;
+        }
+        match candidate.parent() {
+            Some(parent) => candidate = parent.to_path_buf(),
+            None => return PathBuf::from(env!("CARGO_MANIFEST_DIR")),
+        }
+    }
+}
+
+/// Whether the manifest declares the workspace.
+fn declares_the_workspace(manifest: &Path) -> bool {
+    std::fs::read_to_string(manifest)
+        .map(|text| text.lines().any(|line| line.trim() == "[workspace]"))
+        .unwrap_or(false)
+}
+
 /// The service binary, as the CI compiles it.
 pub const BIN: &str = env!("CARGO_BIN_EXE_hodei-artifacts-api");
 
@@ -2358,14 +2418,16 @@ impl Report {
     }
 
     /// The path of the report file.
+    ///
+    /// It is inside the root of the run that is running now, so the
+    /// report of this run is never the report of another one.
     pub fn the_path() -> PathBuf {
         let configured = std::env::var_os("HODEI_UAT_REPORT").map(PathBuf::from);
-        configured.unwrap_or_else(|| {
-            PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("target")
-                .join("uat")
-                .join("raw-conformity.md")
-        })
+        match configured {
+            Some(configured) if configured.is_absolute() => configured,
+            Some(configured) => the_workspace_root().join(configured),
+            None => the_uat_root().join("raw-conformity.md"),
+        }
     }
 
     /// The path of the OCI push report file.
@@ -2373,27 +2435,18 @@ impl Report {
     /// The raw surface report's is decided by the pipeline, and it is not
     /// mixed with that of another surface.
     pub fn the_oci_push_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("uat")
-            .join("oci-push-conformity.md")
+        the_uat_root().join("oci-push-conformity.md")
     }
 
     /// The path of the index report file.
     pub fn the_oci_index_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("uat")
-            .join("oci-index-conformity.md")
+        the_uat_root().join("oci-index-conformity.md")
     }
 
     /// The path of the real-client compatibility report
     /// file.
     pub fn the_oci_e2e_path() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("uat")
-            .join("oci-compatibility.md")
+        the_uat_root().join("oci-compatibility.md")
     }
 
     /// Writes the report.

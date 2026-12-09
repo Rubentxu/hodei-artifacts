@@ -192,14 +192,15 @@ pub fn write_the_report() {
 }
 
 /// The path of the report.
+///
+/// It is inside the root of the run that is running now, so the report
+/// of this run is never the report of another one.
 pub fn the_report_path() -> PathBuf {
-    let configured = std::env::var_os("HODEI_DOC9_REPORT").map(PathBuf::from);
-    configured.unwrap_or_else(|| {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join("uat")
-            .join("doc9.md")
-    })
+    match std::env::var_os("HODEI_DOC9_REPORT").map(PathBuf::from) {
+        Some(configured) if configured.is_absolute() => configured,
+        Some(configured) => crate::support::the_workspace_root().join(configured),
+        None => crate::support::the_uat_root().join("doc9.md"),
+    }
 }
 
 /// The moment of execution.
