@@ -23,7 +23,8 @@ use hodei_hub::reclaim::{
 use sha2::{Digest, Sha256};
 
 use crate::budget::{BytesGuard, SessionGuard, TransferBudget};
-use crate::capabilities::{S3BackendProfile, S3Capabilities, S3Operation};
+use crate::capabilities::{S3BackendProfile, S3Capabilities};
+use crate::policy::{S3Policy, TheAvailability, TheCondition};
 
 /// The prefix under which content lives inside the bucket.
 const BLOB_PREFIX: &str = "blobs";
@@ -618,10 +619,11 @@ impl ReadRouteCounters {
 pub struct S3BlobStore {
     client: Client,
     config: S3BlobConfig,
-    /// The declared matrix of the configured profile: what the store
-    /// sends and what it believes comes from here, never from a probe
-    /// or from a vendor name in a handler.
-    capabilities: S3Capabilities,
+    /// The policy of this store: the declared matrix of the configured
+    /// profile, bound to the version the deployment declares it runs.
+    /// Every route that must know what may be sent and what may be
+    /// believed asks the policy; none of them reads the matrix.
+    policy: S3Policy,
     /// The barrier between publishing a blob and collecting it, the same one
     /// guaranteed in-process by the file store.
     gate: Arc<tokio::sync::Mutex<()>>,
@@ -651,11 +653,17 @@ impl S3BlobStore {
     /// The store over an already configured client.
     pub fn new(client: Client, config: S3BlobConfig) -> Result<Self, S3BlobConfigError> {
         config.check()?;
-        let capabilities = S3Capabilities::for_profile(config.profile);
+        // The policy is built once, here: the declared matrix of the
+        // profile, bound to the version the deployment declares it runs.
+        // The routes ask it; they never read the matrix themselves.
+        let policy = S3Policy::new(
+            S3Capabilities::for_profile(config.profile),
+            config.the_backend_version().map(str::to_owned),
+        );
         Ok(Self {
             client,
             config,
-            capabilities,
+            policy,
             gate: Arc::new(tokio::sync::Mutex::new(())),
             counters: Arc::new(WriteRouteCounters::default()),
             read_counters: Arc::new(ReadRouteCounters::default()),
@@ -664,9 +672,11 @@ impl S3BlobStore {
 
     /// The declared matrix this store runs on: the states, the source
     /// and the date of the declaration. Readiness and the boot report
-    /// use it to say what the store limits itself on.
+    /// use it to say what the store limits itself on. It is a REPORT of
+    /// the declaration, not a decision: the decisions belong to the
+    /// store's policy.
     pub fn capabilities(&self) -> &S3Capabilities {
-        &self.capabilities
+        self.policy.capabilities()
     }
 
     /// The instant of the publication settlements: the typed verdicts
@@ -681,17 +691,6 @@ impl S3BlobStore {
     /// followed.
     pub fn the_staging_cleanup_snapshot(&self) -> StagingCleanupSnapshot {
         self.counters.the_staging_cleanup_snapshot()
-    }
-
-    /// Whether THIS store may send the operation and believe its
-    /// verdict: the matrix's accreditation, bound to the version the
-    /// deployment declares it runs. The declaration is anchored; an
-    /// accreditation is its anchor's, and an anchor that does not cover
-    /// the deployment's version accredits nothing -- the conservative
-    /// path runs, and the boot says so.
-    fn accredits(&self, operation: S3Operation) -> bool {
-        self.capabilities
-            .accredits_on(operation, self.config.the_backend_version())
     }
 
     /// The instant of the write route's counters (HSP-412 AC4): what
@@ -857,7 +856,7 @@ impl S3BlobStore {
             // it without moving a byte: the copy onto itself with the
             // REPLACE metadata directive, the only rewrite that does
             // not upload the body again.
-            if self.accredits(S3Operation::DigestStamp) && the_stamp_of(&head).is_none() {
+            if self.policy.the_digest_stamp().travels() && the_stamp_of(&head).is_none() {
                 self.counters.the_copied();
                 let key = self.the_key_of(digest);
                 self.client
@@ -1082,7 +1081,7 @@ impl S3BlobStore {
         body: Bytes,
     ) -> Result<ThePublication, BlobError> {
         let the_length = body.len() as u64;
-        let conditioned = self.accredits(S3Operation::ConditionalPut);
+        let conditioned = self.policy.the_create_if_absent().travels();
         let write = match self.conditional_put(digest, body.clone(), true).await {
             Ok(()) if conditioned => TheWrite::Landed { proven_free: true },
             Ok(()) => TheWrite::Landed { proven_free: false },
@@ -1171,7 +1170,7 @@ impl S3BlobStore {
         // The integrity condition of the body travels only where the
         // declaration accredits it; unaccredited, the commit's digest
         // check remains the honest one.
-        if self.accredits(S3Operation::PartChecksum) {
+        if self.policy.the_part_checksum().travels() {
             request = request.content_md5(checksum);
         }
         // The create-if-absent condition travels only where the
@@ -1180,7 +1179,7 @@ impl S3BlobStore {
         // only defense is not to send it, and the CAS semantics of the
         // plain PUT (the key is the digest of the content) keep the
         // publication correct, without accrediting create-if-absent.
-        if only_if_absent && self.accredits(S3Operation::ConditionalPut) {
+        if only_if_absent && self.policy.the_create_if_absent().travels() {
             request = request.if_none_match("*");
         }
         request.send().await.map(|_| ()).map_err(Box::new)
@@ -1355,7 +1354,7 @@ impl S3BlobStore {
         // instance no longer looks at -- paid parts until the bucket's
         // lifecycle collects them, never a corruption (an incomplete
         // multipart's parts are not objects).
-        if self.accredits(S3Operation::ConditionalMultipartComplete) {
+        if self.policy.the_conditional_complete().travels() {
             let mut key_marker: Option<String> = None;
             let mut upload_marker: Option<String> = None;
             loop {
@@ -1748,7 +1747,7 @@ impl BlobStore for S3BlobStore {
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
-            capabilities: self.capabilities,
+            policy: self.policy.clone(),
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
             read_counters: Arc::clone(&self.read_counters),
@@ -1774,23 +1773,22 @@ impl BlobStore for S3BlobStore {
     /// The write session of content whose digest is already known
     /// (HSP-412): the direct multipart route's gate.
     ///
-    /// The route is decided WITH the declared matrix, and the direct
+    /// The route is decided WITH the store's policy, and the direct
     /// route demands ALL its preconditions: the expected digest travels
     /// here, BEFORE any session exists; the commit proves the complete
     /// hash before touching the final key; and the publication's atomic
     /// point is a `CompleteMultipartUpload` with `If-None-Match: *`,
-    /// which only a profile that accredits
-    /// [`S3Operation::ConditionalMultipartComplete`] may believe. Where
-    /// any of that is missing -- an unknown or unsupported profile, a
-    /// deployment that never declared its family -- the session is the
-    /// staging one: same bytes, same commit, and the publication keeps
-    /// its staging + copy. Direct is never guessed: accreditation or
-    /// staging.
+    /// which only a profile that accredits the conditional complete may
+    /// believe. Where any of that is missing -- an unknown or unsupported
+    /// profile, a deployment that never declared its family -- the session
+    /// is the staging one: same bytes, same commit, and the publication
+    /// keeps its staging + copy. Direct is never guessed: accreditation
+    /// or staging.
     async fn begin_declared(
         &self,
         expected: &ContentDigest,
     ) -> Result<Box<dyn BlobWriteSession>, BlobError> {
-        if !self.accredits(S3Operation::ConditionalMultipartComplete) {
+        if !self.policy.the_conditional_complete().travels() {
             return self.begin().await;
         }
         // The sessions class first, then the buffer reservation (HSP-403):
@@ -1822,7 +1820,7 @@ impl BlobStore for S3BlobStore {
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
-            capabilities: self.capabilities,
+            policy: self.policy.clone(),
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
             read_counters: Arc::clone(&self.read_counters),
@@ -1867,14 +1865,9 @@ impl BlobStore for S3BlobStore {
         // backend whose profile does not accredit them cannot hold half
         // of an upload's truth, and half a truth is worse than no
         // resume -- the upload is redone instead.
-        if !self.accredits(S3Operation::MultipartResume) {
+        if let TheAvailability::Unavailable { reason } = self.policy.the_multipart_resume() {
             return Err(BlobError::Unavailable(format!(
-                "the backend profile '{}' does not accredit `multipart resume` \
-                 (declared state: {}); the upload is redone",
-                self.config.profile.name(),
-                self.capabilities
-                    .state(S3Operation::MultipartResume)
-                    .as_str(),
+                "{reason}; the upload is redone"
             )));
         }
         let (key, upload_id) = handle.split_once('\u{0}').ok_or_else(|| {
@@ -1901,15 +1894,10 @@ impl BlobStore for S3BlobStore {
                     "the session handle is not a staging upload of this store".to_owned(),
                 ));
             };
-            if !self.accredits(S3Operation::ConditionalMultipartComplete) {
+            if let TheCondition::Unconditioned { reason } = self.policy.the_conditional_complete() {
                 return Err(BlobError::Unavailable(format!(
-                    "the backend profile '{}' does not accredit `conditional complete` \
-                     (declared state: {}); a direct upload on the blob key cannot be \
-                     resumed because this store never creates one",
-                    self.config.profile.name(),
-                    self.capabilities
-                        .state(S3Operation::ConditionalMultipartComplete)
-                        .as_str(),
+                    "{reason}; a direct upload on the blob key cannot be resumed \
+                     because this store never creates one"
                 )));
             }
             if self.exists(&digest).await.unwrap_or(true) {
@@ -2005,7 +1993,7 @@ impl BlobStore for S3BlobStore {
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
-            capabilities: self.capabilities,
+            policy: self.policy.clone(),
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
             read_counters: Arc::clone(&self.read_counters),
@@ -2454,7 +2442,7 @@ impl ConditionalBlob for S3BlobStore {
     /// silent degradation: a backend that accepts and ignores the
     /// condition deletes the unmarked version and is told `Applied`.
     fn supports_conditional_delete(&self) -> bool {
-        self.accredits(S3Operation::ConditionalDelete)
+        self.policy.the_conditional_delete().is_available()
     }
 
     fn quarantine_key_of(&self, digest: &ContentDigest, run_id: &str) -> String {
@@ -2468,15 +2456,10 @@ impl ConditionalBlob for S3BlobStore {
         // The marker is the ETag a condition is built on: without the
         // declaration of a version marker there is no mark, and the
         // collector is told so instead of conditioning on a guess.
-        if !self.accredits(S3Operation::VersionMarker) {
+        if let TheAvailability::Unavailable { reason } = self.policy.the_version_marker() {
             return Err(Self::unavailable(
                 "look up the blob version",
-                format!(
-                    "the backend profile '{}' does not accredit a `version marker` \
-                     (declared state: {}); the collector cannot condition on it",
-                    self.config.profile.name(),
-                    self.capabilities.state(S3Operation::VersionMarker).as_str()
-                ),
+                format!("{reason}; the collector cannot condition on it"),
             ));
         }
         let key = self.the_key_of(digest);
@@ -2516,7 +2499,7 @@ impl ConditionalBlob for S3BlobStore {
         // an unaccredited profile must not delete even if a caller
         // bypasses the ladder. The key stays; the pass reports
         // `NotApplied` and the profile is reconciled or limited.
-        if !self.accredits(S3Operation::ConditionalDelete) {
+        if !self.policy.the_conditional_delete().is_available() {
             return Ok(ConditionalOutcome::NotApplied);
         }
         let key = self.the_key_of(digest);
@@ -2559,9 +2542,9 @@ impl ConditionalBlob for S3BlobStore {
         // quarantine name as best effort, and the honest verdict is
         // `NotApplied` -- the pass forbids the key's reuse until the
         // profile is reconciled or accredited.
-        let accredits_source = self.accredits(S3Operation::ConditionalCopySource);
-        let accredits_delete = self.accredits(S3Operation::ConditionalDelete);
-        if !accredits_source || !accredits_delete {
+        let the_source_travels = self.policy.the_conditional_copy_source().travels();
+        let the_delete_is_available = self.policy.the_conditional_delete().is_available();
+        if !the_source_travels || !the_delete_is_available {
             let preserved = self
                 .client
                 .copy_object()
@@ -3091,9 +3074,11 @@ enum WriteRoute {
 pub struct S3BlobWriteSession {
     client: Client,
     config: S3BlobConfig,
-    /// The declared matrix of the session's profile: which
-    /// preconditions travel and which verdicts are believed.
-    capabilities: S3Capabilities,
+    /// The policy of the store that opened this session: the declared
+    /// matrix bound to the version the deployment declares it runs. The
+    /// session asks the SAME policy its store asks, so a session and
+    /// its store can never disagree about what is accredited.
+    policy: S3Policy,
     gate: Arc<tokio::sync::Mutex<()>>,
     /// The route's counters (HSP-412 AC4), shared with the store: every
     /// operation the session spends is one increment the snapshot sees.
@@ -3150,21 +3135,11 @@ impl S3BlobWriteSession {
         S3BlobStore {
             client: self.client.clone(),
             config: self.config.clone(),
-            capabilities: self.capabilities,
+            policy: self.policy.clone(),
             gate: Arc::clone(&self.gate),
             counters: Arc::clone(&self.counters),
             read_counters: Arc::clone(&self.read_counters),
         }
-    }
-
-    /// Whether THIS session may send the operation and believe its
-    /// verdict: the matrix's accreditation bound to the version the
-    /// deployment declares it runs -- the same question the store view
-    /// asks, answered the same way, so a session and its store never
-    /// disagree about what is accredited.
-    fn accredits(&self, operation: S3Operation) -> bool {
-        self.capabilities
-            .accredits_on(operation, self.config.the_backend_version())
     }
 
     /// Materializes the multipart upload, the first time a part needs it
@@ -3301,7 +3276,7 @@ impl S3BlobWriteSession {
         // refuse it cannot kill the part with an unnamed error -- and
         // the authority on the bytes remains the in-process hasher the
         // commit checks before completing.
-        let accredits_checksum = self.accredits(S3Operation::PartChecksum);
+        let accredits_checksum = self.policy.the_part_checksum().travels();
         // The part's attempt is counted where it is launched (HSP-412
         // AC4): a lost or failed part is an operation spent, and the
         // route's witness does not lose it.
@@ -3553,8 +3528,8 @@ impl S3BlobWriteSession {
         let wait_started = std::time::Instant::now();
         let barrier = gate.lock().await;
         self.counters.the_gate_waited(wait_started.elapsed());
-        let conditional_copy = self.accredits(S3Operation::ConditionalCopyDestination);
-        let conditional_complete = self.accredits(S3Operation::ConditionalMultipartComplete);
+        let conditional_copy = self.policy.the_conditional_copy_destination().travels();
+        let conditional_complete = self.policy.the_conditional_complete().travels();
         let attempt: Result<TheWrite, BlobError> = if self.written > MAX_SIMPLE_COPY {
             self.copy_as_multipart(target, digest, conditional_complete)
                 .await
@@ -3858,7 +3833,7 @@ impl S3BlobWriteSession {
                     .set_parts(Some(parts))
                     .build(),
             );
-        if self.accredits(S3Operation::ConditionalMultipartComplete) {
+        if self.policy.the_conditional_complete().travels() {
             request = request.if_none_match("*");
         }
         self.counters.the_complete_attempted();
@@ -4702,7 +4677,7 @@ mod hsp403_flush_part_reservation_tests {
         S3BlobWriteSession {
             client,
             config,
-            capabilities: S3Capabilities::for_profile(S3BackendProfile::Unknown),
+            policy: S3Policy::new(S3Capabilities::for_profile(S3BackendProfile::Unknown), None),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             counters: Arc::new(WriteRouteCounters::default()),
             read_counters: Arc::new(ReadRouteCounters::default()),
@@ -4864,7 +4839,7 @@ mod hsp424_part_limits_tests {
         S3BlobWriteSession {
             client,
             config,
-            capabilities: S3Capabilities::for_profile(S3BackendProfile::Unknown),
+            policy: S3Policy::new(S3Capabilities::for_profile(S3BackendProfile::Unknown), None),
             gate: Arc::new(tokio::sync::Mutex::new(())),
             counters: Arc::new(WriteRouteCounters::default()),
             read_counters: Arc::new(ReadRouteCounters::default()),
