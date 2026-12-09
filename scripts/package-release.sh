@@ -10,6 +10,15 @@
 # script that executes it and the templates of the laboratory. Somebody who
 # downloads the distribution can run it without a toolchain.
 #
+# # The console travels with the API
+#
+# The package carries the web console too, under `web/`. The console is
+# the interface of the service, and a distribution that ships the API
+# without it ships a server that nobody can look at. The service serves
+# it when it is told where it is (`HODEI_CONSOLE__ROOT`), and the address
+# of the API that the console calls is written into the document at
+# runtime, so one console serves every deployment.
+#
 # # Why it is a script and not a shell history
 #
 # The release asset has to be regenerable from a commit: the same script, at
@@ -153,6 +162,15 @@ mkdir -p "$STAGE/bin" "$STAGE/config" "$STAGE/config/community"
 
 install -m 0755 "$BIN_PATH" "$STAGE/bin/$BIN_NAME"
 install -m 0644 "$CONFIG_FILE" "$STAGE/config/default.toml"
+
+# The console travels with the API.
+#
+# The console is the interface of the service: a distribution that ships
+# the API alone ships a server that nobody can look at. The build is made
+# here, from the sources of the same commit, and the service is told where
+# it is when it starts (`HODEI_CONSOLE__ROOT`).
+echo "==> building the console"
+"$ROOT/scripts/build-console.sh" "$STAGE/web" "$VERSION"
 
 # The community quickstart travels with the distribution.
 #

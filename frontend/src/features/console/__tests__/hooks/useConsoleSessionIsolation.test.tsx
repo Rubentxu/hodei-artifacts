@@ -378,7 +378,9 @@ describe('Console session isolation', () => {
 
     server.use(
       http.get(
-        'http://localhost:3000/api/admin/legacy-items',
+        // The legacy client calls the versioned surface of the same
+        // origin, which is where the service reads the API from.
+        'http://localhost:3000/api/v1/admin/legacy-items',
         async ({ request }) => {
           const auth = request.headers.get('authorization');
           if (auth === 'Bearer token-a') {

@@ -5,6 +5,8 @@
 #   config/default.toml
 #   config/release.toml
 #   config/dgraph.toml
+#   web/index.html
+#   web/assets/...
 #
 # Use `scripts/package-oci.sh` to build reproducibly with SOURCE_DATE_EPOCH.
 
@@ -34,18 +36,32 @@ RUN apt-get update -qq \
     && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/* \
     && groupadd --gid 10001 --system hodei \
     && useradd --uid 10001 --gid 10001 --system --home-dir /app --shell /usr/sbin/nologin hodei \
-    && mkdir -p /app/bin /app/config /app/data \
-    && chown 0:0 /app /app/bin /app/config \
-    && chmod 0755 /app /app/bin /app/config \
+    && mkdir -p /app/bin /app/config /app/data /app/web \
+    && chown 0:0 /app /app/bin /app/config /app/web \
+    && chmod 0755 /app /app/bin /app/config /app/web \
     && chown 10001:10001 /app/data \
     && chmod 0750 /app/data
 
 COPY --chown=0:0 --chmod=0755 bin/hodei-artifacts-api /app/bin/hodei-artifacts-api
 COPY --chown=0:0 --chmod=0644 config/ /app/config/
 
+# The console of the service travels with the service.
+#
+# The image is how a deployment installs the service, and a deployment
+# that installs the service expects the interface of the service too. The
+# build carries no address of an API: the service writes the address it
+# was given into the document that opens the console, at runtime.
+COPY --chown=0:0 --chmod=0644 web/ /app/web/
+
 WORKDIR /app
 
 ENV RUN_MODE=dgraph
+
+# The console is served by the service itself, from the same origin as the
+# API. The declaration is here so that an installation of the image offers
+# the console without a configuration of its own; a deployment that serves
+# the console somewhere else overrides it.
+ENV HODEI_CONSOLE__ROOT=/app/web
 
 EXPOSE 3000
 

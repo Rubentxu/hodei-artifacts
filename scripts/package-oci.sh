@@ -156,6 +156,15 @@ for cfg in default.toml release.toml dgraph.toml; do
   install -m 0644 "$ROOT/config/$cfg" "$OCI_STAGE/config/$cfg"
 done
 
+# The console travels with the API.
+#
+# The image is the way a deployment installs the service, and a deployment
+# that installs the service expects the interface of the service too. The
+# build is made here, from the sources of the same commit, and the image
+# declares where it is, so the service serves it without being told.
+echo "==> building the console"
+"$ROOT/scripts/build-console.sh" "$OCI_STAGE/web" "$VERSION"
+
 find "$OCI_STAGE" -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
 
 if [ "$ARCH" = "$HOST_ARCH" ]; then

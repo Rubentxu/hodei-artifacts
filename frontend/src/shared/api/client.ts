@@ -6,12 +6,14 @@ import type {
   InternalAxiosRequestConfig,
 } from 'axios';
 import axios from 'axios';
+import { apiBaseUrl } from '@/shared/lib/runtimeConfig';
 import { useAuthStore } from '@/shared/stores/auth.store';
 import type { ApiError } from '@/shared/types';
 
-// Base API configuration
-const BASE_URL =
-  import.meta.env.VITE_API_BASE_URL || 'http://localhost:3000/api';
+// The address of the API is the one the service wrote into the document
+// that opened the console. It is not compiled here: a build that carried
+// an address would only be valid on the machine that built it.
+const BASE_URL = apiBaseUrl();
 
 type SessionStampedRequestConfig = InternalAxiosRequestConfig & {
   _sessionEpoch?: number;

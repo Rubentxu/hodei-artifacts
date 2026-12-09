@@ -2674,6 +2674,16 @@ pub struct AppConfig {
     /// Server configuration
     pub server: ServerConfig,
 
+    /// The web console of the deployment.
+    ///
+    /// The console is a build of static files that this same service
+    /// serves, from this same origin. The address of the API that the
+    /// console calls is written into the document at runtime: the build
+    /// carries no address, so a deployment that publishes the API under
+    /// another name does not have to rebuild the console.
+    #[serde(default)]
+    pub console: ConsoleConfig,
+
     /// Security configuration
     #[serde(default)]
     pub security: SecurityConfig,
@@ -2773,6 +2783,61 @@ pub struct ServerConfig {
 
     /// Maximum request body size in bytes (default: 10MB)
     pub max_body_size: usize,
+}
+
+/// The web console of the deployment.
+///
+/// The console is the build of static files that the browser loads. This
+/// service serves it from its own origin, so the console and the API
+/// answer under the same name and the browser talks to one of them.
+///
+/// The configuration of the console is decided at runtime, never at build
+/// time: `api_base_url` is written into the document that the browser
+/// loads, and the build itself carries no address of any API. A console
+/// built once is therefore valid for every deployment that serves it.
+///
+/// Nothing in this section is a secret. What the browser reads is public
+/// by definition: it is the address of the API it has to reach and the
+/// version of the service that answers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConsoleConfig {
+    /// The directory that holds the built console.
+    ///
+    /// Empty (the default): the deployment serves no console and the paths
+    /// that belong to no surface answer 404. A directory that is declared
+    /// and does not exist stops the boot: a deployment that asks for the
+    /// console and does not get it is worse than a deployment that says
+    /// it has none.
+    #[serde(default)]
+    pub root: String,
+
+    /// The address of the API that the console calls.
+    ///
+    /// Either a path of the same origin (`/api/v1`) or an absolute URL
+    /// (`https://artifacts.example.com/api/v1`) for a console that is
+    /// published somewhere else. The default is the versioned surface of
+    /// the same origin.
+    #[serde(default = "default_console_api_base_url")]
+    pub api_base_url: String,
+
+    /// The prefix the console is served under.
+    ///
+    /// `/` (the default) serves the console at the root of the origin.
+    /// Any other prefix serves it under that prefix, and the paths of the
+    /// API keep their own names.
+    #[serde(default = "default_console_base_path")]
+    pub base_path: String,
+}
+
+/// The API the console calls when the deployment does not say otherwise.
+fn default_console_api_base_url() -> String {
+    "/api/v1".to_string()
+}
+
+/// The prefix the console is served under when the deployment does not say
+/// otherwise.
+fn default_console_base_path() -> String {
+    "/".to_string()
 }
 
 /// Security configuration
@@ -3121,6 +3186,16 @@ impl Default for DatabaseConfig {
     }
 }
 
+impl Default for ConsoleConfig {
+    fn default() -> Self {
+        Self {
+            root: String::new(),
+            api_base_url: default_console_api_base_url(),
+            base_path: default_console_base_path(),
+        }
+    }
+}
+
 impl Default for SchemaConfig {
     fn default() -> Self {
         Self {
@@ -3167,6 +3242,7 @@ impl AppConfig {
     /// Ok(()) if configuration is valid, ConfigError with clear message if invalid
     pub fn validate(&self) -> Result<(), ConfigError> {
         self.server.validate()?;
+        self.console.validate()?;
         self.security.validate()?;
         // The graph is the only authority of the metadata: a configuration
         // that does not declare it is refused with the way out (HSP-209,
@@ -3342,6 +3418,75 @@ impl ServerConfig {
             return Err(ConfigError::Message(
                 "Max body size cannot be 0. Please set HODEI_SERVER__MAX_BODY_SIZE to a positive value".to_string()
             ));
+        }
+
+        Ok(())
+    }
+}
+
+impl ConsoleConfig {
+    /// Validates the configuration of the console.
+    ///
+    /// The checks are about the shape of the values and not about the
+    /// filesystem: the directory is checked when the service starts, where
+    /// the disk is already there.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let root = self.root.trim();
+        if !root.is_empty() && !root.starts_with('/') {
+            return Err(ConfigError::Message(format!(
+                "Invalid console configuration: root {root:?} must be an absolute path: it is the directory the browser's files are read from and a relative one would depend on where the process was started"
+            )));
+        }
+
+        let api_base_url = self.api_base_url.trim();
+        if api_base_url.is_empty() {
+            return Err(ConfigError::Message(
+                "Invalid console configuration: api_base_url cannot be empty. Please set HODEI_CONSOLE__API_BASE_URL to the address the browser calls (for example /api/v1)".to_string(),
+            ));
+        }
+        if !api_base_url.starts_with('/') && !api_base_url.contains("://") {
+            return Err(ConfigError::Message(format!(
+                "Invalid console configuration: api_base_url {api_base_url:?} must be a path of the origin (for example /api/v1) or an absolute URL (for example https://artifacts.example.com/api/v1); anything else would be resolved against the page"
+            )));
+        }
+
+        let base_path = self.base_path.trim();
+        if !base_path.is_empty() && !base_path.starts_with('/') {
+            return Err(ConfigError::Message(format!(
+                "Invalid console configuration: base_path {base_path:?} must start with '/'"
+            )));
+        }
+        if base_path.len() > 1 && base_path.ends_with('/') {
+            return Err(ConfigError::Message(format!(
+                "Invalid console configuration: base_path {base_path:?} must not end with '/' (except for the root itself)"
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Checks that the declared console is really there.
+    ///
+    /// This is the preflight of the boot, like the one of the content
+    /// store: a deployment that declares a console and does not have one
+    /// stops instead of answering an API without an interface and calling
+    /// it a success.
+    pub fn preflight(&self) -> Result<(), ConfigError> {
+        let root = self.root.trim();
+        if root.is_empty() {
+            return Ok(());
+        }
+
+        let directory = std::path::Path::new(root);
+        if !directory.is_dir() {
+            return Err(ConfigError::Message(format!(
+                "Invalid console configuration: the directory {root:?} does not exist. Please set HODEI_CONSOLE__ROOT to the directory that holds the built console"
+            )));
+        }
+        if !directory.join("index.html").is_file() {
+            return Err(ConfigError::Message(format!(
+                "Invalid console configuration: the directory {root:?} holds no index.html, so there is no console to serve"
+            )));
         }
 
         Ok(())

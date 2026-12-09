@@ -51,6 +51,26 @@ config:
   trustedProxies: []
   corsAllowedOrigins: []
 
+# The web console of the service.
+#
+# The console is the build of static files that the image ships and that
+# the API serves from its own origin: one origin serves the API and the
+# console, and the paths of the API keep their own answers (the console
+# never captures them).
+#
+# The address of the API that the console calls is a runtime
+# configuration: the deployment declares it here and the service writes it
+# into the document that opens the console. The build carries no address,
+# so the same console serves every deployment.
+console:
+  enabled: true
+  # The directory of the build inside the image.
+  root: /app/web
+  # The address the browser calls. The versioned surface of the same
+  # origin by default; an absolute URL serves the console against an API
+  # that is published elsewhere.
+  apiBaseUrl: /api/v1
+
 # The Dgraph Alpha that is the metadata authority. With `dgraph.enabled` the
 # endpoint is the in-cluster Alpha; otherwise `graph.endpoint` (host:port of the
 # gRPC) is required. TLS is a written decision: declare the CA with it.
