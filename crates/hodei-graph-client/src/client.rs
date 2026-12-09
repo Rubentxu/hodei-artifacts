@@ -500,8 +500,9 @@ mod tests {
         // TLS enabled against a CA that does not exist: the missing file
         // must be reported, not turned into a generic connect failure.
         let mut config = plaintext_config("127.0.0.1:1", 500);
+        let missing = PathBuf::from("/nonexistent/hodei-test-ca.crt");
         config.tls.enabled = true;
-        config.tls.ca_cert_path = Some(PathBuf::from("/nonexistent/hodei-test-ca.crt"));
+        config.tls.ca_cert_path = Some(missing.clone());
         let error = GraphClient::connect(config)
             .await
             .expect_err("missing CA must fail");
@@ -509,6 +510,60 @@ mod tests {
             matches!(error, GraphClientError::TlsMaterialIo { .. }),
             "unexpected error: {error}"
         );
+        // The diagnostic names the file the configuration declared: the
+        // operator has to know WHICH path was opened.
+        assert!(
+            error.to_string().contains(&missing.display().to_string()),
+            "the error must name the declared path: {error}"
+        );
+    }
+
+    /// A throwaway CA certificate: public material, without a private key and
+    /// without any authority outside this test. The client loads a real
+    /// certificate, not text that merely looks like PEM.
+    const A_CA_CERTIFICATE: &str = r#"-----BEGIN CERTIFICATE-----
+MIIDDDCCAfSgAwIBAgIUFTDIrjT2dnpswsQA5PrLaXwZiSYwDQYJKoZIhvcNAQEL
+BQAwJTEjMCEGA1UEAwwaaG9kZWktZ3JhcGgtY2xpZW50LXRlc3QtY2EwIBcNMjYx
+MjA5MDkxNTM1WhgPMjEyNjExMTUwOTE1MzVaMCUxIzAhBgNVBAMMGmhvZGVpLWdy
+YXBoLWNsaWVudC10ZXN0LWNhMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKC
+AQEAqO+vQPihJmS2kynOS92UHEcKfcMXFObJgMO3Pczm7MGpX3RankI8OcxflIUP
+Qgs/zo/Cp0RznjFW/XsL0yxKliVsGb2eLrkNePSzHx+kx2iA0c+oxECDwj0H8VOW
+/O7OqrC5jxBKzgjNsNnlOXl0zwS5kqtg6JlnlL8MrdTMxKDnKhrZE0LpLvxD5KxD
+r/6WDV1oZEas6lhh95M85F3zZFe/terIwuLqCHG1MISuf00H6Q6mdvUX8IO2vuFO
+GQkhrUYVg2CGkMkxno9z88/Tl0I8Oovgy7fk90AMtPZVKubNjqzX4y0+g6qsYCzb
+s/L5vPEi7+uAJVP37DjAJ+h/OwIDAQABozIwMDAdBgNVHQ4EFgQUPKpPmSDsHXBm
+2opOQmAN70fn0eEwDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG9w0BAQsFAAOCAQEA
+KrH/ABDFjqAB8BddgtF9wadWWHCWTYdv4QJu7POgT8fnJU+dWuH9cDKA0bDPvadk
+94ZT65/utY+j6l+eW8Dg5geN8iMyCZ7Y2HqsFMDsYTuJvIVIGo83GKcYT0fw/CuT
+1hJPWT6i4P3yOUML9/R7y/Vh6/GgYICgEPhsbGHJg2ld8HtpUT7hKzs7puuZwp/9
+LMUGKbs9FSNucQJp5cdmqojh4/WnMaIr/f0IGcIbzYl7pmfbpqV6mspab98jo5Jz
+T4SzmMysNxW4Gj5KcwkJFZk4b/hKfNtNshqLJyl9ZbnpSN4btYbwoNktNjg9e9jn
+NTIRPIiTabDj5Fyn/FLRtw==
+-----END CERTIFICATE-----"#;
+
+    #[tokio::test]
+    async fn a_declared_ca_certificate_is_loaded_before_the_connection_is_attempted() {
+        // The declared CA exists and is a real certificate: the client must
+        // accept it as the root of trust and fail at the CONNECTION, never
+        // at the material. A failure at the material would mean the file was
+        // never loaded, and a deployment would fail with a broken CA instead
+        // of an unreachable alpha.
+        let ca = std::env::temp_dir().join("hodei-graph-client-declared-ca.crt");
+        std::fs::write(&ca, A_CA_CERTIFICATE.as_bytes()).expect("the CA is written");
+        let mut config = plaintext_config("127.0.0.1:1", 500);
+        config.tls.enabled = true;
+        config.tls.ca_cert_path = Some(ca.clone());
+        let error = GraphClient::connect(config)
+            .await
+            .expect_err("the closed port must fail");
+        assert!(
+            matches!(
+                error,
+                GraphClientError::Connect { .. } | GraphClientError::ConnectTimeout { .. }
+            ),
+            "the declared CA must be accepted before the connection: {error}"
+        );
+        let _ = std::fs::remove_file(&ca);
     }
 
     #[tokio::test]
