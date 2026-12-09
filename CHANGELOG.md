@@ -11,8 +11,45 @@ compatibilidad de protocolo completa.
 
 ## [No publicado]
 
-Cambios que todavia no estan en una release. El formato sigue
-[Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
+Nada todavía.
+
+## [0.7.0] - 2026-12-09
+
+Baseline reconciliado tras la **revisión Lean Storage Review** (LSR-01..LSR-10), la
+**auditoría del 2026-12-08** y la **revisión Cloud-Native del 2026-12-08**
+(CNR-01..CNR-10). **No es GA** y **no declara paridad con Nexus CE**.
+
+La serie publicada no salta: `v0.3.0`..`v0.6.0` son etiquetas de hito que ya
+existen en el remoto y no llevan artefactos publicados, así que la release
+distribuida sigue la línea semántica de `v0.2.0` sin reescribir ninguna
+etiqueta existente.
+
+- La **lectura con propiedad real de bytes**: una sesión de lectura nativa en el almacén, con
+  permisos, y el recurso poseído por el trabajo que lo usa.
+- La **escritura multipart honesta**: los recursos los posee el trabajo real, no el handle.
+- La **publicación CAS honesta**: el sello del proveedor deja de decidir el veredicto del
+  contenido; la verificación hashea en vuelo —el objeto nunca entra entero en el proceso— y el
+  staging vive hasta que la publicación tiene veredicto terminal.
+- El **mantenimiento con límites reales**: las ocho verificaciones del mantenimiento son
+  incrementales y acotadas, con el techo aplicado durante la lectura.
+- La **consola** inicia sesión contra el servicio real: la credencial se verifica contra una
+  operación que el servicio sí sirve, y solo si el servicio la acepta se abre la sesión.
+- La **migración** conserva el destino que la petición eligió, y un conflicto del catálogo se
+  informa como conflicto, nunca como contenido ya presente.
+- La **consola web React se sirve desde el propio binario** y llega en el paquete de
+  distribución: la dirección de la API se escribe en el documento en tiempo de ejecución,
+  nunca compilada dentro del build de la consola; los assets se sirven con su cache y las
+  rutas de la API nunca son capturadas por el documento.
+- La **fórmula de Homebrew instala la consola** que viaja con el paquete y dice dónde quedó
+  instalada: una instalación por Homebrew sirve la interfaz completa, no solo el binario. La
+  fórmula de un paquete publicado antes de que la consola formara parte de la distribución no
+  promete una consola que el paquete no lleva.
+- La **CI local** declara en su segmentación los targets de prueba que las entregas añaden, para
+  que ninguna prueba se quede sin ejecutar.
+- La **evidencia del UAT** ya no se borra con la corrida que la produce: cada corrida tiene su
+  propia raíz, la evidencia de las corridas previas se archiva en vez de destruirse, y el
+  informe que la pipeline comprueba es el de la corrida en curso —una copia de otra corrida ya
+  no la engaña.
 
 ### Changed
 
@@ -57,6 +94,14 @@ Cambios que todavia no estan en una release. El formato sigue
   que el operador tenga que exportar nada. Un paquete publicado antes de que la consola
   formara parte de la distribución se instala sin fallo y lo dice, en vez de fingir que
   la consola está.
+- La **cuota de bytes almacenados la decide una autoridad durable**: el contador en
+  memoria se queda con lo que puede prometer —la concurrencia y los bytes en vuelo, que
+  son conformación— y los bytes almacenados los decide el grafo, que sobrevive al
+  reinicio y que todas las réplicas leen igual. La reserva se pide antes de escribir un
+  byte, el consumo se asienta con recibo y no cuenta dos veces, y lo que dejaron los
+  trabajadores que murieron lo devuelve el reconciliador. Un despliegue que declara un
+  tope de bytes almacenados y no tiene autoridad para cumplirlo **no sirve**: una cuota
+  que no se puede cumplir no se anuncia.
 - La **investigación contrafactual** (`hodei-counterfactual`, informe
   `CounterfactualReport` versión `1.0.0`): explicar por qué algo fue bloqueado
   y qué habría pasado de otro modo, **sin ejecutar nada**. Compone las dos
@@ -393,6 +438,28 @@ Cambios que todavia no estan en una release. El formato sigue
 - El **`build` del frontend no compilaba**: un fichero muerto con JSX en un
   `.ts` rompia el analizador. El fichero se ha borrado --no lo importaba
   nadie-- y el build vuelve a hacer su trabajo.
+
+### Corregido (revision Cloud-Native del 2026-12-08)
+
+- La **CA de Dgraph en el chart** se monta en un directorio reservado y con
+  nombre personalizable: las rutas inseguras y las colisiones se rechazan
+  con un diagnostico, y con TLS desactivado no hay volumen ni montaje. El
+  cliente abre la CA declarada al iniciar cada conexion y el arranque se
+  detiene nombrando el archivo cuando el material no sirve. El chart y el
+  producto declaran la misma ruta y el mismo nombre de servidor, y lo que se
+  renderiza es lo que el producto lee.
+- La **semantica de los rangos S3** ya no materializa el objeto ni se
+  diverge del origen: un rango es una lectura y nada mas, y una peticion
+  con rangos se lee igual por los dos caminos. La longitud se comprueba
+  antes de servir, y una lectura detenida agota su presupuesto y cierra el
+  origen en vez de esperar sin limite.
+- La **reserva del spool** se sostiene con su propio contrato, y el trabajo
+  que la usa es quien la tiene. Un fallo al liberarla no deja la reserva
+  colgada ni la lectura duplicada.
+- La **segmentacion de la CI** declara los targets de prueba que las
+  entregas anaden, para que ninguna prueba se quede sin ejecutar; y la
+  puerta del dia a dia deduce los paquetes afectados --y los que dependen
+  de ellos-- en vez de recorrer el arbol entero.
 
 ## [0.2.0] - 2026-10-24
 

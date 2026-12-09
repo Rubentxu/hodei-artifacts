@@ -102,7 +102,12 @@ CARGO_TARGET_DIR="$TARGET_DIR" "$ROOT/scripts/package-oci.sh" "$WORK/dist" > "$W
 ok "the packager produced the bundle (exit 0)"
 
 ARCH="$(uname -m)"
-REPORT="$WORK/dist/hodei-artifacts-api-0.2.0-${ARCH}.conformance.json"
+# The report is named after the version the packager read, not after a
+# constant written here: a hardcoded version made this suite look for a file
+# that the next release does not name, and the check would report a missing
+# conformance report that nobody had lost.
+VERSION="$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -n 1)"
+REPORT="$WORK/dist/hodei-artifacts-api-${VERSION}-${ARCH}.conformance.json"
 if [ ! -f "$REPORT" ]; then
   bad "the bundle carries no conformance report at the root: $REPORT is missing"
 else

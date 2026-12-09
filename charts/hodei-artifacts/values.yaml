@@ -17,7 +17,10 @@ nameOverride: ""
 fullnameOverride: ""
 
 image:
-  repository: hodei-artifacts-api
+  # The image the release publishes: the registry and the path of the
+  # published image are the default, so the chart installs what the release
+  # says it installs. An operator with its own registry overrides it.
+  repository: ghcr.io/rubentxu/hodei-artifacts-api
   # Empty tag falls back to .Chart.AppVersion. Prefer a digest in production.
   tag: ""
   digest: ""

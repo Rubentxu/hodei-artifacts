@@ -296,6 +296,32 @@ helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/fixtures/pro
 SOURCE_DATE_EPOCH=1700000000 helm package charts/hodei-artifacts            # reproducible
 ```
 
+### La imagen que instala este chart
+
+El chart no lleva la imagen dentro: la declara, y el operador decide de donde
+la saca. La release publica la imagen de la API en el registro de GitHub
+Packages, con la version de la API (el `appVersion` del chart) como etiqueta,
+y ese es el valor por defecto del chart: `image.repository` es
+`ghcr.io/rubentxu/hodei-artifacts-api` y, con `image.tag` vacio, la etiqueta
+es el `appVersion` (0.7.0).
+
+```bash
+helm install hodei charts/hodei-artifacts \
+  --set image.digest=sha256:<digest> \
+  --set graph.endpoint=alpha.example.com:9080
+```
+
+El **digest** es la fijacion que se recomienda en produccion: la etiqueta
+sola puede volver a apuntar a bytes distintos. El digest que declara la
+imagen en el registro es el campo `oci.archive_manifest_digest` del manifiesto
+de la release (`<binario>-<version>-<arquitectura>.manifest.json`): es el
+manifest que lleva dentro el archivo OCI, y es el que el registro reproduce
+al recibirlo. El campo `oci.digest` del mismo manifiesto es el digest de la
+imagen local segun `podman inspect`, y **no** es el mismo: fijar la
+instalacion con eluo haria fallar el `pull`. Con `image.tag` vacio el chart
+usa `.Chart.AppVersion`, de modo que la version del chart y la de la API son
+la misma mientras no se declaren aparte.
+
 ## Verificación
 
 ```bash
