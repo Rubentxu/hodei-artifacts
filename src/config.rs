@@ -400,6 +400,89 @@ pub struct ContentConfig {
     /// data plane admits.
     #[serde(default = "the_default_located_read_max_bytes")]
     pub located_read_max_bytes: u64,
+    // The per-fragment route, appended after the located read ceiling:
+    // nothing above is reordered.
+    /// The per-fragment integrity route: the reads of a content whose
+    /// evidence is registered are served block by block, each block
+    /// verified before it is served, with NO spool proportional to the
+    /// object.
+    ///
+    /// It is OPT-IN and OFF by default: without this section the
+    /// serving path is exactly what it was -- the strict reader, which
+    /// verifies the whole artifact and stages it in the private spool.
+    /// The route exists for artifacts that do not fit that spool, and a
+    /// deployment that does not have them pays nothing for declaring it
+    /// off.
+    ///
+    /// Turning it on changes WHAT IS SERVED, never the identity: the
+    /// content the client receives is the content the digest names, and
+    /// the evidence is anchored to that digest by a registration in the
+    /// deployment's authority. A content without evidence keeps the
+    /// strict route, and evidence that does not check is a refusal.
+    ///
+    /// Default: absent (the strict route only).
+    #[serde(default)]
+    pub manifest: ManifestRouteConfig,
+}
+
+/// The opt-in of the per-fragment integrity route.
+///
+/// The route serves a content from its verified blocks instead of from
+/// a spool that holds the whole object. It needs an AUTHORITY for the
+/// evidence -- a registration that is not the byte store -- and a
+/// deployment without one keeps the strict route whatever this section
+/// says.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ManifestRouteConfig {
+    /// Whether the route is in force. OFF by default.
+    ///
+    /// Default: false.
+    #[serde(default)]
+    pub enabled: bool,
+    /// The size of one block of the sealed evidence, in bytes.
+    ///
+    /// It bounds the memory one serving holds: the route keeps ONE
+    /// block at a time, and the source's bytes for a range are bounded
+    /// by the range plus twice this size. It also bounds how many
+    /// blocks a manifest may name, and a content whose table would not
+    /// fit in the manifest's bound is not sealed at all.
+    ///
+    /// Must be at least 1024 and at most 64 MiB. A value outside the
+    /// bounds is refused at boot, never clamped silently.
+    ///
+    /// Default: 4194304 (4 MiB).
+    #[serde(default = "the_default_manifest_block_bytes")]
+    pub block_bytes: u64,
+    /// The smallest content the route takes, in bytes.
+    ///
+    /// Below it, the reserved buffer of the strict route is cheaper
+    /// than a block of evidence, and the route stays out of the way.
+    ///
+    /// Default: 1048576 (1 MiB), the size of the small route's buffer.
+    #[serde(default = "the_default_manifest_min_bytes")]
+    pub min_bytes: u64,
+}
+
+impl Default for ManifestRouteConfig {
+    /// The route is off, and its sizes are the declared ones: a
+    /// deployment that says nothing pays nothing.
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            block_bytes: the_default_manifest_block_bytes(),
+            min_bytes: the_default_manifest_min_bytes(),
+        }
+    }
+}
+
+/// The default size of one block of the sealed evidence.
+fn the_default_manifest_block_bytes() -> u64 {
+    4 * 1024 * 1024
+}
+
+/// The default smallest content the per-fragment route takes.
+fn the_default_manifest_min_bytes() -> u64 {
+    1024 * 1024
 }
 
 fn the_default_verified_spool_path() -> String {
@@ -1051,6 +1134,16 @@ impl ContentConfig {
                 )));
             }
         }
+        // The per-fragment route: the block size is the memory ONE
+        // serving holds and the size of the table a manifest may name,
+        // so a value outside the bounds is refused at boot instead of
+        // being clamped silently.
+        if !(1024..=64 * 1024 * 1024).contains(&self.manifest.block_bytes) {
+            return Err(ConfigError::Message(format!(
+                "Invalid content configuration: manifest.block_bytes is {} and the bounds are [1024, 67108864]: the block size is the memory one serving of the per-fragment route holds",
+                self.manifest.block_bytes
+            )));
+        }
         // The second destination by reference (HSP-418): the same rules as the
         // path form, plus the S3 checks, plus the one rule the reference adds:
         // a deployment declares ONE migration destination, and an ambiguous
@@ -1423,6 +1516,7 @@ impl Default for ContentConfig {
             migration_destination: None,
             verified_spool_path: the_default_verified_spool_path(),
             located_read_max_bytes: the_default_located_read_max_bytes(),
+            manifest: ManifestRouteConfig::default(),
         }
     }
 }
