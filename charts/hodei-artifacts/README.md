@@ -296,6 +296,27 @@ helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/fixtures/pro
 SOURCE_DATE_EPOCH=1700000000 helm package charts/hodei-artifacts            # reproducible
 ```
 
+### La imagen que instala este chart
+
+El chart no lleva la imagen dentro: la declara, y el operador decide de donde
+la saca. La release publica la imagen de la API en el registro de GitHub
+Packages, con la version del chart como etiqueta:
+
+```bash
+helm install hodei charts/hodei-artifacts \
+  --set image.repository=ghcr.io/rubentxu/hodei-artifacts-api \
+  --set image.digest=sha256:<digest> \
+  --set graph.endpoint=alpha.example.com:9080
+```
+
+El **digest** es la fijacion que se recomienda en produccion: la etiqueta
+sola puede volver a apuntar a bytes distintos. El digest de la release
+publicada esta en su manifiesto (`<binario>-<version>-<arquitectura>.manifest.json`)
+y en el campo `oci.digest`, y es el mismo que declara la imagen en el
+registro. Con `image.tag` vacio el chart usa `.Chart.AppVersion`, de modo que
+la version del chart y la de la API son la misma mientras no se declaren
+aparte.
+
 ## Verificación
 
 ```bash
