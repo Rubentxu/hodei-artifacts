@@ -4,7 +4,16 @@ export interface User {
   id: string;
   email: string;
   name: string;
-  role: 'admin' | 'user' | 'viewer';
+  /**
+   * The role of the principal, when the service disclosed one.
+   *
+   * The service that serves the console discloses no role at all, so the
+   * session of the console carries `unknown`: what the principal may do
+   * is decided by the service on every call, and not by a name that a
+   * browser could write. The other names are kept for the profiles that
+   * come from a service that does disclose them.
+   */
+  role: 'admin' | 'user' | 'viewer' | 'unknown';
   avatar?: string;
   createdAt: string;
   lastLogin?: string;

@@ -1,16 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, render, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { http, HttpResponse } from 'msw';
 import { MemoryRouter, useLocation, useRoutes } from 'react-router-dom';
 import { routeConfig } from '@/router';
 import { useAuthStore } from '@/shared/stores/auth.store';
+import { server } from '@/shared/test/mocks/server';
 import type { User } from '@/shared/types';
 
 const authenticatedUser: User = {
   id: 'principal-router-test',
   email: 'router@example.org',
   name: 'Router User',
-  role: 'admin',
+  // The service discloses no role, so the session of the console carries
+  // an unknown one: what the principal may do is what the service says.
+  role: 'unknown',
   createdAt: '2026-01-01T00:00:00Z',
 };
 
@@ -74,6 +78,14 @@ function renderRoute(initialEntry: string) {
 
 describe('Canonical product routing & legacy aliases', () => {
   beforeEach(() => {
+    // The service admits this principal to the administrative surface:
+    // the administrative area opens for it and not for every principal
+    // that holds a credential.
+    server.use(
+      http.get('/api/v1/iam/policies', () =>
+        HttpResponse.json({ policies: [] })
+      )
+    );
     act(() => {
       useAuthStore.getState().login(authenticatedUser, 'token-router');
     });

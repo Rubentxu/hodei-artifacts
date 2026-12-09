@@ -30,6 +30,38 @@ export interface VerifiedSession {
 /** Why a credential did not open a session. */
 export type SessionRefusalReason = 'refused' | 'unavailable';
 
+/**
+ * What the service said about the administrative surface of the console.
+ *
+ * The service discloses no role and no list of permissions: the only
+ * authority on what a principal may do is the decision the service makes
+ * on every call, with the credential in the header. The console therefore
+ * asks, instead of assuming:
+ *
+ * - `unknown`: the service has not been asked yet.
+ * - `granted`: the service admitted this principal to the administrative
+ *   surface.
+ * - `denied`: the service refused this principal with a 403. A 403 that
+ *   answers for the whole deployment --the administrative surface closed
+ *   for everybody-- is a refusal too, and not an error.
+ * - `undetermined`: the service could not answer, so nothing is known.
+ *   A route that does not exist (404) is in this group and not in
+ *   `denied`: a missing route is not a decision about the principal, and
+ *   counting it as a refusal would tell the console something the
+ *   service never said.
+ */
+export type AdministrativeCapability =
+  | 'unknown'
+  | 'granted'
+  | 'denied'
+  | 'undetermined';
+
+/** The answer of the service, once it has answered. */
+export type AdministrativeVerdict = Exclude<
+  AdministrativeCapability,
+  'unknown'
+>;
+
 /** A credential that did not open a session. */
 export class SessionRefusalError extends Error {
   /** Whether the service refused the credential or could not answer. */
@@ -95,6 +127,62 @@ export const verifyCredential = async (
 };
 
 /**
+ * The client of the question about the administrative surface.
+ *
+ * It is an instance of its own and not the shared client of the console:
+ * the shared client answers a 401 by ending the session, and the question
+ * here must never end it. A principal that may not administer is still a
+ * principal that is signed in, and a refusal is not the end of the
+ * session.
+ */
+const administrativeProbe: AxiosInstance = axios.create({
+  baseURL: apiBaseUrl(),
+  timeout: 30000,
+  headers: { 'Content-Type': 'application/json' },
+});
+
+/**
+ * The read-only route of the administrative surface that the console asks
+ * about.
+ *
+ * The service authorizes the administrative surface route by route, so no
+ * single route speaks for all of it. This one is used because it exists
+ * in the versioned surface of the service, because reading it changes
+ * nothing, and because it is behind the administrative gate: its 403 is
+ * therefore a decision about the principal and not an accident of the
+ * routing.
+ */
+export const ADMINISTRATIVE_PROBE_PATH = '/iam/policies';
+
+/**
+ * Asks the service whether the principal may reach the administrative
+ * surface.
+ *
+ * The question is one of authority and not of identity: the credential is
+ * offered in the header the service reads, and the answer is read for
+ * what it is. A 403 is a refusal --of this principal, or of everybody
+ * when the administrative surface is closed -- and it leaves the session
+ * untouched. Everything else (a 404, a 5xx, a network failure, a 401
+ * about the credential) is not a decision about the administrative
+ * surface, and it is reported as such instead of being turned into a
+ * refusal.
+ */
+export const theAdministrativeCapabilityOf = async (
+  token: string,
+  signal?: AbortSignal
+): Promise<AdministrativeVerdict> => {
+  try {
+    await administrativeProbe.get(ADMINISTRATIVE_PROBE_PATH, {
+      signal,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    return 'granted';
+  } catch (error) {
+    return theStatusOf(error) === 403 ? 'denied' : 'undetermined';
+  }
+};
+
+/**
  * The profile of the session, in the shape the application knows.
  *
  * The service discloses no profile: it says which principal a credential
@@ -103,12 +191,16 @@ export const verifyCredential = async (
  * therefore empty, and the role is the reader: what the principal may do
  * is decided by the service on every call, and not by a role that a
  * browser could write.
+ *
+ * The role of the session is therefore `unknown`, and it stays `unknown`:
+ * a browser that named a role would be naming a privilege the service
+ * never granted.
  */
 export const theUserOf = (session: VerifiedSession): User => ({
   id: session.subject || session.account,
   email: '',
   name: theNameOf(session),
-  role: 'viewer',
+  role: 'unknown',
   createdAt: '',
 });
 
