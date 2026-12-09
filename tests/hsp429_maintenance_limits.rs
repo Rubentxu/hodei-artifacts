@@ -35,6 +35,7 @@ use hodei_hub::blob::{
     READ_CHUNK_BYTES, ReadPolicy, ReadRequest, ReadSessionInfo,
 };
 use hodei_hub::reclaim::{BlobReclaim, ConditionalBlob};
+use hodei_hub::verified_read::{VerifiedReadError, VerifiedReader};
 use tempfile::TempDir;
 
 /// Contenido determinista con variación: `size` bytes que nadie siembra a
@@ -2506,8 +2507,8 @@ async fn the_proof_of_the_first_candidate_does_not_use_the_generic_verdict() {
         destination.clone() as Arc<dyn BlobStore>,
         journal.clone() as Arc<dyn LocationJournal>,
     )
-    .with_proof_max_bytes(1 << 20)
-    .expect("the ceiling of the proof");
+    .with_read_ceiling(1 << 20)
+    .expect("the ceiling of the located read");
 
     let mut session = store
         .open_read(&digest, ReadRequest::default())
@@ -2528,5 +2529,525 @@ async fn the_proof_of_the_first_candidate_does_not_use_the_generic_verdict() {
         0,
         "the proof materialized the object: {} bytes came to memory",
         destination.the_materialized()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The located read of a migrated content: ONE download, and a ceiling that
+// is a capacity verdict and never a corruption.
+//
+// The content of the laboratory is VIRTUAL: a logical size that nobody ever
+// holds in memory. The source serves it in bounded blocks and COUNTS what
+// the read asks of it -- the GETs (the sessions opened over it) and the
+// bytes it handed out -- so the test can say how many downloads one read
+// cost, and whether the bytes that were served are the ones the digest
+// names.
+
+// The block the virtual content is made of: ONE block lives in memory, the
+// content itself never does.
+const THE_VIRTUAL_BLOCK_BYTES: u64 = 64 * 1024;
+
+// The logical size of the migrated content: one MiB above the old ceiling
+// of the proof (256 MiB). A healthy content of that size must still be
+// servable, and it must be servable with ONE download.
+const THE_MIGRATED_SIZE: u64 = 257 * 1024 * 1024;
+
+// The small route of the strict reader: at or under it the verified bytes
+// stay in memory, above it they are staged in the private spool.
+const THE_SMALL_ROUTE_BYTES: u64 = 1024 * 1024;
+
+// The pattern of the virtual content: a deterministic block.
+fn the_virtual_block() -> bytes::Bytes {
+    let block: Vec<u8> = (0..THE_VIRTUAL_BLOCK_BYTES as usize)
+        .map(|index| (index as u8).wrapping_mul(31).wrapping_add(7))
+        .collect();
+    bytes::Bytes::from(block)
+}
+
+// The digest of a virtual content of `size` bytes: the block, repeated,
+// hashed without the content ever existing whole.
+fn the_virtual_digest(size: u64) -> ContentDigest {
+    use sha2::{Digest, Sha256};
+    let block = the_virtual_block();
+    let mut hasher = Sha256::new();
+    for _ in 0..size / THE_VIRTUAL_BLOCK_BYTES {
+        hasher.update(&block[..]);
+    }
+    let mut hex = String::with_capacity(64);
+    for byte in hasher.finalize() {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{byte:02x}");
+    }
+    ContentDigest::sha256(hex)
+}
+
+// The private place of the verified spool: inside the target's temporary
+// directory, so the staging of a big content lands on a real disk and
+// never on the memory of the machine.
+fn the_spool_place() -> TempDir {
+    TempDir::new_in(env!("CARGO_TARGET_TMPDIR")).expect("the private spool place")
+}
+
+// The session of the virtual source: it serves the pattern in bounded
+// blocks and counts the bytes it handed out.
+struct VirtualSession {
+    info: ReadSessionInfo,
+    position: u64,
+    served: Arc<AtomicU64>,
+    /// Whether the session stalls on its first chunk: the mid-transfer
+    /// break, made observable.
+    stalls: bool,
+}
+
+#[async_trait]
+impl BlobReadSession for VirtualSession {
+    fn the_info(&self) -> &ReadSessionInfo {
+        &self.info
+    }
+
+    async fn next_chunk(&mut self) -> Result<Option<bytes::Bytes>, BlobError> {
+        if self.stalls {
+            // The source that never answers: the read waits on it until
+            // it is cancelled.
+            std::future::pending::<()>().await;
+        }
+        if self.position >= self.info.total_length {
+            return Ok(None);
+        }
+        let wanted = THE_VIRTUAL_BLOCK_BYTES.min(self.info.total_length - self.position) as usize;
+        let chunk = the_virtual_block().slice(0..wanted);
+        self.position += wanted as u64;
+        self.served.fetch_add(wanted as u64, Ordering::SeqCst);
+        Ok(Some(chunk))
+    }
+
+    fn bytes_read(&self) -> u64 {
+        self.position
+    }
+
+    async fn close(&mut self) -> Result<(), BlobError> {
+        Ok(())
+    }
+}
+
+// A source whose content is VIRTUAL: a logical size that is never
+// materialized, served in bounded blocks, counting the GETs (the sessions
+// opened over it) and the bytes it handed out.
+struct VirtualStore {
+    size: u64,
+    /// Whether this source holds the content at all.
+    holds: bool,
+    /// Whether the session stalls on its first chunk.
+    stalls: bool,
+    /// The GETs: the sessions opened over this source.
+    gets: AtomicU64,
+    /// The bytes this source handed out.
+    served: Arc<AtomicU64>,
+}
+
+impl VirtualStore {
+    /// The source that holds nothing at all.
+    fn absent() -> Arc<Self> {
+        Arc::new(Self {
+            size: 0,
+            holds: false,
+            stalls: false,
+            gets: AtomicU64::new(0),
+            served: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// The source that holds a virtual content of `size` bytes.
+    fn holding(size: u64) -> Arc<Self> {
+        Arc::new(Self {
+            size,
+            holds: true,
+            stalls: false,
+            gets: AtomicU64::new(0),
+            served: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// The source that holds a virtual content and never answers.
+    fn stalling(size: u64) -> Arc<Self> {
+        Arc::new(Self {
+            size,
+            holds: true,
+            stalls: true,
+            gets: AtomicU64::new(0),
+            served: Arc::new(AtomicU64::new(0)),
+        })
+    }
+
+    /// The GETs: the sessions this source was asked for.
+    fn the_gets(&self) -> u64 {
+        self.gets.load(Ordering::SeqCst)
+    }
+
+    /// The bytes this source handed out.
+    fn the_served(&self) -> u64 {
+        self.served.load(Ordering::SeqCst)
+    }
+}
+
+#[async_trait]
+impl BlobStore for VirtualStore {
+    async fn put(&self, _bytes: &[u8]) -> Result<ContentDigest, BlobError> {
+        Err(BlobError::Unavailable(
+            "this source is virtual: it stores nothing".to_owned(),
+        ))
+    }
+
+    async fn get(&self, _digest: &ContentDigest) -> Result<Vec<u8>, BlobError> {
+        Err(BlobError::Unavailable(
+            "this source is virtual: it never materializes a whole content".to_owned(),
+        ))
+    }
+
+    async fn exists(&self, _digest: &ContentDigest) -> Result<bool, BlobError> {
+        Ok(self.holds)
+    }
+
+    async fn begin(&self) -> Result<Box<dyn BlobWriteSession>, BlobError> {
+        Err(BlobError::Unavailable(
+            "this source is virtual: it accepts no write".to_owned(),
+        ))
+    }
+
+    async fn get_with(
+        &self,
+        _digest: &ContentDigest,
+        _policy: ReadPolicy,
+    ) -> Result<Vec<u8>, BlobError> {
+        Err(BlobError::Unavailable(
+            "this source is virtual: it never materializes a whole content".to_owned(),
+        ))
+    }
+
+    async fn length(&self, _digest: &ContentDigest) -> Result<u64, BlobError> {
+        if self.holds {
+            Ok(self.size)
+        } else {
+            Err(BlobError::NotFound)
+        }
+    }
+
+    async fn read_range(
+        &self,
+        _digest: &ContentDigest,
+        _offset: u64,
+        _length: u64,
+    ) -> Result<Vec<u8>, BlobError> {
+        Err(BlobError::Unavailable(
+            "this source is virtual: it never materializes a whole content".to_owned(),
+        ))
+    }
+
+    async fn verify(&self, _digest: &ContentDigest) -> Result<(), BlobError> {
+        Err(BlobError::Unavailable(
+            "this source is virtual: it takes no generic verdict".to_owned(),
+        ))
+    }
+
+    fn opens_read_sessions(&self) -> bool {
+        true
+    }
+
+    async fn open_read(
+        &self,
+        digest: &ContentDigest,
+        _request: ReadRequest,
+    ) -> Result<Box<dyn BlobReadSession>, BlobError> {
+        if !self.holds {
+            return Err(BlobError::NotFound);
+        }
+        self.gets.fetch_add(1, Ordering::SeqCst);
+        Ok(Box::new(VirtualSession {
+            info: ReadSessionInfo {
+                digest: digest.clone(),
+                total_length: self.size,
+                offset: 0,
+                length: self.size,
+            },
+            position: 0,
+            served: Arc::clone(&self.served),
+            stalls: self.stalls,
+        }))
+    }
+}
+
+// A migrated content above the OLD ceiling of the proof is still served,
+// and it is served with ONE download: the verification and the serving
+// share the same pass over the source, and the bytes that leave are the
+// ones the digest names.
+//
+// The old ceiling was the ceiling of the PROOF (256 MiB) and it was not
+// wired to the deployment: a healthy content above it stopped being
+// served at all. The ceiling that bounds a located read now belongs to
+// the read, and the read above it is a capacity verdict, not a
+// corruption and not an absence.
+#[tokio::test]
+async fn a_migrated_content_above_the_old_ceiling_is_served_with_one_download() {
+    let digest = the_virtual_digest(THE_MIGRATED_SIZE);
+    let origin = VirtualStore::absent();
+    let destination = VirtualStore::holding(THE_MIGRATED_SIZE);
+    let journal = MemoryJournal::with_owners(&digest, &[("acme", "repo")]);
+    journal.place_at(&digest, Phase::Retired);
+    let store = LocatedStore::new(
+        origin.clone() as Arc<dyn BlobStore>,
+        destination.clone() as Arc<dyn BlobStore>,
+        journal.clone() as Arc<dyn LocationJournal>,
+    );
+    let spool = the_spool_place();
+    let reader = VerifiedReader::strict(Arc::new(store), None, spool.path(), THE_SMALL_ROUTE_BYTES);
+
+    let content = reader
+        .the_whole(&digest, Some(THE_MIGRATED_SIZE))
+        .await
+        .expect("the migrated content is served");
+
+    assert_eq!(
+        content.the_length(),
+        THE_MIGRATED_SIZE,
+        "the served content is the whole of it"
+    );
+    assert_eq!(
+        destination.the_gets(),
+        1,
+        "the source was asked once: the verification and the serving share the same pass"
+    );
+    assert_eq!(
+        destination.the_served(),
+        THE_MIGRATED_SIZE,
+        "the source was read once, not twice"
+    );
+    assert_eq!(
+        origin.the_gets(),
+        0,
+        "the origin was never asked: the destination proved itself"
+    );
+    let block = the_virtual_block();
+    let window = content
+        .the_interval(0, THE_VIRTUAL_BLOCK_BYTES)
+        .await
+        .expect("the window of the verified content");
+    assert_eq!(
+        window.as_slice(),
+        &block[..],
+        "the bytes that leave are the ones the digest names"
+    );
+}
+
+// The ceiling of the located read is a CAPACITY verdict: the content above
+// it is refused before a single byte is read, and the refusal is neither
+// a corruption nor an absence.
+#[tokio::test]
+async fn a_content_above_the_configured_ceiling_is_a_capacity_refusal() {
+    let digest = the_virtual_digest(THE_MIGRATED_SIZE);
+    let origin = VirtualStore::absent();
+    let destination = VirtualStore::holding(THE_MIGRATED_SIZE);
+    let journal = MemoryJournal::with_owners(&digest, &[("acme", "repo")]);
+    journal.place_at(&digest, Phase::Retired);
+    let store = LocatedStore::new(
+        origin.clone() as Arc<dyn BlobStore>,
+        destination.clone() as Arc<dyn BlobStore>,
+        journal.clone() as Arc<dyn LocationJournal>,
+    )
+    .with_read_ceiling(THE_SMALL_ROUTE_BYTES)
+    .expect("the ceiling of the located read");
+    let spool = the_spool_place();
+    let reader = VerifiedReader::strict(Arc::new(store), None, spool.path(), THE_SMALL_ROUTE_BYTES);
+
+    let error = reader
+        .the_whole(&digest, Some(THE_MIGRATED_SIZE))
+        .await
+        .expect_err("the ceiling of the read refuses the content");
+
+    assert!(
+        matches!(error, VerifiedReadError::SpoolExceeds),
+        "the refusal is a capacity verdict, not a corruption and not an absence: {error}"
+    );
+    assert_eq!(
+        destination.the_served(),
+        0,
+        "the refusal is taken before a byte is read"
+    );
+    assert_eq!(
+        origin.the_gets(),
+        0,
+        "the origin was never asked: the content is the same everywhere it is placed"
+    );
+}
+
+// A destination that does not hold the bytes is a verdict about the
+// CONTENT: the read falls back to the origin before a byte is served, and
+// the bytes that leave are the origin's.
+#[tokio::test]
+async fn a_destination_that_does_not_hold_the_bytes_falls_back_before_any_byte() {
+    let digest = the_virtual_digest(THE_MIGRATED_SIZE);
+    let origin = VirtualStore::holding(THE_MIGRATED_SIZE);
+    let destination = VirtualStore::holding(THE_VIRTUAL_BLOCK_BYTES * 2);
+    let journal = MemoryJournal::with_owners(&digest, &[("acme", "repo")]);
+    journal.place_at(&digest, Phase::Switched);
+    let store = LocatedStore::new(
+        origin.clone() as Arc<dyn BlobStore>,
+        destination.clone() as Arc<dyn BlobStore>,
+        journal.clone() as Arc<dyn LocationJournal>,
+    );
+    let spool = the_spool_place();
+    let reader = VerifiedReader::strict(Arc::new(store), None, spool.path(), THE_SMALL_ROUTE_BYTES);
+
+    let content = reader
+        .the_whole(&digest, Some(THE_MIGRATED_SIZE))
+        .await
+        .expect("the read falls back to the origin");
+
+    assert_eq!(
+        destination.the_gets(),
+        1,
+        "the destination was asked once, and it did not prove itself"
+    );
+    assert_eq!(
+        origin.the_gets(),
+        1,
+        "the origin was asked once, after the destination failed to prove itself"
+    );
+    let block = the_virtual_block();
+    let window = content
+        .the_interval(0, THE_VIRTUAL_BLOCK_BYTES)
+        .await
+        .expect("the window of the verified content");
+    assert_eq!(
+        window.as_slice(),
+        &block[..],
+        "the bytes that leave are the origin's, the ones the digest names"
+    );
+}
+
+// A journal that cannot be read keeps the ORIGIN first: the fallback of a
+// failed journal is the origin and then the destination, and the two are
+// never mixed in one answer.
+#[tokio::test]
+async fn a_journal_that_cannot_be_read_keeps_the_origin_first() {
+    let digest = the_virtual_digest(THE_MIGRATED_SIZE);
+    let origin = VirtualStore::holding(THE_MIGRATED_SIZE);
+    let destination = VirtualStore::holding(THE_MIGRATED_SIZE);
+    // The journal is never plugged in: every ask of it fails, and the
+    // read falls back to the origin and then to the destination.
+    let journal = Arc::new(hodei_artifacts_api::recovery::DeferredJournal::default());
+    let store = LocatedStore::new(
+        origin.clone() as Arc<dyn BlobStore>,
+        destination.clone() as Arc<dyn BlobStore>,
+        journal as Arc<dyn LocationJournal>,
+    );
+    let spool = the_spool_place();
+    let reader = VerifiedReader::strict(Arc::new(store), None, spool.path(), THE_SMALL_ROUTE_BYTES);
+
+    let content = reader
+        .the_whole(&digest, Some(THE_MIGRATED_SIZE))
+        .await
+        .expect("the read falls back to the origin");
+
+    assert_eq!(
+        origin.the_gets(),
+        1,
+        "the origin is the first candidate when the journal cannot be read"
+    );
+    assert_eq!(
+        destination.the_gets(),
+        0,
+        "the destination was never asked: the origin answered"
+    );
+    assert_eq!(content.the_length(), THE_MIGRATED_SIZE);
+}
+
+// A cancelled read never falls back to the other source: the cancellation
+// is the end of the read, not a verdict about the content of the source.
+#[tokio::test]
+async fn a_cancelled_read_never_falls_back_to_the_other_source() {
+    let digest = the_virtual_digest(THE_MIGRATED_SIZE);
+    let origin = VirtualStore::holding(THE_MIGRATED_SIZE);
+    let destination = VirtualStore::stalling(THE_MIGRATED_SIZE);
+    let journal = MemoryJournal::with_owners(&digest, &[("acme", "repo")]);
+    journal.place_at(&digest, Phase::Switched);
+    let store = Arc::new(LocatedStore::new(
+        origin.clone() as Arc<dyn BlobStore>,
+        destination.clone() as Arc<dyn BlobStore>,
+        journal.clone() as Arc<dyn LocationJournal>,
+    )) as Arc<dyn BlobStore>;
+    let spool = the_spool_place();
+    let reader = VerifiedReader::strict(store, None, spool.path(), THE_SMALL_ROUTE_BYTES);
+
+    let read =
+        tokio::spawn(async move { reader.the_whole(&digest, Some(THE_MIGRATED_SIZE)).await });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while destination.the_gets() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the destination was asked");
+    read.abort();
+    assert!(
+        read.await
+            .expect_err("the read was cancelled")
+            .is_cancelled(),
+        "the read ended by cancellation"
+    );
+    assert_eq!(
+        origin.the_gets(),
+        0,
+        "the cancellation never asked the other source"
+    );
+}
+
+// The interval of a migrated content is carved from WHAT WAS VERIFIED: the
+// source is asked once, and the bytes of the window are the ones the
+// digest names.
+#[tokio::test]
+async fn an_interval_of_a_migrated_content_is_carved_from_what_was_verified() {
+    let digest = the_virtual_digest(THE_MIGRATED_SIZE);
+    let origin = VirtualStore::absent();
+    let destination = VirtualStore::holding(THE_MIGRATED_SIZE);
+    let journal = MemoryJournal::with_owners(&digest, &[("acme", "repo")]);
+    journal.place_at(&digest, Phase::Retired);
+    let store = LocatedStore::new(
+        origin.clone() as Arc<dyn BlobStore>,
+        destination.clone() as Arc<dyn BlobStore>,
+        journal.clone() as Arc<dyn LocationJournal>,
+    );
+    let spool = the_spool_place();
+    let reader = VerifiedReader::strict(Arc::new(store), None, spool.path(), THE_SMALL_ROUTE_BYTES);
+
+    let offset = THE_VIRTUAL_BLOCK_BYTES * 3;
+    let content = reader
+        .the_range(
+            &digest,
+            Some(THE_MIGRATED_SIZE),
+            offset,
+            THE_VIRTUAL_BLOCK_BYTES,
+        )
+        .await
+        .expect("the window is verified");
+    let window = content
+        .the_interval(offset, THE_VIRTUAL_BLOCK_BYTES)
+        .await
+        .expect("the window of the verified content");
+
+    let block = the_virtual_block();
+    assert_eq!(
+        window.as_slice(),
+        &block[..],
+        "the window is the pattern the digest names"
+    );
+    assert_eq!(
+        destination.the_gets(),
+        1,
+        "the window cost one GET to the source: it was carved from what was verified"
+    );
+    assert_eq!(
+        destination.the_served(),
+        THE_MIGRATED_SIZE,
+        "the source was read once, not twice"
     );
 }

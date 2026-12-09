@@ -375,10 +375,40 @@ pub struct ContentConfig {
     /// CAS, never inside it).
     #[serde(default = "the_default_verified_spool_path")]
     pub verified_spool_path: String,
+    // The ceiling of a located read, appended after the verified spool
+    // section: nothing above is reordered.
+    /// The most bytes one located read may serve, in bytes.
+    ///
+    /// A located read is a read of a content that may live in the origin
+    /// or in the migration destination: the read authenticates it before
+    /// a byte is served, and that authentication reads the whole content.
+    /// This ceiling bounds that read, and a content above it is refused
+    /// as a CAPACITY limit — the explicit negative of a read that does
+    /// not fit — never as a corruption and never as an absence.
+    ///
+    /// It is INDEPENDENT of the migration ceilings
+    /// (`migration_max_blob_bytes`, `migration_max_request_bytes`): a
+    /// read is not a migration, and a healthy copy that a migration
+    /// would refuse to move is still content this deployment can serve.
+    /// The two ceilings answer two different questions, and a
+    /// deployment that serves bigger content declares its own here.
+    ///
+    /// Must be greater than zero. A zero ceiling is refused at boot,
+    /// never clamped silently.
+    ///
+    /// Default: 1073741824 (1 GiB), the size of the biggest request the
+    /// data plane admits.
+    #[serde(default = "the_default_located_read_max_bytes")]
+    pub located_read_max_bytes: u64,
 }
 
 fn the_default_verified_spool_path() -> String {
     "./data/hodei.verified-spool".to_string()
+}
+
+/// The default ceiling of the bytes one located read may serve.
+fn the_default_located_read_max_bytes() -> u64 {
+    crate::recovery::located::DEFAULT_LOCATED_READ_MAX_BYTES
 }
 
 /// The local hot cache of verified content (HSP-416, LST-13).
@@ -892,6 +922,12 @@ impl ContentConfig {
                     .to_string(),
             ));
         }
+        if self.located_read_max_bytes == 0 {
+            return Err(ConfigError::Message(
+                "Invalid content configuration: located_read_max_bytes must be greater than zero"
+                    .to_string(),
+            ));
+        }
         if let Some(destination) = self.migration_destination_path.as_deref() {
             if destination.trim().is_empty() {
                 return Err(ConfigError::Message(
@@ -1386,6 +1422,7 @@ impl Default for ContentConfig {
             hot_cache: ContentHotCacheConfig::default(),
             migration_destination: None,
             verified_spool_path: the_default_verified_spool_path(),
+            located_read_max_bytes: the_default_located_read_max_bytes(),
         }
     }
 }
@@ -4793,6 +4830,45 @@ mod repair_config_tests {
         let mut zero = with(&dest);
         zero.migration_max_blob_bytes = 0;
         assert!(zero.validate().is_err());
+    }
+
+    /// The ceiling of a located read belongs to the READ, and it is
+    /// independent of the ceilings of the migration: a healthy content
+    /// that a migration would refuse to move is still content the
+    /// deployment may serve. A zero ceiling is refused at boot, never
+    /// clamped silently.
+    #[test]
+    fn the_located_read_ceiling_is_independent_of_the_migration_ones() {
+        let default = ContentConfig::default();
+        assert_eq!(
+            default.located_read_max_bytes,
+            crate::recovery::located::DEFAULT_LOCATED_READ_MAX_BYTES
+        );
+        assert!(
+            default.located_read_max_bytes > default.migration_max_blob_bytes,
+            "the ceiling of a read is not the ceiling of a migration: {} vs {}",
+            default.located_read_max_bytes,
+            default.migration_max_blob_bytes
+        );
+        default.validate().expect("the default ceilings are valid");
+        let zero = ContentConfig {
+            located_read_max_bytes: 0,
+            ..Default::default()
+        };
+        let error = zero
+            .validate()
+            .expect_err("a zero ceiling is refused at boot");
+        assert!(
+            error.to_string().contains("located_read_max_bytes"),
+            "{error}"
+        );
+        let declared = ContentConfig {
+            located_read_max_bytes: 4 * 1024 * 1024 * 1024,
+            ..Default::default()
+        };
+        declared
+            .validate()
+            .expect("a declared ceiling of the read is valid");
     }
 
     /// HSP-418: the second destination BY REFERENCE -- a directory or an

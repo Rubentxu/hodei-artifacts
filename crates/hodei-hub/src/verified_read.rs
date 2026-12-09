@@ -68,7 +68,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use hodei_evidence::ContentDigest;
 use sha2::Digest as _;
 
-use crate::blob::{BlobError, BlobReadSession, BlobStore, ReadRequest, READ_CHUNK_CEILING_BYTES};
+use crate::blob::{BlobError, BlobReadSession, BlobStore, READ_CHUNK_CEILING_BYTES, ReadRequest};
 
 /// How many bytes one serving chunk of a verified spool carries at most.
 pub const SPOOL_CHUNK_BYTES: u64 = 64 * 1024;
@@ -1803,7 +1803,7 @@ mod tests {
             .await
             .expect("the spool");
         guard
-            .write(bytes::Bytes::from_static(b"private bytes"))
+            .write(bytes::Bytes::from_static(b"private bytes"), None)
             .await
             .expect("the chunk");
         let path = guard

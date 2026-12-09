@@ -16,6 +16,25 @@
 //! and conditional views are the origin's: the garbage collection and the repair
 //! keep working on the origin and are neither blocked nor redirected by the
 //! journal.
+//!
+//! Two budgets shape a read of a placed content, and they are kept apart:
+//!
+//! - the **ceiling of the located read** ([`LocatedStore::with_read_ceiling`])
+//!   is the capacity of the READ: a content above it is refused as a capacity
+//!   limit -- the explicit negative of a read that does not fit -- before a
+//!   single byte is staged, and never as a corruption and never as an
+//!   absence. It is the deployment's own, and it is independent of the
+//!   ceilings of the migration: a healthy copy that a migration would refuse
+//!   to move is still content this deployment may serve.
+//! - the **budget of the data plane** is the memory and the disk the
+//!   verification spends while it authenticates the content.
+//!
+//! The strict serving path goes through
+//! [`VerifiedContentSource`]: the located store authenticates the candidate
+//! that holds the content in ONE pass, under ONE reservation and in ONE
+//! private spool, and hands the verified content over ready to serve. The
+//! verification and the serving therefore share the same work: the source is
+//! read once, not once to prove it and once more to serve it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -262,6 +281,10 @@ pub async fn the_placement_gate(
 }
 
 /// A content store that reads where the journal says.
+///
+/// The store holds two candidates -- the origin and the migration
+/// destination -- and the journal says which one a read may use first. The
+/// ceiling of the located read bounds what a read of this store may serve.
 pub struct LocatedStore {
     origin: Arc<dyn BlobStore>,
     destination: Arc<dyn BlobStore>,
@@ -386,16 +409,15 @@ fn may_fall_back(error: &BlobError) -> bool {
 /// is placed: asking another candidate would answer the same way, and
 /// would hide the reason behind a second attempt.
 fn may_fall_back_verified(error: &VerifiedReadError) -> bool {
-    match error {
+    matches!(
+        error,
         VerifiedReadError::Store(
             BlobError::NotFound
-            | BlobError::Corrupted { .. }
-            | BlobError::LengthMismatch { .. }
-            | BlobError::Unavailable(_),
-        ) => true,
-        VerifiedReadError::LengthContradiction { .. } => true,
-        _ => false,
-    }
+                | BlobError::Corrupted { .. }
+                | BlobError::LengthMismatch { .. }
+                | BlobError::Unavailable(_),
+        ) | VerifiedReadError::LengthContradiction { .. }
+    )
 }
 
 macro_rules! first_that_answers {
@@ -453,9 +475,16 @@ impl VerifiedContentSource for LocatedStore {
         route: &VerifiedRoute,
     ) -> Result<VerifiedContent, VerifiedReadError> {
         let stores = self.order(digest).await;
+        // The route of THIS read: the ceiling of the located read is
+        // part of it, so the verification settles the reservation and
+        // the staging against the same budget.
+        let route = VerifiedRoute {
+            ceiling: Some(self.read_ceiling),
+            ..route.clone()
+        };
         let mut first_error = None;
         for store in stores {
-            let session = match store
+            let mut session = match store
                 .open_read(
                     digest,
                     ReadRequest {
@@ -479,12 +508,18 @@ impl VerifiedContentSource for LocatedStore {
             // reservation and the ceiling are settled against.
             let declared = session.the_info().total_length;
             if declared > self.read_ceiling {
+                // The content is above the ceiling of the located read:
+                // a CAPACITY verdict about the size, never a corruption
+                // and never an absence. The session is closed before the
+                // refusal: a refused read leaves nothing open.
+                let _ = session.close().await;
+                tracing::warn!(
+                    declared,
+                    ceiling = self.read_ceiling,
+                    "the located read refuses a content above its ceiling"
+                );
                 return Err(VerifiedReadError::SpoolExceeds);
             }
-            let route = VerifiedRoute {
-                ceiling: Some(self.read_ceiling),
-                ..route.clone()
-            };
             let proved = if declared <= route.small_limit {
                 hodei_hub::verified_read::the_buffered_content(session, digest, declared, &route)
                     .await
@@ -607,6 +642,14 @@ impl BlobStore for LocatedStore {
     /// or concatenates sources. A session whose source dies mid-transfer
     /// fails with the source's own error; it never silently continues from
     /// the other store.
+    ///
+    /// The strict serving path does NOT come through here: the located
+    /// store authenticates the candidate that holds the content in one
+    /// pass and hands the verified content over ready to serve (see
+    /// [`VerifiedContentSource`]), so the source is read once and not
+    /// once to prove it and once more to serve it. What this method
+    /// keeps is the native session of the store that answered, and the
+    /// pinning of its source for the whole life of the session.
     async fn open_read(
         &self,
         digest: &ContentDigest,
@@ -619,9 +662,7 @@ impl BlobStore for LocatedStore {
         let needs_proof = stores.len() > 1;
         for (index, store) in stores.iter().enumerate() {
             if needs_proof && index == 0 {
-                match transfer::verify_the_stream(store.as_ref(), digest, self.read_ceiling)
-                    .await
-                {
+                match transfer::verify_the_stream(store.as_ref(), digest, self.read_ceiling).await {
                     Ok(transfer::StreamVerdict::Sound) => {}
                     Ok(transfer::StreamVerdict::Corrupt { found }) => {
                         first_error.get_or_insert(BlobError::Corrupted {
@@ -651,7 +692,7 @@ impl BlobStore for LocatedStore {
                 }
             }
             match store.open_read(digest, request).await {
-                Ok(session) => {
+                Ok(mut session) => {
                     // The ceiling of the located read applies to what is
                     // SERVED, not only to what is proved: a session over
                     // content above it is refused before a byte leaves.

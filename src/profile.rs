@@ -237,12 +237,15 @@ pub async fn assemble_graph_profile(
                 }
             };
             let journal = Arc::new(crate::recovery::located::DeferredJournal::default());
-            let served: Arc<dyn hodei_hub::BlobStore> =
-                Arc::new(crate::recovery::LocatedStore::new(
+            let served: Arc<dyn hodei_hub::BlobStore> = Arc::new(
+                crate::recovery::LocatedStore::new(
                     content.clone(),
                     destination.clone(),
                     journal.clone(),
-                ));
+                )
+                .with_read_ceiling(config.content.located_read_max_bytes)
+                .map_err(|error| BootstrapError::Initialization(error.to_owned()))?,
+            );
             Some((destination, journal, served, identity))
         }
         (None, Some(path)) => {
@@ -261,12 +264,15 @@ pub async fn assemble_graph_profile(
             let destination: Arc<dyn hodei_hub::BlobStore> = Arc::new(destination);
             let identity = crate::config::the_stable_identity_of_path(path);
             let journal = Arc::new(crate::recovery::located::DeferredJournal::default());
-            let served: Arc<dyn hodei_hub::BlobStore> =
-                Arc::new(crate::recovery::LocatedStore::new(
+            let served: Arc<dyn hodei_hub::BlobStore> = Arc::new(
+                crate::recovery::LocatedStore::new(
                     content.clone(),
                     destination.clone(),
                     journal.clone(),
-                ));
+                )
+                .with_read_ceiling(config.content.located_read_max_bytes)
+                .map_err(|error| BootstrapError::Initialization(error.to_owned()))?,
+            );
             Some((destination, journal, served, identity))
         }
         (None, None) => None,
