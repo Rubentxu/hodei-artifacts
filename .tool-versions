@@ -1,1 +1,6 @@
 terraform 1.10.1
+# The receipts of the execution accept only the producer they were written
+# for. The pipeline that runs here IS that producer, so the local pipeline
+# runs the pinned version and the receipt suite does not depend on the
+# version the machine happens to have installed.
+pipelinek 0.97.0
