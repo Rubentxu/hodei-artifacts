@@ -59,7 +59,11 @@ graph:
   namespace: 0
   tls:
     enabled: true
+    # Existing ConfigMap containing the PEM CA under ca.crt; required for TLS.
+    caConfigMap: ""
+    # The filename can change, but its directory is reserved for this mount.
     caCertPath: /etc/hodei/dgraph/ca.crt
+    # Certificate identity to verify against the server certificate.
     serverName: dgraph-alpha
   credentials:
     userid: groot

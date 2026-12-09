@@ -23,7 +23,7 @@ yes() { if "$@" >/dev/null 2>&1; then echo ok; else echo no; fi; }
 # HSP-314 F2: the graph profile is the only one. The credentials Secret is
 # required (the ACL password is never rendered by the chart) and the Alpha is
 # either the in-cluster one or a declared endpoint.
-creds=(--set graph.credentials.existingSecret=hodei-dgraph-credentials)
+creds=(--set graph.credentials.existingSecret=hodei-dgraph-credentials --set graph.tls.caConfigMap=hodei-dgraph-ca)
 helm lint "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080 >/dev/null && check "lint default" ok || check "lint default" no
 
 base=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=alpha.example.invalid:9080)
@@ -44,6 +44,35 @@ q() { yq -r "$2" <<<"$1" | { grep -vE '^(---)?$' || true; }; }
 dep='select(.kind=="Deployment")'
 envof() { q "$1" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"$2\")"; }
 envval() { q "$1" "$dep | .spec.template.spec.containers[0].env[] | select(.name==\"$2\") | .value"; }
+
+check "graph TLS: CA ConfigMap key is mounted read-only at the configured path" "$([ "$(envval "$base" HODEI_GRAPH__TLS__CA_CERT_PATH)" = /etc/hodei/dgraph/ca.crt ] && [ "$(q "$base" "$dep | .spec.template.spec.volumes[] | select(.name==\"dgraph-ca\") | .configMap.name")" = hodei-dgraph-ca ] && [ "$(q "$base" "$dep | .spec.template.spec.volumes[] | select(.name==\"dgraph-ca\") | .configMap.items[0].key")" = ca.crt ] && [ "$(q "$base" "$dep | .spec.template.spec.volumes[] | select(.name==\"dgraph-ca\") | .configMap.items[0].path")" = ca.crt ] && [ "$(q "$base" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"dgraph-ca\") | .mountPath")" = /etc/hodei/dgraph ] && [ "$(q "$base" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"dgraph-ca\") | .readOnly")" = true ] && echo ok || echo no)"
+check "graph TLS disabled: no CA volume or mount" "$([ "$(envval "$ext" HODEI_GRAPH__TLS__ENABLED)" = false ] && [ -z "$(q "$ext" "$dep | .spec.template.spec.volumes[] | select(.name==\"dgraph-ca\") | .name")" ] && echo ok || echo no)"
+for args in 'graph.tls.caConfigMap=' 'graph.tls.caCertPath=' 'graph.tls.caCertPath=relative/ca.crt' 'graph.tls.serverName='; do
+  err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set "$args" 2>&1) && rc=0 || rc=$?
+  check "graph TLS: invalid $args fails with a diagnostic" "$([ "$rc" != 0 ] && grep -q "${args%%=*}" <<<"$err" && echo ok || echo no)"
+done
+custom=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set graph.tls.caCertPath=/etc/hodei/dgraph/root.pem)
+check "graph TLS: custom CA filename matches projected key" "$([ "$(envval "$custom" HODEI_GRAPH__TLS__CA_CERT_PATH)" = /etc/hodei/dgraph/root.pem ] && [ "$(q "$custom" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"dgraph-ca\") | .mountPath")" = /etc/hodei/dgraph ] && [ "$(q "$custom" "$dep | .spec.template.spec.volumes[] | select(.name==\"dgraph-ca\") | .configMap.items[0].path")" = root.pem ] && echo ok || echo no)"
+for path in /app/bin/ca.crt /app/config/ca.crt /usr/bin/ca.crt /etc/ssl/ca.crt /tmp/ca.crt /etc/hodei/dgraph/nested/ca.crt /etc/hodei/dgraph/..hidden; do
+  err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set "graph.tls.caCertPath=$path" 2>&1) && rc=0 || rc=$?
+  check "graph TLS: unsafe path $path rejected" "$([ "$rc" != 0 ] && grep -q 'graph.tls.caCertPath must be a file directly under /etc/hodei/dgraph' <<<"$err" && echo ok || echo no)"
+done
+
+reject_ca_overlap() {
+  local label=$1; shift
+  local err rc
+  err=$(helm template t "$chart" "$@" 2>&1) && rc=0 || rc=$?
+  check "graph TLS: $label overlap rejected with diagnostic" "$([ "$rc" != 0 ] && grep -q 'graph.tls.caCertPath mount directory.*overlaps API volume mount' <<<"$err" && echo ok || echo no)"
+}
+reject_ca_overlap custom-spool "${creds[@]}" --set graph.endpoint=a:1 --set verifiedSpool.path=/etc/hodei/dgraph
+reject_ca_overlap spool-parent "${creds[@]}" --set graph.endpoint=a:1 --set verifiedSpool.path=/etc/hodei
+reject_ca_overlap spool-child "${creds[@]}" --set graph.endpoint=a:1 --set verifiedSpool.path=/etc/hodei/dgraph/nested
+reject_ca_overlap filesystem -f "$chart/fixtures/profile-nano.yaml" --set storageBinding.filesystem.casPath=/etc/hodei/dgraph
+reject_ca_overlap extra "${creds[@]}" --set graph.endpoint=a:1 --set 'extraVolumeMounts[0].name=other' --set 'extraVolumeMounts[0].mountPath=/etc/hodei'
+reject_ca_overlap extra-root "${creds[@]}" --set graph.endpoint=a:1 --set 'extraVolumeMounts[0].name=other' --set 'extraVolumeMounts[0].mountPath=/'
+check "graph TLS: sibling mount prefixes remain valid" "$(yes helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set verifiedSpool.path=/etc/hodei/dgraph-other)"
+plain=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set graph.tls.enabled=false --set graph.tls.caCertPath=/tmp/ca.crt)
+check "graph TLS disabled: overlapping CA path adds no mount or volume" "$([ "$(envval "$plain" HODEI_GRAPH__TLS__ENABLED)" = false ] && [ -z "$(q "$plain" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"dgraph-ca\") | .name")" ] && [ -z "$(q "$plain" "$dep | .spec.template.spec.volumes[] | select(.name==\"dgraph-ca\") | .name")" ] && echo ok || echo no)"
 
 for p in "graph:$base" "graph+dgraph:$ext" "graph+garage:$rg"; do
   n=${p%%:*}; m=${p#*:}
@@ -207,7 +236,7 @@ check "spool: a non-integer quota fails" "$([ "$(yes helm template t "$chart" -f
 check "spool: a relative path fails" "$([ "$(yes helm template t "$chart" -f "$chart/fixtures/profile-external.yaml" --set verifiedSpool.path=var/hodei/spool)" = no ] && echo ok || echo no)"
 for f in "$chart"/fixtures/rojo-*.yaml "$chart"/fixtures/invalid-*.yaml; do
   n=$(basename "$f")
-  if helm template t "$chart" -f "$f" >/dev/null 2>/tmp/hsp404-err; then
+  if helm template t "$chart" -f "$f" --set graph.tls.caConfigMap=hodei-dgraph-ca >/dev/null 2>/tmp/hsp404-err; then
     check "fixture $n fails" no
   else
     grep -q "storageBinding\|two content authorities\|two credential authorities\|one writer\|two writers\|deployment.strategy\|retention.days\|contentFamily\|s3.endpoint is required\|announced with a topology\|redundancy level\|below the write quorum\|verifiedSpool" /tmp/hsp404-err && check "fixture $n fails naming the reason" ok || check "fixture $n fails naming the reason" no
