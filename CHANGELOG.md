@@ -90,6 +90,14 @@ etiqueta existente.
   que el operador tenga que exportar nada. Un paquete publicado antes de que la consola
   formara parte de la distribución se instala sin fallo y lo dice, en vez de fingir que
   la consola está.
+- La **cuota de bytes almacenados la decide una autoridad durable**: el contador en
+  memoria se queda con lo que puede prometer —la concurrencia y los bytes en vuelo, que
+  son conformación— y los bytes almacenados los decide el grafo, que sobrevive al
+  reinicio y que todas las réplicas leen igual. La reserva se pide antes de escribir un
+  byte, el consumo se asienta con recibo y no cuenta dos veces, y lo que dejaron los
+  trabajadores que murieron lo devuelve el reconciliador. Un despliegue que declara un
+  tope de bytes almacenados y no tiene autoridad para cumplirlo **no sirve**: una cuota
+  que no se puede cumplir no se anuncia.
 - La **investigación contrafactual** (`hodei-counterfactual`, informe
   `CounterfactualReport` versión `1.0.0`): explicar por qué algo fue bloqueado
   y qué habría pasado de otro modo, **sin ejecutar nada**. Compone las dos
