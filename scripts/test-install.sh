@@ -217,6 +217,14 @@ echo "$FORMULA_OUT" | grep -q "version \"$VERSION\"" || fail "formula version"
 echo "$FORMULA_OUT" | grep -q "sha256 \"$SHA\"" || fail "formula sha256"
 echo "$FORMULA_OUT" | grep -q "url \"https://github.com/Rubentxu/hodei-artifacts/releases/download/v$VERSION/$PKG.tar.gz\"" || fail "formula url"
 ok "Homebrew formula carries version, url and sha256 from the manifest"
+# The console travels with the package: the formula that installs it says
+# where the service has to look for it, and the formula of a package without
+# a console does not promise one.
+CONSOLE_FORMULA="$("$FORMULA" --console "$WORK/good/$MANIFEST")"
+echo "$CONSOLE_FORMULA" | grep -q 'pkgshare.install "web" => "console"' || fail "formula does not install the console"
+echo "$CONSOLE_FORMULA" | grep -q "HODEI_CONSOLE__ROOT" || fail "formula does not say where the console is"
+if echo "$FORMULA_OUT" | grep -q 'pkgshare.install "web"'; then fail "formula installs a console the package does not carry"; fi
+ok "the formula installs the console only when the package carries it"
 sed -i 's/"sha256":"[0-9a-f]*"/"sha256":"nothex"/' "$WORK/good/$MANIFEST"
 if "$FORMULA" "$WORK/good/$MANIFEST" >/dev/null 2>&1; then fail "formula accepted an invalid sha256"; fi
 ok "Homebrew generator rejects an invalid manifest"

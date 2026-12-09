@@ -40,6 +40,10 @@ etiqueta existente.
   distribución: la dirección de la API se escribe en el documento en tiempo de ejecución,
   nunca compilada dentro del build de la consola; los assets se sirven con su cache y las
   rutas de la API nunca son capturadas por el documento.
+- La **fórmula de Homebrew instala la consola** que viaja con el paquete y dice dónde quedó
+  instalada: una instalación por Homebrew sirve la interfaz completa, no solo el binario. La
+  fórmula de un paquete publicado antes de que la consola formara parte de la distribución no
+  promete una consola que el paquete no lleva.
 - La **CI local** declara en su segmentación los targets de prueba que las entregas añaden, para
   que ninguna prueba se quede sin ejecutar.
 - La **evidencia del UAT** ya no se borra con la corrida que la produce: cada corrida tiene su

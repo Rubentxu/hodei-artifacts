@@ -135,6 +135,13 @@ fi
 echo "==> [3/4] Homebrew formula"
 FORMULA_ARGS=("$OUT_DIR/$ARCH_MANIFEST")
 for em in ${EXTRA_MANIFESTS[@]+"${EXTRA_MANIFESTS[@]}"}; do FORMULA_ARGS+=("$OUT_DIR/$em"); done
+# The formula installs the console only when the package carries it: a
+# distribution published before the console was part of the package has no
+# console to install, and a formula that promised one would fail on install.
+CONSOLE_INDEX="$(ls -1 "$OUT_DIR"/stage/*/web/index.html 2>/dev/null | head -n 1 || true)"
+if [ -n "$CONSOLE_INDEX" ]; then
+  FORMULA_ARGS=(--console "${FORMULA_ARGS[@]}")
+fi
 "$ROOT/scripts/generate-homebrew-formula.sh" "${FORMULA_ARGS[@]}" > "$OUT_DIR/$FORMULA_NAME"
 
 # --- Honest status of the architectures this host cannot build ---------------

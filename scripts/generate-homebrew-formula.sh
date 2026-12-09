@@ -6,32 +6,40 @@
 # is read from the tarball filename. Pass one manifest per platform to get a
 # multi-platform formula; all manifests must share the same version.
 #
-# Usage: scripts/generate-homebrew-formula.sh [--base-url URL] <manifest.json>...
+# Usage: scripts/generate-homebrew-formula.sh [--base-url URL] [--console] <manifest.json>...
+#
+# With --console the formula installs the web console that travels with the
+# package and says where it was installed; without it the formula installs
+# only the program, which is what a package published before the console was
+# part of the distribution carries.
 #
 # The formula is printed on stdout. Commit it to the tap repository.
 
 set -euo pipefail
 
 BASE_URL=""
+CONSOLE=0
 MANIFESTS=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --base-url) BASE_URL="${2:?--base-url needs a value}"; shift 2 ;;
+    --console) CONSOLE=1; shift ;;
     -h|--help) sed -n '2,/^set -euo/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) MANIFESTS+=("$1"); shift ;;
   esac
 done
 if [ "${#MANIFESTS[@]}" -eq 0 ]; then
-  echo "usage: $0 [--base-url URL] <manifest.json>..." >&2
+  echo "usage: $0 [--base-url URL] [--console] <manifest.json>..." >&2
   exit 1
 fi
 
-exec python3 -I - "$BASE_URL" "${MANIFESTS[@]}" <<'PY'
+exec python3 -I - "$BASE_URL" "$CONSOLE" "${MANIFESTS[@]}" <<'PY'
 import json
 import re
 import sys
 
-base_url, paths = sys.argv[1], sys.argv[2:]
+base_url, console, *paths = sys.argv[1:]
+console = console == "1"
 REPO = "https://github.com/Rubentxu/hodei-artifacts"
 PLATFORMS = {
     "x86_64-unknown-linux-gnu": ("on_linux", "on_intel"),
@@ -88,8 +96,32 @@ out += [
     # Homebrew strips the single top-level directory of the tarball.
     '    bin.install Dir["bin/*"]',
     '    pkgshare.install "config"',
+]
+if console:
+    out += [
+        '    pkgshare.install "web" => "console"',
+    ]
+out += [
     "  end",
     "",
+]
+if console:
+    out += [
+        "  def caveats",
+        "    <<~EOS",
+        "      The web console travels with the program and was installed at:",
+        "",
+        "        #{pkgshare}/console",
+        "",
+        "      The service serves the console from its own origin, so it needs to",
+        "      know where the console is:",
+        "",
+        '        export HODEI_CONSOLE__ROOT="#{pkgshare}/console"',
+        "    EOS",
+        "  end",
+        "",
+    ]
+out += [
     "  test do",
     f'    assert_predicate bin/"{name}", :executable?',
     "  end",
