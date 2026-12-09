@@ -15,6 +15,7 @@
 
 mod support;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -284,6 +285,10 @@ struct ListingProbe {
     asset_reads: AtomicUsize,
     /// The reads of one package by its canonical key, since the last mark.
     package_reads: AtomicUsize,
+    /// The rows handed out by the listing reads, by repository, since the
+    /// last mark: the budget of a request is split among the members of
+    /// a group, and the share of every member is a number of rows.
+    rows_by_repository: std::sync::Mutex<BTreeMap<String, usize>>,
 }
 
 impl ListingProbe {
@@ -293,6 +298,7 @@ impl ListingProbe {
             rows_served: AtomicUsize::new(0),
             asset_reads: AtomicUsize::new(0),
             package_reads: AtomicUsize::new(0),
+            rows_by_repository: std::sync::Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -301,11 +307,26 @@ impl ListingProbe {
         self.rows_served.store(0, Ordering::SeqCst);
         self.asset_reads.store(0, Ordering::SeqCst);
         self.package_reads.store(0, Ordering::SeqCst);
+        self.rows_by_repository
+            .lock()
+            .expect("the lock of the rows")
+            .clear();
     }
 
     /// The rows the catalog handed to the handler since the mark.
     fn rows_served(&self) -> usize {
         self.rows_served.load(Ordering::SeqCst)
+    }
+
+    /// The rows the catalog handed to the handler for one repository since
+    /// the mark.
+    fn rows_of(&self, repository: &str) -> usize {
+        self.rows_by_repository
+            .lock()
+            .expect("the lock of the rows")
+            .get(repository)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// The reads of one exact asset since the mark.
@@ -319,8 +340,14 @@ impl ListingProbe {
     }
 
     /// The count of a listing read, recorded.
-    fn count(&self, rows: usize) {
+    fn count(&self, repository: &str, rows: usize) {
         self.rows_served.fetch_add(rows, Ordering::SeqCst);
+        *self
+            .rows_by_repository
+            .lock()
+            .expect("the lock of the rows")
+            .entry(repository.to_string())
+            .or_default() += rows;
     }
 }
 
@@ -344,7 +371,7 @@ impl CatalogReader for ListingProbe {
             .inner
             .assets_under(principal_account, repository, prefix)
             .await?;
-        self.count(assets.len());
+        self.count(repository, assets.len());
         Ok(assets)
     }
 
@@ -360,7 +387,7 @@ impl CatalogReader for ListingProbe {
             .inner
             .assets_page(principal_account, repository, prefix, after, limit)
             .await?;
-        self.count(page.items.len());
+        self.count(repository, page.items.len());
         Ok(page)
     }
 
@@ -375,7 +402,7 @@ impl CatalogReader for ListingProbe {
             .inner
             .assets_of_package(principal_account, repository, prefix, package_name)
             .await?;
-        self.count(assets.len());
+        self.count(repository, assets.len());
         self.package_reads.fetch_add(1, Ordering::SeqCst);
         Ok(assets)
     }
@@ -1222,7 +1249,6 @@ async fn the_group_page_stops_at_the_budget_and_keeps_the_walk_coherent() {
             "the page of the group answers: {listing}"
         );
         requests += 1;
-        eprintln!("DBG group request={requests} rows={} cursor={:?}", probe.rows_served(), the_next_cursor(&listing));
         assert!(
             probe.rows_served() <= bound,
             "every request of the group examines its budget: the catalog handed {} rows (bound {bound})",
@@ -1420,5 +1446,316 @@ async fn the_companion_records_of_one_name_are_read_grouped() {
         probe.asset_reads(),
         0,
         "no companion is read at its exact path when the name shares the window"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The group of the catalogs: the frontier of a member that was not examined
+// ---------------------------------------------------------------------------
+
+/// The group of the laboratory, with its members in the order of the
+/// precedence.
+async fn the_group(app: &axum::Router, members: &[&str]) {
+    let body = serde_json::json!({
+        "name": "mcp-group",
+        "format": "raw",
+        "mode": "group",
+        "settings": { "group": { "members": members } }
+    })
+    .to_string();
+    let (status, answer) = the_answer(
+        app.clone(),
+        request(
+            "POST",
+            "/api/v1/catalog/repositories",
+            Some("alice"),
+            Some(&body),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "the group is declared: {answer}"
+    );
+}
+
+/// What the walk of the group served, and how it advanced.
+#[derive(Debug)]
+struct TheWalk {
+    /// The names the walk served, in the order they came.
+    served: Vec<String>,
+    /// The identity every cursor of the walk named, in the order they
+    /// came.
+    cursors: Vec<(String, String)>,
+    /// The number of requests the walk took.
+    requests: usize,
+}
+
+/// The walk of the group, page by page, until the walk ends.
+///
+/// The walk is **bounded**: it takes a finite number of requests, and
+/// every cursor it names advances the walk: a cursor that stands where
+/// the last one stood is a walk that never ends.
+async fn the_walk_of_the_group(app: &axum::Router, limit: usize) -> TheWalk {
+    let mut walk = TheWalk {
+        served: Vec::new(),
+        cursors: Vec::new(),
+        requests: 0,
+    };
+    let mut query = format!("catalog=mcp-group&limit={limit}");
+    loop {
+        walk.requests += 1;
+        assert!(walk.requests <= 30, "the walk of the group ends");
+        let (status, listing) = the_private_listing(app, &query).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the page of the group answers: {listing}"
+        );
+        walk.served.extend(the_names(&listing));
+        let Some(cursor) = the_next_cursor(&listing) else {
+            break;
+        };
+        let parsed = mcp::Cursor::parse(&cursor).expect("the cursor of the group is a cursor");
+        if let Some(previous) = walk.cursors.last() {
+            assert!(
+                (previous.0.as_str(), previous.1.as_str())
+                    < (parsed.name.as_str(), parsed.version.as_str()),
+                "the cursor of the walk advances: {previous:?} and then {:?}",
+                (parsed.name, parsed.version)
+            );
+        }
+        walk.cursors.push((parsed.name, parsed.version));
+        query = format!("catalog=mcp-group&limit={limit}&cursor={cursor}");
+    }
+    walk
+}
+
+/// The flood of the mirror: documents whose record is missing. Every pull
+/// of the mirror examines rows and hands none, and the flood is bigger
+/// than the budget of one request.
+async fn the_flood(probe: &ListingProbe, rows: usize) {
+    for index in 0..rows {
+        seed_a_mirror_document(
+            &probe.inner,
+            None,
+            &format!("io.mirror/flood-{index:05}"),
+            "1.0.0",
+        )
+        .await;
+    }
+}
+
+/// The frontier of a member that was **not examined** is unknown, not
+/// exhausted: the walk does not read it as a member that has no more
+/// rows, and the cursor the answer names does not pass behind the
+/// results the member may hold.
+///
+/// The laboratory: a mirror flooded with documents whose record is
+/// missing — every pull of the mirror examines rows and hands none — and
+/// a private registry with a descriptor **before** the flood and another
+/// **after** it. A budget that is one for the whole group is spent by the
+/// flood, and the descriptor that comes before it is lost with it: the
+/// cursor of the request jumps to the frontier of the flood, which is
+/// behind the descriptor, and the walk never brings it back.
+#[tokio::test]
+async fn the_group_reads_the_member_the_flood_left_behind() {
+    let dir = tempfile::tempdir().expect("the directory of the laboratory");
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let probe = ListingProbe::new();
+    probe
+        .inner
+        .add_repository(ACCOUNT, mcp::REGISTRY_REPOSITORY_KEY, RepositoryFormat::Raw);
+    probe
+        .inner
+        .add_repository(ACCOUNT, MIRROR_KEY, RepositoryFormat::Raw);
+    the_flood(&probe, 1_200).await;
+    // The private registry: a descriptor before the flood and another
+    // after it.
+    seed_a_descriptor(&probe.inner, Some(store.as_ref()), "io.mirror/aaa", "1.0.0").await;
+    seed_a_descriptor(&probe.inner, Some(store.as_ref()), "io.mirror/zzz", "1.0.0").await;
+    let app = the_probed_app(probe.clone(), store);
+    // The mirror first: the member that floods the budget is read before
+    // the member the budget must not silence.
+    the_group(&app, &[MIRROR_KEY, mcp::REGISTRY_REPOSITORY_KEY]).await;
+
+    let walk = the_walk_of_the_group(&app, 20).await;
+    assert_eq!(
+        walk.served,
+        vec!["io.mirror/aaa".to_string(), "io.mirror/zzz".to_string()],
+        "the walk serves the descriptors of the member the flood left behind, once each: {walk:?}"
+    );
+    assert!(
+        walk.requests <= 6,
+        "the flood is amortized over the requests of the walk: {walk:?}"
+    );
+}
+
+/// The pagination of a group whose first member is **saturated** and whose
+/// second member holds records **before** and **after** the records of the
+/// first one brings every result exactly once: the cursor is finite, and
+/// the walk has no empty page that never ends.
+#[tokio::test]
+async fn the_group_walks_a_saturated_mirror_and_the_member_behind_it() {
+    let dir = tempfile::tempdir().expect("the directory of the laboratory");
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let probe = ListingProbe::new();
+    probe
+        .inner
+        .add_repository(ACCOUNT, mcp::REGISTRY_REPOSITORY_KEY, RepositoryFormat::Raw);
+    probe
+        .inner
+        .add_repository(ACCOUNT, MIRROR_KEY, RepositoryFormat::Raw);
+    the_flood(&probe, 1_200).await;
+    // The mirror holds three records behind the flood.
+    for index in 0..3 {
+        let name = format!("io.mirror/mid-{index}");
+        let digest =
+            seed_a_mirror_document(&probe.inner, Some(store.as_ref()), &name, "1.0.0").await;
+        seed_a_mirror_record(&probe.inner, &store, &name, "1.0.0", digest).await;
+    }
+    // The private registry: a descriptor before the flood and another
+    // after the records of the mirror.
+    seed_a_descriptor(&probe.inner, Some(store.as_ref()), "io.mirror/aaa", "1.0.0").await;
+    seed_a_descriptor(&probe.inner, Some(store.as_ref()), "io.mirror/zzz", "1.0.0").await;
+    let app = the_probed_app(probe.clone(), store);
+    the_group(&app, &[MIRROR_KEY, mcp::REGISTRY_REPOSITORY_KEY]).await;
+
+    let walk = the_walk_of_the_group(&app, 20).await;
+    assert_eq!(
+        walk.served,
+        vec![
+            "io.mirror/aaa".to_string(),
+            "io.mirror/mid-0".to_string(),
+            "io.mirror/mid-1".to_string(),
+            "io.mirror/mid-2".to_string(),
+            "io.mirror/zzz".to_string(),
+        ],
+        "the walk serves the composition whole, once each: {walk:?}"
+    );
+    assert!(
+        walk.requests <= 8,
+        "the saturated mirror is amortized over the requests of the walk: {walk:?}"
+    );
+}
+
+/// The budget of the request is **split among the members**: a member
+/// flooded with rows that yield no record does not spend the budget of
+/// the others, and the answer keeps the collisions and the marks of the
+/// composition.
+#[tokio::test]
+async fn the_budget_of_the_group_is_split_among_its_members() {
+    let dir = tempfile::tempdir().expect("the directory of the laboratory");
+    let store = Arc::new(FileBlobStore::new(dir.path().join("cas")).expect("the store"));
+    let probe = ListingProbe::new();
+    probe
+        .inner
+        .add_repository(ACCOUNT, mcp::REGISTRY_REPOSITORY_KEY, RepositoryFormat::Raw);
+    probe
+        .inner
+        .add_repository(ACCOUNT, MIRROR_KEY, RepositoryFormat::Raw);
+    the_flood(&probe, 1_200).await;
+    // The mirror holds the coordinates of the collision with another
+    // content: the private registry is the one the precedence serves.
+    let mirrored =
+        seed_a_mirror_document(&probe.inner, Some(store.as_ref()), "acme/shared", "1.0.0").await;
+    seed_a_mirror_record(&probe.inner, &store, "acme/shared", "1.0.0", mirrored).await;
+    // The private registry: two versions of a name, and the coordinates
+    // of the collision.
+    seed_a_descriptor(&probe.inner, Some(store.as_ref()), "acme/alpha", "1.0.0").await;
+    seed_a_descriptor(&probe.inner, Some(store.as_ref()), "acme/alpha", "2.0.0").await;
+    seed_a_descriptor(&probe.inner, Some(store.as_ref()), "acme/shared", "1.0.0").await;
+    let app = the_probed_app(probe.clone(), store);
+    // The flooded member first: the budget it spends is the budget of
+    // the request, and the member behind it is the one the split of the
+    // budget keeps alive.
+    the_group(&app, &[MIRROR_KEY, mcp::REGISTRY_REPOSITORY_KEY]).await;
+
+    probe.mark();
+    let (status, listing) = the_private_listing(&app, "catalog=mcp-group&limit=20").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the page of the group answers: {listing}"
+    );
+    // The budget is split: every member of the group was read in the
+    // same request, and the flood of the mirror did not spend the budget
+    // of the private registry.
+    assert!(
+        probe.rows_of(mcp::REGISTRY_REPOSITORY_KEY) > 0,
+        "the private registry is read in the same request as the flood: the catalog handed {} rows of it",
+        probe.rows_of(mcp::REGISTRY_REPOSITORY_KEY)
+    );
+    assert!(
+        probe.rows_of(MIRROR_KEY) > 0,
+        "the mirror is read in the same request as the private registry: the catalog handed {} rows of it",
+        probe.rows_of(MIRROR_KEY)
+    );
+    // The collision is named, and the precedence serves the private
+    // registry.
+    let shared = listing["servers"]
+        .as_array()
+        .expect("the listing carries the servers")
+        .iter()
+        .find(|item| item["server"]["name"] == "acme/shared")
+        .expect("the composition serves the coordinates of the collision");
+    assert_eq!(
+        shared["origin"],
+        serde_json::json!({ "catalog": "mirrored", "upstream_id": "official" }),
+        "the precedence serves the first member that holds the coordinates: {shared}"
+    );
+    assert_eq!(
+        shared["collision"]["kept_out"],
+        serde_json::json!([{ "catalog": "private" }]),
+        "the collision is named: {shared}"
+    );
+    // The mark of the latest is the one of the names the page serves.
+    assert_eq!(
+        the_is_latest_map(&listing),
+        vec![
+            ("acme/alpha@1.0.0".to_string(), false),
+            ("acme/alpha@2.0.0".to_string(), true),
+            ("acme/shared@1.0.0".to_string(), true),
+        ],
+        "the marks of the answer are the ones of the names it serves: {listing}"
+    );
+}
+
+/// The cursor of a group carries the key of the group: the continuation
+/// of a walk of one group is never read as the continuation of a walk of
+/// another one, and the key travels encoded, so the cursor keeps the
+/// shape of an opaque token.
+#[tokio::test]
+async fn the_cursor_of_the_group_carries_the_key_of_the_group() {
+    let (app, _catalog, _dir) = the_lab().await;
+    the_group(&app, &[mcp::REGISTRY_REPOSITORY_KEY]).await;
+
+    let (status, listing) = the_private_listing(&app, "catalog=mcp-group&limit=2").await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "the page of the group answers: {listing}"
+    );
+    let cursor = the_next_cursor(&listing).expect("the page says there is more");
+    let parsed = mcp::Cursor::parse(&cursor).expect("the cursor of the group is a cursor");
+    assert_eq!(
+        parsed.scope.as_deref(),
+        Some("mcp-group"),
+        "the cursor of the group carries the key of the group: {cursor}"
+    );
+    assert!(
+        !cursor.contains("mcp-group"),
+        "the key of the group travels encoded: {cursor}"
+    );
+    // The continuation of a walk of another group is not the continuation
+    // of this one.
+    let foreign = mcp::Cursor::of_scope("other-group", &parsed.name, &parsed.version).as_str();
+    let (status, answer) =
+        the_private_listing(&app, &format!("catalog=mcp-group&limit=2&cursor={foreign}")).await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "the cursor of another group is refused: {answer}"
     );
 }

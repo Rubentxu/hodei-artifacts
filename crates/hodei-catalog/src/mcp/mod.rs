@@ -50,6 +50,9 @@ pub mod schema;
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -611,13 +614,29 @@ fn write_canonical(value: &Value, out: &mut Vec<u8>) {
 /// The cursor is the name and the version of the last record of the page
 /// before. It is opaque for the client: it is read back as it was given
 /// and it is never built by hand.
+///
+/// A walk of a **group** of catalogs reads more than one member at a
+/// time, and the position of that walk belongs to the group: the cursor
+/// carries the key of the group that produced it, so the continuation
+/// of a walk of one group is never read as the continuation of a walk of
+/// another one. The key travels **encoded**, so the cursor keeps the
+/// shape of an opaque token and the separator of the scope cannot be
+/// confused with the separator of the identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cursor {
     /// The server the record belongs to.
     pub name: String,
     /// The version of the record.
     pub version: String,
+    /// The scope the cursor belongs to: the key of the group whose walk
+    /// produced it. `None` is a cursor of the private registry or of the
+    /// mirror, which read one catalog at a time.
+    pub scope: Option<String>,
 }
+
+/// The separator between the encoded scope of a cursor and its identity:
+/// a character that a name and a version never carry.
+const THE_SCOPE_SEPARATOR: char = '@';
 
 impl Cursor {
     /// The cursor of a record.
@@ -625,23 +644,54 @@ impl Cursor {
         Self {
             name: name.to_string(),
             version: version.to_string(),
+            scope: None,
+        }
+    }
+
+    /// The cursor of a record of a scope: the group whose walk produced
+    /// it.
+    pub fn of_scope(scope: &str, name: &str, version: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            version: version.to_string(),
+            scope: Some(scope.to_string()),
         }
     }
 
     /// The cursor, as it goes on the wire.
     pub fn as_str(&self) -> String {
-        format!("{}:{}", self.name, self.version)
+        match &self.scope {
+            None => format!("{}:{}", self.name, self.version),
+            Some(scope) => {
+                let scope = URL_SAFE_NO_PAD.encode(scope.as_bytes());
+                format!(
+                    "{scope}{separator}{name}:{version}",
+                    separator = THE_SCOPE_SEPARATOR,
+                    name = self.name,
+                    version = self.version
+                )
+            }
+        }
     }
 
     /// The cursor that arrives on the wire.
     pub fn parse(text: &str) -> Option<Self> {
-        let (name, version) = text.split_once(':')?;
+        let (scope, identity) = match text.split_once(THE_SCOPE_SEPARATOR) {
+            None => (None, text),
+            Some((scope, identity)) => {
+                let scope = URL_SAFE_NO_PAD.decode(scope.as_bytes()).ok()?;
+                let scope = String::from_utf8(scope).ok()?;
+                (Some(scope), identity)
+            }
+        };
+        let (name, version) = identity.split_once(':')?;
         if name.is_empty() || version.is_empty() {
             return None;
         }
         Some(Self {
             name: name.to_string(),
             version: version.to_string(),
+            scope,
         })
     }
 }
@@ -1100,6 +1150,18 @@ mod tests {
         assert_eq!(cursor.as_str(), "ns/server:1.0.0");
         assert_eq!(Cursor::parse("ns/server:1.0.0"), Some(cursor));
         assert_eq!(Cursor::parse("nonsense"), None);
+    }
+
+    #[test]
+    fn the_cursor_of_a_scope_carries_the_scope() {
+        let cursor = Cursor::of_scope("mcp-group", "ns/server", "1.0.0");
+        assert_eq!(cursor.scope.as_deref(), Some("mcp-group"));
+        assert_eq!(Cursor::parse(&cursor.as_str()), Some(cursor.clone()));
+        // The scope is encoded: the text of the cursor does not carry the
+        // key of the group in the clear.
+        assert!(!cursor.as_str().contains("mcp-group"));
+        // A cursor without a scope is not the cursor of a group.
+        assert_eq!(Cursor::parse("ns/server:1.0.0").unwrap().scope, None);
     }
 
     #[test]
