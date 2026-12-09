@@ -7,11 +7,8 @@
 {{- if not (trim (toString .Values.graph.tls.serverName)) -}}
 {{- fail "graph.tls.serverName is required when graph.tls.enabled: declare the server certificate identity" -}}
 {{- end -}}
-{{- if not (regexMatch "^(/[A-Za-z0-9._-]+)+/[A-Za-z0-9._-]+$" (toString .Values.graph.tls.caCertPath)) -}}
-{{- fail "graph.tls.caCertPath must be an absolute file path in a dedicated directory when TLS is enabled" -}}
-{{- end -}}
-{{- if ne (clean .Values.graph.tls.caCertPath) .Values.graph.tls.caCertPath -}}
-{{- fail "graph.tls.caCertPath must be a normalized absolute file path" -}}
+{{- if not (regexMatch "^/etc/hodei/dgraph/[A-Za-z0-9_-][A-Za-z0-9._-]*$" (toString .Values.graph.tls.caCertPath)) -}}
+{{- fail "graph.tls.caCertPath must be a file directly under /etc/hodei/dgraph with an alphanumeric, underscore or hyphen first character; the dedicated directory protects image files from being hidden" -}}
 {{- end -}}
 {{- $caDir := dir .Values.graph.tls.caCertPath -}}
 {{- $mounts := list (dict "name" "tmp" "path" "/tmp") (dict "name" "verified-spool" "path" .Values.verifiedSpool.path) -}}

@@ -249,8 +249,14 @@ kubectl create configmap hodei-dgraph-ca --from-file=ca.crt=/ruta/a/ca.pem
 
 La clave se proyecta en `graph.tls.caCertPath` (por defecto
 `/etc/hodei/dgraph/ca.crt`) mediante un volumen de solo lectura disponible
-antes de arrancar la API. La ruta debe ser absoluta, normalizada y estar en
-un directorio dedicado, que el volumen cubrirá por completo. Con TLS activo,
+antes de arrancar la API. Con TLS activo, la ruta debe apuntar a un archivo
+directamente dentro del directorio reservado `/etc/hodei/dgraph`; se puede
+cambiar el nombre del archivo, cuyo primer carácter debe ser alfanumérico,
+`_` o `-`. El volumen cubre todo ese directorio. Se rechazan rutas fuera de
+él para no ocultar el ejecutable, la configuración u otros archivos de la
+imagen. Las instalaciones que usaban otra ruta deben actualizarla. En una
+imagen personalizada, el operador debe reservar ese directorio sin archivos
+necesarios: el chart no puede inspeccionar su contenido. Con TLS activo,
 el render rechaza cualquier solapamiento de ese directorio con los demás
 montajes de la API, incluidos `extraVolumeMounts`, tanto si coinciden como si
 uno contiene al otro. El ConfigMap y su clave deben existir: de lo contrario
