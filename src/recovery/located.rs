@@ -16,6 +16,25 @@
 //! and conditional views are the origin's: the garbage collection and the repair
 //! keep working on the origin and are neither blocked nor redirected by the
 //! journal.
+//!
+//! Two budgets shape a read of a placed content, and they are kept apart:
+//!
+//! - the **ceiling of the located read** ([`LocatedStore::with_read_ceiling`])
+//!   is the capacity of the READ: a content above it is refused as a capacity
+//!   limit -- the explicit negative of a read that does not fit -- before a
+//!   single byte is staged, and never as a corruption and never as an
+//!   absence. It is the deployment's own, and it is independent of the
+//!   ceilings of the migration: a healthy copy that a migration would refuse
+//!   to move is still content this deployment may serve.
+//! - the **budget of the data plane** is the memory and the disk the
+//!   verification spends while it authenticates the content.
+//!
+//! The strict serving path goes through
+//! [`VerifiedContentSource`]: the located store authenticates the candidate
+//! that holds the content in ONE pass, under ONE reservation and in ONE
+//! private spool, and hands the verified content over ready to serve. The
+//! verification and the serving therefore share the same work: the source is
+//! read once, not once to prove it and once more to serve it.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -25,6 +44,9 @@ use hodei_catalog::{CatalogError, LocationEntry, LocationJournal, LocationLease,
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobReadSession, BlobWriteSession, ReadPolicy, ReadRequest};
 use hodei_hub::reclaim::{BlobReclaim, ConditionalBlob};
+use hodei_hub::verified_read::{
+    TheReservation, VerifiedContent, VerifiedContentSource, VerifiedReadError, VerifiedRoute,
+};
 use hodei_hub::{BlobError, BlobStore};
 
 use super::transfer;
@@ -35,15 +57,17 @@ pub const DEFAULT_JOURNAL_TIMEOUT: Duration = Duration::from_secs(1);
 /// How long reads skip the journal after it failed or timed out, by default.
 pub const DEFAULT_JOURNAL_COOLDOWN: Duration = Duration::from_secs(5);
 
-/// The most bytes the proof of a candidate may read, by default.
+/// The most bytes a located read may serve, by default.
 ///
-/// The proof is a verification, and a verification that declares no ceiling
-/// is a verification that may read as much as the content weighs. This is the
-/// ceiling that bounds it, and it is the same order of magnitude as the
-/// ceilings the deployment already declares for one blob (256 MiB); a
-/// deployment that serves bigger content declares its own with
-/// [`LocatedStore::with_proof_max_bytes`].
-pub const DEFAULT_PROOF_MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// The ceiling belongs to the READ, not to the migration: a deployment
+/// that migrates blobs of up to 256 MiB can still serve content bigger
+/// than that, and the ceiling that says so is the one the deployment
+/// declares for the read (`content.located_read_max_bytes`). The default
+/// is 1 GiB -- the size of the biggest request the data plane admits --
+/// and it is INDEPENDENT of the migration ceilings: a read is not a
+/// migration, and a healthy copy that a migration would refuse to move is
+/// still content the platform can serve.
+pub const DEFAULT_LOCATED_READ_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
 /// The accepted range of the journal timeout.
 pub const JOURNAL_TIMEOUT_RANGE: std::ops::RangeInclusive<Duration> =
@@ -257,14 +281,18 @@ pub async fn the_placement_gate(
 }
 
 /// A content store that reads where the journal says.
+///
+/// The store holds two candidates -- the origin and the migration
+/// destination -- and the journal says which one a read may use first. The
+/// ceiling of the located read bounds what a read of this store may serve.
 pub struct LocatedStore {
     origin: Arc<dyn BlobStore>,
     destination: Arc<dyn BlobStore>,
     journal: Arc<dyn LocationJournal>,
     journal_timeout: Duration,
     cooldown: Duration,
-    /// The ceiling of the bytes a candidate's proof may read.
-    proof_max_bytes: u64,
+    /// The ceiling of the bytes a located read may serve.
+    read_ceiling: u64,
     /// While set and in the future, reads do not ask the journal (a breaker: a
     /// hung journal costs one timeout per cooldown, not one per read).
     open_until: std::sync::Mutex<Option<std::time::Instant>>,
@@ -283,18 +311,22 @@ impl LocatedStore {
             journal,
             journal_timeout: DEFAULT_JOURNAL_TIMEOUT,
             cooldown: DEFAULT_JOURNAL_COOLDOWN,
-            proof_max_bytes: DEFAULT_PROOF_MAX_BYTES,
+            read_ceiling: DEFAULT_LOCATED_READ_MAX_BYTES,
             open_until: std::sync::Mutex::new(None),
         }
     }
 
-    /// The same store with another ceiling for the proof of a candidate.
-    /// A ceiling of zero is refused, never clamped silently.
-    pub fn with_proof_max_bytes(mut self, max_bytes: u64) -> Result<Self, &'static str> {
+    /// The same store with another ceiling for the located read.
+    ///
+    /// The ceiling is the capacity of the READ: a content above it is
+    /// refused as a capacity limit -- never as a corruption and never as
+    /// an absence -- before a single byte is staged. A ceiling of zero
+    /// is refused, never clamped silently.
+    pub fn with_read_ceiling(mut self, max_bytes: u64) -> Result<Self, &'static str> {
         if max_bytes == 0 {
-            return Err("the ceiling of the proof must be greater than zero");
+            return Err("the ceiling of the located read must be greater than zero");
         }
-        self.proof_max_bytes = max_bytes;
+        self.read_ceiling = max_bytes;
         Ok(self)
     }
 
@@ -327,6 +359,25 @@ impl LocatedStore {
     fn trip(&self) {
         if let Ok(mut until) = self.open_until.lock() {
             *until = Some(std::time::Instant::now() + self.cooldown);
+        }
+    }
+
+    /// The reservation of a candidate's content: the reserved buffer of
+    /// the small route, the private spool of the large one.
+    ///
+    /// The reservation is drawn from the gate of the route -- the joint
+    /// budget of the data plane -- and it is drawn BEFORE the candidate
+    /// is asked for a byte, so a budget that cannot lend the bytes
+    /// refuses without paying for a download.
+    async fn the_reservation(
+        &self,
+        declared: u64,
+        route: &VerifiedRoute,
+    ) -> Result<TheReservation, VerifiedReadError> {
+        if declared <= route.small_limit {
+            TheReservation::of_the_buffer(declared, route).await
+        } else {
+            TheReservation::of_the_spool(declared, route).await
         }
     }
 
@@ -367,6 +418,27 @@ fn may_fall_back(error: &BlobError) -> bool {
     )
 }
 
+/// Whether a verdict of a strict read is about the CONTENT, and another
+/// candidate may be asked because of it.
+///
+/// A verdict about the content (absent, corrupt, a length that
+/// contradicts the one it declares) is what a fallback is for. A verdict
+/// about the READ -- a content above the ceiling, a saturated budget, a
+/// spool that could not be written -- is the same everywhere the content
+/// is placed: asking another candidate would answer the same way, and
+/// would hide the reason behind a second attempt.
+fn may_fall_back_verified(error: &VerifiedReadError) -> bool {
+    matches!(
+        error,
+        VerifiedReadError::Store(
+            BlobError::NotFound
+                | BlobError::Corrupted { .. }
+                | BlobError::LengthMismatch { .. }
+                | BlobError::Unavailable(_),
+        ) | VerifiedReadError::LengthContradiction { .. }
+    )
+}
+
 macro_rules! first_that_answers {
     ($self:ident, $digest:expr, |$store:ident| $call:expr) => {{
         let mut first_error = None;
@@ -391,6 +463,203 @@ macro_rules! first_that_answers {
             None => Err(first_error.unwrap_or(BlobError::NotFound)),
         }
     }};
+}
+
+#[async_trait]
+impl VerifiedContentSource for LocatedStore {
+    /// The whole content, proved by the candidate that holds it, and
+    /// served from the private spool that proved it.
+    ///
+    /// The candidates are tried in the order the journal says, and each
+    /// one is proved BY BYTES before it is served: a candidate that does
+    /// not hash to the digest is a verdict about the content, and the
+    /// next candidate is asked. Nothing is served before a proof, so a
+    /// fallback never mixes sources and never serves bytes nobody
+    /// proved.
+    ///
+    /// The copy that proves itself is staged ONCE: the reservation is
+    /// drawn for its declared length, the private spool holds it, and
+    /// the content is served from that spool. The read therefore costs
+    /// one reservation and one copy of the content -- not two, and not
+    /// a download per candidate that proved itself.
+    ///
+    /// The ceiling of the located read is checked BEFORE the
+    /// reservation is drawn: a content above it is refused as a
+    /// capacity limit, and no other candidate is asked, because the
+    /// content is the same everywhere it is placed.
+    ///
+    /// The length the caller declared is reconciled with the length the
+    /// source declares: a source that names another length is a
+    /// verdict about the CONTENT and the next candidate is asked, so a
+    /// fragment is never served as if it were the whole.
+    async fn the_verified_content(
+        &self,
+        digest: &ContentDigest,
+        expected_length: Option<u64>,
+        route: &VerifiedRoute,
+    ) -> Result<VerifiedContent, VerifiedReadError> {
+        let stores = self.order(digest).await;
+        // The route of THIS read: the ceiling of the located read is
+        // part of it, so the verification settles the reservation and
+        // the staging against the same budget. It never LOOSENS the
+        // ceiling the caller declared: the read serves at most what
+        // both agree on, and the tighter one wins.
+        let route = VerifiedRoute {
+            ceiling: Some(match route.ceiling {
+                Some(declared) => declared.min(self.read_ceiling),
+                None => self.read_ceiling,
+            }),
+            ..route.clone()
+        };
+        let mut first_error = None;
+        for store in stores {
+            // The declared length of the candidate: what the read
+            // declared, or the candidate's own metadata. The
+            // reservation is sized with it and drawn BEFORE the
+            // candidate is asked for a single byte: a budget that
+            // cannot lend the bytes refuses without paying for a
+            // download.
+            let declared = match expected_length {
+                Some(expected) => Some(expected),
+                None => match store.length(digest).await {
+                    Ok(length) => Some(length),
+                    Err(BlobError::NotFound) => {
+                        // The candidate holds nothing: a verdict about
+                        // the content, and the next candidate is asked
+                        // without opening anything over it.
+                        first_error.get_or_insert(VerifiedReadError::Store(BlobError::NotFound));
+                        continue;
+                    }
+                    // The candidate does not answer its own metadata:
+                    // the session will declare the length, and the
+                    // reservation is drawn after the open.
+                    Err(_) => None,
+                },
+            };
+            if let Some(declared) = declared
+                && declared > self.read_ceiling
+            {
+                // The content is above the ceiling of the located read:
+                // a CAPACITY verdict about the size, never a corruption
+                // and never an absence -- and no candidate is asked,
+                // because the content is the same everywhere it is
+                // placed.
+                tracing::warn!(
+                    declared,
+                    ceiling = self.read_ceiling,
+                    "the located read refuses a content above its ceiling"
+                );
+                return Err(VerifiedReadError::SpoolExceeds);
+            }
+            let reservation = match declared {
+                Some(declared) => match self.the_reservation(declared, &route).await {
+                    Ok(reservation) => Some(reservation),
+                    Err(error) => {
+                        // A saturated budget is a verdict about the
+                        // READ, not about the content: another candidate
+                        // would answer the same way.
+                        return Err(error);
+                    }
+                },
+                None => None,
+            };
+            let mut session = match store
+                .open_read(
+                    digest,
+                    ReadRequest {
+                        range: None,
+                        expected_length,
+                    },
+                )
+                .await
+            {
+                Ok(session) => session,
+                Err(error) => {
+                    let again = may_fall_back(&error);
+                    first_error.get_or_insert(VerifiedReadError::Store(error));
+                    if !again {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            // The facts the session fixed at open are the ones the
+            // reservation and the ceiling are settled against.
+            let declared = session.the_info().total_length;
+            if let Some(expected) = expected_length
+                && declared != expected
+            {
+                // The source contradicts the length the read declared:
+                // a verdict about the CONTENT, and never a downgrade to
+                // a shorter one -- a source that holds a fragment of the
+                // content must not be served as if it held the whole.
+                // The next candidate may be asked; the origin is the
+                // authority of what the content weighs.
+                let _ = session.close().await;
+                first_error.get_or_insert(VerifiedReadError::Store(BlobError::LengthMismatch {
+                    expected,
+                    found: declared,
+                }));
+                continue;
+            }
+            if declared > self.read_ceiling {
+                // The content is above the ceiling of the located read:
+                // a CAPACITY verdict about the size, never a corruption
+                // and never an absence. The session is closed before the
+                // refusal: a refused read leaves nothing open.
+                let _ = session.close().await;
+                tracing::warn!(
+                    declared,
+                    ceiling = self.read_ceiling,
+                    "the located read refuses a content above its ceiling"
+                );
+                return Err(VerifiedReadError::SpoolExceeds);
+            }
+            let reservation = match reservation {
+                Some(reservation) => reservation,
+                None => match self.the_reservation(declared, &route).await {
+                    Ok(reservation) => reservation,
+                    Err(error) => {
+                        let _ = session.close().await;
+                        return Err(error);
+                    }
+                },
+            };
+            let proved = if declared <= route.small_limit {
+                hodei_hub::verified_read::the_buffered_content(
+                    session,
+                    digest,
+                    declared,
+                    &route,
+                    reservation,
+                )
+                .await
+            } else {
+                hodei_hub::verified_read::the_spooled_content(
+                    session,
+                    digest,
+                    declared,
+                    &route,
+                    reservation,
+                )
+                .await
+            };
+            match proved {
+                Ok(content) => return Ok(content),
+                Err(error) => {
+                    if !may_fall_back_verified(&error) {
+                        // The verdict is not about the content -- a
+                        // capacity limit, a saturated budget, a broken
+                        // spool: another candidate would answer the
+                        // same way.
+                        return Err(error);
+                    }
+                    first_error.get_or_insert(error);
+                }
+            }
+        }
+        Err(first_error.unwrap_or(VerifiedReadError::Store(BlobError::NotFound)))
+    }
 }
 
 #[async_trait]
@@ -490,6 +759,14 @@ impl BlobStore for LocatedStore {
     /// or concatenates sources. A session whose source dies mid-transfer
     /// fails with the source's own error; it never silently continues from
     /// the other store.
+    ///
+    /// The strict serving path does NOT come through here: the located
+    /// store authenticates the candidate that holds the content in one
+    /// pass and hands the verified content over ready to serve (see
+    /// [`VerifiedContentSource`]), so the source is read once and not
+    /// once to prove it and once more to serve it. What this method
+    /// keeps is the native session of the store that answered, and the
+    /// pinning of its source for the whole life of the session.
     async fn open_read(
         &self,
         digest: &ContentDigest,
@@ -502,9 +779,7 @@ impl BlobStore for LocatedStore {
         let needs_proof = stores.len() > 1;
         for (index, store) in stores.iter().enumerate() {
             if needs_proof && index == 0 {
-                match transfer::verify_the_stream(store.as_ref(), digest, self.proof_max_bytes)
-                    .await
-                {
+                match transfer::verify_the_stream(store.as_ref(), digest, self.read_ceiling).await {
                     Ok(transfer::StreamVerdict::Sound) => {}
                     Ok(transfer::StreamVerdict::Corrupt { found }) => {
                         first_error.get_or_insert(BlobError::Corrupted {
@@ -518,11 +793,14 @@ impl BlobStore for LocatedStore {
                         continue;
                     }
                     Ok(transfer::StreamVerdict::Above { max }) => {
-                        first_error.get_or_insert(BlobError::Unavailable(format!(
-                            "the candidate holds more content than the ceiling of the proof \
-                             ({max} bytes)"
+                        // The content is above the ceiling of the read:
+                        // a capacity verdict about the SIZE, never a
+                        // corruption and never an absence. Another
+                        // candidate is not asked: the content is the
+                        // same everywhere it is placed.
+                        return Err(BlobError::Unavailable(format!(
+                            "the located read serves at most {max} bytes"
                         )));
-                        continue;
                     }
                     Err(error) => {
                         first_error.get_or_insert(error);
@@ -531,7 +809,19 @@ impl BlobStore for LocatedStore {
                 }
             }
             match store.open_read(digest, request).await {
-                Ok(session) => return Ok(session),
+                Ok(mut session) => {
+                    // The ceiling of the located read applies to what is
+                    // SERVED, not only to what is proved: a session over
+                    // content above it is refused before a byte leaves.
+                    if session.the_info().total_length > self.read_ceiling {
+                        let _ = session.close().await;
+                        return Err(BlobError::Unavailable(format!(
+                            "the located read serves at most {} bytes",
+                            self.read_ceiling
+                        )));
+                    }
+                    return Ok(session);
+                }
                 Err(error) => {
                     let again = may_fall_back(&error);
                     first_error.get_or_insert(error);
@@ -542,6 +832,22 @@ impl BlobStore for LocatedStore {
             }
         }
         Err(first_error.unwrap_or(BlobError::NotFound))
+    }
+
+    /// The store's own strict verification, when it has one.
+    ///
+    /// The located read is the one read that cannot serve a candidate
+    /// without proving it: a placed digest has two possible sources,
+    /// and the one that answers may not hold the bytes. The proof has
+    /// to happen BEFORE a byte is served, so the content has to be
+    /// staged and hashed first -- and then it must be served FROM that
+    /// stage, or the read would download it twice.
+    ///
+    /// This is the seam that says so: the reader asks, the located
+    /// store answers with the verified content, and the reservation and
+    /// the private spool are drawn ONCE, for ONE copy.
+    fn the_verified_source(&self) -> Option<&dyn VerifiedContentSource> {
+        Some(self)
     }
 
     /// The store's own verdict: the contract of the stores underneath, with
