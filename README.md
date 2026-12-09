@@ -45,6 +45,23 @@ tar -xzf "$PKG.tar.gz" && cd "$PKG"
 
 ---
 
+## The web console
+
+The console is the interface of the service: the API serves it from its own origin, at the root (`/`), and the paths of the API keep their own answers. It is a build of static files that the service reads from a directory it is told about; the address the browser calls is runtime configuration (`[console] api_base_url`), so the same build serves every deployment.
+
+Where the console is, in each way of deploying:
+
+| Deployment | The console | How the service finds it |
+| --- | --- | --- |
+| Helm chart | The image ships it in `/app/web` | The chart sets `HODEI_CONSOLE__ROOT` (`console.root`, enabled by default) |
+| OCI image | The image ships it in `/app/web` | Set `HODEI_CONSOLE__ROOT=/app/web` |
+| [`scripts/install.sh`](scripts/install.sh) | The archive ships it in `web/`; the installer copies it to `../share/hodei-artifacts/console` next to the binaries | The installer writes `[console] root` in the configuration it initialises; a configuration of your own needs `export HODEI_CONSOLE__ROOT="<that directory>"` |
+| A checkout | `scripts/build-console.sh web` | `HODEI_CONSOLE__ROOT="$PWD/web"` |
+
+The console asks the service what the principal may do: it never invents a role, and the service stays the authority. A deployment that declares a console root whose directory is not there refuses to start, because a deployment that asks for the console and does not get it is worse than one that says it has none.
+
+---
+
 ## Why hodei-artifacts?
 
 - **Fail-closed security by default:** Admin surface (`/api/v1` IAM, policies, schemas, playground) is closed by default (`admin_api_enabled = false`); business routes require verified Bearer JWTs and per-repository Cedar ABAC policies.

@@ -51,6 +51,12 @@ Cambios que todavia no estan en una release. El formato sigue
 
 ### Added
 
+- La **consola llega al despliegue del binario**: el instalador copia la consola que
+  viaja en el paquete al directorio `share` de la instalación y escribe su ruta en la
+  configuración que inicializa, de modo que una instalación nueva sirve la consola sin
+  que el operador tenga que exportar nada. Un paquete publicado antes de que la consola
+  formara parte de la distribución se instala sin fallo y lo dice, en vez de fingir que
+  la consola está.
 - La **investigación contrafactual** (`hodei-counterfactual`, informe
   `CounterfactualReport` versión `1.0.0`): explicar por qué algo fue bloqueado
   y qué habría pasado de otro modo, **sin ejecutar nada**. Compone las dos

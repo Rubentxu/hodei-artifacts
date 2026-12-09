@@ -31,9 +31,9 @@ ok() { PASS=$((PASS + 1)); echo "ok - $*"; }
 gpg --batch --quiet --passphrase '' --quick-generate-key "test <test@example.invalid>" ed25519 sign never 2>/dev/null
 FPR="$(gpg --list-keys --with-colons | awk -F: '$1=="fpr"{print $10; exit}')"
 
-# build_bundle <dir> [tar-extra-entry]
+# build_bundle <dir> [tar-extra-entry] [no-console]
 build_bundle() {
-  local dir="$1" evil="${2:-}"
+  local dir="$1" evil="${2:-}" without_console="${3:-}"
   # shellcheck disable=SC2206 # space-separated fingerprints, intentional
   local export_fprs=(${EXPORT_FPRS:-$FPR})
   rm -rf "$dir" "$WORK/pkg"
@@ -46,6 +46,13 @@ build_bundle() {
   done
   echo '[server]' > "$WORK/pkg/$PKG/config/default.toml"
   echo '[server]' > "$WORK/pkg/$PKG/config/release.toml"
+  # The console travels with the package; a package published before it did
+  # is the case the installer has to announce instead of inventing.
+  if [ -z "$without_console" ]; then
+    mkdir -p "$WORK/pkg/$PKG/web/assets"
+    echo '<!doctype html><title>console</title>' > "$WORK/pkg/$PKG/web/index.html"
+    echo 'console asset' > "$WORK/pkg/$PKG/web/assets/app.js"
+  fi
   if [ -n "$evil" ]; then
     tar -C "$WORK/pkg" -czf "$dir/$PKG.tar.gz" --transform "s|^$PKG/bin/hodei-aux|$evil|" "$PKG"
   else
@@ -87,6 +94,35 @@ for b in hodei-artifacts-api hodei-aux; do
 done
 [ -f "$WORK/inst/cfg/default.toml" ] || fail "configuration not initialised"
 ok "verified bundle installs binaries and initialises config"
+
+# 1b. The console that travels with the package is installed and the
+# service is told where it is: the distribution of the API alone is a
+# server that nobody can look at.
+[ -f "$WORK/inst/share/hodei-artifacts/console/index.html" ] || fail "console not installed"
+[ -f "$WORK/inst/share/hodei-artifacts/console/assets/app.js" ] || fail "console asset not installed"
+grep -q '^\[console\]' "$WORK/inst/cfg/default.toml" || fail "the configuration does not declare the console"
+grep -q "^root = \"$WORK/inst/share/hodei-artifacts/console\"$" "$WORK/inst/cfg/default.toml" \
+  || fail "the configuration does not declare the installed console: $(cat "$WORK/inst/cfg/default.toml")"
+ok "console installed and declared in the configuration"
+
+# 1c. The console can be installed somewhere else, and that is the
+# directory the configuration declares.
+run_install "$WORK/good" console --console-dir "$WORK/console/elsewhere" >/dev/null
+[ -f "$WORK/console/elsewhere/index.html" ] || fail "console not installed in the chosen directory"
+grep -q "^root = \"$WORK/console/elsewhere\"$" "$WORK/console/cfg/default.toml" \
+  || fail "the configuration does not declare the chosen console directory"
+ok "console installed in the directory the operator chose"
+
+# 1d. A package published before the console was part of the distribution
+# installs without failing, and says that it has no console.
+build_bundle "$WORK/oldbundle" "" no-console
+if ! out="$(run_install "$WORK/oldbundle" oldpkg 2>&1)"; then
+  fail "a package without console did not install: $out"
+fi
+echo "$out" | grep -q "does not carry the console" \
+  || fail "a package without console was not announced: $out"
+[ ! -e "$WORK/oldpkg/share/hodei-artifacts/console" ] || fail "a console was invented"
+ok "package without console installs and is announced"
 
 # 2. Existing configuration is kept; --no-init skips it.
 echo 'custom' > "$WORK/inst/cfg/default.toml"

@@ -301,6 +301,19 @@ resolve_distribution() {
     || die "the distribution has no binary at $DISTRIBUTION_DIR/bin/$BIN_NAME"
   [ -f "$DISTRIBUTION_DIR/config/default.toml" ] \
     || die "the distribution has no config/default.toml; the service would not start"
+  console_environment
+}
+
+# The console travels with the distribution: the service is told where it is
+# when the distribution carries it, and the lab serves the console the way a
+# deployment does. A distribution published before the console was part of it
+# simply has none.
+CONSOLE_ENV=()
+console_environment() {
+  CONSOLE_ENV=()
+  if [ -f "$DISTRIBUTION_DIR/web/index.html" ]; then
+    CONSOLE_ENV=("HODEI_CONSOLE__ROOT=$DISTRIBUTION_DIR/web")
+  fi
 }
 
 # The lab: a temporary directory that carries everything, including the HOME
@@ -568,6 +581,7 @@ start_service() {
       HODEI_SERVER__HOST=127.0.0.1 \
       HODEI_SERVER__PORT="$port" \
       "${GRAPH_ENV[@]}" \
+      ${CONSOLE_ENV[@]+"${CONSOLE_ENV[@]}"} \
       HODEI_SECURITY__RAW_API_ENABLED=true \
       HODEI_SECURITY__AUTH_JWT_SECRET="$SECRET" \
       HODEI_SECURITY__AUTH_ISSUER="$ISSUER" \
@@ -595,6 +609,7 @@ start_service_without_credentials() {
       HODEI_SERVER__HOST=127.0.0.1 \
       HODEI_SERVER__PORT="$port" \
       "${GRAPH_ENV[@]}" \
+      ${CONSOLE_ENV[@]+"${CONSOLE_ENV[@]}"} \
       "$DISTRIBUTION_DIR/bin/$BIN_NAME"
   ) >> "$LAB_DIR/logs/service.log" 2>&1 &
   SERVICE_PID=$!

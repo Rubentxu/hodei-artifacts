@@ -45,6 +45,23 @@ tar -xzf "$PKG.tar.gz" && cd "$PKG"
 
 ---
 
+## La consola web
+
+La consola es la interfaz del servicio: la API la sirve desde su propio origen, en la raíz (`/`), y las rutas de la API conservan sus propias respuestas. Es una compilación de ficheros estáticos que el servicio lee de un directorio que se le indica; la dirección que llama el navegador es configuración de ejecución (`[console] api_base_url`), de modo que la misma compilación sirve a cualquier despliegue.
+
+Dónde está la consola en cada forma de despliegue:
+
+| Despliegue | La consola | Cómo la encuentra el servicio |
+| --- | --- | --- |
+| Chart de Helm | La imagen la lleva en `/app/web` | El chart declara `HODEI_CONSOLE__ROOT` (`console.root`, activo por defecto) |
+| Imagen OCI | La imagen la lleva en `/app/web` | Declara `HODEI_CONSOLE__ROOT=/app/web` |
+| [`scripts/install.sh`](scripts/install.sh) | El archivo la lleva en `web/`; el instalador la copia a `../share/hodei-artifacts/console`, junto a los binarios | El instalador escribe `[console] root` en la configuración que inicializa; una configuración propia necesita `export HODEI_CONSOLE__ROOT="<ese directorio>"` |
+| Un checkout | `scripts/build-console.sh web` | `HODEI_CONSOLE__ROOT="$PWD/web"` |
+
+La consola pregunta al servicio qué puede hacer el principal: nunca inventa un rol, y el servicio sigue siendo la autoridad. Un despliegue que declara una raíz de consola cuyo directorio no existe se niega a arrancar, porque un despliegue que pide la consola y no la recibe es peor que uno que dice que no la tiene.
+
+---
+
 ## Por qué hodei-artifacts
 
 - **Seguridad *fail-closed* por defecto:** la superficie administrativa (`/api/v1` IAM, políticas, esquemas, playground) está cerrada por defecto (`admin_api_enabled = false`); las rutas de negocio exigen JWT Bearer verificado y políticas Cedar ABAC por repositorio.
