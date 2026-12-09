@@ -1,5 +1,19 @@
 {{- $profile := include "hodei.profile" . -}}
 {{- $binding := include "hodei.storage.binding" . | fromJson -}}
+{{- if .Values.graph.tls.enabled -}}
+{{- if not (trim (toString .Values.graph.tls.caConfigMap)) -}}
+{{- fail "graph.tls.caConfigMap is required when graph.tls.enabled: provide an existing ConfigMap with key ca.crt" -}}
+{{- end -}}
+{{- if not (trim (toString .Values.graph.tls.serverName)) -}}
+{{- fail "graph.tls.serverName is required when graph.tls.enabled: declare the server certificate identity" -}}
+{{- end -}}
+{{- if not (regexMatch "^(/[A-Za-z0-9._-]+)+/[A-Za-z0-9._-]+$" (toString .Values.graph.tls.caCertPath)) -}}
+{{- fail "graph.tls.caCertPath must be an absolute file path in a dedicated directory when TLS is enabled" -}}
+{{- end -}}
+{{- if ne (clean .Values.graph.tls.caCertPath) .Values.graph.tls.caCertPath -}}
+{{- fail "graph.tls.caCertPath must be a normalized absolute file path" -}}
+{{- end -}}
+{{- end -}}
 {{- /* The verified spool: the product's quota inside the
 ephemeral disk must be coherent. The quota is what the product enforces
 and the sizeLimit is what the kubelet enforces; a quota above the disk
@@ -322,6 +336,11 @@ spec:
             never touch. */}}
             - name: verified-spool
               mountPath: {{ .Values.verifiedSpool.path }}
+            {{- if .Values.graph.tls.enabled }}
+            - name: dgraph-ca
+              mountPath: {{ dir .Values.graph.tls.caCertPath | quote }}
+              readOnly: true
+            {{- end }}
             {{- with $binding.caConfigMap }}
             - name: s3-ca
               mountPath: /etc/hodei/s3
@@ -360,6 +379,14 @@ spec:
         - name: verified-spool
           emptyDir:
             sizeLimit: {{ .Values.verifiedSpool.size }}
+        {{- if .Values.graph.tls.enabled }}
+        - name: dgraph-ca
+          configMap:
+            name: {{ .Values.graph.tls.caConfigMap | quote }}
+            items:
+              - key: ca.crt
+                path: {{ base .Values.graph.tls.caCertPath | quote }}
+        {{- end }}
         {{- with $binding.caConfigMap }}
         - name: s3-ca
           configMap:

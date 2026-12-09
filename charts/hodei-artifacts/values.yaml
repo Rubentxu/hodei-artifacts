@@ -59,7 +59,11 @@ graph:
   namespace: 0
   tls:
     enabled: true
+    # Existing ConfigMap containing the PEM CA under ca.crt; required for TLS.
+    caConfigMap: ""
+    # Absolute file path where the chart projects that key, read by the API.
     caCertPath: /etc/hodei/dgraph/ca.crt
+    # Certificate identity to verify against the server certificate.
     serverName: dgraph-alpha
   credentials:
     userid: groot

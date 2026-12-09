@@ -235,6 +235,30 @@ caracteres hexadecimales). Las credenciales de S3 llegan a la API como
 `secrets.existingSecret` aporta, opcionalmente, `HODEI_SECURITY__AUTH_JWT_SECRET`
 y `HODEI_METADATA_SIGNER_ARMOR`.
 
+## TLS hacia Dgraph
+
+`graph.endpoint` es `host:puerto` sin esquema. Con `graph.tls.enabled: true`
+(el valor predeterminado), el cliente valida el certificado del Alpha con una
+CA PEM suministrada por el operador en un ConfigMap existente. Crea el
+ConfigMap en el mismo namespace, con la clave `ca.crt`, y declara su nombre en
+`graph.tls.caConfigMap`; el chart no crea ni contiene el certificado.
+
+```bash
+kubectl create configmap hodei-dgraph-ca --from-file=ca.crt=/ruta/a/ca.pem
+```
+
+La clave se proyecta en `graph.tls.caCertPath` (por defecto
+`/etc/hodei/dgraph/ca.crt`) mediante un volumen de solo lectura disponible
+antes de arrancar la API. La ruta debe ser absoluta, normalizada y estar en
+un directorio dedicado, que el volumen cubrirá por completo. El ConfigMap y
+su clave deben existir: de lo contrario Kubernetes no arrancará el contenedor.
+El render rechaza una referencia o ruta ausente. `graph.tls.serverName` debe
+coincidir con la identidad del certificado; configúralo para tu Alpha.
+Cambiar el contenido de la CA requiere reiniciar los pods para que el cliente
+vuelva a leerlo. El overlay `values-graph.yaml` desactiva TLS para su Alpha
+interno en texto claro y no monta CA; úsalo solo en una red confiable. El
+chart no configura TLS en ese Alpha ni configura identidad de cliente mTLS.
+
 ## Uso
 
 ```bash
@@ -242,6 +266,8 @@ y `HODEI_METADATA_SIGNER_ARMOR`.
 helm install hodei charts/hodei-artifacts \
   --set graph.endpoint=alpha.example.com:9080 \
   --set graph.credentials.existingSecret=hodei-dgraph-credentials \
+  --set graph.tls.caConfigMap=hodei-dgraph-ca \
+  --set graph.tls.serverName=alpha.example.com \
   --set s3.existingSecret=hodei-s3 --set s3.endpoint=s3.example.com
 # Dgraph dentro del clúster
 helm install hodei charts/hodei-artifacts -f charts/hodei-artifacts/values-graph.yaml

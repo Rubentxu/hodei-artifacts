@@ -27,6 +27,8 @@ s3:
   bucket: ""
 graph:
   endpoint: alpha.example.invalid:9080
+  tls:
+    caConfigMap: hodei-dgraph-ca
   credentials:
     existingSecret: hodei-dgraph-credentials
 garage:
