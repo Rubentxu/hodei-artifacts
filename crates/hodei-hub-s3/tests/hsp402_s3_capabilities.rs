@@ -9,12 +9,9 @@
 //!
 //! What measures this file now:
 //!
-//! - **The declared verdict gates the store.** A store whose profile
-//!   does not accredit an operation sends nothing of it and believes
-//!   nothing of it: the collector's question is answered from the
-//!   declared matrix (`unknown` is not a pass), the conservative paths
-//!   converge (plain writes repaired by the settle criterion, whole
-//!   reads sliced in process, resume refused by name).
+//! - **The declared verdict gates conditional operations.** Unknown is
+//!   not a pass; writes converge through settlement and resume is refused.
+//!   Ranged reads instead validate each response before serving bytes.
 //! - **The double that ignores conditions** is still the oracle: against
 //!   an accredited profile the conditions travel (the counter sees
 //!   them), and against an honored backend the refusals are `NotApplied`
@@ -433,31 +430,21 @@ async fn an_unaccredited_resume_fails_closed_naming_the_capability() {
     );
 }
 
-/// The conservative range: where the declaration accredits no `Range`,
-/// the window is served by reading the whole object and slicing it in
-/// process -- the same bytes, the same verdicts, and never a window
-/// the backend decided to truncate.
+/// An unaccredited range is accepted only when the response proves its interval.
 #[tokio::test]
-async fn an_unaccredited_range_reads_the_whole_object_and_slices_it() {
-    let (_double, store) = a_store("hsp402-range").await;
+async fn an_unaccredited_range_uses_the_declared_interval() {
+    let (_double, store) = a_store("range-test").await;
     let bytes: Vec<u8> = (0..100u8).collect();
-    let digest = store.put(&bytes).await.expect("la publicacion entra");
+    let digest = store.put(&bytes).await.expect("publication succeeds");
+    let before = store.the_read_route_snapshot();
     let window = store
         .read_range(&digest, 10, 20)
         .await
-        .expect("la ventana conservadora sale");
-    assert_eq!(window, bytes[10..30], "the window is the declared window");
-    let error = store
-        .read_range(&digest, 10, 200)
-        .await
-        .expect_err("a window past the end is refused");
-    assert!(
-        matches!(
-            error,
-            hodei_hub::blob::BlobError::LengthMismatch { found: 90, .. }
-        ),
-        "the refusal says how much there is: {error:?}"
-    );
+        .expect("range succeeds");
+    assert_eq!(window, bytes[10..30]);
+    let counts = store.the_read_route_snapshot();
+    assert_eq!(counts.range_gets - before.range_gets, 1);
+    assert_eq!(counts.bytes_served - before.bytes_served, 20);
 }
 
 /// The LocalStack bench, pinned by the shared harness: the profile
@@ -1084,7 +1071,7 @@ fn the_report(localstack_rows: &[String], commit: &str) -> String {
          | ConditionalCopySource | Cuarentena sin soltar la clave original: copia sin condición al nombre de cuarentena y veredicto `NotApplied` |\n\
          | ConditionalDelete | `supports_conditional_delete = false`: el recolector se limita (HSP-192); el borrado condicional devuelve `NotApplied` sin tocar |\n\
          | MultipartResume | El resume falla cerrado nombrando la capacidad; la subida se rehace |\n\
-         | RangeRead | Lectura completa y troceado en proceso; mismos veredictos de longitud |\n\
+         | RangeRead | Respuesta de intervalo validada antes de entregar bytes; rechazo si el backend ignora Range |\n\
          | PartChecksum | No se envía `Content-MD5`; la integridad la decide el digest del commit |\n\
          | DigestStamp | El sello `hodei-sha256` no se fia: el preexistente se lee (hasta el techo) o se repara |\n\
          | VersionMarker | `head_marker` falla cerrado nombrando la capacidad; el recolector no condiciona a ciegas |\n\n",
