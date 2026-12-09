@@ -300,7 +300,7 @@ SOURCE_DATE_EPOCH=1700000000 helm package charts/hodei-artifacts            # re
 
 El chart no lleva la imagen dentro: la declara, y el operador decide de donde
 la saca. La release publica la imagen de la API en el registro de GitHub
-Packages, con la version del chart como etiqueta:
+Packages, con la version de la API (el `appVersion` del chart) como etiqueta:
 
 ```bash
 helm install hodei charts/hodei-artifacts \
@@ -310,12 +310,15 @@ helm install hodei charts/hodei-artifacts \
 ```
 
 El **digest** es la fijacion que se recomienda en produccion: la etiqueta
-sola puede volver a apuntar a bytes distintos. El digest de la release
-publicada esta en su manifiesto (`<binario>-<version>-<arquitectura>.manifest.json`)
-y en el campo `oci.digest`, y es el mismo que declara la imagen en el
-registro. Con `image.tag` vacio el chart usa `.Chart.AppVersion`, de modo que
-la version del chart y la de la API son la misma mientras no se declaren
-aparte.
+sola puede volver a apuntar a bytes distintos. El digest que declara la
+imagen en el registro es el campo `oci.archive_manifest_digest` del manifiesto
+de la release (`<binario>-<version>-<arquitectura>.manifest.json`): es el
+manifest que lleva dentro el archivo OCI, y es el que el registro reproduce
+al recibirlo. El campo `oci.digest` del mismo manifiesto es el digest de la
+imagen local segun `podman inspect`, y **no** es el mismo: fijar la
+instalacion con eluo haria fallar el `pull`. Con `image.tag` vacio el chart
+usa `.Chart.AppVersion`, de modo que la version del chart y la de la API son
+la misma mientras no se declaren aparte.
 
 ## Verificación
 
