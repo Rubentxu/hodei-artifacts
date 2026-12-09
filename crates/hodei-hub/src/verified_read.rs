@@ -251,6 +251,83 @@ impl fmt::Debug for VerifiedRoute {
     }
 }
 
+/// The reservation of ONE strict verification, drawn BEFORE the source
+/// is asked for a single byte.
+///
+/// The order is the contract: a budget that cannot take the bytes must
+/// refuse **without materializing anything**, so the reservation is
+/// drawn from the gate before the session opens. A read that opens the
+/// session first and reserves afterwards pays for the whole content
+/// before the budget can say no.
+///
+/// The reservation travels with the content that holds it -- and a share
+/// of it travels with every physical write, so a cancelled read cannot
+/// free the budget while bytes are still landing on the disk. It dies
+/// with the LAST holder of it.
+pub struct TheReservation {
+    lease: Option<Arc<dyn VerifiedLease>>,
+}
+
+impl fmt::Debug for TheReservation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("TheReservation")
+            .field("reserved", &self.lease.is_some())
+            .finish()
+    }
+}
+
+impl TheReservation {
+    /// The reservation of the reserved buffer of the small route.
+    ///
+    /// A budget that cannot lend the bytes refuses here, before the
+    /// source is asked for anything.
+    pub async fn of_the_buffer(
+        declared: u64,
+        route: &VerifiedRoute,
+    ) -> Result<Self, VerifiedReadError> {
+        let lease = match &route.gate {
+            Some(gate) => Some(Arc::from(
+                gate.acquire_buffer(declared)
+                    .await
+                    .map_err(the_refusal_of_buffer)?,
+            )),
+            None => None,
+        };
+        Ok(Self { lease })
+    }
+
+    /// The reservation of the private spool of the large route.
+    ///
+    /// A budget that cannot lend the bytes refuses here, before the
+    /// source is asked for anything.
+    pub async fn of_the_spool(
+        declared: u64,
+        route: &VerifiedRoute,
+    ) -> Result<Self, VerifiedReadError> {
+        let lease = match &route.gate {
+            Some(gate) => Some(Arc::from(
+                gate.acquire_spool(declared)
+                    .await
+                    .map_err(the_refusal_of_spool)?,
+            )),
+            None => None,
+        };
+        Ok(Self { lease })
+    }
+
+    /// The share of the reservation that travels with a physical write:
+    /// the budget is not free before the bytes are on the disk.
+    fn the_share(&self) -> Option<Arc<dyn VerifiedLease>> {
+        self.lease.clone()
+    }
+
+    /// The reservation itself, for the content that holds it.
+    fn into_lease(self) -> Option<Arc<dyn VerifiedLease>> {
+        self.lease
+    }
+}
+
 /// A store that authenticates its content on its own.
 ///
 /// The strict reader asks the store BEFORE it verifies anything itself.
@@ -713,27 +790,24 @@ impl SpoolIdentity {
 ///   source that serves more than it declared is stopped before the
 ///   excess is held;
 /// - the **ceiling** of the route, when there is one, is checked before
-///   the reservation is drawn: a content that does not fit is refused
-///   as a capacity limit, never staged and never hashed.
+///   anything is staged: a content that does not fit is refused as a
+///   capacity limit, never staged and never hashed.
+///
+/// The reservation is NOT drawn here: it is drawn by the caller, before
+/// the session was opened, so that a budget that cannot lend the bytes
+/// refuses without materializing anything.
 pub async fn the_buffered_content(
     mut session: Box<dyn BlobReadSession>,
     digest: &ContentDigest,
     declared: u64,
     route: &VerifiedRoute,
+    reservation: TheReservation,
 ) -> Result<VerifiedContent, VerifiedReadError> {
     if let Some(ceiling) = route.ceiling
         && declared > ceiling
     {
         return Err(VerifiedReadError::SpoolExceeds);
     }
-    let lease = match &route.gate {
-        Some(gate) => Some(
-            gate.acquire_buffer(declared)
-                .await
-                .map_err(the_refusal_of_buffer)?,
-        ),
-        None => None,
-    };
     let capacity = usize::try_from(declared).map_err(|_| VerifiedReadError::BufferExceeds)?;
     let mut hasher = sha2::Sha256::new();
     let mut bytes = Vec::with_capacity(capacity);
@@ -795,7 +869,7 @@ pub async fn the_buffered_content(
     // content. An absent gate is the declared-unbounded fixture mode.
     Ok(VerifiedContent::InMemory {
         bytes,
-        lease: Box::new(OwnedLease(lease.map(Arc::from))),
+        lease: Box::new(OwnedLease(reservation.into_lease())),
     })
 }
 
@@ -813,29 +887,26 @@ pub async fn the_buffered_content(
 /// free the budget while bytes are still landing on the disk. The
 /// reservation is released when the LAST share dies, which is after
 /// the last write has finished.
+///
+/// The reservation is NOT drawn here: it is drawn by the caller, before
+/// the session was opened, so that a budget that cannot lend the bytes
+/// refuses without materializing anything.
 pub async fn the_spooled_content(
     mut session: Box<dyn BlobReadSession>,
     digest: &ContentDigest,
     declared: u64,
     route: &VerifiedRoute,
+    reservation: TheReservation,
 ) -> Result<VerifiedContent, VerifiedReadError> {
     if let Some(ceiling) = route.ceiling
         && declared > ceiling
     {
         return Err(VerifiedReadError::SpoolExceeds);
     }
-    let lease: Option<Arc<dyn VerifiedLease>> = match &route.gate {
-        Some(gate) => Some(Arc::from(
-            gate.acquire_spool(declared)
-                .await
-                .map_err(the_refusal_of_spool)?,
-        )),
-        None => None,
-    };
     // The share of the reservation that travels with the writes: the
     // blocking write holds it while it writes, and drops it when the
     // write is done.
-    let guarded = lease.clone();
+    let guarded = reservation.the_share();
     let mut guard = SpoolGuard::create(&route.spool_dir).await?;
     let mut hasher = sha2::Sha256::new();
     let mut written: u64 = 0;
@@ -922,7 +993,7 @@ pub async fn the_spooled_content(
         path,
         identity,
         length: declared,
-        lease: Arc::new(OwnedLease(lease)),
+        lease: Arc::new(OwnedLease(reservation.into_lease())),
         serving_opens: std::sync::atomic::AtomicU64::new(0),
     }))
 }
@@ -1074,11 +1145,17 @@ impl VerifiedReader {
     /// reserved buffer while the digest is hashed incrementally, and a
     /// source that would carry the read past the declared length is
     /// refused mid-flight -- the excess is never held.
+    ///
+    /// The reservation is drawn BEFORE the session opens: a budget that
+    /// cannot lend the bytes refuses without asking the source for
+    /// anything, and the refusal costs no download.
     async fn the_small(
         &self,
         digest: &ContentDigest,
         declared: u64,
     ) -> Result<VerifiedContent, VerifiedReadError> {
+        let route = self.the_route();
+        let reservation = TheReservation::of_the_buffer(declared, &route).await?;
         // The verdicts of the session -- existence, expected length --
         // are all taken before the first byte.
         let session = match self
@@ -1095,17 +1172,23 @@ impl VerifiedReader {
             Ok(session) => session,
             Err(error) => return Err(VerifiedReadError::Store(error)),
         };
-        the_buffered_content(session, digest, declared, &self.the_route()).await
+        the_buffered_content(session, digest, declared, &route, reservation).await
     }
 
     /// The large route: private spool under the budget, one streaming
     /// pass of the native session, incremental SHA-256, and the serving
     /// from the spool file, identity-proved on every read.
+    ///
+    /// The reservation is drawn BEFORE the session opens, for the same
+    /// reason the small route draws it first: a saturated budget refuses
+    /// without paying for a download.
     async fn the_spooled(
         &self,
         digest: &ContentDigest,
         declared: u64,
     ) -> Result<VerifiedContent, VerifiedReadError> {
+        let route = self.the_route();
+        let reservation = TheReservation::of_the_spool(declared, &route).await?;
         // The verdicts of the session -- existence, expected length --
         // are all taken before the first byte (HSP-401).
         let session = match self
@@ -1122,7 +1205,7 @@ impl VerifiedReader {
             Ok(session) => session,
             Err(error) => return Err(VerifiedReadError::Store(error)),
         };
-        the_spooled_content(session, digest, declared, &self.the_route()).await
+        the_spooled_content(session, digest, declared, &route, reservation).await
     }
 }
 

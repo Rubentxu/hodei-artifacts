@@ -45,7 +45,7 @@ use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobReadSession, BlobWriteSession, ReadPolicy, ReadRequest};
 use hodei_hub::reclaim::{BlobReclaim, ConditionalBlob};
 use hodei_hub::verified_read::{
-    VerifiedContent, VerifiedContentSource, VerifiedReadError, VerifiedRoute,
+    TheReservation, VerifiedContent, VerifiedContentSource, VerifiedReadError, VerifiedRoute,
 };
 use hodei_hub::{BlobError, BlobStore};
 
@@ -362,6 +362,25 @@ impl LocatedStore {
         }
     }
 
+    /// The reservation of a candidate's content: the reserved buffer of
+    /// the small route, the private spool of the large one.
+    ///
+    /// The reservation is drawn from the gate of the route -- the joint
+    /// budget of the data plane -- and it is drawn BEFORE the candidate
+    /// is asked for a byte, so a budget that cannot lend the bytes
+    /// refuses without paying for a download.
+    async fn the_reservation(
+        &self,
+        declared: u64,
+        route: &VerifiedRoute,
+    ) -> Result<TheReservation, VerifiedReadError> {
+        if declared <= route.small_limit {
+            TheReservation::of_the_buffer(declared, route).await
+        } else {
+            TheReservation::of_the_spool(declared, route).await
+        }
+    }
+
     /// The stores a read of `digest` may use, first choice first.
     async fn order(&self, digest: &ContentDigest) -> Vec<&Arc<dyn BlobStore>> {
         if self.breaker_open() {
@@ -468,6 +487,11 @@ impl VerifiedContentSource for LocatedStore {
     /// reservation is drawn: a content above it is refused as a
     /// capacity limit, and no other candidate is asked, because the
     /// content is the same everywhere it is placed.
+    ///
+    /// The length the caller declared is reconciled with the length the
+    /// source declares: a source that names another length is a
+    /// verdict about the CONTENT and the next candidate is asked, so a
+    /// fragment is never served as if it were the whole.
     async fn the_verified_content(
         &self,
         digest: &ContentDigest,
@@ -477,13 +501,68 @@ impl VerifiedContentSource for LocatedStore {
         let stores = self.order(digest).await;
         // The route of THIS read: the ceiling of the located read is
         // part of it, so the verification settles the reservation and
-        // the staging against the same budget.
+        // the staging against the same budget. It never LOOSENS the
+        // ceiling the caller declared: the read serves at most what
+        // both agree on, and the tighter one wins.
         let route = VerifiedRoute {
-            ceiling: Some(self.read_ceiling),
+            ceiling: Some(match route.ceiling {
+                Some(declared) => declared.min(self.read_ceiling),
+                None => self.read_ceiling,
+            }),
             ..route.clone()
         };
         let mut first_error = None;
         for store in stores {
+            // The declared length of the candidate: what the read
+            // declared, or the candidate's own metadata. The
+            // reservation is sized with it and drawn BEFORE the
+            // candidate is asked for a single byte: a budget that
+            // cannot lend the bytes refuses without paying for a
+            // download.
+            let declared = match expected_length {
+                Some(expected) => Some(expected),
+                None => match store.length(digest).await {
+                    Ok(length) => Some(length),
+                    Err(BlobError::NotFound) => {
+                        // The candidate holds nothing: a verdict about
+                        // the content, and the next candidate is asked
+                        // without opening anything over it.
+                        first_error.get_or_insert(VerifiedReadError::Store(BlobError::NotFound));
+                        continue;
+                    }
+                    // The candidate does not answer its own metadata:
+                    // the session will declare the length, and the
+                    // reservation is drawn after the open.
+                    Err(_) => None,
+                },
+            };
+            if let Some(declared) = declared
+                && declared > self.read_ceiling
+            {
+                // The content is above the ceiling of the located read:
+                // a CAPACITY verdict about the size, never a corruption
+                // and never an absence -- and no candidate is asked,
+                // because the content is the same everywhere it is
+                // placed.
+                tracing::warn!(
+                    declared,
+                    ceiling = self.read_ceiling,
+                    "the located read refuses a content above its ceiling"
+                );
+                return Err(VerifiedReadError::SpoolExceeds);
+            }
+            let reservation = match declared {
+                Some(declared) => match self.the_reservation(declared, &route).await {
+                    Ok(reservation) => Some(reservation),
+                    Err(error) => {
+                        // A saturated budget is a verdict about the
+                        // READ, not about the content: another candidate
+                        // would answer the same way.
+                        return Err(error);
+                    }
+                },
+                None => None,
+            };
             let mut session = match store
                 .open_read(
                     digest,
@@ -507,6 +586,22 @@ impl VerifiedContentSource for LocatedStore {
             // The facts the session fixed at open are the ones the
             // reservation and the ceiling are settled against.
             let declared = session.the_info().total_length;
+            if let Some(expected) = expected_length
+                && declared != expected
+            {
+                // The source contradicts the length the read declared:
+                // a verdict about the CONTENT, and never a downgrade to
+                // a shorter one -- a source that holds a fragment of the
+                // content must not be served as if it held the whole.
+                // The next candidate may be asked; the origin is the
+                // authority of what the content weighs.
+                let _ = session.close().await;
+                first_error.get_or_insert(VerifiedReadError::Store(BlobError::LengthMismatch {
+                    expected,
+                    found: declared,
+                }));
+                continue;
+            }
             if declared > self.read_ceiling {
                 // The content is above the ceiling of the located read:
                 // a CAPACITY verdict about the size, never a corruption
@@ -520,12 +615,34 @@ impl VerifiedContentSource for LocatedStore {
                 );
                 return Err(VerifiedReadError::SpoolExceeds);
             }
+            let reservation = match reservation {
+                Some(reservation) => reservation,
+                None => match self.the_reservation(declared, &route).await {
+                    Ok(reservation) => reservation,
+                    Err(error) => {
+                        let _ = session.close().await;
+                        return Err(error);
+                    }
+                },
+            };
             let proved = if declared <= route.small_limit {
-                hodei_hub::verified_read::the_buffered_content(session, digest, declared, &route)
-                    .await
+                hodei_hub::verified_read::the_buffered_content(
+                    session,
+                    digest,
+                    declared,
+                    &route,
+                    reservation,
+                )
+                .await
             } else {
-                hodei_hub::verified_read::the_spooled_content(session, digest, declared, &route)
-                    .await
+                hodei_hub::verified_read::the_spooled_content(
+                    session,
+                    digest,
+                    declared,
+                    &route,
+                    reservation,
+                )
+                .await
             };
             match proved {
                 Ok(content) => return Ok(content),
