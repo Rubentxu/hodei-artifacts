@@ -191,22 +191,33 @@ impl ConsoleAssets {
             .map(|rest| rest.to_string())
     }
 
+    /// Whether the path names something the console can answer.
+    ///
+    /// A path that walks up leaves the directory of the console, and a
+    /// segment with a separator in it is a name the protocol of the path
+    /// does not allow. Neither is a route of the application: they are
+    /// refused, not answered with the document that opens the console.
+    fn is_answerable(&self, relative: &str) -> bool {
+        relative.split('/').all(|segment| {
+            segment.is_empty()
+                || segment == "."
+                || (segment != ".." && !segment.contains('\\') && !segment.contains('\0'))
+        })
+    }
+
     /// The file of the build that answers a path of the console.
     ///
     /// `None` when there is no such file: the answer is then the document
     /// that opens the console, which is what the routes of the
     /// application need.
     fn file_of(&self, relative: &str) -> Option<PathBuf> {
+        if !self.is_answerable(relative) {
+            return None;
+        }
         let mut candidate = self.root.clone();
         for segment in relative.split('/') {
             if segment.is_empty() || segment == "." {
                 continue;
-            }
-            // A segment that walks up would leave the directory of the
-            // console, and a segment with a separator in it would be a
-            // name the protocol of the path does not allow.
-            if segment == ".." || segment.contains('\\') || segment.contains('\0') {
-                return None;
             }
             candidate.push(segment);
         }
@@ -298,21 +309,36 @@ impl tower::Service<Request> for ConsoleFallback {
 /// Answers a request that belongs to no surface of the service.
 async fn serve(assets: ConsoleAssets, request: Request) -> Response {
     let method = request.method().clone();
-    let path = request.uri().path().to_string();
+    let raw_path = request.uri().path().to_string();
 
     if method != Method::GET && method != Method::HEAD {
         return method_not_allowed();
     }
 
+    // The path is read decoded: what the request names is what the
+    // decision reads, and a name that walks up is a name that leaves the
+    // directory of the console.
+    let Some(path) = the_decoded_path(&raw_path) else {
+        return not_found();
+    };
+
     // The paths of the service are answered by the surface that owns
-    // them, and the console never answers in its place.
+    // them, and the console never answers in their place.
     if is_reserved_path(&path) {
         return not_found();
     }
 
+
     let Some(relative) = assets.relative_path(&path) else {
         return not_found();
     };
+
+    // A path that walks out of the directory of the console is not a
+    // route of the application: it is refused, and the document that
+    // opens the console does not answer in its place.
+    if !assets.is_answerable(&relative) {
+        return not_found();
+    }
 
     match assets.file_of(&relative) {
         Some(file) => match tokio::fs::read(&file).await {
@@ -368,6 +394,46 @@ pub fn is_reserved_path(path: &str) -> bool {
 fn position_of_head_end(document: &str) -> Option<usize> {
     let lowercase = document.to_ascii_lowercase();
     lowercase.find("</head>")
+}
+
+/// The path of a request, decoded.
+///
+/// The path arrives **encoded**: a `%2e%2e` is the name of a segment that
+/// walks up, and a `%2f` is a separator that the segment it hides does not
+/// declare. The path is decoded before anything is looked up, so what the
+/// decision reads is the path the request names and not the text it
+/// carries.
+///
+/// A path that cannot be decoded has no answer: `None` is the refusal.
+fn the_decoded_path(path: &str) -> Option<String> {
+    let bytes = path.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'%' => {
+                let high = the_hex_digit(*bytes.get(index + 1)?)?;
+                let low = the_hex_digit(*bytes.get(index + 2)?)?;
+                out.push((high << 4) | low);
+                index += 3;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// The value of a hexadecimal digit.
+fn the_hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// The content type of a file of the build.
@@ -544,7 +610,9 @@ mod tests {
         assert!(document.find("</head>").is_some());
         // The script is written before the head ends, so the browser reads
         // the configuration before it runs the application.
-        assert!(document.find(RUNTIME_CONFIG_GLOBAL) < document.find("</head>").unwrap());
+        let script = document.find(RUNTIME_CONFIG_GLOBAL).expect("the script is there");
+        let head_end = document.find("</head>").expect("the head ends");
+        assert!(script < head_end);
     }
 
     #[test]

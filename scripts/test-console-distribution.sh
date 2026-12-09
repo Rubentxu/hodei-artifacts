@@ -116,22 +116,65 @@ elif [ -z "${package:-}" ]; then
   not_run "the HTTP smoke: there is no release to run"
 else
   DGRAPH_IMAGE="docker.io/dgraph/dgraph:v25.5.1"
-  alpha_port=19080
-  grpc_port=19081
-  api_port=19100
+  # The ports are taken free, not fixed: a port that something else
+  # already holds is a port this laboratory cannot use, and the run
+  # would fail for a reason that has nothing to do with the console.
+  # A port that is free now can be taken by another process before the
+  # bind, so the pick is tried again with other ports. The ports are also
+  # taken one by one: a port that is released can be handed out again
+  # right away, and two of the three would then be the same one.
+  free_port() {
+    local port attempt
+    for attempt in $(seq 1 50); do
+      port=$(( (RANDOM % 20000) + 30000 ))
+      if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        echo "$port"
+        return 0
+      fi
+    done
+    echo "no free port was found" >&2
+    return 1
+  }
+  alpha_port="$(free_port)"
+  grpc_port="$(free_port)"
+  api_port="$(free_port)"
   lab="$WORK/lab"
-  mkdir -p "$lab"
+  mkdir -p "$lab/zero-data" "$lab/alpha-data"
+  # The names of the containers and of the network cannot carry the path
+  # of the laboratory: podman admits letters, digits and a few marks, and
+  # the path of a temporary directory carries separators.
+  zero_name="hodei-console-zero"
+  alpha_name="hodei-console-alpha"
+  network_name="hodei-console-network"
 
   echo "==> starting the Dgraph of the smoke"
-  podman network create --internal "$lab/network" >/dev/null 2>&1 || true
-  printf 'smoke-secret' >"$lab/hmac-secret"
-  podman run -d --name "$lab/zero" --network "$lab/network" \
-    -v "$lab/zero-data:/dgraph-data" \
+  # The data of the alpha lives in named volumes: the container writes as
+  # its own user, and a directory of the host carries the ownership of the
+  # one that made it, so the write is refused.
+  zero_volume="hodei-console-zero-data"
+  alpha_volume="hodei-console-alpha-data"
+  # A run that was interrupted leaves its containers and its volumes
+  # behind, and the run that follows cannot use the names they hold. The
+  # leftovers of this laboratory are removed first: they carry the name of
+  # the laboratory, and nothing else is touched.
+  podman rm -f "$zero_name" "$alpha_name" >/dev/null 2>&1 || true
+  podman volume rm -f "$zero_volume" "$alpha_volume" >/dev/null 2>&1 || true
+  podman network rm "$network_name" >/dev/null 2>&1 || true
+  podman network create --internal "$network_name" >/dev/null 2>&1 || true
+  podman volume create "$zero_volume" >/dev/null
+  podman volume create "$alpha_volume" >/dev/null
+  # The key of the ACL has to carry 256 bits for HS256: a shorter one is
+  # refused by the alpha before it answers anything. This key belongs to
+  # the laboratory and to nothing else.
+  printf '%s' "$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
+    >"$lab/hmac-secret"
+  podman run -d --name "$zero_name" --hostname dgraph-zero --network "$network_name" \
+    -v "$zero_volume:/dgraph-data" \
     "$DGRAPH_IMAGE" dgraph zero --my=dgraph-zero:5080 --wal=/dgraph-data/zero \
     --telemetry reports=false >/dev/null
-  podman run -d --name "$lab/alpha" --network "$lab/network" \
+  podman run -d --name "$alpha_name" --hostname dgraph-alpha --network "$network_name" \
     -p "127.0.0.1:${alpha_port}:8080" -p "127.0.0.1:${grpc_port}:9080" \
-    -v "$lab/alpha-data:/dgraph-data" -v "$lab/hmac-secret:/dgraph/secrets/hmac-secret:ro,z" \
+    -v "$alpha_volume:/dgraph-data" -v "$lab/hmac-secret:/dgraph/secrets/hmac-secret:ro,z" \
     "$DGRAPH_IMAGE" dgraph alpha --my=dgraph-alpha:7080 --zero=dgraph-zero:5080 \
     --postings=/dgraph-data/p --wal=/dgraph-data/w \
     --acl "secret-file=/dgraph/secrets/hmac-secret; access-ttl=24h; refresh-ttl=72h; jwt-alg=HS256" \
@@ -145,13 +188,44 @@ else
     fi
     sleep 2
   done
+  # /health answers before the ACL of the alpha is initialized: until that
+  # initialization closes, every login is refused with "invalid username or
+  # password" even when the pair is the right one. The readiness of the
+  # smoke is therefore the login that answers, not the health that
+  # answers: waiting for the health alone starts the service against an
+  # alpha that cannot admit it.
+  logged=0
+  if [ "$healthy" = 1 ]; then
+    for _ in $(seq 1 60); do
+      if curl -fsS -X POST "http://127.0.0.1:${alpha_port}/login" \
+        -d '{"userid":"groot","password":"password"}' 2>/dev/null | grep -q accessJWT; then
+        logged=1
+        break
+      fi
+      sleep 2
+    done
+  fi
   if [ "$healthy" != 1 ]; then
+    # The reason the alpha did not answer is in its log, and a report
+    # that does not carry it leaves the next reader guessing.
+    echo "-- the login the alpha answers:"
+    curl -s -X POST "http://127.0.0.1:${alpha_port}/login" \
+      -d '{"userid":"groot","password":"password"}' 2>&1 | head -c 200; echo
+    echo "-- the log of the alpha:"
+    podman logs "$alpha_name" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
     not_run "the HTTP smoke: the Dgraph of the smoke did not become healthy"
+  elif [ "$logged" != 1 ]; then
+    echo "-- the login the alpha answers:"
+    curl -s -X POST "http://127.0.0.1:${alpha_port}/login" \
+      -d '{"userid":"groot","password":"password"}' 2>&1 | head -c 200; echo
+    echo "-- the log of the alpha:"
+    podman logs "$alpha_name" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
+    not_run "the HTTP smoke: the Dgraph of the smoke did not admit the login"
   else
     mkdir -p "$WORK/cas" "$WORK/spool"
     (
       cd "$package"
-      RUN_MODE=release \
+      RUN_MODE=dgraph \
       HODEI_SERVER__HOST=127.0.0.1 \
       HODEI_SERVER__PORT="$api_port" \
       HODEI_GRAPH__ENDPOINT="127.0.0.1:${grpc_port}" \
@@ -229,8 +303,8 @@ else
     wait "$service_pid" 2>/dev/null || true
   fi
 
-  podman rm -f "$lab/zero" "$lab/alpha" >/dev/null 2>&1 || true
-  podman network rm "$lab/network" >/dev/null 2>&1 || true
+  podman rm -f "$zero_name" "$alpha_name" >/dev/null 2>&1 || true
+  podman network rm "$network_name" >/dev/null 2>&1 || true
 fi
 
 echo
