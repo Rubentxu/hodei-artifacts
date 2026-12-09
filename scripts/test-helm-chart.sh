@@ -53,6 +53,20 @@ for args in 'graph.tls.caConfigMap=' 'graph.tls.caCertPath=' 'graph.tls.caCertPa
 done
 custom=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set graph.tls.caCertPath=/etc/hodei/dgraph/root.pem)
 check "graph TLS: custom CA filename matches projected key" "$([ "$(envval "$custom" HODEI_GRAPH__TLS__CA_CERT_PATH)" = /etc/hodei/dgraph/root.pem ] && [ "$(q "$custom" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"dgraph-ca\") | .mountPath")" = /etc/hodei/dgraph ] && [ "$(q "$custom" "$dep | .spec.template.spec.volumes[] | select(.name==\"dgraph-ca\") | .configMap.items[0].path")" = root.pem ] && echo ok || echo no)"
+# The CA of the graph profile is declared twice: the chart that mounts it and
+# the product that opens it. Both declarations are read and compared, so the
+# literal lives only in the profile the product ships and a change on either
+# side is a failure here instead of a divergence nobody notices.
+product_tls() { python3 -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1],"rb"))["graph"]["tls"][sys.argv[2]])' "$root/config/dgraph.toml" "$1"; }
+product_ca_path=$(product_tls ca_cert_path)
+product_server_name=$(product_tls server_name)
+chart_ca_path=$(yq -r '.graph.tls.caCertPath' "$chart/values.yaml")
+chart_server_name=$(yq -r '.graph.tls.serverName' "$chart/values.yaml")
+check "graph TLS: the chart and the product declare the same CA path" "$([ "$product_ca_path" = "$chart_ca_path" ] && echo ok || echo no)"
+check "graph TLS: the chart and the product declare the same server name" "$([ "$product_server_name" = "$chart_server_name" ] && echo ok || echo no)"
+check "graph TLS: the rendered CA path is the path the product reads" "$([ "$(envval "$base" HODEI_GRAPH__TLS__CA_CERT_PATH)" = "$product_ca_path" ] && echo ok || echo no)"
+check "graph TLS: the rendered server name is the name the product verifies" "$([ "$(envval "$base" HODEI_GRAPH__TLS__SERVER_NAME)" = "$product_server_name" ] && echo ok || echo no)"
+check "graph TLS: the mounted file is the file the product opens" "$([ "$(q "$base" "$dep | .spec.template.spec.containers[0].volumeMounts[] | select(.name==\"dgraph-ca\") | .mountPath")" = "$(dirname "$product_ca_path")" ] && [ "$(q "$base" "$dep | .spec.template.spec.volumes[] | select(.name==\"dgraph-ca\") | .configMap.items[0].path")" = "$(basename "$product_ca_path")" ] && echo ok || echo no)"
 for path in /app/bin/ca.crt /app/config/ca.crt /usr/bin/ca.crt /etc/ssl/ca.crt /tmp/ca.crt /etc/hodei/dgraph/nested/ca.crt /etc/hodei/dgraph/..hidden; do
   err=$(helm template t "$chart" "${creds[@]}" --set graph.endpoint=a:1 --set "graph.tls.caCertPath=$path" 2>&1) && rc=0 || rc=$?
   check "graph TLS: unsafe path $path rejected" "$([ "$rc" != 0 ] && grep -q 'graph.tls.caCertPath must be a file directly under /etc/hodei/dgraph' <<<"$err" && echo ok || echo no)"

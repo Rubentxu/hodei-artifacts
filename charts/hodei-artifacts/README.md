@@ -268,6 +268,13 @@ vuelva a leerlo. El overlay `values-graph.yaml` desactiva TLS para su Alpha
 interno en texto claro y no monta CA; úsalo solo en una red confiable. El
 chart no configura TLS en ese Alpha ni configura identidad de cliente mTLS.
 
+El cliente abre la CA declarada al iniciar cada conexión al Alpha, y el
+arranque se detiene con un diagnóstico que nombra el archivo cuando el
+material no sirve: si la ruta no existe, el error dice `the TLS material at
+'<ruta>' could not be read`; si el archivo existe pero no es un PEM con
+certificado, dice que no es PEM válido. Con TLS desactivado la CA no se lee:
+su ausencia no detiene el arranque.
+
 ## Uso
 
 ```bash
