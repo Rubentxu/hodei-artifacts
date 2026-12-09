@@ -28,7 +28,7 @@ use std::time::Duration;
 
 use hodei_artifacts_api::oci::session_journal::{MemoryJournal, SessionJournal};
 use hodei_artifacts_api::oci::uploads::{Advance, UploadRegistry};
-use hodei_artifacts_api::quota::{QuotaLedger, QuotaLimits};
+use hodei_artifacts_api::quota::{QuotaGate, QuotaLimits};
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobStore, CommitExpectation, FileBlobStore};
 
@@ -40,10 +40,17 @@ fn a_piece(seed: u8) -> Vec<u8> {
 }
 
 /// A reservation without limits: these tests test sessions, not quotas.
-fn an_unlimited_ticket(account: &str) -> hodei_artifacts_api::quota::QuotaTicket {
-    QuotaLedger::new(QuotaLimits::default())
+/// The gate of a deployment without limits: this suite tests the
+/// sessions, not the quotas.
+fn the_gate() -> QuotaGate {
+    QuotaGate::shaping(QuotaLimits::default())
+}
+
+async fn an_unlimited_ticket(account: &str) -> hodei_artifacts_api::quota::QuotaTicket {
+    the_gate()
         .begin(account, None)
-        .expect("an unlimited ledger admits everything")
+        .await
+        .expect("an unlimited gate admits everything")
 }
 
 /// The declared digest of a content.
@@ -63,7 +70,7 @@ async fn write_a_piece(
     piece: &[u8],
 ) -> u64 {
     let session = registry
-        .find_or_resume(account, repository, id, store)
+        .find_or_resume(account, repository, id, store, &the_gate())
         .await
         .expect("the session exists")
         .expect("the session is of this scope");
@@ -109,7 +116,7 @@ async fn two_replicas_publish_one_blob_through_the_authority() {
             "acme",
             "releases",
             store.begin().await.expect("a writer"),
-            an_unlimited_ticket("acme"),
+            an_unlimited_ticket("acme").await,
         )
         .await
         .expect("the session opens");
@@ -129,7 +136,7 @@ async fn two_replicas_publish_one_blob_through_the_authority() {
     // does not cover the first bytes; the one that publishes is the store,
     // and the promise does not change.
     let shared = replica_b
-        .find_or_resume("acme", "releases", &id, &store)
+        .find_or_resume("acme", "releases", &id, &store, &the_gate())
         .await
         .expect("the session exists")
         .expect("the session is of this scope");
@@ -172,7 +179,7 @@ async fn two_replicas_publish_one_blob_through_the_authority() {
     assert!(record.closed);
     assert!(
         replica_b
-            .find_or_resume("acme", "releases", &id, &store)
+            .find_or_resume("acme", "releases", &id, &store, &the_gate())
             .await
             .expect("the journal answers")
             .is_none()
@@ -199,7 +206,7 @@ async fn a_stale_replay_never_duplicates_bytes() {
             "acme",
             "releases",
             store.begin().await.expect("a writer"),
-            an_unlimited_ticket("acme"),
+            an_unlimited_ticket("acme").await,
         )
         .await
         .expect("the session opens");
@@ -236,7 +243,7 @@ async fn a_stale_replay_never_duplicates_bytes() {
     // Replica B resumes with the authority as truth: what is left over
     // is cut and the cursor B sees is the authority's.
     let shared = replica_b
-        .find_or_resume("acme", "releases", &id, &store)
+        .find_or_resume("acme", "releases", &id, &store, &the_gate())
         .await
         .expect("the session exists")
         .expect("the session is of this scope");
@@ -285,7 +292,7 @@ async fn a_stale_replay_never_duplicates_bytes() {
             "acme",
             "releases",
             store.begin().await.expect("a writer"),
-            an_unlimited_ticket("acme"),
+            an_unlimited_ticket("acme").await,
         )
         .await
         .expect("the session opens");
@@ -293,7 +300,7 @@ async fn a_stale_replay_never_duplicates_bytes() {
     drop(session);
     write_a_piece(&replica_b, &store, "acme", "releases", &other_id, 0, &first).await;
     let shared = replica_b
-        .find_or_resume("acme", "releases", &other_id, &store)
+        .find_or_resume("acme", "releases", &other_id, &store, &the_gate())
         .await
         .expect("the session exists")
         .expect("the session is of this scope");
@@ -336,7 +343,7 @@ async fn an_alien_session_is_invisible() {
             "acme",
             "releases",
             store.begin().await.expect("a writer"),
-            an_unlimited_ticket("acme"),
+            an_unlimited_ticket("acme").await,
         )
         .await
         .expect("the session opens");
@@ -347,14 +354,14 @@ async fn an_alien_session_is_invisible() {
     // is not readable from its scope either.
     assert!(
         replica_b
-            .find_or_resume("other", "releases", &id, &store)
+            .find_or_resume("other", "releases", &id, &store, &the_gate())
             .await
             .expect("the journal answers")
             .is_none()
     );
     assert!(
         replica_b
-            .find_or_resume("acme", "other-repo", &id, &store)
+            .find_or_resume("acme", "other-repo", &id, &store, &the_gate())
             .await
             .expect("the journal answers")
             .is_none()
@@ -369,7 +376,7 @@ async fn an_alien_session_is_invisible() {
     // The owner does see it.
     assert!(
         replica_b
-            .find_or_resume("acme", "releases", &id, &store)
+            .find_or_resume("acme", "releases", &id, &store, &the_gate())
             .await
             .expect("the journal answers")
             .is_some()
@@ -395,7 +402,7 @@ async fn the_ttl_sweep_aborts_the_orphan_without_publishing() {
             "acme",
             "releases",
             store.begin().await.expect("a writer"),
-            an_unlimited_ticket("acme"),
+            an_unlimited_ticket("acme").await,
         )
         .await
         .expect("the session opens");

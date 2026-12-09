@@ -2603,8 +2603,8 @@ mod tests {
 
         // 1. Seed a preexisting orphan tarball directly into CAS + catalog (without a packument).
         {
-            let mut ticket = state.quota.begin("acme", None).unwrap();
-            ticket.admit(tarball_a.len() as u64).unwrap();
+            let mut ticket = state.quota.begin("acme", None).await.unwrap();
+            ticket.admit(tarball_a.len() as u64).await.unwrap();
             let mut session = harness.store.begin().await.unwrap();
             session.append(&tarball_a).await.unwrap();
             session
@@ -2614,7 +2614,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            ticket.settle(tarball_a.len() as u64);
+            ticket.settle(tarball_a.len() as u64).await.unwrap();
             catalog
                 .publish(
                     "acme",

@@ -189,7 +189,8 @@ async fn start_upload(
     let ticket = state
         .quota
         .begin(context.account().as_str(), None)
-        .map_err(the_quota_refusal)?;
+        .await
+        .map_err(the_quota_admission)?;
     let store = the_content_store(&state)?;
     let writer = store
         .begin()
@@ -340,7 +341,8 @@ async fn the_monolithic(
     let mut ticket = state
         .quota
         .begin(context.account().as_str(), the_declared_size(headers))
-        .map_err(the_quota_refusal)?;
+        .await
+        .map_err(the_quota_admission)?;
     let mut writer = store
         .begin()
         .await
@@ -376,7 +378,10 @@ async fn the_monolithic(
         })
         .await
         .map_err(|error| the_blob_error(&error))?;
-    ticket.settle(if already_had { 0 } else { length });
+    ticket
+        .settle(if already_had { 0 } else { length })
+        .await
+        .map_err(the_quota_admission)?;
 
     publish_blob(state, context, name, &digest, length, headers).await?;
 
@@ -432,7 +437,13 @@ async fn append_chunk(
     let store = the_content_store(&state)?;
     let shared = state
         .uploads
-        .find_or_resume(context.account().as_str(), &name, &id, store.as_ref())
+        .find_or_resume(
+            context.account().as_str(),
+            &name,
+            &id,
+            store.as_ref(),
+            &state.quota,
+        )
         .await?
         .ok_or_else(|| OciFailure::blob_upload_unknown("the upload session does not exist"))?;
     let mut session = shared.lock().await;
@@ -658,7 +669,13 @@ async fn cancel_upload(
     let store = the_content_store(&state)?;
     let shared = state
         .uploads
-        .find_or_resume(context.account().as_str(), &name, &id, store.as_ref())
+        .find_or_resume(
+            context.account().as_str(),
+            &name,
+            &id,
+            store.as_ref(),
+            &state.quota,
+        )
         .await?
         .ok_or_else(|| OciFailure::blob_upload_unknown("the upload session does not exist"))?;
     {
@@ -734,7 +751,13 @@ async fn close_upload(
     let store = the_content_store(&state)?;
     let shared = state
         .uploads
-        .find_or_resume(context.account().as_str(), &name, &id, store.as_ref())
+        .find_or_resume(
+            context.account().as_str(),
+            &name,
+            &id,
+            store.as_ref(),
+            &state.quota,
+        )
         .await?
         .ok_or_else(|| OciFailure::blob_upload_unknown("the upload session does not exist"))?;
     let mut session = shared.lock().await;
@@ -883,7 +906,10 @@ async fn close_upload(
             return Err(the_blob_error(&error));
         }
     };
-    session.settle(if already_had { 0 } else { length });
+    session
+        .settle(if already_had { 0 } else { length })
+        .await
+        .map_err(the_quota_admission)?;
     drop(session);
     // The authority is closed with the blob already published: what the
     // journal declared is exactly what the store verified. If
@@ -948,12 +974,13 @@ async fn put_manifest(
     let mut ticket = state
         .quota
         .begin(context.account().as_str(), the_declared_size(&headers))
-        .map_err(the_quota_refusal)?;
+        .await
+        .map_err(the_quota_admission)?;
 
     // The manifest bytes, as they are.
     let body = read_the_body(request.into_body(), state.max_body_size as u64).await?;
-    if let Err(refusal) = ticket.admit(body.len() as u64) {
-        return Err(the_quota_refusal(refusal));
+    if let Err(admission) = ticket.admit(body.len() as u64).await {
+        return Err(the_quota_admission(admission));
     }
 
     // The media type is declared by the header, and it has to be from the
@@ -1053,7 +1080,10 @@ async fn put_manifest(
         .put(&body)
         .await
         .map_err(|error| the_blob_error(&error))?;
-    ticket.settle(if already_had { 0 } else { body.len() as u64 });
+    ticket
+        .settle(if already_had { 0 } else { body.len() as u64 })
+        .await
+        .map_err(the_quota_admission)?;
 
     // The tag: the reference is a tag, or the client asks for
     // tags with `?tag=`. Both can happen at once.
@@ -1469,9 +1499,9 @@ async fn write_the_body(
                 "the content is larger than the {limit} bytes this service accepts"
             )));
         }
-        if let Err(refusal) = ticket.admit(base + length) {
+        if let Err(admission) = ticket.admit(base + length).await {
             let _ = writer.abort().await;
-            return Err(the_quota_refusal(refusal));
+            return Err(the_quota_admission(admission));
         }
         writer
             .append(&chunk)
@@ -1496,6 +1526,19 @@ fn the_declared_size(headers: &HeaderMap) -> Option<u64> {
 }
 
 /// The quota's refusal, stated in the distribution dialect.
+/// The verdict of the quota, in the language of the OCI failures: the
+/// refusal of the quota is a `413`/`429`, and an authority that cannot
+/// answer is a `503` -- the deployment does not know whether the bytes
+/// fit, and it says so.
+fn the_quota_admission(admission: crate::quota::QuotaAdmission) -> OciFailure {
+    match admission {
+        crate::quota::QuotaAdmission::Refused(refusal) => the_quota_refusal(refusal),
+        crate::quota::QuotaAdmission::Unavailable(_) => {
+            OciFailure::unavailable("the quota authority could not answer")
+        }
+    }
+}
+
 fn the_quota_refusal(refusal: crate::quota::QuotaRefusal) -> OciFailure {
     match refusal {
         crate::quota::QuotaRefusal::StorageOver { .. } => OciFailure::storage_over_quota(

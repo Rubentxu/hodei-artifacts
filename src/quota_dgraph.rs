@@ -31,6 +31,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use hodei_graph_client::port::{GraphMutationBlock, GraphMutationPort, GraphUpsertTransaction};
 use hodei_graph_client::schema::dql_string;
@@ -39,7 +40,9 @@ use hodei_graph_client::{
 };
 use serde_json::Value;
 
-use crate::quota::{QuotaLimits, QuotaRefusal};
+use crate::quota::{
+    QuotaAuthorityFailure, QuotaLimits, QuotaRefusal, QuotaUsage, StoredBytesAuthority,
+};
 
 /// How many attempts a quota operation may lose before giving up. Every
 /// attempt re-reads and re-decides, so a burst of contenders resolves one
@@ -1288,4 +1291,190 @@ async fn apply_quota_schema(client: &GraphClient) -> Result<(), QuotaGraphError>
     Err(QuotaGraphError::Unavailable(format!(
         "the quota DDL slice did not settle after {MAX_ATTEMPTS} attempts: {last}"
     )))
+}
+
+/// The durable authority of the accounts' stored bytes, over the graph.
+///
+/// This is the production implementation of
+/// [`crate::quota::StoredBytesAuthority`]: every account's ledger is ONE
+/// scope arbitrated by the guard, so two replicas that admit at the
+/// same time are decided by the server and not by two locks. The
+/// counters live in the graph, so they survive a restart of the process
+/// and every replica of the deployment reads the same ones.
+#[derive(Debug, Clone)]
+pub struct DgraphQuotaAuthority {
+    /// The persistent ledger.
+    store: Arc<DgraphQuotaStore>,
+    /// The tenant the accounts are keyed under.
+    tenant: Tenant,
+    /// The limits the deployment declared: the authority decides them.
+    limits: QuotaLimits,
+    /// How long a reservation holds its room before the reconciler takes
+    /// it back: the worker that stops talking (a crash, a pod that dies)
+    /// must not hold the account's room forever.
+    lease_secs: i64,
+}
+
+impl DgraphQuotaAuthority {
+    /// How long a reservation holds its room before the reconciler takes
+    /// it back.
+    const DEFAULT_LEASE_SECS: i64 = 300;
+
+    /// Opens the authority over a store that is already open.
+    pub fn new(store: Arc<DgraphQuotaStore>, tenant: Tenant, limits: QuotaLimits) -> Self {
+        Self {
+            store,
+            tenant,
+            limits,
+            lease_secs: Self::DEFAULT_LEASE_SECS,
+        }
+    }
+
+    /// The lease a reservation holds until it dies.
+    fn lease_until(&self) -> DateTime<Utc> {
+        Utc::now() + chrono::Duration::seconds(self.lease_secs)
+    }
+
+    /// The authority with a lease of its own.
+    ///
+    /// The lease is how long a reservation holds its room before the
+    /// reconciler takes it back. It is the backstop of a worker that
+    /// died without releasing: the room comes back when the lease dies,
+    /// and not before.
+    pub fn with_lease_secs(mut self, lease_secs: i64) -> Self {
+        self.lease_secs = lease_secs;
+        self
+    }
+
+    /// The reconciler: releases what the workers that died left behind.
+    ///
+    /// The room of a dead worker comes back here, and not before: until
+    /// the lease dies the reservation is still somebody's, because a
+    /// worker that is slow is not a worker that is dead.
+    pub async fn reconcile(&self) -> Result<usize, QuotaAuthorityFailure> {
+        let released = self
+            .store
+            .release_expired(Utc::now())
+            .await
+            .map_err(unavailable_failure)?;
+        Ok(released.len())
+    }
+}
+
+/// The graph's failure in the language of the authority.
+fn unavailable_failure(error: QuotaGraphError) -> QuotaAuthorityFailure {
+    QuotaAuthorityFailure::Unavailable(error.to_string())
+}
+
+/// The failure of one operation in the language of the authority.
+fn authority_failure(failure: QuotaFailure) -> QuotaAuthorityFailure {
+    match failure {
+        QuotaFailure::Refusal(refusal) => QuotaAuthorityFailure::Refused(refusal),
+        QuotaFailure::Graph(error) => unavailable_failure(error),
+    }
+}
+
+#[async_trait]
+impl StoredBytesAuthority for DgraphQuotaAuthority {
+    async fn reserve(
+        &self,
+        account: &str,
+        ticket: &str,
+        declared: Option<u64>,
+    ) -> Result<u64, QuotaAuthorityFailure> {
+        // The basis of the decision is the state the authority holds: the
+        // store arbitrates the write against THAT revision, so a replica
+        // that read the same state as another one is decided by the
+        // server and not by the order the two arrived in.
+        let observed = self
+            .store
+            .observe(&self.tenant, account)
+            .await
+            .map_err(unavailable_failure)?;
+        let reserved = self
+            .store
+            .reserve(
+                &self.tenant,
+                account,
+                ticket,
+                &observed,
+                declared,
+                &self.limits,
+                ticket,
+                self.lease_until(),
+            )
+            .await
+            .map_err(authority_failure)?;
+        Ok(reserved.reserved)
+    }
+
+    async fn pin(
+        &self,
+        account: &str,
+        ticket: &str,
+        total_so_far: u64,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        self.store
+            .pin(
+                &self.tenant,
+                account,
+                ticket,
+                total_so_far,
+                &self.limits,
+                self.lease_until(),
+                Utc::now(),
+            )
+            .await
+            .map_err(authority_failure)?;
+        Ok(())
+    }
+
+    async fn consume(
+        &self,
+        account: &str,
+        ticket: &str,
+        stored_new_bytes: u64,
+    ) -> Result<(), QuotaAuthorityFailure> {
+        // The receipt answers to the ticket: the re-delivery of the same
+        // consumption finds it and replays the committed answer, so the
+        // bytes are counted once however many times the commit is driven.
+        self.store
+            .consume(
+                &self.tenant,
+                account,
+                ticket,
+                stored_new_bytes,
+                ticket,
+                Utc::now(),
+            )
+            .await
+            .map_err(unavailable_failure)?;
+        Ok(())
+    }
+
+    async fn release(&self, account: &str, ticket: &str) -> Result<(), QuotaAuthorityFailure> {
+        self.store
+            .release(&self.tenant, account, ticket)
+            .await
+            .map_err(unavailable_failure)?;
+        Ok(())
+    }
+
+    fn the_name(&self) -> &'static str {
+        "dgraph"
+    }
+
+    async fn observe(&self, account: &str) -> Result<QuotaUsage, QuotaAuthorityFailure> {
+        let observed = self
+            .store
+            .observe(&self.tenant, account)
+            .await
+            .map_err(unavailable_failure)?;
+        Ok(QuotaUsage {
+            stored_bytes: observed.stored,
+            in_flight_bytes: observed.in_flight,
+            active_uploads: observed.active as usize,
+            limits: self.limits.clone(),
+        })
+    }
 }

@@ -348,11 +348,73 @@ AccountUsage:
         Las subidas con puesto reservado, incluidas las sesiones OCI
         abiertas que viven entre peticiones.
     limits: { $ref: './console.yaml#/QuotaLimits' }
+    accounting:
+      type: object
+      description: >
+        De qué tipo es cada número: el almacenamiento durable, los bytes
+        en vuelo y los contadores de sesión no son la misma cosa, y la
+        respuesta lo dice en vez de dejar que se adivine.
+      required: [durable_storage, in_flight, session_counters]
+      properties:
+        durable_storage:
+          type: object
+          description: >
+            Los bytes almacenados de la cuenta y quién los lleva. Con
+            `durable: true` los lleva una autoridad que sobrevive a un
+            reinicio y que todas las réplicas del despliegue leen igual.
+          required: [authority, durable, stored_bytes, limit]
+          properties:
+            authority:
+              type: string
+              description: >
+                La autoridad que lleva los bytes (`dgraph`), o
+                `in-process` cuando el despliegue no tiene ninguna.
+            durable:
+              type: boolean
+              description: >
+                Si los bytes sobreviven a un reinicio y los lee igual
+                cada réplica del despliegue.
+            stored_bytes:
+              type: integer
+              format: int64
+            limit:
+              type: integer
+              format: int64
+              nullable: true
+        in_flight:
+          type: object
+          description: Los bytes reservados por las subidas en curso.
+          required: [authority, durable, bytes]
+          properties:
+            authority:
+              type: string
+            durable:
+              type: boolean
+            bytes:
+              type: integer
+              format: int64
+        session_counters:
+          type: object
+          description: >
+            Los contadores de sesión de este proceso: conformación de
+            tráfico, no contabilidad.
+          required: [authority, durable, active_uploads, note]
+          properties:
+            authority:
+              type: string
+            durable:
+              type: boolean
+            active_uploads:
+              type: integer
+            note:
+              type: string
     note:
       type: string
       description: >
-        Lo que el libro es: memoria, para dar forma al tráfico, y no
-        contabilidad. Un contrato honesto también dice eso.
+        Lo que el libro es: la autoridad durable de los bytes
+        almacenados cuando el despliegue tiene una, y los contadores de
+        sesión del proceso cuando no. Un contrato honesto también dice
+        eso.
 
 CatalogDigest:
   type: object

@@ -1619,14 +1619,17 @@ pub(crate) async fn write_content(
 /// (HSP-414 AC4): a store, a quota ledger, and the body -- no AppState.
 pub(crate) async fn write_the_stream(
     store: &dyn BlobStore,
-    quota: &crate::quota::QuotaLedger,
+    quota: &crate::quota::QuotaGate,
     account: &str,
     body: Body,
     declared: Option<ContentDigest>,
     refuse_replacement: Option<&ContentDigest>,
     max_body_size: usize,
 ) -> Result<WrittenContent, ResolutionError> {
-    let mut ticket = quota.begin(account, None).map_err(ResolutionError::Quota)?;
+    let mut ticket = quota
+        .begin(account, None)
+        .await
+        .map_err(the_quota_admission)?;
     // The write strategy's strongest precondition travels here (HSP-412):
     // a DECLARED digest is known before any byte moves, so the store may
     // open its upload straight on the CAS key -- the direct multipart
@@ -1661,9 +1664,9 @@ pub(crate) async fn write_the_stream(
             let _ = session.abort().await;
             return Err(ResolutionError::PayloadTooLarge);
         }
-        if let Err(refusal) = ticket.admit(length) {
+        if let Err(admission) = ticket.admit(length).await {
             let _ = session.abort().await;
-            return Err(ResolutionError::Quota(refusal));
+            return Err(the_quota_admission(admission));
         }
         session
             .append(&chunk)
@@ -1703,7 +1706,10 @@ pub(crate) async fn write_the_stream(
         })
         .await
         .map_err(|error| the_blob_error(&error))?;
-    ticket.settle(if already_had { 0 } else { length });
+    ticket
+        .settle(if already_had { 0 } else { length })
+        .await
+        .map_err(the_quota_admission)?;
     Ok(WrittenContent { digest, length })
 }
 
@@ -1717,6 +1723,19 @@ pub(crate) async fn write_the_content(
 ) -> Result<(ContentDigest, u64), ResolutionError> {
     let written = write_content(state, account, body, declared, refuse_replacement).await?;
     Ok((written.digest, written.length))
+}
+
+/// Maps the verdict of the quota into a [`ResolutionError`].
+///
+/// The refusal of the quota is the quota's own verdict (`413` or `429`).
+/// An authority that cannot answer is something else: the deployment
+/// does not know whether the account may store the bytes, and it says
+/// so (`503`) instead of guessing.
+pub(crate) fn the_quota_admission(admission: crate::quota::QuotaAdmission) -> ResolutionError {
+    match admission {
+        crate::quota::QuotaAdmission::Refused(refusal) => ResolutionError::Quota(refusal),
+        crate::quota::QuotaAdmission::Unavailable(_) => ResolutionError::Unavailable,
+    }
 }
 
 /// Maps a blob store error into a [`ResolutionError`].
@@ -2785,7 +2804,7 @@ mod hsp414_write_hash {
     use hodei_hub::blob::{BlobStore, FileBlobStore};
 
     use super::{ContentDigest, ResolutionError, write_the_stream};
-    use crate::quota::{QuotaLedger, QuotaLimits};
+    use crate::quota::{QuotaGate, QuotaLimits};
 
     async fn the_witness_store() -> (tempfile::TempDir, FileBlobStore) {
         let directory = tempfile::TempDir::new().expect("the temporal directory");
@@ -2806,7 +2825,7 @@ mod hsp414_write_hash {
         let before = ledger.the_started();
 
         let bytes = b"the ordinary upload the witness counts".to_vec();
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let written = write_the_stream(
             &store,
             &quota,
@@ -2846,7 +2865,7 @@ mod hsp414_write_hash {
         let bytes = b"content whose declaration will lie about it".to_vec();
         let truth = ContentDigest::of_bytes(&bytes);
         let lie = ContentDigest::of_bytes(b"another content entirely");
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let verdict = write_the_stream(
             &store,
             &quota,
@@ -2887,7 +2906,7 @@ mod hsp414_write_hash {
 
         let bytes = b"content whose declaration is the truth".to_vec();
         let declared = ContentDigest::of_bytes(&bytes);
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let written = write_the_stream(
             &store,
             &quota,
@@ -2922,7 +2941,7 @@ mod hsp414_write_hash {
             .expect("the current content is published");
 
         let other = b"what the write tries to sneak in".to_vec();
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let verdict = write_the_stream(
             &store,
             &quota,

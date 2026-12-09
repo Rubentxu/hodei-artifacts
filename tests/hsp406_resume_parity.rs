@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use hodei_artifacts_api::oci::session_journal::{MemoryJournal, SessionJournal};
 use hodei_artifacts_api::oci::uploads::{Advance, UploadRegistry};
-use hodei_artifacts_api::quota::{QuotaLedger, QuotaLimits};
+use hodei_artifacts_api::quota::{QuotaGate, QuotaLimits};
 use hodei_evidence::ContentDigest;
 use hodei_hub::blob::{BlobStore, CommitExpectation, FileBlobStore};
 use hodei_hub::reclaim::{BlobReclaim, Reclaimed};
@@ -36,10 +36,17 @@ fn the_content(seed: u8) -> Vec<u8> {
         .collect()
 }
 
-fn an_unlimited_ticket(account: &str) -> hodei_artifacts_api::quota::QuotaTicket {
-    QuotaLedger::new(QuotaLimits::default())
+/// The gate of a deployment without limits: this suite tests the
+/// sessions, not the quotas.
+fn the_gate() -> QuotaGate {
+    QuotaGate::shaping(QuotaLimits::default())
+}
+
+async fn an_unlimited_ticket(account: &str) -> hodei_artifacts_api::quota::QuotaTicket {
+    the_gate()
         .begin(account, None)
-        .expect("an unlimited ledger admits everything")
+        .await
+        .expect("an unlimited gate admits everything")
 }
 
 fn the_digest_of(content: &[u8]) -> ContentDigest {
@@ -72,7 +79,12 @@ async fn a_lost_ack_is_reconciled_by_the_journal_without_double_publication() {
     let id = {
         let writer = store.begin().await.expect("a writer");
         let session = replica_a
-            .open("acme", "releases", writer, an_unlimited_ticket("acme"))
+            .open(
+                "acme",
+                "releases",
+                writer,
+                an_unlimited_ticket("acme").await,
+            )
             .await
             .expect("the session opens");
         let id = session.lock().await.the_id().to_string();
@@ -85,7 +97,7 @@ async fn a_lost_ack_is_reconciled_by_the_journal_without_double_publication() {
         // the registry never does here is the journal's close: that is
         // the lost ACK.
         let shared = replica_a
-            .find_or_resume("acme", "releases", &id, store.as_ref())
+            .find_or_resume("acme", "releases", &id, store.as_ref(), &the_gate())
             .await
             .expect("the journal answers")
             .expect("the session is of this scope");
@@ -123,7 +135,7 @@ async fn a_lost_ack_is_reconciled_by_the_journal_without_double_publication() {
     // names a staging the first close consumed, and the resume is
     // refused with a NAMED unavailable.
     let error = match replica_b
-        .find_or_resume("acme", "releases", &id, store.as_ref())
+        .find_or_resume("acme", "releases", &id, store.as_ref(), &the_gate())
         .await
     {
         Ok(_) => panic!("the consumed staging cannot be resumed"),
@@ -186,7 +198,7 @@ async fn a_cancellation_cleans_only_its_own_resources() {
             "acme",
             "releases",
             store.begin().await.expect("a writer"),
-            an_unlimited_ticket("acme"),
+            an_unlimited_ticket("acme").await,
         )
         .await
         .expect("the session opens");
@@ -196,7 +208,7 @@ async fn a_cancellation_cleans_only_its_own_resources() {
             "acme",
             "releases",
             store.begin().await.expect("a writer"),
-            an_unlimited_ticket("acme"),
+            an_unlimited_ticket("acme").await,
         )
         .await
         .expect("the session opens");
@@ -238,7 +250,13 @@ async fn a_cancellation_cleans_only_its_own_resources() {
     // revive if needed, abort the store's staging, close the authority.
     {
         let shared = registry
-            .find_or_resume("acme", "releases", &cancelled_id, store.as_ref())
+            .find_or_resume(
+                "acme",
+                "releases",
+                &cancelled_id,
+                store.as_ref(),
+                &the_gate(),
+            )
             .await
             .expect("the journal answers")
             .expect("the session is of this scope");
@@ -275,7 +293,13 @@ async fn a_cancellation_cleans_only_its_own_resources() {
     // cancellation leaked into its session.
     {
         let shared = registry
-            .find_or_resume("acme", "releases", &survivor_id, store.as_ref())
+            .find_or_resume(
+                "acme",
+                "releases",
+                &survivor_id,
+                store.as_ref(),
+                &the_gate(),
+            )
             .await
             .expect("the journal answers")
             .expect("the session is of this scope");
@@ -335,7 +359,7 @@ async fn write_and_advance(
     piece: &[u8],
 ) -> u64 {
     let session = registry
-        .find_or_resume(account, repository, id, store)
+        .find_or_resume(account, repository, id, store, &the_gate())
         .await
         .expect("the journal answers")
         .expect("the session is of this scope");

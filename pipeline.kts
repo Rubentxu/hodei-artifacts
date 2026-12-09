@@ -500,6 +500,9 @@ pipeline {
                         // scale are not the guard's exhaustion.
                         "--test hsp334_guard_contention_it",
                         "--test hsp198_quota_dgraph_it",
+                        // La cuota durable de una cuenta: una autoridad para los bytes
+                        // almacenados, compartida por las replicas y viva tras el reinicio.
+                        "--test hsp439_quota_durable_it",
                         "--test hsp199_dgraph_frontier_it",
                         "--test hsp200_dgraph_bounded_it",
                         "--test hsp201_sessions_dgraph_it",

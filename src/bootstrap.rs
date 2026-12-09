@@ -367,13 +367,14 @@ async fn bootstrap_graph_profile(
                 .with_graph(graph.client.clone())
                 .with_content(content_check),
         ))));
-    let app_state = app_state.with_quota(config.quota.the_limits());
+    let app_state = wire_quota(app_state, config, &graph).await?;
     if config.quota.max_stored_bytes_per_account.is_some()
         || config.quota.max_concurrent_uploads_per_account.is_some()
     {
         info!(
             max_stored_bytes_per_account = ?config.quota.max_stored_bytes_per_account,
             max_concurrent_uploads_per_account = ?config.quota.max_concurrent_uploads_per_account,
+            durable_authority = app_state.quota.has_durable_authority(),
             "the account quotas are in force"
         );
     }
@@ -411,6 +412,110 @@ async fn bootstrap_graph_profile(
         schema_version
     );
     Ok(app_state)
+}
+
+/// Wires the quota of the deployment: the concurrency gate and the
+/// authority of the stored bytes.
+///
+/// The two guarantees are wired apart. The CONCURRENCY gate is rate
+/// shaping and lives in memory: it is best-effort, it forgets a restart,
+/// and it says so. The STORED bytes are a promise about what the account
+/// will have tomorrow, and the graph is the authority that keeps it:
+/// the counters live in the same authority that holds the metadata of
+/// the deployment, so they survive a restart of the process and every
+/// replica of the deployment reads the same ones.
+///
+/// A deployment that promises a stored-bytes quota and has no authority
+/// to keep that promise **does not serve**: the promise is checked
+/// against the authority the deployment really has, before the first
+/// request. Announcing a quota that cannot be kept is the false promise
+/// this wiring exists to refuse.
+async fn wire_quota(
+    app_state: AppState,
+    config: &AppConfig,
+    graph: &crate::profile::GraphAuthority,
+) -> Result<AppState, BootstrapError> {
+    let limits = config.quota.the_limits();
+    let authority = open_quota_authority(config, graph).await?;
+    let app_state = match authority {
+        Some(authority) => {
+            spawn_the_quota_reconciler(Arc::clone(&authority));
+            app_state.with_quota_authority(
+                limits,
+                authority as Arc<dyn crate::quota::StoredBytesAuthority>,
+            )
+        }
+        None => app_state.with_quota(limits),
+    };
+    // The promise, checked against the authority the deployment really
+    // has: a deployment whose wiring does not reach the authority does
+    // not serve a quota it cannot keep.
+    crate::quota::the_stored_bytes_promise(
+        config.quota.max_stored_bytes_per_account,
+        app_state.quota.has_durable_authority(),
+    )
+    .map_err(|refusal| BootstrapError::Initialization(format!("quota: {}", refusal.reason)))?;
+    Ok(app_state)
+}
+
+/// The reconciler of the durable reservations.
+///
+/// Every minute it releases what the workers that died left behind: a
+/// reservation whose lease died belongs to nobody, and the room of the
+/// account has to come back. What already landed is not touched: those
+/// bytes are stored, and un-counting them would be a lie.
+fn spawn_the_quota_reconciler(authority: Arc<crate::quota_dgraph::DgraphQuotaAuthority>) {
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(60));
+        loop {
+            ticker.tick().await;
+            match authority.reconcile().await {
+                Ok(released) if released > 0 => {
+                    info!(
+                        released,
+                        "the quota reconciler released what the workers that died left behind"
+                    );
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    warn!(
+                        %error,
+                        "the quota reconciler could not release the reservations of the dead workers"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Opens the durable authority of the accounts' stored bytes.
+///
+/// The authority is the graph, and it is opened only when the deployment
+/// promises a stored-bytes quota: a deployment that promises nothing
+/// needs no authority, and one that promises it cannot serve without
+/// one. An authority that cannot open stops the boot, for the same
+/// reason: a quota that cannot be kept must not be announced.
+async fn open_quota_authority(
+    config: &AppConfig,
+    graph: &crate::profile::GraphAuthority,
+) -> Result<Option<Arc<crate::quota_dgraph::DgraphQuotaAuthority>>, BootstrapError> {
+    if config.quota.max_stored_bytes_per_account.is_none() {
+        return Ok(None);
+    }
+    let store = crate::quota_dgraph::DgraphQuotaStore::open(graph.client.clone())
+        .await
+        .map_err(|error| {
+            BootstrapError::Initialization(format!(
+                "the quota authority cannot open on the graph: {error}"
+            ))
+        })?;
+    Ok(Some(Arc::new(
+        crate::quota_dgraph::DgraphQuotaAuthority::new(
+            Arc::new(store),
+            graph.tenant.clone(),
+            config.quota.the_limits(),
+        ),
+    )))
 }
 
 /// Mounts the trusted publishers (HSP-152) over the graph authority when the

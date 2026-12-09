@@ -123,13 +123,22 @@ offline = false
 trusted_proxies = []
 
 [quota]
-# Per-account rate-shaping on the upload surfaces. The ledger is in
-# memory: a restart forgets it, and it is a gate, not a billing book.
+# The quota of every account, in TWO guarantees.
+#
+# The STORED bytes are a promise about what the account will have
+# tomorrow: they need an authority that outlives the process and that
+# every replica of the deployment shares (the graph). A deployment that
+# declares this limit and has no such authority does not start: a quota
+# that cannot be kept is not announced.
+#
+# The CONCURRENCY and the bytes in flight are rate shaping: they live
+# in memory, they are best-effort, and a restart forgets them.
+#
 # Unset means unlimited, and an unlimited deployment behaves exactly
 # as it did before quotas existed.
-# The most bytes one account may have stored. Content the store already
-# holds counts once. A refusal is a 413 without Retry-After: sending
-# again later changes nothing.
+# The most bytes one account may have stored, arbitrated by the durable
+# authority. Content the store already holds counts once. A refusal is a
+# 413 without Retry-After: sending again later changes nothing.
 # max_stored_bytes_per_account = 10737418240
 # The most uploads one account may have in flight at once, OCI sessions
 # included. A refusal is a 429 carrying Retry-After.
