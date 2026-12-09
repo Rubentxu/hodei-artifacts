@@ -46,7 +46,7 @@ use hodei_hub::blob::{BlobError, BlobStore, CommitExpectation};
 
 use crate::app_state::AppState;
 use crate::authorization::AuthorizeResourceUseCase;
-use crate::quota::{QuotaLedger, QuotaRefusal};
+use crate::quota::{QuotaAdmission, QuotaGate, QuotaRefusal};
 use crate::resolution::{PolicyDecision, ResolutionError, authorize_repository};
 
 /// Default retry ceiling for optimistic snapshot transitions under contention.
@@ -199,7 +199,7 @@ pub struct PublicationPorts<'a> {
     pub reader: &'a dyn CatalogReader,
     pub writer: &'a dyn CatalogWriter,
     pub store: &'a dyn BlobStore,
-    pub quota: &'a QuotaLedger,
+    pub quota: &'a QuotaGate,
     pub max_body_size: usize,
 }
 
@@ -275,6 +275,19 @@ impl PublicationError {
             | BlobError::DigestMismatch { .. }
             | BlobError::UnsupportedAlgorithm(_)
             | BlobError::SessionClosed => Self::Internal,
+        }
+    }
+}
+
+impl PublicationError {
+    /// The verdict of the quota, in the language of the publication
+    /// errors: the refusal of the quota is a `413`/`429`, and an
+    /// authority that cannot answer is a `503` -- the deployment does
+    /// not know whether the bytes fit, and it says so.
+    fn from_admission(admission: QuotaAdmission) -> Self {
+        match admission {
+            QuotaAdmission::Refused(refusal) => Self::Quota(refusal),
+            QuotaAdmission::Unavailable(_) => Self::Unavailable,
         }
     }
 }
@@ -943,9 +956,10 @@ pub(crate) async fn store_snapshot_bytes(
     let mut ticket = ports
         .quota
         .begin(account, None)
-        .map_err(PublicationError::Quota)?;
-    if let Err(refusal) = ticket.admit(length) {
-        return Err(PublicationError::Quota(refusal));
+        .await
+        .map_err(PublicationError::from_admission)?;
+    if let Err(admission) = ticket.admit(length).await {
+        return Err(PublicationError::from_admission(admission));
     }
 
     let digest = ContentDigest::of_bytes(bytes);
@@ -978,7 +992,10 @@ pub(crate) async fn store_snapshot_bytes(
             return Err(PublicationError::from_blob(&error));
         }
     };
-    ticket.settle(if already_had { 0 } else { length });
+    ticket
+        .settle(if already_had { 0 } else { length })
+        .await
+        .map_err(PublicationError::from_admission)?;
     Ok((committed, length))
 }
 
@@ -1009,7 +1026,7 @@ mod tests {
         publish_immutable, update_snapshot,
     };
     use crate::authorization::{AuthorizeResourceUseCase, AuthorizerPort};
-    use crate::quota::{QuotaLedger, QuotaLimits};
+    use crate::quota::{QuotaGate, QuotaLimits};
 
     struct PermitAuthorizer;
     impl AuthorizerPort for PermitAuthorizer {
@@ -1384,7 +1401,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FileBlobStore::new(dir.path().join("cas")).unwrap();
         let catalog = FlakySnapshotCatalog::new(2);
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let ports = PublicationPorts {
             reader: &catalog,
             writer: &catalog,
@@ -1468,7 +1485,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FileBlobStore::new(dir.path().join("cas")).unwrap();
         let catalog = FlakySnapshotCatalog::new(10);
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let ports = PublicationPorts {
             reader: &catalog,
             writer: &catalog,
@@ -1502,7 +1519,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FileBlobStore::new(dir.path().join("cas")).unwrap();
         let catalog = FlakySnapshotCatalog::new(0);
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let ports = PublicationPorts {
             reader: &catalog,
             writer: &catalog,
@@ -1532,7 +1549,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = FileBlobStore::new(dir.path().join("cas")).unwrap();
         let catalog = FlakySnapshotCatalog::new(0);
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let ports = PublicationPorts {
             reader: &catalog,
             writer: &catalog,
@@ -1589,7 +1606,7 @@ mod tests {
         catalog.fail_publish_on("pkg", 1, || {
             CatalogError::unavailable("injected pair commit outage")
         });
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let ports = PublicationPorts {
             reader: &catalog,
             writer: &catalog,
@@ -1678,7 +1695,7 @@ mod tests {
             RepositoryFormat::PyPi,
             serde_json::json!({}),
         );
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let ports = PublicationPorts {
             reader: &catalog,
             writer: &catalog,
@@ -1783,7 +1800,7 @@ mod tests {
             RepositoryFormat::Npm,
             serde_json::json!({}),
         );
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let ports = PublicationPorts {
             reader: catalog.as_ref(),
             writer: catalog.as_ref(),
@@ -1931,7 +1948,7 @@ mod tests {
         // Commit succeeds on server, then response is lost on the wire.
         catalog.lose_response_after_commit_on("lostpkg", 1);
 
-        let quota = QuotaLedger::new(QuotaLimits::default());
+        let quota = QuotaGate::shaping(QuotaLimits::default());
         let ports = PublicationPorts {
             reader: &catalog,
             writer: &catalog,

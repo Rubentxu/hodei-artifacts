@@ -318,9 +318,13 @@ exclusivo por otros medios.
 
 | Clave | Por defecto | Qué hace |
 | --- | --- | --- |
-| `max_stored_bytes_per_account` | sin límite | Bytes almacenados por cuenta. `0` se rechaza. |
-| `max_concurrent_uploads_per_account` | sin límite | Subidas simultáneas por cuenta. |
+| `max_stored_bytes_per_account` | sin límite | Bytes almacenados por cuenta. `0` se rechaza. La cuota de bytes almacenados la decide **una autoridad durable** (el grafo): sobrevive a un reinicio y todas las réplicas del despliegue leen la misma. Un despliegue sin esa autoridad no arranca con el valor puesto: una cuota que no se puede cumplir no se anuncia. |
+| `max_concurrent_uploads_per_account` | sin límite | Subidas simultáneas por cuenta. Es **rate shaping**: vive en memoria, es best-effort y un reinicio lo olvida. |
 | `retry_after_secs` | `1` | Valor de `Retry-After` cuando se rechaza por concurrencia. Mínimo 1. |
+
+`GET /api/v1/account/usage` dice de qué tipo es cada número: los bytes
+almacenados y los bytes en vuelo los lleva la autoridad durable (o no los
+lleva nadie, y se dice), y los contadores de sesión son los del proceso.
 
 ### 5.7 `[public_url]`
 

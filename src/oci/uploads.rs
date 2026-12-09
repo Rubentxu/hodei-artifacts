@@ -148,8 +148,15 @@ impl UploadSession {
     }
 
     /// Settles the reservation against what the store gained on commit.
-    pub fn settle(&mut self, stored_new_bytes: u64) {
-        self.ticket.settle(stored_new_bytes);
+    ///
+    /// The settlement reaches the durable authority when the deployment
+    /// has one: the bytes an account has stored are the authority's
+    /// promise, and a session that lands settles them there.
+    pub async fn settle(
+        &mut self,
+        stored_new_bytes: u64,
+    ) -> Result<(), crate::quota::QuotaAdmission> {
+        self.ticket.settle(stored_new_bytes).await
     }
 
     /// Notes that the session has been touched.
@@ -440,6 +447,7 @@ impl UploadRegistry {
         repository: &str,
         id: &str,
         store: &dyn hodei_hub::blob::BlobStore,
+        quota: &crate::quota::QuotaGate,
     ) -> Result<Option<Arc<tokio::sync::Mutex<UploadSession>>>, OciFailure> {
         if let Some(shared) = self.find(account, repository, id) {
             let reanimate = {
@@ -510,12 +518,14 @@ impl UploadRegistry {
                 "the upload session cannot be resumed in this process",
             ));
         };
-        // The local reservation that accompanies the handle: a ledger **without
-        // limits** —the durable quota across replicas is not set by this
-        // cache; it is set by the registry's quota reservation, and here it only
-        // starts counting again what **this** replica writes—.
-        let ticket = crate::quota::QuotaLedger::new(crate::quota::QuotaLimits::default())
+        // The reservation that accompanies the handle: the gate of the
+        // deployment, which carries the durable authority when there is
+        // one. A session that is resumed in another replica reserves
+        // there again, because the room it holds belongs to the account
+        // and not to the process that opened it.
+        let ticket = quota
             .begin(account, None)
+            .await
             .map_err(|_| OciFailure::unavailable("the quota ledger is saturated"))?;
         let session = Arc::new(tokio::sync::Mutex::new(UploadSession {
             id: record.id.clone(),
@@ -796,12 +806,19 @@ mod tests {
     use crate::oci::session_journal::{MemoryJournal, SessionJournal};
     use hodei_hub::blob::{BlobStore, InMemoryBlobStore};
 
-    /// A reservation from an unlimited ledger: the session tests
+    /// The gate of a deployment without limits: the session tests test
+    /// sessions, not quotas.
+    fn the_gate() -> crate::quota::QuotaGate {
+        crate::quota::QuotaGate::shaping(crate::quota::QuotaLimits::default())
+    }
+
+    /// A reservation from an unlimited gate: the session tests
     /// test sessions, not quotas.
-    fn an_unlimited_ticket() -> crate::quota::QuotaTicket {
-        crate::quota::QuotaLedger::new(crate::quota::QuotaLimits::default())
+    async fn an_unlimited_ticket() -> crate::quota::QuotaTicket {
+        crate::quota::QuotaGate::shaping(crate::quota::QuotaLimits::default())
             .begin("acme", None)
-            .expect("an unlimited ledger admits everything")
+            .await
+            .expect("an unlimited gate admits everything")
     }
 
     /// A session that belongs to another account does not exist for this one.
@@ -814,7 +831,7 @@ mod tests {
                 "acme",
                 "releases",
                 store.begin().await.expect("the session"),
-                an_unlimited_ticket(),
+                an_unlimited_ticket().await,
             )
             .await
             .expect("the session opens");
@@ -841,7 +858,7 @@ mod tests {
                 "acme",
                 "releases",
                 store.begin().await.expect("the session"),
-                an_unlimited_ticket(),
+                an_unlimited_ticket().await,
             )
             .await
             .expect("the session opens");
@@ -866,7 +883,7 @@ mod tests {
                 "acme",
                 "releases",
                 store.begin().await.expect("the session"),
-                an_unlimited_ticket(),
+                an_unlimited_ticket().await,
             )
             .await
             .expect("the session opens");
@@ -890,7 +907,7 @@ mod tests {
                 "acme",
                 "releases",
                 store.begin().await.expect("the session"),
-                an_unlimited_ticket(),
+                an_unlimited_ticket().await,
             )
             .await
             .expect("the session opens");
@@ -927,14 +944,14 @@ mod tests {
                 "acme",
                 "releases",
                 store.begin().await.expect("the session"),
-                an_unlimited_ticket(),
+                an_unlimited_ticket().await,
             )
             .await
             .expect("the session opens");
         let id = session.lock().await.the_id().to_string();
 
         let other = registry
-            .find_or_resume("other", "releases", &id, &store)
+            .find_or_resume("other", "releases", &id, &store, &the_gate())
             .await
             .expect("the journal answers");
         assert!(
@@ -942,7 +959,7 @@ mod tests {
             "the session of another account was resumed"
         );
         let other_repo = registry
-            .find_or_resume("acme", "private", &id, &store)
+            .find_or_resume("acme", "private", &id, &store, &the_gate())
             .await
             .expect("the journal answers");
         assert!(
@@ -972,7 +989,7 @@ mod tests {
                 "acme",
                 "releases",
                 store.begin().await.expect("the session"),
-                an_unlimited_ticket(),
+                an_unlimited_ticket().await,
             )
             .await
             .expect("the session opens");
@@ -1009,7 +1026,7 @@ mod tests {
                 "acme",
                 "releases",
                 store.begin().await.expect("the session"),
-                an_unlimited_ticket(),
+                an_unlimited_ticket().await,
             )
             .await
             .expect("the session opens");
@@ -1037,7 +1054,7 @@ mod tests {
                     "acme",
                     "releases",
                     store.begin().await.expect("the session"),
-                    an_unlimited_ticket(),
+                    an_unlimited_ticket().await,
                 )
                 .await
                 .expect("the session opens");
@@ -1047,7 +1064,7 @@ mod tests {
                 "acme",
                 "releases",
                 store.begin().await.expect("the session"),
-                an_unlimited_ticket(),
+                an_unlimited_ticket().await,
             )
             .await
         {

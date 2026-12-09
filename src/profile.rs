@@ -37,10 +37,12 @@
 //!   but the service's read wrappers are generic over the embedded
 //!   engine or have no handler adapter; the profile answers with the
 //!   default behavior (honest 503/404).
-//! - Durable quotas: `DgraphQuotaStore` exists (HSP-198) with no consumer in
-//!   production; the profile uses the in-memory ledger the embedded
-//!   deployment uses today -- same behavior, zero degradation of
-//!   authority (the counters are not content metadata).
+//! - Durable quotas: `DgraphQuotaStore` is the authority of
+//!   the stored bytes of every account, and the profile wires it: the
+//!   counters live in the same authority that holds the metadata of the
+//!   deployment, so they survive a restart and every replica reads the
+//!   same ones. The concurrency gate stays in memory -- it is rate
+//!   shaping, and it says so.
 
 use std::sync::Arc;
 

@@ -79,7 +79,7 @@ use crate::raw::conditional;
 use crate::resolution::{
     ResolutionError as RawApiError, apply_common_headers, the_admission_error, the_blob_error,
     the_catalog, the_content_store, the_current_asset, the_decision, the_proxy_asset_at,
-    the_publication_error, the_repository_in, verify_credential_context,
+    the_publication_error, the_quota_admission, the_repository_in, verify_credential_context,
 };
 use crate::upload_budget::UploadBudgetRefusal;
 
@@ -1270,7 +1270,10 @@ impl StagedDistribution {
                 return Err(the_blob_error(&error).into());
             }
         };
-        self.ticket.settle(if already_had { 0 } else { length });
+        self.ticket
+            .settle(if already_had { 0 } else { length })
+            .await
+            .map_err(the_quota_admission)?;
         Ok((committed, length))
     }
 }
@@ -1531,7 +1534,8 @@ async fn stream_multipart(
                 let ticket = state
                     .quota
                     .begin(account, None)
-                    .map_err(RawApiError::Quota)?;
+                    .await
+                    .map_err(the_quota_admission)?;
                 let session = store
                     .begin()
                     .await
@@ -1554,9 +1558,9 @@ async fn stream_multipart(
                         current.abort().await;
                         return Err(RawApiError::PayloadTooLarge.into());
                     }
-                    if let Err(refusal) = current.ticket.admit(file_bytes) {
+                    if let Err(admission) = current.ticket.admit(file_bytes).await {
                         current.abort().await;
-                        return Err(RawApiError::Quota(refusal).into());
+                        return Err(the_quota_admission(admission).into());
                     }
                     if let Err(error) = current.session.append(&chunk).await {
                         current.abort().await;
@@ -2443,8 +2447,8 @@ mod tests {
 
         // 1. Seed a preexisting orphan distribution directly into CAS + catalog (without index).
         {
-            let mut ticket = state.quota.begin("acme", None).unwrap();
-            ticket.admit(wheel_a.len() as u64).unwrap();
+            let mut ticket = state.quota.begin("acme", None).await.unwrap();
+            ticket.admit(wheel_a.len() as u64).await.unwrap();
             let mut session = harness.store.begin().await.unwrap();
             session.append(&wheel_a).await.unwrap();
             session
@@ -2454,7 +2458,7 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            ticket.settle(wheel_a.len() as u64);
+            ticket.settle(wheel_a.len() as u64).await.unwrap();
             catalog
                 .publish(
                     "acme",

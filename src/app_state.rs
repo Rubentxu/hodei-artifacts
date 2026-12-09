@@ -284,14 +284,19 @@ pub struct AppState {
     /// opaque and its scope is the verified account, so a session of
     /// another account is a session that does not exist.
     pub(crate) uploads: Arc<crate::oci::uploads::UploadRegistry>,
-    /// The quota ledger: what every account has reserved and stored.
+    /// The quota of the deployment: what every account has reserved and
+    /// stored.
     ///
     /// It lives here for the same reason the upload registry does: the
     /// reservation of an upload survives its request, and two uploads
     /// that arrive at once must be decided against the **same** state.
-    /// A deployment that says nothing about quotas gets the ledger of
+    /// A deployment that says nothing about quotas gets the gate of
     /// no limits, which admits everything and is exactly what it said.
-    pub(crate) quota: Arc<crate::quota::QuotaLedger>,
+    ///
+    /// The gate holds the two guarantees apart: the in-memory device
+    /// shapes the concurrency and counts the bytes in flight, and the
+    /// durable authority (when there is one) decides the stored bytes.
+    pub(crate) quota: Arc<crate::quota::QuotaGate>,
     /// The key with which the hub signs the metadata of the system
     /// repositories: apt's `Release.gpg` and yum's `repomd.xml.asc`.
     pub(crate) metadata_signer: Arc<dyn crate::openpgp::MetadataSigning>,
@@ -438,7 +443,7 @@ impl AppState {
             studio_policy_id: "default".to_string(),
             reactor: None,
             uploads: Arc::new(crate::oci::uploads::UploadRegistry::default()),
-            quota: Arc::new(crate::quota::QuotaLedger::new(
+            quota: Arc::new(crate::quota::QuotaGate::shaping(
                 crate::quota::QuotaLimits::default(),
             )),
             metadata_signer: Arc::new(crate::openpgp::bootstrap_signer()),
@@ -538,7 +543,7 @@ impl AppState {
             studio_policy_id: "default".to_string(),
             reactor: None,
             uploads: Arc::new(crate::oci::uploads::UploadRegistry::default()),
-            quota: Arc::new(crate::quota::QuotaLedger::new(
+            quota: Arc::new(crate::quota::QuotaGate::shaping(
                 crate::quota::QuotaLimits::default(),
             )),
             metadata_signer: Arc::new(crate::openpgp::bootstrap_signer()),
@@ -936,13 +941,32 @@ impl AppState {
         self
     }
 
-    /// Set the quotas of the deployment.
+    /// Set the quotas of the deployment, without a durable authority.
     ///
     /// The limits are the deployment's decision, said in configuration;
-    /// the ledger is shared by every request and every session, because
-    /// a quota decided per request would be a quota with a race.
+    /// the gate is shared by every request and every session, because a
+    /// quota decided per request would be a quota with a race. Without
+    /// an authority the stored bytes are not accounted durably, and a
+    /// deployment that promises them does not serve (see
+    /// [`crate::quota::the_stored_bytes_promise`]).
     pub fn with_quota(mut self, limits: crate::quota::QuotaLimits) -> Self {
-        self.quota = Arc::new(crate::quota::QuotaLedger::new(limits));
+        self.quota = Arc::new(crate::quota::QuotaGate::shaping(limits));
+        self
+    }
+
+    /// Set the quotas of the deployment and the authority that keeps the
+    /// promise about the stored bytes.
+    ///
+    /// The authority is the ONE authority of the stored bytes of every
+    /// account: it outlives the process and every replica of the
+    /// deployment shares it, so the limit means the same thing in every
+    /// one of them.
+    pub fn with_quota_authority(
+        mut self,
+        limits: crate::quota::QuotaLimits,
+        authority: Arc<dyn crate::quota::StoredBytesAuthority>,
+    ) -> Self {
+        self.quota = Arc::new(crate::quota::QuotaGate::durable(limits, authority));
         self
     }
 

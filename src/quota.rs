@@ -15,16 +15,35 @@
 //! back. An upload that fails mid-stream, one the client hangs up, and
 //! one the server refuses all leave the account exactly as it was.
 //!
-//! The ledger is in memory on purpose: it is a **rate-shaping** device,
-//! not a billing book. A restart forgets everything -- in-flight
-//! tickets died with the process, and the stored count starts again
-//! from zero until new uploads bring it up. That is the same promise
-//! the upload session registry makes about what lives in memory, and a
-//! deployment that needs money-accurate accounting needs a ledger with
-//! different guarantees, which is said here instead of pretended.
+//! # Two guarantees, two devices
+//!
+//! The quota of a deployment is made of two promises with **different**
+//! guarantees, and this module says which is which instead of pretending
+//! they are the same:
+//!
+//! - The **shaping** device ([`QuotaLedger`]) is in memory: one lock
+//!   makes the check and the reservation the same step, and a restart
+//!   forgets it on purpose. It decides the **concurrency** of the
+//!   uploads and it counts the bytes **in flight**. It is a rate-shaping
+//!   device, not a billing book: a restart forgets everything, and every
+//!   replica of the deployment keeps its own counters.
+//! - The **authority** ([`StoredBytesAuthority`]) decides the **stored
+//!   bytes** of an account. That limit is a statement about what the
+//!   account may have *tomorrow*, so it needs an authority that outlives
+//!   the process and that every replica shares: the graph authority is
+//!   that one ([`crate::quota_dgraph`]). Only one authority may speak
+//!   for the stored bytes of an account; two would be two truths.
+//!
+//! A deployment that promises a stored-bytes quota **without** such an
+//! authority does not serve: [`the_stored_bytes_promise`] refuses it
+//! before the first request, because a quota that cannot be kept must
+//! not be announced. The concurrency gate needs no such ceremony: it is
+//! rate shaping, it says so, and it is honest about being best-effort.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
+
+use async_trait::async_trait;
 
 /// What one account may do, decided by the deployment.
 ///
@@ -85,6 +104,120 @@ impl std::fmt::Display for QuotaRefusal {
 
 impl std::error::Error for QuotaRefusal {}
 
+/// Why the authority of the stored bytes could not answer.
+///
+/// The refusal of the quota is one thing (a `413` or a `429`); the
+/// authority being unreachable is another (a `503`): the deployment does
+/// not know whether the account may store the bytes, and it says so
+/// instead of guessing.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum QuotaAuthorityFailure {
+    /// The quota refused the upload.
+    #[error("the quota refused the upload: {0}")]
+    Refused(#[from] QuotaRefusal),
+    /// The authority could not answer.
+    #[error("the quota authority is not available: {0}")]
+    Unavailable(String),
+}
+
+/// The verdict of an admission.
+///
+/// Two answers, and the difference matters: a refusal is the quota's own
+/// verdict (the client sent too much, or too much at once), and an
+/// unavailable authority is the deployment's ignorance (nobody knows
+/// whether the bytes fit).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum QuotaAdmission {
+    /// The quota refuses the upload.
+    Refused(QuotaRefusal),
+    /// The authority could not answer.
+    Unavailable(String),
+}
+
+impl From<QuotaAuthorityFailure> for QuotaAdmission {
+    fn from(failure: QuotaAuthorityFailure) -> Self {
+        match failure {
+            QuotaAuthorityFailure::Refused(refusal) => Self::Refused(refusal),
+            QuotaAuthorityFailure::Unavailable(reason) => Self::Unavailable(reason),
+        }
+    }
+}
+
+impl QuotaAdmission {
+    /// The refusal of the quota, when that is what happened.
+    pub fn the_refusal(&self) -> Option<&QuotaRefusal> {
+        match self {
+            Self::Refused(refusal) => Some(refusal),
+            Self::Unavailable(_) => None,
+        }
+    }
+}
+
+/// The authority that arbitrates the stored bytes of the accounts.
+///
+/// The in-memory ledger is a rate-shaping device: it decides the
+/// concurrency and it counts the bytes in flight, and a restart forgets
+/// it. The stored bytes of an account are a promise, and a promise needs
+/// an authority that outlives the process and that every replica of the
+/// deployment shares: the graph authority is that one
+/// ([`crate::quota_dgraph::DgraphQuotaAuthority`]).
+///
+/// The methods are the lifecycle of one reservation, and they are the
+/// same in every implementation: **reserve** before a byte is written,
+/// **pin** the bytes that stream in, **consume** the ones that land
+/// (exactly once), and **release** the ones that do not.
+#[async_trait]
+pub trait StoredBytesAuthority: Send + Sync + std::fmt::Debug {
+    /// Admits an upload and reserves what it declared, or refuses it.
+    ///
+    /// `declared` is the size the client said it sends; `None` is a
+    /// chunked body whose size nobody promised, which is reserved with
+    /// zero bytes and pinned later, chunk by chunk.
+    async fn reserve(
+        &self,
+        account: &str,
+        ticket: &str,
+        declared: Option<u64>,
+    ) -> Result<u64, QuotaAuthorityFailure>;
+
+    /// Pins the bytes that streamed in onto a live reservation.
+    ///
+    /// The pin is where the stored limit is enforced for a body whose
+    /// size was unknown: the decision is taken against the state the
+    /// authority holds, not against a local guess.
+    async fn pin(
+        &self,
+        account: &str,
+        ticket: &str,
+        total_so_far: u64,
+    ) -> Result<(), QuotaAuthorityFailure>;
+
+    /// Settles the reservation into stored bytes, exactly once.
+    ///
+    /// The consumption carries its receipt: the re-delivery of the same
+    /// consumption replays the committed answer and counts nothing
+    /// again.
+    async fn consume(
+        &self,
+        account: &str,
+        ticket: &str,
+        stored_new_bytes: u64,
+    ) -> Result<(), QuotaAuthorityFailure>;
+
+    /// Releases a reservation that will not land: the abort path.
+    ///
+    /// It is idempotent: a reservation that already settled or was
+    /// already released is a constata and counts nothing twice.
+    async fn release(&self, account: &str, ticket: &str) -> Result<(), QuotaAuthorityFailure>;
+
+    /// What the account has, as the authority holds it.
+    async fn observe(&self, account: &str) -> Result<QuotaUsage, QuotaAuthorityFailure>;
+
+    /// The name of the authority, for the usage endpoint: what the
+    /// deployment's durable accounting is called.
+    fn the_name(&self) -> &'static str;
+}
+
 /// What one account has, said to its owner and to nobody else.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuotaUsage {
@@ -92,6 +225,45 @@ pub struct QuotaUsage {
     pub in_flight_bytes: u64,
     pub active_uploads: usize,
     pub limits: QuotaLimits,
+}
+
+/// The refusal of a promise the deployment cannot keep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnkeepableQuota {
+    /// The limit the deployment promised.
+    pub max_stored_bytes_per_account: u64,
+    /// Why it cannot be kept.
+    pub reason: String,
+}
+
+/// Checks the deployment's promise about the stored bytes against the
+/// authority it has.
+///
+/// A stored-bytes quota is a statement about what the account will have
+/// tomorrow: only an authority that outlives the process and that every
+/// replica of the deployment shares can keep it. A deployment that
+/// promises it without one is refused **before it serves**: a quota that
+/// cannot be kept must not be announced, and an announcement is what a
+/// client reads as a promise.
+///
+/// The concurrency gate needs no such ceremony: it is rate shaping, it
+/// says so, and it is honest about being best-effort.
+pub fn the_stored_bytes_promise(
+    max_stored_bytes_per_account: Option<u64>,
+    has_durable_authority: bool,
+) -> Result<(), UnkeepableQuota> {
+    match (max_stored_bytes_per_account, has_durable_authority) {
+        (None, _) => Ok(()),
+        (Some(_), true) => Ok(()),
+        (Some(max_stored_bytes_per_account), false) => Err(UnkeepableQuota {
+            max_stored_bytes_per_account,
+            reason: "the deployment promises a stored-bytes quota and no durable authority \
+                     arbitrates it: the in-memory ledger forgets it at every restart and every \
+                     replica keeps its own, so the promise cannot be kept. Declare the quota \
+                     only where a durable authority arbitrates it."
+                .to_string(),
+        }),
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -107,9 +279,13 @@ struct Ledger {
     accounts: HashMap<String, AccountState>,
 }
 
-/// The shared ledger. Cheap to clone the `Arc` of, and one lock guards
-/// every decision: the atomicity of the quota is the atomicity of that
-/// lock.
+/// The in-memory shaping device.
+///
+/// Cheap to clone the `Arc` of, and one lock guards every decision: the
+/// atomicity of the quota is the atomicity of that lock. What it holds
+/// is rate shaping, and only rate shaping: the concurrency gate and the
+/// bytes in flight. The stored bytes of an account are the authority's
+/// (`StoredBytesAuthority`), and this device never pretends to be it.
 #[derive(Debug, Clone)]
 pub struct QuotaLedger(Arc<Mutex<Ledger>>);
 
@@ -121,13 +297,22 @@ impl QuotaLedger {
         })))
     }
 
+    /// The limits this device was built with.
+    pub fn limits(&self) -> QuotaLimits {
+        self.lock().limits.clone()
+    }
+
     /// Admit an upload or refuse it, reserving what it declared.
     ///
     /// `declared` is the `Content-Length` when the client said how much
     /// it sends; `None` is a chunked body whose size nobody promised,
     /// which is admitted against the concurrency gate alone and pinned
-    /// later, chunk by chunk, by [`QuotaTicket::admit`].
-    pub fn begin(&self, account: &str, declared: Option<u64>) -> Result<QuotaTicket, QuotaRefusal> {
+    /// later, chunk by chunk, by [`ShapingTicket::admit`].
+    pub fn begin(
+        &self,
+        account: &str,
+        declared: Option<u64>,
+    ) -> Result<ShapingTicket, QuotaRefusal> {
         let mut ledger = self.lock();
         let (max_bytes, max_uploads, retry_after_secs) = (
             ledger.limits.max_stored_bytes_per_account,
@@ -159,7 +344,7 @@ impl QuotaLedger {
         }
         state.active += 1;
         state.in_flight += declared.unwrap_or(0);
-        Ok(QuotaTicket {
+        Ok(ShapingTicket {
             ledger: QuotaLedger(Arc::clone(&self.0)),
             account: account.to_string(),
             reserved: declared.unwrap_or(0),
@@ -192,19 +377,19 @@ impl QuotaLedger {
     }
 }
 
-/// One admitted upload, from admission to its last byte.
+/// The reservation of the in-memory shaping device.
 ///
 /// Dropping it without settling returns the reservation: cancellation,
 /// interruption and refusal are the same event to the ledger.
 #[derive(Debug)]
-pub struct QuotaTicket {
+pub struct ShapingTicket {
     ledger: QuotaLedger,
     account: String,
     reserved: u64,
     settled: bool,
 }
 
-impl QuotaTicket {
+impl ShapingTicket {
     /// Pin a chunk that streamed in as it arrives.
     ///
     /// Returns the bytes **not** yet pinned by a previous `admit`; the
@@ -231,12 +416,14 @@ impl QuotaTicket {
                 .is_some_and(|state| state.stored + state.in_flight + more > max)
         });
         if over {
-            if !self.settled {
-                self.settled = true;
-                if let Some(state) = ledger.accounts.get_mut(&self.account) {
-                    state.in_flight = state.in_flight.saturating_sub(self.reserved);
-                    state.active = state.active.saturating_sub(1);
-                }
+            // The reservation goes back in the SAME step that refuses
+            // (under the same lock), so a concurrent upload that is
+            // decided a moment later never counts the bytes of an upload
+            // that has already been refused.
+            self.settled = true;
+            if let Some(state) = ledger.accounts.get_mut(&self.account) {
+                state.in_flight = state.in_flight.saturating_sub(self.reserved);
+                state.active = state.active.saturating_sub(1);
             }
             return Err(QuotaRefusal::StorageOver { retry_after_secs });
         }
@@ -264,17 +451,350 @@ impl QuotaTicket {
             state.active = state.active.saturating_sub(1);
         }
     }
-}
 
-impl Drop for QuotaTicket {
-    fn drop(&mut self) {
+    /// Give the reservation back: the upload did not land.
+    fn release(&mut self) {
         if self.settled {
             return;
         }
+        self.settled = true;
         let mut ledger = self.ledger.lock();
         if let Some(state) = ledger.accounts.get_mut(&self.account) {
             state.in_flight = state.in_flight.saturating_sub(self.reserved);
             state.active = state.active.saturating_sub(1);
         }
+    }
+}
+
+impl Drop for ShapingTicket {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// The reservation of an upload in the durable authority.
+#[derive(Debug, Clone)]
+struct DurableReservation {
+    authority: Arc<dyn StoredBytesAuthority>,
+    account: String,
+    ticket: String,
+}
+
+impl DurableReservation {
+    /// Releases the reservation in the background.
+    ///
+    /// A destructor cannot wait, and a reservation that is not released
+    /// holds the room of the account until its lease dies: the release
+    /// is therefore a task, and the lease is the backstop for the case
+    /// where the runtime is already gone.
+    fn release_in_background(self) {
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            if let Err(error) = self.authority.release(&self.account, &self.ticket).await {
+                tracing::warn!(
+                    %error,
+                    account = %self.account,
+                    "the durable quota reservation could not be released"
+                );
+            }
+        });
+    }
+}
+
+/// The quota of a deployment: the shaping device and the authority.
+///
+/// The two are different guarantees and the gate says which is which:
+/// the concurrency and the bytes in flight are rate shaping (in memory,
+/// best-effort, forgotten by a restart), and the stored bytes are the
+/// authority's promise when the deployment has one.
+#[derive(Debug, Clone)]
+pub struct QuotaGate {
+    /// The in-memory shaping device.
+    shaping: QuotaLedger,
+    /// The authority of the stored bytes, when the deployment has one.
+    authority: Option<Arc<dyn StoredBytesAuthority>>,
+    /// The limits the deployment declared.
+    limits: QuotaLimits,
+}
+
+impl QuotaGate {
+    /// The gate of a deployment without a durable authority.
+    ///
+    /// Everything the ledger holds is rate shaping, and the deployment
+    /// says so: it cannot promise a stored-bytes quota.
+    pub fn shaping(limits: QuotaLimits) -> Self {
+        Self {
+            shaping: QuotaLedger::new(limits.clone()),
+            authority: None,
+            limits,
+        }
+    }
+
+    /// The gate of a deployment with a durable authority.
+    ///
+    /// The authority is the ONE authority of the stored bytes: the
+    /// in-memory counter of stored bytes is then a local observation and
+    /// it does not decide anything. The concurrency gate stays in memory:
+    /// it is rate shaping, and saying so is part of the promise.
+    pub fn durable(limits: QuotaLimits, authority: Arc<dyn StoredBytesAuthority>) -> Self {
+        let shaping = QuotaLedger::new(QuotaLimits {
+            max_stored_bytes_per_account: None,
+            max_concurrent_uploads_per_account: limits.max_concurrent_uploads_per_account,
+            retry_after_secs: limits.retry_after_secs,
+        });
+        Self {
+            shaping,
+            authority: Some(authority),
+            limits,
+        }
+    }
+
+    /// The limits the deployment declared.
+    pub fn limits(&self) -> QuotaLimits {
+        self.limits.clone()
+    }
+
+    /// Whether the deployment has a durable authority for the stored bytes.
+    pub fn has_durable_authority(&self) -> bool {
+        self.authority.is_some()
+    }
+
+    /// Admits an upload or refuses it, reserving what it declared.
+    ///
+    /// The authority speaks first when there is one: the stored limit is
+    /// its verdict and it is the verdict that counts.
+    pub async fn begin(
+        &self,
+        account: &str,
+        declared: Option<u64>,
+    ) -> Result<QuotaTicket, QuotaAdmission> {
+        let Some(authority) = self.authority.clone() else {
+            return self
+                .shaping
+                .begin(account, declared)
+                .map(|shaping| QuotaTicket {
+                    shaping,
+                    durable: None,
+                })
+                .map_err(QuotaAdmission::Refused);
+        };
+        let ticket = uuid::Uuid::new_v4().to_string();
+        authority.reserve(account, &ticket, declared).await?;
+        let shaping = match self.shaping.begin(account, declared) {
+            Ok(shaping) => shaping,
+            Err(refusal) => {
+                // The authority admitted what the shaping device refuses:
+                // the reservation goes back to the authority, or the
+                // account would pay for an upload that never happened.
+                if let Err(error) = authority.release(account, &ticket).await {
+                    tracing::warn!(
+                        %error,
+                        account = %account,
+                        "the durable quota reservation could not be released"
+                    );
+                }
+                return Err(QuotaAdmission::Refused(refusal));
+            }
+        };
+        Ok(QuotaTicket {
+            shaping,
+            durable: Some(DurableReservation {
+                authority,
+                account: account.to_string(),
+                ticket,
+            }),
+        })
+    }
+
+    /// What one account has, as the shaping device sees it.
+    ///
+    /// This is a local observation of this process: it is not the
+    /// account's stored bytes when the deployment has an authority.
+    pub fn usage(&self, account: &str) -> QuotaUsage {
+        self.shaping.usage(account)
+    }
+
+    /// What one account has, as the authority holds it.
+    ///
+    /// `Ok(None)` when the deployment has no authority: there is no
+    /// durable accounting to show, and showing the shaping counter
+    /// instead would be the false promise this module exists to refuse.
+    /// An authority that cannot answer is an error, not an absence: the
+    /// deployment does not know what the account has stored, and it says
+    /// so instead of answering with a local guess.
+    pub async fn durable_usage(
+        &self,
+        account: &str,
+    ) -> Result<Option<QuotaUsage>, QuotaAuthorityFailure> {
+        let Some(authority) = self.authority.as_ref() else {
+            return Ok(None);
+        };
+        authority.observe(account).await.map(Some)
+    }
+
+    /// The name of the authority, when the deployment has one.
+    pub fn the_authority_name(&self) -> Option<&'static str> {
+        self.authority
+            .as_ref()
+            .map(|authority| authority.the_name())
+    }
+
+    /// The authority of the gate, when the deployment has one.
+    pub fn the_authority(&self) -> Option<Arc<dyn StoredBytesAuthority>> {
+        self.authority.clone()
+    }
+}
+
+/// One admitted upload, from admission to its last byte.
+///
+/// It holds the reservation of the shaping device and, when the
+/// deployment has one, the reservation of the authority: the two are
+/// settled together and released together.
+#[derive(Debug)]
+pub struct QuotaTicket {
+    /// The shaping device's reservation.
+    shaping: ShapingTicket,
+    /// The authority's reservation, when the deployment has one.
+    durable: Option<DurableReservation>,
+}
+
+impl QuotaTicket {
+    /// Gives the reservations back: the upload did not land.
+    ///
+    /// The destructor does this too, but in the background: an abort
+    /// path that waits for the room to come back waits here.
+    pub async fn release(&mut self) -> Result<(), QuotaAdmission> {
+        self.shaping.release();
+        let Some(durable) = self.durable.as_mut() else {
+            return Ok(());
+        };
+        durable
+            .authority
+            .release(&durable.account, &durable.ticket)
+            .await?;
+        Ok(())
+    }
+
+    /// Pin a chunk that streamed in as it arrives.
+    ///
+    /// The authority decides whether the bytes fit; the shaping device
+    /// only counts them. A refusal ends the upload: the reservation it
+    /// held comes back in the SAME step that refuses.
+    pub async fn admit(&mut self, total_so_far: u64) -> Result<(), QuotaAdmission> {
+        self.shaping
+            .admit(total_so_far)
+            .map_err(QuotaAdmission::Refused)?;
+        let Some(durable) = self.durable.as_mut() else {
+            return Ok(());
+        };
+        if let Err(error) = durable
+            .authority
+            .pin(&durable.account, &durable.ticket, total_so_far)
+            .await
+        {
+            // The authority refused what the shaping device admitted: the
+            // reservations both hold go back NOW, in the same step that
+            // refuses, so the room of the account comes back at once.
+            self.shaping.release();
+            if let Err(release) = durable
+                .authority
+                .release(&durable.account, &durable.ticket)
+                .await
+            {
+                tracing::warn!(
+                    %release,
+                    account = %durable.account,
+                    "the durable quota reservation could not be released"
+                );
+            }
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    /// Close the upload against the ledger: the reservation becomes
+    /// stored bytes.
+    ///
+    /// `stored_new_bytes` is what the store gained because of this
+    /// upload: content the account already had adds nothing.
+    pub async fn settle(&mut self, stored_new_bytes: u64) -> Result<(), QuotaAdmission> {
+        if let Some(durable) = self.durable.as_mut() {
+            durable
+                .authority
+                .consume(&durable.account, &durable.ticket, stored_new_bytes)
+                .await?;
+        }
+        self.shaping.settle(stored_new_bytes);
+        Ok(())
+    }
+}
+
+impl Drop for QuotaTicket {
+    fn drop(&mut self) {
+        // The shaping reservation comes back now: the in-memory device
+        // forgets nothing that it can forget.
+        self.shaping.release();
+        // The durable reservation cannot be awaited here, so it is
+        // released in the background; the lease of the ticket is the
+        // backstop when the runtime is already gone.
+        if let Some(durable) = self.durable.take() {
+            durable.release_in_background();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// AC1 — a deployment that promises a stored-bytes quota and has no
+    /// durable authority is refused BEFORE it serves: a quota that
+    /// cannot be kept must not be announced.
+    #[test]
+    fn a_stored_bytes_promise_without_an_authority_is_refused() {
+        let refusal =
+            the_stored_bytes_promise(Some(1000), false).expect_err("no authority, no promise");
+        assert_eq!(refusal.max_stored_bytes_per_account, 1000);
+        assert!(
+            refusal.reason.contains("durable authority"),
+            "the reason names what is missing: {}",
+            refusal.reason
+        );
+    }
+
+    /// AC1 — the same promise, with the authority that can keep it, is
+    /// kept: the durable authority arbitrates every account.
+    #[test]
+    fn a_stored_bytes_promise_with_an_authority_is_kept() {
+        assert!(the_stored_bytes_promise(Some(1000), true).is_ok());
+    }
+
+    /// A deployment that promises nothing needs no authority: the
+    /// concurrency gate is rate shaping and it is honest about it.
+    #[test]
+    fn a_deployment_that_promises_nothing_needs_no_authority() {
+        assert!(the_stored_bytes_promise(None, false).is_ok());
+    }
+
+    /// The gate of a deployment without an authority cannot keep the
+    /// promise, and the check sees the gate the deployment really has.
+    #[tokio::test]
+    async fn a_gate_without_an_authority_cannot_keep_the_promise() {
+        let limits = QuotaLimits {
+            max_stored_bytes_per_account: Some(1000),
+            ..QuotaLimits::default()
+        };
+        let gate = QuotaGate::shaping(limits.clone());
+        assert!(!gate.has_durable_authority());
+        assert!(
+            the_stored_bytes_promise(
+                limits.max_stored_bytes_per_account,
+                gate.has_durable_authority()
+            )
+            .is_err(),
+            "the gate that cannot keep the promise is refused"
+        );
     }
 }
