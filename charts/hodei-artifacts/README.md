@@ -300,11 +300,13 @@ SOURCE_DATE_EPOCH=1700000000 helm package charts/hodei-artifacts            # re
 
 El chart no lleva la imagen dentro: la declara, y el operador decide de donde
 la saca. La release publica la imagen de la API en el registro de GitHub
-Packages, con la version de la API (el `appVersion` del chart) como etiqueta:
+Packages, con la version de la API (el `appVersion` del chart) como etiqueta,
+y ese es el valor por defecto del chart: `image.repository` es
+`ghcr.io/rubentxu/hodei-artifacts-api` y, con `image.tag` vacio, la etiqueta
+es el `appVersion` (0.7.0).
 
 ```bash
 helm install hodei charts/hodei-artifacts \
-  --set image.repository=ghcr.io/rubentxu/hodei-artifacts-api \
   --set image.digest=sha256:<digest> \
   --set graph.endpoint=alpha.example.com:9080
 ```
