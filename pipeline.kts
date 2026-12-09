@@ -381,6 +381,11 @@ pipeline {
                                     // verdad del backend (los formatos declarados, las celdas
                                     // que el release no sirve y la acreditacion).
                                     "--test hsp385_console_fixture",
+                                    // La superficie de la consola web: el documento que
+                                    // sirve el binario, la configuracion del runtime que
+                                    // lleva y los paths de la API que el documento nunca
+                                    // captura. En proceso, sin contenedores.
+                                    "--test console_surface",
                                     // HSP-372: subregistro MCP probado en memoria, sin Dgraph ni servicios externos.
                                     "--test hsp372_mcp_registry",
                                     // HSP-380: el espejo del registro oficial de MCP, con su upstream
