@@ -48,16 +48,32 @@ use std::sync::{Arc, Mutex};
 use sha2::Digest as _;
 use support::{Deployment, FIRST_ACCOUNT};
 
-/// Requires `ansible-galaxy` 2.19 from the venv or the PATH, and returns its path.
+/// The toolchain with the real client.
+const THE_TOOLCHAIN: &str = "/var/mnt/DiscoAgentic/venv-hsp367/bin/ansible-galaxy";
+
+/// The real client, without depending on the `PATH`.
+///
+/// The client is not installed in the `PATH` of the machine: the suite
+/// found nothing there and failed with an empty version, which says
+/// nothing about the client. The venv of the laboratory carries the
+/// pinned 2.19.
 fn the_galaxy_binary() -> String {
     if let Ok(path) = std::env::var("GALAXY_BIN") {
         return path;
     }
+    if Path::new(THE_TOOLCHAIN).is_file() {
+        return THE_TOOLCHAIN.to_string();
+    }
     "ansible-galaxy".to_string()
 }
 
+/// The real client, or a failure that says which one it looked for.
 fn require_galaxy() -> String {
     let binary = the_galaxy_binary();
+    assert!(
+        Path::new(&binary).is_file(),
+        "the galaxy group suite needs the real client (ansible-core 2.19.x) at {binary}: it is not there"
+    );
     let version = Command::new(&binary)
         .arg("--version")
         .output()

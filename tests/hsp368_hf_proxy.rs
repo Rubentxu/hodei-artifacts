@@ -502,16 +502,32 @@ fn the_request(
 // The client
 // ---------------------------------------------------------------------------
 
-/// Requires the venv's or the PATH's `hf` 1.x, and returns its path.
+/// The toolchain with the real client.
+const THE_TOOLCHAIN: &str = "/var/mnt/DiscoAgentic/tools/hf-toolchain/bin/hf";
+
+/// The real client, without depending on the broken wrapper of the `PATH`.
+///
+/// The `hf` of the `PATH` is a wrapper whose interpreter has no
+/// `huggingface_hub` at all: it fails with an import error, and a client
+/// that cannot start is not a client. The toolchain of the machine carries
+/// the pinned 1.x.
 fn the_hf_binary() -> String {
     if let Ok(path) = std::env::var("HF_BIN") {
         return path;
     }
+    if Path::new(THE_TOOLCHAIN).is_file() {
+        return THE_TOOLCHAIN.to_string();
+    }
     "hf".to_string()
 }
 
+/// The real client, or a failure that says which one it looked for.
 fn require_hf() -> String {
     let binary = the_hf_binary();
+    assert!(
+        Path::new(&binary).is_file(),
+        "the hf suite needs the real client (huggingface_hub 1.x) at {binary}: it is not there"
+    );
     let version = Command::new(&binary)
         .arg("version")
         .output()
