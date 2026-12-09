@@ -118,7 +118,7 @@ fn the_period() -> &'static [u8] {
     PERIOD.get_or_init(|| {
         let mut period = vec![0u8; THE_PERIOD];
         let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
-        for word in period.chunks_exact_mut(8) {
+        for word in period.as_chunks_mut::<8>().0 {
             state = state
                 .wrapping_mul(6_364_136_223_846_793_005)
                 .wrapping_add(1_442_695_040_888_963_407);
@@ -570,7 +570,7 @@ async fn the_whole_content_of_more_than_two_gigabytes_is_served_with_bounded_mem
     assert_eq!(served, THE_SIZE, "the whole content is served");
     assert_eq!(
         blocks,
-        (THE_SIZE + THE_BLOCK - 1) / THE_BLOCK,
+        THE_SIZE.div_ceil(THE_BLOCK),
         "every block is served"
     );
     assert!(
