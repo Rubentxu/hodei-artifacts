@@ -2714,7 +2714,11 @@ impl S3BlobStore {
             Ok(got) => Ok(got),
             Err(error) if is_not_found(&error) => Err(BlobError::NotFound),
             Err(error)
-                if ProvideErrorMetadata::code(&error) == Some("InvalidRange")
+                if (range.is_some()
+                    && error
+                        .raw_response()
+                        .is_some_and(|response| response.status().as_u16() == 416))
+                    || ProvideErrorMetadata::code(&error) == Some("InvalidRange")
                     || ProvideErrorMetadata::code(&error) == Some("InvalidArgument") =>
             {
                 self.read_counters.the_integrity_failure();

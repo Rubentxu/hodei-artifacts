@@ -26,6 +26,8 @@ use tokio::net::{TcpListener, TcpStream};
 /// The object the double serves: big enough that a session that collected
 /// or re-asked would show in the counters and in the loop.
 const THE_SIZE: usize = 16 * 1024 * 1024;
+const VIRTUAL_SIZE: u64 = 64 * 1024 * 1024 * 1024;
+const VIRTUAL_CHUNK_BYTES: usize = 1024;
 
 /// The distinguishable body of the double's object.
 fn the_pattern() -> Vec<u8> {
@@ -47,8 +49,11 @@ enum Bend {
     /// A content-range whose start is not the asked one.
     WrongStart,
     WrongLength,
+    Bare416,
+    VirtualRange,
     ExactChunked,
     NoEnd,
+    ShortBody,
     ShortStall,
     ExtraChunk,
     IgnoreRange,
@@ -246,21 +251,47 @@ async fn serve(
             );
             stream_the_body(&mut stream, head, body, source_bytes).await;
         }
+        (Bend::VirtualRange, Some(asked)) => {
+            let Some((start, end)) = the_range_bounds_of(asked) else {
+                return;
+            };
+            if end < start || end - start + 1 > VIRTUAL_CHUNK_BYTES || end as u64 >= VIRTUAL_SIZE {
+                return;
+            }
+            let mut chunk = [0u8; VIRTUAL_CHUNK_BYTES];
+            let length = end - start + 1;
+            for (index, byte) in chunk[..length].iter_mut().enumerate() {
+                *byte = ((start + index) as u8).wrapping_mul(31).wrapping_add(7);
+            }
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{VIRTUAL_SIZE}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+            );
+            stream_the_body(&mut stream, head, &chunk[..length], source_bytes).await;
+        }
+        (Bend::Bare416, Some(_)) => {
+            let _ = stream.write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+            let _ = stream.shutdown().await;
+        }
         (Bend::IgnoreRange, Some(_)) => {
+            source_stopped.store(false, Ordering::SeqCst);
             let head =
                 "HTTP/1.1 200 OK\r\nContent-Length: 68719476736\r\nConnection: close\r\n\r\n";
             if stream.write_all(head.as_bytes()).await.is_err() {
+                source_stopped.store(true, Ordering::SeqCst);
                 return;
             }
             let chunk = [7u8; 64 * 1024];
             loop {
-                if stream.write_all(&chunk).await.is_err() {
+                if write_payload(&mut stream, &chunk, source_bytes)
+                    .await
+                    .is_err()
+                {
+                    source_stopped.store(true, Ordering::SeqCst);
                     return;
                 }
-                source_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
             }
         }
-        (Bend::ShortStall, Some(asked)) => {
+        (Bend::ShortBody | Bend::ShortStall, Some(asked)) => {
             let Some((start, end)) = the_range_bounds_of(asked) else {
                 return;
             };
@@ -276,6 +307,10 @@ async fn serve(
                 return;
             }
             source_bytes.fetch_add(end - start, Ordering::SeqCst);
+            if bend_now == Bend::ShortBody {
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+                return;
+            }
             let mut buffer = [0; 1];
             let _ = stream.read(&mut buffer).await;
             source_stopped.store(true, Ordering::SeqCst);
@@ -397,6 +432,22 @@ async fn serve(
     }
 }
 
+async fn write_payload(
+    stream: &mut TcpStream,
+    mut payload: &[u8],
+    source_bytes: &AtomicUsize,
+) -> std::io::Result<()> {
+    while !payload.is_empty() {
+        let written = stream.write(payload).await?;
+        if written == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        source_bytes.fetch_add(written, Ordering::SeqCst);
+        payload = &payload[written..];
+    }
+    Ok(())
+}
+
 /// The answer's head and its body, the body in bounded parts, the way a
 /// real server streams it.
 async fn stream_the_body(
@@ -407,10 +458,9 @@ async fn stream_the_body(
 ) {
     let _ = stream.write_all(head.as_bytes()).await;
     for part in slice.chunks(256 * 1024) {
-        if stream.write_all(part).await.is_err() {
+        if write_payload(stream, part, source_bytes).await.is_err() {
             return;
         }
-        source_bytes.fetch_add(part.len(), Ordering::SeqCst);
     }
     let _ = stream.shutdown().await;
 }
@@ -497,6 +547,71 @@ async fn buffered_range_uses_only_the_requested_interval() {
 }
 
 #[tokio::test]
+async fn virtual_large_object_range_counts_source_and_output_buffers() {
+    let body = Arc::new(Vec::new());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::VirtualRange).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(b"transport-only");
+    let offset = 1u64 << 30;
+    let expected: Vec<u8> = (0..VIRTUAL_CHUNK_BYTES)
+        .map(|i| {
+            ((offset as usize + i) as u8)
+                .wrapping_mul(31)
+                .wrapping_add(7)
+        })
+        .collect();
+    let window = store
+        .read_range(&digest, offset, VIRTUAL_CHUNK_BYTES as u64)
+        .await
+        .unwrap();
+    assert_eq!(window, expected);
+    assert!(window.capacity() <= VIRTUAL_CHUNK_BYTES * 2);
+    let mut session = store
+        .open_read(
+            &digest,
+            ReadRequest {
+                range: Some(ReadRange {
+                    offset,
+                    length: VIRTUAL_CHUNK_BYTES as u64,
+                }),
+                expected_length: Some(VIRTUAL_SIZE),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(session.the_info().total_length, VIRTUAL_SIZE);
+    let mut delivered = 0;
+    let mut peak_chunk = 0;
+    while let Some(chunk) = session.next_chunk().await.unwrap() {
+        assert_eq!(&chunk[..], &expected[delivered..delivered + chunk.len()]);
+        peak_chunk = peak_chunk.max(chunk.len());
+        delivered += chunk.len();
+    }
+    assert_eq!(delivered, VIRTUAL_CHUNK_BYTES);
+    assert!(peak_chunk <= VIRTUAL_CHUNK_BYTES);
+    assert_eq!(
+        double.source_bytes.load(Ordering::SeqCst),
+        VIRTUAL_CHUNK_BYTES * 2
+    );
+    assert_eq!(double.the_gets(), 2);
+    assert_eq!(double.the_heads(), 0);
+    let counts = store.the_read_route_snapshot();
+    assert_eq!(counts.range_gets, 2);
+    assert_eq!(counts.gets, 0);
+    assert_eq!(counts.heads, 0);
+    assert_eq!(counts.bytes_served, (VIRTUAL_CHUNK_BYTES * 2) as u64);
+    println!(
+        "range source_bytes={} output_capacity={} peak_chunk={} source_buffer={} gets={} heads={}",
+        double.source_bytes.load(Ordering::SeqCst),
+        window.capacity(),
+        peak_chunk,
+        VIRTUAL_CHUNK_BYTES,
+        double.the_gets(),
+        double.the_heads()
+    );
+}
+
+#[tokio::test]
 async fn ignored_range_is_refused_by_both_read_paths() {
     let body = Arc::new(the_pattern());
     let double = TheDouble::serving(Arc::clone(&body), Bend::IgnoreRange).await;
@@ -515,9 +630,17 @@ async fn ignored_range_is_refused_by_both_read_paths() {
     let counts = store.the_read_route_snapshot();
     assert_eq!(counts.range_gets, 2);
     assert_eq!(counts.bytes_served, 0);
+    double.wait_until_source_stops().await;
     assert!(double.source_bytes.load(Ordering::SeqCst) < THE_SIZE);
     assert_eq!(double.the_gets(), 2);
     assert_eq!(double.the_heads(), 0);
+    println!(
+        "ignored source_bytes={} served_bytes={} gets={} heads={}",
+        double.source_bytes.load(Ordering::SeqCst),
+        counts.bytes_served,
+        double.the_gets(),
+        double.the_heads()
+    );
 }
 
 #[tokio::test]
@@ -760,6 +883,80 @@ async fn whole_read_is_not_subject_to_range_stall_limit() {
     );
     session.close().await.unwrap();
     double.wait_until_source_stops().await;
+}
+
+#[tokio::test]
+async fn bare_http_416_is_a_length_mismatch_for_both_range_paths() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::Bare416).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+    let expected = BlobError::LengthMismatch {
+        expected: 1024,
+        found: 0,
+    };
+    assert_eq!(
+        store.read_range(&digest, 4096, 1024).await.unwrap_err(),
+        expected
+    );
+    let error = match store
+        .open_read(&digest, ReadRequest::the_range(4096, 1024))
+        .await
+    {
+        Ok(_) => panic!("a 416 must not open a session"),
+        Err(error) => error,
+    };
+    assert_eq!(error, expected);
+    assert_eq!(double.the_gets(), 2);
+    assert_eq!(double.the_heads(), 0);
+    assert_eq!(double.source_bytes.load(Ordering::SeqCst), 0);
+    let counts = store.the_read_route_snapshot();
+    assert_eq!(counts.range_gets, 2);
+    assert_eq!(counts.bytes_served, 0);
+    assert_eq!(counts.integrity_failures, 2);
+}
+
+#[tokio::test]
+async fn dropping_a_stalled_range_request_closes_the_source() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::ShortStall).await;
+    let client = double.a_client_with_stall_protection(false).await;
+    let store = S3BlobStore::new(client, S3BlobConfig::new("range-test")).unwrap();
+    let digest = ContentDigest::of_bytes(&body);
+    let request = tokio::spawn(async move { store.read_range(&digest, 4096, 1024).await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while double.source_bytes.load(Ordering::SeqCst) != 1023 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("source sent the prefix");
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    double.wait_until_source_stops().await;
+    assert_eq!(double.the_gets(), 1);
+    assert_eq!(double.the_heads(), 0);
+    assert_eq!(double.source_bytes.load(Ordering::SeqCst), 1023);
+}
+
+#[tokio::test]
+async fn short_206_body_is_a_length_mismatch() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::ShortBody).await;
+    let store = double.a_store().await;
+    let digest = ContentDigest::of_bytes(&body);
+    let error = store.read_range(&digest, 4096, 1024).await.unwrap_err();
+    assert_eq!(
+        error,
+        BlobError::LengthMismatch {
+            expected: 1024,
+            found: 1023
+        }
+    );
+    assert_eq!(double.source_bytes.load(Ordering::SeqCst), 1023);
+    assert_eq!(double.the_gets(), 1);
+    assert_eq!(double.the_heads(), 0);
+    assert_eq!(store.the_read_route_snapshot().integrity_failures, 1);
 }
 
 /// The empty interval spends the only HEAD the contract allows, and no
