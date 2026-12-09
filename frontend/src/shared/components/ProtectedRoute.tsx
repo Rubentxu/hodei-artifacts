@@ -1,20 +1,16 @@
-import type { ReactNode } from 'react';
+import { useEffect, type ReactNode } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
-import { useAuth } from '@/shared/stores/auth.store';
+import { useAuth, useAuthStore } from '@/shared/stores/auth.store';
 import { Spinner } from '@/components/ui/Spinner';
 
 interface ProtectedRouteProps {
   children: ReactNode;
   requireAuth?: boolean;
-  requiredRole?: string | string[];
-  fallback?: ReactNode;
 }
 
 export const ProtectedRoute = ({
   children,
   requireAuth = true,
-  requiredRole,
-  fallback,
 }: ProtectedRouteProps) => {
   const { isAuthenticated, isLoading, user, token } = useAuth();
   const location = useLocation();
@@ -39,32 +35,6 @@ export const ProtectedRoute = ({
     return <Navigate to="/" replace />;
   }
 
-  // Check role-based access
-  if (requiredRole && hasActiveSession) {
-    const hasRequiredRole = Array.isArray(requiredRole)
-      ? requiredRole.includes(user?.role || '')
-      : user?.role === requiredRole;
-
-    if (!hasRequiredRole) {
-      // Show fallback or inline access-denied alert (never navigate to non-existent /unauthorized)
-      if (fallback) {
-        return <>{fallback}</>;
-      }
-
-      return (
-        <div
-          role="alert"
-          className="mx-auto my-12 max-w-md rounded-lg border border-red-200 bg-red-50 p-6 text-center text-red-900"
-        >
-          <h1 className="text-lg font-semibold">Access denied</h1>
-          <p className="mt-2 text-sm">
-            You do not have permission to view this page.
-          </p>
-        </div>
-      );
-    }
-  }
-
   return <>{children}</>;
 };
 
@@ -73,38 +43,130 @@ export const AuthRequired = ({ children }: { children: ReactNode }) => (
   <ProtectedRoute requireAuth={true}>{children}</ProtectedRoute>
 );
 
-export const AdminRequired = ({ children }: { children: ReactNode }) => (
-  <ProtectedRoute requireAuth={true} requiredRole="admin">
-    {children}
-  </ProtectedRoute>
-);
-
 export const PublicOnly = ({ children }: { children: ReactNode }) => (
   <ProtectedRoute requireAuth={false}>{children}</ProtectedRoute>
 );
 
+/**
+ * The refusal of the service, as the console shows it.
+ *
+ * A 403 is not the end of the session: the principal is signed in, and
+ * only the administrative area is closed to it. Nothing here clears the
+ * credential and nothing here sends the principal away.
+ */
+const AdministrativeDenied = () => (
+  <div
+    role="alert"
+    data-testid="administrative-denied"
+    className="mx-auto my-12 max-w-md rounded-lg border border-red-200 bg-red-50 p-6 text-center text-red-900"
+  >
+    <h1 className="text-lg font-semibold">Access denied</h1>
+    <p className="mt-2 text-sm">
+      The service refused this principal for the administrative surface (403).
+      Your session stays open: only the administration area is closed to you.
+    </p>
+  </div>
+);
+
+/**
+ * The absence of an answer, as the console shows it.
+ *
+ * The service did not say that the principal may not administer, and it did
+ * not say that it may: it did not answer. The console does not fill the
+ * gap with a permission, and it does not call the absence a refusal
+ * either.
+ */
+const AdministrativeUndetermined = ({ onRetry }: { onRetry: () => void }) => (
+  <div
+    role="alert"
+    data-testid="administrative-undetermined"
+    className="mx-auto my-12 max-w-md rounded-lg border border-amber-200 bg-amber-50 p-6 text-center text-amber-900"
+  >
+    <h1 className="text-lg font-semibold">
+      The administrative surface could not be checked
+    </h1>
+    <p className="mt-2 text-sm">
+      The service did not answer whether this principal may administer, so the
+      console does not assume that it may. Your session stays open.
+    </p>
+    <button
+      type="button"
+      onClick={onRetry}
+      className="mt-4 rounded-md border border-amber-300 px-3 py-1.5 text-sm font-medium"
+    >
+      Try again
+    </button>
+  </div>
+);
+
+/**
+ * The gate of the administrative surface.
+ *
+ * The console asks the service what the principal may do and shows the
+ * administrative area only when the service admitted it. A valid
+ * credential is not a permission: the gate opens for the principal the
+ * service admits, and it closes for everybody else, with the reason the
+ * service gave.
+ */
+export const AdministrativeRequired = ({
+  children,
+}: {
+  children: ReactNode;
+}) => {
+  const { isAuthenticated, isLoading, user, token } = useAuth();
+  const location = useLocation();
+  const hasActiveSession = isAuthenticated && Boolean(token ?? user);
+  const capability = useAuthStore(state => state.administrativeCapability);
+  const probe = useAuthStore(state => state.probeAdministrativeCapability);
+
+  useEffect(() => {
+    if (!hasActiveSession) return;
+    if (capability !== 'unknown') return;
+    void probe();
+  }, [capability, hasActiveSession, probe]);
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen flex items-center justify-center">
+        <Spinner size="lg" />
+      </div>
+    );
+  }
+
+  if (!hasActiveSession) {
+    return <Navigate to="/login" state={{ from: location }} replace />;
+  }
+
+  if (capability === 'granted') {
+    return <>{children}</>;
+  }
+
+  if (capability === 'denied') {
+    return <AdministrativeDenied />;
+  }
+
+  if (capability === 'undetermined') {
+    return <AdministrativeUndetermined onRetry={() => void probe()} />;
+  }
+
+  // The service has not answered yet: the question is in flight.
+  return (
+    <div className="min-h-screen flex items-center justify-center">
+      <Spinner size="lg" />
+    </div>
+  );
+};
+
 // Hook version for programmatic access control
 export const useRouteGuard = () => {
   const { isAuthenticated, isLoading, user } = useAuth();
-
-  const hasRole = (role: string | string[]): boolean => {
-    if (isLoading || !isAuthenticated) return false;
-
-    return Array.isArray(role)
-      ? role.includes(user?.role || '')
-      : user?.role === role;
-  };
-
-  const hasAnyRole = (roles: string[]): boolean => {
-    return roles.some(role => hasRole(role));
-  };
+  const capability = useAuthStore(state => state.administrativeCapability);
 
   return {
     isAuthenticated,
     isLoading,
     user,
-    hasRole,
-    hasAnyRole,
-    isAdmin: hasRole('admin'),
+    capability,
+    canAdminister: capability === 'granted',
   };
 };

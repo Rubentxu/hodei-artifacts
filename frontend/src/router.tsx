@@ -24,7 +24,10 @@ import ConsoleAccountUsagePage from '@/pages/console/ConsoleAccountUsagePage';
 import ConsolePolicyStudioPage from '@/pages/console/ConsolePolicyStudioPage';
 
 import { MainLayout } from '@/components/templates/MainLayout';
-import { AuthRequired } from '@/shared/components/ProtectedRoute';
+import {
+  AdministrativeRequired,
+  AuthRequired,
+} from '@/shared/components/ProtectedRoute';
 
 export const routeConfig: RouteObject[] = [
   {
@@ -84,9 +87,15 @@ export const routeConfig: RouteObject[] = [
         element: <SearchPage />,
       },
       {
-        // Administration hub
+        // Administration hub. The area is administrative, so it opens only
+        // for a principal the service admits to the administrative surface:
+        // a valid credential is not a permission.
         path: '/admin',
-        element: <AdminPage />,
+        element: (
+          <AdministrativeRequired>
+            <AdminPage />
+          </AdministrativeRequired>
+        ),
       },
       {
         // Registry Admin (/api/v1/repositories) — semantically distinct from Catalog Repositories
@@ -103,7 +112,11 @@ export const routeConfig: RouteObject[] = [
       },
       {
         path: '/admin/users',
-        element: <UsersPage />,
+        element: (
+          <AdministrativeRequired>
+            <UsersPage />
+          </AdministrativeRequired>
+        ),
       },
       {
         path: '/users',
@@ -119,7 +132,11 @@ export const routeConfig: RouteObject[] = [
       },
       {
         path: '/settings/policies',
-        element: <PoliciesPage />,
+        element: (
+          <AdministrativeRequired>
+            <PoliciesPage />
+          </AdministrativeRequired>
+        ),
       },
       {
         path: '/policies',
