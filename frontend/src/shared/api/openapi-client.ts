@@ -43,8 +43,14 @@ import type {
   PackageType,
 } from '@/shared/types/openapi-generated.types';
 
+import { openApiBaseUrl } from '@/shared/lib/runtimeConfig';
+
 // ===== CONFIGURACIÓN DEL CLIENTE =====
-const API_BASE_URL = 'http://localhost:8080/v2';
+// The address of the registry of the OpenAPI descriptions is the one the
+// service wrote into the document that opened the console, and not a
+// value compiled here: a build that carried an address would only be
+// valid on the machine that built it.
+const API_BASE_URL = openApiBaseUrl();
 
 // Interfaz para el cliente API
 export interface OpenAPIClient {

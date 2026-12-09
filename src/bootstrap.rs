@@ -99,6 +99,14 @@ pub async fn bootstrap(
     config
         .preflight_storage()
         .map_err(|error| BootstrapError::Initialization(format!("storage preflight: {error}")))?;
+    // The console is checked in the same spirit as the storage: a
+    // deployment that declares a console and does not have one stops
+    // instead of answering an API without an interface and calling it a
+    // deployment.
+    config
+        .console
+        .preflight()
+        .map_err(|error| BootstrapError::Initialization(format!("console preflight: {error}")))?;
 
     // Step 1: the profile. The graph is the only authority of the metadata
     // (HSP-209, HSP-314 F4).

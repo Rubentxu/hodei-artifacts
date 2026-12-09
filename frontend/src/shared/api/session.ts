@@ -16,6 +16,7 @@
 
 import axios, { type AxiosInstance } from 'axios';
 
+import { apiBaseUrl } from '@/shared/lib/runtimeConfig';
 import type { User } from '@/shared/types';
 
 /** The session the service opened for a credential. */
@@ -61,7 +62,7 @@ export class SessionRefusalError extends Error {
  * to pass its own verification.
  */
 const verifier: AxiosInstance = axios.create({
-  baseURL: '/api/v1',
+  baseURL: apiBaseUrl(),
   timeout: 30000,
   headers: { 'Content-Type': 'application/json' },
 });

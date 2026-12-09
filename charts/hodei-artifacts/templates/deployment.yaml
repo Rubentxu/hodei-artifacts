@@ -195,6 +195,17 @@ spec:
               value: {{ .Values.config.logging.level | quote }}
             - name: HODEI_LOGGING__FORMAT
               value: {{ .Values.config.logging.format | quote }}
+            {{- /* The console: the build of static files that the image
+            ships and that this same service serves, from this same
+            origin. The address of the API is written into the document
+            that opens the console at runtime, so the same build serves
+            every deployment. */}}
+            {{- if .Values.console.enabled }}
+            - name: HODEI_CONSOLE__ROOT
+              value: {{ .Values.console.root | quote }}
+            - name: HODEI_CONSOLE__API_BASE_URL
+              value: {{ .Values.console.apiBaseUrl | quote }}
+            {{- end }}
             {{- /* The StorageBinding declares ONE authority: s3 (external or
             in-cluster Garage) or the filesystem PVC. No silent fallback. */}}
             {{- if eq $binding.backend "filesystem" }}

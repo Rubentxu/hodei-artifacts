@@ -8,7 +8,10 @@
  *
  * The paths are relative on purpose: the development server proxies
  * `/api` to the service, and the service that serves the console is the
- * same one that serves the API.
+ * same one that serves the API. The address of the API is the one the
+ * service wrote into the document that opened the console, and not a
+ * value compiled here: a build that carried an address would only be
+ * valid on the machine that built it.
  */
 
 import axios, {
@@ -16,6 +19,7 @@ import axios, {
   type InternalAxiosRequestConfig,
 } from 'axios';
 
+import { apiBaseUrl } from '@/shared/lib/runtimeConfig';
 import { useAuthStore } from '@/shared/stores/auth.store';
 import { encodeAssetPath } from '../lib/packageReference';
 import type {
@@ -103,7 +107,7 @@ export const attachSessionGuard = (instance: AxiosInstance): void => {
 };
 
 const client: AxiosInstance = axios.create({
-  baseURL: '/api/v1',
+  baseURL: apiBaseUrl(),
   timeout: 30000,
   headers: { 'Content-Type': 'application/json' },
 });

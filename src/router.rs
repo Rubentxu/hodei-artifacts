@@ -110,7 +110,7 @@ pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
         .route("/health/live", get(liveness))
         .with_state(app_state.clone());
 
-    Router::new()
+    let mut router = Router::new()
         // Health check endpoints
         .merge(health)
         // The service discovery the Terraform CLI does at the host root:
@@ -165,7 +165,33 @@ pub fn build_router(app_state: AppState, config: &AppConfig) -> Router {
             StatusCode::REQUEST_TIMEOUT,
             Duration::from_secs(config.server.request_timeout_secs),
         ))
-        .layer(cors_layer(config))
+        .layer(cors_layer(config));
+
+    // The web console: the paths that belong to no surface of the service
+    // are answered by the build of the console, and the routes of the
+    // application are answered by the document that opens it. The paths
+    // of the service keep their own answers: the console never captures
+    // them.
+    match crate::console::ConsoleAssets::the_console(&config.console) {
+        Ok(Some(assets)) => {
+            tracing::info!(
+                base_path = %assets.base_path(),
+                api_base_url = %assets.api_base_url(),
+                "the web console is served by this service"
+            );
+            router = router.fallback_service(crate::console::ConsoleFallback::new(assets));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            // The boot refuses a deployment that declares a console and
+            // does not have one; this is the path of a service that was
+            // wired without the boot, and it says what is wrong instead
+            // of answering as if there were no console.
+            tracing::error!(%error, "the console was declared but cannot be served");
+        }
+    }
+
+    router
 }
 
 /// Fail closed on the administrative surface.

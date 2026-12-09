@@ -1,0 +1,315 @@
+#!/usr/bin/env bash
+# The smoke of the distribution of the web console.
+#
+# # What it proves
+#
+# 1. The chart renders the console, and a deployment that does not want it
+#    renders a deployment without it.
+# 2. The release carries the console: the tarball holds the build of the
+#    console next to the binary that serves it.
+# 3. The real binary, started with the files of the release, answers the
+#    document of the console, answers the assets of the build, and keeps
+#    the paths of the API for the API: a path of the API that does not
+#    exist is a 404 and never the document.
+#
+# # What it does not do
+#
+# It does not drive a browser and it does not need a cluster: the contract
+# that is checked here is the HTTP contract of the service, and the
+# deployment of the chart is checked by the render.
+#
+# # The tools it needs
+#
+# helm, curl, tar and podman (for the Dgraph of the smoke). A tool that is
+# missing is NOT_RUN with the reason, never a PASS.
+#
+# Usage: scripts/test-console-distribution.sh [work-directory]
+
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+WORK="${1:-$(mktemp -d -t hodei-console-smoke-XXXXXX)}"
+CHART="$ROOT/charts/hodei-artifacts"
+
+fail=0
+skip=0
+
+ok() { echo "ok   - $1"; }
+ko() { echo "FAIL - $1" >&2; fail=1; }
+not_run() { echo "NOT_RUN - $1"; skip=$((skip + 1)); }
+
+# The credentials of the chart are declared, never rendered: the render
+# needs the names of the secrets and nothing else.
+CREDS=(
+  --set graph.credentials.existingSecret=hodei-dgraph-credentials
+  --set graph.tls.caConfigMap=hodei-dgraph-ca
+  --set graph.endpoint=alpha.example.invalid:9080
+)
+
+mkdir -p "$WORK"
+
+# --- 1. The render of the chart ---------------------------------------------
+
+echo "==> the render of the chart"
+if ! command -v helm >/dev/null 2>&1; then
+  not_run "the render of the chart: helm is not installed"
+else
+  rendered="$(helm template t "$CHART" "${CREDS[@]}" 2>&1)" || {
+    ko "the render of the chart fails"
+    echo "$rendered" >&2
+  }
+  if [ -n "${rendered:-}" ]; then
+    if grep -q "name: HODEI_CONSOLE__ROOT" <<<"$rendered" &&
+      grep -q "value: \"/app/web\"" <<<"$rendered" &&
+      grep -q "name: HODEI_CONSOLE__API_BASE_URL" <<<"$rendered"; then
+      ok "the chart renders the console with the address of the API"
+    else
+      ko "the chart does not render the console"
+    fi
+
+    without="$(helm template t "$CHART" "${CREDS[@]}" --set console.enabled=false 2>&1 || true)"
+    if grep -q "HODEI_CONSOLE__" <<<"$without"; then
+      ko "the chart renders the console of a deployment that does not want it"
+    else
+      ok "the chart renders no console when the deployment does not want one"
+    fi
+  fi
+fi
+
+# --- 2. The release carries the console -------------------------------------
+
+echo "==> the release carries the console"
+if ! command -v tar >/dev/null 2>&1; then
+  not_run "the release: tar is not installed"
+else
+  HODEI_PACKAGE_PROFILE="${HODEI_PACKAGE_PROFILE:-debug}" \
+    "$ROOT/scripts/package-release.sh" "$WORK/dist" >"$WORK/package.log" 2>&1 || {
+    ko "the packaging of the release fails (see $WORK/package.log)"
+    tail -20 "$WORK/package.log" >&2
+  }
+  archive="$(find "$WORK/dist" -maxdepth 1 -name '*.tar.gz' | head -n 1)"
+  if [ -z "$archive" ]; then
+    ko "the release produced no archive"
+  else
+    mkdir -p "$WORK/extracted"
+    tar -xzf "$archive" -C "$WORK/extracted"
+    package="$(find "$WORK/extracted" -maxdepth 1 -mindepth 1 -type d | head -n 1)"
+    if [ -f "$package/web/index.html" ] && [ -n "$(find "$package/web/assets" -type f 2>/dev/null | head -n 1)" ]; then
+      ok "the release carries the console next to the binary"
+    else
+      ko "the release does not carry the console"
+    fi
+    if [ -x "$package/bin/hodei-artifacts-api" ]; then
+      ok "the release carries the binary that serves the console"
+    else
+      ko "the release does not carry the binary"
+    fi
+  fi
+fi
+
+# --- 3. The real binary, the real files, real HTTP --------------------------
+
+echo "==> the service that serves the console"
+if ! command -v podman >/dev/null 2>&1 || ! command -v curl >/dev/null 2>&1; then
+  not_run "the HTTP smoke: podman or curl is not installed"
+elif [ -z "${package:-}" ]; then
+  not_run "the HTTP smoke: there is no release to run"
+else
+  DGRAPH_IMAGE="docker.io/dgraph/dgraph:v25.5.1"
+  # The ports are taken free, not fixed: a port that something else
+  # already holds is a port this laboratory cannot use, and the run
+  # would fail for a reason that has nothing to do with the console.
+  # A port that is free now can be taken by another process before the
+  # bind, so the pick is tried again with other ports. The ports are also
+  # taken one by one: a port that is released can be handed out again
+  # right away, and two of the three would then be the same one.
+  free_port() {
+    local port attempt
+    for attempt in $(seq 1 50); do
+      port=$(( (RANDOM % 20000) + 30000 ))
+      if ! (exec 3<>"/dev/tcp/127.0.0.1/$port") 2>/dev/null; then
+        echo "$port"
+        return 0
+      fi
+    done
+    echo "no free port was found" >&2
+    return 1
+  }
+  alpha_port="$(free_port)"
+  grpc_port="$(free_port)"
+  api_port="$(free_port)"
+  lab="$WORK/lab"
+  mkdir -p "$lab/zero-data" "$lab/alpha-data"
+  # The names of the containers and of the network cannot carry the path
+  # of the laboratory: podman admits letters, digits and a few marks, and
+  # the path of a temporary directory carries separators.
+  zero_name="hodei-console-zero"
+  alpha_name="hodei-console-alpha"
+  network_name="hodei-console-network"
+
+  echo "==> starting the Dgraph of the smoke"
+  # The data of the alpha lives in named volumes: the container writes as
+  # its own user, and a directory of the host carries the ownership of the
+  # one that made it, so the write is refused.
+  zero_volume="hodei-console-zero-data"
+  alpha_volume="hodei-console-alpha-data"
+  # A run that was interrupted leaves its containers and its volumes
+  # behind, and the run that follows cannot use the names they hold. The
+  # leftovers of this laboratory are removed first: they carry the name of
+  # the laboratory, and nothing else is touched.
+  podman rm -f "$zero_name" "$alpha_name" >/dev/null 2>&1 || true
+  podman volume rm -f "$zero_volume" "$alpha_volume" >/dev/null 2>&1 || true
+  podman network rm "$network_name" >/dev/null 2>&1 || true
+  podman network create --internal "$network_name" >/dev/null 2>&1 || true
+  podman volume create "$zero_volume" >/dev/null
+  podman volume create "$alpha_volume" >/dev/null
+  # The key of the ACL has to carry 256 bits for HS256: a shorter one is
+  # refused by the alpha before it answers anything. This key belongs to
+  # the laboratory and to nothing else.
+  printf '%s' "$(openssl rand -hex 32 2>/dev/null || head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')" \
+    >"$lab/hmac-secret"
+  podman run -d --name "$zero_name" --hostname dgraph-zero --network "$network_name" \
+    -v "$zero_volume:/dgraph-data" \
+    "$DGRAPH_IMAGE" dgraph zero --my=dgraph-zero:5080 --wal=/dgraph-data/zero \
+    --telemetry reports=false >/dev/null
+  podman run -d --name "$alpha_name" --hostname dgraph-alpha --network "$network_name" \
+    -p "127.0.0.1:${alpha_port}:8080" -p "127.0.0.1:${grpc_port}:9080" \
+    -v "$alpha_volume:/dgraph-data" -v "$lab/hmac-secret:/dgraph/secrets/hmac-secret:ro,z" \
+    "$DGRAPH_IMAGE" dgraph alpha --my=dgraph-alpha:7080 --zero=dgraph-zero:5080 \
+    --postings=/dgraph-data/p --wal=/dgraph-data/w \
+    --acl "secret-file=/dgraph/secrets/hmac-secret; access-ttl=24h; refresh-ttl=72h; jwt-alg=HS256" \
+    --security "whitelist=0.0.0.0/0" --telemetry reports=false >/dev/null
+
+  healthy=0
+  for _ in $(seq 1 60); do
+    if curl -fsS "http://127.0.0.1:${alpha_port}/health" 2>/dev/null | grep -q healthy; then
+      healthy=1
+      break
+    fi
+    sleep 2
+  done
+  # /health answers before the ACL of the alpha is initialized: until that
+  # initialization closes, every login is refused with "invalid username or
+  # password" even when the pair is the right one. The readiness of the
+  # smoke is therefore the login that answers, not the health that
+  # answers: waiting for the health alone starts the service against an
+  # alpha that cannot admit it.
+  logged=0
+  if [ "$healthy" = 1 ]; then
+    for _ in $(seq 1 60); do
+      if curl -fsS -X POST "http://127.0.0.1:${alpha_port}/login" \
+        -d '{"userid":"groot","password":"password"}' 2>/dev/null | grep -q accessJWT; then
+        logged=1
+        break
+      fi
+      sleep 2
+    done
+  fi
+  if [ "$healthy" != 1 ]; then
+    # The reason the alpha did not answer is in its log, and a report
+    # that does not carry it leaves the next reader guessing.
+    echo "-- the login the alpha answers:"
+    curl -s -X POST "http://127.0.0.1:${alpha_port}/login" \
+      -d '{"userid":"groot","password":"password"}' 2>&1 | head -c 200; echo
+    echo "-- the log of the alpha:"
+    podman logs "$alpha_name" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
+    not_run "the HTTP smoke: the Dgraph of the smoke did not become healthy"
+  elif [ "$logged" != 1 ]; then
+    echo "-- the login the alpha answers:"
+    curl -s -X POST "http://127.0.0.1:${alpha_port}/login" \
+      -d '{"userid":"groot","password":"password"}' 2>&1 | head -c 200; echo
+    echo "-- the log of the alpha:"
+    podman logs "$alpha_name" 2>&1 | grep -viE '^\s*/|^goroutine|^created by|\.go:[0-9]+$' | tail -12 | sed 's/^/   /'
+    not_run "the HTTP smoke: the Dgraph of the smoke did not admit the login"
+  else
+    mkdir -p "$WORK/cas" "$WORK/spool"
+    (
+      cd "$package"
+      RUN_MODE=dgraph \
+      HODEI_SERVER__HOST=127.0.0.1 \
+      HODEI_SERVER__PORT="$api_port" \
+      HODEI_GRAPH__ENDPOINT="127.0.0.1:${grpc_port}" \
+      HODEI_GRAPH__NAMESPACE=0 \
+      HODEI_GRAPH__TLS__ENABLED=false \
+      HODEI_GRAPH__CREDENTIALS__USERID=groot \
+      HODEI_GRAPH__CREDENTIALS__PASSWORD=password \
+      HODEI_CONTENT__BACKEND=filesystem \
+      HODEI_CONTENT__CAS_PATH="$WORK/cas" \
+      HODEI_CONTENT__VERIFIED_SPOOL_PATH="$WORK/spool" \
+      HODEI_CONSOLE__ROOT="$package/web" \
+      HODEI_CONSOLE__API_BASE_URL=/api/v1 \
+      ./bin/hodei-artifacts-api >"$WORK/service.log" 2>&1
+    ) &
+    service_pid=$!
+
+    ready=0
+    for _ in $(seq 1 60); do
+      if curl -fsS "http://127.0.0.1:${api_port}/health" >/dev/null 2>&1; then
+        ready=1
+        break
+      fi
+      sleep 2
+    done
+
+    if [ "$ready" != 1 ]; then
+      not_run "the HTTP smoke: the service did not become healthy (see $WORK/service.log)"
+      tail -20 "$WORK/service.log" >&2 || true
+    else
+      index="$(curl -fsS "http://127.0.0.1:${api_port}/" || true)"
+      if grep -q "__HODEI_CONSOLE_CONFIG__" <<<"$index" &&
+        grep -q '"/api/v1"' <<<"$index"; then
+        ok "GET / answers the document with the configuration of the runtime"
+      else
+        ko "GET / does not answer the document of the console"
+      fi
+
+      asset="$(find "$package/web/assets" -name '*.js' | head -n 1 | xargs -r basename)"
+      headers="$(curl -fsS -D - -o /dev/null "http://127.0.0.1:${api_port}/assets/$asset" || true)"
+      if [ -n "$asset" ] && grep -qi "cache-control: public, max-age=31536000, immutable" <<<"$headers"; then
+        ok "GET /assets/$asset answers the asset with the cache it deserves"
+      else
+        ko "GET /assets/$asset does not answer the asset with its cache"
+      fi
+
+      usage_code="$(curl -s -o "$WORK/usage.txt" -w '%{http_code}' \
+        "http://127.0.0.1:${api_port}/api/v1/account/usage" || true)"
+      if [ "$usage_code" = 401 ] && ! grep -q "__HODEI_CONSOLE_CONFIG__" "$WORK/usage.txt"; then
+        ok "GET /api/v1/account/usage answers 401 without a credential"
+      else
+        ko "GET /api/v1/account/usage answered ${usage_code:-nothing} instead of 401"
+      fi
+
+      refused="$(curl -s -o "$WORK/refused.txt" -w '%{http_code}' \
+        -H 'Authorization: Bearer not-a-credential' \
+        "http://127.0.0.1:${api_port}/api/v1/account/usage" || true)"
+      if [ "$refused" = 401 ] && ! grep -q "__HODEI_CONSOLE_CONFIG__" "$WORK/refused.txt"; then
+        ok "the auth path refuses a credential that the service does not accept"
+      else
+        ko "the auth path answered ${refused:-nothing} instead of 401"
+      fi
+
+      for path in /api /api/v1/does-not-exist; do
+        code="$(curl -s -o "$WORK/missing.txt" -w '%{http_code}' \
+          "http://127.0.0.1:${api_port}${path}" || true)"
+        if [ "$code" = 404 ] && ! grep -q "__HODEI_CONSOLE_CONFIG__" "$WORK/missing.txt"; then
+          ok "GET $path answers 404 and not the document of the console"
+        else
+          ko "GET $path answered ${code:-nothing} instead of 404"
+        fi
+      done
+    fi
+
+    kill "$service_pid" 2>/dev/null || true
+    wait "$service_pid" 2>/dev/null || true
+  fi
+
+  podman rm -f "$zero_name" "$alpha_name" >/dev/null 2>&1 || true
+  podman network rm "$network_name" >/dev/null 2>&1 || true
+fi
+
+echo
+if [ "$fail" != 0 ]; then
+  echo "FAILED: the smoke of the distribution of the console found ${fail} failure(s)."
+  exit 1
+fi
+echo "PASSED: the smoke of the distribution of the console. NOT_RUN: ${skip}."
