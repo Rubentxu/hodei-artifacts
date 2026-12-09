@@ -10,6 +10,10 @@
 //! and it does not measure the server. It measures **the store's own
 //! behavior on the wire**, call by call.
 
+#[allow(dead_code)]
+#[path = "common/memory_counter.rs"]
+mod memory_counter;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -612,6 +616,76 @@ async fn virtual_large_object_range_counts_source_and_output_buffers() {
 }
 
 #[tokio::test]
+async fn range_allocation_peak_is_bounded_in_an_isolated_client() {
+    const ENDPOINT_ENV: &str = "RANGE_ALLOCATION_TEST_ENDPOINT";
+    const CLIENT_PEAK_LIMIT: usize = 8 * 1024 * 1024;
+    const CONTROL_RESERVATION: usize = 32 * 1024 * 1024;
+    if let Ok(endpoint) = std::env::var(ENDPOINT_ENV) {
+        let double = TheDouble {
+            endpoint,
+            gets: Arc::new(AtomicUsize::new(0)),
+            heads: Arc::new(AtomicUsize::new(0)),
+            source_bytes: Arc::new(AtomicUsize::new(0)),
+            source_stopped: Arc::new(AtomicBool::new(false)),
+        };
+        let store = double.a_store().await;
+        let digest = ContentDigest::of_bytes(b"transport-only");
+        memory_counter::begin();
+        let control = Vec::<u8>::with_capacity(CONTROL_RESERVATION);
+        std::hint::black_box(&control);
+        drop(control);
+        let control_peak = memory_counter::the_peak_extra();
+        assert!(control_peak >= CONTROL_RESERVATION);
+        memory_counter::begin();
+        let window = store
+            .read_range(&digest, 1u64 << 30, VIRTUAL_CHUNK_BYTES as u64)
+            .await
+            .unwrap();
+        let client_peak = memory_counter::the_peak_extra();
+        assert_eq!(window.len(), VIRTUAL_CHUNK_BYTES);
+        assert!(
+            client_peak < CLIENT_PEAK_LIMIT,
+            "client allocation peak was {client_peak} bytes"
+        );
+        println!(
+            "client_peak={client_peak} control_peak={control_peak} client_limit={CLIENT_PEAK_LIMIT}"
+        );
+        return;
+    }
+    let double = TheDouble::serving(Arc::new(Vec::new()), Bend::VirtualRange).await;
+    let mut command = tokio::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "range_allocation_peak_is_bounded_in_an_isolated_client",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(ENDPOINT_ENV, &double.endpoint)
+        .kill_on_drop(true);
+    let grace = aws_sdk_s3::config::StalledStreamProtectionConfig::enabled()
+        .build()
+        .grace_period();
+    let result = tokio::time::timeout(grace + std::time::Duration::from_secs(5), command.output())
+        .await
+        .expect("isolated client exceeded its time budget")
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "client failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    print!("{}", String::from_utf8_lossy(&result.stdout));
+    assert_eq!(double.the_gets(), 1);
+    assert_eq!(double.the_heads(), 0);
+    assert_eq!(
+        double.source_bytes.load(Ordering::SeqCst),
+        VIRTUAL_CHUNK_BYTES
+    );
+}
+
+#[tokio::test]
 async fn ignored_range_is_refused_by_both_read_paths() {
     let body = Arc::new(the_pattern());
     let double = TheDouble::serving(Arc::clone(&body), Bend::IgnoreRange).await;
@@ -953,10 +1027,24 @@ async fn short_206_body_is_a_length_mismatch() {
             found: 1023
         }
     );
-    assert_eq!(double.source_bytes.load(Ordering::SeqCst), 1023);
-    assert_eq!(double.the_gets(), 1);
+    let mut session = store
+        .open_read(&digest, ReadRequest::the_range(4096, 1024))
+        .await
+        .unwrap();
+    let mut received = 0;
+    let session_error = loop {
+        match session.next_chunk().await {
+            Ok(Some(chunk)) => received += chunk.len(),
+            Err(error) => break error,
+            Ok(None) => panic!("a short body must not succeed"),
+        }
+    };
+    assert_eq!(session_error, error);
+    assert_eq!(received, 1023);
+    assert_eq!(double.source_bytes.load(Ordering::SeqCst), 2046);
+    assert_eq!(double.the_gets(), 2);
     assert_eq!(double.the_heads(), 0);
-    assert_eq!(store.the_read_route_snapshot().integrity_failures, 1);
+    assert_eq!(store.the_read_route_snapshot().integrity_failures, 2);
 }
 
 /// The empty interval spends the only HEAD the contract allows, and no
