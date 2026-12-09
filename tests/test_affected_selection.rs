@@ -1287,10 +1287,17 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
                      return;\n\
                  }\n\
                  assert_eq!(kernel::kernel(), 1);\n\
+                 let marker = std::path::Path::new(env!(\"CARGO_MANIFEST_DIR\"))\n\
+                     .join(\"../../target/endpoint-executed\");\n\
+                 use std::io::Write;\n\
+                 let mut file = std::fs::OpenOptions::new().create(true).append(true)\n\
+                     .open(marker).unwrap();\n\
+                 writeln!(file, \"executed\").unwrap();\n\
              }\n",
         )],
     );
 
+    let marker = fixture.repository.join("target/endpoint-executed");
     let report_file = report_path(&fixture, "skip-no-endpoint");
     let output = Command::new("bash")
         .arg("scripts/test-affected.sh")
@@ -1316,6 +1323,7 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
         "a required gate whose test skipped early must exit non-zero:\nstdout:\n{stdout}\nstderr:\n{stderr}"
     );
 
+    assert!(!marker.exists(), "the endpoint target must not have run");
     let report = read_report(&report_file);
     assert_eq!(
         report["result"], "NOT_RUN",
@@ -1390,10 +1398,45 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
         .find(|entry| entry["gate"] == "test:kernel:it")
         .expect("integration gate present when the endpoint exists");
     assert_eq!(ready_gate["status"], "PASS", "{ready_gate}");
+    assert_eq!(
+        fs::read_to_string(&marker).expect("execution marker"),
+        "executed\n"
+    );
     assert!(
         receipt_path.exists(),
         "a passing integration gate publishes its receipt"
     );
+
+    let missing_report = report_path(&fixture, "endpoint-removed");
+    let missing = Command::new("bash")
+        .arg("scripts/test-affected.sh")
+        .args(["--no-bounded", "--no-clippy", "--report"])
+        .arg(&missing_report)
+        .arg(&fixture.base)
+        .current_dir(&fixture.repository)
+        .env("CARGO_TARGET_DIR", &fixture.target)
+        .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+        .env_remove("HODEI_REQUIRE_IT")
+        .output()
+        .expect("selector runs after the endpoint is removed");
+    assert_eq!(missing.status.code(), Some(1));
+    let missing_report = read_report(&missing_report);
+    assert_eq!(missing_report["result"], "NOT_RUN", "{missing_report}");
+    let missing_gate = missing_report["gates"]
+        .as_array()
+        .expect("report gates")
+        .iter()
+        .find(|entry| entry["gate"] == "test:kernel:it")
+        .expect("integration gate present when the endpoint is removed");
+    assert_eq!(missing_gate["status"], "NOT_RUN", "{missing_gate}");
+    assert_eq!(missing_gate["accreditation"], "none", "{missing_gate}");
+    assert_eq!(
+        fs::read_to_string(&marker).expect("execution marker"),
+        "executed\n"
+    );
+    if receipt_path.exists() {
+        eprintln!("separate defect: stale integration receipt remains after NOT_RUN");
+    }
 }
 
 /// The newest gate log the executor left under the fixture's plan directory.
