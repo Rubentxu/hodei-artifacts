@@ -968,6 +968,7 @@ pub async fn list_servers(
             &repository,
             after.clone(),
             limit - servers.len(),
+            crate::handlers::mcp::the_walk_budget(limit - servers.len()),
         )
         .await?;
         examined += window.examined;
@@ -1262,26 +1263,28 @@ pub(crate) struct TheMirrorWindow {
 /// promises.
 ///
 /// A row is a document of the mirror when its path **and** its coordinates
-/// carry the same identity, the mark only the synchronization sets, and
-/// the record it names carries the digest of the very document the row
+/// carry the same identity, the mark only the synchronization sets, and the
+/// record it names carries the digest of the very document the row
 /// holds: an identity that does not add up is not half-served, it is the
 /// same refusal a composition whose records do not agree answers with.
+///
+/// The allowance is the number of rows the window may examine: the caller
+/// decides how many rows this window may spend, so a window that belongs
+/// to a member of a group pays the share of the budget of that member and
+/// not the whole of it.
 pub(crate) async fn the_window(
     state: &AppState,
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,
     after: Option<(String, String)>,
     take: usize,
+    allowance: usize,
 ) -> Result<TheMirrorWindow, Failure> {
     let (reader, _) = the_catalog(state)?;
     let account = context.account().as_str();
     let mut records: Vec<MirrorRecord> = Vec::new();
     let mut after = after;
     let mut more = false;
-    // The allowance of one window: the rows of the catalog the window may
-    // examine before it hands what it has. A mirror flooded with rows that
-    // are not servable cannot make one window read the whole mirror.
-    let allowance = crate::handlers::mcp::the_walk_budget(take);
     let mut examined = 0usize;
     while records.len() < take {
         let page = reader
