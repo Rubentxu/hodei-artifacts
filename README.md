@@ -27,7 +27,7 @@ Run an isolated local lab from the release archive — starts the server, mints 
 
 ```bash
 # VERSION and TARGET select the archive: see "Where the archive comes from" below.
-VERSION=0.2.0
+VERSION=0.7.0
 TARGET=x86_64-unknown-linux-gnu
 PKG="hodei-artifacts-api-$VERSION-$TARGET"
 
@@ -37,7 +37,7 @@ tar -xzf "$PKG.tar.gz" && cd "$PKG"
 ./community-quickstart.sh run
 ```
 
-**Where the archive comes from.** `VERSION` and `TARGET` are the two placeholders the block resolves (`TARGET` is `rustc -vV | sed -n 's/^host: //p'` on the machine that built it). Releases are published at <https://github.com/Rubentxu/hodei-artifacts/releases> as `hodei-artifacts-api-<version>-<target>.tar.gz` plus a `SHA256SUMS` file; for a release set `SUMS=SHA256SUMS` before the block (same `sha256sum` format as the `.tar.gz.sha256` that [`scripts/package-release.sh`](scripts/package-release.sh) writes next to the archive). The latest published release (`v0.2.0`) predates the community quickstart and does **not** ship `community-quickstart.sh`: until a newer release is published, build the archive from a checkout with `scripts/package-release.sh` (it writes `dist/hodei-artifacts-api-<version>-<target>.tar.gz` and its `.sha256`) and run the block from `dist/`. [`tests/hsp241_community_quickstart.rs`](tests/hsp241_community_quickstart.rs) extracts this very block and runs it against the archive that script produces, without `cargo` in `PATH`.
+**Where the archive comes from.** `VERSION` and `TARGET` are the two placeholders the block resolves (`TARGET` is `rustc -vV | sed -n 's/^host: //p'` on the machine that built it). Releases are published at <https://github.com/Rubentxu/hodei-artifacts/releases> as `hodei-artifacts-api-<version>-<target>.tar.gz` plus a `SHA256SUMS` file; for a release set `SUMS=SHA256SUMS` before the block (same `sha256sum` format as the `.tar.gz.sha256` that [`scripts/package-release.sh`](scripts/package-release.sh) writes next to the archive). The release published as `v0.7.0` **does** ship `community-quickstart.sh`, so the block above runs from the downloaded archive with no toolchain at all. [`tests/hsp241_community_quickstart.rs`](tests/hsp241_community_quickstart.rs) extracts this very block and runs it against the archive that script produces, without `cargo` in `PATH`.
 
 
 - **Full Quickstart Guide:** [`docs/community/quickstart.md`](docs/community/quickstart.md) (or from a source checkout: `scripts/community-quickstart.sh run --archive dist/hodei-artifacts-api-<version>-<target>.tar.gz`)

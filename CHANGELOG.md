@@ -11,8 +11,33 @@ compatibilidad de protocolo completa.
 
 ## [No publicado]
 
-Cambios que todavia no estan en una release. El formato sigue
-[Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/).
+Nada todavía.
+
+## [0.7.0] - 2026-12-09
+
+Baseline reconciliado tras la **revisión Lean Storage Review** (LSR-01..LSR-10), la
+**auditoría del 2026-12-08** y la **revisión Cloud-Native del 2026-12-08**
+(CNR-01..CNR-10). **No es GA** y **no declara paridad con Nexus CE**.
+
+La serie publicada no salta: `v0.3.0`..`v0.6.0` son etiquetas de hito que ya
+existen en el remoto y no llevan artefactos publicados, así que la release
+distribuida sigue la línea semántica de `v0.2.0` sin reescribir ninguna
+etiqueta existente.
+
+- La **lectura con propiedad real de bytes**: una sesión de lectura nativa en el almacén, con
+  permisos, y el recurso poseído por el trabajo que lo usa.
+- La **escritura multipart honesta**: los recursos los posee el trabajo real, no el handle.
+- La **publicación CAS honesta**: el sello del proveedor deja de decidir el veredicto del
+  contenido; la verificación hashea en vuelo —el objeto nunca entra entero en el proceso— y el
+  staging vive hasta que la publicación tiene veredicto terminal.
+- El **mantenimiento con límites reales**: las ocho verificaciones del mantenimiento son
+  incrementales y acotadas, con el techo aplicado durante la lectura.
+- La **consola** inicia sesión contra el servicio real: la credencial se verifica contra una
+  operación que el servicio sí sirve, y solo si el servicio la acepta se abre la sesión.
+- La **migración** conserva el destino que la petición eligió, y un conflicto del catálogo se
+  informa como conflicto, nunca como contenido ya presente.
+- La **CI local** declara en su segmentación los targets de prueba que las entregas añaden, para
+  que ninguna prueba se quede sin ejecutar.
 
 ### Changed
 
@@ -393,6 +418,28 @@ Cambios que todavia no estan en una release. El formato sigue
 - El **`build` del frontend no compilaba**: un fichero muerto con JSX en un
   `.ts` rompia el analizador. El fichero se ha borrado --no lo importaba
   nadie-- y el build vuelve a hacer su trabajo.
+
+### Corregido (revision Cloud-Native del 2026-12-08)
+
+- La **CA de Dgraph en el chart** se monta en un directorio reservado y con
+  nombre personalizable: las rutas inseguras y las colisiones se rechazan
+  con un diagnostico, y con TLS desactivado no hay volumen ni montaje. El
+  cliente abre la CA declarada al iniciar cada conexion y el arranque se
+  detiene nombrando el archivo cuando el material no sirve. El chart y el
+  producto declaran la misma ruta y el mismo nombre de servidor, y lo que se
+  renderiza es lo que el producto lee.
+- La **semantica de los rangos S3** ya no materializa el objeto ni se
+  diverge del origen: un rango es una lectura y nada mas, y una peticion
+  con rangos se lee igual por los dos caminos. La longitud se comprueba
+  antes de servir, y una lectura detenida agota su presupuesto y cierra el
+  origen en vez de esperar sin limite.
+- La **reserva del spool** se sostiene con su propio contrato, y el trabajo
+  que la usa es quien la tiene. Un fallo al liberarla no deja la reserva
+  colgada ni la lectura duplicada.
+- La **segmentacion de la CI** declara los targets de prueba que las
+  entregas anaden, para que ninguna prueba se quede sin ejecutar; y la
+  puerta del dia a dia deduce los paquetes afectados --y los que dependen
+  de ellos-- en vez de recorrer el arbol entero.
 
 ## [0.2.0] - 2026-10-24
 
