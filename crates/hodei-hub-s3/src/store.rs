@@ -2116,6 +2116,7 @@ impl BlobStore for S3BlobStore {
                         length: total,
                     },
                     stream: Some(got.body),
+                    range_stall_timeout: None,
                     counters: Arc::clone(&self.read_counters),
                     read: 0,
                     open: true,
@@ -2155,6 +2156,7 @@ impl BlobStore for S3BlobStore {
                         length: 0,
                     },
                     stream: None,
+                    range_stall_timeout: None,
                     counters: Arc::clone(&self.read_counters),
                     read: 0,
                     open: true,
@@ -2243,6 +2245,20 @@ impl BlobStore for S3BlobStore {
                         length: the_range.length,
                     },
                     stream: Some(got.body),
+                    // Use the client's configured grace when present. An
+                    // unconfigured or disabled client still needs a finite
+                    // range budget; the SDK builder supplies its default.
+                    range_stall_timeout: Some(
+                        self.client
+                            .config()
+                            .stalled_stream_protection()
+                            .map(|config| config.grace_period())
+                            .unwrap_or_else(|| {
+                                aws_sdk_s3::config::StalledStreamProtectionConfig::enabled()
+                                    .build()
+                                    .grace_period()
+                            }),
+                    ),
                     counters: Arc::clone(&self.read_counters),
                     read: 0,
                     open: true,
@@ -2798,18 +2814,44 @@ fn the_content_range_of(header: &str) -> Option<(u64, u64, u64)> {
 ///
 /// The session owns the body of the **one** GET its store spent at open:
 /// the transport's own stream, consumed part by part, so the process
-/// never holds the blob whole. Response headers establish the requested
+/// never holds the blob whole. Response headers declare the requested
 /// range before the first byte; body length is checked through its end.
-/// These transport checks do not verify the digest.
+/// A consistent but dishonest response is not detected by these checks:
+/// the session does not verify the digest.
 pub struct S3BlobReadSession {
     info: ReadSessionInfo,
     stream: Option<ByteStream>,
+    range_stall_timeout: Option<Duration>,
     /// The read route's counters (HSP-415 AC#1): the bytes the session
     /// delivers are served bytes, and a length lie it refuses is an
     /// observable integrity failure.
     counters: Arc<ReadRouteCounters>,
     read: u64,
     open: bool,
+}
+
+async fn read_body_chunk(
+    stream: &mut ByteStream,
+    timeout: Option<Duration>,
+) -> Result<Option<Bytes>, BlobError> {
+    let next = async {
+        loop {
+            match stream.try_next().await {
+                Ok(Some(chunk)) if chunk.is_empty() => continue,
+                result => break result,
+            }
+        }
+    };
+    let result = match timeout {
+        Some(grace) => tokio::time::timeout(grace, next).await.map_err(|_| {
+            S3BlobStore::unavailable(
+                "stream the content",
+                "the response body stalled beyond the grace period",
+            )
+        })?,
+        None => next.await,
+    };
+    result.map_err(|error| S3BlobStore::unavailable("stream the content", error))
 }
 
 #[async_trait::async_trait]
@@ -2834,7 +2876,7 @@ impl BlobReadSession for S3BlobReadSession {
                 return Err(BlobError::SessionClosed);
             }
         };
-        match stream.try_next().await {
+        match read_body_chunk(stream, self.range_stall_timeout).await {
             Ok(Some(chunk)) => {
                 let next_read = self.read.saturating_add(chunk.len() as u64);
                 if next_read > self.info.length {
@@ -2850,23 +2892,10 @@ impl BlobReadSession for S3BlobReadSession {
                     return Err(error);
                 }
                 if next_read == self.info.length {
-                    // Use the SDK's default stalled-stream grace period even
-                    // when the injected client disables its own protection.
-                    let grace = aws_sdk_s3::config::StalledStreamProtectionConfig::enabled()
-                        .build()
-                        .grace_period();
-                    let end = tokio::time::timeout(grace, async {
-                        loop {
-                            match stream.try_next().await {
-                                Ok(Some(extra)) if extra.is_empty() => continue,
-                                result => break result,
-                            }
-                        }
-                    })
-                    .await;
+                    let end = read_body_chunk(stream, self.range_stall_timeout).await;
                     match end {
-                        Ok(Ok(None)) => {}
-                        Ok(Ok(Some(extra))) => {
+                        Ok(None) => {}
+                        Ok(Some(extra)) => {
                             self.counters.the_integrity_failure();
                             self.open = false;
                             self.stream = None;
@@ -2875,18 +2904,10 @@ impl BlobReadSession for S3BlobReadSession {
                                 found: next_read.saturating_add(extra.len() as u64),
                             });
                         }
-                        Ok(Err(error)) => {
+                        Err(error) => {
                             self.open = false;
                             self.stream = None;
-                            return Err(S3BlobStore::unavailable("stream the content", error));
-                        }
-                        Err(_) => {
-                            self.open = false;
-                            self.stream = None;
-                            return Err(S3BlobStore::unavailable(
-                                "finish the content",
-                                "the response body did not end within the stalled-stream grace period",
-                            ));
+                            return Err(error);
                         }
                     }
                     self.stream = None;
@@ -2910,7 +2931,8 @@ impl BlobReadSession for S3BlobReadSession {
             }
             Err(error) => {
                 self.open = false;
-                Err(S3BlobStore::unavailable("stream the content", error))
+                self.stream = None;
+                Err(error)
             }
         }
     }

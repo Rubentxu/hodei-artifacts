@@ -49,6 +49,7 @@ enum Bend {
     WrongLength,
     ExactChunked,
     NoEnd,
+    ShortStall,
     ExtraChunk,
     IgnoreRange,
 }
@@ -111,6 +112,14 @@ impl TheDouble {
     }
 
     async fn a_client_with_stall_protection(&self, enabled: bool) -> Client {
+        let config = (!enabled).then(aws_sdk_s3::config::StalledStreamProtectionConfig::disabled);
+        self.a_client_with_protection(config).await
+    }
+
+    async fn a_client_with_protection(
+        &self,
+        protection: Option<aws_sdk_s3::config::StalledStreamProtectionConfig>,
+    ) -> Client {
         let credentials = Credentials::from_keys("test", "test", None);
         let sdk = aws_config::defaults(aws_config::BehaviorVersion::latest())
             .region(Region::new("us-east-1"))
@@ -120,10 +129,8 @@ impl TheDouble {
         let mut builder = aws_sdk_s3::config::Builder::from(&sdk)
             .endpoint_url(&self.endpoint)
             .force_path_style(true);
-        if !enabled {
-            builder = builder.stalled_stream_protection(
-                aws_sdk_s3::config::StalledStreamProtectionConfig::disabled(),
-            );
+        if let Some(protection) = protection {
+            builder = builder.stalled_stream_protection(protection);
         }
         let s3_config = builder.build();
         Client::from_conf(s3_config)
@@ -217,6 +224,21 @@ async fn serve(
     // Copied out of the lock: the guard must not cross an await.
     let bend_now = *bend.lock().expect("la torcedura no esta envenenada");
     match (bend_now, range.as_deref()) {
+        (Bend::ShortStall, None) => {
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            if stream.write_all(head.as_bytes()).await.is_err()
+                || stream.write_all(&body[..1023]).await.is_err()
+            {
+                return;
+            }
+            source_bytes.fetch_add(1023, Ordering::SeqCst);
+            let mut buffer = [0; 1];
+            let _ = stream.read(&mut buffer).await;
+            source_stopped.store(true, Ordering::SeqCst);
+        }
         (_, None) => {
             let head = format!(
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -237,6 +259,26 @@ async fn serve(
                 }
                 source_bytes.fetch_add(chunk.len(), Ordering::SeqCst);
             }
+        }
+        (Bend::ShortStall, Some(asked)) => {
+            let Some((start, end)) = the_range_bounds_of(asked) else {
+                return;
+            };
+            let head = format!(
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n",
+                body.len(),
+                end - start
+            );
+            if stream.write_all(head.as_bytes()).await.is_err()
+                || stream.write_all(&body[start..end]).await.is_err()
+                || stream.write_all(b"\r\n").await.is_err()
+            {
+                return;
+            }
+            source_bytes.fetch_add(end - start, Ordering::SeqCst);
+            let mut buffer = [0; 1];
+            let _ = stream.read(&mut buffer).await;
+            source_stopped.store(true, Ordering::SeqCst);
         }
         (Bend::ExactChunked | Bend::ExtraChunk | Bend::NoEnd, Some(asked)) => {
             let Some((start, end)) = the_range_bounds_of(asked) else {
@@ -633,11 +675,90 @@ async fn missing_body_end_is_bounded_even_without_sdk_stall_protection() {
         .unwrap()
         .unwrap_err();
     assert!(
-        matches!(&error, BlobError::Unavailable(message) if message.contains("did not end within the stalled-stream grace period"))
+        matches!(&error, BlobError::Unavailable(message) if message.contains("response body stalled beyond the grace period"))
     );
     assert_eq!(double.the_gets(), 1);
     assert_eq!(double.the_heads(), 0);
     assert_eq!(double.source_bytes.load(Ordering::SeqCst), 1024);
+    double.wait_until_source_stops().await;
+}
+
+#[tokio::test]
+async fn stalled_partial_range_is_bounded_without_sdk_stall_protection() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::ShortStall).await;
+    let client = double.a_client_with_stall_protection(false).await;
+    let store = S3BlobStore::new(client, S3BlobConfig::new("range-test")).unwrap();
+    let digest = ContentDigest::of_bytes(&body);
+    let grace = aws_sdk_s3::config::StalledStreamProtectionConfig::enabled()
+        .build()
+        .grace_period();
+    let error = tokio::time::timeout(
+        grace + std::time::Duration::from_secs(5),
+        store.read_range(&digest, 4096, 1024),
+    )
+    .await
+    .expect("a partial stalled response must not block indefinitely")
+    .unwrap_err();
+    assert!(matches!(error, BlobError::Unavailable(_)));
+    double.wait_until_source_stops().await;
+    assert_eq!(double.source_bytes.load(Ordering::SeqCst), 1023);
+    assert_eq!(double.the_gets(), 1);
+    assert_eq!(double.the_heads(), 0);
+}
+
+#[tokio::test]
+async fn range_uses_client_configured_grace_period() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::ShortStall).await;
+    let grace = std::time::Duration::from_millis(300);
+    let protection = aws_sdk_s3::config::StalledStreamProtectionConfig::enabled()
+        .is_enabled(false)
+        .grace_period(grace)
+        .build();
+    let client = double.a_client_with_protection(Some(protection)).await;
+    let store = S3BlobStore::new(client, S3BlobConfig::new("range-test")).unwrap();
+    let digest = ContentDigest::of_bytes(&body);
+    let start = tokio::time::Instant::now();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        store.read_range(&digest, 4096, 1024),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(matches!(error, BlobError::Unavailable(_)));
+    assert!(start.elapsed() >= grace);
+    double.wait_until_source_stops().await;
+}
+
+#[tokio::test]
+async fn whole_read_is_not_subject_to_range_stall_limit() {
+    let body = Arc::new(the_pattern());
+    let double = TheDouble::serving(Arc::clone(&body), Bend::ShortStall).await;
+    let grace = std::time::Duration::from_millis(300);
+    let protection = aws_sdk_s3::config::StalledStreamProtectionConfig::enabled()
+        .is_enabled(false)
+        .grace_period(grace)
+        .build();
+    let client = double.a_client_with_protection(Some(protection)).await;
+    let store = S3BlobStore::new(client, S3BlobConfig::new("range-test")).unwrap();
+    let digest = ContentDigest::of_bytes(&body);
+    let mut session = store
+        .open_read(&digest, ReadRequest::default())
+        .await
+        .unwrap();
+    let mut received = 0;
+    while received < 1023 {
+        received += session.next_chunk().await.unwrap().unwrap().len();
+    }
+    assert_eq!(received, 1023);
+    assert!(
+        tokio::time::timeout(grace * 2, session.next_chunk())
+            .await
+            .is_err()
+    );
+    session.close().await.unwrap();
     double.wait_until_source_stops().await;
 }
 
