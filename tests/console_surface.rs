@@ -45,8 +45,7 @@ const ASSET_BYTES: &str = "console.asset=function(e){return e};";
 
 /// A console on the disk, with the configuration that declares it.
 fn a_console(root: &std::path::Path) -> ConsoleFallback {
-    let assets = std::fs::create_dir_all(root.join("assets")).expect("the directory of the assets");
-    let _ = assets;
+    std::fs::create_dir_all(root.join("assets")).expect("the directory of the assets");
     std::fs::write(root.join("index.html"), INDEX_DOCUMENT).expect("the document");
     std::fs::write(root.join("assets").join("app-0123456789ab.js"), ASSET_BYTES)
         .expect("the asset");
