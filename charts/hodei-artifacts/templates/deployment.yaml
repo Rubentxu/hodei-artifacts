@@ -13,6 +13,26 @@
 {{- if ne (clean .Values.graph.tls.caCertPath) .Values.graph.tls.caCertPath -}}
 {{- fail "graph.tls.caCertPath must be a normalized absolute file path" -}}
 {{- end -}}
+{{- $caDir := dir .Values.graph.tls.caCertPath -}}
+{{- $mounts := list (dict "name" "tmp" "path" "/tmp") (dict "name" "verified-spool" "path" .Values.verifiedSpool.path) -}}
+{{- if eq $binding.backend "filesystem" -}}
+{{- $mounts = append $mounts (dict "name" "content" "path" $binding.casPath) -}}
+{{- end -}}
+{{- if .Values.contentHotCache.enabled -}}
+{{- $mounts = append $mounts (dict "name" "hot-cache" "path" "/var/hodei/hot-cache") -}}
+{{- end -}}
+{{- if $binding.caConfigMap -}}
+{{- $mounts = append $mounts (dict "name" "s3-ca" "path" "/etc/hodei/s3") -}}
+{{- end -}}
+{{- range .Values.extraVolumeMounts -}}
+{{- $mounts = append $mounts (dict "name" .name "path" .mountPath) -}}
+{{- end -}}
+{{- range $mounts -}}
+{{- $path := clean (toString .path) -}}
+{{- if or (eq $path "/") (eq $path $caDir) (hasPrefix (printf "%s/" $path) $caDir) (hasPrefix (printf "%s/" $caDir) $path) -}}
+{{- fail (printf "graph.tls.caCertPath mount directory %q overlaps API volume mount %q at %q" $caDir .name $path) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}
 {{- /* The verified spool: the product's quota inside the
 ephemeral disk must be coherent. The quota is what the product enforces

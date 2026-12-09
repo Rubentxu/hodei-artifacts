@@ -250,8 +250,11 @@ kubectl create configmap hodei-dgraph-ca --from-file=ca.crt=/ruta/a/ca.pem
 La clave se proyecta en `graph.tls.caCertPath` (por defecto
 `/etc/hodei/dgraph/ca.crt`) mediante un volumen de solo lectura disponible
 antes de arrancar la API. La ruta debe ser absoluta, normalizada y estar en
-un directorio dedicado, que el volumen cubrirá por completo. El ConfigMap y
-su clave deben existir: de lo contrario Kubernetes no arrancará el contenedor.
+un directorio dedicado, que el volumen cubrirá por completo. Con TLS activo,
+el render rechaza cualquier solapamiento de ese directorio con los demás
+montajes de la API, incluidos `extraVolumeMounts`, tanto si coinciden como si
+uno contiene al otro. El ConfigMap y su clave deben existir: de lo contrario
+Kubernetes no arrancará el contenedor.
 El render rechaza una referencia o ruta ausente. `graph.tls.serverName` debe
 coincidir con la identidad del certificado; configúralo para tu Alpha.
 Cambiar el contenido de la CA requiere reiniciar los pods para que el cliente
