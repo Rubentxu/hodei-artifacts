@@ -202,6 +202,19 @@ pub struct ReadSessionInfo {
 /// the transport's own buffers, which are bounded by the SDK's body.
 pub const READ_CHUNK_BYTES: usize = 64 * 1024;
 
+/// The largest chunk a strict reader accepts at receipt, whatever the
+/// transport's own contract is.
+///
+/// [`READ_CHUNK_BYTES`] is the contract of a read session that keeps
+/// it, but the transports that cannot keep it -- an object store's body
+/// is the transport's own buffer -- hand over chunks of their own
+/// size. This is the bound above which a source breaks the contract in
+/// a way that threatens the reader's memory: the chunk is refused **at
+/// receipt**, before the reader copies it into a buffer or hands it to
+/// the disk, because a reader that copies first has already paid for
+/// the memory.
+pub const READ_CHUNK_CEILING_BYTES: usize = 8 * 1024 * 1024;
+
 /// A native read in progress (HSP-401).
 ///
 /// The session is the reading counterpart of [`BlobWriteSession`]: it is
@@ -615,6 +628,21 @@ pub trait BlobStore: Send + Sync {
     /// error whether the store streams.
     fn opens_read_sessions(&self) -> bool {
         false
+    }
+
+    /// The store's own strict verification, when it has one.
+    ///
+    /// A store that can prove its content in ONE pass -- and fall back
+    /// to another source when the first does not prove itself -- needs
+    /// to stage the content before it serves it, and the reader that
+    /// asks for it must not stage it again: two copies of the same
+    /// content and two reservations of the same bytes are what this
+    /// seam avoids.
+    ///
+    /// `None` says the store has no such seam: the reader verifies it
+    /// the ordinary way, and the store is opened as a plain session.
+    fn the_verified_source(&self) -> Option<&dyn crate::verified_read::VerifiedContentSource> {
+        None
     }
 
     /// The byte-reclaim view, if the store has it.
