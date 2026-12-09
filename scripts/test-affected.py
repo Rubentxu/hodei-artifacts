@@ -2524,9 +2524,8 @@ def cmd_receipts_record(args):
     FAIL over an identical receipt_id DELETES the receipt: identical inputs
     with a different outcome mean the guarantee is not stable, and a stale
     PASS must never launder that. A NOT_RUN row (cancelled, skipped, or a
-    forced NOT_RUN for an undeclared omission) invalidates any receipt
-    stored for the same identity: a guarantee whose latest outcome is "it
-    did not run" must never be credited from a PASS that predates it.
+    forced NOT_RUN for an undeclared omission) archives the previous receipt
+    and revokes its active reference even when the inputs differ.
     """
     with open(args.plan, encoding="utf-8") as handle:
         plan = json.load(handle)
@@ -2654,48 +2653,32 @@ def cmd_receipts_record(args):
                 _write_receipt_atomically(stored, receipt_path)
                 reused += 1
         elif status == "NOT_RUN":
-            # A cancel/skip forces NOT_RUN AFTER a stored PASS over the same
-            # identity would let the next run credit a guarantee whose latest
-            # outcome was "it did not run": the stale receipt is deleted so
-            # the guarantee re-executes. A NOT_RUN whose identity cannot be
-            # recomputed also invalidates (fail closed: an unprovable
-            # receipt never survives a run that could not execute the
-            # guarantee). A NOT_RUN over DIFFERENT inputs leaves the stored
-            # receipt alone: it belongs to another state of the tree, not
-            # to this one.
-            stored_latest = None
+            # Preserve the old execution as history, but revoke its active
+            # reference even if current inputs differ. Otherwise switching back
+            # to those inputs can credit a PASS predating this NOT_RUN.
             if os.path.exists(receipt_path):
+                with open(receipt_path, "rb") as source:
+                    previous_bytes = source.read()
+                history = os.path.join(store_dir, "history")
+                name = safe_receipt_name(gate_name)
+                digest = hashlib.sha256(previous_bytes).hexdigest()
+                archived_path = os.path.join(history, f"{name}.{digest}.receipt.json")
                 try:
-                    with open(receipt_path, encoding="utf-8") as handle:
-                        stored_latest = json.load(handle)
-                except (OSError, json.JSONDecodeError):
-                    stored_latest = None
-                expected_id = decisions.get(gate_name, {}).get("receipt_id")
-                if not expected_id:
-                    try:
-                        expected_id = compute_receipt_id(
-                            gate, root, by_name, manifest, overlay_paths
-                        )
-                    except Exception:
-                        expected_id = None
-                if expected_id is None:
-                    reason_delete = "sin identidad computable"
-                elif (
-                    stored_latest is not None
-                    and stored_latest.get("receipt_id") == expected_id
-                ):
-                    reason_delete = "entradas identicas"
+                    previous = json.loads(previous_bytes)
+                except (ValueError, UnicodeDecodeError):
+                    previous = None
+                if isinstance(previous, dict) and _receipt_log_matches(previous):
+                    with open(previous["log"], "rb") as source:
+                        log_bytes = source.read()
+                    archived_log = os.path.join(history, f"{name}.{digest}.receipt.log")
+                    _write_bytes_atomically(archived_log, log_bytes)
+                    previous["original_log"] = previous["log"]
+                    previous["log"] = archived_log
+                    _write_receipt_atomically(previous, archived_path)
                 else:
-                    reason_delete = None
-                if reason_delete is not None:
-                    try:
-                        os.remove(receipt_path)
-                    except OSError:
-                        pass
-                    print(
-                        f"recibo invalidado por NOT_RUN ({reason_delete}): {gate_name}",
-                        file=sys.stderr,
-                    )
+                    _write_bytes_atomically(archived_path, previous_bytes)
+                os.remove(receipt_path)
+                print(f"recibo archivado e invalidado por NOT_RUN: {gate_name}", file=sys.stderr)
         elif status == "FAIL":
             # Identical inputs must not keep a PASS receipt after a FAIL:
             # delete it so the next run re-executes instead of laundering
