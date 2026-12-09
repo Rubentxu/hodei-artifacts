@@ -1304,6 +1304,7 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
         .current_dir(&fixture.repository)
         .env("CARGO_TARGET_DIR", &fixture.target)
         .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+        .env_remove("HODEI_REQUIRE_IT")
         .output()
         .expect("selector runs");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1321,15 +1322,31 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
         "a required gate with an early SKIP must produce NOT_RUN, never PASS: {report}"
     );
 
-    let kernel_gate = report["gates"]
-        .as_array()
-        .expect("report gates")
+    let report_gates = report["gates"].as_array().expect("report gates");
+    let pure_gate = report_gates
         .iter()
-        .find(|entry| entry["gate"] == "test:kernel")
-        .expect("test:kernel gate present");
+        .find(|entry| entry["gate"] == "test:kernel:pure")
+        .expect("the independent kernel targets must still run");
+    assert_eq!(pure_gate["status"], "PASS", "{pure_gate}");
+    let kernel_gate = report_gates
+        .iter()
+        .find(|entry| entry["gate"] == "test:kernel:it")
+        .unwrap_or_else(|| panic!("integration gate absent from report: {report}"));
+    assert_eq!(kernel_gate["mandatory"], true, "{kernel_gate}");
+    assert_eq!(kernel_gate["status"], "NOT_RUN", "{kernel_gate}");
+    assert_eq!(kernel_gate["accreditation"], "none", "{kernel_gate}");
     assert_eq!(
-        kernel_gate["status"], "NOT_RUN",
-        "test:kernel must be NOT_RUN when a test prints SKIP: {kernel_gate}"
+        kernel_gate["requirements"]["gated_targets"],
+        serde_json::json!(["endpoint_gate"]),
+        "the missing endpoint must block the intended target: {kernel_gate}"
+    );
+    assert!(
+        report["delivery_verdict"]["mandatory_not_run"]
+            .as_array()
+            .expect("mandatory not-run gates")
+            .iter()
+            .any(|gate| gate == "test:kernel:it"),
+        "the mandatory integration gate must prevent accreditation: {report}"
     );
     assert!(
         kernel_gate["note"]
@@ -1340,10 +1357,42 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
 
     let receipt_path = fixture
         .repository
-        .join("target/test-affected/receipts/test_kernel.receipt.json");
+        .join("target/test-affected/receipts/test_kernel_it.receipt.json");
     assert!(
         !receipt_path.exists(),
         "a gate that skipped without running its check must never publish a receipt"
+    );
+
+    let ready_report = report_path(&fixture, "endpoint-present");
+    let ready = Command::new("bash")
+        .arg("scripts/test-affected.sh")
+        .args(["--no-bounded", "--no-clippy", "--report"])
+        .arg(&ready_report)
+        .arg(&fixture.base)
+        .current_dir(&fixture.repository)
+        .env("CARGO_TARGET_DIR", &fixture.target)
+        .env("HODEI_GRAPH_IT_ENDPOINT", "fixture-endpoint")
+        .env_remove("HODEI_REQUIRE_IT")
+        .output()
+        .expect("selector runs with the fixture endpoint");
+    assert!(
+        ready.status.success(),
+        "the fixture endpoint should allow the target to run: {}\n{}",
+        String::from_utf8_lossy(&ready.stdout),
+        String::from_utf8_lossy(&ready.stderr)
+    );
+    let ready_report = read_report(&ready_report);
+    assert_eq!(ready_report["result"], "PASS", "{ready_report}");
+    let ready_gate = ready_report["gates"]
+        .as_array()
+        .expect("report gates")
+        .iter()
+        .find(|entry| entry["gate"] == "test:kernel:it")
+        .expect("integration gate present when the endpoint exists");
+    assert_eq!(ready_gate["status"], "PASS", "{ready_gate}");
+    assert!(
+        receipt_path.exists(),
+        "a passing integration gate publishes its receipt"
     );
 }
 
@@ -1399,6 +1448,7 @@ fn a_skip_marker_without_an_endpoint_story_is_still_not_run() {
         .current_dir(&fixture.repository)
         .env("CARGO_TARGET_DIR", &fixture.target)
         .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+        .env_remove("HODEI_REQUIRE_IT")
         .output()
         .expect("selector runs");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -1492,6 +1542,7 @@ fn without_captured_output_a_skip_marker_laundered_a_pass() {
         .current_dir(&fixture.repository)
         .env("CARGO_TARGET_DIR", &fixture.target)
         .env_remove("HODEI_GRAPH_IT_ENDPOINT")
+        .env_remove("HODEI_REQUIRE_IT")
         .output()
         .expect("selector runs");
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
