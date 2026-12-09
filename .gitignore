@@ -137,3 +137,5 @@ docs/web-bundles/
 # anchored to the root: a member crate keeps its binaries in its own
 # `src/bin/`, and those are binaries too.
 !**/src/bin/
+# The bundle of a release cycle is built in the tree, not versioned in it.
+dist-bundle/
