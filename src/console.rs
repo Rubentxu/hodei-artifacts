@@ -25,7 +25,7 @@ use crate::config::ConsoleConfig;
 use axum::{
     body::Body,
     extract::Request,
-    http::{header, HeaderValue, Method, StatusCode},
+    http::{HeaderValue, Method, StatusCode, header},
     response::Response,
 };
 use std::path::{Path, PathBuf};
@@ -146,9 +146,7 @@ impl ConsoleAssets {
         if !root.join(INDEX_FILE).is_file() {
             return Err(ConsoleError::MissingIndex(root));
         }
-        let resolved_root = root
-            .canonicalize()
-            .unwrap_or_else(|_| root.clone());
+        let resolved_root = root.canonicalize().unwrap_or_else(|_| root.clone());
 
         Ok(Some(Self {
             root,
@@ -327,7 +325,6 @@ async fn serve(assets: ConsoleAssets, request: Request) -> Response {
     if is_reserved_path(&path) {
         return not_found();
     }
-
 
     let Some(relative) = assets.relative_path(&path) else {
         return not_found();
@@ -604,13 +601,16 @@ mod tests {
             base_path: "/".to_string(),
             version: "1.2.3".to_string(),
         };
-        let document = assets
-            .document_with_runtime_config("<html><head><title>x</title></head><body></body></html>");
+        let document = assets.document_with_runtime_config(
+            "<html><head><title>x</title></head><body></body></html>",
+        );
         assert!(document.contains(RUNTIME_CONFIG_GLOBAL));
         assert!(document.find("</head>").is_some());
         // The script is written before the head ends, so the browser reads
         // the configuration before it runs the application.
-        let script = document.find(RUNTIME_CONFIG_GLOBAL).expect("the script is there");
+        let script = document
+            .find(RUNTIME_CONFIG_GLOBAL)
+            .expect("the script is there");
         let head_end = document.find("</head>").expect("the head ends");
         assert!(script < head_end);
     }

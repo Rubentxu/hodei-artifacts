@@ -26,7 +26,7 @@
 //! code, and not the contract of a mock.
 
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use hodei_artifacts_api::config::ConsoleConfig;
 use hodei_artifacts_api::console::{ConsoleAssets, ConsoleFallback};
 use tower::ServiceExt;
@@ -90,7 +90,9 @@ async fn the_document_carries_the_configuration_of_the_runtime() {
 
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
         Some("text/html; charset=utf-8")
     );
     // The document names the configuration of the runtime, and the
@@ -100,7 +102,9 @@ async fn the_document_carries_the_configuration_of_the_runtime() {
     assert!(body.contains(DECLARED_API_BASE_URL), "{body}");
     // The configuration is written before the head ends, so the browser
     // reads it before it runs the application.
-    let configuration = body.find("__HODEI_CONSOLE_CONFIG__").expect("the configuration");
+    let configuration = body
+        .find("__HODEI_CONSOLE_CONFIG__")
+        .expect("the configuration");
     let head = body.find("</head>").expect("the head");
     assert!(configuration < head, "{body}");
 }
@@ -115,7 +119,9 @@ async fn the_assets_are_served_with_the_cache_they_deserve() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, ASSET_BYTES);
     assert_eq!(
-        headers.get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
         Some("text/javascript; charset=utf-8")
     );
     assert_eq!(
@@ -129,7 +135,9 @@ async fn the_assets_are_served_with_the_cache_they_deserve() {
     // and the configuration of the runtime, and both change.
     let (_, _, headers) = ask(&console, "/").await;
     assert_eq!(
-        headers.get(header::CACHE_CONTROL).and_then(|v| v.to_str().ok()),
+        headers
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
         Some("no-cache")
     );
 }
@@ -150,7 +158,11 @@ async fn the_fallback_of_the_application_never_captures_the_api() {
         "/.well-known/packslip.json",
     ] {
         let (status, body, _) = ask(&console, path).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "the path {path} is not the console");
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "the path {path} is not the console"
+        );
         assert!(
             !body.contains("__HODEI_CONSOLE_CONFIG__"),
             "the path {path} was answered by the console"
@@ -163,9 +175,17 @@ async fn the_routes_of_the_application_are_answered_by_the_document() {
     let directory = tempfile::tempdir().expect("a directory");
     let console = a_console(directory.path());
 
-    for path in ["/console/repositories", "/login", "/console/packages/acme/name"] {
+    for path in [
+        "/console/repositories",
+        "/login",
+        "/console/packages/acme/name",
+    ] {
         let (status, body, _) = ask(&console, path).await;
-        assert_eq!(status, StatusCode::OK, "the path {path} is a route of the console");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "the path {path} is a route of the console"
+        );
         assert!(body.contains("__HODEI_CONSOLE_CONFIG__"), "{path}");
     }
 }
@@ -195,7 +215,11 @@ async fn a_path_that_walks_out_of_the_console_is_not_answered_with_the_file_it_n
     let secret = directory.path().join("secret.txt");
     std::fs::write(&secret, "the secret of the machine").expect("the file");
 
-    for path in ["/../secret.txt", "/assets/../../secret.txt", "/..%2Fsecret.txt"] {
+    for path in [
+        "/../secret.txt",
+        "/assets/../../secret.txt",
+        "/..%2Fsecret.txt",
+    ] {
         let (status, body, _) = ask(&console, path).await;
         assert!(
             !body.contains("the secret of the machine"),
@@ -210,7 +234,11 @@ async fn a_console_that_is_declared_and_is_not_there_is_an_error() {
     let directory = tempfile::tempdir().expect("a directory");
 
     let config = ConsoleConfig {
-        root: directory.path().join("does-not-exist").to_string_lossy().to_string(),
+        root: directory
+            .path()
+            .join("does-not-exist")
+            .to_string_lossy()
+            .to_string(),
         api_base_url: DECLARED_API_BASE_URL.to_string(),
         base_path: "/".to_string(),
     };
