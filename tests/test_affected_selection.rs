@@ -1406,6 +1406,8 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
         receipt_path.exists(),
         "a passing integration gate publishes its receipt"
     );
+    let original_receipt = read_report(&receipt_path);
+    let original_log = fs::read(original_receipt["log"].as_str().unwrap()).unwrap();
 
     let missing_report = report_path(&fixture, "endpoint-removed");
     let missing = Command::new("bash")
@@ -1430,13 +1432,75 @@ fn a_required_test_that_skips_without_endpoint_is_not_run_and_never_pass() {
         .expect("integration gate present when the endpoint is removed");
     assert_eq!(missing_gate["status"], "NOT_RUN", "{missing_gate}");
     assert_eq!(missing_gate["accreditation"], "none", "{missing_gate}");
+    assert!(
+        !receipt_path.exists(),
+        "NOT_RUN must revoke the active receipt"
+    );
+    let history = receipt_path.parent().unwrap().join("history");
+    let archived = fs::read_dir(&history)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("test_kernel_it.")
+                && path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .ends_with(".receipt.json")
+        })
+        .expect("the prior receipt remains in history");
+    let archived_receipt = read_report(&archived);
+    assert_eq!(
+        archived_receipt["receipt_id"],
+        original_receipt["receipt_id"]
+    );
+    assert_eq!(
+        archived_receipt["log_sha256"],
+        original_receipt["log_sha256"]
+    );
+    let archived_log = PathBuf::from(archived_receipt["log"].as_str().unwrap());
+    assert_eq!(fs::read(&archived_log).unwrap(), original_log);
     assert_eq!(
         fs::read_to_string(&marker).expect("execution marker"),
         "executed\n"
     );
-    if receipt_path.exists() {
-        eprintln!("separate defect: stale integration receipt remains after NOT_RUN");
-    }
+    let restored_report = report_path(&fixture, "endpoint-restored");
+    let restored = Command::new("bash")
+        .arg("scripts/test-affected.sh")
+        .args(["--no-bounded", "--no-clippy", "--report"])
+        .arg(&restored_report)
+        .arg(&fixture.base)
+        .current_dir(&fixture.repository)
+        .env("CARGO_TARGET_DIR", &fixture.target)
+        .env("HODEI_GRAPH_IT_ENDPOINT", "fixture-endpoint")
+        .env_remove("HODEI_REQUIRE_IT")
+        .output()
+        .expect("selector runs after the endpoint returns");
+    assert!(
+        restored.status.success(),
+        "{}",
+        String::from_utf8_lossy(&restored.stderr)
+    );
+    let restored_report = read_report(&restored_report);
+    let restored_gate = restored_report["gates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["gate"] == "test:kernel:it")
+        .unwrap();
+    assert_eq!(
+        restored_gate["accreditation"], "executed",
+        "{restored_gate}"
+    );
+    assert_eq!(fs::read_to_string(&marker).unwrap(), "executed\nexecuted\n");
+    assert_eq!(fs::read(&archived_log).unwrap(), original_log);
+    assert_eq!(
+        read_report(&archived)["receipt_id"],
+        original_receipt["receipt_id"]
+    );
 }
 
 /// The newest gate log the executor left under the fixture's plan directory.
