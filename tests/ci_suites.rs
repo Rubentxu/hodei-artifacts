@@ -21,6 +21,73 @@ fn pipeline_path() -> PathBuf {
     manifest_dir().join("pipeline.kts")
 }
 
+/// The text of the pipeline.
+fn pipeline_text() -> String {
+    fs::read_to_string(pipeline_path())
+        .unwrap_or_else(|error| panic!("cannot read the pipeline: {error}"))
+}
+
+/// The text of the pipeline without its comments.
+///
+/// A script named in a comment is not run: the limit of a suite that is out
+/// of the pipeline is written in a comment, and a mention is not an
+/// invocation.
+fn without_comments(text: &str) -> String {
+    let mut kept = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut in_string = false;
+        let mut escaped = false;
+        let mut cut = line.len();
+        for (index, character) in line.char_indices() {
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if character == '\\' {
+                    escaped = true;
+                } else if character == '"' {
+                    in_string = false;
+                }
+                continue;
+            }
+            match character {
+                '"' => in_string = true,
+                '/' if line[index + 1..].starts_with('/') => {
+                    cut = index;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        kept.push_str(&line[..cut]);
+        kept.push('\n');
+    }
+    kept
+}
+
+/// The shell scripts that the text names.
+///
+/// A script is named by its path inside `scripts`, and the name ends where
+/// the path ends.
+fn shell_scripts_named(text: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(position) = rest.find("scripts/") {
+        rest = &rest[position + "scripts/".len()..];
+        let name: String = rest
+            .chars()
+            .take_while(|character| {
+                character.is_alphanumeric() || matches!(character, '.' | '_' | '-')
+            })
+            .collect();
+        if name.ends_with(".sh") {
+            found.push(format!("scripts/{name}"));
+        }
+    }
+    found.sort();
+    found.dedup();
+    found
+}
+
 /// The integration test targets of every member of the workspace, by file
 /// name without extension.
 ///
@@ -89,8 +156,7 @@ fn workspace_members() -> Vec<PathBuf> {
 /// text of a string literal is skipped, so a brace inside a command does
 /// not end the stage early.
 fn stages_in_pipeline() -> BTreeMap<String, String> {
-    let pipeline = fs::read_to_string(pipeline_path())
-        .unwrap_or_else(|error| panic!("cannot read the pipeline: {error}"));
+    let pipeline = pipeline_text();
 
     let mut stages: BTreeMap<String, String> = BTreeMap::new();
     let mut cursor = 0usize;
@@ -213,6 +279,49 @@ const INFRASTRUCTURE: &str = "infrastructure (boot and processes)";
 /// The suites that boot the application on the graph profile against a real
 /// Dgraph run here (HSP-314 F4 retired the embedded engine and its stage).
 const DGRAPH: &str = "integration (dgraph)";
+
+/// What the pipeline does with a shell suite of the release.
+enum Disposition {
+    /// The pipeline runs the suite in this stage.
+    Run(&'static str),
+    /// The suite is out of the pipeline, and this is why.
+    OutOfScope(&'static str),
+}
+
+/// A shell suite of the release.
+struct ShellSuite {
+    /// The path of the script, relative to the root of the repository.
+    script: &'static str,
+    disposition: Disposition,
+}
+
+/// The shell suites of the release, and the disposition of each one.
+///
+/// A shell suite that the pipeline does not run does not run at all, and a
+/// suite the pipeline names without a script behind it fails the job for no
+/// reason. The registry declares both sides of the relation, so the two
+/// directions can be checked against the pipeline and against the disk.
+const RELEASE_SHELL_SUITES: &[ShellSuite] = &[
+    ShellSuite {
+        script: "scripts/test-install.sh",
+        disposition: Disposition::Run(FAST),
+    },
+    ShellSuite {
+        script: "scripts/test-console-distribution.sh",
+        disposition: Disposition::OutOfScope(
+            "it needs podman, an alpha with ACL and the build of the frontend with npm, \
+             and its cost does not fit the fast stage",
+        ),
+    },
+];
+
+/// The disposition of a shell suite, as the registry spells it.
+fn describe(disposition: &Disposition) -> String {
+    match disposition {
+        Disposition::Run(stage) => format!("the stage `{stage}`"),
+        Disposition::OutOfScope(_) => "out of the pipeline".to_string(),
+    }
+}
 
 #[test]
 fn every_test_target_belongs_to_exactly_one_suite() {
@@ -373,6 +482,16 @@ fn the_inventory_of_the_discovered_tests_is_reported() {
         lines.join("\n")
     );
 
+    let shell: Vec<String> = RELEASE_SHELL_SUITES
+        .iter()
+        .map(|suite| format!("  {} -> {}", suite.script, describe(&suite.disposition)))
+        .collect();
+    println!(
+        "shell suite inventory: {} suite(s) declared\n{}",
+        RELEASE_SHELL_SUITES.len(),
+        shell.join("\n")
+    );
+
     assert!(
         !targets.is_empty(),
         "the workspace has test targets, so the inventory cannot be empty"
@@ -435,4 +554,95 @@ fn the_pipeline_removes_the_previous_conformity_report() {
         !stages.keys().any(|name| name.contains("legacy")),
         "the retired embedded-engine stage must not come back"
     );
+}
+
+/// The shell suites the pipeline has to run are run by it.
+///
+/// The direction of the suite to the pipeline: a suite that is declared to
+/// run in a stage and that the stage does not run is a suite that runs
+/// nowhere, and the regression it covers would reach the release without
+/// anybody seeing it.
+#[test]
+fn the_release_shell_suites_are_run_by_the_pipeline() {
+    let stages = stages_in_pipeline();
+
+    for suite in RELEASE_SHELL_SUITES {
+        let Disposition::Run(stage) = suite.disposition else {
+            continue;
+        };
+        let body = stages
+            .get(stage)
+            .unwrap_or_else(|| panic!("the pipeline must declare the stage `{stage}`"));
+        assert!(
+            without_comments(body).contains(suite.script),
+            "the pipeline must run the shell suite `{}` in the stage `{stage}`",
+            suite.script
+        );
+    }
+}
+
+/// The shell suites of the release exist on disk.
+///
+/// The direction of the suite to the disk: a suite that is declared and that
+/// is not there cannot run, and the pipeline would fail for a reason that
+/// is not the code.
+#[test]
+fn every_release_shell_suite_exists() {
+    for suite in RELEASE_SHELL_SUITES {
+        let path = manifest_dir().join(suite.script);
+        assert!(
+            path.is_file(),
+            "the shell suite `{}` is declared and there is no file at `{}`",
+            suite.script,
+            path.display()
+        );
+    }
+}
+
+/// Every shell script the pipeline runs exists on disk.
+///
+/// The direction of the pipeline to the disk: the pipeline names the script
+/// of every step it runs, and a name without a file behind it fails the job
+/// for no reason.
+#[test]
+fn every_shell_script_the_pipeline_runs_exists() {
+    let pipeline = without_comments(&pipeline_text());
+
+    for script in shell_scripts_named(&pipeline) {
+        let path = manifest_dir().join(&script);
+        assert!(
+            path.is_file(),
+            "the pipeline runs `{script}`, and there is no file at `{}`",
+            path.display()
+        );
+    }
+}
+
+/// The suites that are out of the pipeline say why, and they stay out.
+///
+/// A limit that is not written is a limit that nobody respects: the reason
+/// is declared here and it is written in the pipeline, where the reader of
+/// the pipeline looks for it. A suite that is declared out of the pipeline
+/// and that the pipeline runs anyway is a declaration that drifted.
+#[test]
+fn the_shell_suites_left_out_of_the_pipeline_declare_their_limit() {
+    let raw = pipeline_text();
+    let pipeline = without_comments(&raw);
+
+    for suite in RELEASE_SHELL_SUITES {
+        let Disposition::OutOfScope(reason) = suite.disposition else {
+            continue;
+        };
+        assert!(
+            !reason.trim().is_empty(),
+            "the shell suite `{}` is out of the pipeline without a reason",
+            suite.script
+        );
+        assert!(
+            raw.contains(suite.script) && !pipeline.contains(suite.script),
+            "the limit of the shell suite `{}` has to be written in the pipeline, and the \
+             pipeline must not run it",
+            suite.script
+        );
+    }
 }

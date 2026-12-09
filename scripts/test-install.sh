@@ -14,6 +14,13 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALL="$ROOT/scripts/install.sh"
 FORMULA="$ROOT/scripts/generate-homebrew-formula.sh"
 
+# The suite signs a synthetic bundle with an ephemeral key, so it needs
+# `gpg`. A missing tool is NOT_RUN with the reason, never a PASS.
+if ! command -v gpg >/dev/null 2>&1; then
+  echo "NOT_RUN - the installer suite: gpg is not installed" >&2
+  exit 77
+fi
+
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 export GNUPGHOME="$WORK/gnupg"

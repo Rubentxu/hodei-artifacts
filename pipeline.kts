@@ -56,6 +56,22 @@
 // el aislamiento por prueba, y las pruebas de binario
 // necesitan un solo hilo. Duplicaría la cobertura en cada ejecución sin
 // estar en el camino de la entrega.
+//
+// Las suites de shell de la release también se ejecutan aquí, y su fallo
+// detiene la pipeline: `scripts/test-install.sh` construye un bundle firmado
+// con una clave efimera, sin red y sin contenedores, y comprueba que el
+// instalador acepta el bundle y rechaza los manipulados. Va en la etapa
+// rápida porque no comparte estado, ni puertos, ni artefactos.
+//
+// La suite de la distribución de la consola
+// (`scripts/test-console-distribution.sh`) NO se ejecuta en la pipeline, y
+// el motivo queda escrito: necesita `podman`, un alpha con ACL y el build del
+// frontend con `npm`. Su coste —la instalación de las dependencias, la
+// construcción de la consola y el Zero+Alpha con su ACL— no cabe en la etapa
+// rápida, y meterla exigiría una etapa propia de conformance de la
+// distribución, con un `NOT_RUN` explícito cuando el alpha no esté. El
+// guardian de suites (`tests/ci_suites.rs`) comprueba que esta suite existe,
+// que el motivo no está vacío y que la pipeline no la ejecuta por descuido.
 
 // Execution mode:
 //   full      default mode for transversal changes, releases, and full CI certification
@@ -429,6 +445,21 @@ pipeline {
                                 "scripts (python contracts)",
                                 "execution",
                                 "python3 -m unittest discover -s scripts -p 'test_*.py'",
+                            )
+                        )
+                    }
+                    branch("scripts (installer suite)") {
+                        // The shell suite of the installer of the release: it
+                        // builds a signed bundle with an ephemeral key, without
+                        // network and without containers, and it proves that
+                        // the installer accepts the bundle and rejects the
+                        // tampered ones. It fails loudly, so a broken
+                        // installer stops the pipeline here.
+                        sh(
+                            measureCmd(
+                                "scripts (installer suite)",
+                                "execution",
+                                "bash scripts/test-install.sh",
                             )
                         )
                     }
