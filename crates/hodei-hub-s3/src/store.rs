@@ -2,7 +2,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use aws_sdk_s3::Client;
@@ -24,6 +23,10 @@ use sha2::{Digest, Sha256};
 
 use crate::budget::{BytesGuard, SessionGuard, TransferBudget};
 use crate::capabilities::{S3BackendProfile, S3Capabilities};
+use crate::observability::{
+    PublicationSettlements, ReadRouteCounters, ReadRouteSnapshot, StagingCleanupSnapshot,
+    WriteRouteCounters, WriteRouteLimits, WriteRouteSnapshot,
+};
 use crate::policy::{S3Policy, TheAvailability, TheCondition};
 
 /// The prefix under which content lives inside the bucket.
@@ -219,392 +222,6 @@ impl S3BlobConfig {
             });
         }
         Ok(())
-    }
-}
-
-/// The counters of one store's write route (HSP-412 AC4): every site
-/// that talks to the object store on a publication increments exactly
-/// its own counter, so a route's cost is READ, not inferred -- the small
-/// route is one `put`, the staging route is create + parts + complete +
-/// copy, the direct route is create + parts + complete and no copy, and
-/// a refused or abandoned route leaves its abort visible. The counters
-/// live on the store and travel (shared) into every session it opens.
-#[derive(Debug, Default)]
-pub struct WriteRouteCounters {
-    puts: AtomicU64,
-    multipart_creates: AtomicU64,
-    part_uploads: AtomicU64,
-    part_copies: AtomicU64,
-    completes: AtomicU64,
-    copies: AtomicU64,
-    aborts: AtomicU64,
-    /// The write route's hasher ledger (HSP-414 AC4): the deliberate
-    /// SHA-256 starts of the sessions this store opens, and of the
-    /// staged verifications a cold publication runs. One ordinary
-    /// upload worth exactly ONE start: the session's hasher is the
-    /// single owner of the identity digest (HSP-414 AC1).
-    hash_ledger: WriteHashLedger,
-    /// Gate acquisitions (HSP-414 AC4): every take of the publication
-    /// barrier, committed or collected through it, is counted with the
-    /// time acquiring it cost.
-    gate_waits: AtomicU64,
-    gate_wait_nanos: AtomicU64,
-    /// The settlement verdicts of the publications this store ran:
-    /// what actually happened at the destination, counted where it was
-    /// proven, so the honest outcome is read and never inferred.
-    settlements: SettlementCounters,
-    /// The staging objects the publications dropped after their
-    /// terminal verdict, and the drops that failed: the cleanup is a
-    /// result of its own, counted apart from the publication it
-    /// followed.
-    staging_drops: AtomicU64,
-    staging_drop_failures: AtomicU64,
-}
-
-/// One instant of the staging cleanups: what the drops of the staging
-/// objects did. The cleanup of a publication is a result of its OWN,
-/// and it is counted apart from the publication it followed: a
-/// publication that completed stays completed, whatever became of its
-/// staging, and a staging that stayed is the reaper's business.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct StagingCleanupSnapshot {
-    /// The staging objects dropped after their publication reached a
-    /// terminal verdict.
-    pub dropped: u64,
-    /// The drops that failed: the staging stayed, and nobody was told
-    /// so through the publication's verdict.
-    pub failed: u64,
-}
-
-/// The counters of the publication settlements: one counter per typed
-/// verdict of the single publication strategy, plus the refusal kinds
-/// that fed it. They live inside the write route's counters and travel
-/// shared with every session, the same way the rest do.
-#[derive(Debug, Default)]
-struct SettlementCounters {
-    written_under_condition: AtomicU64,
-    written_verified: AtomicU64,
-    settled_deduplicated: AtomicU64,
-    settled_repaired: AtomicU64,
-    settled_unsettled: AtomicU64,
-    refused_precondition: AtomicU64,
-    refused_conflict: AtomicU64,
-    refused_lost_acks: AtomicU64,
-}
-
-/// One instant of the publication settlements: the typed verdict every
-/// publication ended in, and the refusal kinds that fed the settle.
-/// Where `settled_unsettled` grows, a write's fate is unknown and
-/// nothing was retried blind -- the verdict the caller owns the retry
-/// of. The counts are the observable form of the publication's typed
-/// result: what happened is read, never guessed from a bare `Ok`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct PublicationSettlements {
-    /// Publications whose write went in where an accredited
-    /// create-if-absent condition proved the destination free.
-    pub written_under_condition: u64,
-    /// Publications whose write went in without a proven-free
-    /// destination, and whose bytes at the destination answered before
-    /// the verdict stood.
-    pub written_verified: u64,
-    /// Refused -- or acknowledgment-lost -- writes whose occupant
-    /// proved to be exactly the content: the dedupe, with the proof
-    /// named by the verdict that raised it.
-    pub settled_deduplicated: u64,
-    /// Refused -- or acknowledgment-lost -- writes whose occupant was
-    /// NOT the content, repaired once through the normal path.
-    pub settled_repaired: u64,
-    /// Writes whose fate could not be settled: no verdict about the
-    /// destination, nothing retried blind.
-    pub settled_unsettled: u64,
-    /// Writes refused by the 412 the server evaluated.
-    pub refused_precondition: u64,
-    /// Writes refused by the 409 the reference documents for
-    /// concurrent conditional writers.
-    pub refused_conflict: u64,
-    /// Writes whose answer never arrived: settled by looking, never by
-    /// failing on the spot.
-    pub refused_lost_acks: u64,
-}
-
-/// One instant of [`WriteRouteCounters`]: the numbers the decision's
-/// witness reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct WriteRouteSnapshot {
-    /// `PutObject` calls: the small route's write, the empty content's
-    /// write, and the repairs.
-    pub put_object: u64,
-    /// `CreateMultipartUpload` calls: staging sessions whose first part
-    /// flew, direct sessions' materializations, and multipart copies.
-    pub create_multipart: u64,
-    /// `UploadPart` calls.
-    pub upload_part: u64,
-    /// `UploadPartCopy` calls (the multipart copy of a >5 GiB staging).
-    pub upload_part_copy: u64,
-    /// `CompleteMultipartUpload` calls, refused ones included: an
-    /// attempt is an operation spent, whatever its verdict.
-    pub complete_multipart: u64,
-    /// `CopyObject` calls: the staging route's publication, the repairs
-    /// and the stamp renewals.
-    pub copy_object: u64,
-    /// `AbortMultipartUpload` calls: the routes that died before or at
-    /// the commit, and the reaper's leftovers.
-    pub abort_multipart: u64,
-    /// The deliberate SHA-256 starts of the write route (HSP-414 AC4):
-    /// one ordinary upload worth exactly ONE, the session's own.
-    pub hashers_started: u64,
-    /// Barrier acquisitions (HSP-414 AC4): every take of the
-    /// publication barrier, whoever took it.
-    pub gate_lock_waits: u64,
-    /// The total nanoseconds acquiring the barrier cost (HSP-414 AC4):
-    /// the waiting the publications and the collector's passes did, so
-    /// the reduction of the critical section is contrasted without a
-    /// bench.
-    pub gate_lock_wait_nanos: u64,
-}
-
-impl WriteRouteSnapshot {
-    /// The total object-store operations the route decision spent. The
-    /// "double of operations" the races are held to: a converged race
-    /// costs its writes and its aborts, and nothing invisible.
-    pub fn the_total_operations(&self) -> u64 {
-        self.put_object
-            + self.create_multipart
-            + self.upload_part
-            + self.upload_part_copy
-            + self.complete_multipart
-            + self.copy_object
-            + self.abort_multipart
-    }
-}
-
-/// The memory limits the route decision lives under (HSP-412 AC4): the
-/// small threshold, the session's buffer shape and its ceiling. Declared
-/// next to the counters so a route report says both what it spent and
-/// under what bounds it spent it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct WriteRouteLimits {
-    /// Content of up to this size publishes with one conditional PUT.
-    pub small_object_threshold: usize,
-    /// The part size of the multipart route; the small path's buffer is
-    /// this same reservation, which is why the threshold never exceeds
-    /// it.
-    pub part_size: usize,
-    /// How many parts one session allows in flight before waiting.
-    pub max_inflight_parts: usize,
-    /// The memory ceiling per in-progress session:
-    /// `part_size * max_inflight_parts`.
-    pub the_memory_per_session: usize,
-}
-
-impl WriteRouteCounters {
-    fn the_put(&self) {
-        self.puts.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_multipart_created(&self) {
-        self.multipart_creates.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_part_uploaded(&self) {
-        self.part_uploads.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_part_copied(&self) {
-        self.part_copies.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_complete_attempted(&self) {
-        self.completes.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_copied(&self) {
-        self.copies.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_aborted(&self) {
-        self.aborts.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// One barrier acquisition more, with the time taking it cost.
-    fn the_gate_waited(&self, waited: std::time::Duration) {
-        self.gate_waits.fetch_add(1, Ordering::Relaxed);
-        self.gate_wait_nanos
-            .fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
-    }
-
-    fn the_written_under_condition(&self) {
-        self.settlements
-            .written_under_condition
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_written_verified(&self) {
-        self.settlements
-            .written_verified
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_settled_deduplicated(&self) {
-        self.settlements
-            .settled_deduplicated
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_settled_repaired(&self) {
-        self.settlements
-            .settled_repaired
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_settled_unsettled(&self) {
-        self.settlements
-            .settled_unsettled
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_refused_precondition(&self) {
-        self.settlements
-            .refused_precondition
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_refused_conflict(&self) {
-        self.settlements
-            .refused_conflict
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_refused_lost_ack(&self) {
-        self.settlements
-            .refused_lost_acks
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The staging object was dropped after a terminal publication.
-    fn the_staging_dropped(&self) {
-        self.staging_drops.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The staging object could not be dropped: the cleanup failed on
-    /// its own, and the publication's verdict is untouched by it.
-    fn the_staging_drop_failed(&self) {
-        self.staging_drop_failures.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The instant of the counters.
-    pub fn the_snapshot(&self) -> WriteRouteSnapshot {
-        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        WriteRouteSnapshot {
-            put_object: of(&self.puts),
-            create_multipart: of(&self.multipart_creates),
-            upload_part: of(&self.part_uploads),
-            upload_part_copy: of(&self.part_copies),
-            complete_multipart: of(&self.completes),
-            copy_object: of(&self.copies),
-            abort_multipart: of(&self.aborts),
-            hashers_started: self.hash_ledger.the_started(),
-            gate_lock_waits: of(&self.gate_waits),
-            gate_lock_wait_nanos: of(&self.gate_wait_nanos),
-        }
-    }
-
-    /// The instant of the staging cleanups: the drops that happened and
-    /// the drops that failed, counted apart from the publications they
-    /// followed.
-    pub fn the_staging_cleanup_snapshot(&self) -> StagingCleanupSnapshot {
-        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        StagingCleanupSnapshot {
-            dropped: of(&self.staging_drops),
-            failed: of(&self.staging_drop_failures),
-        }
-    }
-
-    /// The instant of the publication settlements: the typed verdicts
-    /// and the refusal kinds, counted where they were proven.
-    pub fn the_settlements(&self) -> PublicationSettlements {
-        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        PublicationSettlements {
-            written_under_condition: of(&self.settlements.written_under_condition),
-            written_verified: of(&self.settlements.written_verified),
-            settled_deduplicated: of(&self.settlements.settled_deduplicated),
-            settled_repaired: of(&self.settlements.settled_repaired),
-            settled_unsettled: of(&self.settlements.settled_unsettled),
-            refused_precondition: of(&self.settlements.refused_precondition),
-            refused_conflict: of(&self.settlements.refused_conflict),
-            refused_lost_acks: of(&self.settlements.refused_lost_acks),
-        }
-    }
-}
-
-/// The counters of one store's READ route (HSP-415 AC#1): every wire
-/// operation the reads spend is counted at the attempt -- the GET
-/// whole, the Range GET, the HEAD, whatever its verdict -- and the
-/// bytes actually served are counted as they are delivered, so the
-/// read cost is READ, not inferred. The integrity verdicts the read
-/// route raises -- a digest that does not match (`Corrupted`) or a
-/// length that lied (`LengthMismatch`) -- are counted too: an
-/// observable refusal, never a silent one. The counters live on the
-/// store and travel (shared) into every read session it opens, the
-/// same way the write route's do.
-#[derive(Debug, Default)]
-pub struct ReadRouteCounters {
-    gets: AtomicU64,
-    range_gets: AtomicU64,
-    heads: AtomicU64,
-    bytes_served: AtomicU64,
-    integrity_failures: AtomicU64,
-}
-
-/// One instant of [`ReadRouteCounters`]: the numbers the read route's
-/// diagnostic reports.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct ReadRouteSnapshot {
-    /// Whole-object `GetObject` calls, attempted ones included.
-    pub gets: u64,
-    /// `GetObject` calls with a Range, attempted ones included.
-    pub range_gets: u64,
-    /// `HeadObject` calls, attempted ones included.
-    pub heads: u64,
-    /// The bytes the read route actually served, whole and ranged,
-    /// delivered to the caller.
-    pub bytes_served: u64,
-    /// The read route's integrity verdicts: `Corrupted` digests and
-    /// `LengthMismatch` lies the route refused to serve past.
-    pub integrity_failures: u64,
-}
-
-impl ReadRouteCounters {
-    fn the_get(&self) {
-        self.gets.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_range_get(&self) {
-        self.range_gets.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_head(&self) {
-        self.heads.fetch_add(1, Ordering::Relaxed);
-    }
-
-    fn the_bytes_served(&self, bytes: u64) {
-        self.bytes_served.fetch_add(bytes, Ordering::Relaxed);
-    }
-
-    fn the_integrity_failure(&self) {
-        self.integrity_failures.fetch_add(1, Ordering::Relaxed);
-    }
-
-    /// The instant of the counters.
-    pub fn the_snapshot(&self) -> ReadRouteSnapshot {
-        let of = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
-        ReadRouteSnapshot {
-            gets: of(&self.gets),
-            range_gets: of(&self.range_gets),
-            heads: of(&self.heads),
-            bytes_served: of(&self.bytes_served),
-            integrity_failures: of(&self.integrity_failures),
-        }
     }
 }
 
@@ -926,7 +543,7 @@ impl S3BlobStore {
             Err(error) => return Err(Self::unavailable("read the occupant", error)),
         };
         self.read_counters.the_get();
-        self.counters.hash_ledger.one_more_hasher();
+        self.counters.one_more_hasher();
         let mut hasher = Sha256::new();
         let mut streamed = 0u64;
         let mut body = got.body;
@@ -1743,7 +1360,7 @@ impl BlobStore for S3BlobStore {
         };
         // The session's hasher is the single owner of this upload's
         // identity digest (HSP-414 AC1): its start is counted, once.
-        self.counters.hash_ledger.one_more_hasher();
+        self.counters.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
@@ -1816,7 +1433,7 @@ impl BlobStore for S3BlobStore {
         // there is no later copy to stamp the object.
         // The session's hasher is the single owner of this upload's
         // identity digest (HSP-414 AC1): its start is counted, once.
-        self.counters.hash_ledger.one_more_hasher();
+        self.counters.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
@@ -1989,7 +1606,7 @@ impl BlobStore for S3BlobStore {
         // The resumed session's PARTIAL hasher is a deliberate start too
         // (HSP-414 AC4): counted, and the commit will not trust it for
         // identity -- the cold publication verifies by stream.
-        self.counters.hash_ledger.one_more_hasher();
+        self.counters.one_more_hasher();
         Ok(Box::new(S3BlobWriteSession {
             client: self.client.clone(),
             config: self.config.clone(),
@@ -2283,7 +1900,7 @@ impl BlobStore for S3BlobStore {
     }
 
     fn the_write_hash_ledger(&self) -> Option<&WriteHashLedger> {
-        Some(&self.counters.hash_ledger)
+        Some(self.counters.the_hash_ledger())
     }
 
     // -- The sidecars of the manifest (HSP-417): the evidence lives in
@@ -2743,7 +2360,7 @@ impl S3BlobStore {
             Err(error) => return Err(Self::unavailable("read the content", error)),
         };
         let declared = got.content_length.map(|length| length.max(0) as u64);
-        self.counters.hash_ledger.one_more_hasher();
+        self.counters.one_more_hasher();
         let mut hasher = Sha256::new();
         let mut streamed = 0u64;
         let mut body = got.body;
@@ -3373,7 +2990,7 @@ impl S3BlobWriteSession {
             })?;
         // The cold publication's verification hasher is a deliberate
         // start (HSP-414 AC4): counted, never hidden.
-        self.counters.hash_ledger.one_more_hasher();
+        self.counters.one_more_hasher();
         let mut hasher = Sha256::new();
         let mut streamed = 0u64;
         let mut body = staged.body;
