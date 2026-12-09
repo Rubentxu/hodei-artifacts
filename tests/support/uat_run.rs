@@ -90,12 +90,7 @@ fn the_literals(expression: &str) -> String {
 }
 
 /// Runs a command of the pipeline in a sandbox.
-fn run(
-    sandbox: &Path,
-    command: &str,
-    root: &Path,
-    run_id: &str,
-) -> std::process::Output {
+fn run(sandbox: &Path, command: &str, root: &Path, run_id: &str) -> std::process::Output {
     Command::new("bash")
         .arg("-c")
         .arg(command)
@@ -156,12 +151,8 @@ fn the_probe_reports_the_path_of_the_report() {
 #[test]
 fn two_consecutive_runs_do_not_write_over_each_other() {
     let workspace = crate::support::the_workspace_root();
-    let first = crate::support::the_uat_root_of(Some(
-        "target/uat/runs/the-first-run".into(),
-    ));
-    let second = crate::support::the_uat_root_of(Some(
-        "target/uat/runs/the-second-run".into(),
-    ));
+    let first = crate::support::the_uat_root_of(Some("target/uat/runs/the-first-run".into()));
+    let second = crate::support::the_uat_root_of(Some("target/uat/runs/the-second-run".into()));
     assert_ne!(first, second, "two runs do not share the root");
     for root in [&first, &second] {
         assert!(
@@ -228,8 +219,16 @@ fn the_evidence_of_the_previous_runs_is_archived_and_not_destroyed() {
     let sandbox = tempfile::tempdir().expect("a sandbox");
     let previous = the_root(sandbox.path(), "the-previous-run");
     let current = the_root(sandbox.path(), "the-current-run");
-    the_evidence(&previous, "raw-conformity.md", "# the evidence of the previous run\n");
-    the_evidence(&current, "raw-conformity.md", "# the evidence of this run\n");
+    the_evidence(
+        &previous,
+        "raw-conformity.md",
+        "# the evidence of the previous run\n",
+    );
+    the_evidence(
+        &current,
+        "raw-conformity.md",
+        "# the evidence of this run\n",
+    );
 
     let outcome = run(sandbox.path(), &command, &current, "the-current-run");
     assert!(
