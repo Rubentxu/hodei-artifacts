@@ -8,8 +8,9 @@
 //! The identity is set by the dialect itself: the file's etag IS its
 //! sha256, and that of what is installed is compared with the one the surface
 //! declared. The venv's `hf` 1.x is required (the system's 3.15 breaks
-//! old toolchains, lesson from HSP-168): in `HF_BIN` (the UAT's venv)
-//! or in the `PATH`; without it, the suite **fails** saying it is missing.
+//! old toolchains, lesson from HSP-168): in `HF_BIN` (the UAT's venv), or
+//! in the toolchain of the machine; without it, the suite **fails** saying
+//! it is missing. The `hf` of the `PATH` is a broken wrapper and is not used.
 //! Each run uses its own `HF_HOME`: nothing is read or written
 //! outside the deployment directory.
 //!
@@ -36,16 +37,32 @@ use std::process::Command;
 use sha2::Digest as _;
 use support::{Deployment, FIRST_ACCOUNT, SECOND_ACCOUNT};
 
-/// Requires the venv's or the PATH's `hf` 1.x, and returns its path.
+/// The toolchain with the real client.
+const THE_TOOLCHAIN: &str = "/var/mnt/DiscoAgentic/tools/hf-toolchain/bin/hf";
+
+/// The real client, without depending on the broken wrapper of the `PATH`.
+///
+/// The `hf` of the `PATH` is a wrapper whose interpreter has no
+/// `huggingface_hub` at all: it fails with an import error, and a client
+/// that cannot start is not a client. The toolchain of the machine carries
+/// the pinned 1.x.
 fn the_hf_binary() -> String {
     if let Ok(path) = std::env::var("HF_BIN") {
         return path;
     }
+    if Path::new(THE_TOOLCHAIN).is_file() {
+        return THE_TOOLCHAIN.to_string();
+    }
     "hf".to_string()
 }
 
+/// The real client, or a failure that says which one it looked for.
 fn require_hf() -> String {
     let binary = the_hf_binary();
+    assert!(
+        Path::new(&binary).is_file(),
+        "the hf suite needs the real client (huggingface_hub 1.x) at {binary}: it is not there"
+    );
     let version = Command::new(&binary)
         .arg("version")
         .output()
