@@ -1222,6 +1222,7 @@ async fn the_group_page_stops_at_the_budget_and_keeps_the_walk_coherent() {
             "the page of the group answers: {listing}"
         );
         requests += 1;
+        eprintln!("DBG group request={requests} rows={} cursor={:?}", probe.rows_served(), the_next_cursor(&listing));
         assert!(
             probe.rows_served() <= bound,
             "every request of the group examines its budget: the catalog handed {} rows (bound {bound})",

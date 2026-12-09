@@ -62,6 +62,8 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use hodei_authz::VerifiedContext;
 use hodei_catalog::{
     CatalogError, CatalogReader, CatalogWriter, DigestScope, PackageCoordinates, Publication,
@@ -1053,6 +1055,10 @@ enum TheCatalogView {
 
 /// A group of the catalogs of the account, resolved for one reading.
 struct TheGroup {
+    /// The key of the group: the repository it is stored as. The
+    /// continuation of a walk of the group names it, so the cursor of one
+    /// group is never read as the cursor of another.
+    key: String,
     /// The leaf members the actor can read, in the order of the
     /// precedence. A member that is not here was omitted by the walk,
     /// and its names never reach the listing.
@@ -1101,7 +1107,10 @@ async fn the_catalog_view(
             // group that no longer adds up is not resolved halfway.
             Failure::unavailable("the group of the catalogs does not resolve")
         })?;
-    Ok(Some(TheCatalogView::Group(TheGroup { members })))
+    Ok(Some(TheCatalogView::Group(TheGroup {
+        key: key.to_string(),
+        members,
+    })))
 }
 
 /// A descriptor of the group, with its origin kept.
@@ -1289,14 +1298,20 @@ struct TheMemberWindow {
 /// The window of the private registry as a member of the group: the
 /// descriptors that follow an identity, with the origin and the digest
 /// the composition reads.
+///
+/// The allowance is the number of rows this member may examine in the
+/// request it is part of: the window never reads past it, so a member
+/// flooded with rows pays its own share of the budget and not the share of
+/// the others.
 async fn the_private_member_window(
     state: &AppState,
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,
     after: Option<(String, String)>,
     take: usize,
+    allowance: usize,
 ) -> Result<TheMemberWindow, Failure> {
-    let window = the_private_window(state, context, repository, after, take).await?;
+    let window = the_private_window(state, context, repository, after, take, allowance).await?;
     Ok(TheMemberWindow {
         after: window.after,
         more: window.more,
@@ -1321,15 +1336,22 @@ async fn the_private_member_window(
 /// records that follow an identity. The digest the composition compares
 /// with is the **value** of the digest: both catalogs hold their documents
 /// in the same content store, and the value is the identity of the bytes.
+///
+/// The allowance is the number of rows this member may examine in the
+/// request it is part of: the window never reads past it, so a mirror
+/// saturated with rows that yield no record pays its own share of the
+/// budget and not the share of the others.
 async fn the_mirror_member_window(
     state: &AppState,
     context: &VerifiedContext,
     repository: &RepositoryDescriptor,
     after: Option<(String, String)>,
     take: usize,
+    allowance: usize,
 ) -> Result<TheMemberWindow, Failure> {
     let window =
-        crate::handlers::mcp_mirror::the_window(state, context, repository, after, take).await?;
+        crate::handlers::mcp_mirror::the_window(state, context, repository, after, take, allowance)
+            .await?;
     Ok(TheMemberWindow {
         after: window.after,
         more: window.more,
@@ -1363,11 +1385,12 @@ async fn the_member_window(
     leaf: &RepositoryDescriptor,
     after: Option<(String, String)>,
     take: usize,
+    allowance: usize,
 ) -> Result<TheMemberWindow, Failure> {
     if leaf.repo_key == mcp::mirror::MIRROR_REPOSITORY_KEY {
-        the_mirror_member_window(state, context, leaf, after, take).await
+        the_mirror_member_window(state, context, leaf, after, take, allowance).await
     } else {
-        the_private_member_window(state, context, leaf, after, take).await
+        the_private_member_window(state, context, leaf, after, take, allowance).await
     }
 }
 
