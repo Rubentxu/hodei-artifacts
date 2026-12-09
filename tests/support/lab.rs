@@ -1064,16 +1064,15 @@ impl LabReport {
     ///
     /// Without it, the name comes from the **test binary** that is
     /// running: every suite writes its own report, and two suites do
-    /// not overwrite each other's report.
+    /// not overwrite each other's report. And it lands in the root of
+    /// the run that is running now, so two runs do not write over each
+    /// other's report.
     pub fn the_path() -> PathBuf {
-        std::env::var_os("HODEI_LAB_REPORT")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("target")
-                    .join("uat")
-                    .join(the_report_name())
-            })
+        match std::env::var_os("HODEI_LAB_REPORT").map(PathBuf::from) {
+            Some(configured) if configured.is_absolute() => configured,
+            Some(configured) => crate::support::the_workspace_root().join(configured),
+            None => crate::support::the_uat_root().join(the_report_name()),
+        }
     }
 
     /// The budget of the run.

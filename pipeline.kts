@@ -104,6 +104,35 @@ fun measureShellCmd(
 val packslipToolchain =
     (System.getenv("HODEI_PACKSLIP_TOOLCHAIN") ?: "/var/mnt/DiscoAgentic/tools/packslip-toolchain").trim()
 
+// La identidad de la corrida.
+//
+// Cada corrida tiene su propia raiz para la evidencia de la UAT, por
+// debajo de `target/uat`: los productores de la corrida escriben ahi y
+// los consumidores de la misma corrida leen de ahi. Dos corridas
+// consecutivas no se pisan, y la evidencia de la corrida anterior sigue
+// en disco cuando la siguiente empieza.
+//
+// La identidad se puede fijar con `HODEI_UAT_RUN_ID`, y si no se fija la
+// genera la propia corrida: una raiz compartida por dos corridas es una
+// raiz donde la evidencia de una se puede leer como la de otra.
+fun generatedUatRunId(): String {
+    val stamp = java.time.Instant.now().toString().replace("-", "").replace(":", "").take(15)
+    val entropy = java.util.UUID.randomUUID().toString().replace("-", "").take(8)
+    return "$stamp-$entropy"
+}
+
+val uatRunId =
+    (System.getenv("HODEI_UAT_RUN_ID") ?: generatedUatRunId()).trim().ifEmpty { generatedUatRunId() }
+
+// La raiz de la evidencia de esta corrida. Los pasos la reciben por el
+// entorno (`HODEI_UAT_ROOT`), y los shell la expanden: el comando es el
+// mismo que ejecuta el pipeline, no una copia del que ejecuta el test.
+val uatRunRoot = "target/uat/runs/$uatRunId"
+
+// El entorno de la corrida: lo reciben los pasos que producen o leen la
+// evidencia de la UAT, y los shell lo expanden.
+val uatEnv = listOf("HODEI_UAT_RUN_ID=$uatRunId", "HODEI_UAT_ROOT=$uatRunRoot")
+
 pipeline {
     stages {
         // The history needs a real start: this stamp is where the duration
@@ -112,9 +141,32 @@ pipeline {
         // stage, and it is recorded as FAILED (the installed PipelineK has
         // no `post {}` to run a finalizer on failure).
         stage("start (test cost history)") {
-            timestamps {
-                sh("mkdir -p target/reports/runs")
-                sh("python3 scripts/test-cost-history.py pipeline-start --out-dir target/reports --suite 'pipeline:$pipelineMode'")
+            withEnv(uatEnv) {
+                timestamps {
+                    sh("mkdir -p target/reports/runs")
+                    sh("python3 scripts/test-cost-history.py pipeline-start --out-dir target/reports --suite 'pipeline:$pipelineMode'")
+                    // The root of the evidence of this run. It is empty when
+                    // the run starts, so a report that is inside it is a
+                    // report of this run and not of another one. The stamp
+                    // is what tells a report of this run from a report that
+                    // was already there.
+                    sh("mkdir -p \"\$HODEI_UAT_ROOT\"")
+                    sh("printf '%s\n' \"\$HODEI_UAT_RUN_ID\" > \"\$HODEI_UAT_ROOT/run-id\"")
+                    sh("touch \"\$HODEI_UAT_ROOT/started-at\"")
+                    // What the previous run left in the shared area is
+                    // archived, not destroyed: this run starts with a
+                    // clean area --so a producer does not mix its evidence
+                    // with the evidence of another run-- and the evidence of
+                    // the previous run is still there, under the archive of
+                    // this run.
+                    sh(
+                        "mkdir -p 'target/uat-archive/\$HODEI_UAT_RUN_ID/inherited' && " +
+                            "for entry in target/uat/*; do " +
+                            "if [ ! -e \"\$entry\" ]; then continue; fi; " +
+                            "if [ \"\$entry\" = 'target/uat/runs' ]; then continue; fi; " +
+                            "mv \"\$entry\" 'target/uat-archive/\$HODEI_UAT_RUN_ID/inherited/'; done"
+                    )
+                }
             }
         }
 
@@ -329,6 +381,11 @@ pipeline {
                                     // verdad del backend (los formatos declarados, las celdas
                                     // que el release no sirve y la acreditacion).
                                     "--test hsp385_console_fixture",
+                                    // La superficie de la consola web: el documento que
+                                    // sirve el binario, la configuracion del runtime que
+                                    // lleva y los paths de la API que el documento nunca
+                                    // captura. En proceso, sin contenedores.
+                                    "--test console_surface",
                                     // HSP-372: subregistro MCP probado en memoria, sin Dgraph ni servicios externos.
                                     "--test hsp372_mcp_registry",
                                     // HSP-380: el espejo del registro oficial de MCP, con su upstream
@@ -420,6 +477,10 @@ pipeline {
         // deploy/dgraph/compose.yaml. Un solo hilo: las claves propias se
         // leen por membresia sobre el alpha compartido.
         stage("integration (dgraph)") {
+            // The evidence of this stage is written in the root of this run
+            // and read from it: the producers and the consumers of a run
+            // agree, and two runs do not write over each other.
+            withEnv(uatEnv) {
             timestamps {
                 lock(
                     resource = "dgraph-alpha",
@@ -808,7 +869,16 @@ pipeline {
                 // Registry lab, upstreams reales (red externa), OCI proxy/group, raw,
                 // guias nativas, auditoria de formatos y el informe de conformidad
                 // cruda (`raw_conformity_uat`).
-                    sh("rm -f target/uat/raw-conformity.md")
+                // El informe de la corrida anterior no es la evidencia de esta:
+                // la ranura publicada de la ruta historica se limpia antes de
+                // correr la suite, y sus bytes se archivan en vez de
+                // destruirse.
+                    sh(
+                        "mkdir -p 'target/uat-archive/\$HODEI_UAT_RUN_ID/published' && " +
+                            "if [ -f target/uat/raw-conformity.md ]; then " +
+                            "cp -f target/uat/raw-conformity.md 'target/uat-archive/\$HODEI_UAT_RUN_ID/published/raw-conformity.md'; fi; " +
+                            "rm -f target/uat/raw-conformity.md"
+                    )
                     sh(
                         measureCmd(
                             "integration (dgraph):raw-and-external",
@@ -830,25 +900,42 @@ pipeline {
                             skipStatusFile = "target/uat/dgraph-it-status.txt",
                         )
                     )
+                // The report of this run is the one of the root of this run,
+                // and it is newer than the start of the run: a report of
+                // another run cannot pass this check.
+                // UAT-EVIDENCE-FRESHNESS: the report that is checked is the
+                // one of this run.
                 sh(
-                    "if [ ! -f target/uat/raw-conformity.md ]; then " +
-                        "echo 'the conformity report is missing: the suite did not write it' >&2; " +
+                    "if [ ! -f \"\$HODEI_UAT_ROOT/raw-conformity.md\" ] || " +
+                        "[ ! \"\$HODEI_UAT_ROOT/raw-conformity.md\" -nt \"\$HODEI_UAT_ROOT/started-at\" ]; then " +
+                        "echo 'the conformity report is missing or is not from this run: the suite did not write it' >&2; " +
                         "exit 1; fi"
                 )
+                // The published slot keeps the historic place of the report:
+                // the contract of the report does not change with the run
+                // that produced it.
+                sh("cp -f \"\$HODEI_UAT_ROOT/raw-conformity.md\" target/uat/raw-conformity.md")
                 // El informe se lee en la salida de la ejecución: una
                 // conformidad que nadie puede leer no es una conformidad.
                 sh("cat target/uat/raw-conformity.md")
                 archiveArtifacts(
-                    artifacts = "target/uat/raw-conformity.md",
+                    artifacts = "$uatRunRoot/raw-conformity.md, target/uat/raw-conformity.md",
                     allowEmptyArchive = false,
                 )
                 // HSP-314 F4 S2c-B2: the OCI contract (pull and index), the doc-9
                 // UAT, the resolution bundle, the capsule, the raw hosted contract,
                 // the console and the capability matrix over the graph profile. A
-                // report of a previous run is not evidence of this one: they are
-                // deleted before running, so that a suite that passes without
-                // writing them shows.
-                sh("rm -f target/uat/oci-index-conformity.md target/uat/doc9.md target/uat/oci-push-conformity.md")
+                // report of a previous run is not evidence of this one: the
+                // published slots are cleared before running, so that a suite
+                // that passes without writing them shows, and the bytes that
+                // were there are archived instead of destroyed.
+                sh(
+                    "mkdir -p 'target/uat-archive/\$HODEI_UAT_RUN_ID/published' && " +
+                        "for report in oci-index-conformity.md doc9.md oci-push-conformity.md; do " +
+                        "if [ -f \"target/uat/\$report\" ]; then " +
+                        "cp -f \"target/uat/\$report\" \"target/uat-archive/\$HODEI_UAT_RUN_ID/published/\$report\"; " +
+                        "rm -f \"target/uat/\$report\"; fi; done"
+                )
                     sh(
                         measureCmd(
                             "integration (dgraph):oci-and-doc9",
@@ -882,10 +969,22 @@ pipeline {
                 // aqui y no en el test, porque el binario de pruebas no
                 // garantiza el orden: un escenario que no se ejecute se
                 // nota cuando el binario ha terminado.
+                // Los tres informes de esta suite se comprueban en la raiz
+                // de la corrida y con la marca de su inicio: un informe de
+                // otra corrida no pasa la comprobacion.
                 sh(
-                    "if [ ! -f target/uat/doc9.md ]; then " +
-                        "echo 'the doc-9 report is missing: the suite did not write it' >&2; " +
-                        "exit 1; fi"
+                    "for report in doc9.md oci-index-conformity.md oci-push-conformity.md; do " +
+                        "if [ ! -f \"\$HODEI_UAT_ROOT/\$report\" ] || " +
+                        "[ ! \"\$HODEI_UAT_ROOT/\$report\" -nt \"\$HODEI_UAT_ROOT/started-at\" ]; then " +
+                        "echo \"the report \$report is missing or is not from this run: the suite did not write it\" >&2; " +
+                        "exit 1; fi; done"
+                )
+                // The published slots keep the historic places of the
+                // reports: the contract of a report does not change with
+                // the run that produced it.
+                sh(
+                    "for report in doc9.md oci-index-conformity.md oci-push-conformity.md; do " +
+                        "cp -f \"\$HODEI_UAT_ROOT/\$report\" \"target/uat/\$report\"; done"
                 )
                 // La cuenta de escenarios: el informe tiene que traer
                 // los dieciseis, cada uno una vez. La comprobacion
@@ -897,14 +996,9 @@ pipeline {
                 // **otro** informe otra vez: el del push certify el
                 // push, y un caso de referrers en el no dice nada de lo
                 // que el gate cree.
-                sh(
-                    "if [ ! -f target/uat/oci-index-conformity.md ]; then " +
-                        "echo 'the OCI index report is missing: the suite did not write it' >&2; " +
-                        "exit 1; fi"
-                )
                 sh("cat target/uat/oci-index-conformity.md")
                 archiveArtifacts(
-                    artifacts = "target/uat/oci-index-conformity.md",
+                    artifacts = "$uatRunRoot/oci-index-conformity.md, target/uat/oci-index-conformity.md",
                     allowEmptyArchive = false,
                 )
                 // El informe del push OCI es la evidencia de la otra
@@ -912,16 +1006,11 @@ pipeline {
                 // la superficie cruda lo leen los gates de la
                 // conformidad RAW, y un caso de OCI en el no dice nada
                 // de lo que el gate cree.
-                sh(
-                    "if [ ! -f target/uat/oci-push-conformity.md ]; then " +
-                        "echo 'the OCI push report is missing: the suite did not write it' >&2; " +
-                        "exit 1; fi"
-                )
                 // Y el del push OCI, que dice que el protocolo se habla
                 // con un cliente de verdad.
                 sh("cat target/uat/oci-push-conformity.md")
                 archiveArtifacts(
-                    artifacts = "target/uat/oci-push-conformity.md",
+                    artifacts = "$uatRunRoot/oci-push-conformity.md, target/uat/oci-push-conformity.md",
                     allowEmptyArchive = false,
                 )
                 // Y el de la UAT de doc-9, que es la evidencia de la
@@ -930,14 +1019,16 @@ pipeline {
                 // podido certificar.
                 sh("cat target/uat/doc9.md")
                 archiveArtifacts(
-                    artifacts = "target/uat/doc9.md",
+                    artifacts = "$uatRunRoot/doc9.md, target/uat/doc9.md",
                     allowEmptyArchive = false,
                 )
                 }
             }
+            }
         }
 
         stage("infrastructure (boot and processes)") {
+            withEnv(uatEnv) {
             timestamps {
                 // Exclusive hardware/container resources: Podman, RustFS, Dgraph,
                 // host ports, and shared target/uat artifacts stay strictly serialized.
@@ -945,7 +1036,22 @@ pipeline {
                     resource = "podman-and-dgraph",
                     reason = "exclusive Podman/RustFS/Dgraph containers, ports, and target/uat artifacts",
                 ) {
-                    sh("rm -rf target/uat")
+                    // The evidence of the previous runs is archived, not
+                    // deleted: a run that destroys the evidence of the run
+                    // before it leaves a verdict that nobody can review.
+                    // The root of this run stays where it is: the evidence of
+                    // this run is still being written.
+                    // UAT-EVIDENCE-ARCHIVE: the evidence of the runs that
+                    // came before is archived, not destroyed.
+                    sh(
+                        "mkdir -p 'target/uat-archive' && " +
+                            "for run in target/uat/runs/*/; do " +
+                            "if [ ! -d \"\$run\" ]; then continue; fi; " +
+                            "name=\"\$(basename \"\$run\")\"; " +
+                            "if [ \"\$name\" = \"\$HODEI_UAT_RUN_ID\" ]; then continue; fi; " +
+                            "if [ ! -e \"target/uat-archive/\$name\" ]; then " +
+                            "mv \"\$run\" 'target/uat-archive/'; fi; done"
+                    )
                     sh(
                         measureCmd(
                             "infrastructure:boot-and-containers",
@@ -1173,9 +1279,14 @@ pipeline {
                     )
                 }
             }
+            }
         }
 
         stage("e2e (real clients and conformance)") {
+            // The evidence of this stage is written in the root of this run
+            // and read from it: the producers and the consumers of a run
+            // agree, and two runs do not write over each other.
+            withEnv(uatEnv) {
             timestamps {
                 // Exclusive Podman image store, fuse-overlayfs, and host ports stay serialized.
                 lock(
@@ -1184,40 +1295,69 @@ pipeline {
                 ) {
                     sh("bash scripts/oci-e2e-preflight.sh")
                     sh(measureCmd("e2e:oci-conformance-build", "compile", "bash scripts/oci-conformance.sh"))
-                    sh("rm -rf target/uat/oci-compatibility.md target/uat/oci-conformance")
+                    // The detail of the official suite and the report of the
+                    // compatibility are cleared before the suite runs, and
+                    // their bytes are archived instead of destroyed.
+                    sh(
+                        "mkdir -p 'target/uat-archive/\$HODEI_UAT_RUN_ID/published' && " +
+                            "if [ -d target/uat/oci-conformance ]; then " +
+                            "mv -f target/uat/oci-conformance 'target/uat-archive/\$HODEI_UAT_RUN_ID/published/oci-conformance'; fi; " +
+                            "if [ -f target/uat/oci-compatibility.md ]; then " +
+                            "cp -f target/uat/oci-compatibility.md 'target/uat-archive/\$HODEI_UAT_RUN_ID/published/oci-compatibility.md'; " +
+                            "rm -f target/uat/oci-compatibility.md; fi"
+                    )
                     sh("mkdir -p target/uat")
                     sh(
                         "python3 scripts/test-cost-history.py measure --out-dir target/reports " +
                             "--stage 'e2e (real clients and conformance)' --phase execution " +
                             "--shell 'cargo test --workspace --test oci_e2e_contract -- --test-threads=1 " +
-                            "> target/uat/oci-e2e.log 2>&1; echo \$? > target/uat/oci-e2e.status'"
+                            "> \"\$HODEI_UAT_ROOT/oci-e2e.log\" 2>&1; echo \$? > \"\$HODEI_UAT_ROOT/oci-e2e.status\"'"
                     )
-                    sh("cat target/uat/oci-e2e.log")
-                    sh("cat target/uat/oci-compatibility.md || true")
+                    // The detail of the official suite is written by the suite
+                    // in the shared place; the run takes it into its own
+                    // root, so the detail of a run is the detail of that run.
+                    sh(
+                        "if [ -d target/uat/oci-conformance ]; then " +
+                            "mv -f target/uat/oci-conformance \"\$HODEI_UAT_ROOT/oci-conformance\"; fi"
+                    )
+                    // The published slot keeps the historic place of the
+                    // report: the contract of the report does not change with
+                    // the run that produced it.
+                    sh(
+                        "if [ -f \"\$HODEI_UAT_ROOT/oci-compatibility.md\" ]; then " +
+                            "cp -f \"\$HODEI_UAT_ROOT/oci-compatibility.md\" target/uat/oci-compatibility.md; fi"
+                    )
+                    sh("cat \"\$HODEI_UAT_ROOT/oci-e2e.log\"")
+                    sh("cat \"\$HODEI_UAT_ROOT/oci-compatibility.md\" || true")
                     archiveArtifacts(
-                        artifacts = "target/uat/oci-e2e.log",
+                        artifacts = "$uatRunRoot/oci-e2e.log",
                         allowEmptyArchive = true,
                     )
                     archiveArtifacts(
-                        artifacts = "target/uat/oci-compatibility.md",
+                        artifacts = "$uatRunRoot/oci-compatibility.md, target/uat/oci-compatibility.md",
                         allowEmptyArchive = true,
                     )
                     archiveArtifacts(
-                        artifacts = "target/uat/oci-conformance",
+                        artifacts = "$uatRunRoot/oci-conformance",
                         allowEmptyArchive = true,
                     )
                     sh(
-                        "if [ \"$(cat target/uat/oci-e2e.status)\" != \"0\" ]; then " +
-                            "echo 'the OCI E2E suite did not pass: the log is target/uat/oci-e2e.log' >&2; " +
+                        "if [ \"\$(cat \"\$HODEI_UAT_ROOT/oci-e2e.status\")\" != \"0\" ]; then " +
+                            "echo 'the OCI E2E suite did not pass: the log is the oci-e2e.log of this run' >&2; " +
                             "exit 1; fi"
                     )
+                    // The report of this run is the one of the root of this
+                    // run, and it is newer than the start of the run: a
+                    // report of another run cannot pass this check.
                     sh(
-                        "if [ ! -f target/uat/oci-compatibility.md ]; then " +
-                            "echo 'the OCI compatibility report is missing: the suite did not write it' >&2; " +
+                        "if [ ! -f \"\$HODEI_UAT_ROOT/oci-compatibility.md\" ] || " +
+                            "[ ! \"\$HODEI_UAT_ROOT/oci-compatibility.md\" -nt \"\$HODEI_UAT_ROOT/started-at\" ]; then " +
+                            "echo 'the OCI compatibility report is missing or is not from this run: the suite did not write it' >&2; " +
                             "exit 1; fi"
                     )
                     sh("bash scripts/check-oci-compatibility.sh target/uat/oci-compatibility.md")
                 }
+            }
             }
         }
 
