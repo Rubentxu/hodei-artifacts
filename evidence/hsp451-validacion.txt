@@ -1,0 +1,447 @@
+HSP-451 - El testigo del repomd cacheado pregunta por los bytes servidos, no por el primero del árbol
+===================================================================================================
+
+Fecha: 2026-12-10. Worker: HSP-451.
+Worktree: hodei-artifacts-wt-hsp451. Rama: fix/hsp-451-repomd-cacheado (base origin/main = 8bac7e4).
+Fichero tocado: UN SOLO. tests/hsp197_yum_dgraph_it.rs.
+Ningún fichero de src/ ni de crates/ fue tocado. No se tocó el nombre del test, ni el de la
+función, ni la suite, ni el resto del contrato del laboratorio.
+Commits de esta entrega:
+  07164ba test(yum): el testigo del repomd cacheado busca los bytes servidos, no el primero del arbol
+  (el commit de la evidencia se añade al final de este fichero)
+
+
+DIAGNÓSTICO
+-----------
+
+1. Qué decía el testigo y por qué era frágil
+
+El paso 5 del caso the_real_dnf_clients_verify_the_signed_repodata_over_dgraph decía:
+
+    let cached_repomd = find_under(&cache, "repomd.xml")
+        .into_iter()
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("repomd.xml"))
+        })
+        .expect("dnf cached the repomd");
+    assert_eq!(
+        std::fs::read(&cached_repomd).expect("the cached repomd"),
+        repomd.body,
+        "the cached repomd must be the served bytes"
+    );
+
+El helper find_under (tests/hsp197_yum_dgraph_it.rs:529) recorre el árbol con una PILA (LIFO) y
+devuelve las rutas en el orden en que read_dir entrega las entradas, no en ningún orden de
+contenido. El testigo tomaba la PRIMERA repomd.xml de ese recorrido y la comparaba con los bytes
+servidos. Es decir: el testigo afirmaba "el primer fichero que aparece por el árbol es el
+servido", y no "el caché del cliente contiene los bytes que el servicio sirvió". La segunda es
+la expectativa real del contrato; la primera es un accidente del recorrido.
+
+2. Qué hay realmente bajo el cachedir del dnf5
+
+El cachedir que usa el cliente real es el que pasa el propio test:
+
+    let cache = work.join("cache");
+    Command::new(binary)
+        .arg(format!("--setopt=cachedir={}", cache.display()))
+        ...
+
+Con microdnf/dnf5 5.4.9.0 del host, el cachedir NO tiene un único repomd.xml. Cada corrida deja
+el suyo:
+
+    cache/hodei-<hash>/repodata/repomd.xml
+    cache/hodei-<hash>/repodata/repomd.xml.asc
+    cache/hodei-<hash>/repodata/<sha256>-primary.xml.gz
+    cache/hodei-<hash>/solv/hodei.solv
+    cache/hodei-<hash>/pubring/<keyid>.pub
+    cache/hodei-<hash>/attrs/expired
+
+El nombre del directorio hodei-<hash> es un hash de la URL del repo, y la URL lleva el puerto
+efímero que el test elige en cada corrida (serve_over_tcp: TcpListener::bind("127.0.0.1:0")).
+Además, el RPM lo reconstruye rpmbuild en cada corrida y rpmbuild sella la hora de compilación
+en la cabecera, de modo que los bytes del RPM (y por tanto el sha256 del primary y los bytes
+del repomd) son distintos en cada corrida:
+
+    $ rpm -qp --qf '%{NAME} %{VERSION}-%{RELEASE} BUILDTIME=%{BUILDTIME}\n' *.rpm
+    hello-tilde 1.0.0~rc1+dfsg-1 BUILDTIME=1796904995
+
+Así que el cachedir se convierte en un depósito de un repomd POR CORRIDA, cada uno con bytes
+distintos. Medido sobre el cachedir que dejaron las corridas con el testigo original:
+
+    hodei-480ab634328607fc/repodata/repomd.xml  sha256=22009a7e9a601fee37bc2e02e998c0fc
+    hodei-48bba5b6b6d39ef4/repodata/repomd.xml  sha256=b574040791a9fe65a364982fa4bff55e
+    hodei-8e6e2dfb4cff62f4/repodata/repomd.xml  sha256=00626eb9d0786420a83c1a97178251d4
+    hodei-c265a321e812993a/repodata/repomd.xml  sha256=1094b33553c37d242360095519099f82
+    hodei-e6889010a1092cd9/repodata/repomd.xml  sha256=949c49cff70886a0be9999690fa1dca7
+
+Y el artefacto que la pipeline local dejó en el workspace lo confirma, sin que nadie lo siembre
+a mano:
+
+    hodei-artifacts-wt-dest/target/tmp/stage-28/cache/hodei-374eec3f4d4e29e3/repodata/repomd.xml
+        sha256=31e509d76f15b307081688dc6d346a49   (creado 2026-12-09 19:30:31)
+    hodei-artifacts-wt-dest/target/tmp/stage-28/cache/hodei-c1523ed8b0611cbb/repodata/repomd.xml
+        sha256=e5ce77e6509646f6c457e9f48a35aa85   (creado 2026-12-09 22:07:08)
+
+Dos repomd con bytes distintos en el MISMO cachedir, dejados por dos corridas de la pipeline
+separadas por dos horas y media. El recorrido de find_under sobre ese árbol real (réplica
+exacta del helper, con la misma pila LIFO) devuelve:
+
+    .../hodei-c1523ed8b0611cbb/repodata/repomd.xml     <-- primero
+    .../hodei-c1523ed8b0611cbb/repodata/repomd.xml.asc
+    .../hodei-374eec3f4d4e29e3/repodata/repomd.xml
+    .../hodei-374eec3f4d4e29e3/repodata/repomd.xml.asc
+
+El primero es el ÚLTIMO directorio insertado (la pila LIFO visita el último que se apiló). En
+este sistema de ficheros read_dir devuelve las entradas en orden de inserción (medido con 60,
+400 y 5000 entradas: el orden es siempre el de creación), así que en el caso normal gana el
+directorio de la corrida en curso y el testigo pasa. En cuanto el cachedir contiene un repomd
+que no es el de esta corrida (una corrida anterior, o una corrida concurrente que comparta el
+árbol de scratch) y ese es el que el recorrido alcanza primero, el testigo rojo.
+
+3. Por qué el scratch se comparte entre corridas (la causa de raíz)
+
+El scratch del test no es un directorio por corrida, es un directorio por el CONTADOR de next(),
+y ese contador es un AtomicUsize DE PROCESO:
+
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    fn next(name: &str) -> PathBuf {
+        let n = CALLS.fetch_add(1, Ordering::Relaxed);
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{n}"))
+    }
+
+El proceso termina y el contador vuelve a cero: la siguiente corrida vuelve a escribir en
+target/tmp/stage-<n> y, con ello, en el MISMO target/tmp/stage-<n>/cache. El cachedir del
+cliente real es, por tanto, compartido por todas las corridas (y por cualquier corrida
+concurrente que comparta el target dir). Por eso el cachedir acumula un hodei-<hash> por
+corrida, cada uno con su repomd.
+
+Aislado (target dir nuevo) el cachedir tiene una sola copia y el testigo pasa siempre: de ahí
+el "4/4 en verde" de la ficha. En la pipeline el target dir es el del repo, lo reutilizan todas
+las corridas, el cachedir tiene varias copias y el testigo depende del orden de recorrido.
+
+4. Conclusión del diagnóstico
+
+El producto NO tiene el defecto: el hub sirve los bytes correctos (el propio assert_eq! de la
+línea 1043 solo falla porque se le pasa el fichero equivocado, no porque los bytes servidos
+sean distintos). Lo que falla es el testigo: dos fragilidades.
+
+  a) El testigo afirma una propiedad accidental (el primero del recorrido) en vez de la
+     propiedad del contrato (el caché contiene los bytes servidos).
+  b) El scratch, y con él el cachedir del cliente, se comparte entre corridas, de modo que el
+     cachedir acumula copias rancias que el recorrido puede alcanzar antes que la buena.
+
+El mismo fichero, diez líneas más abajo, ya hace bien la aserción del primary: busca por
+CONTENIDO (descomprime el .gz y lo compara con el documento publicado). El repomd es el único
+que mira el primero que aparece.
+
+
+QUÉ SE CAMBIÓ Y POR QUÉ
+-----------------------
+
+Un solo fichero, tests/hsp197_yum_dgraph_it.rs, tres bloques.
+
+(a) El scratch de cada corrida es suyo (tests/hsp197_yum_dgraph_it.rs, helper nuevo junto a
+    next()):
+
+    /// The scratch tree of this run. The counter of `next` restarts with every
+    /// process, so the tree of a rerun (or of a concurrent run) would be the
+    /// tree of the previous one: the dnf client cache of one run would
+    /// inherit the metadata of the others, and the leftovers of the earlier
+    /// runs would decide what the witnesses find. The per-run suffix keeps
+    /// every run apart.
+    fn the_scratch(name: &str) -> PathBuf {
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", nonce()))
+    }
+
+    Los dos usos del scratch de cliente yum pasan a usar el (the_scratch("stage") y
+    the_scratch("stage-stranger")). nonce() ya existía en el fichero y ya servía para que dos
+    pruebas no se encuentren: aquí sirve para que dos CORRIDAS no se encuentren. Con esto, el
+    cachedir que examina el testigo contiene exactamente lo que esta corrida de dnf5 descargó.
+
+(b) La aserción del repomd pregunta por el contenido (tests/hsp197_yum_dgraph_it.rs, paso 5):
+
+    let cached_repomds: Vec<(PathBuf, Vec<u8>)> = find_under(&cache, "repomd.xml")
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("repomd.xml"))
+        })
+        .filter_map(|path| std::fs::read(&path).ok().map(|bytes| (path, bytes)))
+        .collect();
+    assert!(
+        cached_repomds
+            .iter()
+            .any(|(_, bytes)| bytes == &repomd.body),
+        "the cached repomd must be the served bytes: the dnf cache holds no repomd with sha256 {} (cached: {:?})",
+        sha256_hex(&repomd.body),
+        cached_repomds
+            .iter()
+            .map(|(_, bytes)| sha256_hex(bytes))
+            .collect::<Vec<_>>()
+    );
+
+    El testigo ya no depende del orden: exige que el caché del cliente CONTENGA un repomd con
+    los bytes servidos, y el mensaje del rojo nombra el sha256 servido y los sha256 que sí
+    estaban en el caché. Es el mismo idioma que ya usaba el primary (buscar por contenido).
+
+No se tocó el nombre del test, ni el de la función, ni la suite, ni el resto del contrato del
+laboratorio (el caso, su expectativa y la evidencia que se graban siguen igual).
+
+
+ENTORNO DE LAS CORRIDAS
+-----------------------
+
+    cd /var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp451
+    export CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp451
+    export HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19621
+    export HODEI_GRAPH_IT_USER=groot
+    export HODEI_GRAPH_IT_PASSWORD=password
+    export HODEI_GRAPH_IT_ADMIN=127.0.0.1:19620
+    export DOCKER_HOST="unix:///run/user/$(id -u)/podman/podman.sock"
+
+Target dir aislado en /var/tmp/hodei-target-hsp451 (el global está en uso). Dgraph Zero+Alpha
+público en 127.0.0.1:19620/19621 (contenedores hsp446-zero y hsp446-alpha). Cliente real del
+host: microdnf/dnf5 5.4.9.0 (/usr/sbin/microdnf). Toolchain: cargo 1.99.0. Filesystem: btrfs.
+
+
+CINCO CORRIDAS SEGUIDAS DEL TARGET (todas verdes)
+-------------------------------------------------
+
+    $ cargo test --test hsp197_yum_dgraph_it -- --test-threads=1
+
+(1) CORRIDA 1 - exit=0
+
+       Compiling hodei-artifacts-api v0.7.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp451)
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 6.80s
+         Running tests/hsp197_yum_dgraph_it.rs (/var/tmp/hodei-target-hsp451/debug/deps/hsp197_yum_dgraph_it-229b010fb47a3737)
+
+    running 4 tests
+    test foreign_and_broken_yum_state_is_never_valid ... ok
+    test the_real_dnf_clients_verify_the_signed_repodata_over_dgraph ... ok
+    test the_yum_queries_are_scoped_keyed_and_indexed ... ok
+    test the_yum_reads_match_the_contract_for_the_published_state ... ok
+
+    test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 74.09s
+
+(2) CORRIDA 2 - exit=0
+
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 0.49s
+         Running tests/hsp197_yum_dgraph_it.rs (/var/tmp/hodei-target-hsp451/debug/deps/hsp197_yum_dgraph_it-229b010fb47a3737)
+
+    running 4 tests
+    test foreign_and_broken_yum_state_is_never_valid ... ok
+    test the_real_dnf_clients_verify_the_signed_repodata_over_dgraph ... ok
+    test the_yum_queries_are_scoped_keyed_and_indexed ... ok
+    test the_yum_reads_match_the_contract_for_the_published_state ... ok
+
+    test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.96s
+
+(3) CORRIDA 3 - exit=0
+
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 0.46s
+         Running tests/hsp197_yum_dgraph_it.rs (/var/tmp/hodei-target-hsp451/debug/deps/hsp197_yum_dgraph_it-229b010fb47a3737)
+
+    running 4 tests
+    test foreign_and_broken_yum_state_is_never_valid ... ok
+    test the_real_dnf_clients_verify_the_signed_repodata_over_dgraph ... ok
+    test the_yum_queries_are_scoped_keyed_and_indexed ... ok
+    test the_yum_reads_match_the_contract_for_the_published_state ... ok
+
+    test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 41.27s
+
+(4) CORRIDA 4 - exit=0
+
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 0.49s
+         Running tests/hsp197_yum_dgraph_it.rs (/var/tmp/hodei-target-hsp451/debug/deps/hsp197_yum_dgraph_it-229b010fb47a3737)
+
+    running 4 tests
+    test foreign_and_broken_yum_state_is_never_valid ... ok
+    test the_real_dnf_clients_verify_the_signed_repodata_over_dgraph ... ok
+    test the_yum_queries_are_scoped_keyed_and_indexed ... ok
+    test the_yum_reads_match_the_contract_for_the_published_state ... ok
+
+    test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 48.76s
+
+(5) CORRIDA 5 - exit=0
+
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 0.44s
+         Running tests/hsp197_yum_dgraph_it.rs (/var/tmp/hodei-target-hsp451/debug/deps/hsp197_yum_dgraph_it-229b010fb47a3737)
+
+    running 4 tests
+    test foreign_and_broken_yum_state_is_never_valid ... ok
+    test the_real_dnf_clients_verify_the_signed_repodata_over_dgraph ... ok
+    test the_yum_queries_are_scoped_keyed_and_indexed ... ok
+    test the_yum_reads_match_the_contract_for_the_published_state ... ok
+
+    test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 76.55s
+
+Cinco de cinco en verde, con el target completo (los cuatro casos) y el mismo target dir.
+
+
+PRUEBA DISCRIMINANTE (DoD #1)
+-----------------------------
+
+Tres corridas sobre el mismo target, cambiando solo lo que hay en el cachedir del cliente.
+
+(1) CASO NEGATIVO: el caché NO contiene los bytes servidos. Se corrompe el repomd que el
+    cliente acaba de cachear (parche TEMPORAL, nunca commiteado: escribe b"<repomd/>\n" en
+    cada repomd.xml del cachedir antes de la comprobación). El testigo arreglado TIENE QUE
+    FALLAR.
+
+    $ cargo test --test hsp197_yum_dgraph_it the_real_dnf_clients_verify_the_signed_repodata_over_dgraph -- --test-threads=1
+
+        Compiling hodei-artifacts-api v0.7.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp451)
+         Finished `test` profile [unoptimized + debuginfo] target(s) in 5.53s
+          Running tests/hsp197_yum_dgraph_it.rs (/var/tmp/hodei-target-hsp451/debug/deps/hsp197_yum_dgraph_it-229b010fb47a3737)
+
+    running 1 test
+    test the_real_dnf_clients_verify_the_signed_repodata_over_dgraph ... FAILED
+
+    failures:
+
+    ---- the_real_dnf_clients_verify_the_signed_repodata_over_dgraph stdout ----
+
+    thread 'the_real_dnf_clients_verify_the_signed_repodata_over_dgraph' (849898) panicked at tests/hsp197_yum_dgraph_it.rs:1063:13:
+    the cached repomd must be the served bytes: the dnf cache holds no repomd with sha256 01c52e2ec4a71a9bcdaa4f3bba9d4c3aa2c48373c76a48f1942f73df914230f0 (cached: ["92b1fc7b34b24722c692f6abacf2a0dfc7b7f1bda4ac31f36351f324e30c5064"])
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+    failures:
+        the_real_dnf_clients_verify_the_signed_repodata_over_dgraph
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 94.08s
+
+    error: test failed, to rerun pass `--test hsp197_yum_dgraph_it`
+    exit=101
+
+    El rojo nombra el sha256 de los bytes servidos y el sha256 de lo que sí estaba cacheado.
+
+(2) CASO POSITIVO: el caché contiene los bytes servidos, CON una copia rancia al lado. Se
+    escribe un zz-repomd.xml con bytes ajenos en el cachedir (parche TEMPORAL, nunca
+    commiteado) y se deja intacto el repomd que el cliente descargó. El testigo arreglado
+    TIENE QUE PASAR: ignora la copia rancia.
+
+    $ cargo test --test hsp197_yum_dgraph_it the_real_dnf_clients_verify_the_signed_repodata_over_dgraph -- --test-threads=1
+
+        Compiling hodei-artifacts-api v0.7.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp451)
+         Finished `test` profile [unoptimized + debuginfo] target(s) in 5.78s
+          Running tests/hsp197_yum_dgraph_it.rs (/var/tmp/hodei-target-hsp451/debug/deps/hsp197_yum_dgraph_it-229b010fb47a3737)
+
+    running 1 test
+    test the_real_dnf_clients_verify_the_signed_repodata_over_dgraph ... ok
+
+    test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 40.22s
+
+    exit=0
+
+(3) EL MISMO CASO CON EL TESTIGO ORIGINAL: se restaura el fichero tal cual estaba antes del
+    fix (git show HEAD~1:tests/hsp197_yum_dgraph_it.rs) y se siembra en el cachedir la misma
+    copia rancia (target/tmp/stage-0/cache/zz-repomd.xml con b"<repomd/>\n"). El testigo
+    ORIGINAL TIENE QUE FALLAR, con el mensaje EXACTO de la ficha. Esto es la prueba de que el
+    rojo reportado es real y que lo causa el recorrido del árbol, no el producto.
+
+    $ cargo test --test hsp197_yum_dgraph_it the_real_dnf_clients_verify_the_signed_repodata_over_dgraph -- --test-threads=1
+
+        Finished `test` profile [unoptimized + debuginfo] target(s) in 5.72s
+         Running tests/hsp197_yum_dgraph_it.rs (/var/tmp/hodei-target-hsp451/debug/deps/hsp197_yum_dgraph_it-229b010fb47a3737)
+
+    running 1 test
+    test the_real_dnf_clients_verify_the_signed_repodata_over_dgraph ... FAILED
+
+    failures:
+
+    ---- the_real_dnf_clients_verify_the_signed_repodata_over_dgraph stdout ----
+
+    thread 'the_real_dnf_clients_verify_the_signed_repodata_over_dgraph' (871200) panicked at tests/hsp197_yum_dgraph_it.rs:1033:13:
+    assertion `left == right` failed: the cached repomd must be the served bytes
+      left: [60, 114, 101, 112, 111, 109, 100, 47, 62, 10]
+     right: [60, 63, 120, 109, 108, 32, 118, 101, 114, 115, 105, 111, 110, 61, 34, 49, 46, 48, 34, 32, 101, 110, 99, 111, 100, 105, 110, 103, 61, 34, 85, 84, 70, 45, 56, 34, 63, 62, 10, ...]
+    note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+    failures:
+        the_real_dnf_clients_verify_the_signed_repodata_over_dgraph
+
+    test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 3 filtered out; finished in 67.60s
+
+    error: test failed, to rerun pass `--test hsp197_yum_dgraph_it`
+    exit=101
+
+    La línea y el mensaje son los del rojo de la ficha (tests/hsp197_yum_dgraph_it.rs:1033,
+    "the cached repomd must be the served bytes"). El "left" son los bytes rancios
+    (<repomd/>\n) y el "right" los bytes servidos.
+
+Conclusión de la prueba discriminante: la EXPECTATIVA del testigo es la que decide. Con el
+caché sin los bytes servidos, el testigo (arreglado) falla; con los bytes servidos (aunque haya
+una copia rancia al lado), el testigo (arreglado) pasa; y el testigo ORIGINAL, con la misma
+copia rancia al lado, falla con el mensaje exacto de la ficha. El fix no relaja el contrato: lo
+expresa por contenido en vez de por orden de recorrido.
+
+Además, el aislamiento del scratch se puede comprobar en el árbol:
+
+    $ ls -d /var/tmp/hodei-target-hsp451/tmp/stage*
+    stage-1796904892979710824
+    stage-1796905284899697583
+    stage-1796905341740459495
+    stage-1796905405266197890
+    stage-1796905480012619118
+    stage-1796905529707519047
+    stage-1796905571498913222
+    stage-1796905620776290779
+    stage-stranger-1796904891097296090
+    stage-stranger-1796905403343888918
+    ...
+
+    $ for d in /var/tmp/hodei-target-hsp451/tmp/stage*/cache; do echo "$d -> $(ls $d)"; done
+    .../stage-1796904892979710824/cache -> hodei-<un solo hash>
+    .../stage-1796905284899697583/cache -> hodei-<un solo hash>
+    ...
+
+Cada corrida tiene su cachedir y, dentro, UNA sola copia del repomd: la que esa corrida
+descargó. Ya no puede haber una copia rancia que el recorrido alcance antes que la buena.
+
+
+LINT Y FORMATO
+--------------
+
+    $ rustfmt --edition 2024 --check tests/hsp197_yum_dgraph_it.rs
+    (sin salida, código de salida 0)
+
+    $ cargo clippy --test hsp197_yum_dgraph_it -- -D warnings
+        Checking hodei-artifacts-api v0.7.0 (/var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp451)
+        Finished `dev` profile [unoptimized + debuginfo] target(s) in 2.39s
+    (sin avisos, código de salida 0)
+
+Nota: `cargo fmt --check` (sin --edition) falla en este repo con "let chains are only allowed
+in Rust 2024 or later" al resolver tests/support/lab.rs. Es un problema preexistente del
+invocado, no del fichero tocado: la comprobación con `rustfmt --edition 2024 --check` sobre
+tests/hsp197_yum_dgraph_it.rs da limpio.
+
+
+LÍMITES (lo que NO se ejecutó)
+-------------------------------
+
+- No se ejecutó la pipeline completa (pipeline.kts) ni el gate de Dgraph: solo el target
+  tocado, el clippy y el rustfmt del target. El alcance de la entrega es un único fichero de
+  test.
+- No se ejecutó la suite completa del repo ni los otros targets de la etapa
+  "integration (dgraph)": no se tocó código de producto, pero el resto de la etapa no se
+  revalidó aquí.
+- No se ejecutaron los casos reales del laboratorio (HODEI_LAB_REAL=1 contra registry.k8s.io y
+  ghcr.io): quedan como NOT_RUN por diseño del propio laboratorio, que es offline por defecto.
+- No se tocó hodei-home ni el backlog, ni ningún otro repo o worktree. Los artefactos de la
+  pipeline que se LEYERON (hodei-artifacts-wt-dest/target/tmp/stage-28/cache) no se tocaron:
+  solo se leyeron para medir el estado real del cachedir.
+- No se hizo push, ni se abrió PR, ni se hizo merge: la integración la hace el supervisor.
+- No se determinó QUÉ corrida concreta de la pipeline falló ni por qué el recorrido alcanzó
+  allí la copia rancia y no la buena: el target dir de la pipeline de la ficha ya no conserva
+  el estado de esa corrida. Lo que sí queda probado es (a) que el cachedir legítimamente
+  contiene varias copias con bytes distintos (medido en el artefacto de la pipeline y en las
+  corridas de aquí), (b) que el testigo original falla con el mensaje exacto de la ficha en
+  cuanto el caché contiene una copia que no es la de la corrida, y (c) que el testigo arreglado
+  no depende del orden de recorrido.
+- El scratch por corrida deja un directorio nuevo por corrida en el target/tmp (antes crecía
+  por dentro del mismo stage-<n>). La limpieza de esos directorios NO se ha añadido: queda
+  fuera del alcance de este encargo y es el mismo tipo de crecimiento que ya tenía el
+  cachedir.
