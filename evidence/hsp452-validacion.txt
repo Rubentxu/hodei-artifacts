@@ -1,0 +1,209 @@
+# HSP-452: el cliente real de helm que usa la suite Helm-OCI
+#
+# corrida ejecutada en: 1fdc005a5d8425515997a5c221a078a92bb4f33c (origin/main)
+# rama: fix/hsp-452-helm-oci-push
+# fecha real de la corrida: 2026-12-10T15:05:00Z (UTC)
+#
+# Este fichero lo introduce el commit que sigue al arbol que se ejecuto: no
+# cambia ni un byte del codigo que la corrida midio.
+#
+# cargo: 1.99.0 (5f94df478 2026-08-27); rustfmt: edition 2024
+# clientes: el `helm` del PATH: v4.3.3+gcd79a89
+#           el `helm` del laboratorio: /var/mnt/DiscoAgentic/tools/helm-v3/bin/helm
+#                        (v3.19.0+g3d8990f)
+# alpha: dgraph/dgraph (podman hsp446-alpha, 127.0.0.1:19621 gRPC,
+#        127.0.0.1:19620 admin)
+# comando (verde):
+#   HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19621 HODEI_GRAPH_IT_USER=groot \
+#   HODEI_GRAPH_IT_PASSWORD=password HODEI_GRAPH_IT_ADMIN=127.0.0.1:19620 \
+#   DOCKER_HOST="unix:///run/user/$(id -u)/podman/podman.sock" \
+#   CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp452 \
+#   HELM_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm \
+#   cargo test --test hsp121_helm_oci
+#
+# resultado: 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+#
+# ---------------------------------------------------------------------
+# 1. EL DIAGNOSTICO, MEDIDO
+# ---------------------------------------------------------------------
+#
+# El rojo de la pipeline (estela integration/dgraph) era real:
+#
+#   helm push: Error: parsing remote: invalid reference: missing registry
+#   or repository
+#
+#   (tests/hsp121_helm_oci.rs:159)
+#
+# La causa NO es el producto. El hub OCI sirve bien y su layout es el que
+# declara el producto (docs/community/ecosystems.md, seccion Helm-OCI,
+# "Rutas reales"): /v2/{repo}/manifests/{tag} y /v2/{repo}/blobs/{digest}.
+#
+# La causa es el cliente. Medido con una sonda: un registro OCI falso que
+# solo registra las peticiones que le llegan (servidor http que responde
+# 404 a todo), contra el que se ejecutan push y pull de cada cliente. Las
+# URLs pedidas son el dato; estas son las peticiones:
+#
+#   helm v4.3.3 (el del PATH), push a oci://{host}/{repo}:
+#     HEAD  /v2/{repo}/{repo}/manifests/sha256:646d0ca0...
+#     HEAD  /v2/{repo}/{repo}/blobs/sha256:8b1d83ba...
+#     POST  /v2/{repo}/{repo}/blobs/uploads/
+#     PUT   /v2/{repo}/{repo}/manifests/sha256:646d0ca0...
+#
+#   helm v3.19.0 (el del laboratorio), push a oci://{host}:
+#     HEAD  /v2/{repo}/manifests/sha256:10c89ab0...
+#     HEAD  /v2/{repo}/blobs/sha256:302ce9e3...
+#     POST  /v2/{repo}/blobs/uploads/
+#     PUT   /v2/{repo}/manifests/sha256:10c89ab0...
+#
+#   helm v4.3.3 Y helm v3.19.0, pull a oci://{host}/{repo} --version 0.1.0:
+#     GET   /v2/{repo}/manifests/0.1.0
+#
+# Conclusion que sostiene el arreglo:
+#
+# - El pull es IDENTICO en los dos clientes: /v2/{repo}/manifests/{version},
+#   que es el layout del producto.
+# - El push es lo que cambia. helm v4 anade SIEMPRE el nombre del chart al
+#   final de la ruta que se le da, de modo que publica bajo
+#   /v2/{repo}/{chart}/ y nunca en /v2/{repo}/. Con helm v4 no existe
+#   ninguna referencia que publique en /v2/{repo}/: sin ruta no parsea
+#   ("invalid reference: missing registry or repository"), y con ruta anade
+#   un nivel mas. En el codigo de helm v4.3.3 (pkg/pusher/ocipusher.go):
+#
+#     ref := fmt.Sprintf("%s:%s",
+#         path.Join(strings.TrimPrefix(href, registry.OCIScheme+"://"),
+#                   meta.Metadata.Name),
+#         meta.Metadata.Version)
+#
+#   y en el comando (pkg/cmd/push.go) la validacion previa:
+#
+#     registryHost, err := registry.GetRegistryHost(remote)
+#     if err != nil {
+#         return fmt.Errorf("parsing remote: %w", err)
+#     }
+#
+#   que es de donde sale el mensaje exacto del rojo.
+# - helm v3.19.0 publica en /v2/{repo}/ con la referencia sin ruta, es decir
+#   exactamente donde el pull lee. Su login acepta --plain-http (3.15, 3.16
+#   y 3.17 no lo tienen: "unknown flag: --plain-http").
+#
+# El contrato del producto declara su cliente: "Version de cliente: helm
+# 3.14+ (soporte OCI nativo)" (docs/community/ecosystems.md, seccion
+# Helm-OCI). Con helm 3.19.0 el test TAL CUAL esta escrito pasa 3/3 con el
+# round trip de bytes. Ademas, la propia documentacion declara la superficie
+# Helm-OCI como NOT_RUN, porque el test nunca se ejecuto con un cliente que
+# sirviera para las dos cosas: con v4 falla el push, con 3.15-3.17 falla el
+# login.
+#
+# Por eso el arreglo NO es la referencia del push (que se deja como estaba:
+# "oci://{registry}") sino la BUSQUEDA DEL CLIENTE: la suite debe usar el
+# cliente que su contrato declara, como ya hacen las demas suites de
+# cliente real del repo (CONAN_BIN en hsp159_conan_client.rs, GALAXY_BIN,
+# HF_BIN). El `helm` del PATH (v4) se queda donde esta, porque la superficie
+# CLASICA de helm documenta "v4.x".
+#
+# ---------------------------------------------------------------------
+# 2. EL CAMBIO (solo tests/hsp121_helm_oci.rs)
+# ---------------------------------------------------------------------
+#
+# - require_helm() ahora devuelve el caminho del cliente y lo propaga:
+#   the_helm_binary() lee HELM_BIN si esta, y si no "helm" del PATH (el
+#   patron de CONAN_BIN). Client guarda ese binario y lo invoca en cada
+#   run, de modo que las seis invocaciones de la suite (create, package,
+#   login, push, pull, pull por tag) usan el mismo cliente.
+# - El fallo por cliente ausente NOMBRA el cliente que se busco:
+#
+#     the helm CLI is not installed: the Helm suite needs
+#     `/nonexistent/helm` in HELM_BIN or in the PATH
+#
+# - La referencia del push vuelve a su forma original, "oci://{registry}",
+#   que es la que publica en /v2/{repo}/ con helm 3.x.
+#
+# El producto no se toca: el diff es solo este fichero (mas este fichero de
+# evidencia). No hay cambios en src/ ni en crates/.
+#
+# ---------------------------------------------------------------------
+# 3. PRUEBA DISCRIMINANTE
+# ---------------------------------------------------------------------
+#
+# El mismo binario del test, con el cliente cambiado, decide el veredicto.
+#
+# (a) SIN HELM_BIN (el helm v4.3.3 del PATH): el testigo NO pasa. Es el
+#     rojo exacto de la pipeline:
+#
+#     thread 'a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved'
+#     panicked at tests/hsp121_helm_oci.rs:174:5:
+#     helm push: Error: parsing remote: invalid reference: missing registry or repository
+#
+#     test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
+#
+#     comando:
+#       (sin HELM_BIN)
+#       cargo test --test hsp121_helm_oci
+#
+# (b) CON HELM_BIN (el helm v3.19.0 del laboratorio): el testigo pasa, y
+#     el chart vuelve byte a byte:
+#
+#     test a_helm_chart_does_not_live_where_it_was_not_published ... ok
+#     test a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved ... ok
+#
+#     test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+#
+#     comando:
+#       HELM_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm \
+#       cargo test --test hsp121_helm_oci
+#
+# (c) El fallo por cliente ausente (HELM_BIN=/nonexistent/helm):
+#
+#     thread 'a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved'
+#     panicked at tests/hsp121_helm_oci.rs:46:5:
+#     the helm CLI is not installed: the Helm suite needs `/nonexistent/helm` in HELM_BIN or in the PATH
+#
+# ---------------------------------------------------------------------
+# 4. CORRIDAS EN VERDE CONSECUTIVAS
+# ---------------------------------------------------------------------
+#
+# Dos corridas seguidas del target COMPLETO con el cliente que declara su
+# contrato, sin nada mas usando el carril de Dgraph a la vez:
+#
+#   corrida 1: test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.09s
+#   corrida 2: test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.76s
+#
+# Las dos con HELM_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm.
+#
+# Lo que la corrida prueba, con el cliente real y no un simulacro:
+#
+# - El round trip de bytes: el .tgz que sale (sha256 del publicado) es el
+#   mismo .tgz que vuelve (sha256 del descargado). El propio test lo
+#   comprueba con sha_of() sobre los dos ficheros.
+# - El contrato del lab intacto: el segundo test sigue exigiendo que un
+#   chart no publicado NO se puede bajar (fallo de registro, no chart
+#   vacio) y que sin credencial no hay canal.
+#
+# ---------------------------------------------------------------------
+# 5. LINT
+# ---------------------------------------------------------------------
+#
+#   rustfmt --edition 2024 --check tests/hsp121_helm_oci.rs   -> sin salida (limpio)
+#   cargo clippy --test hsp121_helm_oci -- -D warnings       -> Finished, sin avisos
+#
+# ---------------------------------------------------------------------
+# 6. LIMITES
+# ---------------------------------------------------------------------
+#
+# - La validacion es V1 opt-in, la que declara la ficha: el target
+#   hsp121_helm_oci repetido con los dos clientes y el codigo del fix. No
+#   se ha corrido la pipeline completa.
+# - El pipeline tiene que exportar HELM_BIN para apuntar al cliente que
+#   declara el contrato de la superficie Helm-OCI. Sin esa variable, la
+#   suite usa el `helm` del PATH (v4) y falla con el mensaje del punto 3
+#   (a), que es el comportamiento honesto: el cliente que no cumple el
+#   contrato tiene que verse.
+# - Con helm 3.15, 3.16 y 3.17 el login falla con "unknown flag:
+#   --plain-http": el rango util es 3.18+ dentro de la serie 3.x, aunque
+#   el producto declare "3.14+" para la superficie. Con 3.19.0 (la ultima
+#   3.x) las dos cosas funcionan.
+# - La sonda con el registro falso es de medicion, no de producto: solo
+#   registraba las URLs pedidas. No se toco el hub para obtenerlas.
+# - Con v4 el chart no se puede publicar en /v2/{repo}/. Eso es una
+#   limitacion del cliente, no del hub: el hub sirve el layout declarado y
+#   el pull de v4 lo lee sin problema.
