@@ -945,16 +945,16 @@ impl AppState {
     ///
     /// Without it the serving path keeps the strict route: the evidence
     /// of a content would have nothing to authenticate itself against.
-    pub fn with_manifest_authority(
-        mut self,
-        authority: Arc<dyn ManifestAuthority>,
-    ) -> Self {
+    pub fn with_manifest_authority(mut self, authority: Arc<dyn ManifestAuthority>) -> Self {
         self.manifest_authority = Some(authority);
         self
     }
 
     /// Inject the opt-in of the per-fragment route.
-    pub(crate) fn with_manifest_route(mut self, route: crate::manifest_route::ManifestRoute) -> Self {
+    pub(crate) fn with_manifest_route(
+        mut self,
+        route: crate::manifest_route::ManifestRoute,
+    ) -> Self {
         self.manifest_route = route;
         self
     }

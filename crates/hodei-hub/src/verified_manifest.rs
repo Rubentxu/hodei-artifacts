@@ -41,7 +41,9 @@ use std::sync::Arc;
 use hodei_evidence::ContentDigest;
 use sha2::{Digest, Sha256};
 
-use crate::blob::{BlobError, BlobReadSession, BlobStore, READ_CHUNK_CEILING_BYTES, ReadRange, ReadRequest};
+use crate::blob::{
+    BlobError, BlobReadSession, BlobStore, READ_CHUNK_CEILING_BYTES, ReadRange, ReadRequest,
+};
 use crate::integrity_manifest::{
     IntegrityManifest, IntegrityManifestError, ManifestAuthority, the_authenticated_evidence,
 };
@@ -241,9 +243,7 @@ impl VerifiedBlockStream {
             if self.pending.is_empty() && !self.exhausted {
                 let chunk = {
                     let session = self.session.as_mut().ok_or_else(|| {
-                        IntegrityManifestError::Corrupted(
-                            "the stream lost its session".to_owned(),
-                        )
+                        IntegrityManifestError::Corrupted("the stream lost its session".to_owned())
                     })?;
                     match session.next_chunk().await {
                         Ok(Some(chunk)) => chunk,
@@ -265,11 +265,13 @@ impl VerifiedBlockStream {
                     if let Some(session) = self.session.as_mut() {
                         let _ = session.close().await;
                     }
-                    return Err(IntegrityManifestError::Store(BlobError::Unavailable(format!(
-                        "the source handed a chunk of {} bytes, above the bound of {}",
-                        chunk.len(),
-                        READ_CHUNK_CEILING_BYTES
-                    ))));
+                    return Err(IntegrityManifestError::Store(BlobError::Unavailable(
+                        format!(
+                            "the source handed a chunk of {} bytes, above the bound of {}",
+                            chunk.len(),
+                            READ_CHUNK_CEILING_BYTES
+                        ),
+                    )));
                 }
                 self.pending = chunk;
             }
@@ -318,7 +320,9 @@ impl VerifiedBlockStream {
     /// The block that is filled: it is compared with the sealed table
     /// WHOLE, and only then handed out.
     async fn the_verified_block(&mut self) -> Result<Vec<u8>, IntegrityManifestError> {
-        let sealed: [u8; 32] = std::mem::replace(&mut self.hasher, Sha256::new()).finalize().into();
+        let sealed: [u8; 32] = std::mem::replace(&mut self.hasher, Sha256::new())
+            .finalize()
+            .into();
         let index = self.index;
         let expected = self
             .evidence

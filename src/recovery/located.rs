@@ -857,6 +857,58 @@ impl BlobStore for LocatedStore {
         first_that_answers!(self, digest, |store| store.verify(digest))
     }
 
+    /// The evidence of a content, written where the content is written.
+    ///
+    /// The evidence lives next to the bytes it describes, and the bytes
+    /// of this store are published to the ORIGIN: a sidecar written
+    /// anywhere else would describe a copy that does not exist. The
+    /// default of the trait refuses the write, and a refusal here is
+    /// worse than a missing sidecar: it would retire the per-fragment
+    /// route of a deployment that declared it, without a word.
+    async fn put_sidecar(&self, name: &str, bytes: &[u8]) -> Result<(), BlobError> {
+        self.origin.put_sidecar(name, bytes).await
+    }
+
+    /// The evidence of a content, wherever it was written.
+    ///
+    /// The origin is asked first -- that is where the publication wrote
+    /// it -- and the destination after it, because a migration copies
+    /// the BYTES of a content and not its evidence. Which copy answers
+    /// does not matter: the evidence is bound to the content by the
+    /// registration in the deployment's authority, and a copy that
+    /// hashes to the registered digest is the same evidence.
+    async fn get_sidecar(&self, name: &str) -> Result<Option<Vec<u8>>, BlobError> {
+        for store in [&self.origin, &self.destination] {
+            match store.get_sidecar(name).await {
+                Ok(Some(bytes)) => return Ok(Some(bytes)),
+                Ok(None) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The evidence of a content, under the bound, wherever it was
+    /// written.
+    ///
+    /// The bound is asked of the store that answers, so a sidecar past
+    /// the bound is refused before it is collected -- the same verdict
+    /// the store underneath would give.
+    async fn get_sidecar_bounded(
+        &self,
+        name: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>, BlobError> {
+        for store in [&self.origin, &self.destination] {
+            match store.get_sidecar_bounded(name, max_bytes).await {
+                Ok(Some(bytes)) => return Ok(Some(bytes)),
+                Ok(None) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
     fn opens_read_sessions(&self) -> bool {
         self.origin.opens_read_sessions() || self.destination.opens_read_sessions()
     }
@@ -1216,5 +1268,64 @@ mod tests {
         assert_eq!(served, bytes[2..11], "el tramo pedido, nada mas");
         assert_eq!(session.the_info().total_length, bytes.len() as u64);
         assert_eq!(journal.the_asked(), 1);
+    }
+
+    /// The evidence of a content travels with the store: the write
+    /// lands in the origin -- where the bytes of a publication land --
+    /// and the read finds it wherever it was written.
+    ///
+    /// Without this the per-fragment route would be INERT on the
+    /// located lane: the seal would fail on a store that refuses
+    /// sidecars, the content would keep the strict route, and the
+    /// deployment would have declared an opt-in that silently did
+    /// nothing.
+    #[tokio::test]
+    async fn the_evidence_travels_with_the_store_that_holds_the_bytes() {
+        let bytes = the_bytes();
+        let digest = ContentDigest::of_bytes(&bytes);
+        let origin = Arc::new(InMemoryBlobStore::empty());
+        let destination = a_store_with(&bytes).await;
+        let journal = Arc::new(CountingJournal::saying(&digest, Phase::Origin));
+        let store = LocatedStore::new(
+            Arc::clone(&origin) as Arc<dyn BlobStore>,
+            destination as Arc<dyn BlobStore>,
+            Arc::clone(&journal) as Arc<dyn LocationJournal>,
+        );
+        let name = "manifests/00";
+        let evidence = b"the evidence of the content".to_vec();
+
+        store
+            .put_sidecar(name, &evidence)
+            .await
+            .expect("the evidence is written");
+        assert!(
+            origin
+                .get_sidecar(name)
+                .await
+                .expect("the evidence is read")
+                .is_some(),
+            "the evidence lands in the origin, where the bytes of a publication land"
+        );
+        assert_eq!(
+            store.get_sidecar(name).await.expect("the evidence is read"),
+            Some(evidence.clone()),
+            "the evidence is found where it was written"
+        );
+        assert_eq!(
+            store
+                .get_sidecar_bounded(name, evidence.len())
+                .await
+                .expect("the evidence is read"),
+            Some(evidence),
+            "the bounded read finds it too"
+        );
+        assert!(
+            store
+                .get_sidecar("manifests/01")
+                .await
+                .expect("the missing evidence is read")
+                .is_none(),
+            "an evidence that is not there is not there"
+        );
     }
 }

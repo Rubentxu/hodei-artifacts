@@ -91,9 +91,12 @@ fn the_peak_extra() -> u64 {
     (PEAK.load(Ordering::Relaxed) - BASELINE.load(Ordering::Relaxed)) as u64
 }
 
-/// The memory witness is ONE counter for the whole binary: the test
-/// that measures it holds this guard, so its window never overlaps
-/// another one's.
+/// The memory witness is ONE counter for the whole binary: EVERY test
+/// of this binary holds this guard while it runs, so the window the
+/// witness measures never overlaps another test's allocations. Without
+/// it the number is a race -- the peak of a parallel test lands in the
+/// window of the measuring one -- and the assertion becomes a coin
+/// toss.
 static SEQUENTIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 // ───────────────────────── the virtual content ─────────────────────────
@@ -514,6 +517,7 @@ impl TheLaboratory {
 /// never materialized.
 #[tokio::test]
 async fn a_window_of_an_artifact_over_two_gigabytes_costs_only_its_blocks() {
+    let _guard = SEQUENTIAL.lock().await;
     let sealed = the_big_sealed().await;
     let laboratory = TheLaboratory::big(sealed).await;
     let source = laboratory.the_source().await;
@@ -561,7 +565,11 @@ async fn the_whole_content_of_more_than_two_gigabytes_is_served_with_bounded_mem
     let mut served = 0u64;
     let mut blocks = 0u64;
     let mut peak_chunk = 0u64;
-    while let Some(block) = stream.the_next_block().await.expect("the content is served") {
+    while let Some(block) = stream
+        .the_next_block()
+        .await
+        .expect("the content is served")
+    {
         served += block.len() as u64;
         blocks += 1;
         peak_chunk = peak_chunk.max(block.len() as u64);
@@ -589,6 +597,7 @@ async fn the_whole_content_of_more_than_two_gigabytes_is_served_with_bounded_mem
 /// the refusal comes before a byte of the content is read.
 #[tokio::test]
 async fn a_block_changed_with_its_hash_is_refused_before_any_byte_is_served() {
+    let _guard = SEQUENTIAL.lock().await;
     let sealed = the_big_sealed().await;
     let laboratory = TheLaboratory::big(sealed).await;
     // The attacker changes one byte of the content AND the hash the
@@ -631,6 +640,7 @@ async fn a_block_changed_with_its_hash_is_refused_before_any_byte_is_served() {
 /// before the affected block's bytes are handed out.
 #[tokio::test]
 async fn a_block_changed_without_its_hash_is_refused_before_its_bytes_are_served() {
+    let _guard = SEQUENTIAL.lock().await;
     let sealed = the_big_sealed().await;
     let laboratory = TheLaboratory::big(sealed).await;
     let corrupted_at = THE_BLOCK + 17;
@@ -663,6 +673,7 @@ async fn a_block_changed_without_its_hash_is_refused_before_its_bytes_are_served
 /// check, and the registration is what makes it readable.
 #[tokio::test]
 async fn the_sealed_evidence_is_readable_only_through_its_registration() {
+    let _guard = SEQUENTIAL.lock().await;
     let length = 1024 * 1024u64;
     let block = 64 * 1024u64;
     let probe = VirtualStore::new(ContentDigest::sha256("virtual".to_owned()), length);
@@ -672,7 +683,11 @@ async fn the_sealed_evidence_is_readable_only_through_its_registration() {
     let manifest = seal_registered(store.as_ref(), authority.as_ref(), &digest, length, block)
         .await
         .expect("the evidence is sealed");
-    assert_eq!(manifest.block_hashes.len(), 16, "the table names every block");
+    assert_eq!(
+        manifest.block_hashes.len(),
+        16,
+        "the table names every block"
+    );
     let source = VerifiedManifestSource::open(
         store.clone() as Arc<dyn BlobStore>,
         authority.as_ref(),
@@ -683,7 +698,11 @@ async fn the_sealed_evidence_is_readable_only_through_its_registration() {
     .expect("the evidence is authentic");
     let mut stream = source.the_whole().await.expect("the content opens");
     let mut served = 0u64;
-    while let Some(block) = stream.the_next_block().await.expect("the content is served") {
+    while let Some(block) = stream
+        .the_next_block()
+        .await
+        .expect("the content is served")
+    {
         served += block.len() as u64;
     }
     assert_eq!(served, length, "the whole content is served");
@@ -693,6 +712,7 @@ async fn the_sealed_evidence_is_readable_only_through_its_registration() {
 /// conservative strict route's signal, never a degraded serve.
 #[tokio::test]
 async fn without_a_registration_there_is_no_evidence() {
+    let _guard = SEQUENTIAL.lock().await;
     let sealed = the_big_sealed().await;
     let laboratory = TheLaboratory::big(sealed).await;
     let empty = InMemoryManifestAuthority::default();

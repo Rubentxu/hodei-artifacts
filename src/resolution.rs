@@ -1561,10 +1561,7 @@ pub(crate) fn the_verified_blocks_body(blocks: TheVerifiedBlocks) -> Body {
         match blocks.the_next().await {
             Ok(Some(chunk)) => Some((Ok::<Bytes, std::io::Error>(Bytes::from(chunk)), blocks)),
             Ok(None) => None,
-            Err(error) => Some((
-                Err(std::io::Error::other(error.to_string())),
-                blocks,
-            )),
+            Err(error) => Some((Err(std::io::Error::other(error.to_string())), blocks)),
         }
     });
     Body::from_stream(stream)

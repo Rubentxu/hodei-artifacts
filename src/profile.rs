@@ -515,7 +515,9 @@ pub async fn assemble_graph_profile(
     // drain). The outbox dispatcher is left wired in the embedded
     // profile as in it: the HTTP surface records, the outbox stores,
     // the drain is proven by its own IT.
-    let outbox = Arc::new(hodei_catalog_storage::DgraphAuditOutbox::new(Arc::clone(&client)));
+    let outbox = Arc::new(hodei_catalog_storage::DgraphAuditOutbox::new(Arc::clone(
+        &client,
+    )));
     // `outbox` stays available for the drain; the service's sink remains
     // the tracing one while there is no HTTP consumer of the
     // dispatcher in production (same state as the embedded profile).
@@ -547,14 +549,16 @@ pub async fn assemble_graph_profile(
     // carries no evidence at all.
     let manifest_authority: Option<Arc<dyn hodei_hub::integrity_manifest::ManifestAuthority>> =
         if config.content.manifest.enabled {
-            let authority = crate::integrity_registry::DgraphManifestAuthority::open(client.clone())
-                .await
-                .map_err(|error| {
-                    BootstrapError::Initialization(format!(
-                        "the authority of the per-fragment evidence cannot open on the graph at \
+            let authority = crate::integrity_registry::DgraphManifestAuthority::open(
+                client.clone(),
+            )
+            .await
+            .map_err(|error| {
+                BootstrapError::Initialization(format!(
+                    "the authority of the per-fragment evidence cannot open on the graph at \
                          {endpoint}: {error}"
-                    ))
-                })?;
+                ))
+            })?;
             Some(Arc::new(authority))
         } else {
             None
@@ -572,7 +576,9 @@ pub async fn assemble_graph_profile(
         .with_policy_studio(lifecycle, config.trust.policy_id.clone())
         .with_content_store(served.clone())
         .with_verified_spool_dir(config.content.the_verified_spool_dir())
-        .with_manifest_route(crate::manifest_route::ManifestRoute::of(&config.content.manifest))
+        .with_manifest_route(crate::manifest_route::ManifestRoute::of(
+            &config.content.manifest,
+        ))
         .with_uploads(Arc::new(uploads));
     // The authority of the per-fragment evidence, when the deployment
     // opted in: without it the reads keep the strict route, and the
