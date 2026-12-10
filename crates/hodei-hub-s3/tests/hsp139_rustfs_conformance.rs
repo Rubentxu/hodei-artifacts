@@ -18,7 +18,12 @@
 
 mod common;
 
+use aws_sdk_s3::Client;
+use aws_sdk_s3::error::ProvideErrorMetadata;
+use aws_sdk_s3::primitives::ByteStream;
 use hodei_hub::blob::BlobStore;
+use hodei_hub::reclaim::{ConditionalOutcome, VersionMarker};
+use hodei_hub_s3::{CapabilityState, S3BackendProfile, S3Capabilities, S3Operation};
 
 /// AC1: concurrent publishers of the same digest converge to one
 /// intact object and a single reference.
@@ -109,4 +114,343 @@ async fn the_parity_suite_runs_against_the_real_server() {
     let reopened = common::rustfs::a_store(&bucket).await;
     reopened.verify(&digest).await.expect("revive en el real");
     assert_eq!(reopened.get(&digest).await.expect("y se lee"), bytes);
+}
+
+// -- The measured capabilities of this bench --
+//
+// The conditional family of the collector -- the deletion conditioned on
+// the mark of a version, the copy conditioned on the mark of its
+// source and the mark itself -- is what the store needs to release a
+// blob and prove it released the right one. These measurements are the
+// evidence the declared matrix of the profile is written from: what is
+// measured here is declared `observed`, and what is not measured here
+// stays `unknown`.
+
+/// A mark that cannot be the mark of any object: an ETag of zeros,
+/// quoted the way the server quotes the ones it serves.
+const A_FOREIGN_MARK: &str = "\"00000000000000000000000000000000\"";
+
+/// The error code of an SDK error, for the probes.
+fn the_code(error: &aws_sdk_s3::error::SdkError<impl ProvideErrorMetadata>) -> Option<String> {
+    ProvideErrorMetadata::code(error).map(str::to_string)
+}
+
+/// The mark of the current version of an object: the ETag the server
+/// serves for it, which is what a condition is built on.
+async fn the_mark_of(client: &Client, bucket: &str, key: &str) -> String {
+    let head = client
+        .head_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .expect("the object has a head");
+    head.e_tag()
+        .expect("the server serves a mark for the object")
+        .to_string()
+}
+
+/// Whether an object is still in the bucket.
+async fn the_object_is_there(client: &Client, bucket: &str, key: &str) -> bool {
+    client
+        .head_object()
+        .bucket(bucket)
+        .key(key)
+        .send()
+        .await
+        .is_ok()
+}
+
+/// The conditional delete: the server honours the mark it is given.
+///
+/// The deletion of a marked version is what the collector of the
+/// product does: it deletes with `If-Match` and believes the answer
+/// only if the server refuses to delete a version it did not mark.
+/// Both halves are measured here against the pinned bench -- a foreign
+/// mark is refused with `412` and the object stays, and the object's
+/// own mark deletes it.
+#[tokio::test]
+async fn the_conditional_delete_dies_only_on_the_marked_version() {
+    let bucket = common::rustfs::a_unique_bucket("cond-delete");
+    let client = common::rustfs::a_client().await;
+    common::rustfs::a_bucket(&client, &bucket).await;
+
+    let key = "blobs/probe/conditional-delete";
+    client
+        .put_object()
+        .bucket(&bucket)
+        .key(key)
+        .body(ByteStream::from(b"the bytes the mark identifies".to_vec()))
+        .send()
+        .await
+        .expect("the object enters the bucket");
+    let mark = the_mark_of(&client, &bucket, key).await;
+
+    // A mark that is not the object's: the server refuses the deletion
+    // and nothing is deleted.
+    let refused = client
+        .delete_object()
+        .bucket(&bucket)
+        .key(key)
+        .if_match(A_FOREIGN_MARK)
+        .send()
+        .await;
+    let error = refused.expect_err("a foreign mark does not delete");
+    assert_eq!(
+        the_code(&error).as_deref(),
+        Some("PreconditionFailed"),
+        "the bench refuses the deletion with a foreign mark: {error}"
+    );
+    assert!(
+        the_object_is_there(&client, &bucket, key).await,
+        "the refused deletion left the object where it was"
+    );
+
+    // The object's own mark: the deletion happens.
+    client
+        .delete_object()
+        .bucket(&bucket)
+        .key(key)
+        .if_match(mark.clone())
+        .send()
+        .await
+        .expect("the marked deletion happens");
+    assert!(
+        !the_object_is_there(&client, &bucket, key).await,
+        "the marked version is gone"
+    );
+
+    // The bench honours the condition, and the declaration says so.
+    assert_eq!(
+        S3Capabilities::for_profile(S3BackendProfile::Rustfs).state(S3Operation::ConditionalDelete),
+        CapabilityState::Observed,
+        "the bench honours the conditional delete: the declaration says so"
+    );
+}
+
+/// The conditional copy: the copy moves the marked source version, or
+/// nothing at all.
+///
+/// The quarantine of the collector is built on this condition: the
+/// bytes that are preserved under a new name are the ones the pass
+/// marked, and a source that changed in between is not copied under a
+/// name that claims it is.
+#[tokio::test]
+async fn the_conditional_copy_moves_the_marked_source_or_nothing() {
+    let bucket = common::rustfs::a_unique_bucket("cond-copy");
+    let client = common::rustfs::a_client().await;
+    common::rustfs::a_bucket(&client, &bucket).await;
+
+    let source = "blobs/probe/copy-source";
+    let destination = "blobs/probe/copy-destination";
+    client
+        .put_object()
+        .bucket(&bucket)
+        .key(source)
+        .body(ByteStream::from(b"the source version".to_vec()))
+        .send()
+        .await
+        .expect("the source enters the bucket");
+    let mark = the_mark_of(&client, &bucket, source).await;
+
+    // A foreign mark: the copy is refused and the destination is never
+    // created.
+    let refused = client
+        .copy_object()
+        .bucket(&bucket)
+        .key(destination)
+        .copy_source(format!("{bucket}/{source}"))
+        .copy_source_if_match(A_FOREIGN_MARK)
+        .send()
+        .await;
+    let error = refused.expect_err("a foreign mark does not copy");
+    assert_eq!(
+        the_code(&error).as_deref(),
+        Some("PreconditionFailed"),
+        "the bench refuses the copy of a source it did not mark: {error}"
+    );
+    assert!(
+        !the_object_is_there(&client, &bucket, destination).await,
+        "the refused copy created nothing"
+    );
+
+    // The source's own mark: the copy happens.
+    client
+        .copy_object()
+        .bucket(&bucket)
+        .key(destination)
+        .copy_source(format!("{bucket}/{source}"))
+        .copy_source_if_match(mark.clone())
+        .send()
+        .await
+        .expect("the marked copy happens");
+    assert!(
+        the_object_is_there(&client, &bucket, destination).await,
+        "the marked source was copied"
+    );
+
+    // The bench honours the condition, and the declaration says so.
+    assert_eq!(
+        S3Capabilities::for_profile(S3BackendProfile::Rustfs)
+            .state(S3Operation::ConditionalCopySource),
+        CapabilityState::Observed,
+        "the bench honours the conditional copy of the source: the declaration says so"
+    );
+}
+
+/// The version mark: the server serves a mark for every object, and
+/// the mark moves with the bytes.
+///
+/// The mark is what the collector conditions on: a mark that does not
+/// exist, or that does not move with the version, would make the
+/// condition meaningless -- it would claim to identify a version it
+/// cannot tell apart from another one.
+#[tokio::test]
+async fn the_version_mark_is_the_etag_of_the_bytes() {
+    let bucket = common::rustfs::a_unique_bucket("version-mark");
+    let client = common::rustfs::a_client().await;
+    common::rustfs::a_bucket(&client, &bucket).await;
+
+    let key = "blobs/probe/version-mark";
+    client
+        .put_object()
+        .bucket(&bucket)
+        .key(key)
+        .body(ByteStream::from(b"the first version".to_vec()))
+        .send()
+        .await
+        .expect("the first version enters the bucket");
+    let first = the_mark_of(&client, &bucket, key).await;
+    assert!(
+        !first.trim().is_empty(),
+        "the mark of an object is not empty"
+    );
+
+    // The same bytes under the same key: the same mark. A mark that
+    // changed with every write would refuse a deletion of the version
+    // it was taken from.
+    client
+        .put_object()
+        .bucket(&bucket)
+        .key(key)
+        .body(ByteStream::from(b"the first version".to_vec()))
+        .send()
+        .await
+        .expect("the same bytes are written again");
+    assert_eq!(
+        the_mark_of(&client, &bucket, key).await,
+        first,
+        "the same bytes carry the same mark"
+    );
+
+    // Other bytes under the same key: another mark. This is what makes
+    // the condition mean "this version".
+    client
+        .put_object()
+        .bucket(&bucket)
+        .key(key)
+        .body(ByteStream::from(b"another version".to_vec()))
+        .send()
+        .await
+        .expect("the other version enters the bucket");
+    let second = the_mark_of(&client, &bucket, key).await;
+    assert_ne!(
+        second, first,
+        "the mark moves with the bytes: otherwise the condition would \
+         not identify a version"
+    );
+
+    // The bench serves a mark, and the declaration says so.
+    assert_eq!(
+        S3Capabilities::for_profile(S3BackendProfile::Rustfs).state(S3Operation::VersionMarker),
+        CapabilityState::Observed,
+        "the bench serves a mark that identifies the version: the declaration says so"
+    );
+}
+
+/// The product's own conditional path against the bench: the store
+/// that declares this profile reads the mark, deletes only the marked
+/// version and refuses the foreign one.
+///
+/// The collector of the service does exactly this; measuring it here
+/// is what allows the declared matrix to say the profile supports it.
+#[tokio::test]
+async fn the_stores_conditional_delete_touches_only_the_marked_version() {
+    let bucket = common::rustfs::a_unique_bucket("store-cond");
+    let store = common::rustfs::a_store(&bucket).await;
+    let conditional = store
+        .conditional()
+        .expect("the store answers the question of the collector");
+    assert!(
+        conditional.supports_conditional_delete(),
+        "the declared profile of this bench supports the conditional delete"
+    );
+
+    let bytes = b"the bytes the collector marks".to_vec();
+    let digest = store.put(&bytes).await.expect("the content is published");
+    let mark = conditional
+        .head_marker(&digest)
+        .await
+        .expect("the mark is read")
+        .expect("the mark exists");
+
+    // A foreign mark: the store touches nothing and says so.
+    let foreign = VersionMarker {
+        key: mark.key.clone(),
+        marker: A_FOREIGN_MARK.to_string(),
+        length: mark.length,
+    };
+    assert_eq!(
+        conditional
+            .delete_if_untouched(&digest, &foreign)
+            .await
+            .expect("the foreign mark is answered"),
+        ConditionalOutcome::NotApplied,
+        "a version that is not the marked one is not deleted"
+    );
+    assert!(
+        store
+            .exists(&digest)
+            .await
+            .expect("the content is asked for"),
+        "the refused deletion left the content where it was"
+    );
+
+    // The own mark: the deletion happens.
+    assert_eq!(
+        conditional
+            .delete_if_untouched(&digest, &mark)
+            .await
+            .expect("the marked deletion is answered"),
+        ConditionalOutcome::Applied {
+            length: mark.length
+        },
+        "the marked version is deleted"
+    );
+    assert!(
+        !store
+            .exists(&digest)
+            .await
+            .expect("the content is asked for"),
+        "the marked version is gone"
+    );
+}
+
+/// What the battery does NOT measure stays undeclared: the two
+/// conditions of the multipart complete and of the copy's destination
+/// have no measurement behind them, and a state nobody measured is
+/// not a state the store may rely on.
+#[test]
+fn the_conditions_without_a_measurement_stay_unknown() {
+    let matrix = S3Capabilities::for_profile(S3BackendProfile::Rustfs);
+    for operation in [
+        S3Operation::ConditionalMultipartComplete,
+        S3Operation::ConditionalCopyDestination,
+    ] {
+        assert_eq!(
+            matrix.state(operation),
+            CapabilityState::Unknown,
+            "nothing measured {operation} against this bench: it stays undeclared"
+        );
+    }
 }

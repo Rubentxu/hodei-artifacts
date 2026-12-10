@@ -1,0 +1,205 @@
+HSP-448 - Declarar en la matriz de capacidades lo que el banco de RustFS si cumple
+===============================================================================
+
+Fecha: 2026-12-10. Worker: HSP-448. Rama: feat/hsp-448-capacidades-rustfs.
+Base: rebase sobre origin/main (4a6e6aa, PR #410 "ci(pipeline): declara el target
+de los fragmentos del manifiesto en la suite rapida"), limpio, sin conflictos.
+El cambio de origin/main (pipeline.kts) no toca ninguno de los tres ficheros de
+esta ficha: `git diff b6e47a8 4a6e6aa -- crates/hodei-hub-s3/src/capabilities.rs
+crates/hodei-hub-s3/tests/hsp139_rustfs_conformance.rs tests/hsp138_s3_arranque_e2e.rs`
+-> vacio.
+
+Que se entrega
+--------------
+Cuatro ficheros, nada mas:
+
+  crates/hodei-hub-s3/tests/hsp139_rustfs_conformance.rs
+      La bateria del banco rustfs extiende su medicion: mide y atestigua el
+      borrado condicionado (If-Match), la copia condicionada por la fuente
+      (copy-source-if-match) y la marca de version (el ETag). Cada medicion
+      compara su resultado con lo que la matriz declara, de modo que la
+      bateria falla si el banco deja de cumplir Y si la declaracion se
+      separa de la medicion. Un quinto test recorre el camino del producto
+      (head_marker + delete_if_untouched) contra el banco real.
+
+  crates/hodei-hub-s3/src/capabilities.rs
+      La fila del perfil `rustfs` declara `Observed` las tres capacidades
+      medidas por la bateria (ConditionalCopySource, ConditionalDelete,
+      VersionMarker) y actualiza la fuente del perfil y la fecha de la
+      declaracion. Lo que la bateria NO midio (ConditionalMultipartComplete,
+      ConditionalCopyDestination) sigue `Unknown`. Las filas de los otros
+      perfiles no se tocan.
+
+  tests/hsp138_s3_arranque_e2e.rs
+      El despliegue que arranca el binario de produccion declara la familia
+      del backend: HODEI_CONTENT__S3__PROFILE=rustfs. Sin ese nombre el
+      backend se resuelve como el perfil conservador `unknown`, que no
+      acredita nada.
+
+  docs/community/contrato-s3.md
+      La declaracion que lee la comunidad: las tres celdas de la columna
+      `rustfs` pasan a `observed` (copia condicional de origen, borrado
+      condicional y marcador de version), la fuente de la familia dice que
+      la bateria los midio el 2026-12-10 contra el digest `0dff1515` y que
+      lo que la bateria no midio sigue `unknown`, y la fecha de la
+      declaracion pasa a 2026-12-10. Las filas de los demas perfiles no se
+      tocan. Un contraste celda a celda de la tabla del documento contra la
+      matriz del codigo (10 operaciones x 7 perfiles = 70 celdas) no
+      encuentra ninguna discrepancia.
+
+La semantica del barrido NO se toca: sigue degradando/fallando como la
+decidio el producto, y el camino conservador (perfil ausente o `unknown`)
+sigue cerrando en falso.
+
+Veredictos
+----------
+| Criterio de aceptacion | Veredicto | Como se demuestra |
+|------------------------|-----------|-------------------|
+| AC#1 la matriz del perfil rustfs acredita ConditionalDelete, ConditionalCopySource y VersionMarker como Observed, y cada una tiene en la bateria la prueba que la demuestra | PASS | Matriz: crates/hodei-hub-s3/src/capabilities.rs, fila S3BackendProfile::Rustfs -> `Observed, // ConditionalCopySource (412 on a foreign mark)`, `Observed, // ConditionalDelete (412 on a foreign mark)`, `Observed, // VersionMarker (the ETag moves with the bytes)`. Pruebas: `the_conditional_delete_dies_only_on_the_marked_version` (If-Match con marca ajena -> 412 y el objeto sigue; If-Match con la marca propia -> borrado), `the_conditional_copy_moves_the_marked_source_or_nothing` (copy-source-if-match con marca ajena -> 412 y el destino NO se crea; con la marca propia -> copiado), `the_version_mark_is_the_etag_of_the_bytes` (el ETag existe, es estable para los mismos bytes y cambia cuando cambian los bytes). Cada uno de los tres tests compara ademas el estado declarado con su medicion. |
+| AC#2 el target hsp138_s3_arranque_e2e declara el perfil de capacidad de su backend y su barrido de GC borra de verdad | PASS | `HODEI_CONTENT__S3__PROFILE=rustfs` en `the_s3_environment` (tests/hsp138_s3_arranque_e2e.rs:286). Corrida: `cargo test --test hsp138_s3_arranque_e2e` -> test result: ok. 3 passed; 0 failed. El sweep responde 200 y la llave huerfana desaparece del cubo (lo comprueba el test desde fuera, con el cliente observador). |
+| AC#3 la matriz no declara nada que el banco no haya medido: lo que no se midio sigue Unknown | PASS | `the_conditions_without_a_measurement_stay_unknown` exige `Unknown` para ConditionalMultipartComplete y ConditionalCopyDestination (las dos que esta bateria no mide y que ninguna otra midio). La fila `unknown` sigue `[Unknown; 10]`. Ningun otro perfil cambia. |
+
+Prueba discriminante (DoD#1)
+---------------------------
+Con la fila `rustfs` de la matriz puesta otra vez en `Unknown` para
+ConditionalCopySource, ConditionalDelete y VersionMarker (y el resto de la
+entrega intacto), el barrido vuelve a cerrarse en falso. Los dos lados:
+
+A) Matriz SIN declarar + perfil declarado (`HODEI_CONTENT__S3__PROFILE=rustfs`):
+   $ cargo test --test hsp138_s3_arranque_e2e
+   -> test result: FAILED. 2 passed; 1 failed
+   -> el log del servicio:
+      ERROR hodei_artifacts_api::handlers::gc: the garbage collection failed,
+      error: the content store failed: Unavailable("the object store failed to
+      look up the blob version: the backend profile 'rustfs' does not accredit
+      `version marker (ETag per version)` (declared state: unknown); the
+      collector cannot condition on it")
+   -> respuesta del POST /api/v1/gc/sweep: status 500 (el test espera 200:
+      `left: 500  right: 200`)
+
+B) Matriz SIN declarar + perfil OMITIDO (el estado original del rojo):
+   $ cargo test --test hsp138_s3_arranque_e2e
+   -> test result: FAILED. 2 passed; 1 failed
+   -> el log del servicio (el del ticket, literal):
+      ERROR hodei_artifacts_api::handlers::gc: the garbage collection failed,
+      error: the content store failed: Unavailable("the object store failed to
+      look up the blob version: the backend profile 'unknown' does not accredit
+      `version marker (ETag per version)` (declared state: unknown); the
+      collector cannot condition on it")
+   -> respuesta del POST /api/v1/gc/sweep: status 500 (`left: 500  right: 200`)
+
+C) Matriz DECLARADA (la entrega):
+   $ cargo test --test hsp138_s3_arranque_e2e
+   -> test result: ok. 3 passed; 0 failed
+   -> el sweep responde 200 y la llave huerfana plantada en el cubo
+      desaparece: el borrado ocurre de verdad y condicionado.
+
+La restauracion de la matriz se hizo sobre el fichero (copia del estado
+declarado restaurada tras las corridas A y B) y se volvio a compilar y
+ejecutar el target en verde (C).
+
+Comandos ejecutados
+-------------------
+Todos con CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp448 y
+DOCKER_HOST=unix:///run/user/1000/podman/podman.sock (el motor de esta
+maquina es podman; el test levanta su contenedor con la CLI `docker`).
+
+1. bounded cargo test -p hodei-hub-s3 --test hsp139_rustfs_conformance
+   -> PASS. test result: ok. 13 passed; 0 failed; 0 ignored.
+      (8 previos de la serie + 5 nuevos: el borrado condicionado, la copia
+      condicionada, la marca de version, el camino del producto y el guardia
+      de "lo no medido sigue Unknown".)
+
+2. bounded cargo test --test hsp138_s3_arranque_e2e
+   -> PASS. test result: ok. 3 passed; 0 failed.
+      (the_catalog_can_be_seeded, an_unreachable_bucket_stops_the_boot_and_
+      leaves_the_directory_alone, the_service_boots_on_the_bucket_and_keeps_
+      what_it_published_across_a_restart)
+
+3. bounded cargo test -p hodei-hub-s3 --lib
+   -> PASS. test result: ok. 20 passed; 0 failed.
+
+4. bounded cargo clippy -p hodei-hub-s3 --all-targets -- -D warnings
+   -> PASS. Finished dev profile, 0 avisos.
+5. bounded cargo clippy -p hodei-artifacts-api --test hsp138_s3_arranque_e2e -- -D warnings
+   -> PASS. Finished dev profile, 0 avisos.
+6. cargo fmt --check
+   -> PASS. sin diferencias (los dos ficheros de test se formatearon con
+      rustfmt --edition 2024 y el arbol queda limpio).
+
+Targets del mismo crate que tambien se ejecutaron, para comprobar que la
+fila `rustfs` no rompe a nadie:
+   hsp402_s3_capabilities (10 passed), hsp406_resume_stream (4),
+   hsp412_write_strategy (16), hsp415_data_plane_diagnostic (13),
+   hsp417_sidecar_manifest (2), hsp424_multipart_ownership (7),
+   hsp428_cas_publication (9): todos PASS.
+
+La medicion que sostiene la declaracion
+----------------------------------------
+Banco: el contenedor `rustfs/rustfs@sha256:0dff1515b3c52b5ce8c5df2263420c7f93ae1c5d07cca79e19e57cff86b84c85`
+(el mismo digest que fija la bateria y el test de arranque; anclado en la
+matriz como version de la declaracion). Lo medido en esta sesion, con el
+backend real:
+
+  - DELETE con If-Match igual al ETag        -> borra (204).
+  - DELETE con If-Match distinto             -> 412 PreconditionFailed y el
+                                                objeto sigue donde estaba.
+  - COPY con copy-source-if-match distinto   -> 412 y el destino NO se crea.
+  - COPY con copy-source-if-match correcto   -> el destino se crea.
+  - HEAD                                    -> devuelve ETag; el ETag es
+                                                estable para los mismos bytes
+                                                y cambia cuando cambian los
+                                                bytes (la marca de version).
+  - El camino del producto (head_marker +
+    delete_if_untouched) contra el banco     -> `NotApplied` con una marca
+                                                ajena (nada se toca) y
+                                                `Applied` con la marca propia.
+
+La declaracion que sale de esa medicion (fila `rustfs`):
+  ConditionalPut               Observed   (ya medido por la bateria previa)
+  ConditionalMultipartComplete Unknown    (nunca medido)
+  ConditionalCopyDestination   Unknown    (nunca medido)
+  ConditionalCopySource        Observed   (medido en esta sesion)
+  ConditionalDelete            Observed   (medido en esta sesion)
+  MultipartResume              Observed   (ya medido)
+  RangeRead                    Observed   (ya medido)
+  PartChecksum                 Observed   (ya medido)
+  DigestStamp                  Observed   (ya medido)
+  VersionMarker                Observed   (medido en esta sesion)
+
+Limites (lo que NO se ha ejecutado o lo que queda fuera)
+----------------------------------------------------------
+- NO se ha ejecutado la pipeline (pipelinek) ni los targets `*_it` de Dgraph:
+  el carril es del supervisor. NO se toca pipeline.kts ni tests/ci_suites.rs
+  (el commit 9fe7220 de origin/main los trae ya fusionados).
+- La bateria `hsp139_localstack_conformance` NO se ha ejecutado en esta sesion:
+  la declaracion del perfil `localstack` no se ha tocado, asi que no le
+  afecta, pero la corrida completa del crate (`cargo test -p hodei-hub-s3`)
+  no esta hecha.
+- `hsp414_write_route` tiene DOS tests en rojo ("un upload ordinario, UN
+  hasher", crates/hodei-hub-s3/tests/hsp414_write_route.rs:119) tanto en
+  localstack como en rustfs. Es un rojo PREEXISTENTE: se comprueba con
+  `git stash` sobre el arbol limpio y falla igual (3 passed; 2 failed). No
+  lo causa esta ficha.
+- El laboratorio Dgraph estaba CAIDO cuando se empezo (los contenedores
+  `hsp446-zero`/`hsp446-alpha` estaban parados desde hacia 6 horas y el
+  fichero de secreto ACL que monta el alpha no existia). Se levantaron de
+  nuevo y se recreo `/tmp/hodei-lab-manifests/hsp446-pipeline-20261209T185026/hmac-secret`
+  (32 bytes aleatorios), con lo que la clave de firma de los JWT es nueva;
+  la contraseña del guardian groot/password y los datos (y los volumenes)
+  siguen siendo los de antes. El target hsp138 necesita ese alpha.
+- `docs/community/contrato-s3.md` queda ALINEADO en esta misma rama: las
+  tres celdas de la columna `rustfs` pasan a `observed`, la fuente de la
+  familia cita la medicion del 2026-12-10 contra el digest `0dff1515` y la
+  fecha de la declaracion pasa a 2026-12-10. El contraste celda a celda de
+  la tabla del documento contra la matriz del codigo (70 celdas) no
+  encuentra discrepancias. Las filas de los demas perfiles y el resto del
+  documento no se han tocado.
+- La declaracion sigue anclada al digest `0dff1515`: otro digest de la
+  misma familia no hereda nada y corre el camino conservador. La matriz no
+  se ha "desanclado" en ningun sentido.
+- El perfil `unknown` (perfil ausente o `unknown`) sigue acreditando
+  NADA: no se ha relajado la negativa a condicionar. El caso B de la
+  prueba discriminante lo demuestra sobre el binario de produccion.
+- La semantica del barrido (que se degrade en vez de fallar) NO se ha
+  tocado: es una decision de producto, no un arreglo de una declaracion.

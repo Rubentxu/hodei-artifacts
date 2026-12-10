@@ -32,10 +32,11 @@
 
 use std::fmt;
 
-/// The declaration's date: every state below was fixed on this day
-/// against the source its profile names. A later audit updates the
-/// states and this date together.
-pub const DECLARATION_DATE: &str = "2026-12-06";
+/// The declaration's date: the day of the last audit of this matrix.
+/// A later audit updates the states and this date together; the source
+/// of each profile names the day of ITS OWN measurement, so a family
+/// that was not audited again keeps the day its states were fixed.
+pub const DECLARATION_DATE: &str = "2026-12-10";
 
 /// One operation of the S3 protocol whose guarantee depends on the
 /// backend, and that this store's behavior relies on.
@@ -208,7 +209,11 @@ impl S3BackendProfile {
             }
             Self::Rustfs => {
                 "the rustfs conformance battery (hsp139_rustfs_conformance) against \
-                 rustfs/rustfs:latest, pinned digest 0dff1515"
+                 rustfs/rustfs:latest, pinned digest 0dff1515. Measured on 2026-12-10 \
+                 against that bench: If-Match on DeleteObject refuses a foreign mark \
+                 with 412 and deletes the marked one, CopyObject with \
+                 copy-source-if-match refuses a foreign mark with 412, and the ETag \
+                 serves as the mark of the version"
             }
             Self::Seaweedfs => {
                 "no audit in this declaration; the state below is unknown, not false"
@@ -314,19 +319,30 @@ impl S3Capabilities {
             ],
             // RustFS, the real-S3 bench: the battery observed
             // the create-if-absent refusal, the ranges, the multipart
-            // battery with Content-MD5 parts and the digest stamp. What
-            // the battery never measured stays unknown.
+            // battery with Content-MD5 parts and the digest stamp.
+            //
+            // The conditional family of the collector was measured on
+            // 2026-12-10 against the bench pinned by digest 0dff1515
+            // (`rustfs/rustfs:latest`), by the conformance battery
+            // `hsp139_rustfs_conformance`: `If-Match` on DELETE refuses
+            // a foreign mark with 412 and leaves the object where it
+            // was, and deletes the marked one; the COPY conditioned on
+            // its source refuses a foreign mark with 412 and creates
+            // nothing; the ETag exists and moves with the bytes, so it
+            // is the mark of the version.
+            //
+            // What the battery never measured stays unknown.
             S3BackendProfile::Rustfs => [
                 Observed, // ConditionalPut (ac4: refused duplicate, 412)
-                Unknown,  // ConditionalMultipartComplete
-                Unknown,  // ConditionalCopyDestination
-                Unknown,  // ConditionalCopySource
-                Unknown,  // ConditionalDelete
+                Unknown,  // ConditionalMultipartComplete (never measured)
+                Unknown,  // ConditionalCopyDestination (never measured)
+                Observed, // ConditionalCopySource (412 on a foreign mark)
+                Observed, // ConditionalDelete (412 on a foreign mark)
                 Observed, // MultipartResume (the multipart battery)
                 Observed, // RangeRead (ac4: 4-byte range served)
                 Observed, // PartChecksum (Content-MD5 parts accepted)
                 Observed, // DigestStamp (the battery's dedupe by stamp)
-                Unknown,  // VersionMarker
+                Observed, // VersionMarker (the ETag moves with the bytes)
             ],
             // SeaweedFS and Ceph: not audited here. Nothing is promised
             // and nothing is refused on their behalf.
