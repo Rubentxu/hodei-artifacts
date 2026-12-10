@@ -38,7 +38,7 @@ use hodei_hub::blob::WriteHashLedger;
 use crate::capabilities::S3Capabilities;
 use crate::store::S3BlobStore;
 
-/// The counters of one store's write route (HSP-412 AC4): every site
+/// The counters of one store's write route: every site
 /// that talks to the object store on a publication increments exactly
 /// its own counter, so a route's cost is READ, not inferred -- the small
 /// route is one `put`, the staging route is create + parts + complete +
@@ -54,13 +54,13 @@ pub struct WriteRouteCounters {
     completes: AtomicU64,
     copies: AtomicU64,
     aborts: AtomicU64,
-    /// The write route's hasher ledger (HSP-414 AC4): the deliberate
+    /// The write route's hasher ledger: the deliberate
     /// SHA-256 starts of the sessions this store opens, and of the
     /// staged verifications a cold publication runs. One ordinary
     /// upload worth exactly ONE start: the session's hasher is the
-    /// single owner of the identity digest (HSP-414 AC1).
+    /// single owner of the identity digest.
     hash_ledger: WriteHashLedger,
-    /// Gate acquisitions (HSP-414 AC4): every take of the publication
+    /// Gate acquisitions: every take of the publication
     /// barrier, committed or collected through it, is counted with the
     /// time acquiring it cost.
     gate_waits: AtomicU64,
@@ -166,13 +166,13 @@ pub struct WriteRouteSnapshot {
     /// `AbortMultipartUpload` calls: the routes that died before or at
     /// the commit, and the reaper's leftovers.
     pub abort_multipart: u64,
-    /// The deliberate SHA-256 starts of the write route (HSP-414 AC4):
+    /// The deliberate SHA-256 starts of the write route:
     /// one ordinary upload worth exactly ONE, the session's own.
     pub hashers_started: u64,
-    /// Barrier acquisitions (HSP-414 AC4): every take of the
+    /// Barrier acquisitions: every take of the
     /// publication barrier, whoever took it.
     pub gate_lock_waits: u64,
-    /// The total nanoseconds acquiring the barrier cost (HSP-414 AC4):
+    /// The total nanoseconds acquiring the barrier cost:
     /// the waiting the publications and the collector's passes did, so
     /// the reduction of the critical section is contrasted without a
     /// bench.
@@ -194,7 +194,7 @@ impl WriteRouteSnapshot {
     }
 }
 
-/// The memory limits the route decision lives under (HSP-412 AC4): the
+/// The memory limits the route decision lives under: the
 /// small threshold, the session's buffer shape and its ceiling. Declared
 /// next to the counters so a route report says both what it spent and
 /// under what bounds it spent it.
@@ -365,7 +365,7 @@ impl WriteRouteCounters {
     }
 }
 
-/// The counters of one store's READ route (HSP-415 AC#1): every wire
+/// The counters of one store's READ route: every wire
 /// operation the reads spend is counted at the attempt -- the GET
 /// whole, the Range GET, the HEAD, whatever its verdict -- and the
 /// bytes actually served are counted as they are delivered, so the
@@ -497,7 +497,7 @@ pub const THE_MEASURED_FIELDS: [&str; 19] = [
     "source_bytes_read",
 ];
 
-/// The read route's reading (HSP-415 AC#1), verbatim from
+/// The read route's reading, verbatim from
 /// [`ReadRouteSnapshot`]: the wire operations the reads spent, the
 /// bytes actually delivered, and the integrity verdicts the route
 /// raised. All measured.
@@ -534,15 +534,15 @@ pub enum OperationLabel {
     CopyObject,
     /// `AbortMultipartUpload` calls.
     AbortMultipart,
-    /// Whole-object `GetObject` calls of the read route (HSP-415).
+    /// Whole-object `GetObject` calls of the read route.
     Get,
-    /// `HeadObject` calls of the read route (HSP-415).
+    /// `HeadObject` calls of the read route.
     Head,
-    /// Ranged `GetObject` calls of the read route (HSP-415).
+    /// Ranged `GetObject` calls of the read route.
     RangeGet,
-    /// A range served through verified manifest blocks (HSP-417).
+    /// A range served through verified manifest blocks.
     ManifestRange,
-    /// A range that took the conservative strict fallback (HSP-417).
+    /// A range that took the conservative strict fallback.
     StrictFallback,
 }
 
@@ -594,21 +594,21 @@ impl AdviceCode {
     }
 }
 
-/// The barrier's reading: acquisitions counted (HSP-414), nanos
+/// The barrier's reading: acquisitions counted, nanos
 /// measured, and the average ONLY when an acquisition was measured --
 /// zero acquisitions render `None` (unknown), never a zero average.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GateReading {
-    /// Every take of the publication barrier (HSP-414 AC4).
+    /// Every take of the publication barrier.
     pub acquisitions: u64,
-    /// The total nanos acquiring the barrier cost (HSP-414 AC4).
+    /// The total nanos acquiring the barrier cost.
     pub total_wait_nanos: u64,
     /// `total / acquisitions`, when at least one acquisition was
     /// measured; `None` (unknown) otherwise.
     pub average_wait_nanos: Option<u64>,
 }
 
-/// The range route's reading, verbatim from the HSP-417 accounting.
+/// The range route's reading, verbatim from the range accounting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RangeReading {
     /// Ranges served through verified blocks.
@@ -664,11 +664,11 @@ pub struct Advice {
 pub struct WriteRouteDiagnostic {
     /// The write route's operations, each with its counter's value.
     pub operations: Vec<(OperationLabel, u64)>,
-    /// The deliberate SHA-256 starts of the write route (HSP-414).
+    /// The deliberate SHA-256 starts of the write route.
     pub hashers_started: u64,
     /// The publication barrier's reading.
     pub gate: GateReading,
-    /// The read route's reading (HSP-415 AC#1): gets, heads, ranges,
+    /// The read route's reading: gets, heads, ranges,
     /// bytes served and integrity verdicts.
     pub reads: ReadReading,
     /// The range integrity reading; `None` when nobody measured it --

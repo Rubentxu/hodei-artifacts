@@ -1,5 +1,5 @@
-//! The budget a multipart write session draws its parts and its life from
-//! (HSP-403).
+//! The budget a multipart write session draws its parts and its life
+//! from.
 //!
 //! The store names no budget of its own: the seam is DECLARED here and
 //! the deployment injects the implementation, the same way the capability
@@ -21,7 +21,7 @@
 //! touches the object store. The guard is RAII: whatever way the session
 //! dies, every reservation returns.
 
-/// The budget of the multipart write sessions of one store (HSP-403).
+/// The budget of the multipart write sessions of one store.
 ///
 /// The methods are sync on purpose: the session's flight path already
 /// waits with its own bounds (one part at a time over
@@ -40,13 +40,13 @@ pub trait TransferBudget: Send + Sync + 'static {
     fn try_reserve_bytes(&self, bytes: usize) -> Option<Box<dyn BytesGuard>>;
 }
 
-/// One live staging stream of the sessions class (HSP-403).
+/// One live staging stream of the sessions class.
 ///
 /// Dropping the guard returns the slot: the session died -- commit,
 /// abort, or drop -- and the class can admit whoever follows.
 pub trait SessionGuard: Send + Sync {}
 
-/// The bytes of one part -- pending, being built, or flying (HSP-403).
+/// The bytes of one part -- pending, being built, or flying.
 ///
 /// Dropping the guard returns the bytes to the class's share: the part
 /// was collected (its bytes left this process), the staging died, or the
