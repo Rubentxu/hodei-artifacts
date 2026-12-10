@@ -1,19 +1,27 @@
-//! HSP-414 — the write route under the single hash owner and the
-//! narrowed barrier.
+//! The write route under the single hash owner and the narrowed barrier.
 //!
 //! The battery holds the reduction to its word, on both benches:
 //!
-//! - the **single owner** (AC1): one ordinary upload -- session
+//! - the **single owner**: one ordinary upload -- session
 //!   `begin`/`append`/`commit` -- starts exactly ONE SHA-256 on the
 //!   write route, the session's own; a declared upload is the same one,
 //!   and a lie is refused before anything is published;
-//! - the **narrowed barrier** (AC2): publications of INDEPENDENT digests
+//! - the **narrowed barrier**: publications of INDEPENDENT digests
 //!   and a GC pass interleave and converge; the same digest published
 //!   twice concurrently deduplicates with the fencing intact; the blob
 //!   the collector sees is either absent or exactly its digest;
-//! - the **witness** (AC4): the route's snapshot carries the hasher
+//! - the **witness**: the route's snapshot carries the hasher
 //!   ledger and the barrier's waits -- acquisitions counted, nanos
 //!   measured -- so the change is contrasted without a bench.
+//!
+//! THE HASHERS, TOLD APART: the ledger counts every deliberate SHA-256
+//! the store starts, and the product starts more than one by design: a
+//! verification reads the content back and hashes it inside that pass.
+//! So the witness separates them by what they read: a verification's
+//! hasher comes with a read-back the read route counts, and the
+//! session's own hasher comes with none. The expected number is
+//! measured, not declared: the session's one, plus one per read-back
+//! the bench served.
 //!
 //! The lane is this suite's own: `HSP116_S3_CONTAINER` and
 //! `HSP139_S3_CONTAINER` name the containers of the run, so the battery
@@ -29,6 +37,39 @@ use hodei_hub::blob::{BlobError, BlobStore, CommitExpectation};
 use hodei_hub::reclaim::Reclaimed;
 use hodei_hub_s3::{S3BackendProfile, S3BlobConfig, S3BlobStore};
 use sha2::{Digest, Sha256};
+
+/// The two counters the witness contrasts: the write route's hashers
+/// started, and the read route's read-backs.
+///
+/// They are told apart by what the hashers hashed. The write route's
+/// own hasher hashes the content on its way IN and reads nothing back;
+/// a verification's hasher hashes the content on its way OUT, over one
+/// read-back the read route counts.
+#[derive(Clone, Copy)]
+struct TheLedger {
+    /// The hashers the write route's ledger has started.
+    hashers: u64,
+    /// The whole-object read-backs the read route has served.
+    read_backs: u64,
+}
+
+impl TheLedger {
+    /// The ledger as it stands right now.
+    fn of(store: &S3BlobStore) -> Self {
+        Self {
+            hashers: store.the_write_route_snapshot().hashers_started,
+            read_backs: store.the_read_route_snapshot().gets,
+        }
+    }
+
+    /// What the store did between two readings of the ledger.
+    fn since(&self, earlier: &Self) -> Self {
+        Self {
+            hashers: self.hashers - earlier.hashers,
+            read_backs: self.read_backs - earlier.read_backs,
+        }
+    }
+}
 
 /// Deterministic content: its digest is the same on any bench.
 fn the_bulk(seed: u8, len: usize) -> Vec<u8> {
@@ -84,41 +125,79 @@ async fn a_rustfs_store(bucket: &str) -> (Client, S3BlobStore) {
     (client, store)
 }
 
-/// The exact witness on the object-store route (HSP-414 AC1): one
-/// ordinary upload -- the staging route, real parts flying -- starts
-/// exactly ONE hasher for the identity, the session's own; the commit
-/// validates against what the session computed and the publication is
-/// intact.
+/// The exact witness on the object-store route: one ordinary upload --
+/// the staging route, real parts flying -- starts exactly ONE hasher
+/// for the identity, the session's own; the commit validates against
+/// what the session computed and the publication is intact.
+///
+/// The ledger the write route carries counts every deliberate SHA-256
+/// the store starts, and the product starts more than one by design: a
+/// verification settles the content by its bytes, so it reads the
+/// content back and hashes it inside that pass. The witness measures
+/// the two apart, and the expected number comes out of the bench's own
+/// counts instead of out of a constant:
+///
+/// - while nothing is published yet there is nothing to read back, so
+///   no verification can run and the ledger shows the session's hasher
+///   alone -- that is the single owner, measured on its own;
+/// - after the publication every hasher the flow starts belongs to a
+///   read-back, one hasher per read-back.
+///
+/// So the write route's own hashers are the session's one, and the
+/// verification passes are counted apart from them.
 async fn one_ordinary_upload_starts_one_hasher(store: &S3BlobStore) {
-    let before = store.the_write_route_snapshot();
+    let opening = TheLedger::of(store);
     let bytes = the_bulk(3, 5 * 1024 * 1024 + 512 * 1024);
     let expected = the_digest_of(&bytes);
-    let mut session = store.begin().await.expect("la sesion ordinaria abre");
+    let mut session = store.begin().await.expect("the ordinary session opens");
     for chunk in bytes.chunks(1024 * 1024) {
-        session.append(chunk).await.expect("el trozo entra");
+        session.append(chunk).await.expect("the chunk enters");
     }
+    // Nothing is published yet, so no content can be read back and no
+    // verification pass can have started a hasher of its own.
+    let staging = TheLedger::of(store);
+    let staged = staging.since(&opening);
+    assert_eq!(
+        staged.read_backs, 0,
+        "nothing is published yet, so nothing can be read back"
+    );
+    assert_eq!(
+        staged.hashers, 1,
+        "the session is the only owner of the upload's identity: exactly ONE hasher \
+         started while nothing was published, and no read-back paid for it"
+    );
     // The session KNOWS the identity before the commit: the digest the
     // caller compares is the session's own, read back without a second
     // walk of the bytes.
     let seen = session.the_digest();
-    assert_eq!(seen, expected, "la sesion lleva la identidad justa");
+    assert_eq!(
+        seen, expected,
+        "the session carries the identity it computed"
+    );
     let digest = session
         .commit(CommitExpectation {
             digest: expected.clone(),
             length: bytes.len() as u64,
         })
         .await
-        .expect("el commit publica");
+        .expect("the commit publishes");
     assert_eq!(digest, expected);
     store
         .verify(&digest)
         .await
-        .expect("lo publicado se verifica");
+        .expect("the published content verifies");
 
-    let started = store.the_write_route_snapshot().hashers_started - before.hashers_started;
+    // What the publication and the verification started is measured
+    // apart from the session's hasher: a verification hashes the
+    // content on its way out, over one read-back the read route counts.
+    let settled = TheLedger::of(store);
+    let after_publication = settled.since(&staging);
     assert_eq!(
-        started, 1,
-        "un upload ordinario, UN hasher: la sesion es el unico propietario"
+        after_publication.hashers, after_publication.read_backs,
+        "every hasher the flow starts after the publication is a verification pass, one per \
+         content read-back: {} hashers for {} read-backs, so a second hasher on the write \
+         route would not be paid for by any read-back",
+        after_publication.hashers, after_publication.read_backs,
     );
 }
 
@@ -155,9 +234,9 @@ async fn a_declared_lie_publishes_nothing(store: &S3BlobStore) {
     assert_eq!(started, 1, "el declarado es el mismo unico hasher");
 }
 
-/// The barrier's witness (HSP-414 AC4): every publication and the
-/// collector's own passage count one acquisition with its nanos, so the
-/// critical section is contrasted without a bench.
+/// The barrier's witness: every publication and the collector's own
+/// passage count one acquisition with its nanos, so the critical section
+/// is contrasted without a bench.
 async fn the_barrier_reports_its_waits(store: &S3BlobStore) {
     let before = store.the_write_route_snapshot();
     let bytes = the_bulk(5, 1024 * 1024 + 256 * 1024);
@@ -197,13 +276,13 @@ async fn the_barrier_reports_its_waits(store: &S3BlobStore) {
     );
 }
 
-/// The interleave (HSP-414 AC2): publications of INDEPENDENT digests
-/// and the collector's passes run CONCURRENTLY and converge; every
-/// published blob verifies against its own digest, and the same digest
-/// written twice converges by deduplication. The fence held: no
-/// publication lost its content, no pass corrupted a blob, and the
-/// gate's witness shows the passages were counted -- the critical
-/// section is the CAS key's mutation, not the whole network phase.
+/// The interleave: publications of INDEPENDENT digests and the
+/// collector's passes run CONCURRENTLY and converge; every published
+/// blob verifies against its own digest, and the same digest written
+/// twice converges by deduplication. The fence held: no publication lost
+/// its content, no pass corrupted a blob, and the gate's witness shows
+/// the passages were counted -- the critical section is the CAS key's
+/// mutation, not the whole network phase.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
 async fn independent_publications_and_gc_interleave_without_losing_fencing() {
     let bucket = common::localstack::a_unique_bucket("hsp414-interleave");
