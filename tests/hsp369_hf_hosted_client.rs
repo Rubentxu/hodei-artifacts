@@ -1,29 +1,30 @@
-//! Hugging Face **hosted** de HSP-369 contra el cliente real (`hf`).
+//! The Hugging Face **hosted** surface of HSP-369 against the real client
+//! (`hf`).
 //!
-//! El cliente real (`huggingface_hub` 1.2.3, el que habla httpx) publica
-//! un modelo en la superficie hosted de Hodei y lo vuelve a bajar por el
-//! commit que la publicacion dejo.
+//! The real client (`huggingface_hub` 1.2.3, the one that speaks httpx)
+//! publishes a model on the hosted surface of Hodei and downloads it again
+//! by the commit that the publication left.
 //!
-//! Lo que se prueba aqui es lo que el brief exige:
+//! What is tested here is what the brief demands:
 //!
-//! - **AC1**: `hf upload` publica y `hf download --revision <commit>` baja
-//!   **los mismos bytes**. La evidencia no es el codigo de salida del
-//!   cliente: es el sha256 de lo instalado frente al de lo publicado, y
-//!   el `GET` de los bytes en la traza.
-//! - **AC2**: la revision solo se hace visible cuando los objetos estan
-//!   completos; una publicacion a medias no deja ninguna revision; el
-//!   contenido publicado es inmutable; `401`, `403` y `413` se responden
-//!   como toca; y dos cuentas no se ven entre si.
+//! - **AC1**: `hf upload` publishes and `hf download --revision <commit>`
+//!   downloads **the same bytes**. The evidence is not the exit code of
+//!   the client: it is the sha256 of what was installed against the one of
+//!   what was published, and the `GET` of the bytes in the trace.
+//! - **AC2**: the revision only becomes visible when the objects are
+//!   complete; a half publication leaves no revision; the published
+//!   content is immutable; `401`, `403` and `413` are answered as they
+//!   must be; and two accounts do not see each other.
 //!
-//! El cliente se busca en `HF_BIN` y, si no esta, en la cadena de
-//! herramientas de la maquina. **El `hf` del `PATH` es un envoltorio roto y
-//! no se usa**: la suite falla cuando el cliente no esta, porque un cliente
-//! que no esta nunca es un verde.
+//! The client is looked for in `HF_BIN` and, when it is not there, in the
+//! toolchain of the machine. **The `hf` of the `PATH` is a broken wrapper
+//! and is not used**: the suite fails when the client is not there, because
+//! a client that is not there is never a green.
 //!
-//! La superficie necesita una clave de firma (`[signing]`), porque la subida de
-//! los bytes viaja sin credencial: la URL de la subida **es** la
-//! credencial, y la firma la ata a la cuenta, al repositorio, al modelo,
-//! al digest y al tamano.
+//! The surface needs a signing key (`[signing]`), because the upload of the
+//! bytes travels without a credential: the URL of the upload **is** the
+//! credential, and the signature binds it to the account, to the
+//! repository, to the model, to the digest and to the size.
 
 mod support;
 
@@ -35,10 +36,10 @@ use std::process::Command;
 use sha2::Digest as _;
 use support::{Deployment, FIRST_ACCOUNT, SECOND_ACCOUNT};
 
-/// La cadena de herramientas con el cliente real.
+/// The toolchain with the real client.
 const THE_TOOLCHAIN: &str = "/var/mnt/DiscoAgentic/tools/hf-toolchain/bin/hf";
 
-/// El cliente real, sin depender del envoltorio roto del `PATH`.
+/// The real client, without depending on the broken wrapper of the `PATH`.
 fn the_hf_binary() -> String {
     if let Ok(path) = std::env::var("HF_BIN") {
         return path;
@@ -49,7 +50,7 @@ fn the_hf_binary() -> String {
     "hf".to_string()
 }
 
-/// El cliente real, o un fallo que lo dice.
+/// The real client, or a failure that says so.
 fn require_hf() -> String {
     let binary = the_hf_binary();
     assert!(
@@ -68,34 +69,34 @@ fn require_hf() -> String {
     binary
 }
 
-/// El resultado de una corrida del cliente.
+/// The result of a run of the client.
 struct Run {
-    /// Si el cliente termino bien.
+    /// Whether the client finished well.
     ok: bool,
-    /// Lo que dijo.
+    /// What it said.
     output: String,
 }
 
 impl Run {
-    /// El texto si termino bien, y un fallo con todo lo demas si no.
+    /// The text when it finished well, and a failure with everything else when it did not.
     fn expect(&self, what: &str) -> String {
         assert!(self.ok, "{what} failed:\n{}", self.output);
         self.output.clone()
     }
 }
 
-/// Un `hf` aislado: su cache `HF_HOME` y su `HOME`.
+/// An isolated `hf`: its `HF_HOME` cache and its `HOME`.
 struct Client {
-    /// El ejecutable.
+    /// The executable.
     binary: String,
-    /// El directorio del despliegue.
+    /// The directory of the deployment.
     root: PathBuf,
-    /// La cache de este cliente.
+    /// The cache of this client.
     home: PathBuf,
 }
 
 impl Client {
-    /// Una cache limpia.
+    /// A clean cache.
     fn new(root: &Path, name: &str) -> Self {
         let home = root.join(format!("hf-home-{name}"));
         std::fs::create_dir_all(&home).expect("the hf home");
@@ -106,7 +107,7 @@ impl Client {
         }
     }
 
-    /// Corre `hf` con su entorno aislado.
+    /// Runs `hf` with its isolated environment.
     fn run(&self, args: &[&str], endpoint: &str, token: &str) -> Run {
         let output = Command::new(&self.binary)
             .args(args)
@@ -127,7 +128,7 @@ impl Client {
         }
     }
 
-    /// `hf upload`: la publicacion de un modelo.
+    /// `hf upload`: the publication of a model.
     fn upload(&self, repo: &str, path: &str, endpoint: &str, token: &str) -> Run {
         self.run(
             &["upload", repo, path, "--commit-message", "publicacion"],
@@ -136,14 +137,14 @@ impl Client {
         )
     }
 
-    /// `hf download`: la resolucion contra la superficie.
+    /// `hf download`: the resolution against the surface.
     fn download(&self, repo: &str, endpoint: &str, token: &str, extra: &[&str]) -> Run {
         let mut args = vec!["download", repo, "--quiet"];
         args.extend_from_slice(extra);
         self.run(&args, endpoint, token)
     }
 
-    /// La instantanea instalada de un modelo: la carpeta `snapshots` de su
+    /// The installed snapshot of a model: the `snapshots` folder of its
     /// cache.
     fn the_snapshot_of(&self, repo: &str) -> PathBuf {
         let model_dir = self
@@ -162,8 +163,8 @@ impl Client {
     }
 }
 
-/// El modelo que la suite publica: un `config.json` y un
-/// `model.safetensors` de un megasimio.
+/// The model that the suite publishes: a `config.json` and a
+/// `model.safetensors` of one megabyte.
 fn the_model_files(root: &Path) -> (PathBuf, PathBuf) {
     let directory = root.join("model/hodei/demo-model");
     std::fs::create_dir_all(&directory).expect("the model directory");
@@ -188,10 +189,10 @@ fn the_model_files(root: &Path) -> (PathBuf, PathBuf) {
     (config, model)
 }
 
-/// El despliegue con una clave de firma.
+/// The deployment with a signing key.
 ///
-/// La superficie no puede emitir la URL de una subida sin ella: la URL es
-/// la credencial, y la credencial va firmada.
+/// The surface cannot issue the URL of an upload without it: the URL is the
+/// credential, and the credential travels signed.
 fn the_service(deployment: &Deployment, extra: &[(&str, &str)]) -> support::Service {
     let mut environment: Vec<(String, String)> = extra
         .iter()
@@ -205,13 +206,13 @@ fn the_service(deployment: &Deployment, extra: &[(&str, &str)]) -> support::Serv
     deployment.start(&pairs)
 }
 
-/// El sha256 de un fichero.
+/// The sha256 of a file.
 fn sha256_of(path: &Path) -> String {
     let bytes = std::fs::read(path).expect("the file");
     format!("{:x}", sha2::Sha256::digest(&bytes))
 }
 
-/// La respuesta cruda de la superficie, por socket.
+/// The raw response of the surface, over a socket.
 fn the_request(
     method: &str,
     port: u16,
@@ -249,13 +250,13 @@ fn the_request(
     (status, headers, body)
 }
 
-/// El sembrador del catalogo.
+/// The seeder of the catalog.
 #[test]
 fn the_catalog_can_be_seeded() {
     support::seed_if_asked();
 }
 
-/// AC1: el cliente real publica un modelo y lo baja por el commit.
+/// AC1: the real client publishes a model and downloads it by the commit.
 #[test]
 fn the_hf_client_publishes_a_model_and_downloads_it_by_commit() {
     require_hf();
@@ -269,7 +270,7 @@ fn the_hf_client_publishes_a_model_and_downloads_it_by_commit() {
     let token = support::token(FIRST_ACCOUNT, "alice");
     let client = Client::new(&root, "publisher");
 
-    // La publicacion: el cliente real, con su cache limpia.
+    // The publication: the real client, with its clean cache.
     let published = client.upload(
         "hodei/demo-model",
         &root.join("model/hodei/demo-model").to_string_lossy(),
@@ -278,7 +279,7 @@ fn the_hf_client_publishes_a_model_and_downloads_it_by_commit() {
     );
     published.expect("the upload");
 
-    // La revision que la publicacion dejo: la cabeza de la rama.
+    // The revision that the publication left: the head of the branch.
     let (status, _, body) = the_request(
         "GET",
         port,
@@ -304,8 +305,8 @@ fn the_hf_client_publishes_a_model_and_downloads_it_by_commit() {
         "the siblings: {siblings:?}"
     );
 
-    // La descarga POR COMMIT, con la cache del cliente vacia: otro `hf`,
-    // con otra cache, para que nada se resuelva desde la cache.
+    // The download BY COMMIT, with the cache of the client empty: another
+    // `hf`, with another cache, so that nothing is resolved from the cache.
     let reader = Client::new(&root, "reader");
     reader
         .download(
@@ -316,7 +317,7 @@ fn the_hf_client_publishes_a_model_and_downloads_it_by_commit() {
         )
         .expect("the download by commit");
 
-    // La evidencia: lo instalado es lo publicado, byte a byte.
+    // The evidence: what is installed is what was published, byte by byte.
     let snapshot = reader.the_snapshot_of("hodei/demo-model");
     let installed_config = snapshot.join("config.json");
     let installed_model = snapshot.join("model.safetensors");
@@ -340,7 +341,7 @@ fn the_hf_client_publishes_a_model_and_downloads_it_by_commit() {
         "the client named the snapshot by the commit"
     );
 
-    // Y el commit sigue siendo el mismo: la revision no se mueve.
+    // And the commit is still the same: the revision does not move.
     let (status, _, body_again) = the_request(
         "GET",
         port,
@@ -356,8 +357,8 @@ fn the_hf_client_publishes_a_model_and_downloads_it_by_commit() {
     support::stop(&mut service);
 }
 
-/// AC2: sin credencial no hay publicacion, y con otra cuenta tampoco se ve
-/// lo publicado.
+/// AC2: without a credential there is no publication, and with another
+/// account the published one is not seen either.
 #[test]
 fn the_publication_is_refused_without_a_credential_and_is_scoped_to_the_account() {
     require_hf();
@@ -371,7 +372,7 @@ fn the_publication_is_refused_without_a_credential_and_is_scoped_to_the_account(
     let token = support::token(FIRST_ACCOUNT, "alice");
     let client = Client::new(&root, "publisher");
 
-    // Sin credencial: la superficie no publica nada.
+    // Without a credential: the surface publishes nothing.
     let (status, _, _) = the_request(
         "POST",
         port,
@@ -380,7 +381,7 @@ fn the_publication_is_refused_without_a_credential_and_is_scoped_to_the_account(
     );
     assert_eq!(status, 401, "a publication without a credential is refused");
 
-    // Y el cliente sin token tampoco.
+    // And the client without a token neither.
     let anonymous = client.upload(
         "hodei/demo-model",
         &root.join("model/hodei/demo-model").to_string_lossy(),
@@ -393,7 +394,7 @@ fn the_publication_is_refused_without_a_credential_and_is_scoped_to_the_account(
         anonymous.output
     );
 
-    // La publicacion de verdad, y el aislamiento de cuentas.
+    // The real publication, and the isolation of the accounts.
     client
         .upload(
             "hodei/demo-model",
@@ -417,7 +418,7 @@ fn the_publication_is_refused_without_a_credential_and_is_scoped_to_the_account(
     support::stop(&mut service);
 }
 
-/// AC2: una publicacion que se queda a medias no deja revision visible.
+/// AC2: a publication that stops halfway leaves no visible revision.
 #[test]
 fn a_publication_that_fails_leaves_no_visible_revision() {
     require_hf();
@@ -429,8 +430,8 @@ fn a_publication_that_fails_leaves_no_visible_revision() {
     let root = deployment.directory.path().to_path_buf();
     let token = support::token(FIRST_ACCOUNT, "alice");
 
-    // Un commit que nombra un objeto que no se subio: el commit se
-    // rechaza, y no hay ninguna revision visible.
+    // A commit that names an object that was not uploaded: the commit is
+    // refused, and there is no visible revision.
     let body = concat!(
         "{\"key\":\"header\",\"value\":{\"summary\":\"a medias\",\"description\":\"\"}}\n",
         "{\"key\":\"lfsFile\",\"value\":{\"path\":\"config.json\",\"algo\":\"sha256\",\"oid\":\"",
@@ -462,7 +463,7 @@ fn a_publication_that_fails_leaves_no_visible_revision() {
     support::stop(&mut service);
 }
 
-/// AC2: la cuota de la cuenta se respeta, y el exceso es un 413.
+/// AC2: the quota of the account is respected, and the excess is a 413.
 #[test]
 fn the_quota_of_the_account_refuses_the_publication_that_exceeds_it() {
     require_hf();
@@ -495,7 +496,7 @@ fn the_quota_of_the_account_refuses_the_publication_that_exceeds_it() {
         "the refusal of the quota is a 413 and not another status: {}",
         published.output
     );
-    // Y la revision no se ve: la publicacion no llego a su commit.
+    // And the revision is not seen: the publication did not reach its commit.
     let (status, _, _) = the_request(
         "GET",
         port,
@@ -506,15 +507,15 @@ fn the_quota_of_the_account_refuses_the_publication_that_exceeds_it() {
     support::stop(&mut service);
 }
 
-/// AC2: Cedar puede negarle la subida a un principal, y la negacion es un
-/// 403 (nunca un 404 ni un 405).
+/// AC2: Cedar can deny the upload to a principal, and the denial is a 403
+/// (never a 404 nor a 405).
 #[test]
 fn the_authorization_refuses_the_publication_that_cedar_denies() {
     require_hf();
     let deployment = Deployment::new();
     let (_config, _model) = the_model_files(deployment.directory.path());
     deployment.seed_hf(&[("hf-hosted", vec![])]);
-    // La politica del despliegue: nadie publica.
+    // The policy of the deployment: nobody publishes.
     let policy = deployment.directory.path().join("policies.cedar");
     std::fs::write(
         &policy,
@@ -539,7 +540,7 @@ fn the_authorization_refuses_the_publication_that_cedar_denies() {
         "the publication that Cedar denies does not happen: {}",
         published.output
     );
-    // Y la superficie dice 403, no 404.
+    // And the surface says 403, not 404.
     let (status, _, _) = the_request(
         "POST",
         port,
@@ -550,12 +551,12 @@ fn the_authorization_refuses_the_publication_that_cedar_denies() {
     support::stop(&mut service);
 }
 
-/// AC1: un artefacto grande se publica en streaming y se baja en streaming.
+/// AC1: a large artifact is published in streaming and downloaded in streaming.
 ///
-/// El limite del cuerpo del despliegue sube para que quepa: lo que se
-/// prueba es que los bytes del objeto van al CAS en trozos (no en un
-/// cuerpo entero en memoria) y que lo que se instala es lo que se publico,
-/// byte a byte.
+/// The body limit of the deployment goes up so that it fits: what is
+/// tested is that the bytes of the object go to the CAS in chunks (not in
+/// a whole body in memory) and that what is installed is what was
+/// published, byte by byte.
 #[test]
 fn the_hf_client_publishes_and_downloads_a_large_artifact_in_streaming() {
     require_hf();
@@ -563,8 +564,8 @@ fn the_hf_client_publishes_and_downloads_a_large_artifact_in_streaming() {
     let directory = deployment.directory.path().join("model/hodei/big-model");
     std::fs::create_dir_all(&directory).expect("the model directory");
     let weights = directory.join("model.safetensors");
-    // Doce megasimios: mas que el limite del cuerpo que el despliegue
-    // trae de serie.
+    // Twelve megabytes: more than the body limit that the deployment
+    // brings by default.
     let bytes: Vec<u8> = (0..12 * 1024 * 1024u32)
         .map(|index| (index % 251) as u8)
         .collect();
@@ -621,7 +622,7 @@ fn the_hf_client_publishes_and_downloads_a_large_artifact_in_streaming() {
     support::stop(&mut service);
 }
 
-/// Un `POST` con cuerpo, por socket.
+/// A `POST` with a body, over a socket.
 fn the_post(
     port: u16,
     path: &str,

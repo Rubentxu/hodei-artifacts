@@ -121,8 +121,8 @@ async fn test_validation_policy_with_complex_conditions() {
 async fn test_validation_multiple_policies_in_single_file() {
     let use_case = ValidatePolicyUseCaseFactory::build();
 
-    // Cedar puede tener limitaciones con múltiples políticas en un solo string
-    // Validamos que al menos podemos procesar el contenido sin errores críticos
+    // Cedar can have limitations with multiple policies in a single string
+    // We check that at least the content is processed without critical errors
     let command = ValidatePolicyCommand {
         content: r#"
         permit(
@@ -148,8 +148,8 @@ async fn test_validation_multiple_policies_in_single_file() {
     };
 
     let result = use_case.execute(command).await;
-    // El resultado puede variar dependiendo de cómo Cedar maneje múltiples políticas
-    // Lo importante es que no cause panic y retorne un resultado
+    // The result may vary depending on how Cedar handles multiple policies
+    // What matters is that it does not panic and returns a result
     assert!(result.is_ok(), "Should return a validation result without panicking");
 }
 

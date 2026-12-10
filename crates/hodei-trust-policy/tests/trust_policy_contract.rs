@@ -484,7 +484,7 @@ fn the_trust_policy_is_not_written_in_cedar_and_the_boundary_is_written_down() {
     );
 }
 
-// ───────────────────────────── La excepcion ─────────────────────────────
+// ───────────────────────────── The exception ─────────────────────────────
 
 /// A live exception waives the requirement, and its use is recorded in the decision.
 #[test]

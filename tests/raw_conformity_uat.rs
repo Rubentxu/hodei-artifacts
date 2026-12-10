@@ -966,8 +966,8 @@ fn the_release_path(tool: &str, version: &str, file: &str) -> String {
 
 /// The path of a release file in a **named** repository.
 ///
-/// The recipe of a manifest names the repository it lives in —the URL del
-/// artefacto se comprueba contra él—, so a release that is published in
+/// The recipe of a manifest names the repository it lives in —the URL of
+/// the artifact is checked against it—, so a release that is published in
 /// another repository is published under that repository's own path.
 fn the_release_path_in(repository: &str, tool: &str, version: &str, file: &str) -> String {
     the_path(repository, &format!("mise/{tool}/{version}/{file}"))

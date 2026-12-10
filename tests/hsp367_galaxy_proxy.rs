@@ -275,8 +275,8 @@ fn start_lab_with_signed_metadata(artifact: &[u8], digest: &str, signed_metadata
 /// Starts the lab with the metadata and the signatures that the upstream
 /// declares in the document of the version.
 ///
-/// They are a parameter because they are what la frontera de la promesa
-/// mide: the opaque subtrees of the upstream are kept as they are, and
+/// They are a parameter because they are what the boundary of the promise
+/// measures: the opaque subtrees of the upstream are kept as they are, and
 /// what they say is not verified.
 fn start_lab_with_metadata(
     artifact: &[u8],
@@ -700,7 +700,7 @@ fn the_opaque_texts_of_the_upstream_are_kept_as_the_upstream_wrote_them() {
     /// A secret that the upstream hides in a tag, and not in the URL
     /// temporal.
     ///
-    /// It is what the frontera de la promesa is: the sanitization is of
+    /// It is what the boundary of the promise is: the sanitization is of
     /// **fields**, not of values. A tag is a field of the allowlist, so
     /// its text is kept as it is, and the proxy does not certify what it
     /// says.

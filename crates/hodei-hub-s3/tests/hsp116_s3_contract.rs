@@ -199,10 +199,10 @@ async fn a_part_size_below_the_s3_minimum_is_refused_at_construction() {
 /// reserved, and every reservation returns when the session ends,
 /// aborts, or dies.
 ///
-/// Estado ROJO deliberado: el seam `TransferBudget` y los constructores
-/// `with_part_size`/`with_max_inflight_parts`/`with_budget` todavia no
-/// existen (E0432/E0599); este test fija el contrato verificable, no la
-/// entrega.
+/// Deliberate RED state: the `TransferBudget` seam and the constructors
+/// `with_part_size`/`with_max_inflight_parts`/`with_budget` do not exist
+/// yet (E0432/E0599); this test fixes the verifiable contract, not the
+/// delivery.
 #[tokio::test]
 async fn the_s3_store_draws_its_parts_from_the_injected_budget() {
     common::the_part_budget_suite(|fixture| async move {

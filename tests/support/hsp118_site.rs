@@ -207,7 +207,7 @@ async fn export_with(
     report.path
 }
 
-// compartido: el pasaporte de HSP-160 exporta pero no reimporta en destino
+// shared: the HSP-160 passport exports but does not re-import at the destination
 #[allow(dead_code)]
 async fn import_into(
     site: &Site,

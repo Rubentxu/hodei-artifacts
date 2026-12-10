@@ -2619,13 +2619,13 @@ mod tests {
 
 /// The joint per-replica budget tests (HSP-403).
 ///
-/// Estado ROJO deliberado: `BudgetClass`, `DataPlaneLimits`,
-/// `DataPlaneRefusal`, `BudgetLease` y los métodos de clase
+/// Deliberate RED state: `BudgetClass`, `DataPlaneLimits`,
+/// `DataPlaneRefusal`, `BudgetLease` and the class methods
 /// (`the_joint_budget`, `acquire_validation`, `acquire_maintenance`,
 /// `acquire_download`, `acquire_multipart_bytes`, `try_multipart_session`,
-/// `acquire_spool`, `the_deployment_ceiling`) todavia no existen
-/// (E0432/E0599); este modulo fija el contrato verificable del presupuesto
-/// CONJUNTO, no la entrega. La implementacion llega en el siguiente commit.
+/// `acquire_spool`, `the_deployment_ceiling`) do not exist yet
+/// (E0432/E0599); this module fixes the verifiable contract of the JOINT
+/// budget, not the delivery. The implementation lands in the next commit.
 #[cfg(test)]
 mod hsp403_joint_budget_tests {
     use super::*;
@@ -2664,8 +2664,8 @@ mod hsp403_joint_budget_tests {
     /// The maintenance class holds a SHARE of the pool, never the whole:
     /// while a sweep holds its entire cap, a publish is still admitted.
     /// Today there is no maintenance class at all, so any bulk transfer
-    /// can starve every interactive request (ROJO: mantenimiento que
-    /// monopoliza el trafico).
+    /// can starve every interactive request (RED: maintenance that
+    /// monopolizes the traffic).
     #[tokio::test]
     async fn maintenance_holding_its_whole_share_leaves_interactive_room() {
         let budget = the_joint_budget(2048, 2, the_joint_limits());
@@ -2705,7 +2705,7 @@ mod hsp403_joint_budget_tests {
     /// upload slot does not block a validation that has CPU turns free
     /// and pool room. Today the validation rides the upload turnstile,
     /// so the same scenario is refused with the upload's saturation
-    /// (ROJO: la CPU de validacion acoplada al turno de subida).
+    /// (RED: the validation CPU coupled to the upload turnstile).
     #[tokio::test]
     async fn the_validation_cpu_has_its_own_turns_not_the_upload_turnstile() {
         let budget = the_joint_budget(2048, 1, the_joint_limits());
