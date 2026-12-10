@@ -283,6 +283,17 @@ fn the_s3_environment(bucket: &str) -> Vec<(String, String)> {
             "HODEI_CONTENT__S3__REGION".to_string(),
             "us-east-1".to_string(),
         ),
+        // The family of the endpoint, declared: the bench of this suite
+        // IS the RustFS of the pinned digest, and the declared matrix of
+        // that family is what the store sends and believes. Without this
+        // name the backend resolves as the conservative `unknown`
+        // profile, which accredits nothing: the sweep of the collector
+        // would have no version mark to condition on and would limit
+        // itself instead of deleting.
+        (
+            "HODEI_CONTENT__S3__PROFILE".to_string(),
+            "rustfs".to_string(),
+        ),
         ("AWS_ACCESS_KEY_ID".to_string(), "test".to_string()),
         ("AWS_SECRET_ACCESS_KEY".to_string(), SENTINEL.to_string()),
         ("HODEI_CONTENT__GC_GRACE_SECS".to_string(), "2".to_string()),
