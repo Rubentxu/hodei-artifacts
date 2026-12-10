@@ -648,8 +648,12 @@ los límites declarados y la evidencia— está en
 
 ### Helm-OCI (`oci` + `helm`)
 
-- **Estado:** `NOT_RUN` (acreditado en workspace por `hsp121_helm_oci`)
-- **Versión de cliente:** `helm` `3.14+` (soporte OCI nativo)
+- **Estado:** `VERIFIED` con el cliente `helm` real: la suite `tests/hsp121_helm_oci.rs` publica un chart en la superficie OCI del hub y lo vuelve a bajar byte a byte (3/3 en verde). La suite está en la etapa de integración de la CI local y, desde el commit de fusión `936fae7`, busca el cliente que declara su contrato (`HELM_BIN`), de modo que corre con el `helm` 3.19 real.
+- **Versión de cliente:** `helm` `3.14+` (soporte OCI nativo). La CI la ejercita con la 3.19 porque el registro del laboratorio es HTTP plano y `helm registry login --plain-http` no existe antes de la 3.18 (3.15, 3.16 y 3.17 lo rechazan con `unknown flag: --plain-http`).
+- **Layout del hub y cliente que lo habla:** el hub sirve los charts en `/v2/{repo}/manifests/{tag}` y `/v2/{repo}/blobs/{digest}`. Lo habla la serie `helm` 3.x, que es la que declara esta superficie; medido con una sonda (un registro OCI falso que registra cada petición):
+  - `helm` 3.19 publica en un solo nivel, `POST /v2/{repo}/blobs/uploads/` y `PUT /v2/{repo}/manifests/sha256:...`, cuando la referencia nombra solo el registro (`oci://{host}`): en la serie 3 el nombre del chart es el del repositorio OCI, así que ese `{repo}` es el nombre del chart y el chart aterriza en el repositorio del hub que se llama como él. Si la referencia sí trae repositorio, la serie 3 añade el nombre del chart y escribe en `/v2/{repo}/{chart}/...`, igual que la v4.
+  - `helm` v4 (el cliente de la superficie clásica, documentada como `v4.x`) **no** lo habla: exige que la referencia traiga repositorio —con la referencia del solo registro ni siquiera parsea: `invalid reference: missing registry or repository`— y añade siempre el nombre del chart al final de la ruta, de modo que escribe `POST /v2/{repo}/{chart}/blobs/uploads/` y `PUT /v2/{repo}/{chart}/manifests/sha256:...`, un nivel más abajo del layout del hub. El nombre que resuelve el hub es `{repo}/{chart}`, no `{repo}`: los bytes no aterrizan en el repositorio que nombra la referencia.
+  - El pull es idéntico en los dos clientes: `GET /v2/{repo}/manifests/{version}`.
 - **Política de upstream:** `proxy.allowed_hosts` + `settings.upstream` (nota: `helm` no tiene superficie HTTP propia en `serves_modes()`; los charts se publican y descargan sobre la superficie `oci` en `/v2/{repo}/...`)
 - **Rutas reales:**
   - `hosted`: `/v2/{repo}/manifests/{tag}` y `/v2/{repo}/blobs/{digest}` (mismo repositorio `format: "oci", mode: "hosted"`)
