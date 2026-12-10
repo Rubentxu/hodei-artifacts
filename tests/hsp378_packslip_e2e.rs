@@ -47,9 +47,9 @@
 //! The test needs a Dgraph of its own and the laboratory toolchain:
 //!
 //! ```sh
-//! export HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:29080   # el alpha propio
+//! export HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:29080   # our own alpha
 //! export HODEI_PACKSLIP_TOOLCHAIN=/var/mnt/DiscoAgentic/tools/packslip-toolchain
-//! export HODEI_REQUIRE_IT=1                          # un salto no es un verde
+//! export HODEI_REQUIRE_IT=1                          # a skip is not a green
 //! cargo test --offline --test hsp378_packslip_e2e -- --nocapture
 //! ```
 //!

@@ -1503,10 +1503,10 @@ fn the_evidence(
     text
 }
 
-/// The commit del árbol que se está ejecutando, o `desconocido`.
+/// The commit of the tree that is running, or `desconocido`.
 ///
-/// La evidencia es atribuible: sin el commit, un digest no dice qué
-/// código lo produjo.
+/// The evidence is attributable: without the commit, a digest does not say
+/// which code produced it.
 fn the_commit() -> String {
     Command::new("git")
         .args(["rev-parse", "HEAD"])

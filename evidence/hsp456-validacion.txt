@@ -1,0 +1,350 @@
+# HSP-456: los comentarios del código vuelven al inglés, y una guardia lo impide
+#
+# rama: chore/hsp-456-comentarios-en-ingles
+# base: 4c1e00f (origin/main)
+# fecha de la corrida: 2026-12-10 (UTC)
+#
+# Este fichero lo introduce el commit que sigue al árbol que se ejecutó: no
+# cambia ni un byte del código que la corrida midió.
+#
+# comando de las cuatro puertas (todas con el target-dir aislado del resto
+# de worktrees):
+#   cd /var/mnt/DiscoAgentic/Proyectos/10-rust/hodei-security-platform/hodei-artifacts-wt-hsp456
+#   export CARGO_TARGET_DIR=/var/mnt/DiscoChino2-fast/cargo-targets
+#   cargo test --test code_comments_english
+#   cargo test --test ci_suites
+#   cargo check --workspace --all-targets
+#   cargo test --workspace --lib --bins
+#
+# ---------------------------------------------------------------------
+# 1. QUÉ COMPRUEBA LA GUARDIA
+# ---------------------------------------------------------------------
+#
+# El steering del workspace dice que el código y sus comentarios van en
+# inglés y que la documentación del producto va en español. HSP-246 intentó
+# migrar los comentarios que quedaban en español y se cerró SIN GUARDIA, con
+# un motivo escrito: "en main sobreviven 14 líneas de comentario en español
+# en src/ y tests/". Medido hoy sobre origin/main (4c1e00f) eran 255 líneas
+# marcadas, de las que 16 son falsos positivos conocidos y 239 son español
+# real. La ficha HSP-246 no dejó nada que impidiera el regreso, y el
+# español volvió con las entregas posteriores.
+#
+# La guardia es un target de prueba nuevo, `tests/code_comments_english.rs`
+# (6 tests), registrado en la etapa `fast (unit and contract)` del
+# `pipeline.kts`. No es un script suelto: el guardian de suites
+# (`tests/ci_suites.rs`) exige que todo target esté en exactamente una suite,
+# y el target nuevo está en una y solo en una.
+#
+# ---------------------------------------------------------------------
+# 2. CÓMO SEPARA CÓDIGO DE COMENTARIOS
+# ---------------------------------------------------------------------
+#
+# Con un lexador propio, no con una expresión regular. Una expresión
+# regular no distingue un comentario de una cadena, y el árbol tiene de las
+# dos: un texto en español dentro de una cadena es un mensaje que el
+# producto imprime, y un texto en español dentro de un bloque de comentario
+# es un comentario.
+#
+# El lexador entiende:
+#
+# - cadenas con escapes (`"..."`), raw (`r"..."`, `r#"..."#`), de bytes
+#   (`b"..."`) y raw de bytes (`br#"..."#`);
+# - literales de caracter (`'a'`, `'\n'`) y LIFETIMES (`'a`): el apostrofo
+#   de un lifetime no abre un caracter, y el texto de un lifetime es
+#   codigo;
+# - comentarios de bloque `/* ... */`, que en Rust SE ANIDAN: el español de
+#   un bloque interior sigue siendo un comentario y se marca.
+#
+# La deteccion usa dos senales inequivocas:
+#
+# 1. los caracteres que solo el espanol usa (las vocales acentuadas, la
+#    tilde de la n, el signo de interrogacion y el de exclamacion);
+# 2. palabras que no existen en ingles, de una lista CONSERVADORA (203
+#    entradas). Una palabra que tambien existe en ingles o que pueda ser un
+#    identificador (`error`, `no`, `es`, `un`, `al`, `se`, `lo`, `total`,
+#    `real`, `fin`...) NO entra en la lista: la guarda no puede fallar por
+#    una palabra que una frase inglesa usa legitimamente.
+#
+# Tres formas NO son senal, porque el arbol las tiene en ingles y la guarda
+# tiene que callarse en ellas:
+#
+# - una palabra en mayusculas (`TODO`, `DEL`, `CUENTAN`): es un marcador o
+#   un acronimo, no prosa;
+# - una palabra pegada a un asterisco por un solo lado (`O(la*lb)`): es
+#   parte de una expresion, no prosa;
+# - una palabra dentro de un tramo citado de un comentario (entre comillas
+#   dobles o entre acentos graves): el arbol cita los encabezados en
+#   espanol de sus propias guias, y una cita no es un comentario en
+#   espanol. Los CARACTERES se buscan en todas partes: un caracter que solo
+#   el espanol usa lo es en cualquier posicion.
+#
+# La lista de palabras vive en LITERALES DE CADENA del propio fichero, no
+# en un comentario, y los comentarios del fichero estan en ingles: la
+# guardia no se marca a si misma.
+#
+# ---------------------------------------------------------------------
+# 3. EL BARRIDO: ANTES Y DESPUES, POR FICHERO
+# ---------------------------------------------------------------------
+#
+# Solo comentarios y doc-comments. Ningun cambio de comportamiento, de
+# codigo, de literales de cadena ni de nombres. La comprobacion de que el
+# diff solo toca comentarios:
+#
+#   $ git diff -U0 | grep -E '^[+-]' | grep -vE '^(\+\+\+|---)' \
+#       | grep -vcE '^[+-]\s*(//|/\*|\*|$)'
+#   2
+#
+# Las dos lineas son la misma linea de codigo con un comentario en linea
+# (`Err(_) => { /* ... */ }`): lo que cambia es el texto del comentario, no
+# el codigo.
+#
+# Lineas de comentario en espanol marcadas por la guardia ANTES del barrido
+# (239) y DESPUES (0), por fichero:
+#
+# fichero                                       antes   despues
+# --------------------------------------------  -----   -------
+# tests/hsp429_maintenance_limits.rs               93         0
+# tests/hsp369_hf_hosted_client.rs                 65         0
+# tests/hsp413_maintenance_bounded_transfer.rs      44         0
+# src/config.rs                                    11         0
+# src/upload_budget.rs                              7         0
+# tests/hsp381_approved_stack_it.rs                 3         0
+# crates/hodei-hub-s3/tests/common/mod.rs            3         0
+# tests/raw_conformity_uat.rs                       2         0
+# tests/hsp367_galaxy_proxy.rs                      2         0
+# crates/hodei-hub-s3/tests/hsp116_s3_contract.rs    2         0
+# crates/hodei-evidence/src/domain/delta.rs         1         0
+# crates/hodei-hub/src/blob.rs                      1         0
+# crates/hodei-trust-policy/tests/trust_policy_contract.rs  1     0
+# src/handlers/conan.rs                             1         0
+# tests/hsp210_idempotent_import.rs                 1         0
+# tests/hsp378_packslip_e2e.rs                      1         0
+# tests/support/hsp118_site.rs                      1         0
+# --------------------------------------------  -----   -------
+# TOTAL                                           239         0
+#
+# Ademas, por coherencia y porque la CI no la compila:
+#
+#   crates/hodei-policies/tests/integration_test.rs.disabled   4 lineas
+#   (el fichero no es un `.rs`, asi que la guardia no lo cubre)
+#
+# Y dos lineas que el detector de referencia no lista pero que estaban en
+# espanol y se han traducido tambien (una la cuenta el detector, la otra no):
+#
+#   tests/hsp378_packslip_e2e.rs   "# un salto no es un verde"  ->  "# a skip is not a green"
+#
+# Los literales de cadena en espanol que el producto imprime al usuario NO se
+# tocan: estan fuera del alcance (p. ej. el mensaje de asercion
+# "el mantenimiento no materializa el objeto con un get" de
+# tests/hsp413_maintenance_bounded_transfer.rs, o el token `desconocido` que
+# devuelve `the_commit()`). La documentacion en `.md` se queda en espanol:
+# el steering lo manda.
+#
+# ---------------------------------------------------------------------
+# 4. LOS 17 FALSOS POSITIVOS CONOCIDOS: LA GUARDIA NO MARCA NINGUNO
+# ---------------------------------------------------------------------
+#
+# La tabla de falsos positivos del encargo son 17 entradas fichero:línea. La
+# guardia NO marca ninguna de las 17, y ninguna de ellas se ha tocado en el
+# barrido (son ingles, y el arbol las tiene porque son ingles).
+#
+# El inventario de referencia marcaba 255 lineas; la guardia marcaba 239.
+# La diferencia son 16: las 17 de la tabla menos una. La que falta de la
+# cuenta es `crates/hodei-hub/src/blob.rs:1519`, que la tabla no lista
+# porque NO es un falso positivo: `/* se sigue por el camino normal */` es
+# espanol real, la guardia lo marca y se ha traducido.
+#
+# Con el detector de referencia sobre el arbol ya barrido quedan 19 lineas
+# marcadas, y son: las 17 de la tabla (siguen ah, porque son ingles) y dos
+# lineas del propio fichero de la guardia, que citan `TODO`, `DEL`,
+# `CUENTAN` y `O(la*lb)` entre acentos graves. Ni una mas. La guardia, que
+# salta los tramos citados, deja el arbol entero en cero.
+#
+# ---------------------------------------------------------------------
+# 5. LA PRUEBA DISCRIMINANTE (MUTACION FOCAL)
+# ---------------------------------------------------------------------
+#
+# Mutacion: una linea de comentario en espanol plantada en un fichero de
+# `src/`, tal y como pide el encargo.
+#
+#   src/upload_budget.rs:1499
+#   +    // TODO: revisar la lógica del presupuesto
+#
+# (la linea se planto encima de `pub fn the_joint_budget(...)`; la mutacion
+# es temporal y se retiro despues)
+#
+# Comando: cargo test --test code_comments_english
+# Resultado: exit=101
+#
+#   running 6 tests
+#   test the_guard_accepts_an_english_comment ... ok
+#   test the_guard_detects_a_spanish_comment ... ok
+#   test the_guard_ignores_the_shapes_that_are_not_spanish ... ok
+#   test the_lexer_does_not_read_a_string_as_a_comment ... ok
+#   test the_lexer_reads_a_block_comment_and_its_nesting ... ok
+#   test the_comments_of_the_code_are_in_english ... FAILED
+#
+#   failures:
+#
+#   ---- the_comments_of_the_code_are_in_english stdout ----
+#   comments in Spanish:
+#     src/upload_budget.rs:1499: TODO: revisar la lógica del presupuesto -- the characters ó only exist in Spanish; the words del, la, presupuesto, revisar do not exist in English
+#
+#   thread 'the_comments_of_the_code_are_in_english' (460219) panicked at tests/code_comments_english.rs:545:5:
+#   the comments of the code are in Spanish: the steering of the workspace says that the code and its comments are in English, and the documentation of the product is in Spanish. These 1 comment(s) are in Spanish:
+#   src/upload_budget.rs:1499: TODO: revisar la lógica del presupuesto -- the characters ó only exist in Spanish; the words del, la, presupuesto, revisar do not exist in English
+#   note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+#
+#   failures:
+#       the_comments_of_the_code_are_in_english
+#
+#   test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.66s
+#
+# El fallo nombra fichero:linea y el texto culpable, y dice que son las dos
+# senales (el caracter acentuado y las palabras).
+#
+# Retirada la mutacion: exit=0
+#
+#   running 6 tests
+#   test the_guard_accepts_an_english_comment ... ok
+#   test the_guard_detects_a_spanish_comment ... ok
+#   test the_guard_ignores_the_shapes_that_are_not_spanish ... ok
+#   test the_lexer_does_not_read_a_string_as_a_comment ... ok
+#   test the_lexer_reads_a_block_comment_and_its_nesting ... ok
+#   test the_comments_of_the_code_are_in_english ... ok
+#
+#   test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.74s
+#
+# ---------------------------------------------------------------------
+# 6. LAS CUATRO PUERTAS
+# ---------------------------------------------------------------------
+#
+# Puerta 1: cargo test --test code_comments_english
+#
+#   running 6 tests
+#   test the_guard_accepts_an_english_comment ... ok
+#   test the_guard_detects_a_spanish_comment ... ok
+#   test the_guard_ignores_the_shapes_that_are_not_spanish ... ok
+#   test the_lexer_does_not_read_a_string_as_a_comment ... ok
+#   test the_lexer_reads_a_block_comment_and_its_nesting ... ok
+#   test the_comments_of_the_code_are_in_english ... ok
+#
+#   test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.73s
+#
+# Puerta 2: cargo test --test ci_suites
+#
+#   running 15 tests
+#   test every_release_shell_suite_exists ... ok
+#   test no_stage_runs_the_whole_workspace ... ok
+#   test the_pipeline_does_not_run_the_whole_workspace_twice ... ok
+#   test the_pipeline_archives_the_conformity_report ... ok
+#   test the_pipeline_removes_the_previous_conformity_report ... ok
+#   test the_pipeline_runs_the_doctests ... ok
+#   test the_release_shell_suites_are_run_by_the_pipeline ... ok
+#   test every_shell_script_the_pipeline_runs_exists ... ok
+#   test every_suite_names_a_target_that_exists ... ok
+#   test no_test_target_is_left_out_of_the_suites ... ok
+#   test the_suites_are_listed_in_the_pipeline ... ok
+#   test the_inventory_of_the_discovered_tests_is_reported ... ok
+#   test every_test_target_belongs_to_exactly_one_suite ... ok
+#   test the_three_suites_are_the_ones_the_pipeline_declares ... ok
+#   test the_shell_suites_left_out_of_the_pipeline_declare_their_limit ... ok
+#
+#   test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#
+# Puerta 3: cargo check --workspace --all-targets
+#
+#   Checking kernel v0.1.0 (.../crates/kernel)
+#   ... (24 crates)
+#   Checking hodei-artifacts-api v0.7.0 (.../hodei-artifacts-wt-hsp456)
+#   Checking hodei-spike-ladybug v0.1.0 (.../crates/hodei-spike-ladybug)
+#   Finished `dev` profile [unoptimized + debuginfo] target(s) in 1m 48s
+#
+# Puerta 4: cargo test --workspace --lib --bins
+#
+#   test result: ok. 787 passed; 0 failed; 4 ignored; 0 measured; 0 filtered out; finished in 3.19s
+#   test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 464 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.19s
+#   test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 35 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 67 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.40s
+#   test result: ok. 87 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+#   test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+#   test result: ok. 223 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+#   test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 227 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+#   test result: ok. 9 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 76 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 18 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 49 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+#   test result: ok. 232 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+#
+# El numero de pruebas NO cambia. La linea base se guardo ANTES de tocar
+# nada (mismo comando, mismo target-dir) y el cotejo de las 26 lineas
+# `test result` sale identico una vez quitando el tiempo:
+#
+#   $ diff <(sed -E 's/; finished in .*//' baseline.txt) \
+#          <(sed -E 's/; finished in .*//' after.txt) && echo IDENTICO
+#   IDENTICO: el numero de pruebas no cambia
+#
+# ---------------------------------------------------------------------
+# 7. EL LIMITE DECLARADO
+# ---------------------------------------------------------------------
+#
+# a) Una linea de comentario con UNA sola palabra en espanol y sin acentos
+#    puede pasar si la palabra no esta en la lista. La lista es
+#    deliberadamente conservadora (para no fallar de mentira), asi que ese
+#    hueco existe y es el precio de la garantia contraria: la guarda no
+#    falla nunca por una palabra inglesa legitima. Un ejemplo real que la
+#    guarda NO ve (y que se tradujo leyendo el codigo, no por la guarda):
+#    "# un salto no es un verde" en tests/hsp378_packslip_e2e.rs.
+#
+# b) Un comentario TODO en mayusculas y sin otra palabra de la lista no se
+#    marca, por la misma razon: "TODO" es un marcador, no prosa.
+#
+# c) Un texto en espanol dentro de un TRAMO CITADO de un comentario (entre
+#    comillas dobles o entre acentos graves) no se marca por la lista de
+#    palabras. El arbol cita los encabezados en espanol de sus propias guias,
+#    y citarlos no es escribir en espanol. (Los caracteres acentuados si se
+#    buscan en todas partes, quoted o no: hoy no hay ninguno en el arbol.)
+#
+# d) La guarda NO cubre:
+#    - los ficheros que no son `.rs` (la documentacion `.md`, los ficheros
+#      `.rs.disabled`, `pipeline.kts`, los scripts de shell). El barrido los
+#      ha tocado por coherencia, pero la guarda no los puede afirmar;
+#    - los literales de cadena en espanol que el producto imprime al
+#      usuario: estan fuera del alcance por encargo y por steering.
+#
+# e) La guarda mira los ficheros de `src/`, `tests/` y `crates/**/*.rs` del
+#    repositorio. Un `.rs` que se cree fuera de esos tres arboles no lo
+#    mira; hoy no hay ninguno.
+#
+# f) El inventario de referencia que dio el supervisor tiene las lineas
+#    DESPLAZADAS en los ficheros que contienen una cadena con continuacion
+#    de linea (`\` al final de la linea): el detector de referencia pierde
+#    la cuenta de esas lineas. Por ejemplo, marca `src/config.rs:3909` donde
+#    la linea real es la 3927. El contenido del inventario es correcto; los
+#    numeros de linea no, y por eso el barrido se hizo sobre el contenido y
+#    no sobre las coordenadas. La guardia, que cuenta las lineas de las
+#    cadenas, da las lineas reales.
+#
+# ---------------------------------------------------------------------
+# 8. LO QUE NO SE HA HECHO
+# ---------------------------------------------------------------------
+#
+# - No se ha tocado `hodei-home` (el backlog lo lleva el supervisor).
+# - No se ha abierto PR ni se ha hecho merge.
+# - No se han tocado los worktrees ni las ramas de otros agentes.
+# - No se ha traducido la documentacion en `.md` ni los comentarios de
+#   `pipeline.kts` (que no es un `.rs`): el steering deja la
+#   documentacion del producto en espanol, y el encargo limita el barrido a
+#   los comentarios del codigo.

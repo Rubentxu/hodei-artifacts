@@ -547,10 +547,10 @@ pub async fn the_suite(store: &dyn BlobStore) {
 // ---------------------------------------------------------------------------
 // HSP-403: the injected part budget of the multipart write session.
 //
-// Estado ROJO deliberado: el seam `TransferBudget`, los constructores
-// `with_part_size`/`with_max_inflight_parts`/`with_budget` de
-// `S3BlobConfig` todavia no existen (E0432/E0599); este modulo fija el
-// contrato verificable de la inyeccion de presupuesto, no la entrega.
+// Deliberate RED state: the `TransferBudget` seam, the constructors
+// `with_part_size`/`with_max_inflight_parts`/`with_budget` of
+// `S3BlobConfig` do not exist yet (E0432/E0599); this module fixes the
+// verifiable contract of the budget injection, not the delivery.
 // ---------------------------------------------------------------------------
 
 use std::sync::{Arc, Mutex};

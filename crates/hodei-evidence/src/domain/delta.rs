@@ -24,7 +24,7 @@ use kernel::Hrn;
 pub enum RelationDeltaKind {
     /// The relation gained its first support: a new claim.
     Added,
-    /// The relation lost a support. It may still hold others: la
+    /// The relation lost a support. It may still hold others: the
     /// withdrawal of ONE support is not the withdrawal of the relation.
     Removed,
     /// The relation already held supports and gained one more.

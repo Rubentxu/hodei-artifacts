@@ -551,7 +551,7 @@ async fn invalid_rows_abort_before_touching_the_destination() {
     );
     assert!(sink.is_empty().await, "the destination was never touched");
 
-    // 2. Fila cuyo id pertenece a otra tabla.
+    // 2. A row whose id belongs to another table.
     let dir = tempfile::tempdir().unwrap();
     let wrong_table = simple_row("catalog_tag", "t1", 1); // id = catalog_tag:t1
     let package = write_package(

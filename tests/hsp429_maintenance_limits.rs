@@ -1,18 +1,19 @@
-//! El mantenimiento con límites reales y una transferencia común.
+//! The maintenance with real limits and a shared transfer.
 //!
-//! Los casos focales, todos deterministas y sin contenedores, sobre stores
-//! que mienten, se cuelgan o prohíben lo que el mantenimiento no debe pedir:
+//! The focal cases, all deterministic and without containers, over stores
+//! that lie, hang or forbid what the maintenance must not ask for:
 //!
-//! - una fuente que declara sus sesiones y a la que se le rompe la apertura
-//!   como se rompe una red NO puede degradar la transferencia a una lectura
-//!   materializada del objeto entero: el fallo es tipado, el `get` completo
-//!   nunca ocurre, y el origen queda intacto;
-//! - el techo de un blob se aplica ANTES de verificar el destino y DURANTE
-//!   toda lectura: un destino por encima del tope se niega sin una sola
-//!   verificación, y un destino que miente en su longitud se para cuando los
-//!   bytes pasan el techo, no después;
-//! - una sesión que se rompe a mitad de transferencia nunca se re-ruta: el
-//!   veredicto es el fallo, y origen, holds y referencias quedan como estaban.
+//! - a source that declares its sessions and whose open breaks the way a
+//!   network breaks can NOT degrade the transfer into a materialized read
+//!   of the whole object: the failure is typed, the whole `get` never
+//!   happens, and the origin stays intact;
+//! - the ceiling of a blob is applied BEFORE verifying the destination and
+//!   DURING every read: a destination above the cap is refused without a
+//!   single verification, and a destination that lies about its length is
+//!   stopped when the bytes pass the cap, not after;
+//! - a session that breaks in the middle of a transfer is never rerouted:
+//!   the verdict is the failure, and the origin, the holds and the
+//!   references stay as they were.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -38,8 +39,8 @@ use hodei_hub::reclaim::{BlobReclaim, ConditionalBlob};
 use hodei_hub::verified_read::{VerifiedReadError, VerifiedReader};
 use tempfile::TempDir;
 
-/// Contenido determinista con variación: `size` bytes que nadie siembra a
-/// mano, para que el digest no sea el de una semilla obvia.
+/// Deterministic content with variation: `size` bytes that nobody seeds by
+/// hand, so the digest is not the digest of an obvious seed.
 fn the_content(size: usize) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(size);
     let mut state: u64 = 0x243F6A8885A308D3;
@@ -53,16 +54,16 @@ fn the_content(size: usize) -> Vec<u8> {
     bytes
 }
 
-/// Cuántos ficheros hay en un directorio, o cero si no existe.
+/// How many files there are in a directory, or zero when it does not exist.
 fn the_count_of(directory: &std::path::Path) -> usize {
     std::fs::read_dir(directory)
         .map(|entries| entries.count())
         .unwrap_or(0)
 }
 
-/// Una fuente que declara sus sesiones de lectura y a la que la apertura se
-/// le rompe SIEMPRE, como se rompe una red. El `get` completo está PROHIBIDO
-/// y se cuenta: el mantenimiento no debe pedirlo jamás. El resto se delega.
+/// A source that declares its read sessions and whose open ALWAYS breaks,
+/// the way a network breaks. The whole `get` is FORBIDDEN and it is
+/// counted: the maintenance must never ask for it. The rest is delegated.
 struct BrokenOpenSource {
     inner: FileBlobStore,
     gets: AtomicU64,
@@ -163,16 +164,16 @@ impl BlobStore for BrokenOpenSource {
     }
 }
 
-/// Un almacén que PROHÍBE la verificación y la lectura entera: el techo debe
-/// aplicarse antes de que se le pida una sola de esas cosas. La longitud de
-/// sus metadatos es la que declara.
+/// A store that FORBIDS the verification and the whole read: the ceiling
+/// must be applied before it is asked for a single one of those things. The
+/// length of its metadata is the one it declares.
 struct ForbiddenProbeDestination {
     inner: FileBlobStore,
     the_length: u64,
 }
 
 impl ForbiddenProbeDestination {
-    /// El almacén con su longitud (mentirosa) fijada de antemano.
+    /// The store with its (lying) length set beforehand.
     fn saying(inner: FileBlobStore, length: u64) -> Arc<Self> {
         Arc::new(Self {
             inner,
@@ -252,9 +253,9 @@ impl BlobStore for ForbiddenProbeDestination {
     }
 }
 
-/// Un destino que MIENTE en su longitud: los metadatos dicen pequeño y el
-/// objeto real es enorme. El techo debe parar la lectura DURANTE, no dejar
-/// pasar el objeto entero.
+/// A destination that LIES about its length: the metadata says small and the
+/// real object is huge. The ceiling must stop the read DURING, not let the
+/// whole object pass.
 struct LyingLengthDestination {
     inner: FileBlobStore,
     the_length: u64,
@@ -340,9 +341,9 @@ impl BlobStore for LyingLengthDestination {
     }
 }
 
-/// Una fuente cuya sesión sirve UN trozo y muere, como muere una conexión a
-/// mitad de una transferencia. El `get` completo está prohibido y se cuenta:
-/// un fallo a mitad de transferencia nunca se re-ruta.
+/// A source whose session serves ONE chunk and dies, the way a connection
+/// dies in the middle of a transfer. The whole `get` is forbidden and it is
+/// counted: a failure in the middle of a transfer is never rerouted.
 struct MidBreakSource {
     inner: FileBlobStore,
     gets: AtomicU64,
@@ -361,7 +362,7 @@ impl MidBreakSource {
     }
 }
 
-/// La sesión que sirve el primer trozo y muere.
+/// The session that serves the first chunk and dies.
 struct MidBreakSession {
     info: ReadSessionInfo,
     chunks: Vec<bytes::Bytes>,
@@ -452,8 +453,8 @@ impl BlobStore for MidBreakSource {
         _request: ReadRequest,
     ) -> Result<Box<dyn BlobReadSession>, BlobError> {
         let total = self.inner.length(digest).await?;
-        // Dos trozos y la muerte: la transferencia llega viva a mitad y
-        // muere ahí.
+        // Two chunks and the death: the transfer arrives alive halfway and
+        // dies there.
         let bytes = self.inner.read_range(digest, 0, total).await?;
         let half = bytes.len() / 2;
         Ok(Box::new(MidBreakSession {
@@ -488,10 +489,10 @@ impl BlobStore for MidBreakSource {
     }
 }
 
-/// Un destino cuya apertura de sesión falla a partir de la N-ésima: la
-/// verificación abre la primera, la restauración se queda sin la segunda,
-/// como le pasa a una red que se cae entre ambas. El `get` completo está
-/// prohibido y se cuenta.
+/// A destination whose session open fails from the N-th on: the
+/// verification opens the first one, the restoration is left without the
+/// second one, the way a network that falls between both behaves. The whole
+/// `get` is forbidden and it is counted.
 struct BreaksNthOpenDestination {
     inner: FileBlobStore,
     gets: AtomicU64,
@@ -592,7 +593,7 @@ impl BlobStore for BreaksNthOpenDestination {
     }
 }
 
-/// Una fila del journal, en memoria: fase, fence y claim vivo.
+/// A row of the journal, in memory: phase, fence and live claim.
 struct JournalRow {
     phase: Phase,
     fence: u64,
@@ -601,9 +602,9 @@ struct JournalRow {
     lease_until: DateTime<Utc>,
 }
 
-/// El journal de ubicaciones en memoria, con la semántica de lease y fence
-/// que la reubicación exige: un take-over acuña fence y token nuevos, el
-/// mismo dueño renueva, otro dueño con claim vivo es conflicto.
+/// The journal of locations in memory, with the lease and fence semantics
+/// that the relocation demands: a take-over mints a new fence and token, the
+/// same owner renews, another owner with a live claim is a conflict.
 struct MemoryJournal {
     rows: Mutex<HashMap<String, JournalRow>>,
     owners: Mutex<HashMap<String, Vec<(String, String)>>>,
@@ -630,7 +631,7 @@ impl MemoryJournal {
         })
     }
 
-    /// La fase que la fila del digest dice ahora.
+    /// The phase that the row of the digest says now.
     fn the_phase(&self, digest: &ContentDigest) -> Option<Phase> {
         self.rows
             .lock()
@@ -788,7 +789,7 @@ impl LocationJournal for MemoryJournal {
     }
 }
 
-/// El ledger de contenido en memoria: solo lo que la reubicación lee (los
+/// The content ledger in memory: only what the relocation reads (the
 /// holds).
 struct MemoryLedger {
     holds: Mutex<Vec<ContentHold>>,
@@ -880,12 +881,12 @@ impl ContentLedger for MemoryLedger {
 }
 
 // ---------------------------------------------------------------------------
-// Apertura rota: el fallo transitorio nunca degrada a lectura materializada.
+// Broken open: the transient failure never degrades into a materialized read.
 // ---------------------------------------------------------------------------
 
-/// La migración de un origen cuya apertura de sesión se rompe como se rompe
-/// una red falla tipada y NUNCA materializa el objeto con un `get`; el
-/// destino queda vacío y el origen intacto.
+/// The migration of an origin whose session open breaks the way a network
+/// breaks fails typed and NEVER materializes the object with a `get`; the
+/// destination stays empty and the origin intact.
 #[tokio::test]
 async fn a_transient_open_break_never_degrades_the_migration_to_a_materialized_read() {
     let content = the_content(4096);
@@ -929,9 +930,9 @@ async fn a_transient_open_break_never_degrades_the_migration_to_a_materialized_r
     broken.verify(&digest).await.expect("the origin is intact");
 }
 
-/// La reparación de un blob dañado desde una fuente cuya apertura de sesión
-/// se rompe falla tipada y NUNCA materializa la fuente con un `get`; el
-/// almacén queda exactamente como estaba.
+/// The repair of a damaged blob from a source whose session open breaks
+/// fails typed and NEVER materializes the source with a `get`; the store
+/// stays exactly as it was.
 #[tokio::test]
 async fn a_transient_open_break_never_degrades_the_repair_to_a_materialized_read() {
     let content = the_content(4096);
@@ -976,9 +977,9 @@ async fn a_transient_open_break_never_degrades_the_repair_to_a_materialized_read
     );
 }
 
-/// El juicio sobre el propio almacén, hecho por sesión, no se degrada al
-/// veredicto materializado del almacén cuando su apertura se rompe: el
-/// fallo es tipado y la fuente jamás llega a leerse.
+/// The verdict on the store itself, made by session, does not degrade into
+/// the materialized verdict of the store when its open breaks: the failure
+/// is typed and the source never gets read.
 #[tokio::test]
 async fn a_broken_open_in_the_store_is_a_refusal_not_its_materialized_verdict() {
     let content = the_content(4096);
@@ -1021,12 +1022,12 @@ async fn a_broken_open_in_the_store_is_a_refusal_not_its_materialized_verdict() 
 }
 
 // ---------------------------------------------------------------------------
-// El techo va antes que la verificación del destino y vive DURANTE la lectura.
+// The ceiling goes before the verification of the destination and lives DURING the read.
 // ---------------------------------------------------------------------------
 
-/// El techo se aplica a los metadatos del destino ANTES de verificarlo: un
-/// destino por encima del tope se niega sin que se le pida una sola
-/// verificación o lectura entera, que este almacén prohíbe.
+/// The ceiling is applied to the metadata of the destination BEFORE
+/// verifying it: a destination above the cap is refused without it being
+/// asked for a single verification or whole read, which this store forbids.
 #[tokio::test]
 async fn the_ceiling_of_the_destination_precedes_its_verification() {
     let content = the_content(4096);
@@ -1056,9 +1057,9 @@ async fn the_ceiling_of_the_destination_precedes_its_verification() {
     assert_eq!(report.pending, 1, "the digest stays pending");
 }
 
-/// Un destino que miente en su longitud (los metadatos dicen pequeño, el
-/// objeto es enorme) se para DURANTE la lectura: los bytes que pasan el
-/// techo acaban el veredicto, y nada se copia ni se verifica entero.
+/// A destination that lies about its length (the metadata says small, the
+/// object is huge) is stopped DURING the read: the bytes that pass the
+/// ceiling end the verdict, and nothing is copied nor verified whole.
 #[tokio::test]
 async fn a_destination_that_lies_about_its_length_is_stopped_by_the_ceiling_of_the_read() {
     let huge = the_content(3 * 1024 * 1024);
@@ -1088,14 +1089,14 @@ async fn a_destination_that_lies_about_its_length_is_stopped_by_the_ceiling_of_t
 }
 
 // ---------------------------------------------------------------------------
-// La restauración de la reubicación: el fallback pertenece a la apertura,
-// y solo a la apertura de un almacén que no declara sesiones.
+// The restoration of the relocation: the fallback belongs to the open, and
+// only to the open of a store that does not declare sessions.
 // ---------------------------------------------------------------------------
 
-/// El rollback restaura el origen desde el destino; si la apertura de la
-/// restauración se rompe como se rompe una red, la restauración falla y
-/// NUNCA se copia materializada: el origen queda intacto, la fase no avanza
-/// y el destino no se lee entero.
+/// The rollback restores the origin from the destination; if the open of the
+/// restoration breaks the way a network breaks, the restoration fails and
+/// NEVER copies materialized: the origin stays intact, the phase does not
+/// advance and the destination is not read whole.
 #[tokio::test]
 async fn a_restore_whose_open_breaks_never_falls_back_to_a_materialized_copy() {
     let content = the_content(4096);
@@ -1121,10 +1122,11 @@ async fn a_restore_whose_open_breaks_never_falls_back_to_a_materialized_copy() {
     )
     .with_lease(Duration::from_secs(90));
 
-    // El interruptor deja las lecturas en el destino, con el origen intacto.
-    // La apertura rota es la TERCERA: la primera la gasta el interruptor al
-    // verificar el destino, la segunda el rollback al verificarlo de nuevo,
-    // y la tercera --la de la restauración-- es la que se rompe.
+    // The switch leaves the reads on the destination, with the origin intact.
+    // The broken open is the THIRD one: the first is spent by the switch
+    // when it verifies the destination, the second by the rollback when it
+    // verifies it again, and the third --the one of the restoration-- is
+    // the one that breaks.
     let place = relocator.reserve("acme").expect("a place");
     let switched = relocator
         .relocate(
@@ -1175,12 +1177,12 @@ async fn a_restore_whose_open_breaks_never_falls_back_to_a_materialized_copy() {
 }
 
 // ---------------------------------------------------------------------------
-// Mitad de transferencia: la doctrina se conserva, sin re-ruta nunca.
+// Half of a transfer: the doctrine is kept, with no reroute ever.
 // ---------------------------------------------------------------------------
 
-/// Una fuente que muere a mitad de transferencia es el veredicto, jamás una
-/// re-ruta a lectura materializada: el destino queda vacío, el staging sin
-/// escrituras a medias y el origen intacto.
+/// A source that dies in the middle of a transfer is the verdict, never a
+/// reroute into a materialized read: the destination stays empty, the
+/// staging without half writes and the origin intact.
 #[tokio::test]
 async fn a_source_that_breaks_mid_transfer_is_never_rerouted() {
     let content = the_content(4096);
@@ -1227,9 +1229,9 @@ async fn a_source_that_breaks_mid_transfer_is_never_rerouted() {
         .expect("the origin is intact");
 }
 
-/// Una fuente que muere a mitad de la reparación deja el almacén exactamente
-/// como estaba: el blob dañado sigue en su sitio, nada se cuantena, nada se
-/// publica y el staging queda vacío.
+/// A source that dies in the middle of the repair leaves the store exactly as
+/// it was: the damaged blob stays in its place, nothing is quarantined,
+/// nothing is published and the staging stays empty.
 #[tokio::test]
 async fn a_source_that_breaks_mid_transfer_leaves_the_repair_exactly_as_it_was() {
     let content = the_content(4096);
@@ -1273,9 +1275,9 @@ async fn a_source_that_breaks_mid_transfer_leaves_the_repair_exactly_as_it_was()
     );
 }
 
-/// El veredicto de la reparación conserva sus nombres: lo dañado se
-/// cuantena y se publica verificado cuando la fuente es sana, para probar
-/// que los casos de arriba fallan por lo que dicen y no por otra cosa.
+/// The verdict of the repair keeps its names: the damaged is quarantined and
+/// published verified when the source is healthy, to prove that the cases
+/// above fail for what they say and not for something else.
 #[tokio::test]
 async fn a_healthy_repair_still_quarantines_and_publishes_verified_bytes() {
     let content = the_content(4096);
@@ -1310,12 +1312,12 @@ async fn a_healthy_repair_still_quarantines_and_publishes_verified_bytes() {
 }
 
 // ---------------------------------------------------------------------------
-// La clase de mantenimiento del presupuesto conjunto: los movimientos del
-// mantenimiento gastan SUS turnos, y no desplazan el tráfico interactivo.
+// The maintenance class of the joint budget: the movements of the
+// maintenance spend THEIR turns, and do not displace the interactive traffic.
 // ---------------------------------------------------------------------------
 
-/// Un presupuesto conjunto pequeño y determinista: un solo turno de
-/// mantenimiento, espera cero para que una saturación rechace al momento.
+/// A small and deterministic joint budget: a single maintenance turn, zero
+/// wait, so that a saturation refuses at once.
 fn a_joint_budget() -> hodei_artifacts_api::upload_budget::UploadBudget {
     use hodei_artifacts_api::upload_budget::{BudgetProfile, DataPlaneLimits};
     hodei_artifacts_api::upload_budget::UploadBudget::the_joint_budget(
@@ -1376,9 +1378,9 @@ async fn the_scrub_draws_the_maintenance_class_and_defers_before_read_when_satur
         .expect("the maintenance slot is released after the read fails");
 }
 
-/// La migración dibuja la clase de mantenimiento: con el único turno
-/// ocupado, la transferencia no se admite y se pide de nuevo; con el turno
-/// libre, migra y el turno vuelve al pulso.
+/// The migration draws the maintenance class: with the only turn taken, the
+/// transfer is not admitted and is asked for again; with the turn free, it
+/// migrates and the turn goes back to its pulse.
 #[tokio::test]
 async fn the_migration_draws_the_maintenance_class_and_defers_when_it_is_saturated() {
     let content = the_content(4096);
@@ -1397,8 +1399,8 @@ async fn the_migration_draws_the_maintenance_class_and_defers_when_it_is_saturat
         .with_maintenance_budget(budget.clone());
     let place = migrator.reserve("acme").expect("a place for the migration");
 
-    // El turno de mantenimiento está ocupado: la migración se aplaza, y
-    // nada se mueve.
+    // The maintenance turn is taken: the migration is deferred, and
+    // nothing moves.
     let held = budget
         .acquire_maintenance(hodei_hub::blob::READ_CHUNK_BYTES)
         .await
@@ -1418,7 +1420,7 @@ async fn the_migration_draws_the_maintenance_class_and_defers_when_it_is_saturat
     );
     drop(held);
 
-    // El turno libre: la migración pasa, y el turno vuelve al pulso.
+    // The free turn: the migration passes, and the turn goes back to its pulse.
     let pulse_before = budget.the_budget_pulse();
     assert_eq!(pulse_before.available_maintenance_transfers, Some(1));
     let report = migrator
@@ -1444,8 +1446,8 @@ async fn the_migration_draws_the_maintenance_class_and_defers_when_it_is_saturat
     );
 }
 
-/// La reparación dibuja la clase de mantenimiento: con el único turno
-/// ocupado responde `Deferred` y el almacén queda exactamente como estaba.
+/// The repair draws the maintenance class: with the only turn taken it
+/// answers `Deferred` and the store stays exactly as it was.
 #[tokio::test]
 async fn the_repair_draws_the_maintenance_class_and_defers_when_it_is_saturated() {
     let content = the_content(4096);
@@ -1484,7 +1486,7 @@ async fn the_repair_draws_the_maintenance_class_and_defers_when_it_is_saturated(
         "nothing was quarantined while the class was saturated"
     );
     drop(held);
-    // El turno libre: la reparación pasa y publica verificado.
+    // The free turn: the repair passes and publishes verified.
     let outcome = repairer.repair(&digest).await;
     assert!(
         matches!(outcome, Ok(RepairOutcome::Repaired { .. })),
@@ -1495,8 +1497,8 @@ async fn the_repair_draws_the_maintenance_class_and_defers_when_it_is_saturated(
         .expect("the blob verifies after the repair");
 }
 
-/// La reubicación dibuja la clase de mantenimiento: con el único turno
-/// ocupado el digest se aplaza, y la fila del journal no se toca.
+/// The relocation draws the maintenance class: with the only turn taken the
+/// digest is deferred, and the row of the journal is not touched.
 #[tokio::test]
 async fn the_relocation_draws_the_maintenance_class_and_defers_when_it_is_saturated() {
     let content = the_content(4096);

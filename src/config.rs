@@ -3924,14 +3924,14 @@ mod tests {
             .expect_err("the text lacks required sections")
     }
 
-    /// Las claves de los fabricantes no se pueden dar por el entorno.
+    /// The vendor keys cannot be given by the environment.
     ///
-    /// El entorno escribe un valor por variable, y el separador de listas
-    /// solo se aplica a las claves declaradas: `vendor_public_key_paths` no
-    /// es una de ellas, y su valor llega como una cadena donde la
-    /// configuración espera una secuencia. La carga de la configuración
-    /// falla, y con ella el arranque: la lista de claves de los
-    /// fabricantes va en el fichero de configuración.
+    /// The environment writes one value per variable, and the list separator
+    /// only applies to the declared keys: `vendor_public_key_paths` is not
+    /// one of them, and its value arrives as a string where the
+    /// configuration expects a sequence. The load of the configuration
+    /// fails, and with it the startup: the list of the vendor keys goes in
+    /// the configuration file.
     #[test]
     fn the_vendor_keys_cannot_be_given_by_the_environment() {
         let mut map = std::collections::HashMap::new();
@@ -5487,10 +5487,10 @@ mod upload_budget_config_tests {
 
 /// The joint per-replica data-plane configuration tests (HSP-403).
 ///
-/// Estado ROJO deliberado: `profile`, los limites por clase,
-/// `deployment_replicas`, la tabla `[resources.limits]`, el tamaño de
-/// parte S3 y `the_joint_limits` todavia no existen (E0599); este modulo
-/// fija el contrato de configuracion verificable, no la entrega.
+/// Deliberate RED state: `profile`, the limits per class,
+/// `deployment_replicas`, the `[resources.limits]` table, the S3 part
+/// size and `the_joint_limits` do not exist yet (E0599); this module
+/// fixes the verifiable configuration contract, not the delivery.
 #[cfg(test)]
 mod hsp403_data_plane_config_tests {
     use super::*;

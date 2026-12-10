@@ -1516,7 +1516,7 @@ impl BlobStore for FileBlobStore {
                         found: stored,
                     });
                 }
-                Err(_) => { /* se sigue por el camino normal */ }
+                Err(_) => { /* the normal path continues */ }
             }
         }
 

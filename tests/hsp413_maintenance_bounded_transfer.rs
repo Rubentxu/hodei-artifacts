@@ -1,20 +1,20 @@
-//! HSP-413 (LST-08B): el mantenimiento mueve contenido, no lo retiene.
+//! HSP-413 (LST-08B): the maintenance moves content, it does not retain it.
 //!
-//! Testigo determinista sobre contenido de varios MiB, contra almacenes que
-//! CUENTAN lo que el mantenimiento les pide:
+//! A deterministic witness over content of several MiB, against stores that
+//! COUNT what the maintenance asks them for:
 //!
-//! - en la base, la reparación y la migración materializan el objeto entero
-//!   con un único `get`: el contador muestra una GET por el tamaño del
-//!   objeto (los bytes retenidos son el tamaño del objeto);
-//! - con la transferencia acotada, la única petición a la fuente es una
-//!   sesión de lectura continua (trozos acotados), el hash se calcula
-//!   incrementalmente y ningún byte retenido depende del tamaño del objeto.
+//! - in the baseline, the repair and the migration materialize the whole
+//!   object with a single `get`: the counter shows one GET per size of the
+//!   object (the retained bytes are the size of the object);
+//! - with the bounded transfer, the only request to the source is a
+//!   continuous read session (bounded chunks), the hash is computed
+//!   incrementally and no retained byte depends on the size of the object.
 //!
-//! Los casos focales de corrupción y cancelación siguen el estilo de
-//! HSP-322/325/144, offline y con stores de test: una fuente mentirosa se
-//! rechaza y el almacén queda exactamente como estaba; una fuente que se
-//! queda colgada da timeout y no deja referencias parciales (ni blob
-//! publicado ni staging).
+//! The focal cases of corruption and cancellation follow the style of
+//! HSP-322/325/144, offline and with test stores: a lying source is
+//! refused and the store stays exactly as it was; a source that hangs
+//! times out and leaves no partial references (neither a published blob
+//! nor a staging).
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -33,10 +33,10 @@ use hodei_hub::blob::{
 use hodei_hub::reclaim::{BlobReclaim, ConditionalBlob};
 use tempfile::TempDir;
 
-/// Varios MiB: por encima de cualquier trozo de sesión, de manera que una
-/// GET única por el objeto sea distinguible de una sesión en trozos.
+/// Several MiB: above any session chunk, so that a single GET per object
+/// is distinguishable from a session in chunks.
 const CONTENT_SIZE: usize = 5 * 1024 * 1024;
-/// El techo de la transferencia bajo prueba: por encima del contenido.
+/// The ceiling of the transfer under test: above the content.
 const CEILING: u64 = 16 * 1024 * 1024;
 
 /// Deterministic content with variation: `size` bytes nobody seeds by hand,
@@ -54,9 +54,9 @@ fn the_content(size: usize) -> Vec<u8> {
     bytes
 }
 
-/// Un almacén que cuenta lo que el mantenimiento le pide: GETs enteras (con
-/// los bytes que materializan), sesiones de lectura abiertas y lecturas por
-/// Range. El resto se delega al almacén envuelto.
+/// A store that counts what the maintenance asks it for: whole GETs (with
+/// the bytes they materialize), open read sessions and Range reads. The rest
+/// is delegated to the wrapped store.
 struct CountingStore {
     inner: FileBlobStore,
     gets: AtomicU64,
@@ -174,16 +174,16 @@ impl BlobStore for CountingStore {
     }
 }
 
-/// Una fuente que responde con bytes que no havecean al digest, sin decirlo
-/// --la fuente mentirosa de HSP-322f--, ahora también por sesión de lectura:
-/// la sesión sirve la mentira y el hash incremental la pilla.
+/// A source that answers with bytes that do not hash to the digest, without
+/// saying so --the lying source of HSP-322f--, now also through a read
+/// session: the session serves the lie and the incremental hash catches it.
 struct LyingSource {
     inner: FileBlobStore,
     wrong: Vec<u8>,
 }
 
-/// La sesión que sirve la mentira una vez: los bytes no havecean al digest
-/// de su nombre.
+/// The session that serves the lie once: the bytes do not hash to the digest
+/// of their name.
 struct LyingReadSession {
     info: ReadSessionInfo,
     wrong: Vec<u8>,
@@ -298,9 +298,9 @@ impl BlobStore for LyingSource {
     }
 }
 
-/// Una fuente que nunca responde por el digest que se le dijo colgar, como
-/// una red caída: GETs, sesiones y Ranges esperan para siempre; los
-/// metadatos responden.
+/// A source that never answers for the digest it was told to hang on, like
+/// a fallen network: GETs, sessions and Ranges wait forever; the metadata
+/// answers.
 struct StallingSource {
     inner: FileBlobStore,
     stall: Mutex<Option<String>>,
@@ -401,10 +401,10 @@ fn the_count_of(directory: &std::path::Path) -> usize {
         .unwrap_or(0)
 }
 
-/// HSP-413 AC#1/AC#2: la reparación de un blob corrupto de varios MiB pide a
-/// la fuente una única sesión continua y nunca materializa el objeto con un
-/// `get`. En la base el contador muestra la GET entera; con la transferencia
-/// acotada, cero.
+/// HSP-413 AC#1/AC#2: the repair of a corrupted blob of several MiB asks
+/// the source for a single continuous session and never materializes the
+/// object with a `get`. In the baseline the counter shows the whole GET;
+/// with the bounded transfer, zero.
 #[tokio::test]
 async fn the_repair_moves_the_source_in_one_session_and_never_gets_the_whole_object() {
     let content = the_content(CONTENT_SIZE);
@@ -468,9 +468,9 @@ async fn the_repair_moves_the_source_in_one_session_and_never_gets_the_whole_obj
     );
 }
 
-/// HSP-413 AC#1/AC#2: la migración de un blob de varios MiB pide al origen
-/// una única sesión continua y nunca materializa el objeto con un `get`; el
-/// destino queda verificado y el origen se conserva.
+/// HSP-413 AC#1/AC#2: the migration of a blob of several MiB asks the origin
+/// for a single continuous session and never materializes the object with a
+/// `get`; the destination stays verified and the origin is retained.
 #[tokio::test]
 async fn the_migration_moves_the_origin_in_one_session_and_never_gets_the_whole_object() {
     let content = the_content(CONTENT_SIZE);
@@ -530,10 +530,10 @@ async fn the_migration_moves_the_origin_in_one_session_and_never_gets_the_whole_
         .expect("the origin is retained and still verifies");
 }
 
-/// HSP-413 AC#2, caso focal de corrupción (estilo HSP-322f): una fuente que
-/// miente se rechaza con `SourceMismatch` y el almacén queda exactamente
-/// como estaba --el blob dañado sigue dañado, nada se cuantena y nada se
-/// publica.
+/// HSP-413 AC#2, focal case of corruption (style HSP-322f): a source that
+/// lies is refused with `SourceMismatch` and the store stays exactly as it
+/// was --the damaged blob stays damaged, nothing is quarantined and nothing
+/// is published.
 #[tokio::test]
 async fn a_lying_source_is_refused_and_the_store_is_left_exactly_as_it_was() {
     let content = the_content(4096);
@@ -576,9 +576,9 @@ async fn a_lying_source_is_refused_and_the_store_is_left_exactly_as_it_was() {
     );
 }
 
-/// HSP-413 AC#3, caso focal de cancelación (estilo HSP-322f): una fuente que
-/// se queda colgada da timeout y no deja referencias parciales --ni blob
-/// publicado bajo el digest ni escritura a medias en el staging.
+/// HSP-413 AC#3, focal case of cancellation (style HSP-322f): a source that
+/// hangs times out and leaves no partial references --neither a blob
+/// published under the digest nor a half write in the staging.
 #[tokio::test]
 async fn a_stalled_source_times_out_and_leaves_no_partial_reference() {
     let content = the_content(4096);
@@ -616,9 +616,10 @@ async fn a_stalled_source_times_out_and_leaves_no_partial_reference() {
     );
 }
 
-/// HSP-413 AC#2, caso focal de corrupción en la migración (estilo
-/// HSP-322h): un origen dañado se reporta `SourceCorrupt` y nunca se copia
-/// al destino; el destino queda vacío y el origen se conserva.
+/// HSP-413 AC#2, focal case of corruption in the migration (style
+/// HSP-322h): a damaged origin is reported as `SourceCorrupt` and is never
+/// copied to the destination; the destination stays empty and the origin is
+/// retained.
 #[tokio::test]
 async fn a_damaged_origin_is_never_copied_to_the_destination() {
     let content = the_content(4096);
@@ -661,9 +662,9 @@ async fn a_damaged_origin_is_never_copied_to_the_destination() {
     assert_eq!(the_count_of(&destination.the_staging_dir()), 0);
 }
 
-/// HSP-413 AC#3: la reserva cede --una cuenta ya en migración no obtiene
-/// segundo lugar-- y el tope por petición se conserva: lo que no cabe se
-/// `defer`e, nunca se copia a desborde.
+/// HSP-413 AC#3: the reservation yields --an account already in migration does
+/// not get a second place-- and the per-request ceiling is kept: what does
+/// not fit is deferred, it is never copied over the limit.
 #[tokio::test]
 async fn the_reservation_yields_and_the_request_ceiling_defers_what_does_not_fit() {
     let content = the_content(4096);

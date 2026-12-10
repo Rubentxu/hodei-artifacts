@@ -1602,7 +1602,7 @@ async fn the_hosted_collision(
 ///
 /// The reservation is a fact of the account: a reference that one of its
 /// hosted repositories knows is not announced by the upstream that
-/// declares it, ni se resuelve desde él.
+/// declares it, nor is it resolved from it.
 async fn the_held_references(
     state: &AppState,
     context: &VerifiedContext,
