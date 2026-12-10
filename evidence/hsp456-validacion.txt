@@ -75,7 +75,8 @@
 # - una palabra dentro de un tramo citado de un comentario (entre comillas
 #   dobles o entre acentos graves): el arbol cita los encabezados en
 #   espanol de sus propias guias, y una cita no es un comentario en
-#   espanol.
+#   espanol. Los CARACTERES se buscan en todas partes: un caracter que solo
+#   el espanol usa lo es en cualquier posicion.
 #
 # La lista de palabras vive en LITERALES DE CADENA del propio fichero, no
 # en un comentario, y los comentarios del fichero estan en ingles: la
@@ -311,9 +312,10 @@
 #    marca, por la misma razon: "TODO" es un marcador, no prosa.
 #
 # c) Un texto en espanol dentro de un TRAMO CITADO de un comentario (entre
-#    comillas dobles o entre acentos graves) no se marca. El arbol cita los
-#    encabezados en espanol de sus propias guias, y citarlos no es escribir
-#    en espanol.
+#    comillas dobles o entre acentos graves) no se marca por la lista de
+#    palabras. El arbol cita los encabezados en espanol de sus propias guias,
+#    y citarlos no es escribir en espanol. (Los caracteres acentuados si se
+#    buscan en todas partes, quoted o no: hoy no hay ninguno en el arbol.)
 #
 # d) La guarda NO cubre:
 #    - los ficheros que no son `.rs` (la documentacion `.md`, los ficheros

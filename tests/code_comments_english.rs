@@ -42,7 +42,9 @@
 //!   of an expression, not prose;
 //! - a word inside a quoted span of a comment (between double quotes or
 //!   between backticks): the tree quotes the Spanish headings of its own
-//!   guides, and a quotation is not a comment written in Spanish.
+//!   guides, and a quotation is not a comment written in Spanish. The
+//!   characters are still looked for everywhere: a character that only
+//!   Spanish uses is a character in any position.
 
 use std::collections::BTreeSet;
 use std::fs;
