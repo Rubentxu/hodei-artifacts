@@ -2297,9 +2297,9 @@ paths:
             from this status.
       x-code-source:
         path: src/router.rs
-        line: 138
-        endLine: 140
-        url: https://github.com/Rubentxu/hodei-artifacts/blob/30c16b449f58b4c1aa3493ce0d6b805c62ac7d89/src/router.rs#L138-L140
+        line: 135
+        endLine: 135
+        url: https://github.com/Rubentxu/hodei-artifacts/blob/30c16b449f58b4c1aa3493ce0d6b805c62ac7d89/src/router.rs#L135-L135
       x-hodei-availability:
         status: implemented
         implementation_label: implemented

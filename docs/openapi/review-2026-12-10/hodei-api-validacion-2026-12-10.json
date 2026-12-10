@@ -6,7 +6,7 @@
     "schemas": 312,
     "unique_operation_ids": 317,
     "resolved_local_refs": 1362,
-    "elapsed_seconds": 8.863,
+    "elapsed_seconds": 7.247,
     "validator": "openapi-spec-validator 0.7.2, OpenAPI 3.1 dialect",
     "runtime": "NOT_RUN"
   },
@@ -17,7 +17,7 @@
     "schemas": 394,
     "unique_operation_ids": 339,
     "resolved_local_refs": 1681,
-    "elapsed_seconds": 8.306,
+    "elapsed_seconds": 7.491,
     "validator": "openapi-spec-validator 0.7.2, OpenAPI 3.1 dialect",
     "runtime": "NOT_RUN"
   },
@@ -28,7 +28,7 @@
     "schemas": 108,
     "unique_operation_ids": 22,
     "resolved_local_refs": 317,
-    "elapsed_seconds": 0.669,
+    "elapsed_seconds": 0.912,
     "validator": "openapi-spec-validator 0.7.2, OpenAPI 3.1 dialect",
     "runtime": "NOT_RUN"
   },
@@ -39,7 +39,7 @@
     "schemas": 343,
     "unique_operation_ids": 101,
     "resolved_local_refs": 883,
-    "elapsed_seconds": 2.921,
+    "elapsed_seconds": 2.74,
     "validator": "openapi-spec-validator 0.7.2, OpenAPI 3.1 dialect",
     "runtime": "NOT_RUN"
   },
@@ -50,7 +50,7 @@
     "schemas": 263,
     "unique_operation_ids": 79,
     "resolved_local_refs": 574,
-    "elapsed_seconds": 2.267,
+    "elapsed_seconds": 2.138,
     "validator": "openapi-spec-validator 0.7.2, OpenAPI 3.1 dialect",
     "runtime": "NOT_RUN"
   },
