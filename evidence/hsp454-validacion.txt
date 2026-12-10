@@ -1,0 +1,184 @@
+# HSP-454: el testigo del recorrido acotado decide por la mediana de las muestras
+#
+# corrida ejecutada en: 02d8393d5a8816be043b6630717ff502369e0d6f
+# rama: fix/hsp-454-testigo-acotado
+# base: 936fae7f612cc5d0ae31e176958023d8ee8feaa4 (origin/main, PR #415)
+# fecha real de la corrida: 2026-12-10T15:49Z - 2026-12-10T15:51Z (UTC)
+#
+# Este fichero lo introduce el commit que sigue al arbol que se ejecuto: no
+# cambia ni un byte del codigo que la corrida midio.
+#
+# cargo: 1.99.0 (5f94df478 2026-08-27); rustc: 1.99.0 (b940084d7e 2026-09-28)
+# alpha: dgraph/dgraph (podman hsp446-alpha, 127.0.0.1:19621 gRPC,
+#        127.0.0.1:19620 admin; imagen dgraph/dgraph@sha256:f7459f39...)
+#        arranque del alpha: 2026-12-10 08:24:29 +0100
+#        schema boot en cada test: decision=AcceptCurrent binary_version=9
+#        stored_version=Some(9) applied=false
+# maquina: 64 nucleos; carga ajena simultanea (un demo JVM de PipelineK y
+#          maquinas virtuales de qemu) durante toda la sesion: load 16-28
+#
+# comando (el target entero, los seis tests del fichero):
+#   HODEI_GRAPH_IT_ENDPOINT=127.0.0.1:19621 HODEI_GRAPH_IT_USER=groot \
+#   HODEI_GRAPH_IT_PASSWORD=password HODEI_GRAPH_IT_ADMIN=127.0.0.1:19620 \
+#   DOCKER_HOST="unix:///run/user/$(id -u)/podman/podman.sock" \
+#   CARGO_TARGET_DIR=/var/mnt/DiscoChino2-fast/cargo-targets \
+#   cargo test -p hodei-evidence-storage --test hsp200_dgraph_bounded_it \
+#     -- --test-threads=1 --nocapture
+#
+# (--nocapture solo saca a pantalla el informe de numeros; el conjunto de
+#  tests ejecutados es el target entero, sin filtros.)
+#
+# resultado: 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
+#
+# ---------------------------------------------------------------------
+# 1. QUE CAMBIA
+# ---------------------------------------------------------------------
+#
+# El testigo comparaba el percentil 95 de dos fases de 25 muestras. Con 25
+# muestras, el percentil 95 por rango mas proximo es la muestra numero 24: la
+# SEGUNDA PEOR de las 25. La comparacion no dependia de la tendencia central
+# sino de casi la peor muestra de cada fase, y un par de muestras atascadas
+# (una pausa del planificador, el alpha compactando) la volteaban.
+#
+# Ahora la COMPARACION usa la mediana de las muestras de cada fase (la
+# tendencia central) y el percentil 95 se queda en el informe, para el
+# registro. El fichero tocado es solo el del testigo:
+#
+#   crates/hodei-evidence-storage/tests/hsp200_dgraph_bounded_it.rs
+#
+# El producto (src/) no se toca.
+#
+# ---------------------------------------------------------------------
+# 2. LAS DIEZ CORRIDAS CONSECUTIVAS EN VERDE (target entero)
+# ---------------------------------------------------------------------
+#
+# Ficheros: /tmp/hsp454-s-1.log ... /tmp/hsp454-s-10.log
+# Todas: exit=0; "6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out"
+# load average del sistema antes de cada corrida: 19.49 19.49 19.61 18.44
+#   18.44 18.16 17.43 17.43 16.75 15.97
+#
+# linea HSP200 lineage unbounded: median {} us p95 {} us | bounded probe:
+#   median {} us p95 {} us | bounded default: median {} us p95 {} us |
+#   deps probe: median {} us p95 {} us
+#
+# corrida | unbounded (mediana/p95) | acotado probe (mediana/p95) | acotado default (mediana/p95) | deps probe (mediana/p95) | veredicto
+# --------+-----------------------+----------------------------+-----------------------------+-------------------------+----------
+#     1   | 16684 / 20779 us      | 11288 / 12215 us           | 11179 / 12306 us          | 45482 / 52594 us       | verde
+#     2   | 15215 / 17178 us      | 10676 / 12021 us           | 10413 / 11036 us          | 39011 / 44064 us       | verde
+#     3   | 15409 / 18265 us      | 10419 / 11818 us           | 10346 / 10670 us          | 37623 / 40991 us       | verde
+#     4   | 15483 / 17542 us      | 10558 / 13128 us           | 10237 / 11219 us          | 38041 / 43665 us       | verde
+#     5   | 15913 / 17758 us      | 10675 / 11208 us           | 10755 / 12775 us          | 38372 / 40547 us       | verde
+#     6   | 15616 / 16864 us      | 10357 / 11066 us           | 10439 / 11708 us          | 43910 / 54160 us       | verde
+#     7   | 16428 / 19839 us      | 12505 / 13502 us           | 11121 / 13514 us          | 39739 / 44897 us       | verde
+#     8   | 15379 / 37250 us      | 10403 / 10948 us           | 10590 / 11147 us          | 38623 / 44273 us       | verde
+#     9   | 15271 / 16660 us      | 11116 / 11967 us           | 10461 / 10997 us          | 41100 / 44411 us       | verde
+#    10   | 15522 / 17231 us      | 10986 / 11588 us           | 10514 / 11627 us          | 38999 / 43116 us       | verde
+#
+# El recorrido acotado es un 32-33% mas rapido que el recorrido por nodo en
+# la mediana de las diez corridas. El margen de la comparacion es de 4-5 ms.
+#
+# La corrida 8 es el ejemplo de lo que el percentil 95 mide: su
+# percentil 95 del recorrido por nodo (37250 us) es casi el doble de su
+# mediana (15379 us). Ese fue exactamente el patron que red en la pipeline:
+# una sola fase atascada decide. Con la mediana, esa corrida es verde.
+#
+# ---------------------------------------------------------------------
+# 3. LA MUTACION FOCAL: EL TESTIGO SIGUE DISPARANDO
+# ---------------------------------------------------------------------
+#
+# Mutacion: una espera deliberada de 15 ms dentro de la ventana de medicion
+# de la fase del recorrido acotado (probe), de modo que ese recorrido sea
+# sistematicamente mas lento. La mutacion es temporal: se aplico sobre el
+# arbol de 02d8393, se ejecuto, y se restauro con git checkout.
+#
+#   crates/hodei-evidence-storage/tests/hsp200_dgraph_bounded_it.rs
+#     for _ in 0..rounds {
+#         let started = Instant::now();
+#     +   tokio::time::sleep(Duration::from_millis(15)).await;
+#         let lineage = store
+#             .bounded_lineage(&tenant, &artifact, &GraphReadLimits::probe())
+#             .await
+#
+# comando: el mismo target entero (mismo comando del apartado 2)
+# resultado: exit=101
+#
+#   HSP200 lineage unbounded: median 15996 us p95 19788 us | bounded probe:
+#   median 28606 us p95 31865 us | bounded default: median 10228 us p95 10912
+#   us | deps probe: median 39705 us p95 44203 us
+#
+#   thread 'bounded_reads_compare_median_against_unbounded' panicked at
+#   crates/hodei-evidence-storage/tests/hsp200_dgraph_bounded_it.rs:772:5:
+#   the server-side bounded walk is not slower than the per-node walk:
+#   median 28.606281ms vs 15.996175ms
+#
+#   test result: FAILED. 5 passed; 1 failed; 0 ignored; 0 measured;
+#   0 filtered out; finished in 3.43s
+#
+# La mutacion es focal: solo la fase "bounded probe" se infla (mediana
+# 28606 us). La fase "bounded default", que es el MISMO camino de codigo con
+# otros limites, sigue en 10228 us, mas rapida que el recorrido por nodo
+# (15996 us). La guarda decide por la mediana de la fase que compara.
+#
+# Restaurado (git checkout del fichero, arbol = 02d8393): exit=0
+#
+#   HSP200 lineage unbounded: median 15550 us p95 16963 us | bounded probe:
+#   median 10432 us p95 11599 us | bounded default: median 10308 us p95 10872
+#   us | deps probe: median 38195 us p95 41624 us
+#   test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured;
+#   0 filtered out; finished in 2.90s
+#
+# ---------------------------------------------------------------------
+# 4. BAJO CARGA DE CPU
+# ---------------------------------------------------------------------
+#
+# Con 48 procesos ocupados (el escenario que el supervisor midio sobre el
+# percentil 95), el testigo sigue en verde:
+#
+#   HSP200 lineage unbounded: median 20343 us p95 24051 us | bounded probe:
+#   median 13726 us p95 17048 us | bounded default: median 13481 us p95 14280
+#   us | deps probe: median 60219 us p95 70360 us
+#   test result: ok. 6 passed; 0 failed; ...
+#
+# El recorrido acotado sigue siendo un 33% mas rapido que el recorrido por
+# nodo en la mediana.
+#
+# ---------------------------------------------------------------------
+# 5. LIMITES
+# ---------------------------------------------------------------------
+#
+# a) La comparacion sigue siendo sensible a un cambio SOSTENIDO del entorno
+#    entre las dos fases, no a una sola muestra extrema. Las dos fases se
+#    miden en bloques consecutivos, de modo que una oscilacion del sistema que
+#    dura mas que un bloque desplaza una fase respecto de la otra.
+#    Medido: en un lote de 5 corridas ejecutado mientras un demo JVM ajeno
+#    arrancaba en esta maquina (load 24-28), 1 de las 5 fue roja:
+#
+#      HSP200 lineage unbounded: median 16560 us p95 23584 us | bounded probe:
+#      median 17750 us p95 21707 us | bounded default: median 15679 us ...
+#      the server-side bounded walk is not slower than the per-node walk:
+#      median 17.750085ms vs 16.560499ms
+#
+#    El margen en esa corrida era de 1,2 ms. Con el percentil 95 de antes, ese
+#    mismo lote habria fallado en la corrida 3 (p95 acotado 21527 us contra
+#    p95 por nodo 21192 us), o sea tambien 1 de 5, pero por una muestra
+#    atascada y no por una oscilacion sostenida. El cambio quita la
+#    dependencia de la muestra extrema (que era el diagnostico) y no elimina
+#    la sensibilidad al ruido del entorno compartido.
+#
+# b) El recorrido por nodo (la fase de referencia) es la que mas se mueve
+#    entre corridas: su mediana va de 15215 us a 23876 us entre lotes. Es la
+#    fase que encadena mas consultas (una por nodo), asi que la que mas
+#    nota la cola del motor.
+#
+# c) El cambio es solo del testigo. El producto (src/), crates/*/src,
+#    pipeline.kts y la documentacion del producto no se tocan. No hay
+#    medicion nueva ni objetivo de rendimiento nuevo: lo unico que cambia
+#    es el estadistico con el que el testigo decide.
+#
+# d) La comparacion no lleva margen de tolerancia a proposito: el testigo
+#    sigue siendo estricto ("el recorrido acotado no puede ser mas lento"),
+#    y por eso la mutacion del apartado 3 lo hace saltar sin ambiguedad.
+#
+# e) La pipeline local sobre el commit final (la comprobacion del
+#    supervisor) queda fuera de este fichero: aqui solo se ha medido contra
+#    el alpha real (127.0.0.1:19621).
