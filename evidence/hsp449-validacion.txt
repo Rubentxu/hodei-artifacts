@@ -1,0 +1,178 @@
+HSP-449 - El testigo de la ruta de escritura vuelve a separar la sesion de la verificacion
+==========================================================================================
+
+Fecha: 2026-12-10. Worker: HSP-449. Rama: feat/hsp-449-testigo-de-la-ruta-de-escritura.
+Base: origin/main (3789e60), worktree propio
+(hodei-artifacts-wt-hsp449).  Producto intacto: el diff del rama toca UN
+fichero, crates/hodei-hub-s3/tests/hsp414_write_route.rs.
+Commits de la rama (el ultimo es el commit de la evidencia; este fichero se
+committea encima):
+  0efa287  test(s3): the write route witness tells the session's hasher apart
+           from the verification passes
+  (este)   docs(hsp449): the evidence of the write route witness validation
+
+Que se entrega
+--------------
+Un solo fichero: crates/hodei-hub-s3/tests/hsp414_write_route.rs.
+
+El testigo de la subida ordinaria medía el contador bruto del ledger de
+hashers entre el principio de la subida y una llamada explícita a verify().
+Como la verificación en vuelo (hash por bytes, memoria acotada) arranca su
+propio hasher, ese contador ya no era el de la ruta de escritura: era la
+suma de la ruta de escritura más las pasadas de verificación que el
+producto hace por diseño.  De ahí el rojo (2 en LocalStack, 3 en RustFS
+contra el 1 que el testigo declaraba).
+
+La medición nueva separa las dos cosas por lo que cada hasher lee:
+
+  - el hasher de la ruta de escritura hashea el contenido al ENTRAR y no
+    lee nada de vuelta; mientras no hay nada publicado no hay nada que
+    leer, así que en esa ventana el ledger muestra solo al de la sesión;
+  - el hasher de una verificación hashea el contenido al SALIR, sobre una
+    lectura-devuelta que la ruta de lectura cuenta.
+
+Con esa separación, el número esperado sale de la medición del propio
+bench (una lectura-devuelta = una pasada de verificación) y no de una
+constante: el 1 de la sesión, más una por lectura-devuelta servida.  El
+número mágico por carril (2 / 3) desaparece del testigo.
+
+Lo que NO se ha tocado: el producto, la verificación en vuelo, el contador
+de observabilidad, otros targets, pipeline.kts, y la CI remota.
+
+Veredictos
+----------
+| Criterio de aceptacion | Veredicto | Como se demuestra |
+|------------------------|-----------|-------------------|
+| AC#1 el testigo vuelve a medir lo que afirma: una subida ordinaria arranca EXACTAMENTE un hasher en la ruta de escritura (el de la sesion), y la medida separa esa ruta de las pasadas de verificacion por diseno | PASS | La ventana de staging (begin + appends, nada publicado todavia) mide el ledger de hashers y el de lecturas-devueltas: 1 hasher y 0 lecturas-devueltas en los dos carriles.  La ventana posterior a la publicacion (commit + verify explicito) mide 1 hasher por 1 lectura-devuelta en LocalStack y 2 por 2 en RustFS: cada hasher posterior a la publicacion pertenece a una lectura-devuelta, la de la verificacion.  La asercion final ("every hasher the flow starts after the publication is a verification pass, one per content read-back") es una IGUALDAD entre dos contadores del propio bench, no un literal.  Ver "La medicion, por carril" mas abajo. |
+| AC#2 la garantia no se afloja: el testigo sigue fallando si la ruta de escritura arranca un segundo hasher, y el numero esperado sale de la medicion del propio bench | PASS | Mutacion focal A (un `one_more_hasher()` de mas en `publish()`, la ruta de escritura): el testigo falla en los DOS carriles nombrando el segundo hasher ("2 hashers for 1 read-backs" en LocalStack, "3 hashers for 2 read-backs" en RustFS).  Mutacion focal B (un `one_more_hasher()` de mas en `begin()`, la sesion): el testigo falla en los DOS carriles ("the session is the only owner of the upload's identity: exactly ONE hasher started while nothing was published, and no read-back paid for it", left 2 right 1).  No hay ningun ">= 1" en el testigo, ni asercion borrada, ni test ignorado: grep -n "ignored\|>=\s*1" sobre el fichero no encuentra nada de eso.  La asercion que compara es `== 1` y `==` entre contadores medidos. |
+| AC#3 el cambio es del testigo y de su documentacion: ni el producto ni otros tests cambian, y la verificacion en vuelo se conserva | PASS | git diff --stat origin/main -- crates/  ->  1 fichero, 108 inserciones, 29 borros, todo en crates/hodei-hub-s3/tests/hsp414_write_route.rs (la rama anade ademas este fichero de evidencia, evidence/hsp449-validacion.txt).  git diff origin/main -- crates/hodei-hub-s3/src/  ->  vacio.  La verificacion en vuelo (hash por bytes, memoria acotada) no se toca: ni read.rs ni publication.rs cambian.  El nombre del target no cambia, asi que pipeline.kts:1129 sigue apuntando al mismo target.  Los comentarios del fichero se reescribieron en ingles y sin identificadores de ticket: grep -n "HSP-[0-9]\|CNR-[0-9]\|AC[0-9]" crates/hodei-hub-s3/tests/hsp414_write_route.rs  ->  sin resultados. |
+
+La medicion, por carril (lo que el bench mide, no lo que se declara)
+--------------------------------------------------------------------
+| carril     | ventana de la medicion                     | hashers | lecturas-devueltas |
+|------------|--------------------------------------------|---------|---------------------|
+| LocalStack | staging: begin + appends (nada publicado)  |    1    |         0           |
+| LocalStack | tras publicar: commit + verify explicito    |    1    |         1           |
+| LocalStack | TOTAL del testigo                           |    2    |         1           |
+| RustFS     | staging: begin + appends (nada publicado)  |    1    |         0           |
+| RustFS     | tras publicar: commit + verify explicito    |    2    |         2           |
+| RustFS     | TOTAL del testigo                           |    3    |         2           |
+
+Como se leen esas filas:
+
+  - la ventana de staging es la del hasher de la RUTA DE ESCRITURA: 1 en
+    los dos carriles, y ninguna lectura-devuelta que lo pague.  Ahi se
+    comprueba que la sesion es la unica propietaria del hasher de la
+    identidad de la subida;
+  - la ventana posterior a la publicacion es la de las PASADAS DE
+    VERIFICACION, que el producto hace por diseno: 1 en LocalStack (la
+    verificacion explicita; el settle de LocalStack aterriza bajo
+    condicion, `written_under_condition`, y no lee al ocupante) y 2 en
+    RustFS (la lectura del ocupante en el settle, `written_verified`, mas
+    la verificacion explicita);
+  - la suma de las dos ventanas es exactamente el numero viejo que
+    rompia el testigo: 2 en LocalStack y 3 en RustFS.  El testigo ya no
+    compara contra ese numero: mide las dos ventanas y las separa.
+
+Comandos ejecutados (con CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp449 y
+DOCKER_HOST=unix:///run/user/$(id -u)/podman/podman.sock)
+--------------------------------------------------------------------------
+1. bounded cargo test -p hodei-hub-s3 --test hsp414_write_route -- --nocapture
+   -> test result: ok. 5 passed; 0 failed; 0 ignored.  (LocalStack y RustFS
+      en el mismo target, 5 tests.)
+2. bounded cargo test -p hodei-hub-s3 --no-run
+   -> compilan los 15 targets de prueba del paquete.  Ningun target nuevo,
+      ninguno renombrado.
+3. bounded cargo clippy -p hodei-hub-s3 --all-targets -- -D warnings
+   -> Finished dev profile.  0 avisos.
+4. bounded cargo fmt -p hodei-hub-s3 --check
+   -> sin diferencias.
+5. Mutacion focal A: un `self.counters.one_more_hasher();` de mas en
+   `publish()` (crates/hodei-hub-s3/src/store.rs:1694, la ruta de escritura
+   que publica).  Mismo comando que el 1:
+   -> test result: FAILED. 3 passed; 2 failed.
+      the_write_route_witness_on_localstack:
+        assertion `left == right` failed: every hasher the flow starts after
+        the publication is a verification pass, one per content read-back:
+        2 hashers for 1 read-backs, so a second hasher on the write route
+        would not be paid for by any read-back
+        left: 2   right: 1
+      the_write_route_witness_on_rustfs:
+        ... 3 hashers for 2 read-backs ...
+        left: 3   right: 2
+6. Mutacion focal B: un `self.counters.one_more_hasher();` de mas en
+   `begin()` (crates/hodei-hub-s3/src/store.rs:513, la sesion).  Mismo
+   comando que el 1:
+   -> test result: FAILED. 3 passed; 2 failed.
+      the_write_route_witness_on_localstack y the_write_route_witness_on_rustfs:
+        assertion `left == right` failed: the session is the only owner of
+        the upload's identity: exactly ONE hasher started while nothing was
+        published, and no read-back paid for it
+        left: 2   right: 1
+7. Producto restaurado: git checkout crates/hodei-hub-s3/src/store.rs.
+   git diff -- crates/hodei-hub-s3/src/  ->  vacio (0 lineas).  Con el
+   producto restaurado, el comando 1 vuelve a dar 5 passed; 0 failed.
+   El fichero de sonda temporal (crates/hodei-hub-s3/tests/zz_probe_hsp449.rs)
+   se borro antes de la entrega: no forma parte del diff.
+
+Los dos lados de la mutacion (comandos 1 frente a 5 y 6) son la prueba
+discriminante: el testigo pasa con el producto como esta y falla
+nombrando el segundo hasher en cuanto la ruta de escritura arranca uno de
+mas.  Los otros tres tests del target siguen en verde en los tres
+escenarios, porque no afirman nada sobre los hashers.
+
+Limites (lo que NO se ha ejecutado)
+-----------------------------------
+- NO se ha ejecutado "bounded cargo test -p hodei-hub-s3" entero (los 15
+  targets).  Se ha ejecutado el target del testigo (5/5 en los dos
+  carriles), compilado el resto (--no-run), y clippy/fmt limpios.  Los
+  demas targets no se ven afectados por un cambio que solo toca el
+  fichero del testigo, pero su ejecucion completa es NOT_RUN, no PASS.
+- NO se ha ejecutado la pipeline local (pipelinek), ni Dgraph, ni
+  benchmark, ni el alpha de Dgraph (127.0.0.1:19620/19621), ni los
+  targets *_it de Dgraph.  No se ha modificado pipeline.kts ni
+  tests/ci_suites.rs, y no se ha anadido ninguna fase de pruebas global ni
+  GHA.
+- NO se ha tocado el producto: la verificacion en vuelo (hash por bytes,
+  memoria acotada) sigue igual, y el contador de observabilidad
+  (`hashers_started`) tampoco.
+- Los contenedores usados son los del carril de este target
+  (HSP116_S3_CONTAINER / HSP139_S3_CONTAINER).  No se ha tocado ningun
+  contenedor de otro carril.
+
+La pregunta falsable
+--------------------
+"Puede el testigo afirmar 'una subida ordinaria arranca UN hasher en la ruta
+de escritura' sin que ese numero dependa del carril, sin aflojar la
+afirmacion a 'mayor o igual que uno', y sin tocar el producto?"
+
+SI:
+
+  - el numero esperado no es un literal: es la IGUALDAD entre dos
+    contadores que el bench mide (hashers del ledger de la ruta de
+    escritura, lecturas-devueltas de la ruta de lectura), y el 1 de la
+    sesion se mide en la ventana donde ninguna verificacion puede haber
+    corrido.  El mismo fichero pasa en los dos carriles con el mismo
+    codigo, sin una constante por carril;
+  - la garantia no se afloja: la asercion es `== 1` y `==` entre
+    contadores, y dos mutaciones focales distintas (una en la sesion, otra
+    en la publicacion de la ruta de escritura) la hacen fallar en los dos
+    carriles, nombrando el hasher de mas;
+  - el producto no se toca: la separacion se apoya en contadores que ya
+    exponia la observabilidad (hashers_started y gets), leidos a traves de
+    instantaneas publicas.
+
+Lo que queda sin hacer
+----------------------
+- La suite completa del paquete (15 targets) y la pipeline local las
+  reporta el supervisor cuando el carril este libre.
+- Queda una costura heredada que el testigo NO cubre y que conviene
+  tener presente: la verificacion del staging en frio
+  (`verify_the_staged_by_stream`, crates/hodei-hub-s3/src/store.rs:1619)
+  arranca un hasher SIN que la ruta de lectura cuente su lectura-devuelta,
+  porque lee la clave de staging por el cliente.  No esta en el flujo de
+  una subida ordinaria (solo corre con una sesion reabierta en frio, con
+  `covers_all` a falso), asi que no altera la medicion de este testigo.
+  Si algun dia esa verificacion entrara en el flujo ordinario, la
+  separacion por lecturas-devueltas habria de ajustarse; el sitio donde
+  se ajusta esta escrito y medido aqui, no escondido en un literal.
