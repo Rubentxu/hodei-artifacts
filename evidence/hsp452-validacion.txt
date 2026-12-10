@@ -1,14 +1,17 @@
 # HSP-452: el cliente real de helm que usa la suite Helm-OCI
 #
-# corrida ejecutada en: 1fdc005a5d8425515997a5c221a078a92bb4f33c (origin/main)
+# corrida ejecutada en: 3302f92 (fix/hsp-452-helm-oci-push sobre
+#                         origin/main 55af4ae)
 # rama: fix/hsp-452-helm-oci-push
-# fecha real de la corrida: 2026-12-10T15:05:00Z (UTC)
+# fecha real de la corrida: 2026-12-10T15:40:00Z (UTC)
 #
 # Este fichero lo introduce el commit que sigue al arbol que se ejecuto: no
 # cambia ni un byte del codigo que la corrida midio.
 #
 # cargo: 1.99.0 (5f94df478 2026-08-27); rustfmt: edition 2024
-# clientes: el `helm` del PATH: v4.3.3+gcd79a89
+# clientes: el `helm` del PATH: v4.3.3+gcd79a89 (shim en
+#           /home/rubentxu/.local/bin/helm; el binario real de v4 esta en
+#           /home/linuxbrew/.linuxbrew/bin/helm, v4.3.3+gcd79a89)
 #           el `helm` del laboratorio: /var/mnt/DiscoAgentic/tools/helm-v3/bin/helm
 #                        (v3.19.0+g3d8990f)
 # alpha: dgraph/dgraph (podman hsp446-alpha, 127.0.0.1:19621 gRPC,
@@ -18,7 +21,7 @@
 #   HODEI_GRAPH_IT_PASSWORD=password HODEI_GRAPH_IT_ADMIN=127.0.0.1:19620 \
 #   DOCKER_HOST="unix:///run/user/$(id -u)/podman/podman.sock" \
 #   CARGO_TARGET_DIR=/var/tmp/hodei-target-hsp452 \
-#   HELM_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm \
+#   HELM_OCI_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm \
 #   cargo test --test hsp121_helm_oci
 #
 # resultado: 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
@@ -102,20 +105,68 @@
 # CLASICA de helm documenta "v4.x".
 #
 # ---------------------------------------------------------------------
+# 1.b POR QUE LA VARIABLE ES PROPIA: HELM_OCI_BIN
+# ---------------------------------------------------------------------
+#
+# La primera entrega de este arreglo resolvia el cliente con HELM_BIN, y
+# eso estaba mal, aunque el diagnostico se sostuviera. Medido:
+#
+#   export HELM_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm \
+#     cargo test --test hsp364_helm_client
+#   -> 0 passed; 2 failed
+#      the suite pins the client major version 4.x, found:
+#      version.BuildInfo{Version:"v3.19.0", ...}
+#
+# HELM_BIN la leen las TRES suites de la superficie CLASICA de helm, y la
+# pinnean a v4:
+#
+#   tests/hsp364_helm_client.rs:321   (helm_candidates / require_helm)
+#   tests/hsp365_helm_proxy.rs:28,39   (HelmClient::new)
+#   tests/hsp374_helm_group.rs:49,60   (HelmClient::new)
+#
+# Las tres hacen `assert!(version.contains("v4."), ...)`. Exportar HELM_BIN
+# con el helm 3.19 para la pipeline rompia las tres, en la MISMA pipeline
+# donde vive hsp121_helm_oci. (La pipeline no llego a ellas porque revento
+# antes en otro target, pero las habria roto igual.) Y una revision
+# independiente comprobo que pipeline.kts NO exporta HELM_BIN en ningun
+# punto: la suite lo heredaba del entorno.
+#
+# Ademas, la suite clasica encuentra su v4 por su cuenta: su segunda
+# candidata es /home/linuxbrew/.linuxbrew/bin/helm, que es v4.3.3. El
+# `helm` del PATH de esta maquina (/home/rubentxu/.local/bin/helm) es un
+# shim que tambien responde v4.3.3.
+#
+# Por eso la superficie OCI tiene su propia variable, HELM_OCI_BIN, para no
+# pisar la que la serie clasica pinnea. Resolucion, en este orden:
+#
+#   1. HELM_OCI_BIN   -> el cliente que nombra quien lanza la suite
+#   2. HELM_BIN       -> el cliente de la serie clasica, si esta puesto
+#   3. `helm` del PATH
+#
+# En el uso normal las dos variables apuntan a clientes distintos: el
+# pipeline exportara HELM_OCI_BIN con el 3.19 para esta superficie, y
+# HELM_BIN quedara para la serie clasica, que lo pinnea a v4. La suite las
+# mira por separado y, con HELM_OCI_BIN puesto, manda el 3.19 aunque
+# HELM_BIN senale el v4.
+#
+# ---------------------------------------------------------------------
 # 2. EL CAMBIO (solo tests/hsp121_helm_oci.rs)
 # ---------------------------------------------------------------------
 #
-# - require_helm() ahora devuelve el caminho del cliente y lo propaga:
-#   the_helm_binary() lee HELM_BIN si esta, y si no "helm" del PATH (el
-#   patron de CONAN_BIN). Client guarda ese binario y lo invoca en cada
-#   run, de modo que las seis invocaciones de la suite (create, package,
-#   login, push, pull, pull por tag) usan el mismo cliente.
-# - El fallo por cliente ausente NOMBRA el cliente que se busco:
+# - require_helm() ahora devuelve el camino del cliente y lo propaga:
+#   the_helm_candidates() arma la lista en el orden de arriba (HELM_OCI_BIN,
+#   HELM_BIN, `helm` del PATH), y require_helm() toma la primera que
+#   responde a `helm version --short`. Client guarda ese binario y lo
+#   invoca en cada run, de modo que las seis invocaciones de la suite
+#   (create, package, login, push, pull, pull por tag) usan el mismo
+#   cliente.
+# - El fallo por cliente ausente NOMBRA las tres fuentes que ha mirado:
 #
-#     the helm CLI is not installed: the Helm suite needs
-#     `/nonexistent/helm` in HELM_BIN or in the PATH
+#     the helm CLI is not installed: the Helm suite needs a real `helm`
+#     binary in HELM_OCI_BIN, in HELM_BIN or in the PATH
 #
-# - La referencia del push vuelve a su forma original, "oci://{registry}",
+# - El doc de cabecera (en ingles) dice de donde saca el cliente.
+# - La referencia del push sigue en su forma original, "oci://{registry}",
 #   que es la que publica en /v2/{repo}/ con helm 3.x.
 #
 # El producto no se toca: el diff es solo este fichero (mas este fichero de
@@ -127,21 +178,21 @@
 #
 # El mismo binario del test, con el cliente cambiado, decide el veredicto.
 #
-# (a) SIN HELM_BIN (el helm v4.3.3 del PATH): el testigo NO pasa. Es el
-#     rojo exacto de la pipeline:
+# (a) SIN HELM_OCI_BIN y SIN HELM_BIN (el helm v4.3.3 del PATH): el
+#     testigo NO pasa. Es el rojo exacto de la pipeline:
 #
 #     thread 'a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved'
-#     panicked at tests/hsp121_helm_oci.rs:174:5:
+#     panicked at tests/hsp121_helm_oci.rs:192:5:
 #     helm push: Error: parsing remote: invalid reference: missing registry or repository
 #
 #     test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 #
 #     comando:
-#       (sin HELM_BIN)
+#       (sin HELM_OCI_BIN y sin HELM_BIN)
 #       cargo test --test hsp121_helm_oci
 #
-# (b) CON HELM_BIN (el helm v3.19.0 del laboratorio): el testigo pasa, y
-#     el chart vuelve byte a byte:
+# (b) CON HELM_OCI_BIN (el helm 3.19.0 del laboratorio): el testigo pasa,
+#     y el chart vuelve byte a byte:
 #
 #     test a_helm_chart_does_not_live_where_it_was_not_published ... ok
 #     test a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved ... ok
@@ -149,14 +200,49 @@
 #     test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out
 #
 #     comando:
-#       HELM_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm \
+#       HELM_OCI_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm \
 #       cargo test --test hsp121_helm_oci
 #
-# (c) El fallo por cliente ausente (HELM_BIN=/nonexistent/helm):
+# (c) El fallo por cliente ausente (HELM_OCI_BIN y HELM_BIN a rutas que no
+#     existen, y sin helm en el PATH):
 #
 #     thread 'a_chart_is_pushed_and_pulled_through_oci_with_the_bytes_preserved'
-#     panicked at tests/hsp121_helm_oci.rs:46:5:
-#     the helm CLI is not installed: the Helm suite needs `/nonexistent/helm` in HELM_BIN or in the PATH
+#     panicked at tests/hsp121_helm_oci.rs:65:13:
+#     the helm CLI is not installed: the Helm suite needs a real `helm` binary in HELM_OCI_BIN, in HELM_BIN or in the PATH
+#
+# ---------------------------------------------------------------------
+# 3.b LA SERIE CLASICA SIGUE VERDE (no se la toca: solo se la ejecuta)
+# ---------------------------------------------------------------------
+#
+# Con HELM_BIN apuntando al v4, que es lo que la serie clasica pinnea, las
+# tres suites clasicas pasan. El arreglo no las ha roto:
+#
+#   cargo test --test hsp364_helm_client
+#     test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.62s
+#   cargo test --test hsp365_helm_proxy
+#     test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.59s
+#   cargo test --test hsp374_helm_group
+#     test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.05s
+#
+#   comando:
+#     HELM_BIN=/home/linuxbrew/.linuxbrew/bin/helm cargo test --test <suite>
+#
+# Y con HELM_BIN=v4 la suite OCI sigue usando SU cliente: HELM_OCI_BIN
+# manda sobre HELM_BIN, de modo que las dos superficies conviven en la
+# misma pipeline sin pisarse. Medido con las dos variables puestas a la vez
+# en el MISMO entorno:
+#
+#   HELM_OCI_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm \
+#   HELM_BIN=/home/linuxbrew/.linuxbrew/bin/helm \
+#     cargo test --test hsp121_helm_oci
+#     test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.82s
+#
+#   (el mismo entorno)
+#     cargo test --test hsp364_helm_client
+#     test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.17s
+#
+# La serie clasica toma su v4 de HELM_BIN; esta superficie toma su 3.19 de
+# HELM_OCI_BIN. Ninguna pisa a la otra.
 #
 # ---------------------------------------------------------------------
 # 4. CORRIDAS EN VERDE CONSECUTIVAS
@@ -165,10 +251,10 @@
 # Dos corridas seguidas del target COMPLETO con el cliente que declara su
 # contrato, sin nada mas usando el carril de Dgraph a la vez:
 #
-#   corrida 1: test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 7.09s
-#   corrida 2: test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 5.76s
+#   corrida 1: test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.56s
+#   corrida 2: test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.53s
 #
-# Las dos con HELM_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm.
+# Las dos con HELM_OCI_BIN=/var/mnt/DiscoAgentic/tools/helm-v3/bin/helm.
 #
 # Lo que la corrida prueba, con el cliente real y no un simulacro:
 #
@@ -191,13 +277,22 @@
 # ---------------------------------------------------------------------
 #
 # - La validacion es V1 opt-in, la que declara la ficha: el target
-#   hsp121_helm_oci repetido con los dos clientes y el codigo del fix. No
-#   se ha corrido la pipeline completa.
-# - El pipeline tiene que exportar HELM_BIN para apuntar al cliente que
-#   declara el contrato de la superficie Helm-OCI. Sin esa variable, la
-#   suite usa el `helm` del PATH (v4) y falla con el mensaje del punto 3
-#   (a), que es el comportamiento honesto: el cliente que no cumple el
-#   contrato tiene que verse.
+#   hsp121_helm_oci repetido con los dos clientes y el codigo del fix, mas
+#   la serie clasica ejecutada con HELM_BIN=v4 para demostrar que no se
+#   rompe. No se ha corrido la pipeline completa.
+# - El pipeline tiene que exportar HELM_OCI_BIN para apuntar al cliente que
+#   declara el contrato de la superficie Helm-OCI, y dejar HELM_BIN para la
+#   serie clasica, que lo pinnea a v4. Sin HELM_OCI_BIN, la suite usa el
+#   `helm` del PATH (v4) y falla con el mensaje del punto 3 (a), que es el
+#   comportamiento honesto: el cliente que no cumple el contrato tiene que
+#   verse. La suite clasica, en cambio, encuentra su v4 por su cuenta
+#   (/home/linuxbrew/.linuxbrew/bin/helm), asi que no depende de que nadie
+#   exporte nada.
+# - La resolucion mira HELM_BIN en segundo lugar, de modo que si alguien
+#   exporta HELM_BIN con un 3.x, la serie clasica lo detectara (es su
+#   variable y la pinnea a v4, con un fallo explicito) pero esta suite
+#   toma el cliente que le digan. Por eso la suite OCI tiene su propia
+#   variable y la serie clasica no se ha tocado.
 # - Con helm 3.15, 3.16 y 3.17 el login falla con "unknown flag:
 #   --plain-http": el rango util es 3.18+ dentro de la serie 3.x, aunque
 #   el producto declare "3.14+" para la superficie. Con 3.19.0 (la ultima
